@@ -92,6 +92,11 @@ pub(crate) const IDLE_STRIP_RULES_KEY: &str = "checkout_strip.idle_done_rules";
 /// `.bin` needed) and holding tool caches, so sessions that kept a member as
 /// `witness_missing` are examined again.
 pub(crate) const IDLE_STRIP_RULES: u32 = 4;
+/// Meta key: the effective `venv_markers`
+/// ([`crate::auto_cleanup::venv_markers_fingerprint`]) the idle memo and the
+/// refusal backoff were written under. A different set sets both aside, so
+/// a session refused or kept as `unexpected_content` is judged again.
+pub(crate) const IDLE_STRIP_MARKERS_KEY: &str = "checkout_strip.idle_done_venv_markers";
 /// Meta key: open sessions the idle strip handled once idle for the artifact
 /// max age (JSON: session id to the `last_activity_at` it saw).
 pub(crate) const IDLE_STRIP_MAX_AGE_DONE_KEY: &str = "checkout_strip.idle_max_age_done";
@@ -953,14 +958,19 @@ impl Broker {
         // A memo written under older coverage rules is set aside: every
         // idle session is examined once more under the current ones.
         let rules: u32 = self.meta_json(IDLE_STRIP_RULES_KEY);
-        let memo_outdated = rules != IDLE_STRIP_RULES;
+        let venv_markers = crate::auto_cleanup::effective_venv_markers(self.main_root());
+        let fingerprint = crate::auto_cleanup::venv_markers_fingerprint(&venv_markers);
+        let markers_changed = self.meta_json::<String>(IDLE_STRIP_MARKERS_KEY) != fingerprint;
+        if markers_changed {
+            crate::phase_telemetry::add("checkout_idle_strip_memo_markers_changed", Duration::ZERO);
+        }
+        let memo_outdated = rules != IDLE_STRIP_RULES || markers_changed;
         let handled: BTreeMap<i64, i64> = if memo_outdated {
             crate::phase_telemetry::add("checkout_idle_strip_memo_outdated", Duration::ZERO);
             BTreeMap::new()
         } else {
             self.meta_json(IDLE_STRIP_DONE_KEY)
         };
-        let venv_markers = crate::auto_cleanup::effective_venv_markers(self.main_root());
         let idle_hours = idle_after_ms / 3_600_000;
         let max_age_ms = artifact_max_age_ms(self.storage_context().host_state_dir.as_deref());
         let handled_max_age: BTreeMap<i64, i64> = if max_age_ms.is_some() && !memo_outdated {
@@ -968,7 +978,11 @@ impl Broker {
         } else {
             BTreeMap::new()
         };
-        let refused_before: BTreeMap<i64, (i64, i64)> = self.meta_json(IDLE_STRIP_REFUSED_KEY);
+        let refused_before: BTreeMap<i64, (i64, i64)> = if markers_changed {
+            BTreeMap::new()
+        } else {
+            self.meta_json(IDLE_STRIP_REFUSED_KEY)
+        };
         let mut newly_refused: BTreeMap<i64, (i64, i64)> = BTreeMap::new();
         let mut cleared_refusals: Vec<i64> = Vec::new();
         let mut newly_handled = BTreeMap::new();
@@ -1174,6 +1188,36 @@ impl Broker {
                     }),
                 );
             }
+        }
+        if markers_changed {
+            if newly_handled.is_empty() {
+                // The memo was not rewritten above: set the old one aside.
+                for key in [IDLE_STRIP_DONE_KEY, IDLE_STRIP_MAX_AGE_DONE_KEY] {
+                    crate::warn_unrecorded(
+                        "set aside the idle strip memo written under other venv markers",
+                        self.update_meta_json(key, |stored: &mut BTreeMap<i64, i64>| {
+                            stored.clear();
+                        }),
+                    );
+                }
+            }
+            crate::warn_unrecorded(
+                "record the venv markers the idle strip memo was written under",
+                self.update_meta_json(IDLE_STRIP_MARKERS_KEY, |stored: &mut String| {
+                    stored.clone_from(&fingerprint);
+                }),
+            );
+            // Refusals recorded under the old declarations no longer
+            // hold; this pass's own stay.
+            crate::warn_unrecorded(
+                "set aside idle strip refusals made under other venv markers",
+                self.update_meta_json(
+                    IDLE_STRIP_REFUSED_KEY,
+                    |stored: &mut BTreeMap<i64, (i64, i64)>| {
+                        stored.retain(|id, _| newly_refused.contains_key(id));
+                    },
+                ),
+            );
         }
         crate::phase_telemetry::attach(
             "checkout_idle_strip",

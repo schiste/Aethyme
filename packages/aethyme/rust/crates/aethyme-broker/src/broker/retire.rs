@@ -9107,6 +9107,50 @@ mod tests {
         );
     }
 
+    /// A behind, locally edited primary checkout (its config lacks the
+    /// marker) while the default branch's tip declares it: a real strip of
+    /// a closed checkout removes the venv holding the marker file. A strip
+    /// that ran before the tip declared it (and so remembered the checkout
+    /// as handled) judges the checkout again once the declaration lands.
+    #[test]
+    fn a_marker_declared_only_on_the_integration_tip_strips_the_venv() {
+        let (_owner, _storage, mut broker) = fixture();
+        let root = broker.main_root().to_path_buf();
+        let base = git(&root, &["rev-parse", "HEAD"]).trim().to_string();
+        let local = "[cleanup]\nstrict = false\n";
+        let publish_tip = |config: &str| {
+            std::fs::write(root.join(".aethyme/config.toml"), config).unwrap();
+            git(&root, &["add", "-f", ".aethyme/config.toml"]);
+            git(&root, &["commit", "-qm", "tip"]);
+            git(&root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+            git(&root, &["reset", "-q", "--hard", &base]);
+            std::fs::write(root.join(".aethyme/config.toml"), local).unwrap();
+        };
+        let info = root.join(".git/info");
+        std::fs::create_dir_all(&info).unwrap();
+        std::fs::write(info.join("exclude"), ".venv/\n").unwrap();
+        let (_session, worktree) = closed(&mut broker, "tip marker", |_| {});
+        publish_tip(local);
+        let venv = worktree.join("backend/.venv");
+        std::fs::create_dir_all(venv.join("lib/python3.12/site-packages/dep")).unwrap();
+        std::fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        std::fs::write(venv.join(".env-check.json"), "{}\n").unwrap();
+
+        let before = strip_pass(&broker);
+        assert_eq!(before.directories_stripped, 0, "{before:#?}");
+        assert!(venv.exists());
+
+        publish_tip("[cleanup]\nvenv_markers = [\".env-check.json\"]\n");
+        assert_eq!(
+            std::fs::read_to_string(root.join(".aethyme/config.toml")).unwrap(),
+            local
+        );
+        let after = strip_pass(&broker);
+        assert_eq!(after.directories_stripped, 1, "{after:#?}");
+        assert!(!venv.exists());
+        assert!(worktree.join("backend").is_dir());
+    }
+
     /// A checkout kept only for a transient reason (here every Git probe
     /// fails) is backed off: the next pass skips it without counting it
     /// toward the cap, so a newer checkout is still stripped; once the

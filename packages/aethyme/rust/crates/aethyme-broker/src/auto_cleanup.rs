@@ -811,21 +811,41 @@ fn tip_venv_markers(main_root: &Path) -> Vec<String> {
 
 /// The markers a strip pass honours: [`venv_markers`] (the primary
 /// checkout's config) united with those declared on the default branch's
-/// tip ([`tip_venv_markers`]). Call it once per pass and share the list;
-/// the blob is read here, not per candidate. Counts the markers only the
-/// tip declared as `checkout_strip_venv_markers_from_integration`.
+/// tip ([`tip_venv_markers`]).
+///
+/// Merged policy is authoritative: the tip can only add markers, and a local
+/// edit of the checkout's config can never remove one the default branch
+/// declares. The tip is read once per worker run (shared by every pass and
+/// thread through the run's `[cleanup]` source, read on the first caller's
+/// thread so its Git deadline applies); outside a run each call reads it
+/// once. Counts the distinct markers only the tip declared as
+/// `checkout_strip_venv_markers_from_integration`, once per run (once per
+/// command outside a run).
 pub(crate) fn effective_venv_markers(main_root: &Path) -> Vec<String> {
     let mut markers = venv_markers(main_root);
-    for name in tip_venv_markers(main_root) {
+    let (tip, first) =
+        crate::cleanup_config::tip_venv_markers_once(main_root, || tip_venv_markers(main_root));
+    for name in tip {
         if !markers.contains(&name) {
-            crate::phase_telemetry::add(
-                "checkout_strip_venv_markers_from_integration",
-                std::time::Duration::ZERO,
-            );
+            if first {
+                crate::phase_telemetry::add(
+                    "checkout_strip_venv_markers_from_integration",
+                    std::time::Duration::ZERO,
+                );
+            }
             markers.push(name);
         }
     }
     markers
+}
+
+/// A stable text for a marker set, order-insensitive: what a strip memo
+/// records to know it was written under the same declarations.
+pub(crate) fn venv_markers_fingerprint(markers: &[String]) -> String {
+    let mut names = markers.to_vec();
+    names.sort();
+    names.dedup();
+    names.join("\n")
 }
 
 /// Every key `[cleanup]` may hold, whichever reader consumes it: the one

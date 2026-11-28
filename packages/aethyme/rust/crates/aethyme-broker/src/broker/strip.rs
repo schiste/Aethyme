@@ -68,6 +68,11 @@ const STRIP_PROOF_UNDER_CLAIM_BUDGET: Duration = Duration::from_secs(5);
 /// does not list the same checkout again. A session closed again later (it
 /// was reused) is looked at again.
 pub(crate) const CHECKOUT_STRIP_DONE_KEY: &str = "checkout_strip.done";
+/// Meta key: the effective `venv_markers` ([`crate::auto_cleanup::venv_markers_fingerprint`])
+/// the memo in [`CHECKOUT_STRIP_DONE_KEY`] was written under. A different
+/// set sets the memo aside, so a checkout kept as `unexpected_content`
+/// under the old declarations is judged again.
+pub(crate) const CHECKOUT_STRIP_MARKERS_KEY: &str = "checkout_strip.done_venv_markers";
 /// Meta key: sessions whose checkout folder was proven absent (ENOENT, its
 /// pool directory listable), with the close time seen (JSON: session id to
 /// `closed_at`); dropped when the folder shows up again in its pool's
@@ -1487,9 +1492,16 @@ impl Broker {
         let listing_deadline = (Instant::now() + POOL_LISTING_BUDGET).min(deadline);
         let mut next_cursor = cursor;
         let mut lap_complete = true;
-        let done: BTreeMap<i64, i64> = self.meta_json(CHECKOUT_STRIP_DONE_KEY);
-        let backoff: BTreeMap<i64, StripBackoff> = self.meta_json(CHECKOUT_STRIP_BACKOFF_KEY);
         let venv_markers = crate::auto_cleanup::effective_venv_markers(self.main_root());
+        let fingerprint = crate::auto_cleanup::venv_markers_fingerprint(&venv_markers);
+        let markers_changed = self.meta_json::<String>(CHECKOUT_STRIP_MARKERS_KEY) != fingerprint;
+        let done: BTreeMap<i64, i64> = if markers_changed {
+            crate::phase_telemetry::add("checkout_strip_memo_markers_changed", Duration::ZERO);
+            BTreeMap::new()
+        } else {
+            self.meta_json(CHECKOUT_STRIP_DONE_KEY)
+        };
+        let backoff: BTreeMap<i64, StripBackoff> = self.meta_json(CHECKOUT_STRIP_BACKOFF_KEY);
         let mut newly_done = BTreeMap::new();
         let absent: BTreeMap<i64, i64> = self.meta_json(CHECKOUT_STRIP_ABSENT_KEY);
         let mut newly_absent = BTreeMap::new();
@@ -1645,6 +1657,9 @@ impl Broker {
                 self.update_meta_json(
                     CHECKOUT_STRIP_DONE_KEY,
                     |stored: &mut BTreeMap<i64, i64>| {
+                        if markers_changed {
+                            stored.clear();
+                        }
                         stored.extend(newly_done.iter().map(|(id, at)| (*id, *at)));
                         while stored.len() > STRIP_DONE_MAX {
                             stored.pop_first();
@@ -1652,6 +1667,14 @@ impl Broker {
                     },
                 ),
             );
+            if markers_changed {
+                crate::warn_unrecorded(
+                    "record the venv markers the strip memo was written under",
+                    self.update_meta_json(CHECKOUT_STRIP_MARKERS_KEY, |stored: &mut String| {
+                        stored.clone_from(&fingerprint);
+                    }),
+                );
+            }
         }
         if !newly_absent.is_empty() || !absent_seen_again.is_empty() {
             crate::warn_unrecorded(
