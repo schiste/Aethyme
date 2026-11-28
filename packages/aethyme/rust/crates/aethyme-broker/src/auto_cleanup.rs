@@ -4952,8 +4952,22 @@ fn in_progress_or_stash_reason(
     branch: Option<&str>,
     main_root: &Path,
 ) -> Result<Option<String>, String> {
-    let git_dir = git(worktree, &["rev-parse", "--absolute-git-dir"])?;
-    let git_dir = PathBuf::from(git_dir.trim());
+    // The checkout's Git directory from its `.git` entry, without a Git
+    // child: this runs for every clean candidate of a pass, and the status
+    // listing that precedes it just proved the entry resolves. Anything
+    // unresolved keeps the checkout, as a failed `rev-parse` did.
+    let git_dir = match checkout_git_dir_checked(worktree) {
+        Ok(Some(git_dir)) => {
+            crate::phase_telemetry::add("proof_git_dir_read_directly", Duration::ZERO);
+            git_dir
+        }
+        Ok(None) => {
+            return Err("the checkout's Git directory is missing".to_string());
+        }
+        Err(error) => {
+            return Err(format!("Git directory could not be resolved: {error}"));
+        }
+    };
     for (marker, what) in [
         ("MERGE_HEAD", "a merge"),
         ("CHERRY_PICK_HEAD", "a cherry-pick"),
@@ -11349,6 +11363,154 @@ mod tests {
             output.status.success(),
             "git {args:?}: {}",
             String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// The in-progress and stash proof answers as `git rev-parse
+    /// --absolute-git-dir` plus `git stash list` did, in a primary
+    /// checkout and in a linked worktree, and keeps on an unresolvable `.git`.
+    #[cfg(unix)]
+    #[test]
+    fn in_progress_and_stash_proof_matches_the_git_child_answers() {
+        let temporary = tempfile::tempdir().unwrap();
+        let main = temporary.path().join("main");
+        std::fs::create_dir_all(&main).unwrap();
+        git(&main, &["init", "-q", "-b", "main"]);
+        git(&main, &["config", "user.name", "Proof test"]);
+        git(&main, &["config", "user.email", "proof@example.invalid"]);
+        std::fs::write(main.join("file"), "one\n").unwrap();
+        git(&main, &["add", "file"]);
+        git(&main, &["commit", "-qm", "fixture"]);
+        let linked = temporary.path().join("linked");
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "topic",
+                linked.to_str().unwrap(),
+            ],
+        );
+
+        let old_reason = |worktree: &Path, branch: Option<&str>| -> Option<String> {
+            let git_dir = super::git(worktree, &["rev-parse", "--absolute-git-dir"]).unwrap();
+            let git_dir = PathBuf::from(git_dir.trim());
+            for (marker, what) in [
+                ("MERGE_HEAD", "a merge"),
+                ("CHERRY_PICK_HEAD", "a cherry-pick"),
+                ("REVERT_HEAD", "a revert"),
+                ("BISECT_LOG", "a bisect"),
+                ("rebase-merge", "a rebase"),
+                ("rebase-apply", "a rebase or am"),
+            ] {
+                if git_dir.join(marker).exists() {
+                    return Some(format!("{what} is in progress"));
+                }
+            }
+            let stashes = super::git(&main, &["stash", "list", "--format=%gs"]).unwrap();
+            let branch = branch?;
+            stashes
+                .lines()
+                .find(|line| {
+                    line.starts_with(&format!("WIP on {branch}:"))
+                        || line.starts_with(&format!("On {branch}:"))
+                })
+                .map(|entry| format!("a stash was made on {branch}: {}", entry.trim()))
+        };
+        let age = |path: &Path| {
+            if let Ok(file) = std::fs::File::options().write(true).open(path) {
+                let old = std::time::SystemTime::now() - Duration::from_secs(60);
+                file.set_modified(old).unwrap();
+            }
+        };
+        let check = |label: &str| {
+            for (worktree, branch) in [
+                (&main, Some("main")),
+                (&linked, Some("topic")),
+                (&linked, None),
+            ] {
+                assert_eq!(
+                    super::in_progress_or_stash_reason(worktree, branch, &main).unwrap(),
+                    old_reason(worktree, branch),
+                    "{label}: {worktree:?} {branch:?}"
+                );
+            }
+        };
+        check("clean");
+        check("clean again");
+
+        // A stash on the primary checkout's branch, with files aged so the
+        // answer is memoised, then a second one, then dropping both.
+        std::fs::write(main.join("file"), "two\n").unwrap();
+        git(&main, &["stash", "push", "-q"]);
+        age(&main.join(".git/refs/stash"));
+        age(&main.join(".git/logs/refs/stash"));
+        check("one stash");
+        check("one stash again");
+        std::fs::write(main.join("file"), "three\n").unwrap();
+        git(&main, &["checkout", "-q", "-b", "other"]);
+        git(&main, &["stash", "push", "-q"]);
+        age(&main.join(".git/refs/stash"));
+        age(&main.join(".git/logs/refs/stash"));
+        assert!(
+            super::stash_made_on_branch(&main, "other")
+                .unwrap()
+                .is_some(),
+            "a stash pushed after a memoised answer is seen"
+        );
+        check("two stashes");
+        git(&main, &["stash", "clear"]);
+        assert_eq!(super::stash_made_on_branch(&main, "other").unwrap(), None);
+        check("cleared");
+
+        // In-progress markers in the linked worktree's own git directory.
+        let git_dir = super::checkout_git_dir_checked(&linked).unwrap().unwrap();
+        std::fs::write(git_dir.join("MERGE_HEAD"), "0\n").unwrap();
+        check("merge in progress");
+        assert_eq!(
+            super::in_progress_or_stash_reason(&linked, None, &main).unwrap(),
+            Some("a merge is in progress".to_string())
+        );
+        std::fs::remove_file(git_dir.join("MERGE_HEAD")).unwrap();
+
+        // The direct read is counted.
+        let recorder = crate::phase_telemetry::Recorder::default();
+        {
+            let _installed = crate::phase_telemetry::install(recorder.clone());
+            super::in_progress_or_stash_reason(&linked, None, &main).unwrap();
+        }
+        assert!(
+            recorder
+                .totals()
+                .1
+                .contains_key("proof_git_dir_read_directly")
+        );
+
+        // An unresolvable checkout keeps (an error), as a failed rev-parse did.
+        let missing = temporary.path().join("missing");
+        std::fs::create_dir_all(&missing).unwrap();
+        assert!(
+            super::in_progress_or_stash_reason(&missing, None, &main).is_err(),
+            "missing .git keeps"
+        );
+        std::fs::write(missing.join(".git"), "garbage\n").unwrap();
+        assert!(
+            super::in_progress_or_stash_reason(&missing, None, &main).is_err(),
+            "malformed .git keeps"
+        );
+        std::fs::write(missing.join(".git"), "gitdir: ../no-such-gitdir\n").unwrap();
+        assert!(
+            super::in_progress_or_stash_reason(&missing, None, &main).is_err(),
+            "dangling relative gitdir keeps"
+        );
+        std::fs::remove_file(missing.join(".git")).unwrap();
+        std::os::unix::fs::symlink(temporary.path().join("no-such-dir"), missing.join(".git"))
+            .unwrap();
+        assert!(
+            super::in_progress_or_stash_reason(&missing, None, &main).is_err(),
+            "dangling symlinked .git keeps"
         );
     }
 
