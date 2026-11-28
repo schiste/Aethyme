@@ -88,7 +88,10 @@ pub(crate) const IDLE_STRIP_RULES_KEY: &str = "checkout_strip.idle_done_rules";
 /// 3: environment roots a recorded preparation created, and receipts of
 /// commands that never settled no longer keep a session idle for the
 /// artifact max age.
-pub(crate) const IDLE_STRIP_RULES: u32 = 3;
+/// 4: pnpm workspace members proved by their shims' signature (no root
+/// `.bin` needed) and holding tool caches, so sessions that kept a member as
+/// `witness_missing` are examined again.
+pub(crate) const IDLE_STRIP_RULES: u32 = 4;
 /// Meta key: open sessions the idle strip handled once idle for the artifact
 /// max age (JSON: session id to the `last_activity_at` it saw).
 pub(crate) const IDLE_STRIP_MAX_AGE_DONE_KEY: &str = "checkout_strip.idle_max_age_done";
@@ -218,7 +221,14 @@ pub(crate) struct IdleStripReport {
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct KindTally {
     pub removed: usize,
+    /// Bytes of the removed directories that were measured; a removal that
+    /// was not measured is counted in `removed_unmeasured`, never as 0
+    /// bytes. The bytes actually reclaimed are the trash drain's
+    /// (`bytes_freed_by_strip` in storage status, `bytes_freed_total` in
+    /// the strip progress).
     pub removed_bytes: u64,
+    /// Removed directories whose bytes were not measured.
+    pub removed_unmeasured: usize,
     pub kept: usize,
     pub kept_bytes: u64,
     /// Directories whose bytes were not measured (budget spent).
@@ -1421,8 +1431,8 @@ impl Broker {
             );
         }
         let sizes = self.measure_covered(report, &worktree, &covered, deadline);
-        // Every covered candidate is proved before anything moves (the
-        // pnpm-member proof reads the top-level `node_modules/.bin`).
+        // Every covered candidate is proved before anything moves (a
+        // pnpm member by its own shims, not the top-level `.bin`).
         let prove_started = Instant::now();
         let mut verdicts =
             super::strip::prove_strippable_all(&worktree, &covered, deadline, venv_markers);
@@ -1660,7 +1670,16 @@ fn tally_kinds(
         }
         if stripped.contains(&candidate.relative) {
             tally.removed += 1;
-            tally.removed_bytes = tally.removed_bytes.saturating_add(bytes.unwrap_or(0));
+            match bytes {
+                Some(bytes) => tally.removed_bytes = tally.removed_bytes.saturating_add(bytes),
+                None => {
+                    tally.removed_unmeasured += 1;
+                    crate::phase_telemetry::add(
+                        "checkout_idle_strip_removed_unmeasured",
+                        Duration::ZERO,
+                    );
+                }
+            }
             crate::phase_telemetry::add(removed_counter(label), Duration::ZERO);
         } else {
             tally.kept += 1;
@@ -1768,6 +1787,31 @@ mod tests {
         let nothing = estimate_open_checkout_bytes(&[4, 5], &BTreeMap::new());
         // Nothing measured is unmeasured, not zero bytes.
         assert_eq!((nothing.sampled, nothing.estimated_bytes), (0, None));
+    }
+
+    /// A removal whose size was not measured is counted apart; it never
+    /// adds 0 to `removed_bytes` as if it had been measured.
+    #[test]
+    fn an_unmeasured_removal_is_not_summed_as_zero_bytes() {
+        let candidate = |relative: &str| super::super::strip::StripCandidate {
+            relative: relative.into(),
+            kind: super::super::strip::StripKind::NodeModules,
+        };
+        let candidates = [candidate("a/node_modules"), candidate("b/node_modules")];
+        let stripped = ["a/node_modules".to_string(), "b/node_modules".to_string()];
+        let sizes = BTreeMap::from([("a/node_modules".to_string(), 700_u64)]);
+        let mut report = IdleStripReport::default();
+        tally_kinds(&mut report, &candidates, &stripped, &sizes);
+        let tally = report.by_kind.values().next().unwrap();
+        assert_eq!(tally.removed, 2);
+        assert_eq!((tally.removed_bytes, tally.removed_unmeasured), (700, 1));
+        let none = BTreeMap::new();
+        let mut report = IdleStripReport::default();
+        tally_kinds(&mut report, &candidates, &stripped, &none);
+        let tally = report.by_kind.values().next().unwrap();
+        assert_eq!((tally.removed_bytes, tally.removed_unmeasured), (0, 2));
+        let json = serde_json::to_value(tally).unwrap();
+        assert_eq!(json["removed_unmeasured"], 2);
     }
 
     /// An environment is proven created by a preparation only when its

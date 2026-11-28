@@ -12493,7 +12493,11 @@ mod tests {
                 member.join("dep"),
             )
             .unwrap();
-            std::fs::write(member.join(".bin/tsc"), "#!/bin/sh\n").unwrap();
+            std::fs::write(
+                member.join(".bin/tsc"),
+                "#!/bin/sh\nexport NODE_PATH=\"/r/node_modules/.pnpm/dep@1/node_modules\"\n",
+            )
+            .unwrap();
             // A member holding a file of its own: not a proved member.
             std::fs::create_dir_all(worktree.join("apps/b/node_modules")).unwrap();
             std::fs::write(worktree.join("apps/b/node_modules/cache.js"), "x\n").unwrap();
@@ -12628,6 +12632,105 @@ mod tests {
             Some(&2),
             "{report:#?}"
         );
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// A member kept as `witness_missing` under the earlier rules is looked
+    /// at again once the rules version moved, even though the session is
+    /// recorded as handled and the root `node_modules` is gone by then.
+    #[test]
+    fn a_rules_bump_reexamines_members_kept_under_the_old_rule() {
+        let (_owner, _storage, mut broker) = fixture();
+        exclude_node_modules(&broker);
+        crate::session_holder::set_process_use_snapshot_for_tests(Some(
+            crate::reclaim::OpenFileSnapshot::Complete(Vec::new()),
+        ));
+        let open = broker.start_worktree("rules bump", None).unwrap();
+        let worktree = PathBuf::from(&open.worktree_path);
+        std::fs::create_dir_all(worktree.join(".aethyme")).unwrap();
+        std::fs::write(
+            worktree.join(".aethyme/prepare.toml"),
+            "schema_version = 1\n\n[[steps]]\nname = \"js\"\ncommand = [\"sh\", \"-c\", \"true\"]\n\
+             inputs = [\"lock.file\"]\noutputs = [\"node_modules/\"]\ncache = \"repository_shared\"\n\
+             required_for_hooks = false\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(worktree.join("node_modules/.pnpm/dep@1/node_modules/dep"))
+            .unwrap();
+        std::fs::write(
+            worktree.join("node_modules/.modules.yaml"),
+            "layoutVersion: 5\n",
+        )
+        .unwrap();
+        let member = worktree.join("apps/a/node_modules");
+        std::fs::create_dir_all(member.join(".bin")).unwrap();
+        std::os::unix::fs::symlink(
+            "../../../node_modules/.pnpm/dep@1/node_modules/dep",
+            member.join("dep"),
+        )
+        .unwrap();
+        std::fs::write(
+            member.join(".bin/tsx"),
+            "#!/bin/sh\nexport NODE_PATH=\"/r/node_modules/.pnpm/dep@1/node_modules\"\n",
+        )
+        .unwrap();
+        // Something the proof does not allow keeps the member.
+        std::fs::create_dir_all(member.join(".unknown")).unwrap();
+        let activity = crate::clock::epoch_ms() - 5 * 3_600_000;
+        let age = |broker: &mut crate::Broker| {
+            broker
+                .store()
+                .connection()
+                .execute(
+                    "UPDATE sessions SET last_activity_at = ?1 WHERE id = ?2",
+                    rusqlite::params![activity, open.id],
+                )
+                .unwrap();
+            crate::worktree_status_activity::age_tree_for_test(
+                &worktree,
+                std::time::SystemTime::now() - Duration::from_secs(10 * 3_600),
+            );
+            let admin = PathBuf::from(git(&worktree, &["rev-parse", "--absolute-git-dir"]).trim());
+            for name in ["index", "HEAD", "logs/HEAD"] {
+                std::fs::File::options()
+                    .write(true)
+                    .open(admin.join(name))
+                    .unwrap()
+                    .set_modified(std::time::SystemTime::now() - Duration::from_secs(10 * 3_600))
+                    .unwrap();
+            }
+        };
+        let pass = |broker: &mut crate::Broker| {
+            let far = Instant::now() + Duration::from_secs(600);
+            let mut run = broker
+                .begin_checkout_retirement_run(far)
+                .unwrap()
+                .expect("open paths resolve");
+            broker.strip_idle_open_checkouts(&mut run, far, 100)
+        };
+        age(&mut broker);
+        let report = pass(&mut broker);
+        assert!(!worktree.join("node_modules").exists(), "{report:#?}");
+        assert!(member.join("dep").symlink_metadata().is_ok(), "{report:#?}");
+
+        // The member now fits the rules, but the session is handled.
+        std::fs::remove_dir(member.join(".unknown")).unwrap();
+        age(&mut broker);
+        let report = pass(&mut broker);
+        assert!(member.join("dep").symlink_metadata().is_ok(), "{report:#?}");
+
+        // The rules version moved: the session is examined once more.
+        broker
+            .update_meta_json(
+                super::super::strip_idle::IDLE_STRIP_RULES_KEY,
+                |rules: &mut u32| {
+                    *rules = 3;
+                },
+            )
+            .unwrap();
+        age(&mut broker);
+        let report = pass(&mut broker);
+        assert!(!member.exists(), "{report:#?}");
         crate::session_holder::set_process_use_snapshot_for_tests(None);
     }
 
