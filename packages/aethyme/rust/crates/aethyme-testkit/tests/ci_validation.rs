@@ -2065,3 +2065,20 @@ fn the_contract_check_cancels_superseded_runs_per_pull_request() {
         "a workflow-level group would let a skipped title edit cancel a real run"
     );
 }
+
+/// `rust-toolchain.toml` pins the toolchain, so a job that installs `stable`
+/// makes its first cargo step download the pinned one (15-19 s per job on
+/// 2026-11-28). Every oss-ci job that runs cargo installs the pin up front.
+#[test]
+fn oss_ci_installs_the_pinned_toolchain_not_stable() {
+    let oss = workflow("oss-ci.yml");
+    let setups = oss
+        .matches("run: rustup toolchain install --profile minimal --no-self-update")
+        .count();
+    assert_eq!(setups, 6, "six cargo jobs install the pinned toolchain");
+    assert_eq!(
+        oss.matches("toolchain: stable").count(),
+        1,
+        "only the cargo-free parity job may install stable"
+    );
+}
