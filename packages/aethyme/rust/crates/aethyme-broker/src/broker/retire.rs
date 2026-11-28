@@ -9142,7 +9142,10 @@ mod tests {
 
         publish_tip("[cleanup]\nvenv_markers = [\".env-check.json\"]\n");
         assert_eq!(
-            std::fs::read_to_string(root.join(".aethyme/config.toml")).unwrap(),
+            aethyme_config::read_config_toml(&root.join(".aethyme"), "config")
+                .unwrap()
+                .unwrap()
+                .1,
             local
         );
         let after = strip_pass(&broker);
