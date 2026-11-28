@@ -4,6 +4,27 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.193] - 2026-11-28
+
+### Changed
+
+- The idle strip honours `[cleanup] venv_markers` declared on the default branch, not only in the main checkout's working tree. On the busiest repository, 0.8.192 refused 92 of 134 refused sessions in its first 8 passes as `unexpected_content`, all for one regenerable file its environment check writes into `backend/.venv` (587 worktrees). The repository had declared that file on its default branch ten days earlier, but its main checkout was 11,419 commits behind with local edits, so the declaration was invisible. The effective markers are now the union of the working-tree declaration and the one at `origin/HEAD`, both through the same validation (exact, safe file names; credential names rejected; regular files only). The tip can only add markers. It is read once per worker run under a 5 s Git deadline; a failed read contributes nothing (#2091).
+- Sessions kept as `unexpected_content` are judged again when the effective marker set gains a name. Before, both the idle strip and the retired-checkout strip remembered them as done for good. The set is recorded only after a usable tip read, and a smaller set never resets anything, so a Git timeout does not re-examine every session (#2091).
+
+### Added
+
+- Span `checkout_strip_venv_markers_tip_read`; counters `checkout_strip_venv_markers_from_integration`, `checkout_strip_venv_markers_tip_read_failed`, `checkout_idle_strip_memo_markers_changed`, `checkout_strip_memo_markers_changed`; meta keys `checkout_strip.idle_done_venv_markers` and `checkout_strip.done_venv_markers`. Documented in `cross-process-consumers.md` (#2091).
+
+### Build and release
+
+- OSS CI's cargo jobs restore the pinned Rust toolchain from a cache keyed on `rust-toolchain.toml`, through the composite action `.github/actions/setup-rust-toolchain`, and install it only on a miss or when rustfmt or clippy is absent. The toolchain step went from 7–11 s to 2–4 s per job on a hit across the 7 cargo jobs; a miss costs the same as before plus a 1–4 s save (#2090).
+- Measured from 0.8.192 on the busiest repository (first 31 minutes against 136 minutes of 0.8.191): sessions stripped per minute 0.48 → 3.1, sessions examined per pass 8.4 → 17, status-look fallbacks 146 → 1, `activity_unknown` 132 → 1, `witness_missing` 276 → 0, member `node_modules` removed 62 → 288.
+
+### Upgrade notes
+
+- Expect a burst of venv removals on repositories whose default branch declares `venv_markers` that their main checkout lacks (#2091).
+- Other `[cleanup]` keys are still read from the main checkout when it has local edits; only `venv_markers` takes the default branch into account (#2091).
+
 ## [0.8.192] - 2026-11-28
 
 ### Changed
