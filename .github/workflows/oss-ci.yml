@@ -148,18 +148,25 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: packages/aethyme/rust
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # The dev-profile dependency cache the test jobs share. This job
+          # proves behaviour with no interpreter, not release performance, so it
+          # installs the dev profile and reuses that cache instead of building
+          # the workspace crates optimized (about 330 s of the 403 s install).
+          shared-key: rust-tests
+          save-if: false
 
       # One shared, cached target directory for the three installs: by default
       # each `cargo install` builds the shared dependencies again in its own
-      # temporary directory.
+      # temporary directory. `--debug` installs the dev profile; no debug info,
+      # as in the test archive build, so the restored cache stays valid.
       - name: Install the router and its sibling binaries
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/packages/aethyme/rust/target
+          CARGO_PROFILE_DEV_DEBUG: "0"
         run: |
-          cargo install --path packages/aethyme/rust/crates/aethyme-cli --locked
-          cargo install --path packages/aethyme/rust/crates/aethyme-engine --locked
-          cargo install --path packages/aethyme/rust/crates/aethyme-graph-indexer --locked
+          cargo install --debug --path packages/aethyme/rust/crates/aethyme-cli --locked
+          cargo install --debug --path packages/aethyme/rust/crates/aethyme-engine --locked
+          cargo install --debug --path packages/aethyme/rust/crates/aethyme-graph-indexer --locked
 
       - name: Exercise the product surface with no interpreter reachable
         run: |
