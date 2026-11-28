@@ -35,6 +35,32 @@ struct Accumulated {
 }
 
 impl Accumulated {
+    /// See [`add_keyed`]; under the caller's lock, in this recorder.
+    fn add_keyed(&mut self, name: &'static str, key: &str, elapsed: Duration) {
+        let millis = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        let object = self
+            .attachments
+            .entry(name)
+            .or_insert_with(|| serde_json::Value::Object(Default::default()));
+        if let serde_json::Value::Object(keys) = object {
+            let entry = keys
+                .entry(key.to_string())
+                .or_insert_with(|| serde_json::json!({"count": 0, "total_ms": 0, "max_ms": 0}));
+            let read = |entry: &serde_json::Value, field: &str| {
+                entry
+                    .get(field)
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0)
+            };
+            let updated = serde_json::json!({
+                "count": read(entry, "count").saturating_add(1),
+                "total_ms": read(entry, "total_ms").saturating_add(millis),
+                "max_ms": read(entry, "max_ms").max(millis),
+            });
+            *entry = updated;
+        }
+    }
+
     fn add(&mut self, name: &'static str, start: Instant, end: Instant) {
         let entry = self.totals.entry(name).or_default();
         entry.micros = entry
@@ -114,6 +140,25 @@ pub(crate) struct Span {
 impl Drop for Span {
     fn drop(&mut self) {
         let ended = Instant::now();
+        // Registered as open: close it and add its time under one lock, in
+        // the recorder it was opened in.
+        if let Some((recorder, id)) = self.open.take() {
+            if let Ok(mut accumulated) = recorder.0.lock() {
+                accumulated.open.remove(&id);
+                accumulated.add(self.name, self.started, ended);
+                // The same recorder and lock as `subprocess_git`, so the
+                // breakdown and the total cannot diverge.
+                if let Some(key) = self.git_subcommand {
+                    accumulated.add_keyed(
+                        "git_child_by_subcommand",
+                        key,
+                        ended.saturating_duration_since(self.started),
+                    );
+                }
+            }
+            return;
+        }
+        record(self.name, self.started, ended);
         if let Some(key) = self.git_subcommand {
             add_keyed(
                 "git_child_by_subcommand",
@@ -121,16 +166,6 @@ impl Drop for Span {
                 ended.saturating_duration_since(self.started),
             );
         }
-        // Registered as open: close it and add its time under one lock, in
-        // the recorder it was opened in.
-        if let Some((recorder, id)) = self.open.take() {
-            if let Ok(mut accumulated) = recorder.0.lock() {
-                accumulated.open.remove(&id);
-                accumulated.add(self.name, self.started, ended);
-            }
-            return;
-        }
-        record(self.name, self.started, ended);
     }
 }
 
@@ -211,28 +246,7 @@ pub(crate) fn add_keyed(name: &'static str, key: &str, elapsed: Duration) {
         if let Some(recorder) = active.borrow().as_ref()
             && let Ok(mut accumulated) = recorder.0.lock()
         {
-            let millis = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-            let object = accumulated
-                .attachments
-                .entry(name)
-                .or_insert_with(|| serde_json::Value::Object(Default::default()));
-            if let serde_json::Value::Object(keys) = object {
-                let entry = keys
-                    .entry(key.to_string())
-                    .or_insert_with(|| serde_json::json!({"count": 0, "total_ms": 0, "max_ms": 0}));
-                let read = |entry: &serde_json::Value, field: &str| {
-                    entry
-                        .get(field)
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(0)
-                };
-                let updated = serde_json::json!({
-                    "count": read(entry, "count").saturating_add(1),
-                    "total_ms": read(entry, "total_ms").saturating_add(millis),
-                    "max_ms": read(entry, "max_ms").max(millis),
-                });
-                *entry = updated;
-            }
+            accumulated.add_keyed(name, key, elapsed);
         }
     });
 }

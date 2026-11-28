@@ -4988,98 +4988,13 @@ fn in_progress_or_stash_reason(
     Ok(None)
 }
 
-/// What changes when a stash is pushed or dropped: the presence, size,
-/// modification time and identity of the stash ref and its reflog.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct StashSignature(Vec<Option<(u64, std::time::SystemTime, u64)>>);
-
-/// The stash listing memoised across one process's checks, keyed by the
-/// main checkout and validated against its [`StashSignature`].
-static STASH_LISTING_MEMO: std::sync::Mutex<Vec<(PathBuf, StashSignature, String)>> =
-    std::sync::Mutex::new(Vec::new());
-
-#[cfg(not(unix))]
-fn stash_signature(_main_root: &Path) -> Option<StashSignature> {
-    None
-}
-
-#[cfg(unix)]
-fn stash_signature(main_root: &Path) -> Option<StashSignature> {
-    use std::os::unix::fs::MetadataExt;
-    let git_dir = checkout_git_dir_checked(main_root).ok()??;
-    // A linked checkout keeps its stash in the common directory; only the
-    // primary checkout is memoised.
-    if git_dir.join("commondir").exists() {
-        return None;
-    }
-    let now = std::time::SystemTime::now();
-    let mut parts = Vec::new();
-    for relative in ["refs/stash", "logs/refs/stash"] {
-        match std::fs::metadata(git_dir.join(relative)) {
-            Ok(metadata) => {
-                let modified = metadata.modified().ok()?;
-                // A change inside the clock's resolution could keep the
-                // same signature: do not trust a file written moments ago.
-                if now.duration_since(modified).ok()? < Duration::from_secs(2) {
-                    return None;
-                }
-                parts.push(Some((metadata.len(), modified, metadata.ino())));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => parts.push(None),
-            Err(_) => return None,
-        }
-    }
-    // Packed refs can hold the stash ref too.
-    match std::fs::metadata(git_dir.join("packed-refs")) {
-        Ok(metadata) => {
-            parts.push(Some((
-                metadata.len(),
-                metadata.modified().ok()?,
-                metadata.ino(),
-            )));
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => parts.push(None),
-        Err(_) => return None,
-    }
-    Some(StashSignature(parts))
-}
-
-/// The stash subjects (`git stash list --format=%gs`) of `main_root`. One
-/// Git child answers every check of a pass while the stash ref and its
-/// reflog are unchanged; a signature that cannot be taken, or that moved
-/// while the listing ran, answers from a fresh child and memoises nothing.
-fn stash_subjects(main_root: &Path) -> Result<String, String> {
-    let before = stash_signature(main_root);
-    if let Some(signature) = &before
-        && let Ok(memo) = STASH_LISTING_MEMO.lock()
-        && let Some((_, _, listing)) = memo
-            .iter()
-            .find(|(root, seen, _)| root == main_root && seen == signature)
-    {
-        crate::phase_telemetry::add("stash_listing_memo_hit", Duration::ZERO);
-        return Ok(listing.clone());
-    }
-    let listing = git(main_root, &["stash", "list", "--format=%gs"])?;
-    if let Some(signature) = before
-        && stash_signature(main_root).as_ref() == Some(&signature)
-        && let Ok(mut memo) = STASH_LISTING_MEMO.lock()
-    {
-        memo.retain(|(root, _, _)| root != main_root);
-        if memo.len() >= 8 {
-            memo.remove(0);
-        }
-        memo.push((main_root.to_path_buf(), signature, listing.clone()));
-    }
-    Ok(listing)
-}
-
 /// A stash made on `branch` (one `git stash list` in `main_root`), as the
 /// keep reason proof 3 gives for it.
 pub(crate) fn stash_made_on_branch(
     main_root: &Path,
     branch: &str,
 ) -> Result<Option<String>, String> {
-    let stashes = stash_subjects(main_root)?;
+    let stashes = git(main_root, &["stash", "list", "--format=%gs"])?;
     let made_here = [format!("WIP on {branch}:"), format!("On {branch}:")];
     Ok(stashes
         .lines()
@@ -11453,8 +11368,7 @@ mod tests {
 
     /// The in-progress and stash proof answers as `git rev-parse
     /// --absolute-git-dir` plus `git stash list` did, in a primary
-    /// checkout and in a linked worktree, and a stash made or dropped after
-    /// an answer was memoised is seen.
+    /// checkout and in a linked worktree, and keeps on an unresolvable `.git`.
     #[cfg(unix)]
     #[test]
     fn in_progress_and_stash_proof_matches_the_git_child_answers() {
@@ -11534,17 +11448,7 @@ mod tests {
         age(&main.join(".git/refs/stash"));
         age(&main.join(".git/logs/refs/stash"));
         check("one stash");
-        let recorder = crate::phase_telemetry::Recorder::default();
-        {
-            let _installed = crate::phase_telemetry::install(recorder.clone());
-            check("one stash, memoised");
-        }
-        let counts = recorder.totals().1;
-        assert!(counts.contains_key("stash_listing_memo_hit"), "{counts:?}");
-        assert!(
-            counts.contains_key("proof_git_dir_read_directly"),
-            "{counts:?}"
-        );
+        check("one stash again");
         std::fs::write(main.join("file"), "three\n").unwrap();
         git(&main, &["checkout", "-q", "-b", "other"]);
         git(&main, &["stash", "push", "-q"]);
@@ -11571,12 +11475,43 @@ mod tests {
         );
         std::fs::remove_file(git_dir.join("MERGE_HEAD")).unwrap();
 
+        // The direct read is counted.
+        let recorder = crate::phase_telemetry::Recorder::default();
+        {
+            let _installed = crate::phase_telemetry::install(recorder.clone());
+            super::in_progress_or_stash_reason(&linked, None, &main).unwrap();
+        }
+        assert!(
+            recorder
+                .totals()
+                .1
+                .contains_key("proof_git_dir_read_directly")
+        );
+
         // An unresolvable checkout keeps (an error), as a failed rev-parse did.
         let missing = temporary.path().join("missing");
         std::fs::create_dir_all(&missing).unwrap();
-        assert!(super::in_progress_or_stash_reason(&missing, None, &main).is_err());
+        assert!(
+            super::in_progress_or_stash_reason(&missing, None, &main).is_err(),
+            "missing .git keeps"
+        );
         std::fs::write(missing.join(".git"), "garbage\n").unwrap();
-        assert!(super::in_progress_or_stash_reason(&missing, None, &main).is_err());
+        assert!(
+            super::in_progress_or_stash_reason(&missing, None, &main).is_err(),
+            "malformed .git keeps"
+        );
+        std::fs::write(missing.join(".git"), "gitdir: ../no-such-gitdir\n").unwrap();
+        assert!(
+            super::in_progress_or_stash_reason(&missing, None, &main).is_err(),
+            "dangling relative gitdir keeps"
+        );
+        std::fs::remove_file(missing.join(".git")).unwrap();
+        std::os::unix::fs::symlink(temporary.path().join("no-such-dir"), missing.join(".git"))
+            .unwrap();
+        assert!(
+            super::in_progress_or_stash_reason(&missing, None, &main).is_err(),
+            "dangling symlinked .git keeps"
+        );
     }
 
     /// A proof-3 listing stops at the thread's Git deadline instead of
