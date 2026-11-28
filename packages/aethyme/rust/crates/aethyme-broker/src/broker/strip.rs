@@ -696,7 +696,7 @@ fn prove_on_disk(
         Err("witness_missing")
             if candidate.kind == StripKind::NodeModules
                 && candidate.relative.contains('/')
-                && pnpm_member_node_modules(&path, &worktree.join("node_modules/.bin")) =>
+                && pnpm_member_node_modules(&path) =>
         {
             crate::phase_telemetry::add("checkout_strip_witness_pnpm_member", Duration::ZERO);
             Ok(())
@@ -708,22 +708,42 @@ fn prove_on_disk(
 /// Bytes a `.bin` shim may hold, at most.
 const PNPM_BIN_SHIM_MAX_BYTES: u64 = 64 * 1024;
 
+/// Tool-cache directories a pnpm member's `node_modules` may hold at its top
+/// level besides links: regenerable, never source.
+const PNPM_MEMBER_TOOL_CACHES: [&str; 3] = [".vite", ".vite-temp", ".cache"];
+
+/// Whether `content` (a `.bin` file's bytes) is a package-manager shim that
+/// pnpm generated: a POSIX or PowerShell shim starts with `#!`, a Windows
+/// `.cmd` shim with `@ECHO off` or `@SETLOCAL`; each names the pnpm store
+/// (`node_modules/.pnpm/`, or `node_modules\.pnpm\` in a `.cmd`).
+fn is_pnpm_shim(name: &str, content: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(content);
+    let starts = |prefix: &str| text.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix));
+    let signed = if name.ends_with(".cmd") {
+        starts("@ECHO off") || starts("@SETLOCAL")
+    } else {
+        starts("#!")
+    };
+    signed && (text.contains("node_modules/.pnpm/") || text.contains("node_modules\\.pnpm\\"))
+}
+
 /// Whether `path` is a pnpm workspace member's `node_modules` and nothing
 /// else (fail closed, top level and one level down only, bounded):
 ///
-/// - every entry is a symbolic link, a `.bin` directory, or an `@scope`
-///   directory;
-/// - `.bin` holds only symbolic links, or regular files that start with
-///   `#!` (pnpm's shell shims), are at most 64 KiB and whose name is also
-///   in the checkout's top-level `node_modules/.bin` (`top_bin`), where pnpm
-///   writes the same shims;
+/// - every entry is a symbolic link, a `.bin` directory, an `@scope`
+///   directory, or a tool cache directory (`.vite`, `.vite-temp`,
+///   `.cache`; not entered);
+/// - `.bin` holds only symbolic links, or regular files that are pnpm's
+///   generated shims: at most 64 KiB, starting `#!` (`@ECHO off` for a
+///   `.cmd`) and naming `node_modules/.pnpm/`. The shim's own signature
+///   proves it; the checkout's top-level `node_modules/.bin` is not
+///   consulted, so a member stays provable after the root was stripped;
 /// - an `@scope` directory holds only symbolic links;
 /// - at least one link points into a pnpm store (`node_modules/.pnpm/`).
 ///
 /// Links are never followed; renaming the directory moves the links, not
-/// what they point at. Anything else, a cache directory such as `.vite`
-/// included, keeps it as `witness_missing`.
-pub(crate) fn pnpm_member_node_modules(path: &Path, top_bin: &Path) -> bool {
+/// what they point at. Anything else keeps it as `witness_missing`.
+pub(crate) fn pnpm_member_node_modules(path: &Path) -> bool {
     let read = |directory: &Path| -> Option<Vec<std::fs::DirEntry>> {
         let mut entries = Vec::new();
         for entry in std::fs::read_dir(directory).ok()? {
@@ -746,6 +766,8 @@ pub(crate) fn pnpm_member_node_modules(path: &Path, top_bin: &Path) -> bool {
     let Some(entries) = read(path) else {
         return false;
     };
+    let mut shim_signature = false;
+    let mut tool_cache = false;
     for entry in &entries {
         let Ok(file_type) = entry.file_type() else {
             return false;
@@ -765,21 +787,20 @@ pub(crate) fn pnpm_member_node_modules(path: &Path, top_bin: &Path) -> bool {
                 if shim_type.is_symlink() {
                     continue;
                 }
+                let shim_name = shim.file_name();
                 let is_shim = shim_type.is_file()
-                    && std::fs::symlink_metadata(top_bin.join(shim.file_name())).is_ok()
                     && shim
                         .metadata()
                         .is_ok_and(|metadata| metadata.len() <= PNPM_BIN_SHIM_MAX_BYTES)
-                    && std::fs::File::open(shim.path())
-                        .and_then(|mut file| {
-                            let mut start = [0_u8; 2];
-                            std::io::Read::read_exact(&mut file, &mut start).map(|()| start)
-                        })
-                        .is_ok_and(|start| &start == b"#!");
+                    && std::fs::read(shim.path())
+                        .is_ok_and(|content| is_pnpm_shim(&shim_name.to_string_lossy(), &content));
                 if !is_shim {
                     return false;
                 }
+                shim_signature = true;
             }
+        } else if file_type.is_dir() && PNPM_MEMBER_TOOL_CACHES.contains(&&*name) {
+            tool_cache = true;
         } else if file_type.is_dir() && name.starts_with('@') && name.len() > 1 {
             let Some(links) = read(&entry.path()) else {
                 return false;
@@ -792,6 +813,14 @@ pub(crate) fn pnpm_member_node_modules(path: &Path, top_bin: &Path) -> bool {
             }
         } else {
             return false;
+        }
+    }
+    if store_link {
+        if shim_signature {
+            crate::phase_telemetry::add("strip_member_proved_by_shim_signature", Duration::ZERO);
+        }
+        if tool_cache {
+            crate::phase_telemetry::add("strip_member_tool_cache_allowed", Duration::ZERO);
         }
     }
     store_link
@@ -2858,14 +2887,11 @@ mod tests {
         assert_eq!(StripKind::for_name("dist"), None);
     }
 
-    /// A pnpm workspace member's `node_modules` (links into the top-level
-    /// store, `.bin` shims, `@scope` directories of links) passes as that
-    /// tool's output; the checkout's own top-level one never does without
-    /// its marker, and anything else inside keeps it.
-    #[test]
-    fn a_pnpm_workspace_members_node_modules_has_a_narrow_witness() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+    const PNPM_SHIM: &str = "#!/bin/sh\nexport NODE_PATH=\"/r/node_modules/.pnpm/tsx@4/node_modules/tsx/node_modules\"\nexec node \"$@\"\n";
+
+    /// A member `node_modules` with a store link, a scope of links and a
+    /// pnpm shim that no root `.bin` holds.
+    fn pnpm_member_fixture(root: &Path) -> std::path::PathBuf {
         let member = root.join("packages/ui/node_modules");
         std::fs::create_dir_all(member.join(".bin")).unwrap();
         std::fs::create_dir_all(member.join("@types")).unwrap();
@@ -2875,23 +2901,30 @@ mod tests {
         )
         .unwrap();
         std::os::unix::fs::symlink("../../ui-kit", member.join("@types/ui-kit")).unwrap();
-        std::fs::write(member.join(".bin/tsc"), "#!/bin/sh\nexec node tsc \"$@\"\n").unwrap();
-        // pnpm writes the same shims into the top-level `.bin`.
-        let top_bin = root.join("node_modules/.bin");
-        std::fs::create_dir_all(&top_bin).unwrap();
-        std::fs::write(top_bin.join("tsc"), "#!/bin/sh\n").unwrap();
+        std::fs::write(member.join(".bin/tsx"), PNPM_SHIM).unwrap();
+        member
+    }
+
+    /// A pnpm workspace member's `node_modules` passes as that tool's
+    /// output by its shims' signature, with no root `.bin` at all (the root
+    /// may already be stripped); the checkout's own top-level one never
+    /// does without its marker.
+    #[test]
+    fn a_pnpm_workspace_members_node_modules_is_proved_by_shim_signature() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let member = pnpm_member_fixture(&root);
         let candidate = |relative: &str| StripCandidate {
             relative: relative.into(),
             kind: StripKind::NodeModules,
         };
-        assert!(pnpm_member_node_modules(&member, &top_bin));
+        assert!(!root.join("node_modules").exists());
+        assert!(pnpm_member_node_modules(&member));
         assert_eq!(
             prove_on_disk(&root, &candidate("packages/ui/node_modules"), &[]),
             Ok(())
         );
 
-        // The checkout's top-level `node_modules` with the same content is
-        // not a member: it needs its own marker.
         let top = root.join("node_modules");
         std::fs::create_dir_all(&top).unwrap();
         std::os::unix::fs::symlink(".pnpm/react@19.2.8/node_modules/react", top.join("react"))
@@ -2905,26 +2938,58 @@ mod tests {
         let plain = root.join("tools/x/node_modules");
         std::fs::create_dir_all(&plain).unwrap();
         std::os::unix::fs::symlink("../../../elsewhere", plain.join("dep")).unwrap();
-        assert!(!pnpm_member_node_modules(&plain, &top_bin));
+        assert!(!pnpm_member_node_modules(&plain));
+    }
 
-        // A cache directory, a regular file, a file in a scope or a `.bin`
-        // entry that is not a shim keeps the member.
-        std::fs::create_dir_all(member.join(".vite")).unwrap();
-        assert!(!pnpm_member_node_modules(&member, &top_bin));
-        std::fs::remove_dir_all(member.join(".vite")).unwrap();
+    /// A regular `.bin` file is a shim only with the `#!` start, the pnpm
+    /// store named inside and at most 64 KiB.
+    #[test]
+    fn a_bin_file_that_is_not_a_pnpm_shim_keeps_the_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let member = pnpm_member_fixture(&dir.path().canonicalize().unwrap());
+        let bin = member.join(".bin");
+        std::fs::write(bin.join("own"), "#!/bin/sh\necho mine\n").unwrap();
+        assert!(!pnpm_member_node_modules(&member), "no .pnpm reference");
+        std::fs::write(bin.join("own"), "node_modules/.pnpm/x\n").unwrap();
+        assert!(!pnpm_member_node_modules(&member), "no #! start");
+        let padding = "#".repeat(PNPM_BIN_SHIM_MAX_BYTES as usize);
+        std::fs::write(bin.join("own"), format!("{PNPM_SHIM}{padding}")).unwrap();
+        assert!(!pnpm_member_node_modules(&member), "over 64 KiB");
+        std::fs::write(bin.join("own"), "@ECHO off\r\n").unwrap();
+        assert!(!pnpm_member_node_modules(&member), "unsigned file");
+        std::fs::remove_file(bin.join("own")).unwrap();
+        assert!(pnpm_member_node_modules(&member));
+        // The Windows shim of the same tool passes.
+        std::fs::write(
+            bin.join("tsx.cmd"),
+            "@ECHO off\r\nSET NODE_PATH=C:\\r\\node_modules\\.pnpm\\tsx@4\\node_modules\r\n",
+        )
+        .unwrap();
+        assert!(pnpm_member_node_modules(&member));
+    }
+
+    /// Tool caches are allowed at the top level of a member; any other
+    /// directory or file is not.
+    #[test]
+    fn a_member_may_hold_tool_caches_and_nothing_else_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let member = pnpm_member_fixture(&dir.path().canonicalize().unwrap());
+        for cache in [".vite", ".vite-temp", ".cache"] {
+            std::fs::create_dir_all(member.join(cache)).unwrap();
+            assert!(pnpm_member_node_modules(&member), "{cache}");
+        }
+        std::fs::create_dir_all(member.join(".other")).unwrap();
+        assert!(!pnpm_member_node_modules(&member));
+        std::fs::remove_dir_all(member.join(".other")).unwrap();
+        std::fs::write(member.join(".vite-file"), "x\n").unwrap();
+        assert!(!pnpm_member_node_modules(&member));
+        std::fs::remove_file(member.join(".vite-file")).unwrap();
         std::fs::write(member.join("notes.txt"), "mine\n").unwrap();
-        assert!(!pnpm_member_node_modules(&member, &top_bin));
+        assert!(!pnpm_member_node_modules(&member));
         std::fs::remove_file(member.join("notes.txt")).unwrap();
         std::fs::write(member.join("@types/own.d.ts"), "x\n").unwrap();
-        assert!(!pnpm_member_node_modules(&member, &top_bin));
+        assert!(!pnpm_member_node_modules(&member));
         std::fs::remove_file(member.join("@types/own.d.ts")).unwrap();
-        // A shim the top-level `.bin` does not also hold keeps it.
-        std::fs::write(member.join(".bin/own-tool"), "#!/bin/sh\n").unwrap();
-        assert!(!pnpm_member_node_modules(&member, &top_bin));
-        std::fs::remove_file(member.join(".bin/own-tool")).unwrap();
-        std::fs::write(member.join(".bin/data"), "not a shim\n").unwrap();
-        assert!(!pnpm_member_node_modules(&member, &top_bin));
-        std::fs::remove_file(member.join(".bin/data")).unwrap();
-        assert!(pnpm_member_node_modules(&member, &top_bin));
+        assert!(pnpm_member_node_modules(&member));
     }
 }

@@ -12493,7 +12493,11 @@ mod tests {
                 member.join("dep"),
             )
             .unwrap();
-            std::fs::write(member.join(".bin/tsc"), "#!/bin/sh\n").unwrap();
+            std::fs::write(
+                member.join(".bin/tsc"),
+                "#!/bin/sh\nexport NODE_PATH=\"/r/node_modules/.pnpm/dep@1/node_modules\"\n",
+            )
+            .unwrap();
             // A member holding a file of its own: not a proved member.
             std::fs::create_dir_all(worktree.join("apps/b/node_modules")).unwrap();
             std::fs::write(worktree.join("apps/b/node_modules/cache.js"), "x\n").unwrap();
