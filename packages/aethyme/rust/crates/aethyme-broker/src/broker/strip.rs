@@ -718,7 +718,10 @@ const PNPM_MEMBER_TOOL_CACHES: [&str; 3] = [".vite", ".vite-temp", ".cache"];
 /// (`node_modules/.pnpm/`, or `node_modules\.pnpm\` in a `.cmd`).
 fn is_pnpm_shim(name: &str, content: &[u8]) -> bool {
     let text = String::from_utf8_lossy(content);
-    let starts = |prefix: &str| text.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix));
+    let starts = |prefix: &str| {
+        text.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    };
     let signed = if name.ends_with(".cmd") {
         starts("@ECHO off") || starts("@SETLOCAL")
     } else {
