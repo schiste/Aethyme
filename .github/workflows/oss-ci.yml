@@ -135,10 +135,10 @@ jobs:
         with:
           persist-credentials: false
 
+      # Installs the toolchain rust-toolchain.toml pins, with its components, so
+      # no later cargo step downloads it again.
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-        with:
-          toolchain: stable
+        run: rustup toolchain install --profile minimal --no-self-update
 
       - name: Check formatting before Rust work
         working-directory: packages/aethyme/rust
@@ -292,9 +292,7 @@ jobs:
           fetch-depth: 0
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-        with:
-          toolchain: stable
+        run: rustup toolchain install --profile minimal --no-self-update
 
       - name: Check formatting before Rust work
         run: cargo fmt --all -- --check
@@ -588,9 +586,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-        with:
-          toolchain: stable
+        run: rustup toolchain install --profile minimal --no-self-update
 
       - name: Check formatting before Rust work
         run: cargo fmt --all -- --check
@@ -655,9 +651,7 @@ jobs:
 
       - name: Set up Rust
         if: steps.scope.outputs.run == 'true'
-        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-        with:
-          toolchain: stable
+        run: rustup toolchain install --profile minimal --no-self-update
 
       # Restores the cache `warm-rust-cache` saves from main; this job never
       # saves, so it cannot evict it.
@@ -750,9 +744,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-        with:
-          toolchain: stable
+        run: rustup toolchain install --profile minimal --no-self-update
 
       - name: Check formatting before Rust work
         run: cargo fmt --all -- --check
@@ -793,10 +785,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
+        run: rustup toolchain install --profile minimal --no-self-update
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
