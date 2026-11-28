@@ -2077,9 +2077,22 @@ fn the_contract_check_cancels_superseded_runs_per_pull_request() {
 fn oss_ci_installs_the_pinned_toolchain_not_stable() {
     let oss = workflow("oss-ci.yml");
     let setups = oss
-        .matches("run: rustup toolchain install --profile minimal --no-self-update")
+        .matches("uses: ./.github/actions/setup-rust-toolchain")
         .count();
-    assert_eq!(setups, 6, "six cargo jobs install the pinned toolchain");
+    assert_eq!(setups, 7, "seven cargo jobs install the pinned toolchain");
+    assert!(
+        !oss.contains("run: rustup toolchain install"),
+        "installs go through the cached composite action"
+    );
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(5)
+        .unwrap();
+    let action =
+        std::fs::read_to_string(root.join(".github/actions/setup-rust-toolchain/action.yml"))
+            .expect("setup-rust-toolchain action");
+    assert!(action.contains("hashFiles('rust-toolchain.toml')"));
+    assert!(action.contains("rustup toolchain install --profile minimal --no-self-update"));
     assert_eq!(
         oss.matches("toolchain: stable").count(),
         1,
