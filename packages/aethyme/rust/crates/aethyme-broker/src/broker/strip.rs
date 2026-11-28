@@ -1489,7 +1489,7 @@ impl Broker {
         let mut lap_complete = true;
         let done: BTreeMap<i64, i64> = self.meta_json(CHECKOUT_STRIP_DONE_KEY);
         let backoff: BTreeMap<i64, StripBackoff> = self.meta_json(CHECKOUT_STRIP_BACKOFF_KEY);
-        let venv_markers = crate::auto_cleanup::venv_markers(self.main_root());
+        let venv_markers = crate::auto_cleanup::effective_venv_markers(self.main_root());
         let mut newly_done = BTreeMap::new();
         let absent: BTreeMap<i64, i64> = self.meta_json(CHECKOUT_STRIP_ABSENT_KEY);
         let mut newly_absent = BTreeMap::new();
@@ -1794,7 +1794,7 @@ impl Broker {
         };
         let mut report = CheckoutStripReport::default();
         let mut holders = crate::session_holder::RecordedHolderProcessTable::default();
-        let venv_markers = crate::auto_cleanup::venv_markers(self.main_root());
+        let venv_markers = crate::auto_cleanup::effective_venv_markers(self.main_root());
         match self.strip_one_checkout(
             &session,
             &mut run,
@@ -2315,7 +2315,7 @@ impl Broker {
         while days.len() > STRIP_DAYS_KEPT {
             days.pop_first();
         }
-        let declared = crate::auto_cleanup::venv_markers(self.main_root());
+        let declared = crate::auto_cleanup::effective_venv_markers(self.main_root());
         let mut venv_unexpected = previous.venv_unexpected.clone();
         for name in &strip.venv_unexpected {
             venv_unexpected.insert(name.clone(), now_ms);

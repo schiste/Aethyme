@@ -3958,7 +3958,7 @@ mod remote_heads;
 mod retire;
 mod retire_operation;
 mod scratch;
-mod strip;
+pub(crate) mod strip;
 mod strip_idle;
 mod tombstone;
 pub(crate) use leases::{

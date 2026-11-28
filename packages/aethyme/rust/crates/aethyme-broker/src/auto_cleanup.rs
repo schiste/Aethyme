@@ -780,6 +780,54 @@ pub(crate) fn venv_markers(main_root: &Path) -> Vec<String> {
     .unwrap_or_default()
 }
 
+/// The most the integration-tip blob read may take; past it the marker
+/// list falls back to the working copy's.
+const TIP_VENV_MARKERS_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// [`VENV_MARKERS_CONFIG_KEY`] as declared on the default branch's tip
+/// (`origin/HEAD` as last fetched, never fetched here), read as a Git blob.
+/// The primary checkout trails that tip by design, so a marker merged there
+/// is invisible to [`venv_markers`] until the checkout catches up. A missing
+/// ref, blob, parse error, invalid value or Git failure declares nothing.
+fn tip_venv_markers(main_root: &Path) -> Vec<String> {
+    let _span = crate::phase_telemetry::span("checkout_strip_venv_markers_tip_read");
+    crate::git::with_git_deadline(TIP_VENV_MARKERS_BUDGET, || {
+        let repo = crate::GitRepo::at_known_root(main_root);
+        let (_, commit) = repo.origin_head_default_checked().ok().flatten()?;
+        let text = repo
+            .config_at_resolved_commit_checked(&commit, "config")
+            .ok()
+            .flatten()?;
+        let toml_text = text.toml_text().ok()?;
+        let root: toml::Value = toml::from_str(&toml_text).ok()?;
+        parse_venv_markers(
+            root.get("cleanup")
+                .and_then(|cleanup| cleanup.get(VENV_MARKERS_CONFIG_KEY)),
+        )
+        .ok()
+    })
+    .unwrap_or_default()
+}
+
+/// The markers a strip pass honours: [`venv_markers`] (the primary
+/// checkout's config) united with those declared on the default branch's
+/// tip ([`tip_venv_markers`]). Call it once per pass and share the list;
+/// the blob is read here, not per candidate. Counts the markers only the
+/// tip declared as `checkout_strip_venv_markers_from_integration`.
+pub(crate) fn effective_venv_markers(main_root: &Path) -> Vec<String> {
+    let mut markers = venv_markers(main_root);
+    for name in tip_venv_markers(main_root) {
+        if !markers.contains(&name) {
+            crate::phase_telemetry::add(
+                "checkout_strip_venv_markers_from_integration",
+                std::time::Duration::ZERO,
+            );
+            markers.push(name);
+        }
+    }
+    markers
+}
+
 /// Every key `[cleanup]` may hold, whichever reader consumes it: the one
 /// list both [`AutoCleanupPolicy`]'s parser (which refuses any other key)
 /// and `certify`'s known-key table use.

@@ -960,7 +960,7 @@ impl Broker {
         } else {
             self.meta_json(IDLE_STRIP_DONE_KEY)
         };
-        let venv_markers = crate::auto_cleanup::venv_markers(self.main_root());
+        let venv_markers = crate::auto_cleanup::effective_venv_markers(self.main_root());
         let idle_hours = idle_after_ms / 3_600_000;
         let max_age_ms = artifact_max_age_ms(self.storage_context().host_state_dir.as_deref());
         let handled_max_age: BTreeMap<i64, i64> = if max_age_ms.is_some() && !memo_outdated {
