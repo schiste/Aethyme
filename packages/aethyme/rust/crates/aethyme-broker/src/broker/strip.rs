@@ -68,10 +68,11 @@ const STRIP_PROOF_UNDER_CLAIM_BUDGET: Duration = Duration::from_secs(5);
 /// does not list the same checkout again. A session closed again later (it
 /// was reused) is looked at again.
 pub(crate) const CHECKOUT_STRIP_DONE_KEY: &str = "checkout_strip.done";
-/// Meta key: the effective `venv_markers` ([`crate::auto_cleanup::venv_markers_fingerprint`])
-/// the memo in [`CHECKOUT_STRIP_DONE_KEY`] was written under. A different
-/// set sets the memo aside, so a checkout kept as `unexpected_content`
-/// under the old declarations is judged again.
+/// Meta key: the effective `venv_markers` (JSON: sorted names) the memo in
+/// [`CHECKOUT_STRIP_DONE_KEY`] was written under. A marker the set gained
+/// since sets the memo aside, so a checkout kept as `unexpected_content`
+/// under the old declarations is judged again; a lost one (a failed tip
+/// read) does not, and the set is never recorded after a failed tip read.
 pub(crate) const CHECKOUT_STRIP_MARKERS_KEY: &str = "checkout_strip.done_venv_markers";
 /// Meta key: sessions whose checkout folder was proven absent (ENOENT, its
 /// pool directory listable), with the close time seen (JSON: session id to
@@ -1492,9 +1493,12 @@ impl Broker {
         let listing_deadline = (Instant::now() + POOL_LISTING_BUDGET).min(deadline);
         let mut next_cursor = cursor;
         let mut lap_complete = true;
-        let venv_markers = crate::auto_cleanup::effective_venv_markers(self.main_root());
-        let fingerprint = crate::auto_cleanup::venv_markers_fingerprint(&venv_markers);
-        let markers_changed = self.meta_json::<String>(CHECKOUT_STRIP_MARKERS_KEY) != fingerprint;
+        let effective = crate::auto_cleanup::effective_venv_markers_checked(self.main_root());
+        let venv_markers = effective.names;
+        let markers_changed = crate::auto_cleanup::venv_markers_gained(
+            &self.meta_json::<Vec<String>>(CHECKOUT_STRIP_MARKERS_KEY),
+            &venv_markers,
+        );
         let done: BTreeMap<i64, i64> = if markers_changed {
             crate::phase_telemetry::add("checkout_strip_memo_markers_changed", Duration::ZERO);
             BTreeMap::new()
@@ -1667,12 +1671,16 @@ impl Broker {
                     },
                 ),
             );
-            if markers_changed {
+            // Never after a failed tip read: the set is then incomplete.
+            if markers_changed && effective.tip_read {
                 crate::warn_unrecorded(
                     "record the venv markers the strip memo was written under",
-                    self.update_meta_json(CHECKOUT_STRIP_MARKERS_KEY, |stored: &mut String| {
-                        stored.clone_from(&fingerprint);
-                    }),
+                    self.update_meta_json(
+                        CHECKOUT_STRIP_MARKERS_KEY,
+                        |stored: &mut Vec<String>| {
+                            *stored = crate::auto_cleanup::venv_markers_record(&venv_markers);
+                        },
+                    ),
                 );
             }
         }

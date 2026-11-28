@@ -9151,6 +9151,95 @@ mod tests {
         assert!(worktree.join("backend").is_dir());
     }
 
+    /// The strip memo records the marker set it was written under. A failed
+    /// tip read or a removed declaration only shrinks the set and leaves
+    /// the memo alone (and is never recorded); a gained marker sends
+    /// remembered checkouts back to be judged.
+    #[test]
+    fn the_strip_memo_resets_only_when_a_marker_is_gained() {
+        let (_owner, _storage, mut broker) = fixture();
+        let root = broker.main_root().to_path_buf();
+        let base = git(&root, &["rev-parse", "HEAD"]).trim().to_string();
+        let local = "[cleanup]\nstrict = false\n";
+        let publish_tip = |config: &str| {
+            std::fs::write(root.join(".aethyme/config.toml"), config).unwrap();
+            git(&root, &["add", "-f", ".aethyme/config.toml"]);
+            git(&root, &["commit", "-qm", "tip"]);
+            git(&root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+            git(&root, &["reset", "-q", "--hard", &base]);
+            std::fs::write(root.join(".aethyme/config.toml"), local).unwrap();
+        };
+        let tip_with = |name: &str| format!("[cleanup]\nvenv_markers = [\"{name}\"]\n");
+        let info = root.join(".git/info");
+        std::fs::create_dir_all(&info).unwrap();
+        std::fs::write(info.join("exclude"), ".venv/\n").unwrap();
+        let (_session, worktree) = closed(&mut broker, "memo markers", |_| {});
+        let venv = worktree.join("backend/.venv");
+        std::fs::create_dir_all(venv.join("lib")).unwrap();
+        std::fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        std::fs::write(venv.join(".env-check.json"), "{}\n").unwrap();
+        let recorded = |broker: &crate::Broker| {
+            broker.meta_json::<Vec<String>>(super::super::strip::CHECKOUT_STRIP_MARKERS_KEY)
+        };
+
+        publish_tip(&tip_with(".env-check.json"));
+        let first = strip_pass(&broker);
+        assert_eq!(first.directories_stripped, 1, "{first:#?}");
+        assert_eq!(recorded(&broker), [".env-check.json"]);
+
+        // A failed tip read (origin/HEAD pointing outside origin/ is a Git
+        // error): the set shrinks, the memo is kept and not rewritten.
+        git(
+            &root,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/heads/main",
+            ],
+        );
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let failed = {
+            let _installed = crate::phase_telemetry::install(recorder.clone());
+            strip_pass(&broker)
+        };
+        assert_eq!(failed.skipped_remembered, 1, "{failed:#?}");
+        assert_eq!(recorded(&broker), [".env-check.json"]);
+        assert_eq!(
+            recorder
+                .totals()
+                .1
+                .get("checkout_strip_venv_markers_tip_read_failed"),
+            Some(&1)
+        );
+
+        // A marker gained locally while the tip is unreadable is judged
+        // again, but the incomplete set is not recorded.
+        std::fs::write(root.join(".aethyme/config.toml"), tip_with(".local-marker")).unwrap();
+        let local_gain = strip_pass(&broker);
+        assert_eq!(local_gain.skipped_remembered, 0, "{local_gain:#?}");
+        assert_eq!(recorded(&broker), [".env-check.json"]);
+
+        // The declaration removed on a readable tip: still kept, not stored.
+        git(
+            &root,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        );
+        publish_tip(local);
+        let removed = strip_pass(&broker);
+        assert_eq!(removed.skipped_remembered, 1, "{removed:#?}");
+        assert_eq!(recorded(&broker), [".env-check.json"]);
+
+        // A marker gained: the checkout is judged again and the set stored.
+        publish_tip(&tip_with(".other-marker"));
+        let gained = strip_pass(&broker);
+        assert_eq!(gained.skipped_remembered, 0, "{gained:#?}");
+        assert_eq!(recorded(&broker), [".other-marker"]);
+    }
+
     /// A checkout kept only for a transient reason (here every Git probe
     /// fails) is backed off: the next pass skips it without counting it
     /// toward the cap, so a newer checkout is still stripped; once the

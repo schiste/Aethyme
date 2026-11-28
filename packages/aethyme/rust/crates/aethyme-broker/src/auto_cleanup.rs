@@ -789,24 +789,40 @@ const TIP_VENV_MARKERS_BUDGET: std::time::Duration = std::time::Duration::from_s
 /// The primary checkout trails that tip by design, so a marker merged there
 /// is invisible to [`venv_markers`] until the checkout catches up. A missing
 /// ref, blob, parse error, invalid value or Git failure declares nothing.
-fn tip_venv_markers(main_root: &Path) -> Vec<String> {
+fn tip_venv_markers(main_root: &Path) -> Result<Vec<String>, ()> {
     let _span = crate::phase_telemetry::span("checkout_strip_venv_markers_tip_read");
     crate::git::with_git_deadline(TIP_VENV_MARKERS_BUDGET, || {
         let repo = crate::GitRepo::at_known_root(main_root);
-        let (_, commit) = repo.origin_head_default_checked().ok().flatten()?;
-        let text = repo
-            .config_at_resolved_commit_checked(&commit, "config")
-            .ok()
-            .flatten()?;
-        let toml_text = text.toml_text().ok()?;
-        let root: toml::Value = toml::from_str(&toml_text).ok()?;
-        parse_venv_markers(
+        // `Err` is only a Git failure or timeout: the tip could not be read,
+        // which is not the same as the tip declaring nothing.
+        let Some((_, commit)) = repo.origin_head_default_checked().map_err(|_| ())? else {
+            return Ok(Vec::new());
+        };
+        let text = match repo.config_at_resolved_commit_checked(&commit, "config") {
+            Ok(Some(text)) => text,
+            Ok(None) | Err(crate::GitError::Config(_)) => return Ok(Vec::new()),
+            Err(_) => return Err(()),
+        };
+        let Ok(toml_text) = text.toml_text() else {
+            return Ok(Vec::new());
+        };
+        let Ok(root) = toml::from_str::<toml::Value>(&toml_text) else {
+            return Ok(Vec::new());
+        };
+        Ok(parse_venv_markers(
             root.get("cleanup")
                 .and_then(|cleanup| cleanup.get(VENV_MARKERS_CONFIG_KEY)),
         )
-        .ok()
+        .unwrap_or_default())
     })
-    .unwrap_or_default()
+}
+
+/// The markers a strip pass honours and whether the tip could be read.
+pub(crate) struct EffectiveVenvMarkers {
+    pub(crate) names: Vec<String>,
+    /// The tip was read (or held no usable declaration); `false` after a Git
+    /// failure or timeout, when `names` may be missing tip markers.
+    pub(crate) tip_read: bool,
 }
 
 /// The markers a strip pass honours: [`venv_markers`] (the primary
@@ -819,33 +835,53 @@ fn tip_venv_markers(main_root: &Path) -> Vec<String> {
 /// thread through the run's `[cleanup]` source, read on the first caller's
 /// thread so its Git deadline applies); outside a run each call reads it
 /// once. Counts the distinct markers only the tip declared as
-/// `checkout_strip_venv_markers_from_integration`, once per run (once per
-/// command outside a run).
-pub(crate) fn effective_venv_markers(main_root: &Path) -> Vec<String> {
-    let mut markers = venv_markers(main_root);
+/// `checkout_strip_venv_markers_from_integration`, and a failed read as
+/// `checkout_strip_venv_markers_tip_read_failed`, each once per run (once
+/// per command outside a run).
+pub(crate) fn effective_venv_markers_checked(main_root: &Path) -> EffectiveVenvMarkers {
+    let mut names = venv_markers(main_root);
     let (tip, first) =
         crate::cleanup_config::tip_venv_markers_once(main_root, || tip_venv_markers(main_root));
-    for name in tip {
-        if !markers.contains(&name) {
+    let tip_read = tip.is_ok();
+    if !tip_read && first {
+        crate::phase_telemetry::add(
+            "checkout_strip_venv_markers_tip_read_failed",
+            std::time::Duration::ZERO,
+        );
+    }
+    for name in tip.unwrap_or_default() {
+        if !names.contains(&name) {
             if first {
                 crate::phase_telemetry::add(
                     "checkout_strip_venv_markers_from_integration",
                     std::time::Duration::ZERO,
                 );
             }
-            markers.push(name);
+            names.push(name);
         }
     }
-    markers
+    EffectiveVenvMarkers { names, tip_read }
 }
 
-/// A stable text for a marker set, order-insensitive: what a strip memo
-/// records to know it was written under the same declarations.
-pub(crate) fn venv_markers_fingerprint(markers: &[String]) -> String {
+/// [`effective_venv_markers_checked`]'s names.
+pub(crate) fn effective_venv_markers(main_root: &Path) -> Vec<String> {
+    effective_venv_markers_checked(main_root).names
+}
+
+/// Whether `markers` holds a name `stored` (the set a strip memo was written
+/// under) lacks. Only a gained marker makes the strip keep less, so only it
+/// sends remembered sessions back to be judged; a lost one (a failed tip
+/// read, a removed declaration) only makes the strip keep more.
+pub(crate) fn venv_markers_gained(stored: &[String], markers: &[String]) -> bool {
+    markers.iter().any(|name| !stored.contains(name))
+}
+
+/// The sorted names a strip memo records.
+pub(crate) fn venv_markers_record(markers: &[String]) -> Vec<String> {
     let mut names = markers.to_vec();
     names.sort();
     names.dedup();
-    names.join("\n")
+    names
 }
 
 /// Every key `[cleanup]` may hold, whichever reader consumes it: the one

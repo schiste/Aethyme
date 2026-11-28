@@ -92,10 +92,11 @@ pub(crate) const IDLE_STRIP_RULES_KEY: &str = "checkout_strip.idle_done_rules";
 /// `.bin` needed) and holding tool caches, so sessions that kept a member as
 /// `witness_missing` are examined again.
 pub(crate) const IDLE_STRIP_RULES: u32 = 4;
-/// Meta key: the effective `venv_markers`
-/// ([`crate::auto_cleanup::venv_markers_fingerprint`]) the idle memo and the
-/// refusal backoff were written under. A different set sets both aside, so
-/// a session refused or kept as `unexpected_content` is judged again.
+/// Meta key: the effective `venv_markers` (JSON: sorted names) the idle memo
+/// and the refusal backoff were written under. A marker the set gained since
+/// sets both aside, so a session refused or kept as `unexpected_content` is
+/// judged again; a lost one (a failed tip read) does not, and the set is
+/// never recorded after a failed tip read.
 pub(crate) const IDLE_STRIP_MARKERS_KEY: &str = "checkout_strip.idle_done_venv_markers";
 /// Meta key: open sessions the idle strip handled once idle for the artifact
 /// max age (JSON: session id to the `last_activity_at` it saw).
@@ -958,9 +959,12 @@ impl Broker {
         // A memo written under older coverage rules is set aside: every
         // idle session is examined once more under the current ones.
         let rules: u32 = self.meta_json(IDLE_STRIP_RULES_KEY);
-        let venv_markers = crate::auto_cleanup::effective_venv_markers(self.main_root());
-        let fingerprint = crate::auto_cleanup::venv_markers_fingerprint(&venv_markers);
-        let markers_changed = self.meta_json::<String>(IDLE_STRIP_MARKERS_KEY) != fingerprint;
+        let effective = crate::auto_cleanup::effective_venv_markers_checked(self.main_root());
+        let venv_markers = effective.names;
+        let markers_changed = crate::auto_cleanup::venv_markers_gained(
+            &self.meta_json::<Vec<String>>(IDLE_STRIP_MARKERS_KEY),
+            &venv_markers,
+        );
         if markers_changed {
             crate::phase_telemetry::add("checkout_idle_strip_memo_markers_changed", Duration::ZERO);
         }
@@ -1201,12 +1205,15 @@ impl Broker {
                     );
                 }
             }
-            crate::warn_unrecorded(
-                "record the venv markers the idle strip memo was written under",
-                self.update_meta_json(IDLE_STRIP_MARKERS_KEY, |stored: &mut String| {
-                    stored.clone_from(&fingerprint);
-                }),
-            );
+            // Never after a failed tip read: the set is then incomplete.
+            if effective.tip_read {
+                crate::warn_unrecorded(
+                    "record the venv markers the idle strip memo was written under",
+                    self.update_meta_json(IDLE_STRIP_MARKERS_KEY, |stored: &mut Vec<String>| {
+                        *stored = crate::auto_cleanup::venv_markers_record(&venv_markers);
+                    }),
+                );
+            }
             // Refusals recorded under the old declarations no longer
             // hold; this pass's own stay.
             crate::warn_unrecorded(
