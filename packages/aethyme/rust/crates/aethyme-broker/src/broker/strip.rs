@@ -68,6 +68,12 @@ const STRIP_PROOF_UNDER_CLAIM_BUDGET: Duration = Duration::from_secs(5);
 /// does not list the same checkout again. A session closed again later (it
 /// was reused) is looked at again.
 pub(crate) const CHECKOUT_STRIP_DONE_KEY: &str = "checkout_strip.done";
+/// Meta key: the effective `venv_markers` (JSON: sorted names) the memo in
+/// [`CHECKOUT_STRIP_DONE_KEY`] was written under. A marker the set gained
+/// since sets the memo aside, so a checkout kept as `unexpected_content`
+/// under the old declarations is judged again; a lost one (a failed tip
+/// read) does not, and the set is never recorded after a failed tip read.
+pub(crate) const CHECKOUT_STRIP_MARKERS_KEY: &str = "checkout_strip.done_venv_markers";
 /// Meta key: sessions whose checkout folder was proven absent (ENOENT, its
 /// pool directory listable), with the close time seen (JSON: session id to
 /// `closed_at`); dropped when the folder shows up again in its pool's
@@ -1487,9 +1493,19 @@ impl Broker {
         let listing_deadline = (Instant::now() + POOL_LISTING_BUDGET).min(deadline);
         let mut next_cursor = cursor;
         let mut lap_complete = true;
-        let done: BTreeMap<i64, i64> = self.meta_json(CHECKOUT_STRIP_DONE_KEY);
+        let effective = crate::auto_cleanup::effective_venv_markers_checked(self.main_root());
+        let venv_markers = effective.names;
+        let markers_changed = crate::auto_cleanup::venv_markers_gained(
+            &self.meta_json::<Vec<String>>(CHECKOUT_STRIP_MARKERS_KEY),
+            &venv_markers,
+        );
+        let done: BTreeMap<i64, i64> = if markers_changed {
+            crate::phase_telemetry::add("checkout_strip_memo_markers_changed", Duration::ZERO);
+            BTreeMap::new()
+        } else {
+            self.meta_json(CHECKOUT_STRIP_DONE_KEY)
+        };
         let backoff: BTreeMap<i64, StripBackoff> = self.meta_json(CHECKOUT_STRIP_BACKOFF_KEY);
-        let venv_markers = crate::auto_cleanup::venv_markers(self.main_root());
         let mut newly_done = BTreeMap::new();
         let absent: BTreeMap<i64, i64> = self.meta_json(CHECKOUT_STRIP_ABSENT_KEY);
         let mut newly_absent = BTreeMap::new();
@@ -1645,6 +1661,9 @@ impl Broker {
                 self.update_meta_json(
                     CHECKOUT_STRIP_DONE_KEY,
                     |stored: &mut BTreeMap<i64, i64>| {
+                        if markers_changed {
+                            stored.clear();
+                        }
                         stored.extend(newly_done.iter().map(|(id, at)| (*id, *at)));
                         while stored.len() > STRIP_DONE_MAX {
                             stored.pop_first();
@@ -1652,6 +1671,18 @@ impl Broker {
                     },
                 ),
             );
+            // Never after a failed tip read: the set is then incomplete.
+            if markers_changed && effective.tip_read {
+                crate::warn_unrecorded(
+                    "record the venv markers the strip memo was written under",
+                    self.update_meta_json(
+                        CHECKOUT_STRIP_MARKERS_KEY,
+                        |stored: &mut Vec<String>| {
+                            *stored = crate::auto_cleanup::venv_markers_record(&venv_markers);
+                        },
+                    ),
+                );
+            }
         }
         if !newly_absent.is_empty() || !absent_seen_again.is_empty() {
             crate::warn_unrecorded(
@@ -1794,7 +1825,7 @@ impl Broker {
         };
         let mut report = CheckoutStripReport::default();
         let mut holders = crate::session_holder::RecordedHolderProcessTable::default();
-        let venv_markers = crate::auto_cleanup::venv_markers(self.main_root());
+        let venv_markers = crate::auto_cleanup::effective_venv_markers(self.main_root());
         match self.strip_one_checkout(
             &session,
             &mut run,
@@ -2315,7 +2346,7 @@ impl Broker {
         while days.len() > STRIP_DAYS_KEPT {
             days.pop_first();
         }
-        let declared = crate::auto_cleanup::venv_markers(self.main_root());
+        let declared = crate::auto_cleanup::effective_venv_markers(self.main_root());
         let mut venv_unexpected = previous.venv_unexpected.clone();
         for name in &strip.venv_unexpected {
             venv_unexpected.insert(name.clone(), now_ms);

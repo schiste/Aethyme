@@ -3959,6 +3959,8 @@ mod retire;
 mod retire_operation;
 mod scratch;
 mod strip;
+#[cfg(test)]
+pub(crate) use strip::venv_unexpected_names;
 mod strip_idle;
 mod tombstone;
 pub(crate) use leases::{
