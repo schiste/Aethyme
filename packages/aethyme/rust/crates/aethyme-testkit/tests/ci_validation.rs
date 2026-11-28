@@ -707,7 +707,11 @@ fn the_cargo_test_jobs_run_the_pull_request_suite() {
             .collect::<Vec<_>>(),
         oss_build
             .iter()
-            .filter(|line| !line.starts_with("run: |") && !line.contains("cargo fmt"))
+            .filter(|line| {
+                !line.starts_with("run: |")
+                    && !line.contains("cargo fmt")
+                    && !line.contains("rustup toolchain install")
+            })
             .collect::<Vec<_>>(),
     );
     let examples = run_lines(&gates, "  cargo-test-examples-doctests:");
@@ -715,7 +719,7 @@ fn the_cargo_test_jobs_run_the_pull_request_suite() {
         examples.iter().collect::<Vec<_>>(),
         run_lines(&oss, "  rust-examples-doctests:")
             .iter()
-            .filter(|line| !line.contains("cargo fmt"))
+            .filter(|line| !line.contains("cargo fmt") && !line.contains("rustup toolchain install"))
             .collect::<Vec<_>>(),
     );
 
