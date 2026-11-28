@@ -128,6 +128,7 @@ const BACKOFF_REFUSALS: &[&str] = &[
     "operations_unknown",
     "gates_unknown",
     "activity_unknown",
+    "activity_unknown_status_timeout",
     "checkout_missing",
     "discovery_failed",
     "recent_file_activity",
@@ -167,6 +168,10 @@ pub(crate) const PROCESS_USE_FRESH_FOR: Duration = Duration::from_secs(5);
 /// [`recent_file_activity`]'s answer when the changed-file probe could not
 /// complete (timeout, failure, or its cap reached without evidence).
 pub(crate) const ACTIVITY_UNKNOWN: &str = "activity_unknown";
+/// [`ACTIVITY_UNKNOWN`] where the status call itself ran out of its (long)
+/// budget and the walk could not finish either: the checkout is slow, not the
+/// probe briefly unlucky, so it backs off as long as a lasting refusal.
+pub(crate) const ACTIVITY_UNKNOWN_STATUS_TIMEOUT: &str = "activity_unknown_status_timeout";
 /// The fingerprint of the note left after an idle strip.
 pub(crate) const IDLE_STRIP_NOTE_FINGERPRINT: &str = "idle-regenerable-strip";
 
@@ -383,6 +388,9 @@ fn idle_refused_counter(code: &str) -> &'static str {
         "start_reserved" => "checkout_idle_strip_refused_start_reserved",
         "recent_file_activity" => "checkout_idle_strip_refused_recent_file_activity",
         "activity_unknown" => "checkout_idle_strip_refused_activity_unknown",
+        "activity_unknown_status_timeout" => {
+            "checkout_idle_strip_refused_activity_unknown_status_timeout"
+        }
         "checkout_busy" => "checkout_idle_strip_refused_checkout_busy",
         "checkout_marker_live" => "checkout_idle_strip_refused_checkout_marker_live",
         "checkout_lock_unknown" => "checkout_idle_strip_refused_checkout_lock_unknown",
@@ -696,7 +704,12 @@ fn changed_file_activity(
     // The changed files' own times (and their parents'). A probe that could
     // not complete falls back to the walk below; a walk that cannot finish
     // keeps the session: nothing is stripped on evidence that was not read.
-    match crate::worktree_status_activity::recent_status_activity(worktree, since) {
+    let status_budget = crate::worktree_status_activity::idle_strip_status_budget(
+        deadline.saturating_duration_since(Instant::now()),
+    );
+    let verdict =
+        crate::worktree_status_activity::recent_status_activity(worktree, since, status_budget);
+    match verdict.activity {
         Some(true) => Some("changed_file"),
         Some(false) => None,
         // `git status` could not finish (a large checkout on a slow
@@ -713,41 +726,85 @@ fn changed_file_activity(
                 super::strip::StripKind::for_name(name)
                     .is_some_and(|kind| kind.witness(path, &[]).is_ok())
             },
-            &|path: &Path, name: &str| {
-                super::strip::StripKind::for_name(name).is_some()
-                    && git_ignores_directory(worktree, path)
+            &crate::worktree_status_activity::DependencyRoots {
+                candidate: &|_: &Path, name: &str| {
+                    super::strip::StripKind::for_name(name).is_some()
+                },
+                ignored: &|paths: &[PathBuf]| git_ignored_directories(worktree, paths),
             },
         ) {
             Some(true) => Some("changed_file_walk"),
             Some(false) => None,
+            None if verdict.timed_out => Some(ACTIVITY_UNKNOWN_STATUS_TIMEOUT),
             None => Some(ACTIVITY_UNKNOWN),
         },
     }
 }
 
-/// Whether the checkout's own ignore rules hide the directory `path`
-/// (`git check-ignore --no-index`: the rules only, so no index is read or
-/// written). A failed or slow check says no, so the walk looks inside.
-fn git_ignores_directory(worktree: &Path, path: &Path) -> bool {
+/// For each directory of `paths`, whether the checkout's own ignore rules
+/// hide it: one `git check-ignore --no-index --stdin -z` for all of them (the
+/// rules only, so no index is read or written; NUL-separated, so a name with
+/// a space, a newline or non-ASCII bytes is exact). A failed or slow check,
+/// or a path outside the checkout, says no, so the walk looks inside.
+fn git_ignored_directories(worktree: &Path, paths: &[PathBuf]) -> Vec<bool> {
+    use std::io::{Seek as _, Write as _};
+    use std::os::unix::ffi::OsStrExt as _;
     let _span = crate::phase_telemetry::span("worktree_ignore_check");
-    let Ok(relative) = path.strip_prefix(worktree) else {
-        return false;
+    let mut answers = vec![false; paths.len()];
+    let relatives: Vec<Option<&Path>> = paths
+        .iter()
+        .map(|path| path.strip_prefix(worktree).ok())
+        .collect();
+    let mut input = Vec::new();
+    for relative in relatives.iter().flatten() {
+        input.extend_from_slice(relative.as_os_str().as_bytes());
+        input.push(0);
+    }
+    if input.is_empty() {
+        return answers;
+    }
+    crate::phase_telemetry::add_keyed("worktree_ignore_check_batch", "idle_strip", Duration::ZERO);
+    let Ok(mut file) = tempfile::tempfile() else {
+        return answers;
     };
+    if file.write_all(&input).and_then(|()| file.rewind()).is_err() {
+        return answers;
+    }
     let mut command = crate::git::git_command();
     command
         .args([
             "--no-optional-locks",
             "check-ignore",
-            "-q",
             "--no-index",
-            "--",
+            "--stdin",
+            "-z",
         ])
-        .arg(relative)
         .current_dir(worktree);
-    matches!(
-        crate::bounded_output::output_limited(&mut command, Duration::from_secs(2), 4096),
-        Ok(crate::bounded_output::LimitedOutput::Completed(output)) if output.status.success()
-    )
+    crate::git::prepare_git_child_io(&mut command);
+    let Ok(crate::bounded_output::LimitedOutput::Completed(output)) =
+        crate::bounded_output::output_with_input_limited(
+            &mut command,
+            file,
+            Duration::from_secs(5),
+            4 * 1024 * 1024,
+        )
+    else {
+        return answers;
+    };
+    // Exit 0: some path is ignored; 1: none is; anything else is an error.
+    if !matches!(output.status.code(), Some(0 | 1)) {
+        return answers;
+    }
+    let ignored: std::collections::BTreeSet<&[u8]> = output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|field| !field.is_empty())
+        .collect();
+    for (answer, relative) in answers.iter_mut().zip(&relatives) {
+        *answer =
+            relative.is_some_and(|relative| ignored.contains(relative.as_os_str().as_bytes()));
+    }
+    answers
 }
 
 /// What the open sessions' checkouts hold in regenerable directories, as far
@@ -1235,6 +1292,9 @@ impl Broker {
         if evidence == Some(ACTIVITY_UNKNOWN) {
             return Refused("activity_unknown");
         }
+        if evidence == Some(ACTIVITY_UNKNOWN_STATUS_TIMEOUT) {
+            return Refused("activity_unknown_status_timeout");
+        }
         if let Some(evidence) = evidence {
             return self.keep_for_activity(
                 report,
@@ -1707,9 +1767,53 @@ mod tests {
         assert!(!within(now + 31 * 60_000));
     }
 
-    /// The walk's dependency-root test asks the checkout's own ignore rules.
+    /// A refusal because the status call itself ran out of its long budget
+    /// (and the walk could not finish) backs off for the two hours of a
+    /// lasting refusal, not the half hour of a briefly unlucky probe. Measured
+    /// on a busy volume: 46 of 67 status looks timed out at 2 s while the same
+    /// call takes 0.06 to 0.2 s unthrottled, so a look that still times out at
+    /// 8 s is a slow checkout, and retrying it every half hour spends 13 s
+    /// (8 s status plus the 5 s walk) on it again each time.
     #[test]
-    fn git_ignores_directory_follows_the_checkouts_ignore_rules() {
+    fn a_status_timeout_backs_off_for_two_hours() {
+        assert_eq!(
+            refusal_backoff_ms(ACTIVITY_UNKNOWN_STATUS_TIMEOUT),
+            IDLE_STRIP_REFUSAL_BACKOFF_MS
+        );
+        assert!(BACKOFF_REFUSALS.contains(&ACTIVITY_UNKNOWN_STATUS_TIMEOUT));
+        assert!(
+            refusal_backoff_ms(ACTIVITY_UNKNOWN)
+                < refusal_backoff_ms(ACTIVITY_UNKNOWN_STATUS_TIMEOUT)
+        );
+        let now = 10_000_000_000_i64;
+        let stored = stored_refusal_time(ACTIVITY_UNKNOWN_STATUS_TIMEOUT, now);
+        assert!(now + 119 * 60_000 - stored < IDLE_STRIP_REFUSAL_BACKOFF_MS);
+        assert!(now + 121 * 60_000 - stored >= IDLE_STRIP_REFUSAL_BACKOFF_MS);
+    }
+
+    /// The idle strip's status look gets up to 8 s, leaving the walk's 5 s of
+    /// the 15 s checkout budget; the shared probe keeps its 2 s. Mutation
+    /// caught: using the shared budget for the strip.
+    #[test]
+    fn the_idle_strip_status_look_has_its_own_budget() {
+        use crate::worktree_status_activity::{STATUS_ACTIVITY_BUDGET, idle_strip_status_budget};
+        let secs = Duration::from_secs;
+        assert_eq!(STATUS_ACTIVITY_BUDGET, secs(2));
+        assert_eq!(
+            idle_strip_status_budget(IDLE_STRIP_CHECKOUT_BUDGET),
+            secs(8)
+        );
+        assert_eq!(idle_strip_status_budget(secs(11)), secs(6));
+        // Little time left: the shared budget, or what is left of the time.
+        assert_eq!(idle_strip_status_budget(secs(6)), secs(2));
+        assert_eq!(idle_strip_status_budget(secs(1)), secs(1));
+        assert_eq!(idle_strip_status_budget(Duration::ZERO), Duration::ZERO);
+    }
+
+    /// A status call that ran out of time, followed by a walk that cannot
+    /// finish, is the status-timeout refusal; a status that failed is not.
+    #[test]
+    fn a_timed_out_status_and_an_unfinished_walk_is_the_status_timeout_refusal() {
         let dir = tempfile::tempdir().unwrap();
         let worktree = dir.path();
         let git = |args: &[&str]| {
@@ -1721,21 +1825,72 @@ mod tests {
             assert!(status.success(), "{args:?}");
         };
         git(&["init", "-q"]);
-        std::fs::write(worktree.join(".gitignore"), "node_modules/\n").unwrap();
-        std::fs::create_dir_all(worktree.join("apps/web/node_modules")).unwrap();
-        std::fs::create_dir_all(worktree.join("src/target")).unwrap();
-        assert!(git_ignores_directory(
-            worktree,
-            &worktree.join("apps/web/node_modules")
-        ));
-        assert!(!git_ignores_directory(
-            worktree,
-            &worktree.join("src/target")
-        ));
-        assert!(!git_ignores_directory(
-            worktree,
-            &worktree.parent().unwrap().join("elsewhere")
-        ));
+        let since = std::time::SystemTime::now();
+        crate::worktree_status_activity::remember_timeout(worktree);
+        assert_eq!(
+            changed_file_activity(worktree, since, Instant::now()),
+            Some(ACTIVITY_UNKNOWN_STATUS_TIMEOUT)
+        );
+    }
+
+    /// The batched ignore check answers as one `check-ignore` per directory
+    /// would: a directory the rules hide is true, a same-named one they do not
+    /// is false, names with spaces and non-ASCII characters are exact, and a
+    /// path outside the checkout is false.
+    #[test]
+    fn git_ignored_directories_matches_the_per_directory_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(worktree)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(
+            worktree.join(".gitignore"),
+            "node_modules/\n/apps/my app/target/\n/ünï/target/\n",
+        )
+        .unwrap();
+        let paths: Vec<PathBuf> = [
+            "apps/web/node_modules",
+            "src/target",
+            "apps/my app/target",
+            "ünï/target",
+            "apps/other app/target",
+            "src/node_modules",
+        ]
+        .iter()
+        .map(|relative| {
+            let path = worktree.join(relative);
+            std::fs::create_dir_all(&path).unwrap();
+            path
+        })
+        .chain([worktree.parent().unwrap().join("elsewhere")])
+        .collect();
+        let single = |path: &Path| {
+            let relative = path.strip_prefix(worktree).ok();
+            relative.is_some_and(|relative| {
+                std::process::Command::new("git")
+                    .args(["check-ignore", "-q", "--no-index", "--"])
+                    .arg(relative)
+                    .current_dir(worktree)
+                    .status()
+                    .unwrap()
+                    .success()
+            })
+        };
+        let expected: Vec<bool> = paths.iter().map(|path| single(path)).collect();
+        assert_eq!(
+            expected,
+            vec![true, false, true, true, false, true, false],
+            "the fixture's rules"
+        );
+        assert_eq!(git_ignored_directories(worktree, &paths), expected);
+        assert_eq!(git_ignored_directories(worktree, &[]), Vec::<bool>::new());
     }
 
     #[test]
@@ -1751,6 +1906,7 @@ mod tests {
             "start_reserved",
             "recent_file_activity",
             "activity_unknown",
+            "activity_unknown_status_timeout",
             "checkout_busy",
             "checkout_marker_live",
             "checkout_lock_unknown",
