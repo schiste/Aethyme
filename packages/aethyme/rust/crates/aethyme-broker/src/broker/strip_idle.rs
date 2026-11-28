@@ -88,7 +88,10 @@ pub(crate) const IDLE_STRIP_RULES_KEY: &str = "checkout_strip.idle_done_rules";
 /// 3: environment roots a recorded preparation created, and receipts of
 /// commands that never settled no longer keep a session idle for the
 /// artifact max age.
-pub(crate) const IDLE_STRIP_RULES: u32 = 3;
+/// 4: pnpm workspace members proved by their shims' signature (no root
+/// `.bin` needed) and holding tool caches, so sessions that kept a member as
+/// `witness_missing` are examined again.
+pub(crate) const IDLE_STRIP_RULES: u32 = 4;
 /// Meta key: open sessions the idle strip handled once idle for the artifact
 /// max age (JSON: session id to the `last_activity_at` it saw).
 pub(crate) const IDLE_STRIP_MAX_AGE_DONE_KEY: &str = "checkout_strip.idle_max_age_done";
@@ -1428,8 +1431,8 @@ impl Broker {
             );
         }
         let sizes = self.measure_covered(report, &worktree, &covered, deadline);
-        // Every covered candidate is proved before anything moves (the
-        // pnpm-member proof reads the top-level `node_modules/.bin`).
+        // Every covered candidate is proved before anything moves (a
+        // pnpm member by its own shims, not the top-level `.bin`).
         let prove_started = Instant::now();
         let mut verdicts =
             super::strip::prove_strippable_all(&worktree, &covered, deadline, venv_markers);

@@ -730,6 +730,27 @@ fn is_pnpm_shim(name: &str, content: &[u8]) -> bool {
     signed && (text.contains("node_modules/.pnpm/") || text.contains("node_modules\\.pnpm\\"))
 }
 
+/// The bytes of the regular file at `path`, never following a link and
+/// reading at most [`PNPM_BIN_SHIM_MAX_BYTES`]; `None` for a link, a
+/// non-regular file, an unreadable one or one over the limit.
+fn read_shim_bounded(path: &Path) -> Option<Vec<u8>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
+    let file = options.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut content = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(file, PNPM_BIN_SHIM_MAX_BYTES + 1),
+        &mut content,
+    )
+    .ok()?;
+    (content.len() as u64 <= PNPM_BIN_SHIM_MAX_BYTES).then_some(content)
+}
+
 /// Whether `path` is a pnpm workspace member's `node_modules` and nothing
 /// else (fail closed, top level and one level down only, bounded):
 ///
@@ -795,8 +816,9 @@ pub(crate) fn pnpm_member_node_modules(path: &Path) -> bool {
                     && shim
                         .metadata()
                         .is_ok_and(|metadata| metadata.len() <= PNPM_BIN_SHIM_MAX_BYTES)
-                    && std::fs::read(shim.path())
-                        .is_ok_and(|content| is_pnpm_shim(&shim_name.to_string_lossy(), &content));
+                    && read_shim_bounded(&shim.path()).is_some_and(|content| {
+                        is_pnpm_shim(&shim_name.to_string_lossy(), &content)
+                    });
                 if !is_shim {
                     return false;
                 }
@@ -820,10 +842,13 @@ pub(crate) fn pnpm_member_node_modules(path: &Path) -> bool {
     }
     if store_link {
         if shim_signature {
-            crate::phase_telemetry::add("strip_member_proved_by_shim_signature", Duration::ZERO);
+            crate::phase_telemetry::add(
+                "checkout_strip_member_proved_by_shim_signature",
+                Duration::ZERO,
+            );
         }
         if tool_cache {
-            crate::phase_telemetry::add("strip_member_tool_cache_allowed", Duration::ZERO);
+            crate::phase_telemetry::add("checkout_strip_member_tool_cache_allowed", Duration::ZERO);
         }
     }
     store_link
@@ -2969,6 +2994,36 @@ mod tests {
         )
         .unwrap();
         assert!(pnpm_member_node_modules(&member));
+        // `@SETLOCAL` also starts a `.cmd` shim.
+        std::fs::write(
+            bin.join("tsx.cmd"),
+            "@SETLOCAL\r\nSET NODE_PATH=C:\\r\\node_modules\\.pnpm\\tsx@4\r\n",
+        )
+        .unwrap();
+        assert!(pnpm_member_node_modules(&member));
+        // The `.cmd` start is gated on the name: a `.cmd` that starts `#!`
+        // and a non-`.cmd` file that starts `@ECHO off` are both refused.
+        std::fs::write(bin.join("tsx.cmd"), PNPM_SHIM).unwrap();
+        assert!(!pnpm_member_node_modules(&member), "#! in a .cmd");
+        std::fs::write(
+            bin.join("tsx.cmd"),
+            "@ECHO off\r\nSET NODE_PATH=C:\\r\\node_modules\\.pnpm\\tsx@4\r\n",
+        )
+        .unwrap();
+        std::fs::write(
+            bin.join("other"),
+            "@ECHO off\r\nSET NODE_PATH=C:\\r\\node_modules\\.pnpm\\tsx@4\r\n",
+        )
+        .unwrap();
+        assert!(!pnpm_member_node_modules(&member), "@ECHO off, no .cmd");
+        std::fs::remove_file(bin.join("other")).unwrap();
+        assert!(pnpm_member_node_modules(&member));
+        // A link is never read through.
+        let outside = member.parent().unwrap().join("real-shim");
+        std::fs::write(&outside, PNPM_SHIM).unwrap();
+        assert!(read_shim_bounded(&outside).is_some());
+        std::os::unix::fs::symlink(&outside, member.join("shim-link")).unwrap();
+        assert!(read_shim_bounded(&member.join("shim-link")).is_none());
     }
 
     /// Tool caches are allowed at the top level of a member; any other
@@ -2979,6 +3034,8 @@ mod tests {
         let member = pnpm_member_fixture(&dir.path().canonicalize().unwrap());
         for cache in [".vite", ".vite-temp", ".cache"] {
             std::fs::create_dir_all(member.join(cache)).unwrap();
+            // Not entered: what a cache holds does not matter.
+            std::fs::write(member.join(cache).join("deps.json"), "{}\n").unwrap();
             assert!(pnpm_member_node_modules(&member), "{cache}");
         }
         std::fs::create_dir_all(member.join(".other")).unwrap();
