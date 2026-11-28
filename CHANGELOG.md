@@ -4,6 +4,29 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.192] - 2026-11-28
+
+### Changed
+
+- The idle strip's activity probes run at ordinary I/O priority and the status look gets its own budget. On the busiest repository with 0.8.191, 46 of 67 status looks (69%) timed out at 2 s, although the same `git status` takes 0.06–0.2 s standalone: the throttled gc worker's status and ignore-check children skipped `prepare_git_child_io`. The fallback walk then ran out at 5 s 41 times and found activity 0 times, so about 60% of examined sessions were refused `activity_unknown` at about 7 s each, and only about 7 sessions fit in a 45 s pass against a backlog of about 450. Now both probes run at ordinary I/O, the idle strip's status look gets up to 8 s of the 15 s checkout budget (other callers keep 2 s), the ignore check is one batched `git check-ignore --stdin` per walk instead of one process per directory, and a session whose status still times out is refused `activity_unknown_status_timeout` with a 2 h backoff (#2088).
+- pnpm workspace members' `node_modules` are provable on their own. On the busiest repository `witness_missing` was the largest refusal (603 in 300 passes, counted per directory): members whose `.bin` held shims absent from the root `.bin` (for example `tsx`, `wrangler`), members holding `.vite`/`.vite-temp`/`.cache`, and members whose root was already stripped could never be proven. A regular `.bin` file is now a shim when it is at most 64 KiB, starts with `#!` (or a `.cmd` starts with `@ECHO off`/`@SETLOCAL`) and references the pnpm store; it is read without following links. Those tool caches are allowed and not entered. All other guards and the Git ignored/tracked proofs are unchanged. `IDLE_STRIP_RULES` is 4, so sessions kept under the old rule are examined again (#2086).
+- Removals whose size was not measured are counted in `removed_unmeasured` instead of adding 0 to `removed_bytes`; the authoritative reclaimed figure is `bytes_freed_by_strip` from the trash drain (#2086).
+
+### Added
+
+- Refusal kind `activity_unknown_status_timeout`; `worktree_activity_look_budget`, `worktree_ignore_check_batch` (#2088); counters `checkout_strip_member_proved_by_shim_signature`, `checkout_strip_member_tool_cache_allowed`, `checkout_idle_strip_removed_unmeasured`, field `removed_unmeasured` (#2086). Documented in `cross-process-consumers.md`.
+
+### Build and release
+
+- OSS CI's cargo jobs install the toolchain pinned in `rust-toolchain.toml` instead of an unused `stable`, whose install was followed by a hidden download of the pinned toolchain inside the first cargo step. Setup plus format check went from 27–29 s to 18–20 s in three jobs; the lint job went from 14 to 18 s (#2087).
+- Measured from 0.8.191 (#2083): superseded pull-request contract checks are cancelled.
+
+### Upgrade notes
+
+- Consumers keying on `activity_unknown` should also read `activity_unknown_status_timeout` (#2088).
+- `removed_bytes` now covers measured removals only; read `removed_unmeasured` and `bytes_freed_by_strip` (#2086).
+- Expect a burst of member `node_modules` removals on pnpm repositories after upgrade, from sessions re-examined under rules version 4 (#2086).
+
 ## [0.8.191] - 2026-11-28
 
 ### Changed
