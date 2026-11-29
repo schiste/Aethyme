@@ -2,6 +2,7 @@
 name = "aethyme-contract-check"
 version.workspace = true
 edition = "2024"
+license = "Apache-2.0"
 
 [dependencies]
 serde_json.workspace = true
