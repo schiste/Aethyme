@@ -379,7 +379,8 @@ jobs:
 
       - name: Check the shard packer
         working-directory: .
-        run: packages/aethyme/scripts/test-nextest-shard.sh
+        run: |
+          packages/aethyme/scripts/test-nextest-shard.sh
 
       - name: Build the test archive
         env:
