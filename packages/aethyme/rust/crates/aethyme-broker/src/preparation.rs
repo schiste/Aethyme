@@ -1674,7 +1674,7 @@ impl Broker {
             }
             Ok(Some(config)) => config,
             Err(error) => {
-                return Ok(invalid_status(session_id, error.to_string()));
+                return Ok(invalid_status_for(session_id, &error));
             }
         };
         self.preparation_status_for_config(session_id, root, &config, None)
@@ -1691,6 +1691,7 @@ impl Broker {
         probed: Option<(&[package_store::RuntimeIdentity], &str)>,
     ) -> Result<PreparationStatus, BrokerOpError> {
         let hook_required = config.steps.iter().any(|step| step.required_for_hooks);
+        let digest_span = crate::phase_telemetry::span("preparation_source_digest");
         let digest = match probed {
             Some((probes, nonce)) => preparation_source_digest_with(
                 root,
@@ -1701,12 +1702,19 @@ impl Broker {
             ),
             None => preparation_source_digest(root, config, session_id),
         };
+        drop(digest_span);
         let source_digest = match digest {
             Ok(digest) => digest,
-            Err(error) => return Ok(invalid_status(session_id, error.to_string())),
+            Err(error) => return Ok(invalid_status_for(session_id, &error)),
         };
-        let missing_outputs = missing_outputs(root, config)?;
-        let record = self.read_preparation_record(session_id)?;
+        let missing_outputs = {
+            let _span = crate::phase_telemetry::span("preparation_missing_outputs");
+            missing_outputs(root, config)?
+        };
+        let record = {
+            let _span = crate::phase_telemetry::span("preparation_record_read");
+            self.read_preparation_record(session_id)?
+        };
         let package_store = record
             .as_ref()
             .and_then(|record| record.package_store.clone());
@@ -1762,6 +1770,8 @@ impl Broker {
                     let (current, from_probe) = match probed {
                         Some((probes, _)) => (probes, true),
                         None => {
+                            let _span =
+                                crate::phase_telemetry::span("preparation_runtime_identities");
                             observed = runtime_identities(root, config);
                             (observed.as_slice(), false)
                         }
@@ -1779,7 +1789,10 @@ impl Broker {
                 Some(record.digest),
                 Some(record.source_digest),
             ),
-            Some(record) if stripped_since_prepared(self.main_root(), session_id) => (
+            Some(record) if {
+                let _span = crate::phase_telemetry::span("preparation_stripped_since_prepared");
+                stripped_since_prepared(self.main_root(), session_id)
+            } => (
                 PreparationState::Stale,
                 "regenerable directories were stripped while the session was idle; prepare again"
                     .into(),
@@ -4830,6 +4843,21 @@ pub(crate) fn mark_stripped(
     fs::write(&path, relatives.join("\n"))
 }
 
+/// When the session's last completed, current preparation ran (epoch ms:
+/// start, completion). `None` when there is no such record. A file a step
+/// writes only while it creates something (a Python environment's
+/// `pyvenv.cfg`) dated inside this window was created by that preparation.
+pub(crate) fn completed_preparation_window(
+    main_root: &Path,
+    session_id: i64,
+) -> Option<(i64, i64)> {
+    let record = read_record(&record_path(main_root, session_id)).ok()??;
+    // A start of zero or less (an unreadable clock) proves nothing.
+    (record.state == PreparationState::Current && record.started_at > 0)
+        .then(|| record.completed_at.map(|done| (record.started_at, done)))
+        .flatten()
+}
+
 /// Whether the idle strip removed directories after the session's last
 /// preparation record was written (a later preparation rewrites the record
 /// and so reads current again).
@@ -7575,6 +7603,25 @@ fn release_grant(
     Ok(())
 }
 
+/// An `Invalid` status for `error`, counting its cause once. The cause names
+/// are a fixed list (`preparation_status_invalid_<cause>`): `config_error`
+/// (the declaration does not load, parse or serialize), `invalid_input` (a
+/// declared input is missing, a symlink, not a regular file, or changed while
+/// it was read), `unreadable_input` (an input or state file failed to open or
+/// read), `runtime_probe_failure` (a declared runtime executable cannot be
+/// resolved) and `other`.
+fn invalid_status_for(session_id: i64, error: &PreparationError) -> PreparationStatus {
+    let counter = match error {
+        PreparationError::InvalidConfig { .. } => "preparation_status_invalid_config_error",
+        PreparationError::InvalidInput { .. } => "preparation_status_invalid_invalid_input",
+        PreparationError::Io { .. } => "preparation_status_invalid_unreadable_input",
+        PreparationError::RuntimeProbe { .. } => "preparation_status_invalid_runtime_probe_failure",
+        _ => "preparation_status_invalid_other",
+    };
+    crate::phase_telemetry::add(counter, std::time::Duration::ZERO);
+    invalid_status(session_id, error.to_string())
+}
+
 fn invalid_status(session_id: i64, reason: String) -> PreparationStatus {
     PreparationStatus {
         schema_version: PREPARATION_SCHEMA_VERSION,
@@ -8625,6 +8672,40 @@ mod tests {
         ] {
             assert_eq!(preparation_step_error_outcome(&error.into()), "unknown");
         }
+    }
+
+    /// Only a completed, current record with a real start gives a window.
+    #[test]
+    fn the_completed_preparation_window_needs_a_current_record_with_a_start() {
+        let root = tempfile::tempdir().unwrap();
+        let write = |state: &str, started: i64, completed: serde_json::Value| {
+            let record: PreparationRecord = serde_json::from_value(serde_json::json!({
+                "schema_version": PREPARATION_SCHEMA_VERSION,
+                "session_id": 7,
+                "state": state,
+                "digest": "d",
+                "source_digest": "s",
+                "started_at": started,
+                "completed_at": completed,
+                "failed_step": null,
+                "exit_code": null,
+                "host_lease_id": null,
+                "host_lease_generation": null,
+            }))
+            .unwrap();
+            write_record(&record_path(root.path(), 7), &record).unwrap();
+        };
+        write("current", 1_000, serde_json::json!(2_000));
+        assert_eq!(
+            completed_preparation_window(root.path(), 7),
+            Some((1_000, 2_000))
+        );
+        write("current", 0, serde_json::json!(2_000));
+        assert_eq!(completed_preparation_window(root.path(), 7), None);
+        write("current", 1_000, serde_json::Value::Null);
+        assert_eq!(completed_preparation_window(root.path(), 7), None);
+        write("failed", 1_000, serde_json::json!(2_000));
+        assert_eq!(completed_preparation_window(root.path(), 7), None);
     }
 
     #[test]

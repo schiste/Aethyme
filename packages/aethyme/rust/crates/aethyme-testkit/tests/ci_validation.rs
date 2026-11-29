@@ -83,6 +83,28 @@ fn pull_requests_trigger_only_the_contract_check() {
 }
 
 #[test]
+fn main_guards_the_generated_policy_on_push() {
+    let oss = workflow("oss-ci.yml");
+    let guard = block(&oss, "  enhance-policy-guard:");
+    assert!(guard.contains(&"    if: github.event_name == 'push'"));
+    assert!(
+        guard
+            .iter()
+            .any(|line| line.contains("0000000000000000000000000000000000000000"))
+    );
+    assert!(guard.contains(&"          save-if: false"));
+    assert!(guard.contains(&"        run: cargo test --locked -p aethyme-enhance"));
+    assert!(
+        guard.contains(&"        run: cargo test --locked -p aethyme-cli --test it -- enhance_cli")
+    );
+    assert!(
+        !guard
+            .iter()
+            .any(|line| line.contains("macos") || line.contains("windows"))
+    );
+}
+
+#[test]
 fn main_has_one_automatic_full_workspace_owner() {
     let oss = workflow("oss-ci.yml");
     assert_eq!(
@@ -306,6 +328,61 @@ fn main_gate_router_prebuild_reuses_the_managed_debug_target() {
         );
     }
     assert!(gates[run..].contains("aethyme=\"$GATE_CACHE_DIR/debug/aethyme\""));
+}
+
+/// The prebuild only helps if it fills the cache the contract gate builds in.
+/// After 8c5509b95 gave that gate its own `managed_cache.key`, this job kept
+/// warming another one and the gate compiled from nothing (170 s on main).
+#[test]
+fn main_gate_cache_is_the_contract_gates_managed_cache() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(5)
+        .unwrap();
+    let policy = std::fs::read_to_string(root.join(".aethyme/gates.toml")).unwrap();
+    let gate = policy
+        .split("[[gate]]")
+        .find(|gate| gate.contains("name = \"cross-process-contract\""))
+        .unwrap();
+    let cache = gate
+        .split("[gate.managed_cache]")
+        .nth(1)
+        .expect("cross-process-contract declares a managed cache");
+    let key = cache
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("key = \""))
+        .and_then(|rest| rest.strip_suffix('"'))
+        .expect("managed cache key");
+    let gates = workflow("aethyme-gates.yml");
+    let expected = format!("/{key}\" >> \"$GITHUB_ENV\"");
+    assert!(
+        gates.contains(&expected),
+        "the main gates job must warm the contract gate's managed cache `{key}`"
+    );
+}
+
+/// The broker refreshes source mtimes before a gate with a managed cache, so
+/// cargo rebuilds the workspace however warm the cache is. The contract gate
+/// must run the router Aethyme Gates built when one is offered, and the main
+/// job must offer it.
+#[test]
+fn contract_gate_runs_the_prebuilt_router_on_main() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(5)
+        .unwrap();
+    let policy = std::fs::read_to_string(root.join(".aethyme/gates.toml")).unwrap();
+    let gate = policy
+        .split("[[gate]]")
+        .find(|gate| gate.contains("name = \"cross-process-contract\""))
+        .unwrap();
+    assert!(gate.contains("[ -x \"${AETHYME_CONTRACT_BIN:-}\" ]"));
+    assert!(gate.contains("\"$AETHYME_CONTRACT_BIN\" broker check-contract"));
+    // The fallback still builds from the worktree under test.
+    assert!(gate.contains("cargo run --locked --quiet"));
+    let gates = workflow("aethyme-gates.yml");
+    let run = gates.find("      - name: Run all gates").unwrap();
+    assert!(gates[run..].contains("AETHYME_CONTRACT_BIN: ${{ env.GATE_CACHE_DIR }}/debug/aethyme"));
 }
 
 /// Failed nextest output must survive later passing doc/example output. The
@@ -630,7 +707,11 @@ fn the_cargo_test_jobs_run_the_pull_request_suite() {
             .collect::<Vec<_>>(),
         oss_build
             .iter()
-            .filter(|line| !line.starts_with("run: |") && !line.contains("cargo fmt"))
+            .filter(|line| {
+                !line.starts_with("run: |")
+                    && !line.contains("cargo fmt")
+                    && !line.contains("rustup toolchain install")
+            })
             .collect::<Vec<_>>(),
     );
     let examples = run_lines(&gates, "  cargo-test-examples-doctests:");
@@ -638,7 +719,7 @@ fn the_cargo_test_jobs_run_the_pull_request_suite() {
         examples.iter().collect::<Vec<_>>(),
         run_lines(&oss, "  rust-examples-doctests:")
             .iter()
-            .filter(|line| !line.contains("cargo fmt"))
+            .filter(|line| !line.contains("cargo fmt") && !line.contains("rustup toolchain install"))
             .collect::<Vec<_>>(),
     );
 
@@ -828,6 +909,33 @@ fn macos_nightly_runs_the_whole_workspace_suite() {
     assert!(job.contains(&"        run: cargo test --locked --workspace --examples"));
     assert!(job.contains(&"        run: cargo test --locked --workspace --doc"));
     assert!(job.contains(&"        run: cargo build --locked --workspace --bins"));
+}
+
+/// A release's macOS build restores `rust-tests-macos`, which only main saves,
+/// and no main run builds it. The nightly warms it with the same toolchain,
+/// cache block, environment and archive command.
+#[test]
+fn macos_nightly_warms_the_release_test_cache() {
+    let nightly = workflow("macos-nightly.yml");
+    let release = workflow("macos-tests.yml");
+    let warm = block(&nightly, "  macos-release-test-cache:").join("\n");
+    let build = block(&release, "  macos-tests-build:").join("\n");
+    assert!(warm.contains("runs-on: macos-15") && build.contains("runs-on: macos-15"));
+    for shared in [
+        "toolchain: stable",
+        "workspaces: packages/aethyme/rust",
+        "shared-key: rust-tests-macos",
+        "CARGO_PROFILE_DEV_DEBUG: \"0\"",
+        "CARGO_PROFILE_TEST_DEBUG: \"0\"",
+        "run: ../scripts/test-like-ci.sh --archive \"$RUNNER_TEMP/rust-tests.tar.zst\"",
+        "uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0",
+        "uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87",
+    ] {
+        assert!(warm.contains(shared), "nightly warm job lacks {shared}");
+        assert!(build.contains(shared), "release build lacks {shared}");
+    }
+    assert!(warm.contains("save-if: true"));
+    assert!(!warm.contains("needs:"));
 }
 
 /// Every release tag runs the workspace suite on macOS, with the commands of
@@ -1130,6 +1238,43 @@ fn changed_workflows_have_read_only_permissions() {
 }
 
 #[test]
+fn only_the_cache_saving_jobs_prune_superseded_cache_entries() {
+    let oss = workflow("oss-ci.yml");
+    // Exactly two jobs may write to Actions, and only to delete cache entries
+    // of the keys they save on main.
+    assert_eq!(
+        oss.lines()
+            .filter(|line| line.trim() == "actions: write")
+            .count(),
+        2
+    );
+    for (job, step) in [
+        (
+            "  warm-rust-cache:",
+            "Delete superseded test-build incremental entries",
+        ),
+        ("  lint:", "Delete superseded clippy incremental entries"),
+    ] {
+        let job = block(&oss, job);
+        assert!(job.contains(&"      actions: write"), "{step}: permission");
+        let at = job
+            .iter()
+            .position(|line| line.contains(step))
+            .unwrap_or_else(|| panic!("missing step {step}"));
+        let body = &job[at..job.len().min(at + 10)];
+        assert!(
+            body.iter()
+                .any(|l| l.contains("github.ref == 'refs/heads/main'"))
+        );
+        assert!(body.iter().any(|l| l.trim() == "continue-on-error: true"));
+        assert!(
+            body.iter()
+                .any(|l| l.contains("prune-superseded-caches.sh"))
+        );
+    }
+}
+
+#[test]
 fn contract_gate_uses_broker_comparison_base_when_supplied() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
@@ -1144,7 +1289,7 @@ fn contract_gate_uses_broker_comparison_base_when_supplied() {
         .lines()
         .find_map(|line| line.strip_prefix("command = '"))
         .unwrap();
-    let setup = command.split(" && cargo run").next().unwrap();
+    let setup = command.split(" && if [ -x").next().unwrap();
     let script = format!(
         "git() {{ case \"$1\" in merge-base) printf integration-base;; rev-parse) printf parent-base;; esac; }}; {setup}; printf '%s' \"$BASE\""
     );
@@ -1957,4 +2102,58 @@ esac
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
+}
+
+/// A pushed commit or an edited PR body supersedes the contract check still
+/// running for the same PR. The group lives on the job so a skipped job
+/// (title-only edit) never joins it and cancels a real run.
+#[test]
+fn the_contract_check_cancels_superseded_runs_per_pull_request() {
+    let text = workflow("cross-process-contract.yml");
+    let job = text
+        .split("  contract-check:")
+        .nth(1)
+        .expect("contract-check job");
+    let job = job.split("    steps:").next().unwrap();
+    assert!(
+        job.contains(
+            "group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}"
+        ),
+        "the group is keyed on the PR number"
+    );
+    assert!(job.contains("cancel-in-progress: true"));
+    assert!(
+        !text.split("jobs:").next().unwrap().contains("concurrency:"),
+        "a workflow-level group would let a skipped title edit cancel a real run"
+    );
+}
+
+/// `rust-toolchain.toml` pins the toolchain, so a job that installs `stable`
+/// makes its first cargo step download the pinned one (15-19 s per job on
+/// 2026-11-28). Every oss-ci job that runs cargo installs the pin up front.
+#[test]
+fn oss_ci_installs_the_pinned_toolchain_not_stable() {
+    let oss = workflow("oss-ci.yml");
+    let setups = oss
+        .matches("uses: ./.github/actions/setup-rust-toolchain")
+        .count();
+    assert_eq!(setups, 7, "seven cargo jobs install the pinned toolchain");
+    assert!(
+        !oss.contains("run: rustup toolchain install"),
+        "installs go through the cached composite action"
+    );
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(5)
+        .unwrap();
+    let action =
+        std::fs::read_to_string(root.join(".github/actions/setup-rust-toolchain/action.yml"))
+            .expect("setup-rust-toolchain action");
+    assert!(action.contains("hashFiles('rust-toolchain.toml')"));
+    assert!(action.contains("rustup toolchain install --profile minimal --no-self-update"));
+    assert_eq!(
+        oss.matches("toolchain: stable").count(),
+        1,
+        "only the cargo-free parity job may install stable"
+    );
 }
