@@ -33,6 +33,7 @@ use crate::types::{Session, SessionCleanupState, SessionOrigin};
 use crate::{Broker, BrokerOpError, GitRepo};
 
 mod fast_judging;
+mod stash_list_memo;
 use fast_judging::{CheckKind, timed};
 
 /// Fallback classification for ignored files and artifact-root symlinks.
@@ -4994,7 +4995,9 @@ pub(crate) fn stash_made_on_branch(
     main_root: &Path,
     branch: &str,
 ) -> Result<Option<String>, String> {
-    let stashes = git(main_root, &["stash", "list", "--format=%gs"])?;
+    let stashes = stash_list_memo::stash_listing(main_root, || {
+        git(main_root, &["stash", "list", "--format=%gs"])
+    })?;
     let made_here = [format!("WIP on {branch}:"), format!("On {branch}:")];
     Ok(stashes
         .lines()
