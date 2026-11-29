@@ -88,8 +88,9 @@ assert_contains 'Rust workspace job' "$rust_tests" "if: $rust_tests_condition"
 
 build=$(job_section rust-tests-build)
 assert_contains 'Rust workspace build job' "$build" 'name: Rust workspace tests (build)'
-assert_contains 'Rust workspace build job' "$build" 'needs: classify_changes'
-assert_contains 'Rust workspace build job' "$build" "if: $examples_condition"
+# The build starts with the run: it must not wait for the classifier.
+assert_absent 'Rust workspace build job' "$build" 'needs:'
+assert_contains 'Rust workspace build job' "$build" "if: \${{ !cancelled() && github.event_name != 'push' }}"
 assert_contains 'Rust workspace build job' "$build" 'working-directory: packages/aethyme/rust'
 assert_preflight rust-tests-build
 assert_before 'Rust workspace preflight' "$build" 'name: Check formatting before Rust work' 'name: Cache Rust build'
