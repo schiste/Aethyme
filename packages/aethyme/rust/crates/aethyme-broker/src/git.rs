@@ -308,8 +308,11 @@ pub enum CherrySide {
     Right,
 }
 
-/// Patch identities reused only within one landing audit or cleanup plan.
-/// Entries are scoped to the repository and are published only after a full,
+/// Patch identities. Audit and plan callers use one per invocation; the
+/// landing search's copy lives inside the `Broker`'s `LandingVerdictCache`,
+/// so it lives as long as the Broker. Each map is capped (65,536 entries,
+/// about 10-15 MB in the worst case across both) and stops admitting
+/// entries once full. Entries are scoped to the repository and are published only after a full,
 /// successful Git batch. Empty diffs are cached as `None`.
 #[derive(Debug, Default)]
 pub(crate) struct PatchIdCache {
