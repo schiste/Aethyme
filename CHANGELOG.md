@@ -4,6 +4,28 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.201] - 2026-11-29
+
+### Changed
+
+- The landing proof no longer counts unsubmitted commits, a number it never reads. `Broker::head_delivery_for_landing` leaves `unsubmitted_commits` at 0. It computes `head_is_delivered`, `on_remote_default` and `default_landing` exactly as before. `head_delivery` still counts for finish, blockers and unblock (#2124).
+- The landing verdict cache is capped at 4,096 entries, and is cleared when a new key arrives at the cap. Its patch-id cache, which now lives as long as the broker, is documented with its bound: 65,536 entries per map, about 10–15 MB worst case (#2122).
+
+### Added
+
+- Attribution for the likely-landed queue, the largest gc cost on the busiest repository that is not deletion: 518 s/h, 82% of `landed_session_retirement`, with about 115 s/h unattributed. It covers the spans `landed_likely_candidate_reads`, `landed_likely_selection`, `landed_likely_process_table_prime` and `landed_likely_memo_key`. Also added: counter `landed_likely_session`, keyed `landed_likely_session_by_outcome` (count, total and max ms per decline code or `closed`), span `head_delivery_unsubmitted_count` and counter `head_delivery_unsubmitted_count_skipped` (#2124).
+- Counter `landing_search_verdict_cache_evicted` (#2122).
+- All documented in `cross-process-consumers.md`.
+
+### Fixed
+
+- A clippy `collapsible_if` in the agent supervisor's readiness check, from #2070, had failed every OSS CI lint job since it merged. Behaviour is unchanged (#2124).
+
+### Build and release
+
+- OSS CI's test build no longer waits for the change classifier. On every run the build started 23–25 s after the run began, behind the ~20 s classify job. On three runs it started at 3–4 s. The last shard ended at 436–473 s before and 374–439 s after, though run-to-run build variance accounts for most of that difference. The shards and the required `rust-tests` check still gate on the classifier, so a fast-path change skips its shards as before and the required check passes or fails exactly as before. None of the last 100 runs took a fast path, so the build that a docs-only change now runs needlessly costs nothing today (#2125).
+- Measured from 0.8.200 on the busiest repository, per wall-clock hour against 0.8.199: landing content search 211 s → 168 s; reproof before the claims 150 s → 86 s; verdict cache 20 hits against 94 misses. This is a real but smaller gain than the roughly 80 s per run estimated, because sessions repeat across laps less than the counters suggested. CPU 989 s/h → 1,052 s/h and Git children 8,054/h → 7,858/h are flat. Trash drain rose 1,177 s/h → 3,541 s/h as the directories of sessions closed by 0.8.199 are removed (#2120).
+
 ## [0.8.200] - 2026-11-29
 
 ### Changed
