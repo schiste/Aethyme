@@ -5675,6 +5675,19 @@ const LIKELY_LANDED_PASS_LIMIT: usize = 64;
 /// by everything their proof read. A remembered decline only skips the
 /// landed lane; it never closes anything, and the abandonment window still
 /// applies.
+/// What a landed-lane decline depended on. `full` carries the default-branch
+/// tip. `tipless` is set only for a session with no representation record:
+/// its `no_session_commits` decline (head equal to the diff base, no merged
+/// pull request) reads nothing the tip can change, and carries `*` where the
+/// tip would be. With a representation record the decision does read the tip
+/// (its representing commit may land on a later tip), so there is no tipless
+/// key.
+#[derive(Debug)]
+struct DeclineMemoKey {
+    full: String,
+    tipless: Option<String>,
+}
+
 #[derive(Debug, Default)]
 struct LandedDeclineMemo {
     entries: std::collections::BTreeMap<i64, (String, String)>,
@@ -5709,7 +5722,7 @@ impl LandedDeclineMemo {
         broker: &Broker,
         session: &Session,
         upstream_tip: Option<&str>,
-    ) -> Option<String> {
+    ) -> Option<DeclineMemoKey> {
         let tip = upstream_tip?;
         let worktree = Path::new(&session.worktree_path);
         let head = match self
@@ -5727,6 +5740,9 @@ impl LandedDeclineMemo {
         let merged = store
             .session_has_merged_pull_request_link(session.id)
             .ok()?;
+        let unmerged = store
+            .session_has_unmerged_pull_request_link(session.id)
+            .ok()?;
         let represented = store
             .session_representation(session.id, &head)
             .ok()?
@@ -5738,25 +5754,33 @@ impl LandedDeclineMemo {
             .latest_session_holder_event(session.id)
             .ok()?
             .map_or_else(|| "none".to_string(), |event| event.id.to_string());
-        Some(format!(
-            "{head} {tip} merged={merged} represented={represented} holder={holder}"
-        ))
+        let tipless = (!represented).then(|| {
+            format!(
+                "{head} * base={} merged={merged} unmerged={unmerged} holder={holder}",
+                session.diff_base.as_deref().unwrap_or("none")
+            )
+        });
+        Some(DeclineMemoKey {
+            full: format!("{head} {tip} merged={merged} represented={represented} holder={holder}"),
+            tipless,
+        })
     }
 
     /// Why no remembered decline answered: `landed_decline_memo_miss_`
     /// `no_record`, `head_changed`, `tip_changed` (same head, the tip moved),
-    /// or `other` (the remembered key differs in its evidence).
-    fn miss_counter(recorded: Option<&str>, key: &str) -> &'static str {
+    /// or `other` (the remembered key differs in its evidence or the code is
+    /// not one that is skipped).
+    fn miss_counter(recorded: Option<&str>, key: &DeclineMemoKey) -> &'static str {
         let Some(recorded) = recorded else {
             return "landed_decline_memo_miss_no_record";
         };
         let mut recorded_parts = recorded.split(' ');
-        let mut key_parts = key.split(' ');
+        let mut full_parts = key.full.split(' ');
         let (recorded_head, recorded_tip) = (recorded_parts.next(), recorded_parts.next());
-        let (head, tip) = (key_parts.next(), key_parts.next());
+        let (head, tip) = (full_parts.next(), full_parts.next());
         if recorded_head != head {
             "landed_decline_memo_miss_head_changed"
-        } else if recorded_tip != tip {
+        } else if recorded_tip != tip && recorded_tip != Some("*") {
             "landed_decline_memo_miss_tip_changed"
         } else {
             "landed_decline_memo_miss_other"
@@ -5766,13 +5790,16 @@ impl LandedDeclineMemo {
     fn remembered(
         &self,
         session_id: i64,
-        key: &str,
+        key: &DeclineMemoKey,
     ) -> Option<crate::broker::LandedSessionDecline> {
         let Some((recorded, code)) = self.entries.get(&session_id) else {
             crate::phase_telemetry::add(Self::miss_counter(None, key), Duration::ZERO);
             return None;
         };
-        if recorded != key {
+        let matches_full = *recorded == key.full;
+        let matches_tipless =
+            code == "no_session_commits" && key.tipless.as_deref() == Some(recorded.as_str());
+        if !matches_full && !matches_tipless {
             crate::phase_telemetry::add(Self::miss_counter(Some(recorded), key), Duration::ZERO);
             return None;
         }
@@ -5790,19 +5817,18 @@ impl LandedDeclineMemo {
         &mut self,
         broker: &Broker,
         session_id: i64,
-        key: Option<&str>,
+        key: Option<&DeclineMemoKey>,
         decline: Option<crate::broker::LandedSessionDecline>,
     ) {
         use crate::broker::LandedSessionDecline as Decline;
         let entry = match (key, decline) {
-            (
-                Some(key),
-                Some(
-                    reason @ (Decline::NoSessionCommits
-                    | Decline::NoLandingEvidence
-                    | Decline::HolderUnbound),
-                ),
-            ) => Some((key.to_string(), reason.code().to_string())),
+            (Some(key), Some(reason @ Decline::NoSessionCommits)) => Some((
+                key.tipless.clone().unwrap_or_else(|| key.full.clone()),
+                reason.code().to_string(),
+            )),
+            (Some(key), Some(reason @ (Decline::NoLandingEvidence | Decline::HolderUnbound))) => {
+                Some((key.full.clone(), reason.code().to_string()))
+            }
             _ => None,
         };
         let changed = match entry {
@@ -8486,7 +8512,7 @@ impl Broker {
                 None
             };
             let remembered = memo_key
-                .as_deref()
+                .as_ref()
                 .and_then(|key| decline_memo.remembered(session.id, key));
             if let Some(reason) = remembered {
                 // Same head, same default-branch tip, same pull-request and
@@ -8530,7 +8556,7 @@ impl Broker {
                     summary.landed_closed += 1;
                     crate::phase_telemetry::add("landed_sessions_closed", elapsed);
                 }
-                decline_memo.record(self, session.id, memo_key.as_deref(), landed_decline);
+                decline_memo.record(self, session.id, memo_key.as_ref(), landed_decline);
                 self.record_landed_budget_outcome(
                     session.id,
                     landed_decline == Some(crate::broker::LandedSessionDecline::BudgetExhausted),
@@ -8923,7 +8949,7 @@ impl Broker {
             }
             let key = decline_memo.key(self, &session, upstream_tip);
             if key
-                .as_deref()
+                .as_ref()
                 .and_then(|key| decline_memo.remembered(session.id, key))
                 .is_some()
             {
@@ -9027,7 +9053,7 @@ impl Broker {
             {
                 self.mark_landed_proof_unprovable(session.id);
             }
-            decline_memo.record(self, session.id, key.as_deref(), decline);
+            decline_memo.record(self, session.id, key.as_ref(), decline);
             match decline {
                 None => {
                     summary.landed_closed += 1;
@@ -15924,6 +15950,13 @@ mod tests {
                 )),
             )
             .unwrap();
+        age_session_activity(broker, session, hours);
+    }
+
+    /// Push a session's recorded and Git-visible activity `hours` into the
+    /// past without binding another holder event.
+    #[cfg(unix)]
+    fn age_session_activity(broker: &mut crate::Broker, session: &crate::Session, hours: u64) {
         let old_time = std::time::SystemTime::now() - Duration::from_secs(hours * 60 * 60);
         let old_ms = old_time
             .duration_since(std::time::UNIX_EPOCH)
@@ -18972,6 +19005,86 @@ mod tests {
             label,
             Some(aethyme_testkit::MergeStyle::MergeCommit),
         );
+    }
+
+    /// A session that never committed has no work to have landed whatever the
+    /// default branch does, so its `no_session_commits` decline survives a
+    /// tip move: no proof runs, and the skip is counted.
+    #[cfg(unix)]
+    #[test]
+    fn a_no_session_commits_decline_is_remembered_across_a_tip_move() {
+        let (_owner, _storage, mut broker) = landed_lane_fixture(None);
+        let session = broker.start_worktree("never committed", None).unwrap();
+        quiet_with_gone_holder(&mut broker, &session, 30);
+        let (first, _) = counted_landed_pass(&mut broker);
+        assert_eq!(first.landed_sessions_examined, 1, "{first:#?}");
+        assert_eq!(
+            first.landed_sessions_declined.get("no_session_commits"),
+            Some(&1),
+            "{first:#?}"
+        );
+
+        move_default_tip(&mut broker, "moves the default branch");
+        let (second, counts) = counted_landed_pass(&mut broker);
+        assert_eq!(
+            counts.get("landed_decline_memo_skips"),
+            Some(&1),
+            "{counts:?}"
+        );
+        assert_eq!(
+            second.landed_sessions_examined, 0,
+            "no proof runs: {second:#?}"
+        );
+        assert_eq!(
+            second.landed_sessions_declined.get("no_session_commits"),
+            Some(&1),
+            "{second:#?}"
+        );
+    }
+
+    /// The tipless memo is bound to the head: once the session commits it is
+    /// proved again.
+    #[cfg(unix)]
+    #[test]
+    fn a_no_session_commits_decline_is_proved_again_after_the_session_commits() {
+        let (_owner, _storage, mut broker) = landed_lane_fixture(None);
+        let session = broker.start_worktree("commits later", None).unwrap();
+        quiet_with_gone_holder(&mut broker, &session, 30);
+        counted_landed_pass(&mut broker);
+        move_default_tip(&mut broker, "moves the default branch");
+
+        let worktree = PathBuf::from(&session.worktree_path);
+        std::fs::write(worktree.join("later.txt"), "later\n").unwrap();
+        git(&worktree, &["add", "later.txt"]);
+        git(&worktree, &["commit", "-qm", "later"]);
+        // The same holder event: only the head changed.
+        age_session_activity(&mut broker, &session, 30);
+        let (report, counts) = counted_landed_pass(&mut broker);
+        assert_eq!(counts.get("landed_decline_memo_skips"), None, "{counts:?}");
+        assert_eq!(report.landed_sessions_examined, 1, "{report:#?}");
+        assert_eq!(
+            report.landed_sessions_declined.get("no_landing_evidence"),
+            Some(&1),
+            "{report:#?}"
+        );
+    }
+
+    /// The tipless memo is bound to the merged-pull-request state: a merged
+    /// pull request makes the same head provably landed.
+    #[cfg(unix)]
+    #[test]
+    fn a_no_session_commits_decline_is_proved_again_when_a_pull_request_merges() {
+        let (_owner, _storage, mut broker) = landed_lane_fixture(None);
+        let session = broker.start_worktree("merged elsewhere", None).unwrap();
+        quiet_with_gone_holder(&mut broker, &session, 30);
+        counted_landed_pass(&mut broker);
+        move_default_tip(&mut broker, "moves the default branch");
+        record_merged_pull_request(&mut broker, session.id, 31);
+
+        let (report, counts) = counted_landed_pass(&mut broker);
+        assert_eq!(counts.get("landed_decline_memo_skips"), None, "{counts:?}");
+        assert_eq!(report.landed_sessions_examined, 1, "{report:#?}");
+        assert_eq!(report.landed_sessions_closed, 1, "{report:#?}");
     }
 
     /// A decline that does read the tip (`no_landing_evidence`) is still
