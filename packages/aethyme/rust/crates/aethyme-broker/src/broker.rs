@@ -3959,6 +3959,8 @@ mod retire;
 mod retire_operation;
 mod scratch;
 mod strip;
+#[cfg(test)]
+pub(crate) use strip::venv_unexpected_names;
 mod strip_idle;
 mod tombstone;
 pub(crate) use leases::{
@@ -3967,7 +3969,7 @@ pub(crate) use leases::{
 };
 #[cfg(test)]
 pub(crate) use leases::{
-    BEFORE_ACTIVITY_PROBE, DEADLINE_AT_LATE_PROBE, EARLY_LOOK_UNREADABLE,
+    BEFORE_ACTIVITY_PROBE, BEFORE_LANDED_RECHECK, DEADLINE_AT_LATE_PROBE, EARLY_LOOK_UNREADABLE,
     LANDED_PROOF_TIMEOUTS_KEY, doubled_proof_budget, landed_proof_session_budget_for_test,
 };
 pub use owners::{CommitOwner, MAX_OWNER_COMMITS, OwnedCommit, OwnersReport};

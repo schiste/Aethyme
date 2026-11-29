@@ -85,10 +85,82 @@ pub(crate) const IDLE_STRIP_RULES_KEY: &str = "checkout_strip.idle_done_rules";
 /// The current coverage rules; bump it whenever what the idle strip may
 /// remove from an open session widens. 2: environment roots whose
 /// interpreter a step declares, and pnpm workspace members with their root.
-pub(crate) const IDLE_STRIP_RULES: u32 = 2;
+/// 3: environment roots a recorded preparation created, and receipts of
+/// commands that never settled no longer keep a session idle for the
+/// artifact max age.
+/// 4: pnpm workspace members proved by their shims' signature (no root
+/// `.bin` needed) and holding tool caches, so sessions that kept a member as
+/// `witness_missing` are examined again.
+pub(crate) const IDLE_STRIP_RULES: u32 = 4;
+/// Meta key: the effective `venv_markers` (JSON: sorted names) the idle memo
+/// and the refusal backoff were written under. A marker the set gained since
+/// sets both aside, so a session refused or kept as `unexpected_content` is
+/// judged again; a lost one (a failed tip read) does not, and the set is
+/// never recorded after a failed tip read.
+pub(crate) const IDLE_STRIP_MARKERS_KEY: &str = "checkout_strip.idle_done_venv_markers";
 /// Meta key: open sessions the idle strip handled once idle for the artifact
 /// max age (JSON: session id to the `last_activity_at` it saw).
 pub(crate) const IDLE_STRIP_MAX_AGE_DONE_KEY: &str = "checkout_strip.idle_max_age_done";
+/// Meta key: open sessions the idle strip refused for a reason that lasts
+/// (JSON: session id to `[last_activity_at, refused_at_ms]`). Such a session
+/// is not examined again for [`IDLE_STRIP_REFUSAL_BACKOFF_MS`] unless its
+/// activity moves, so the oldest sessions, which sort first, cannot keep the
+/// whole pass to themselves (on the busiest repository 143 passes in a day
+/// re-examined the same refused sessions and stripped none).
+pub(crate) const IDLE_STRIP_REFUSED_KEY: &str = "checkout_strip.idle_refused";
+/// Meta key: idle open sessions still waiting after the last pass (JSON
+/// integer); the retirement run reads it to give a large backlog a larger
+/// share of its window.
+pub(crate) const IDLE_STRIP_BACKLOG_KEY: &str = "checkout_strip.idle_backlog";
+/// Meta key: bytes of regenerable directories measured in an open session's
+/// checkout (JSON: session id to bytes, `0` once stripped).
+pub(crate) const IDLE_STRIP_SAMPLES_KEY: &str = "checkout_strip.idle_samples";
+/// Meta key: the last [`CheckoutByteEstimate`] (JSON), shown by `storage
+/// status`.
+pub(crate) const IDLE_STRIP_ESTIMATE_KEY: &str = "checkout_strip.byte_estimate";
+/// How long a lasting refusal keeps a session from being examined again.
+const IDLE_STRIP_REFUSAL_BACKOFF_MS: i64 = 2 * 3_600_000;
+/// How long a `recent_file_activity` or `activity_unknown` refusal keeps a
+/// session from being examined again: shorter, because the activity is real
+/// and ends within hours (or the probe ran out of time on a loaded volume,
+/// which passes), while the cause of the other refusals can last for days.
+const IDLE_STRIP_FILE_ACTIVITY_BACKOFF_MS: i64 = 30 * 60_000;
+/// Refusals that outlast a pass and cost time to reach (the session is
+/// examined again once the backoff ends, or its activity moves). Every other
+/// refusal (a process in the checkout, a preparation running, a transient
+/// one) is judged again at the next pass.
+const BACKOFF_REFUSALS: &[&str] = &[
+    "operation_unresolved",
+    "operations_unknown",
+    "gates_unknown",
+    "activity_unknown",
+    "activity_unknown_status_timeout",
+    "checkout_missing",
+    "discovery_failed",
+    "recent_file_activity",
+];
+
+/// The backoff of a remembered refusal for `code`.
+fn refusal_backoff_ms(code: &str) -> i64 {
+    if code == "recent_file_activity" || code == ACTIVITY_UNKNOWN {
+        IDLE_STRIP_FILE_ACTIVITY_BACKOFF_MS
+    } else {
+        IDLE_STRIP_REFUSAL_BACKOFF_MS
+    }
+}
+
+/// The time to store with a refusal of `code` seen at `now_ms`: a shorter
+/// backoff is stored as an earlier refusal time, so one expiry rule
+/// ([`IDLE_STRIP_REFUSAL_BACKOFF_MS`] after the stored time) serves every
+/// code and the stored shape stays `[last_activity_at, time]`.
+fn stored_refusal_time(code: &str, now_ms: i64) -> i64 {
+    now_ms.saturating_sub(IDLE_STRIP_REFUSAL_BACKOFF_MS - refusal_backoff_ms(code))
+}
+/// Checkouts examined per pass while foreground work (an install, a gate)
+/// writes on the checkouts' volume: the strip competes with it for the disk.
+const IDLE_STRIP_FOREGROUND_CAP: usize = 3;
+/// Remembered measurements at most; the lowest ids go first.
+const IDLE_STRIP_SAMPLES_MAX: usize = 16_384;
 /// Remembered sessions at most; the lowest ids go first.
 const IDLE_STRIP_DONE_MAX: usize = 16_384;
 /// Open sessions the idle strip lists per run, at most (each costs a few
@@ -102,10 +174,20 @@ pub(crate) const PROCESS_USE_FRESH_FOR: Duration = Duration::from_secs(5);
 /// [`recent_file_activity`]'s answer when the changed-file probe could not
 /// complete (timeout, failure, or its cap reached without evidence).
 pub(crate) const ACTIVITY_UNKNOWN: &str = "activity_unknown";
-/// Tracked top-level directories whose modification time is read, at most.
-const ACTIVITY_TOP_LEVEL_DIRECTORIES: usize = 32;
+/// [`ACTIVITY_UNKNOWN`] where the status call itself ran out of its (long)
+/// budget and the walk could not finish either: the checkout is slow, not the
+/// probe briefly unlucky, so it backs off as long as a lasting refusal.
+pub(crate) const ACTIVITY_UNKNOWN_STATUS_TIMEOUT: &str = "activity_unknown_status_timeout";
 /// The fingerprint of the note left after an idle strip.
 pub(crate) const IDLE_STRIP_NOTE_FINGERPRINT: &str = "idle-regenerable-strip";
+
+/// A checkout kept for recent file activity, queued for measurement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingKeptSample {
+    session_id: i64,
+    worktree: PathBuf,
+    declared_outputs: Vec<String>,
+}
 
 /// What the idle strip pass did, beside the directory-level counters of
 /// its [`CheckoutStripReport`].
@@ -119,9 +201,21 @@ pub(crate) struct IdleStripReport {
     pub skipped_handled: usize,
     /// Sessions given the note this run.
     pub noted: usize,
+    /// Idle sessions not examined because a lasting refusal is still
+    /// within its backoff.
+    pub skipped_backoff: usize,
+    /// Bytes of regenerable directories measured per examined session this
+    /// pass (what stayed after the strip).
+    pub samples: BTreeMap<i64, u64>,
     /// Idle sessions kept because a recent file-system modification time
     /// shows someone working in the checkout.
     pub kept_recent_files: usize,
+    /// Checkouts kept for recent file activity whose bytes were measured
+    /// this pass (at most [`IDLE_STRIP_KEPT_SAMPLES_PER_PASS`]).
+    pub kept_sampled: usize,
+    /// Kept checkouts waiting for their byte measurement at the end of the
+    /// pass.
+    pending_kept: Vec<PendingKeptSample>,
     /// Catalogued directories kept because no preparation step declares
     /// them as an output.
     pub kept_not_declared: usize,
@@ -138,17 +232,29 @@ pub(crate) struct IdleStripReport {
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct KindTally {
     pub removed: usize,
+    /// Bytes of the removed directories that were measured; a removal that
+    /// was not measured is counted in `removed_unmeasured`, never as 0
+    /// bytes. The bytes actually reclaimed are the trash drain's
+    /// (`bytes_freed_by_strip` in storage status, `bytes_freed_total` in
+    /// the strip progress).
     pub removed_bytes: u64,
+    /// Removed directories whose bytes were not measured.
+    pub removed_unmeasured: usize,
     pub kept: usize,
     pub kept_bytes: u64,
     /// Directories whose bytes were not measured (budget spent).
     pub unmeasured: usize,
 }
 
+/// Checkouts kept for recent file activity that are measured per pass, at
+/// most: they never reach the measurement on the strip path, so without
+/// this a pass that refuses nearly everything measures nothing.
+const IDLE_STRIP_KEPT_SAMPLES_PER_PASS: usize = 8;
 /// The longest one checkout's byte measurement may take.
-const IDLE_STRIP_MEASURE_BUDGET: Duration = Duration::from_secs(2);
-/// The longest all byte measurements of one pass may take together.
-const IDLE_STRIP_MEASURE_PASS_BUDGET: Duration = Duration::from_secs(6);
+const IDLE_STRIP_MEASURE_BUDGET: Duration = Duration::from_secs(1);
+/// The longest all byte measurements of one pass may take together (the
+/// measurement is telemetry; the time belongs to the strip).
+const IDLE_STRIP_MEASURE_PASS_BUDGET: Duration = Duration::from_secs(3);
 
 /// How a catalogued directory is covered by the session's preparation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,7 +287,7 @@ pub(crate) fn rebuilt_on_demand(
 
 /// The host's artifact max age in milliseconds, `None` when it is off or
 /// the host state directory is unknown.
-fn artifact_max_age_ms(host_state: Option<&Path>) -> Option<i64> {
+pub(super) fn artifact_max_age_ms(host_state: Option<&Path>) -> Option<i64> {
     let (budgets, _) = crate::storage_ledger::Budgets::load(host_state?);
     budgets
         .artifact_max_age()
@@ -288,6 +394,9 @@ fn idle_refused_counter(code: &str) -> &'static str {
         "start_reserved" => "checkout_idle_strip_refused_start_reserved",
         "recent_file_activity" => "checkout_idle_strip_refused_recent_file_activity",
         "activity_unknown" => "checkout_idle_strip_refused_activity_unknown",
+        "activity_unknown_status_timeout" => {
+            "checkout_idle_strip_refused_activity_unknown_status_timeout"
+        }
         "checkout_busy" => "checkout_idle_strip_refused_checkout_busy",
         "checkout_marker_live" => "checkout_idle_strip_refused_checkout_marker_live",
         "checkout_lock_unknown" => "checkout_idle_strip_refused_checkout_lock_unknown",
@@ -506,31 +615,154 @@ fn git_admin_dir(worktree: &Path) -> Option<PathBuf> {
     })
 }
 
-/// The tracked top-level directories of `worktree` (at `HEAD`), at most
-/// [`ACTIVITY_TOP_LEVEL_DIRECTORIES`].
-fn tracked_top_level_directories(worktree: &Path) -> Vec<String> {
-    let mut command = crate::git::git_command();
-    command
-        .args(["ls-tree", "-d", "-z", "--name-only", "HEAD"])
-        .current_dir(worktree);
-    match crate::bounded_output::output_limited(&mut command, crate::git::git_timeout(), 64 * 1024)
-    {
-        Ok(crate::bounded_output::LimitedOutput::Completed(output)) if output.status.success() => {
-            output
-                .stdout
-                .split(|byte| *byte == 0)
-                .filter(|name| !name.is_empty())
-                .filter_map(|name| std::str::from_utf8(name).ok().map(str::to_owned))
-                .take(ACTIVITY_TOP_LEVEL_DIRECTORIES)
-                .collect()
+/// Activity on the directories the strip would remove, which the changed-file
+/// probe cannot see (it ignores gitignored paths): a recent modification time
+/// on a covered candidate's root, or on the file its install or environment
+/// creation writes last (`.modules.yaml`, `.package-lock.json`,
+/// `pyvenv.cfg`). A fresh `npm install` or a new virtual environment counts.
+fn recent_regenerable_root(
+    worktree: &Path,
+    covered: &[super::strip::StripCandidate],
+    since: std::time::SystemTime,
+) -> bool {
+    let newer = |path: &Path| {
+        std::fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|modified| modified >= since)
+    };
+    covered.iter().any(|candidate| {
+        let root = worktree.join(&candidate.relative);
+        newer(&root)
+            || [".modules.yaml", ".package-lock.json", "pyvenv.cfg"]
+                .iter()
+                .any(|marker| newer(&root.join(marker)))
+    })
+}
+
+/// The most of a reflog read to find its newest entry.
+const REFLOG_TAIL_BYTES: u64 = 4096;
+
+/// What the newest line of a reflog says.
+#[derive(Debug, PartialEq, Eq)]
+enum ReflogTail {
+    /// The committer time (Unix seconds) of the newest entry.
+    Entry(u64),
+    /// Empty, unreadable, oversized or malformed: nothing proves it old.
+    Unproven,
+}
+
+/// Whether a reflog whose file time is recent holds a recent entry. Fails
+/// closed: a read error or an unparsable newest line is activity, and an
+/// entry time in the future (clock skew) is too, since it is not before
+/// `since`. A recent file with an old newest entry (a bulk rewrite) is not
+/// activity and is counted.
+fn newest_reflog_entry_is_activity(reflog: &Path, since: std::time::SystemTime) -> bool {
+    match read_reflog_tail(reflog) {
+        ReflogTail::Entry(entry) => {
+            let since = since
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_secs());
+            if entry >= since {
+                return true;
+            }
+            crate::phase_telemetry::add(
+                "checkout_idle_strip_activity_reflog_rewritten_uncorroborated",
+                Duration::ZERO,
+            );
+            false
         }
-        _ => Vec::new(),
+        ReflogTail::Unproven => {
+            crate::phase_telemetry::add(
+                "checkout_idle_strip_activity_reflog_unparsable",
+                Duration::ZERO,
+            );
+            true
+        }
+    }
+}
+
+/// Reads at most [`REFLOG_TAIL_BYTES`] from the end of the reflog (never
+/// following a link) and parses the committer time of its last line,
+/// `<old> <new> <name> <<email>> <epoch> <tz>\t<message>`.
+fn read_reflog_tail(reflog: &Path) -> ReflogTail {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(reflog)
+    else {
+        return ReflogTail::Unproven;
+    };
+    let Ok(metadata) = file.metadata() else {
+        return ReflogTail::Unproven;
+    };
+    if !metadata.is_file() {
+        return ReflogTail::Unproven;
+    }
+    let length = metadata.len();
+    let start = length.saturating_sub(REFLOG_TAIL_BYTES);
+    let mut bytes = Vec::new();
+    if file.seek(SeekFrom::Start(start)).is_err()
+        || file
+            .take(REFLOG_TAIL_BYTES)
+            .read_to_end(&mut bytes)
+            .is_err()
+    {
+        return ReflogTail::Unproven;
+    }
+    parse_reflog_tail(&bytes, start == 0)
+}
+
+/// The newest entry of `bytes`, the end of a reflog; `whole` when `bytes`
+/// begin at the start of the file (so the first line is complete).
+fn parse_reflog_tail(bytes: &[u8], whole: bool) -> ReflogTail {
+    let trimmed = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    let line = match trimmed.iter().rposition(|byte| *byte == b'\n') {
+        Some(newline) => &trimmed[newline + 1..],
+        // No line break: the line is cut off at the front unless the read
+        // began at the start of the file.
+        None if whole => trimmed,
+        None => return ReflogTail::Unproven,
+    };
+    let Some(header) = line
+        .iter()
+        .position(|byte| *byte == b'\t')
+        .map(|tab| &line[..tab])
+    else {
+        return ReflogTail::Unproven;
+    };
+    let Ok(header) = std::str::from_utf8(header) else {
+        return ReflogTail::Unproven;
+    };
+    let mut fields = header.rsplit(' ');
+    let (Some(zone), Some(epoch)) = (fields.next(), fields.next()) else {
+        return ReflogTail::Unproven;
+    };
+    let zone_ok = zone.len() == 5
+        && zone.starts_with(['+', '-'])
+        && zone[1..].bytes().all(|byte| byte.is_ascii_digit());
+    match epoch.parse::<u64>() {
+        Ok(epoch) if zone_ok => ReflogTail::Entry(epoch),
+        _ => ReflogTail::Unproven,
     }
 }
 
 /// File-system evidence that someone worked in `worktree` since `since`:
-/// which modification time is newer (the Git index or `HEAD`, the checkout
-/// directory, or a tracked top-level directory), or `None`.
+/// `HEAD` (a checkout or switch), its reflog (a commit, reset or stash), or a changed file found by the changed-file
+/// probe or the modification-time walk; `None` when there is none.
+///
+/// The Git index and the checkout directory's own modification times are not
+/// evidence on their own: a plain `git status` run by an editor or terminal
+/// rewrites the index (stat refresh) with no content change, and the
+/// directory's time moves when any entry is added or removed (a tool's lock
+/// file). Both are counted when they are newer yet nothing changed
+/// (`checkout_idle_strip_activity_index_uncorroborated`,
+/// `checkout_idle_strip_activity_checkout_directory_uncorroborated`), and a
+/// real change still refuses through the probe, which reads a changed file's
+/// own time and its parent directory's (so an added or removed tracked file is
+/// seen). Tracked top-level directories are no longer read for the same
+/// reason.
 pub(crate) fn recent_file_activity(
     worktree: &Path,
     since: std::time::SystemTime,
@@ -541,36 +773,62 @@ pub(crate) fn recent_file_activity(
             .and_then(|metadata| metadata.modified())
             .is_ok_and(|modified| modified >= since)
     };
-    let index_head_decides = || {
-        crate::worktree_status_activity::note_index_head_decides(
-            crate::worktree_status_activity::IDLE_STRIP_LOOK,
-        );
-    };
+    let mut index_newer = false;
     if let Some(admin) = git_admin_dir(worktree) {
-        if newer(&admin.join("index")) {
-            index_head_decides();
-            return Some("git_index");
-        }
         if newer(&admin.join("HEAD")) {
-            index_head_decides();
+            crate::worktree_status_activity::note_index_head_decides(
+                crate::worktree_status_activity::IDLE_STRIP_LOOK,
+            );
             return Some("git_head");
         }
+        // `git commit`, `reset` and `stash` do not touch `HEAD` but append
+        // to its reflog; a plain `git status` (an index refresh) does not.
+        // The file's time is only a pre-filter: `git reflog expire`, `gc` or
+        // `maintenance` rewrite every reflog without adding an entry, so a
+        // recent time counts only when the newest entry is itself recent.
+        let reflog = admin.join("logs").join("HEAD");
+        if newer(&reflog) && newest_reflog_entry_is_activity(&reflog, since) {
+            crate::worktree_status_activity::note_index_head_decides(
+                crate::worktree_status_activity::IDLE_STRIP_LOOK,
+            );
+            return Some("git_reflog");
+        }
+        index_newer = newer(&admin.join("index"));
     }
-    if newer(worktree) {
-        return Some("checkout_directory");
+    let directory_newer = newer(worktree);
+    let evidence = changed_file_activity(worktree, since, deadline);
+    if evidence.is_none() {
+        if index_newer {
+            crate::phase_telemetry::add(
+                "checkout_idle_strip_activity_index_uncorroborated",
+                Duration::ZERO,
+            );
+        }
+        if directory_newer {
+            crate::phase_telemetry::add(
+                "checkout_idle_strip_activity_checkout_directory_uncorroborated",
+                Duration::ZERO,
+            );
+        }
     }
-    if tracked_top_level_directories(worktree)
-        .iter()
-        .any(|name| newer(&worktree.join(name)))
-    {
-        return Some("tracked_directory");
-    }
-    // A deep edit touches none of the above: the changed files' own times
-    // (and their parents'). A probe that cannot tell (timeout, or its cap
-    // reached without evidence) leaves the answer to the checks above.
-    // A probe that could not complete keeps the session: nothing is
-    // stripped on evidence that was not read.
-    match crate::worktree_status_activity::recent_status_activity(worktree, since) {
+    evidence
+}
+
+/// The changed-file half of [`recent_file_activity`].
+fn changed_file_activity(
+    worktree: &Path,
+    since: std::time::SystemTime,
+    deadline: Instant,
+) -> Option<&'static str> {
+    // The changed files' own times (and their parents'). A probe that could
+    // not complete falls back to the walk below; a walk that cannot finish
+    // keeps the session: nothing is stripped on evidence that was not read.
+    let status_budget = crate::worktree_status_activity::idle_strip_status_budget(
+        deadline.saturating_duration_since(Instant::now()),
+    );
+    let verdict =
+        crate::worktree_status_activity::recent_status_activity(worktree, since, status_budget);
+    match verdict.activity {
         Some(true) => Some("changed_file"),
         Some(false) => None,
         // `git status` could not finish (a large checkout on a slow
@@ -587,12 +845,170 @@ pub(crate) fn recent_file_activity(
                 super::strip::StripKind::for_name(name)
                     .is_some_and(|kind| kind.witness(path, &[]).is_ok())
             },
+            &crate::worktree_status_activity::DependencyRoots {
+                candidate: &|_: &Path, name: &str| {
+                    super::strip::StripKind::for_name(name).is_some()
+                },
+                ignored: &|paths: &[PathBuf]| git_ignored_directories(worktree, paths),
+            },
         ) {
             Some(true) => Some("changed_file_walk"),
             Some(false) => None,
+            None if verdict.timed_out => Some(ACTIVITY_UNKNOWN_STATUS_TIMEOUT),
             None => Some(ACTIVITY_UNKNOWN),
         },
     }
+}
+
+/// For each directory of `paths`, whether the checkout's own ignore rules
+/// hide it: one `git check-ignore --no-index --stdin -z` for all of them (the
+/// rules only, so no index is read or written; NUL-separated, so a name with
+/// a space, a newline or non-ASCII bytes is exact). A failed or slow check,
+/// or a path outside the checkout, says no, so the walk looks inside.
+fn git_ignored_directories(worktree: &Path, paths: &[PathBuf]) -> Vec<bool> {
+    use std::io::{Seek as _, Write as _};
+    use std::os::unix::ffi::OsStrExt as _;
+    let _span = crate::phase_telemetry::span("worktree_ignore_check");
+    let mut answers = vec![false; paths.len()];
+    let relatives: Vec<Option<&Path>> = paths
+        .iter()
+        .map(|path| path.strip_prefix(worktree).ok())
+        .collect();
+    let mut input = Vec::new();
+    for relative in relatives.iter().flatten() {
+        input.extend_from_slice(relative.as_os_str().as_bytes());
+        input.push(0);
+    }
+    if input.is_empty() {
+        return answers;
+    }
+    crate::phase_telemetry::add_keyed("worktree_ignore_check_batch", "idle_strip", Duration::ZERO);
+    let Ok(mut file) = tempfile::tempfile() else {
+        return answers;
+    };
+    if file.write_all(&input).and_then(|()| file.rewind()).is_err() {
+        return answers;
+    }
+    let mut command = crate::git::git_command();
+    command
+        .args([
+            "--no-optional-locks",
+            "check-ignore",
+            "--no-index",
+            "--stdin",
+            "-z",
+        ])
+        .current_dir(worktree);
+    crate::git::prepare_git_child_io(&mut command);
+    let Ok(crate::bounded_output::LimitedOutput::Completed(output)) =
+        crate::bounded_output::output_with_input_limited(
+            &mut command,
+            file,
+            Duration::from_secs(5),
+            4 * 1024 * 1024,
+        )
+    else {
+        return answers;
+    };
+    // Exit 0: some path is ignored; 1: none is; anything else is an error.
+    if !matches!(output.status.code(), Some(0 | 1)) {
+        return answers;
+    }
+    let ignored: std::collections::BTreeSet<&[u8]> = output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|field| !field.is_empty())
+        .collect();
+    for (answer, relative) in answers.iter_mut().zip(&relatives) {
+        *answer =
+            relative.is_some_and(|relative| ignored.contains(relative.as_os_str().as_bytes()));
+    }
+    answers
+}
+
+/// What the open sessions' checkouts hold in regenerable directories, as far
+/// as the idle strip's paced measurements reach (see
+/// [`estimate_open_checkout_bytes`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CheckoutByteEstimate {
+    /// The worktree root (the directory holding the checkouts).
+    pub worktree_root: String,
+    /// Open sessions of this repository.
+    pub open_checkouts: usize,
+    /// Of those, the ones with a measurement.
+    pub sampled: usize,
+    /// Bytes measured across the sampled ones.
+    pub measured_bytes: u64,
+    /// `measured_bytes` plus the mean of the sampled checkouts still holding
+    /// directories for every checkout not sampled; `None` (unmeasured) while
+    /// no checkout has been sampled, which is not the same as zero bytes.
+    /// Left out of the JSON when `None`: a reader from before this field was
+    /// optional (a `u64` with a default) then reads the field as absent, not
+    /// a `null` it cannot parse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_bytes: Option<u64>,
+    pub observed_at_ms: i64,
+}
+
+/// The estimate for `open` sessions from `samples` (session id to measured
+/// bytes, `0` for a stripped one). A session without a measurement counts
+/// as the mean of the measured sessions that still hold bytes: the sessions
+/// examined first are the oldest, so a stripped one is no sign of what the
+/// rest hold.
+pub(crate) fn estimate_open_checkout_bytes(
+    open: &[i64],
+    samples: &BTreeMap<i64, u64>,
+) -> CheckoutByteEstimate {
+    let measured: Vec<u64> = open
+        .iter()
+        .filter_map(|id| samples.get(id))
+        .copied()
+        .collect();
+    let holding: Vec<u64> = measured
+        .iter()
+        .copied()
+        .filter(|bytes| *bytes > 0)
+        .collect();
+    let measured_bytes = measured
+        .iter()
+        .fold(0_u64, |sum, bytes| sum.saturating_add(*bytes));
+    let mean = if holding.is_empty() {
+        0
+    } else {
+        holding
+            .iter()
+            .fold(0_u64, |sum, bytes| sum.saturating_add(*bytes))
+            / u64::try_from(holding.len()).unwrap_or(u64::MAX).max(1)
+    };
+    let unsampled = u64::try_from(open.len().saturating_sub(measured.len())).unwrap_or(u64::MAX);
+    CheckoutByteEstimate {
+        worktree_root: String::new(),
+        open_checkouts: open.len(),
+        sampled: measured.len(),
+        measured_bytes,
+        estimated_bytes: (!measured.is_empty())
+            .then(|| measured_bytes.saturating_add(mean.saturating_mul(unsampled))),
+        observed_at_ms: 0,
+    }
+}
+
+/// Whether the Python environment at `relative` was created by the
+/// preparation that ran in `window` (epoch ms, start and completion): its
+/// `pyvenv.cfg`, which only creating the environment writes, is dated inside
+/// it. A step that declares files inside the environment but not its
+/// interpreter may only install into an environment made elsewhere; one that
+/// created it can create it again.
+pub(crate) fn environment_created_in(worktree: &Path, relative: &str, window: (i64, i64)) -> bool {
+    const SLACK_MS: i64 = 2_000;
+    std::fs::metadata(worktree.join(relative).join("pyvenv.cfg"))
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|since| i64::try_from(since.as_millis()).ok())
+        .is_some_and(|modified| {
+            modified >= window.0.saturating_sub(SLACK_MS)
+                && modified <= window.1.saturating_add(SLACK_MS)
+        })
 }
 
 impl Broker {
@@ -616,39 +1032,76 @@ impl Broker {
         }
         let deadline = deadline.min(run.deadline());
         let now_ms = crate::clock::epoch_ms();
-        let mut idle = match self.store_ref().live_sessions() {
+        let open: Vec<Session> = match self.store_ref().live_sessions() {
             Ok(sessions) => sessions
                 .into_iter()
                 .filter(|session| {
                     session.cleanup_state == crate::SessionCleanupState::Open
                         && session.origin == crate::SessionOrigin::Spawned
-                        && now_ms.saturating_sub(session.last_activity_at) >= idle_after_ms
                 })
-                .collect::<Vec<_>>(),
+                .collect(),
             Err(error) => {
                 crate::warn_unrecorded::<(), _>("list idle open sessions", Err(error));
                 return report;
             }
         };
+        let mut idle = open
+            .iter()
+            .filter(|session| now_ms.saturating_sub(session.last_activity_at) >= idle_after_ms)
+            .cloned()
+            .collect::<Vec<_>>();
         idle.sort_by_key(|session| (session.last_activity_at, session.id));
+        // Foreground work (an install, a gate) writing on the checkouts'
+        // volume has the disk first: examine only a few this pass.
+        let cap = {
+            let _span = crate::phase_telemetry::span("checkout_idle_strip_foreground_check");
+            let device = idle
+                .first()
+                .and_then(|session| Path::new(&session.worktree_path).parent())
+                .and_then(crate::foreground_io::device_of);
+            if device.is_some_and(|device| crate::foreground_io::active_on(&[device])) {
+                crate::phase_telemetry::add(
+                    "checkout_idle_strip_yielded_to_foreground",
+                    Duration::ZERO,
+                );
+                cap.min(IDLE_STRIP_FOREGROUND_CAP)
+            } else {
+                cap
+            }
+        };
         // A memo written under older coverage rules is set aside: every
         // idle session is examined once more under the current ones.
         let rules: u32 = self.meta_json(IDLE_STRIP_RULES_KEY);
-        let memo_outdated = rules != IDLE_STRIP_RULES;
+        let effective = crate::auto_cleanup::effective_venv_markers_checked(self.main_root());
+        let venv_markers = effective.names;
+        let markers_changed = crate::auto_cleanup::venv_markers_gained(
+            &self.meta_json::<Vec<String>>(IDLE_STRIP_MARKERS_KEY),
+            &venv_markers,
+        );
+        if markers_changed {
+            crate::phase_telemetry::add("checkout_idle_strip_memo_markers_changed", Duration::ZERO);
+        }
+        let memo_outdated = rules != IDLE_STRIP_RULES || markers_changed;
         let handled: BTreeMap<i64, i64> = if memo_outdated {
             crate::phase_telemetry::add("checkout_idle_strip_memo_outdated", Duration::ZERO);
             BTreeMap::new()
         } else {
             self.meta_json(IDLE_STRIP_DONE_KEY)
         };
-        let venv_markers = crate::auto_cleanup::venv_markers(self.main_root());
         let idle_hours = idle_after_ms / 3_600_000;
         let max_age_ms = artifact_max_age_ms(self.storage_context().host_state_dir.as_deref());
-        let handled_max_age: BTreeMap<i64, i64> = if max_age_ms.is_some() {
+        let handled_max_age: BTreeMap<i64, i64> = if max_age_ms.is_some() && !memo_outdated {
             self.meta_json(IDLE_STRIP_MAX_AGE_DONE_KEY)
         } else {
             BTreeMap::new()
         };
+        let refused_before: BTreeMap<i64, (i64, i64)> = if markers_changed {
+            BTreeMap::new()
+        } else {
+            self.meta_json(IDLE_STRIP_REFUSED_KEY)
+        };
+        let mut newly_refused: BTreeMap<i64, (i64, i64)> = BTreeMap::new();
+        let mut cleared_refusals: Vec<i64> = Vec::new();
         let mut newly_handled = BTreeMap::new();
         let mut newly_handled_max_age = BTreeMap::new();
         let mut listed = 0_usize;
@@ -662,6 +1115,17 @@ impl Broker {
             };
             if handled_now {
                 report.skipped_handled += 1;
+                continue;
+            }
+            if refused_before
+                .get(&session.id)
+                .is_some_and(|(activity, at)| {
+                    *activity == session.last_activity_at
+                        && now_ms.saturating_sub(*at) < IDLE_STRIP_REFUSAL_BACKOFF_MS
+                })
+            {
+                report.skipped_backoff += 1;
+                crate::phase_telemetry::add("checkout_idle_strip_skipped_backoff", Duration::ZERO);
                 continue;
             }
             report.idle_backlog += 1;
@@ -679,11 +1143,14 @@ impl Broker {
                 run,
                 checkout_deadline,
                 &venv_markers,
-                past_max_age,
+                max_age_ms
+                    .filter(|_| past_max_age)
+                    .map(|age| now_ms.saturating_sub(age)),
                 &mut report,
             ) {
                 IdleStrip::Done(stripped, on_demand) => {
                     if transient_before == super::strip::transient_refusals(&report.strip) {
+                        cleared_refusals.push(session.id);
                         newly_handled.insert(session.id, session.last_activity_at);
                         if past_max_age {
                             newly_handled_max_age.insert(session.id, session.last_activity_at);
@@ -752,6 +1219,12 @@ impl Broker {
                 }
                 IdleStrip::Refused(code) => {
                     note_idle_refusal(&mut report, code);
+                    if BACKOFF_REFUSALS.contains(&code) {
+                        newly_refused.insert(
+                            session.id,
+                            (session.last_activity_at, stored_refusal_time(code, now_ms)),
+                        );
+                    }
                     if code == "not_owned" || code == "preparation_not_configured" {
                         newly_handled.insert(session.id, session.last_activity_at);
                         if past_max_age {
@@ -766,6 +1239,34 @@ impl Broker {
                 }
             }
         }
+        if !newly_refused.is_empty() || !cleared_refusals.is_empty() {
+            crate::warn_unrecorded(
+                "remember sessions the idle strip refused",
+                self.update_meta_json(
+                    IDLE_STRIP_REFUSED_KEY,
+                    |stored: &mut BTreeMap<i64, (i64, i64)>| {
+                        for id in &cleared_refusals {
+                            stored.remove(id);
+                        }
+                        stored.extend(newly_refused.iter().map(|(id, seen)| (*id, *seen)));
+                        stored.retain(|_, (_, at)| {
+                            now_ms.saturating_sub(*at) < 8 * IDLE_STRIP_REFUSAL_BACKOFF_MS
+                        });
+                        while stored.len() > IDLE_STRIP_DONE_MAX {
+                            stored.pop_first();
+                        }
+                    },
+                ),
+            );
+        }
+        crate::warn_unrecorded(
+            "remember the idle strip's backlog",
+            self.store_ref()
+                .meta_set(IDLE_STRIP_BACKLOG_KEY, &report.idle_backlog.to_string())
+                .map_err(|error| error.to_string()),
+        );
+        self.sample_kept_checkouts(&mut report, deadline);
+        self.record_checkout_byte_estimate(&open, &report.samples, now_ms);
         if !newly_handled.is_empty() {
             crate::warn_unrecorded(
                 "remember idle-stripped sessions",
@@ -785,6 +1286,9 @@ impl Broker {
                     self.update_meta_json(
                         IDLE_STRIP_MAX_AGE_DONE_KEY,
                         |stored: &mut BTreeMap<i64, i64>| {
+                            if memo_outdated {
+                                stored.clear();
+                            }
                             stored.extend(newly_handled_max_age.iter().map(|(id, at)| (*id, *at)));
                             while stored.len() > IDLE_STRIP_DONE_MAX {
                                 stored.pop_first();
@@ -802,6 +1306,39 @@ impl Broker {
                 );
             }
         }
+        if markers_changed {
+            if newly_handled.is_empty() {
+                // The memo was not rewritten above: set the old one aside.
+                for key in [IDLE_STRIP_DONE_KEY, IDLE_STRIP_MAX_AGE_DONE_KEY] {
+                    crate::warn_unrecorded(
+                        "set aside the idle strip memo written under other venv markers",
+                        self.update_meta_json(key, |stored: &mut BTreeMap<i64, i64>| {
+                            stored.clear();
+                        }),
+                    );
+                }
+            }
+            // Never after a failed tip read: the set is then incomplete.
+            if effective.tip_read {
+                crate::warn_unrecorded(
+                    "record the venv markers the idle strip memo was written under",
+                    self.update_meta_json(IDLE_STRIP_MARKERS_KEY, |stored: &mut Vec<String>| {
+                        *stored = crate::auto_cleanup::venv_markers_record(&venv_markers);
+                    }),
+                );
+            }
+            // Refusals recorded under the old declarations no longer
+            // hold; this pass's own stay.
+            crate::warn_unrecorded(
+                "set aside idle strip refusals made under other venv markers",
+                self.update_meta_json(
+                    IDLE_STRIP_REFUSED_KEY,
+                    |stored: &mut BTreeMap<i64, (i64, i64)>| {
+                        stored.retain(|id, _| newly_refused.contains_key(id));
+                    },
+                ),
+            );
+        }
         crate::phase_telemetry::attach(
             "checkout_idle_strip",
             serde_json::json!({
@@ -810,16 +1347,19 @@ impl Broker {
                 "idle_sessions": idle.len(),
                 "backlog": report.idle_backlog,
                 "skipped_handled": report.skipped_handled,
+                "skipped_backoff": report.skipped_backoff,
                 "examined": report.strip.checkouts_examined,
                 "checkouts_stripped": report.strip.checkouts_stripped,
                 "directories_stripped": report.strip.directories_stripped,
                 "noted": report.noted,
                 "kept_recent_files": report.kept_recent_files,
+                "kept_sampled": report.kept_sampled,
                 "kept_not_declared_output": report.kept_not_declared,
                 "by_kind": report.by_kind,
                 "measure_ms": report.measure_ms,
                 "memo_outdated": memo_outdated,
                 "refused": report.strip.refused,
+                "move_failed_causes": report.strip.move_failed_causes,
                 "more_remaining": report.strip.more_remaining,
                 "phase_ms": {
                     "discover": report.strip.discover_ms,
@@ -837,10 +1377,12 @@ impl Broker {
         run: &mut super::retire::RetireRun,
         deadline: Instant,
         venv_markers: &[String],
-        past_max_age: bool,
+        receipt_stale_before_ms: Option<i64>,
         report: &mut IdleStripReport,
     ) -> IdleStrip {
         use IdleStrip::Refused;
+        // Set exactly when the session is idle for the artifact max age.
+        let past_max_age = receipt_stale_before_ms.is_some();
         if Instant::now() >= deadline {
             return Refused("deadline");
         }
@@ -866,7 +1408,28 @@ impl Broker {
             .collect::<Vec<_>>();
         match self.session_operations_unresolved_since_boot(session.id) {
             Ok(false) => {}
-            Ok(true) => return Refused("operation_unresolved"),
+            // A session idle for the artifact max age whose only unresolved
+            // work is a command's receipt that has not been written for as
+            // long never settled. A guarded command that is in fact running
+            // is still caught below: by its artifact-use producer marker and
+            // lock (`checkout_busy` or `checkout_marker_live`) and by the
+            // working-directory and open-file check.
+            Ok(true) => match receipt_stale_before_ms {
+                Some(stale_before) => {
+                    match self.session_operations_unresolved_ignoring_stale_receipts(
+                        session.id,
+                        stale_before,
+                    ) {
+                        Ok(false) => crate::phase_telemetry::add(
+                            "checkout_idle_strip_stale_receipts_ignored",
+                            Duration::ZERO,
+                        ),
+                        Ok(true) => return Refused("operation_unresolved"),
+                        Err(_) => return Refused("operations_unknown"),
+                    }
+                }
+                None => return Refused("operation_unresolved"),
+            },
             Err(_) => return Refused("operations_unknown"),
         }
         match crate::gates::checked_running_session_gates_until(
@@ -894,19 +1457,23 @@ impl Broker {
         if evidence == Some(ACTIVITY_UNKNOWN) {
             return Refused("activity_unknown");
         }
+        if evidence == Some(ACTIVITY_UNKNOWN_STATUS_TIMEOUT) {
+            return Refused("activity_unknown_status_timeout");
+        }
         if let Some(evidence) = evidence {
-            report.kept_recent_files += 1;
-            crate::phase_telemetry::add("checkout_idle_strip_kept_recent_files", Duration::ZERO);
-            crate::phase_telemetry::attach(
-                "checkout_idle_strip_recent_file_evidence",
-                serde_json::json!({ "session_id": session.id, "evidence": evidence }),
+            return self.keep_for_activity(
+                report,
+                session.id,
+                &worktree,
+                &declared_outputs,
+                evidence,
             );
-            return Refused("recent_file_activity");
         }
         drop(preconditions);
         report.strip.checkouts_listed += 1;
         let discover_started = Instant::now();
         let candidates = super::strip::regenerable_candidates(&worktree, deadline);
+        super::strip::note_discovery_outcome(super::strip::DiscoveryLane::Idle, &candidates);
         report.strip.discover_ms = report
             .strip
             .discover_ms
@@ -919,6 +1486,8 @@ impl Broker {
         // Only what the session's own preparation recreates: exact outputs
         // and environment roots first; workspace members only together with
         // (or after) their top-level `node_modules`.
+        let preparation_window =
+            crate::preparation::completed_preparation_window(self.main_root(), session.id);
         let mut primary = Vec::new();
         let mut members = Vec::new();
         let mut not_declared = Vec::new();
@@ -934,6 +1503,20 @@ impl Broker {
                     primary.push(candidate);
                 }
                 Some(Coverage::WorkspaceMember) => members.push(candidate),
+                // Its step declares files inside the environment but not its
+                // interpreter; the recorded preparation still proves it made
+                // the environment when `pyvenv.cfg` is dated inside the run.
+                Some(Coverage::EnvironmentRootUnproven)
+                    if preparation_window.is_some_and(|window| {
+                        environment_created_in(&worktree, &candidate.relative, window)
+                    }) =>
+                {
+                    crate::phase_telemetry::add(
+                        "checkout_idle_strip_covered_environment_root_recorded",
+                        Duration::ZERO,
+                    );
+                    primary.push(candidate);
+                }
                 Some(Coverage::EnvironmentRootUnproven) => {
                     *report
                         .strip
@@ -974,6 +1557,9 @@ impl Broker {
         }
         if candidates.is_empty() && members.is_empty() {
             tally_kinds(report, &all_candidates, &[], &BTreeMap::new());
+            if all_candidates.is_empty() {
+                report.samples.insert(session.id, 0);
+            }
             return IdleStrip::Done(Vec::new(), Vec::new());
         }
         // A complete open-file observation (shared by the run): any process
@@ -1061,9 +1647,18 @@ impl Broker {
         // candidates only), within this checkout's share of the pass budget.
         let mut covered = candidates.clone();
         covered.extend(members.iter().cloned());
+        if recent_regenerable_root(&worktree, &covered, since) {
+            return self.keep_for_activity(
+                report,
+                session.id,
+                &worktree,
+                &declared_outputs,
+                "regenerable_root",
+            );
+        }
         let sizes = self.measure_covered(report, &worktree, &covered, deadline);
-        // Every covered candidate is proved before anything moves (the
-        // pnpm-member proof reads the top-level `node_modules/.bin`).
+        // Every covered candidate is proved before anything moves (a
+        // pnpm member by its own shims, not the top-level `.bin`).
         let prove_started = Instant::now();
         let mut verdicts =
             super::strip::prove_strippable_all(&worktree, &covered, deadline, venv_markers);
@@ -1120,6 +1715,16 @@ impl Broker {
             }
         }
         tally_kinds(report, &all_candidates, &stripped, &sizes);
+        // What the checkout still holds, when every covered directory was
+        // measured (a partial measurement would understate it).
+        if sizes.len() == covered.len() {
+            let remaining = covered
+                .iter()
+                .filter(|candidate| !stripped.contains(&candidate.relative))
+                .filter_map(|candidate| sizes.get(&candidate.relative))
+                .fold(0_u64, |sum, bytes| sum.saturating_add(*bytes));
+            report.samples.insert(session.id, remaining);
+        }
         let on_demand = on_demand
             .into_iter()
             .filter(|relative| stripped.contains(relative))
@@ -1129,6 +1734,122 @@ impl Broker {
 }
 
 impl Broker {
+    /// Fold this pass's measurements into the remembered ones and write the
+    /// estimate `storage status` shows for this repository's worktree root.
+    fn record_checkout_byte_estimate(
+        &self,
+        open: &[Session],
+        measured: &BTreeMap<i64, u64>,
+        now_ms: i64,
+    ) {
+        let _span = crate::phase_telemetry::span("checkout_idle_strip_estimate");
+        let mut samples: BTreeMap<i64, u64> = self.meta_json(IDLE_STRIP_SAMPLES_KEY);
+        if !measured.is_empty() {
+            samples.extend(measured.iter().map(|(id, bytes)| (*id, *bytes)));
+            while samples.len() > IDLE_STRIP_SAMPLES_MAX {
+                samples.pop_first();
+            }
+            crate::warn_unrecorded(
+                "remember measured checkout bytes",
+                self.update_meta_json(IDLE_STRIP_SAMPLES_KEY, |stored: &mut BTreeMap<i64, u64>| {
+                    stored.extend(measured.iter().map(|(id, bytes)| (*id, *bytes)));
+                    while stored.len() > IDLE_STRIP_SAMPLES_MAX {
+                        stored.pop_first();
+                    }
+                }),
+            );
+        }
+        let ids: Vec<i64> = open.iter().map(|session| session.id).collect();
+        let mut estimate = estimate_open_checkout_bytes(&ids, &samples);
+        estimate.worktree_root = open
+            .first()
+            .and_then(|session| Path::new(&session.worktree_path).parent())
+            .map(|root| root.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        estimate.observed_at_ms = now_ms;
+        crate::phase_telemetry::attach(
+            "checkout_idle_strip_estimate",
+            serde_json::json!({
+                "open_checkouts": estimate.open_checkouts,
+                "sampled": estimate.sampled,
+                "measured_bytes": estimate.measured_bytes,
+                "estimated_bytes": estimate.estimated_bytes,
+            }),
+        );
+        crate::warn_unrecorded(
+            "record the open checkouts' byte estimate",
+            self.store_ref().meta_set(
+                IDLE_STRIP_ESTIMATE_KEY,
+                &serde_json::to_string(&estimate).unwrap_or_default(),
+            ),
+        );
+    }
+
+    /// Keep a checkout for recent file activity of kind `evidence`, and queue
+    /// it for byte measurement at the end of the pass.
+    fn keep_for_activity(
+        &self,
+        report: &mut IdleStripReport,
+        session_id: i64,
+        worktree: &Path,
+        declared_outputs: &[String],
+        evidence: &'static str,
+    ) -> IdleStrip {
+        report.kept_recent_files += 1;
+        crate::phase_telemetry::add("checkout_idle_strip_kept_recent_files", Duration::ZERO);
+        crate::phase_telemetry::attach(
+            "checkout_idle_strip_recent_file_evidence",
+            serde_json::json!({ "session_id": session_id, "evidence": evidence }),
+        );
+        if report.pending_kept.len() < IDLE_STRIP_KEPT_SAMPLES_PER_PASS {
+            report.pending_kept.push(PendingKeptSample {
+                session_id,
+                worktree: worktree.to_path_buf(),
+                declared_outputs: declared_outputs.to_vec(),
+            });
+        }
+        IdleStrip::Refused("recent_file_activity")
+    }
+
+    /// Measure what the checkouts kept for recent file activity hold in the
+    /// directories the strip would cover, for the byte estimate. Run after
+    /// every stripped checkout was measured, so it only uses what is left of
+    /// the pass's measurement budget.
+    fn sample_kept_checkouts(&self, report: &mut IdleStripReport, deadline: Instant) {
+        let pending = std::mem::take(&mut report.pending_kept);
+        for kept in pending {
+            if Instant::now() >= deadline
+                || Duration::from_millis(report.measure_ms) >= IDLE_STRIP_MEASURE_PASS_BUDGET
+            {
+                break;
+            }
+            let _span = crate::phase_telemetry::span("checkout_idle_strip_kept_sample");
+            let checkout_deadline = deadline.min(Instant::now() + IDLE_STRIP_CHECKOUT_BUDGET);
+            let discovered =
+                super::strip::regenerable_candidates(&kept.worktree, checkout_deadline);
+            super::strip::note_discovery_outcome(
+                super::strip::DiscoveryLane::IdleKeptSample,
+                &discovered,
+            );
+            let Ok(candidates) = discovered else {
+                continue;
+            };
+            let covered: Vec<_> = candidates
+                .into_iter()
+                .filter(|candidate| idle_coverage(&kept.declared_outputs, candidate).is_some())
+                .collect();
+            let sizes = self.measure_covered(report, &kept.worktree, &covered, checkout_deadline);
+            if sizes.len() == covered.len() {
+                let bytes = sizes
+                    .values()
+                    .fold(0_u64, |sum, bytes| sum.saturating_add(*bytes));
+                report.samples.insert(kept.session_id, bytes);
+                report.kept_sampled += 1;
+                crate::phase_telemetry::add("checkout_idle_strip_kept_sampled", Duration::ZERO);
+            }
+        }
+    }
+
     /// Bytes of `covered` candidates, within this checkout's budget and what
     /// is left of the pass budget; unmeasured ones are left out.
     fn measure_covered(
@@ -1179,7 +1900,16 @@ fn tally_kinds(
         }
         if stripped.contains(&candidate.relative) {
             tally.removed += 1;
-            tally.removed_bytes = tally.removed_bytes.saturating_add(bytes.unwrap_or(0));
+            match bytes {
+                Some(bytes) => tally.removed_bytes = tally.removed_bytes.saturating_add(bytes),
+                None => {
+                    tally.removed_unmeasured += 1;
+                    crate::phase_telemetry::add(
+                        "checkout_idle_strip_removed_unmeasured",
+                        Duration::ZERO,
+                    );
+                }
+            }
             crate::phase_telemetry::add(removed_counter(label), Duration::ZERO);
         } else {
             tally.kept += 1;
@@ -1192,6 +1922,146 @@ fn tally_kinds(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A probe that ran out of time on a loaded volume is asked again within
+    /// the half hour, not the two hours of a refusal whose cause lasts; the
+    /// stored time makes the one expiry rule agree.
+    #[test]
+    fn activity_unknown_backs_off_for_half_an_hour() {
+        assert_eq!(refusal_backoff_ms(ACTIVITY_UNKNOWN), 30 * 60_000);
+        assert_eq!(refusal_backoff_ms("operation_unresolved"), 2 * 3_600_000);
+        let now = 10_000_000_000_i64;
+        let stored = stored_refusal_time(ACTIVITY_UNKNOWN, now);
+        let within = |at: i64| at - stored < IDLE_STRIP_REFUSAL_BACKOFF_MS;
+        assert!(within(now + 29 * 60_000));
+        assert!(!within(now + 31 * 60_000));
+    }
+
+    /// A refusal because the status call itself ran out of its long budget
+    /// (and the walk could not finish) backs off for the two hours of a
+    /// lasting refusal, not the half hour of a briefly unlucky probe. Measured
+    /// on a busy volume: 46 of 67 status looks timed out at 2 s while the same
+    /// call takes 0.06 to 0.2 s unthrottled, so a look that still times out at
+    /// 8 s is a slow checkout, and retrying it every half hour spends 13 s
+    /// (8 s status plus the 5 s walk) on it again each time.
+    #[test]
+    fn a_status_timeout_backs_off_for_two_hours() {
+        assert_eq!(
+            refusal_backoff_ms(ACTIVITY_UNKNOWN_STATUS_TIMEOUT),
+            IDLE_STRIP_REFUSAL_BACKOFF_MS
+        );
+        assert!(BACKOFF_REFUSALS.contains(&ACTIVITY_UNKNOWN_STATUS_TIMEOUT));
+        assert!(
+            refusal_backoff_ms(ACTIVITY_UNKNOWN)
+                < refusal_backoff_ms(ACTIVITY_UNKNOWN_STATUS_TIMEOUT)
+        );
+        let now = 10_000_000_000_i64;
+        let stored = stored_refusal_time(ACTIVITY_UNKNOWN_STATUS_TIMEOUT, now);
+        assert!(now + 119 * 60_000 - stored < IDLE_STRIP_REFUSAL_BACKOFF_MS);
+        assert!(now + 121 * 60_000 - stored >= IDLE_STRIP_REFUSAL_BACKOFF_MS);
+    }
+
+    /// The idle strip's status look gets up to 8 s, leaving the walk's 5 s of
+    /// the 15 s checkout budget; the shared probe keeps its 2 s. Mutation
+    /// caught: using the shared budget for the strip.
+    #[test]
+    fn the_idle_strip_status_look_has_its_own_budget() {
+        use crate::worktree_status_activity::{STATUS_ACTIVITY_BUDGET, idle_strip_status_budget};
+        let secs = Duration::from_secs;
+        assert_eq!(STATUS_ACTIVITY_BUDGET, secs(2));
+        assert_eq!(
+            idle_strip_status_budget(IDLE_STRIP_CHECKOUT_BUDGET),
+            secs(8)
+        );
+        assert_eq!(idle_strip_status_budget(secs(11)), secs(6));
+        // Little time left: the shared budget, or what is left of the time.
+        assert_eq!(idle_strip_status_budget(secs(6)), secs(2));
+        assert_eq!(idle_strip_status_budget(secs(1)), secs(1));
+        assert_eq!(idle_strip_status_budget(Duration::ZERO), Duration::ZERO);
+    }
+
+    /// A status call that ran out of time, followed by a walk that cannot
+    /// finish, is the status-timeout refusal; a status that failed is not.
+    #[test]
+    fn a_timed_out_status_and_an_unfinished_walk_is_the_status_timeout_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(worktree)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{args:?}");
+        };
+        git(&["init", "-q"]);
+        let since = std::time::SystemTime::now();
+        crate::worktree_status_activity::remember_timeout(worktree);
+        assert_eq!(
+            changed_file_activity(worktree, since, Instant::now()),
+            Some(ACTIVITY_UNKNOWN_STATUS_TIMEOUT)
+        );
+    }
+
+    /// The batched ignore check answers as one `check-ignore` per directory
+    /// would: a directory the rules hide is true, a same-named one they do not
+    /// is false, names with spaces and non-ASCII characters are exact, and a
+    /// path outside the checkout is false.
+    #[test]
+    fn git_ignored_directories_matches_the_per_directory_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(worktree)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(
+            worktree.join(".gitignore"),
+            "node_modules/\n/apps/my app/target/\n/ünï/target/\n",
+        )
+        .unwrap();
+        let paths: Vec<PathBuf> = [
+            "apps/web/node_modules",
+            "src/target",
+            "apps/my app/target",
+            "ünï/target",
+            "apps/other app/target",
+            "src/node_modules",
+        ]
+        .iter()
+        .map(|relative| {
+            let path = worktree.join(relative);
+            std::fs::create_dir_all(&path).unwrap();
+            path
+        })
+        .chain([worktree.parent().unwrap().join("elsewhere")])
+        .collect();
+        let single = |path: &Path| {
+            let relative = path.strip_prefix(worktree).ok();
+            relative.is_some_and(|relative| {
+                std::process::Command::new("git")
+                    .args(["check-ignore", "-q", "--no-index", "--"])
+                    .arg(relative)
+                    .current_dir(worktree)
+                    .status()
+                    .unwrap()
+                    .success()
+            })
+        };
+        let expected: Vec<bool> = paths.iter().map(|path| single(path)).collect();
+        assert_eq!(
+            expected,
+            vec![true, false, true, true, false, true, false],
+            "the fixture's rules"
+        );
+        assert_eq!(git_ignored_directories(worktree, &paths), expected);
+        assert_eq!(git_ignored_directories(worktree, &[]), Vec::<bool>::new());
+    }
 
     #[test]
     fn every_refusal_has_its_own_counter() {
@@ -1206,6 +2076,7 @@ mod tests {
             "start_reserved",
             "recent_file_activity",
             "activity_unknown",
+            "activity_unknown_status_timeout",
             "checkout_busy",
             "checkout_marker_live",
             "checkout_lock_unknown",
@@ -1225,6 +2096,73 @@ mod tests {
         let note = idle_strip_note(7, &["node_modules".into(), "backend/.venv".into()], 4);
         assert!(note.contains("node_modules, backend/.venv"));
         assert!(note.contains("aethyme broker submit prepare --session 7"));
+    }
+
+    /// Sessions the estimate has no measurement for count as the mean of the
+    /// measured ones that still hold bytes; stripped ones count as zero and
+    /// do not pull that mean down.
+    #[test]
+    fn the_byte_estimate_extrapolates_from_sessions_still_holding_bytes() {
+        let samples = BTreeMap::from([(1, 0_u64), (2, 100), (3, 300), (9, 5_000)]);
+        let estimate = estimate_open_checkout_bytes(&[1, 2, 3, 4, 5], &samples);
+        assert_eq!(estimate.open_checkouts, 5);
+        assert_eq!(estimate.sampled, 3);
+        assert_eq!(estimate.measured_bytes, 400);
+        // Two unsampled sessions at the mean of 100 and 300.
+        assert_eq!(estimate.estimated_bytes, Some(400 + 2 * 200));
+        let nothing = estimate_open_checkout_bytes(&[4, 5], &BTreeMap::new());
+        // Nothing measured is unmeasured, not zero bytes.
+        assert_eq!((nothing.sampled, nothing.estimated_bytes), (0, None));
+    }
+
+    /// A removal whose size was not measured is counted apart; it never
+    /// adds 0 to `removed_bytes` as if it had been measured.
+    #[test]
+    fn an_unmeasured_removal_is_not_summed_as_zero_bytes() {
+        let candidate = |relative: &str| super::super::strip::StripCandidate {
+            relative: relative.into(),
+            kind: super::super::strip::StripKind::NodeModules,
+        };
+        let candidates = [candidate("a/node_modules"), candidate("b/node_modules")];
+        let stripped = ["a/node_modules".to_string(), "b/node_modules".to_string()];
+        let sizes = BTreeMap::from([("a/node_modules".to_string(), 700_u64)]);
+        let mut report = IdleStripReport::default();
+        tally_kinds(&mut report, &candidates, &stripped, &sizes);
+        let tally = report.by_kind.values().next().unwrap();
+        assert_eq!(tally.removed, 2);
+        assert_eq!((tally.removed_bytes, tally.removed_unmeasured), (700, 1));
+        let none = BTreeMap::new();
+        let mut report = IdleStripReport::default();
+        tally_kinds(&mut report, &candidates, &stripped, &none);
+        let tally = report.by_kind.values().next().unwrap();
+        assert_eq!((tally.removed_bytes, tally.removed_unmeasured), (0, 2));
+        let json = serde_json::to_value(tally).unwrap();
+        assert_eq!(json["removed_unmeasured"], 2);
+    }
+
+    /// An environment is proven created by a preparation only when its
+    /// `pyvenv.cfg` is dated inside that preparation's run.
+    #[test]
+    fn an_environment_is_created_by_the_preparation_that_dated_its_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("backend/.venv");
+        std::fs::create_dir_all(&root).unwrap();
+        let config = root.join("pyvenv.cfg");
+        std::fs::write(&config, "home = /usr/bin\n").unwrap();
+        let at = std::time::UNIX_EPOCH + Duration::from_millis(1_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&config)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+        let inside = (990_000, 1_010_000);
+        assert!(environment_created_in(dir.path(), "backend/.venv", inside));
+        let before = (1_100_000, 1_200_000);
+        assert!(!environment_created_in(dir.path(), "backend/.venv", before));
+        let after = (100_000, 900_000);
+        assert!(!environment_created_in(dir.path(), "backend/.venv", after));
+        assert!(!environment_created_in(dir.path(), "other/.venv", inside));
     }
 
     /// Past the artifact max age, an undeclared Cargo target goes too (Cargo
@@ -1354,8 +2292,9 @@ mod tests {
             .unwrap();
     }
 
-    /// A recent modification of the Git index, the checkout directory or a
-    /// tracked top-level directory is activity; old ones are not.
+    /// A recent `HEAD` or changed file is activity; a recent index, checkout
+    /// directory or tracked top-level directory alone is not (a stat refresh
+    /// or a lock file); old ones are not.
     #[test]
     fn recent_modification_times_count_as_activity() {
         let root = tempfile::tempdir().unwrap();
@@ -1390,6 +2329,7 @@ mod tests {
             for path in [
                 worktree.join(".git/index"),
                 worktree.join(".git/HEAD"),
+                worktree.join(".git/logs/HEAD"),
                 worktree.join("src"),
                 worktree.to_path_buf(),
             ] {
@@ -1398,23 +2338,41 @@ mod tests {
         };
         age_all();
         assert_eq!(recent_file_activity(worktree, since, far()), None);
+        // A checkout or switch rewrites `HEAD` itself.
+        set_mtime(&worktree.join(".git/HEAD"), std::time::SystemTime::now());
+        assert_eq!(
+            recent_file_activity(worktree, since, far()),
+            Some("git_head")
+        );
+        age_all();
+        // A commit, reset or stash appends to the reflog instead.
+        set_mtime(
+            &worktree.join(".git/logs/HEAD"),
+            std::time::SystemTime::now(),
+        );
+        assert_eq!(
+            recent_file_activity(worktree, since, far()),
+            Some("git_reflog")
+        );
+        age_all();
+        // A fresh index with no changed file (a stat refresh) is not activity.
+        set_mtime(&worktree.join(".git/index"), std::time::SystemTime::now());
+        assert_eq!(recent_file_activity(worktree, since, far()), None);
+        age_all();
+        set_mtime(&worktree.join("src"), std::time::SystemTime::now());
+        assert_eq!(recent_file_activity(worktree, since, far()), None);
+        age_all();
+        set_mtime(worktree, std::time::SystemTime::now());
+        assert_eq!(recent_file_activity(worktree, since, far()), None);
+        // The same fresh index with a freshly modified tracked file is.
+        age_all();
+        std::fs::write(worktree.join("src/lib.rs"), "w\n").unwrap();
         set_mtime(&worktree.join(".git/index"), std::time::SystemTime::now());
         assert_eq!(
             recent_file_activity(worktree, since, far()),
-            Some("git_index")
+            Some("changed_file")
         );
-        age_all();
-        set_mtime(&worktree.join("src"), std::time::SystemTime::now());
-        assert_eq!(
-            recent_file_activity(worktree, since, far()),
-            Some("tracked_directory")
-        );
-        age_all();
-        set_mtime(worktree, std::time::SystemTime::now());
-        assert_eq!(
-            recent_file_activity(worktree, since, far()),
-            Some("checkout_directory")
-        );
+        set_mtime(&worktree.join("src/lib.rs"), old);
         // A deep edit: only the file itself is new.
         std::fs::write(worktree.join("src/lib.rs"), "y\n").unwrap();
         age_all();
@@ -1439,6 +2397,305 @@ mod tests {
             Some(ACTIVITY_UNKNOWN)
         );
         crate::worktree_status_activity::STATUS_UNAVAILABLE_FOR_TEST.with(|cell| cell.set(false));
+    }
+
+    /// Real Git in a linked worktree: a commit (which leaves `HEAD`'s time
+    /// alone and writes the reflog and index) is activity, while a plain
+    /// `git status` that only refreshes the index is not. Mutations caught:
+    /// reading only `HEAD`, reading the index as activity.
+    #[test]
+    fn a_real_commit_is_activity_and_a_plain_status_refresh_is_not() {
+        let root = tempfile::tempdir().unwrap();
+        let main = root.path().join("main");
+        let linked = root.path().join("linked");
+        std::fs::create_dir_all(&main).unwrap();
+        let far = || Instant::now() + Duration::from_secs(60);
+        let git = |dir: &Path, args: &[&str]| {
+            assert!(
+                crate::git::git_command()
+                    .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                    .args(args)
+                    .current_dir(dir)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "git {args:?}"
+            );
+        };
+        git(&main, &["init", "-q"]);
+        std::fs::write(main.join("a.txt"), "x\n").unwrap();
+        git(&main, &["add", "."]);
+        git(&main, &["commit", "-qm", "init"]);
+        git(&main, &["worktree", "add", "-q", linked.to_str().unwrap()]);
+        let admin = git_admin_dir(&linked).expect("linked worktree admin dir");
+        let old = std::time::SystemTime::now() - Duration::from_secs(10 * 3600);
+        let since = std::time::SystemTime::now() - Duration::from_secs(4 * 3600);
+        let age_all = || {
+            for path in [
+                admin.join("index"),
+                admin.join("HEAD"),
+                admin.join("logs/HEAD"),
+                linked.join("a.txt"),
+                linked.clone(),
+            ] {
+                set_mtime(&path, old);
+            }
+        };
+        age_all();
+        assert_eq!(recent_file_activity(&linked, since, far()), None);
+
+        // A plain `git status` after a file's stat data changed refreshes
+        // (rewrites) the index: new index time, same content, no reflog.
+        set_mtime(&linked.join("a.txt"), old - Duration::from_secs(3600));
+        git(&linked, &["status", "--porcelain"]);
+        let index_time = std::fs::metadata(admin.join("index"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert!(index_time >= since, "the status refreshed the index");
+        assert_eq!(recent_file_activity(&linked, since, far()), None);
+
+        // A real commit leaves `HEAD` alone but writes the reflog.
+        age_all();
+        git(&linked, &["commit", "-q", "--allow-empty", "-m", "work"]);
+        let head_time = std::fs::metadata(admin.join("HEAD"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert!(head_time < since, "a commit does not rewrite HEAD");
+        assert_eq!(
+            recent_file_activity(&linked, since, far()),
+            Some("git_reflog")
+        );
+    }
+
+    /// A repository whose only commit is `age_hours` old (a real entry in
+    /// `.git/logs/HEAD`), everything else aged past the window.
+    fn repository_with_commit_aged(
+        root: &Path,
+        age_hours: u64,
+    ) -> (PathBuf, std::time::SystemTime) {
+        let worktree = root.join("repo");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let git = |args: &[&str], date: Option<String>| {
+            let mut command = crate::git::git_command();
+            command
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(&worktree);
+            if let Some(date) = date {
+                command
+                    .env("GIT_COMMITTER_DATE", &date)
+                    .env("GIT_AUTHOR_DATE", date);
+            }
+            assert!(command.status().unwrap().success(), "git {args:?}");
+        };
+        git(&["init", "-q"], None);
+        std::fs::write(worktree.join("a.txt"), "x\n").unwrap();
+        git(&["add", "."], None);
+        let entry = std::time::SystemTime::now() - Duration::from_secs(age_hours * 3600);
+        let epoch = entry
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        git(&["commit", "-qm", "init"], Some(format!("{epoch} +0000")));
+        let old = std::time::SystemTime::now() - Duration::from_secs(10 * 3600);
+        for path in [
+            worktree.join(".git/index"),
+            worktree.join(".git/HEAD"),
+            worktree.join("a.txt"),
+            worktree.clone(),
+        ] {
+            set_mtime(&path, old);
+        }
+        let since = std::time::SystemTime::now() - Duration::from_secs(4 * 3600);
+        (worktree, since)
+    }
+
+    /// A bulk reflog rewrite (`reflog expire`, `gc`) moves the file's time
+    /// without adding an entry: not activity. Mutation caught: treating the
+    /// file time alone as evidence.
+    #[test]
+    fn a_rewritten_reflog_with_an_old_newest_entry_is_not_activity() {
+        let root = tempfile::tempdir().unwrap();
+        let (worktree, since) = repository_with_commit_aged(root.path(), 72);
+        let far = Instant::now() + Duration::from_secs(60);
+        assert!(
+            crate::git::git_command()
+                .args(["reflog", "expire", "--expire=never", "--all"])
+                .current_dir(&worktree)
+                .status()
+                .unwrap()
+                .success()
+        );
+        set_mtime(
+            &worktree.join(".git/logs/HEAD"),
+            std::time::SystemTime::now(),
+        );
+        assert_eq!(recent_file_activity(&worktree, since, far), None);
+    }
+
+    /// A real commit within the window is activity. Mutation caught: a
+    /// parser or comparison that calls every entry old.
+    #[test]
+    fn a_fresh_reflog_entry_is_activity() {
+        let root = tempfile::tempdir().unwrap();
+        let (worktree, since) = repository_with_commit_aged(root.path(), 0);
+        let far = Instant::now() + Duration::from_secs(60);
+        assert_eq!(
+            recent_file_activity(&worktree, since, far),
+            Some("git_reflog")
+        );
+    }
+
+    /// An unparsable newest line is kept as activity (fail closed), even
+    /// when the entries before it are old. Mutation caught: treating an
+    /// unparsable line as old.
+    #[test]
+    fn a_garbage_newest_reflog_line_is_activity() {
+        let root = tempfile::tempdir().unwrap();
+        let (worktree, since) = repository_with_commit_aged(root.path(), 72);
+        let far = Instant::now() + Duration::from_secs(60);
+        let reflog = worktree.join(".git/logs/HEAD");
+        let mut text = std::fs::read_to_string(&reflog).unwrap();
+        text.push_str("this is not a reflog entry\n");
+        std::fs::write(&reflog, text).unwrap();
+        assert_eq!(
+            recent_file_activity(&worktree, since, far),
+            Some("git_reflog")
+        );
+    }
+
+    /// An old file time is no activity whatever the content (the cheap
+    /// pre-filter), and the tail parser fails closed on every malformed
+    /// shape and reads a well-formed one.
+    #[test]
+    fn the_reflog_tail_parser_reads_entries_and_fails_closed() {
+        let entry = |epoch: u64| {
+            format!(
+                "{0} {0} A B <a@b> {epoch} +0200\tcommit: x\n",
+                "0".repeat(40)
+            )
+        };
+        let two = format!("{}{}", entry(100), entry(200));
+        assert_eq!(
+            parse_reflog_tail(two.as_bytes(), true),
+            ReflogTail::Entry(200)
+        );
+        assert_eq!(
+            parse_reflog_tail(entry(7).trim_end().as_bytes(), true),
+            ReflogTail::Entry(7)
+        );
+        assert_eq!(parse_reflog_tail(b"", true), ReflogTail::Unproven);
+        assert_eq!(parse_reflog_tail(b"\n", true), ReflogTail::Unproven);
+        assert_eq!(parse_reflog_tail(b"junk\n", true), ReflogTail::Unproven);
+        assert_eq!(
+            parse_reflog_tail(b"a b 12 +02\tm\n", true),
+            ReflogTail::Unproven
+        );
+        assert_eq!(
+            parse_reflog_tail(b"a b xx +0200\tm\n", true),
+            ReflogTail::Unproven
+        );
+        assert_eq!(
+            parse_reflog_tail(b"a b 12 +0200 no tab\n", true),
+            ReflogTail::Unproven
+        );
+        // The newest line is longer than the bytes read: cut off in front.
+        assert_eq!(
+            parse_reflog_tail(b"ome 12 +0200\tmessage\n", false),
+            ReflogTail::Unproven
+        );
+        // A future entry (clock skew) is not before the window.
+        let since = std::time::SystemTime::now() - Duration::from_secs(3600);
+        let root = tempfile::tempdir().unwrap();
+        let reflog = root.path().join("HEAD");
+        let future = std::time::SystemTime::now() + Duration::from_secs(86_400);
+        let epoch = future
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        std::fs::write(&reflog, entry(epoch)).unwrap();
+        assert!(newest_reflog_entry_is_activity(&reflog, since));
+        // A missing reflog and a link are unproven, hence activity.
+        assert!(newest_reflog_entry_is_activity(
+            &root.path().join("none"),
+            since
+        ));
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&reflog, &link).unwrap();
+        assert!(newest_reflog_entry_is_activity(&link, since));
+    }
+
+    /// A covered directory the strip would remove that was created or
+    /// installed into recently is activity the changed-file probe cannot see
+    /// (it ignores gitignored paths); an old one is not. Mutation caught:
+    /// dropping the root check.
+    #[test]
+    fn a_fresh_dependency_directory_is_activity_and_an_old_one_is_not() {
+        let root = tempfile::tempdir().unwrap();
+        let worktree = root.path();
+        let candidate = |relative: &str| super::super::strip::StripCandidate {
+            relative: relative.to_string(),
+            kind: super::super::strip::StripKind::for_name("node_modules").unwrap(),
+        };
+        std::fs::create_dir_all(worktree.join("node_modules/dep")).unwrap();
+        std::fs::write(worktree.join("node_modules/.modules.yaml"), "x\n").unwrap();
+        std::fs::create_dir_all(worktree.join(".venv")).unwrap();
+        std::fs::write(worktree.join(".venv/pyvenv.cfg"), "home = /usr\n").unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(10 * 3600);
+        let since = std::time::SystemTime::now() - Duration::from_secs(4 * 3600);
+        let covered = [candidate("node_modules"), candidate(".venv")];
+        let age = || {
+            for path in [
+                "node_modules/.modules.yaml",
+                "node_modules/dep",
+                "node_modules",
+                ".venv/pyvenv.cfg",
+                ".venv",
+            ] {
+                set_mtime(&worktree.join(path), old);
+            }
+        };
+        age();
+        assert!(!recent_regenerable_root(worktree, &covered, since));
+        for fresh in [
+            "node_modules",
+            "node_modules/.modules.yaml",
+            ".venv",
+            ".venv/pyvenv.cfg",
+        ] {
+            age();
+            set_mtime(&worktree.join(fresh), std::time::SystemTime::now());
+            assert!(
+                recent_regenerable_root(worktree, &covered, since),
+                "{fresh}"
+            );
+        }
+    }
+
+    /// The optional estimate fields are left out of the JSON when unmeasured,
+    /// so a reader from before they were optional (a `u64` with a default)
+    /// still parses the record. Mutation caught: serialising `null`.
+    #[test]
+    fn an_unmeasured_estimate_is_absent_from_json_for_older_readers() {
+        #[derive(serde::Deserialize)]
+        struct Old {
+            #[serde(default)]
+            estimated_bytes: u64,
+            open_checkouts: usize,
+        }
+        let unmeasured = estimate_open_checkout_bytes(&[1, 2], &BTreeMap::new());
+        let json = serde_json::to_string(&unmeasured).unwrap();
+        assert!(!json.contains("estimated_bytes"), "{json}");
+        let old: Old = serde_json::from_str(&json).unwrap();
+        assert_eq!((old.estimated_bytes, old.open_checkouts), (0, 2));
+        let measured = estimate_open_checkout_bytes(&[1], &BTreeMap::from([(1, 7_u64)]));
+        let old: Old = serde_json::from_str(&serde_json::to_string(&measured).unwrap()).unwrap();
+        assert_eq!(old.estimated_bytes, 7);
+        let back: CheckoutByteEstimate =
+            serde_json::from_str(&serde_json::to_string(&unmeasured).unwrap()).unwrap();
+        assert_eq!(back.estimated_bytes, None);
     }
 
     /// The notice is created only when absent: a conflict notice is never
