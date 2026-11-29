@@ -85,7 +85,7 @@ dependencies = [
 
 [[package]]
 name = "aethyme-contract-check"
-version = "0.8.200"
+version = "0.8.201"
 dependencies = [
  "regex",
  "serde_json",
