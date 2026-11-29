@@ -5729,6 +5729,7 @@ impl LandedDeclineMemo {
     ) -> Option<DeclineMemoKey> {
         let tip = upstream_tip?;
         let worktree = Path::new(&session.worktree_path);
+        let head_span = crate::phase_telemetry::span("landed_memo_key_head");
         let head = match self
             .branch_tips
             .as_ref()
@@ -5740,6 +5741,8 @@ impl LandedDeclineMemo {
             }
             None => checkout_head(worktree)?,
         };
+        drop(head_span);
+        let _store_span = crate::phase_telemetry::span("landed_memo_key_store");
         let store = broker.store_ref();
         let merged = store
             .session_has_merged_pull_request_link(session.id)
@@ -8970,7 +8973,35 @@ impl Broker {
             if deadline_expired(deadline) {
                 break;
             }
-            let key = {
+            // A session the landed pre-check declines (a held claim, running
+            // work) needs no memo key: such a decline is never remembered, so
+            // the key would be read for nothing. A session with a remembered
+            // decline keeps the key and the memo's own skip.
+            let allow_snapshot = match deadline {
+                Some(deadline) => {
+                    deadline.saturating_duration_since(Instant::now())
+                        > crate::session_holder::PROCESS_TABLE_TIMEOUT + Duration::from_millis(100)
+                }
+                None => true,
+            };
+            let merged_lane = merged_pull_request_lane(
+                &session,
+                &merged_pull_requests,
+                &follow_ups,
+                merged_window_ms,
+            );
+            let prechecked = !decline_memo.entries.contains_key(&session.id)
+                && self.landed_precheck_would_decline(
+                    &session,
+                    merged_lane,
+                    now_ms(),
+                    &mut process_table,
+                    allow_snapshot,
+                    deadline,
+                );
+            let key = if prechecked {
+                None
+            } else {
                 let _span = crate::phase_telemetry::span("landed_likely_memo_key");
                 decline_memo.key(self, &session, upstream_tip)
             };
@@ -8984,13 +9015,6 @@ impl Broker {
             let _grant =
                 (grant == Some(session.id)).then(|| crate::broker::long_proof_grant(session.id));
             judged.insert(session.id);
-            let allow_snapshot = match deadline {
-                Some(deadline) => {
-                    deadline.saturating_duration_since(Instant::now())
-                        > crate::session_holder::PROCESS_TABLE_TIMEOUT + Duration::from_millis(100)
-                }
-                None => true,
-            };
             summary.landed_examined += 1;
             crate::phase_telemetry::add("landed_sessions_examined", Duration::ZERO);
             crate::phase_telemetry::add_distinct("landed_sessions_examined", session.id);
@@ -8999,12 +9023,6 @@ impl Broker {
             // A spawned session whose every pull request merged takes the
             // shorter merged window and its stricter running-work checks; any
             // other session keeps the landed window.
-            let merged_lane = merged_pull_request_lane(
-                &session,
-                &merged_pull_requests,
-                &follow_ups,
-                merged_window_ms,
-            );
             let outcome = if merged_lane {
                 summary.merged_examined += 1;
                 crate::phase_telemetry::add("landed_merged_pr_examined", Duration::ZERO);
