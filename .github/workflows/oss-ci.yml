@@ -353,7 +353,8 @@ jobs:
       # rust-cache keys on CARGO_* variables present when it restores.
       - name: Name the incremental cache generation
         id: incr
-        run: echo "day=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "day=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
 
       # rust-cache restores the third-party artefacts but deletes the
       # incremental directory, so every workspace crate compiled from scratch
