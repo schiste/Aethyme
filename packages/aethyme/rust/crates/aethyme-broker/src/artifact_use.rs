@@ -3485,6 +3485,82 @@ mod tests {
         assert_eq!(passed, 1);
     }
 
+    /// The proof that a producer is gone includes its process group: a leader
+    /// that exited while a descendant keeps the group alive still blocks, and
+    /// a reused PID passes only once the group is absent too.
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn a_live_process_group_keeps_a_marker_whose_leader_is_gone_or_reused() {
+        use std::os::unix::process::CommandExt;
+        let kill_group = |pgid: i32| {
+            // SAFETY: SIGKILL to the test's own process group.
+            unsafe { libc::kill(-pgid, libc::SIGKILL) };
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !crate::gates::gate_process_group_absent(pgid)
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let primary = tempfile::tempdir().unwrap();
+        let checkout = checkout(primary.path(), "checkout");
+        let locations = ArtifactUseLocations::resolve(primary.path(), &checkout).unwrap();
+        let blocked = || {
+            let (attempt, passed) =
+                try_artifact_use_reclaimer_past_exited_producers(primary.path(), &checkout)
+                    .unwrap();
+            (
+                matches!(attempt, ArtifactUseReclaimTry::Acquired(_)),
+                passed,
+            )
+        };
+
+        // The leader exits; its backgrounded child keeps the group alive.
+        let mut leader = Command::new("sh")
+            .args(["-c", "sleep 30 & read x"])
+            .stdin(std::process::Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = i32::try_from(leader.id()).unwrap();
+        let identity = ProcessStartIdentity::capture(pgid, pgid).unwrap();
+        drop(leader.stdin.take());
+        leader.wait().unwrap();
+        assert!(!crate::gates::gate_process_group_absent(pgid));
+        let mut orphaned = marker(&locations, "leader-gone".into());
+        orphaned.phase = ArtifactUsePhase::Running;
+        orphaned.process = Some(identity);
+        write_inventory_marker(&locations, &orphaned);
+        assert_eq!(blocked(), (false, 0), "a live group keeps the marker");
+        kill_group(pgid);
+        assert_eq!(blocked(), (true, 1), "an absent group releases it");
+        fs::remove_file(locations.marker_dir.join("leader-gone.json")).unwrap();
+
+        // A PID whose start token differs reads Reused: held while its group
+        // lives, passed once the group is gone.
+        let mut other = Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = i32::try_from(other.id()).unwrap();
+        let mut reused_identity = ProcessStartIdentity::capture(pid, pid).unwrap();
+        reused_identity.start_time = reused_identity.start_time.map(|token| token + 1);
+        assert_eq!(
+            observe_process_identity(&reused_identity),
+            ProcessIdentityObservation::Reused
+        );
+        let mut reused = marker(&locations, "reused".into());
+        reused.phase = ArtifactUsePhase::Running;
+        reused.process = Some(reused_identity);
+        write_inventory_marker(&locations, &reused);
+        assert_eq!(blocked(), (false, 0), "a reused PID alone is not proof");
+        other.kill().unwrap();
+        other.wait().unwrap();
+        kill_group(pid);
+        assert_eq!(blocked(), (true, 1));
+    }
+
     fn write_inventory_marker(locations: &ArtifactUseLocations, marker: &ArtifactUseMarker) {
         locations.ensure_marker_dir().unwrap();
         let path = locations.marker_dir.join(format!("{}.json", marker.nonce));
