@@ -1576,3 +1576,47 @@ fn a_claim_nothing_overlaps_does_not_assess_other_sessions() {
         "an overlapping claim still assesses its holder"
     );
 }
+
+#[test]
+fn the_landing_proof_skips_the_unsubmitted_commit_count_the_proof_never_reads() {
+    let (repo, _git) = landing_fixture();
+    let storage = crate::test_storage::TestStorage::new();
+    let mut broker = storage.open(repo.path()).unwrap();
+    let session = broker.start_worktree("proof-no-count", None).unwrap();
+    let worktree = Path::new(&session.worktree_path);
+    let work_git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(worktree)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}");
+    };
+    std::fs::write(worktree.join("unlanded.txt"), "never landed\n").unwrap();
+    work_git(&["add", "unlanded.txt"]);
+    work_git(&["commit", "-qm", "unlanded"]);
+    let checkout = crate::GitRepo::discover(worktree).unwrap();
+    let head = checkout.head_commit().unwrap();
+    let recorder = crate::phase_telemetry::Recorder::default();
+    let _installed = crate::phase_telemetry::install(recorder.clone());
+    let counted = |name: &str| recorder.totals().1.get(name).copied().unwrap_or(0);
+
+    let full = broker
+        .head_delivery(&session, &checkout, &head, &[])
+        .unwrap();
+    assert!(!full.head_is_delivered);
+    assert!(full.unsubmitted_commits > 0, "the finish path still counts");
+    assert_eq!(counted("head_delivery_unsubmitted_count_skipped"), 0);
+
+    let proof = broker
+        .head_delivery_for_landing(&session, &checkout, &head, &[])
+        .unwrap();
+    assert!(!proof.head_is_delivered);
+    assert!(!proof.on_remote_default && proof.default_landing.is_none());
+    assert_eq!(proof.unsubmitted_commits, 0);
+    assert_eq!(counted("head_delivery_unsubmitted_count_skipped"), 1);
+}
