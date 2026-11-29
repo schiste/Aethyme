@@ -99,3 +99,15 @@ undocumented_unsafe_blocks = "deny"
 
 [patch.crates-io]
 libsqlite3-sys = { path = "vendor/libsqlite3-sys-0.30.1" }
+
+# Tests parse and canonicalize megabytes of JSON and hash it (revision packets,
+# exchange pages). An unoptimized serde_json, canonical-JSON decoder and sha2
+# made one such test the 55 s straggler of the slowest CI shard; optimizing just
+# these hot, rarely edited crates cuts it about fourfold at a few seconds of
+# build time. Workspace crates other than aethyme-contracts stay unoptimized.
+[profile.dev.package.aethyme-contracts]
+opt-level = 3
+[profile.dev.package.serde_json]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
