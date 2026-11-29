@@ -3482,6 +3482,272 @@ impl Broker {
         Ok(outcome)
     }
 
+    /// The running-work checks every lane asks first once it looks at
+    /// operations: a running gate, an unresolved operation and, when
+    /// `check_merge_queue`, a submission still in flight. Database and run
+    /// directory reads only, no Git. `None` when none keeps the session.
+    /// One definition for the judgement under the claims and for the
+    /// landed pre-check, so the two cannot disagree.
+    fn running_work_keep(
+        &self,
+        session_id: i64,
+        deadline: Option<std::time::Instant>,
+        check_merge_queue: bool,
+    ) -> Option<(AbandonmentKeepReason, AbandonedSessionCloseOutcome)> {
+        let gates = {
+            let _span = crate::phase_telemetry::span("session_close_gates");
+            crate::gates::checked_running_session_gates_until(
+                self.main_root(),
+                session_id,
+                || deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline),
+                256,
+            )
+        };
+        let Some(gates) = gates else {
+            return Some((
+                AbandonmentKeepReason::GatesUnknown,
+                AbandonedSessionCloseOutcome::OperationEvidenceUnavailable,
+            ));
+        };
+        if !gates.is_empty() {
+            return Some((
+                AbandonmentKeepReason::GateRunning,
+                AbandonedSessionCloseOutcome::OperationActive,
+            ));
+        }
+        let unresolved_operations = {
+            let _span = crate::phase_telemetry::span("session_close_operations");
+            self.session_operations_unresolved_since_boot(session_id)
+        };
+        match unresolved_operations {
+            Ok(true) => {
+                return Some((
+                    AbandonmentKeepReason::OperationUnresolved,
+                    AbandonedSessionCloseOutcome::OperationActive,
+                ));
+            }
+            Ok(false) => {}
+            Err(_) => {
+                return Some((
+                    AbandonmentKeepReason::OperationsUnknown,
+                    AbandonedSessionCloseOutcome::OperationEvidenceUnavailable,
+                ));
+            }
+        }
+        // A submission still being simulated, gated or awaiting promotion
+        // is work in flight for this session.
+        if check_merge_queue {
+            let queue_entry = {
+                let _span = crate::phase_telemetry::span("session_close_merge_queue");
+                self.store_ref().latest_merge_queue_for_session(session_id)
+            };
+            match queue_entry {
+                Ok(Some(entry))
+                    if matches!(
+                        entry.status,
+                        crate::MergeStatus::Submitted
+                            | crate::MergeStatus::Simulating
+                            | crate::MergeStatus::Verified
+                    ) =>
+                {
+                    return Some((
+                        AbandonmentKeepReason::MergeQueueActive,
+                        AbandonedSessionCloseOutcome::OperationActive,
+                    ));
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    return Some((
+                        AbandonmentKeepReason::MergeQueueUnknown,
+                        AbandonedSessionCloseOutcome::OperationEvidenceUnavailable,
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    /// The landed lanes' cheap pre-check: a decline the judgement under the
+    /// claims would reach anyway, decided from the broker database and the
+    /// process table this pass already holds, before the first look, the
+    /// landing proof and the cleanliness listings run Git. It only ever keeps
+    /// a session: it returns a decline (`lease_held`, `operation_active` or
+    /// `operation_unknown`) or `None`, and a session it passes is judged in
+    /// full, unchanged. Each answer is the later check's own:
+    ///
+    /// - Operations: the same [`Self::running_work_keep`] the judgement asks,
+    ///   and only where the judgement asks it (the merged lane, or a holder
+    ///   binding that carries a task lease). A holder that moved on adds the
+    ///   check there too; it is not known here, so it is left to the full
+    ///   judgement.
+    /// - Explicit claims: the same unreleased, unexpired explicit leases and
+    ///   the same `assess_for_abandonment` liveness. Only the two holder
+    ///   states whose answer needs nothing written are decided: a holder gone
+    ///   with its absence already recorded (without the record the later
+    ///   check writes it, and a pre-check that never wrote it would keep the
+    ///   grace from ever starting), and a live holder that moved on whose
+    ///   task lease has not expired (an expired one is assessed on a
+    ///   different basis). No holder, an unreadable table and a shared
+    ///   service keep their full path, as does everything else.
+    fn landed_precheck_decline(
+        &self,
+        candidate: &crate::Session,
+        lane: SessionCloseLane,
+        decision_now_ms: i64,
+        process_table: &mut crate::session_holder::RecordedHolderProcessTable,
+        allow_process_snapshot: bool,
+        deadline: Option<std::time::Instant>,
+    ) -> Option<(AbandonmentKeepReason, AbandonedSessionCloseOutcome)> {
+        let merged_lane = match lane {
+            SessionCloseLane::Landed => false,
+            SessionCloseLane::MergedPullRequest => true,
+            SessionCloseLane::Abandonment | SessionCloseLane::NoWork => return None,
+        };
+        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+            return None;
+        }
+        let _span = crate::phase_telemetry::span("landed_precheck");
+        let session_id = candidate.id;
+        let holder_event = self
+            .store_ref()
+            .latest_session_holder_event(session_id)
+            .ok()?;
+        let task_lease_binding_present = holder_event
+            .as_ref()
+            .is_some_and(crate::session_holder::task_lease_binding_present);
+        if (merged_lane || task_lease_binding_present)
+            && let Some(kept) = self.running_work_keep(session_id, deadline, merged_lane)
+        {
+            return Some(kept);
+        }
+        let explicit_leases = self
+            .store_ref()
+            .unreleased_unexpired_leases_for_sessions_at(&[session_id], decision_now_ms)
+            .ok()?
+            .into_iter()
+            .filter(|lease| lease.kind == LeaseKind::Explicit)
+            .collect::<Vec<_>>();
+        if explicit_leases.is_empty() {
+            return None;
+        }
+        let event = holder_event?;
+        let holder = crate::session_holder::recorded_holder_liveness(
+            self.store_ref(),
+            session_id,
+            process_table,
+            allow_process_snapshot,
+        );
+        if holder.binding_event_id != Some(event.id) {
+            return None;
+        }
+        match holder.liveness {
+            crate::session_holder::RecordedHolderLiveness::Gone => {
+                if !matches!(
+                    crate::lease_liveness::gone_holder_recorded(self.store_ref(), session_id),
+                    Ok(true)
+                ) {
+                    return None;
+                }
+            }
+            crate::session_holder::RecordedHolderLiveness::Alive => {
+                // Landed lanes treat an expired task lease as no live holder
+                // (assessed on its own basis below the claims).
+                if crate::session_holder::task_lease_expired(
+                    &event,
+                    candidate.last_activity_at,
+                    decision_now_ms,
+                ) == Some(true)
+                {
+                    return None;
+                }
+                if !matches!(
+                    self.holder_moved_on(session_id, &event, candidate.last_activity_at),
+                    Ok(Some(_))
+                ) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        let policy = crate::lease_liveness::LeaseLivenessPolicy::load(self.main_root());
+        let table = process_table.table_for(session_id, event.id);
+        let liveness = crate::lease_liveness::assess_for_abandonment(
+            self.store_ref(),
+            &explicit_leases,
+            table,
+            decision_now_ms,
+            policy,
+        )
+        .ok()?;
+        liveness
+            .iter()
+            .any(|lease| lease.liveness_evidence.holds)
+            .then_some((
+                AbandonmentKeepReason::LeaseHeld,
+                AbandonedSessionCloseOutcome::LeaseHeld,
+            ))
+    }
+
+    /// [`Self::landed_precheck_decline`] with its telemetry, for the
+    /// judgement itself.
+    fn landed_precheck_keep(
+        &self,
+        candidate: &crate::Session,
+        lane: SessionCloseLane,
+        decision_now_ms: i64,
+        process_table: &mut crate::session_holder::RecordedHolderProcessTable,
+        allow_process_snapshot: bool,
+        deadline: Option<std::time::Instant>,
+    ) -> Option<AbandonedSessionCloseOutcome> {
+        let (reason, outcome) = self.landed_precheck_decline(
+            candidate,
+            lane,
+            decision_now_ms,
+            process_table,
+            allow_process_snapshot,
+            deadline,
+        )?;
+        let declined = LandedSessionDecline::from_outcome(outcome)?;
+        crate::phase_telemetry::add(
+            match declined {
+                LandedSessionDecline::LeaseHeld => "landed_precheck_declined_lease_held",
+                LandedSessionDecline::OperationActive => {
+                    "landed_precheck_declined_operation_active"
+                }
+                _ => "landed_precheck_declined_operation_unknown",
+            },
+            std::time::Duration::ZERO,
+        );
+        Some(keep_with(process_table, reason, outcome))
+    }
+
+    /// Whether the landed pre-check would decline `session` now, without
+    /// counting or noting anything: the likely-landed queue asks it before
+    /// computing a decline-memo key it would not use.
+    pub(crate) fn landed_precheck_would_decline(
+        &self,
+        session: &crate::Session,
+        merged_lane: bool,
+        decision_now_ms: i64,
+        process_table: &mut crate::session_holder::RecordedHolderProcessTable,
+        allow_process_snapshot: bool,
+        deadline: Option<std::time::Instant>,
+    ) -> bool {
+        self.landed_precheck_decline(
+            session,
+            if merged_lane {
+                SessionCloseLane::MergedPullRequest
+            } else {
+                SessionCloseLane::Landed
+            },
+            decision_now_ms,
+            process_table,
+            allow_process_snapshot,
+            deadline,
+        )
+        .is_some()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn judge_session_close(
         &mut self,
@@ -3744,6 +4010,19 @@ impl Broker {
                 );
             }
             return Ok(keep_with(process_table, reason, outcome));
+        }
+        // A held claim or running work is a database fact: decided here, it
+        // spares the first look, the landing proof and the cleanliness
+        // listings. Only a keep; a session it passes is judged in full below.
+        if let Some(kept) = self.landed_precheck_keep(
+            &candidate,
+            lane,
+            decision_now_ms,
+            process_table,
+            allow_process_snapshot,
+            deadline,
+        ) {
+            return Ok(kept);
         }
         // The merged-pull-request lane puts its probe off until just before
         // the operation claim: most of its sessions are kept by the proof.
@@ -4356,81 +4635,12 @@ impl Broker {
                     AbandonedSessionCloseOutcome::OperationEvidenceUnavailable,
                 ));
             }
-            let gates = {
-                let _span = crate::phase_telemetry::span("session_close_gates");
-                crate::gates::checked_running_session_gates_until(
-                    self.main_root(),
-                    session_id,
-                    || deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline),
-                    256,
-                )
-            };
-            let Some(gates) = gates else {
-                return Ok(keep_with(
-                    process_table,
-                    AbandonmentKeepReason::GatesUnknown,
-                    AbandonedSessionCloseOutcome::OperationEvidenceUnavailable,
-                ));
-            };
-            if !gates.is_empty() {
-                return Ok(keep_with(
-                    process_table,
-                    AbandonmentKeepReason::GateRunning,
-                    AbandonedSessionCloseOutcome::OperationActive,
-                ));
-            }
-            let unresolved_operations = {
-                let _span = crate::phase_telemetry::span("session_close_operations");
-                self.session_operations_unresolved_since_boot(session_id)
-            };
-            match unresolved_operations {
-                Ok(true) => {
-                    return Ok(keep_with(
-                        process_table,
-                        AbandonmentKeepReason::OperationUnresolved,
-                        AbandonedSessionCloseOutcome::OperationActive,
-                    ));
-                }
-                Ok(false) => {}
-                Err(_) => {
-                    return Ok(keep_with(
-                        process_table,
-                        AbandonmentKeepReason::OperationsUnknown,
-                        AbandonedSessionCloseOutcome::OperationEvidenceUnavailable,
-                    ));
-                }
-            }
-            // A submission still being simulated, gated or awaiting promotion
-            // is work in flight for this session.
-            if merged_lane || no_work_lane || moved_on_to.is_some() {
-                let queue_entry = {
-                    let _span = crate::phase_telemetry::span("session_close_merge_queue");
-                    self.store_ref().latest_merge_queue_for_session(session_id)
-                };
-                match queue_entry {
-                    Ok(Some(entry))
-                        if matches!(
-                            entry.status,
-                            crate::MergeStatus::Submitted
-                                | crate::MergeStatus::Simulating
-                                | crate::MergeStatus::Verified
-                        ) =>
-                    {
-                        return Ok(keep_with(
-                            process_table,
-                            AbandonmentKeepReason::MergeQueueActive,
-                            AbandonedSessionCloseOutcome::OperationActive,
-                        ));
-                    }
-                    Ok(_) => {}
-                    Err(_) => {
-                        return Ok(keep_with(
-                            process_table,
-                            AbandonmentKeepReason::MergeQueueUnknown,
-                            AbandonedSessionCloseOutcome::OperationEvidenceUnavailable,
-                        ));
-                    }
-                }
+            if let Some((reason, outcome)) = self.running_work_keep(
+                session_id,
+                deadline,
+                merged_lane || no_work_lane || moved_on_to.is_some(),
+            ) {
+                return Ok(keep_with(process_table, reason, outcome));
             }
             // Asked only inside this block: a Landed close of a session whose
             // holder has no task lease and has not moved on never reaches it.
@@ -9713,6 +9923,353 @@ mod generic_guarded_exec_tests {
                     .all(|lease| lease.released_at.is_some() == grace_elapsed)
             );
         }
+    }
+
+    /// A landed-lane session fixture for the pre-check tests: landed, aged,
+    /// bound to a plain holder that is gone (its absence already recorded),
+    /// optionally holding an explicit claim.
+    #[cfg(unix)]
+    #[derive(Clone, Copy, PartialEq)]
+    enum PrecheckHolder {
+        GoneRecorded,
+        GoneUnrecorded,
+        AliveMovedOn,
+    }
+
+    #[cfg(unix)]
+    fn precheck_session(
+        broker: &mut Broker,
+        repository: &Path,
+        label: &str,
+        explicit_claim: bool,
+        task_lease: bool,
+    ) -> (
+        crate::Session,
+        crate::session_holder::RecordedHolderProcessTable,
+    ) {
+        precheck_session_with(
+            broker,
+            repository,
+            label,
+            explicit_claim,
+            task_lease,
+            PrecheckHolder::GoneRecorded,
+        )
+    }
+
+    #[cfg(unix)]
+    fn precheck_session_with(
+        broker: &mut Broker,
+        repository: &Path,
+        label: &str,
+        explicit_claim: bool,
+        task_lease: bool,
+        state: PrecheckHolder,
+    ) -> (
+        crate::Session,
+        crate::session_holder::RecordedHolderProcessTable,
+    ) {
+        let session = landed_by_pull_request(
+            broker,
+            repository,
+            label,
+            aethyme_testkit::MergeStyle::MergeCommit,
+        );
+        if explicit_claim {
+            broker
+                .store()
+                .claim_lease(session.id, "tracked.txt", None)
+                .unwrap();
+        }
+        let old = age_worktree_for_task_retirement(broker, &session);
+        let holder = task_lease_holder(std::process::id() as i64);
+        let binding_id = if task_lease {
+            install_task_lease_binding(broker, &session, &holder, old)
+        } else {
+            broker
+                .store()
+                .append_event(
+                    crate::events::SESSION_HOLDER_BOUND,
+                    Some(session.id),
+                    Some(&crate::events::session_holder_bound_payload(
+                        &holder,
+                        "registered",
+                        None,
+                    )),
+                )
+                .unwrap();
+            broker
+                .store()
+                .latest_session_holder_event(session.id)
+                .unwrap()
+                .unwrap()
+                .id
+        };
+        if state == PrecheckHolder::GoneRecorded {
+            broker
+                .store()
+                .append_event(
+                    crate::events::SESSION_HOLDER_GONE,
+                    Some(session.id),
+                    Some(&crate::events::session_holder_gone_payload(&holder)),
+                )
+                .unwrap();
+        }
+        if state == PrecheckHolder::AliveMovedOn {
+            // The same process is bound to a newer session afterwards.
+            let other = broker
+                .start_worktree(&format!("{label} (newer)"), None)
+                .unwrap();
+            broker
+                .store()
+                .append_event(
+                    crate::events::SESSION_HOLDER_BOUND,
+                    Some(other.id),
+                    Some(&crate::events::session_holder_bound_payload(
+                        &holder,
+                        "registered",
+                        None,
+                    )),
+                )
+                .unwrap();
+        }
+        let mut table = synthetic_holder_process_table(
+            session.id,
+            binding_id,
+            &holder,
+            state == PrecheckHolder::AliveMovedOn,
+        );
+        table.install_process_use_snapshot_for_test(crate::reclaim::OpenFileSnapshot::Complete(
+            Vec::new(),
+        ));
+        (session, table)
+    }
+
+    /// One landed judgement under a telemetry recorder: the outcome and the
+    /// recorded counts.
+    #[cfg(unix)]
+    fn precheck_judgement(
+        broker: &mut Broker,
+        session: &crate::Session,
+        table: &mut crate::session_holder::RecordedHolderProcessTable,
+    ) -> (
+        AbandonedSessionCloseOutcome,
+        std::collections::BTreeMap<String, u64>,
+    ) {
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let outcome = {
+            let _installed = crate::phase_telemetry::install(recorder.clone());
+            broker
+                .try_close_landed_session(
+                    session.id,
+                    crate::clock::epoch_ms(),
+                    24 * 60 * 60 * 1_000,
+                    table,
+                    true,
+                    None,
+                )
+                .unwrap()
+        };
+        let (_, counts) = recorder.totals();
+        (
+            outcome,
+            counts
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+        )
+    }
+
+    /// A held explicit claim of a holder already recorded gone declines as
+    /// `lease_held` before any Git runs: no first look, no landing proof.
+    #[cfg(unix)]
+    #[test]
+    fn the_landed_precheck_declines_a_leased_session_without_git() {
+        let (repository, _storage, mut broker) = fixture();
+        let (session, mut table) = precheck_session(
+            &mut broker,
+            repository.path(),
+            "leased and landed",
+            true,
+            false,
+        );
+        let (outcome, counts) = precheck_judgement(&mut broker, &session, &mut table);
+        assert_eq!(
+            outcome,
+            AbandonedSessionCloseOutcome::LeaseHeld,
+            "{counts:?}"
+        );
+        assert_eq!(
+            counts.get("landed_precheck_declined_lease_held"),
+            Some(&1),
+            "{counts:?}"
+        );
+        assert!(!counts.contains_key("subprocess_git"), "{counts:?}");
+        assert!(!counts.contains_key("landed_proof"), "{counts:?}");
+        assert!(
+            !broker
+                .store()
+                .session(session.id)
+                .unwrap()
+                .status
+                .is_closed(),
+            "the pre-check only ever keeps a session"
+        );
+    }
+
+    /// A running coordinated operation (or one whose state cannot be read)
+    /// declines as `operation_active` (`operation_unknown`) before any Git
+    /// runs, where the judgement would ask the same question.
+    #[cfg(unix)]
+    #[test]
+    fn the_landed_precheck_declines_an_active_operation_without_git() {
+        for unreadable in [false, true] {
+            let (repository, _storage, mut broker) = fixture();
+            let (session, mut table) = precheck_session(
+                &mut broker,
+                repository.path(),
+                "operation in flight",
+                false,
+                true,
+            );
+            if unreadable {
+                broker
+                    .store()
+                    .connection()
+                    .execute("DROP TABLE coordinated_operations", [])
+                    .unwrap();
+            } else {
+                broker
+                    .store()
+                    .connection()
+                    .execute(
+                        "INSERT INTO coordinated_operations (session_id, provider, repository, \
+                         scope, effect, status, command_json, pid, created_at, updated_at) \
+                         VALUES (?1, 'git', 'fixture', 'scope', 'write', 'running', '[]', 1, 1, 1)",
+                        [session.id],
+                    )
+                    .unwrap();
+            }
+            let (outcome, counts) = precheck_judgement(&mut broker, &session, &mut table);
+            let (expected, counter, absent) = if unreadable {
+                (
+                    AbandonedSessionCloseOutcome::OperationEvidenceUnavailable,
+                    "landed_precheck_declined_operation_unknown",
+                    "landed_precheck_declined_operation_active",
+                )
+            } else {
+                (
+                    AbandonedSessionCloseOutcome::OperationActive,
+                    "landed_precheck_declined_operation_active",
+                    "landed_precheck_declined_operation_unknown",
+                )
+            };
+            assert_eq!(outcome, expected, "{counts:?}");
+            assert_eq!(counts.get(counter), Some(&1), "{counts:?}");
+            assert!(!counts.contains_key(absent), "{counts:?}");
+            assert!(!counts.contains_key("subprocess_git"), "{counts:?}");
+            assert!(!counts.contains_key("landed_proof"), "{counts:?}");
+        }
+    }
+
+    /// A holder gone with no gone event recorded yet is not decided by the
+    /// pre-check: the full judgement records the event, which starts the
+    /// stale grace. A pre-check that declined it would never write it.
+    #[cfg(unix)]
+    #[test]
+    fn the_landed_precheck_leaves_an_unrecorded_gone_holder_to_the_full_judgement() {
+        let (repository, _storage, mut broker) = fixture();
+        let (session, mut table) = precheck_session_with(
+            &mut broker,
+            repository.path(),
+            "gone and unrecorded",
+            true,
+            false,
+            PrecheckHolder::GoneUnrecorded,
+        );
+        assert!(
+            broker
+                .store()
+                .latest_session_holder_gone_event(session.id)
+                .unwrap()
+                .is_none()
+        );
+        let (outcome, counts) = precheck_judgement(&mut broker, &session, &mut table);
+        for declined in [
+            "landed_precheck_declined_lease_held",
+            "landed_precheck_declined_operation_active",
+            "landed_precheck_declined_operation_unknown",
+        ] {
+            assert!(!counts.contains_key(declined), "{declined}: {counts:?}");
+        }
+        assert!(
+            broker
+                .store()
+                .latest_session_holder_gone_event(session.id)
+                .unwrap()
+                .is_some(),
+            "the full judgement recorded the gone holder: {outcome:?} {counts:?}"
+        );
+        assert_eq!(
+            outcome,
+            AbandonedSessionCloseOutcome::LeaseHeld,
+            "{counts:?}"
+        );
+    }
+
+    /// A live holder that moved on to a newer session, with an unexpired task
+    /// lease, is decided by the pre-check; with an expired task lease it is
+    /// assessed on another basis and falls through to the full judgement.
+    #[cfg(unix)]
+    #[test]
+    fn the_landed_precheck_decides_a_moved_on_live_holder_only_without_an_expired_task_lease() {
+        for expired in [false, true] {
+            let (repository, _storage, mut broker) = fixture();
+            let (session, mut table) = precheck_session_with(
+                &mut broker,
+                repository.path(),
+                "alive and moved on",
+                true,
+                expired,
+                PrecheckHolder::AliveMovedOn,
+            );
+            let (_, counts) = precheck_judgement(&mut broker, &session, &mut table);
+            assert_eq!(
+                counts.get("landed_precheck_declined_lease_held").copied(),
+                if expired { None } else { Some(1) },
+                "expired={expired}: {counts:?}"
+            );
+            if !expired {
+                assert!(!counts.contains_key("subprocess_git"), "{counts:?}");
+            }
+        }
+    }
+
+    /// A session with neither a held claim nor running work passes the
+    /// pre-check and is judged in full, exactly as before: it runs Git and
+    /// the landing proof, and closes.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_the_landed_precheck_passes_is_judged_in_full() {
+        let (repository, _storage, mut broker) = fixture();
+        let (session, mut table) = precheck_session(
+            &mut broker,
+            repository.path(),
+            "landed and idle",
+            false,
+            true,
+        );
+        let (outcome, counts) = precheck_judgement(&mut broker, &session, &mut table);
+        assert_eq!(outcome, AbandonedSessionCloseOutcome::Closed, "{counts:?}");
+        for declined in [
+            "landed_precheck_declined_lease_held",
+            "landed_precheck_declined_operation_active",
+            "landed_precheck_declined_operation_unknown",
+        ] {
+            assert!(!counts.contains_key(declined), "{declined}: {counts:?}");
+        }
+        assert!(counts.contains_key("subprocess_git"), "{counts:?}");
+        assert!(counts.contains_key("landed_proof"), "{counts:?}");
     }
 
     struct ReleaseHookOnDrop(PathBuf);

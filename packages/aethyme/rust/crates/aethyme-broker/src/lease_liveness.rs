@@ -341,6 +341,18 @@ fn recorded_gone_since(
     Ok((gone.id > bound_id && same_holder).then_some(gone.ts))
 }
 
+/// Whether the broker already persisted that the session's current holder is
+/// gone, so a lease check reads the recorded grace instead of starting one.
+pub(crate) fn gone_holder_recorded(
+    store: &crate::BrokerStore,
+    session_id: i64,
+) -> Result<bool, crate::BrokerOpError> {
+    let Some(holder) = crate::session_holder::recorded_holder(store, session_id)? else {
+        return Ok(false);
+    };
+    Ok(recorded_gone_since(store, session_id, &holder)?.is_some())
+}
+
 /// Persist the first sighting of each live session's holder being gone, so
 /// the stale grace runs from that moment rather than restarting on every
 /// read. Returns the sessions recorded now.
