@@ -898,7 +898,9 @@ fn homebrew_tap_workflow_publishes_from_the_signed_manifest() {
     // release.yml hands stable tags to the reusable workflow, which is also
     // the retry path and, on main, the rehearsal.
     assert!(release.contains("uses: ./.github/workflows/homebrew-tap.yml"));
-    assert!(release.contains("if: ${{ !contains(github.ref_name, '-') }}"));
+    assert!(release.contains(
+        "if: ${{ success() && needs.verify-green-main.result == 'success' && !contains(github.ref_name, '-') }}"
+    ));
     assert!(!release.contains("git push origin HEAD:main"));
     for trigger in ["workflow_call:", "workflow_dispatch:", "push:"] {
         assert!(tap.contains(trigger), "homebrew-tap.yml lost {trigger}");
@@ -1390,7 +1392,7 @@ fn windows_release_builds_and_smokes_the_native_zip() {
         "x86_64-pc-windows-msvc",
         "Compress-Archive",
         "windows-release-smoke.ps1",
-        "needs: [build, build-windows]",
+        "needs: [verify-green-main, build, build-windows]",
         "windows_count",
         "test \"$windows_count\" = \"1\"",
         "Sign release assets with retry-safe legacy Cosign",
