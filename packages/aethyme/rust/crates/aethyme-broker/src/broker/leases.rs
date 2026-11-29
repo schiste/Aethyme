@@ -4470,13 +4470,28 @@ impl Broker {
                     ));
                 }
             }
+            // A `running` marker whose producer is proved gone (PID and
+            // start token absent or reused, process group absent, checked
+            // twice) leaks when a guarded command or gate is killed. It does
+            // not keep an abandoned session: measured on one busy repository,
+            // 165 keeps in 38 gc passes were all such markers. Markers
+            // without that proof, and a held lock, still keep it.
             let reclaimer = {
                 let _span = crate::phase_telemetry::span("session_close_artifact_use");
-                crate::file_lock::artifact_use::try_artifact_use_reclaimer(
+                crate::file_lock::artifact_use::try_artifact_use_reclaimer_past_exited_producers(
                     self.main_root(),
                     worktree,
                 )
             };
+            if let Ok((_, passed)) = &reclaimer {
+                for _ in 0..*passed {
+                    crate::phase_telemetry::add(
+                        "session_close_artifact_use_stale_recovered",
+                        std::time::Duration::ZERO,
+                    );
+                }
+            }
+            let reclaimer = reclaimer.map(|(attempt, _)| attempt);
             match reclaimer {
                 Ok(crate::file_lock::artifact_use::ArtifactUseReclaimTry::Acquired(reclaimer)) => {
                     _artifact_use_reclaimer = Some(reclaimer);
@@ -4496,11 +4511,22 @@ impl Broker {
                     ));
                 }
                 Ok(crate::file_lock::artifact_use::ArtifactUseReclaimTry::Blocked(
-                    crate::file_lock::artifact_use::ArtifactUseReclaimBlock::Contended
+                    block @ (crate::file_lock::artifact_use::ArtifactUseReclaimBlock::Contended
                     | crate::file_lock::artifact_use::ArtifactUseReclaimBlock::UnknownProducer {
                         ..
-                    },
+                    }),
                 )) => {
+                    crate::phase_telemetry::add(
+                        if matches!(
+                            block,
+                            crate::file_lock::artifact_use::ArtifactUseReclaimBlock::Contended
+                        ) {
+                            "session_close_artifact_use_blocked_contended"
+                        } else {
+                            "session_close_artifact_use_blocked_unknown_producer"
+                        },
+                        std::time::Duration::ZERO,
+                    );
                     return Ok(keep_with(
                         process_table,
                         AbandonmentKeepReason::ArtifactProducerActive,
