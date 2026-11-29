@@ -4,6 +4,29 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.194] - 2026-11-29
+
+### Changed
+
+- The idle strip no longer mistakes a rewritten reflog for a commit. On the busiest repository, 0.8.193 examined 568 idle sessions in 9 passes and stripped none: 552 were refused `recent_file_activity` on `git_reflog` evidence, because a bulk `git gc` (reflog expire) at 23:19 had rewritten 705 of 711 worktree reflogs without adding an entry; their newest entries were weeks old. A recent `logs/HEAD` mtime now counts only when the newest entry's time is inside the activity window. The tail is read with a 4 KiB bound and without following links; an unreadable, empty, oversized or malformed last line, or an entry dated in the future, still counts as activity (#2098).
+- After a clean `git status`, the unsaved-work proof reads the checkout's `.git` entry directly instead of running `git rev-parse --absolute-git-dir`, one fewer Git child per clean candidate. A missing, malformed or dangling entry keeps the checkout, as a failed `rev-parse` did (#2093).
+
+### Added
+
+- Attachment `git_child_by_subcommand` (`{count, total_ms, max_ms}` per Git subcommand, from a fixed list of operation names; anything else is `other`), recorded with `subprocess_git` in the same recorder. On the busiest repository gc rows logged about 122,000 Git children in 301 runs with no way to attribute them (#2093).
+- Counters `proof_git_dir_read_directly` (#2093), `checkout_idle_strip_activity_reflog_rewritten_uncorroborated` and `checkout_idle_strip_activity_reflog_unparsable` (#2098). Documented in `cross-process-consumers.md`.
+
+### Build and release
+
+- OSS CI's "Product path (no Python on PATH)" job installs the router and its siblings in the dev profile (`cargo install --debug --locked`) on the shared test dependency cache. It was the workflow's longest job, 434 s median with a 403 s release-mode install; two runs took 171 s and 130 s (#2095).
+- Measured from 0.8.193 on the busiest repository: `unexpected_content` refusals 92 (8 passes) → 0; `checkout_strip_venv_markers_from_integration` 9, `tip_read_failed` 0; free space on the repositories volume 256 → 321 GiB.
+
+### Upgrade notes
+
+- Expect the first passes after upgrade to strip many idle sessions on repositories whose reflogs a recent `git gc` rewrote (#2098).
+- A commit made with a pinned committer date (`GIT_COMMITTER_DATE`) writes that date into the reflog, so it is no longer reflog evidence; `HEAD`, file and status evidence still apply, and the strip only removes regenerable dependency directories (#2098).
+- `git_child_by_subcommand` is new in gc and command rows; older readers ignore it (#2093).
+
 ## [0.8.193] - 2026-11-28
 
 ### Changed
