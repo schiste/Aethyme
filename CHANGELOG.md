@@ -4,6 +4,27 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.199] - 2026-11-29
+
+### Fixed
+
+- The abandoned-session close no longer keeps a session as `artifact_producer_active` for a producer marker whose process is provably gone. Producers (gates, guarded exec, prepare) write a durable marker before dispatch, and a killed command leaks it. On the busiest repository, 88 of 414 stale open sessions held 123 leaked markers, and every one of their 119 `running` markers named a process that no longer exists. The close now uses the same exited-producer pass as the idle strip. A `running` marker is passed only when its PID and start token are absent or reused and its process group is absent, checked twice. A live producer, a marker without a process identity, a pre-dispatch marker, a live process group whose leader exited, and a held lock still keep the session. The marker stays in place, and the open-file check still runs twice (#2114).
+
+### Added
+
+- Unattended cleanup reconciles leaked artifact-use markers of closed sessions. Where the strict reclaimer finds an unknown producer, auto-cleanup runs the existing `gc artifact-use reconcile` plan and apply, with the same closed-cohort, registry-witness and producer-exited proof, under the layout and checkout locks and checked against the plan digest. It then retries the strict reclaimer once, and the checkout is removed only through the usual cleanliness, containment, open-file and deletion-gate checks. It handles at most 16 checkouts per pass and skips once the pass deadline has passed. Before this, leaked markers kept closed checkouts indefinitely until an operator ran the reconcile command (#2115).
+- Counters `session_close_artifact_use_blocked_{contended,unknown_producer}` and `session_close_artifact_use_stale_recovered` (#2114); span `artifact_use_auto_reconcile` and counters `artifact_use_auto_reconcile_{removed,kept_live,kept_unproven,failed}` (#2115). Documented in `cross-process-consumers.md`.
+
+### Build and release
+
+- The release pipeline installs as soon as the gating "Attach to GitHub release" job succeeds. Before, it waited for the whole release workflow, including the macOS test suite, which `release.yml` declares as no release gate. On the last three releases the assets were attached 16–19 minutes in, and the run completed 30–41 minutes later (46225825026: 04:56 → 05:27; 46238033313: 07:45 → 08:18; 46253135770: 10:54 → 11:35, with one macOS shard re-run). The macOS result is still awaited, reported, and its failed jobs re-run once after the install.
+- Measured from 0.8.198 on the busiest repository (136 heavy gc rows against 181 of 0.8.197): average heavy gc run 54.2 s → 42.5 s; CPU 26.9 s → 22.7 s; `preparation_status_invalid_runtime_probe_failure` 276 per 70 rows → 0; `session_close_preparation_activity_idle` 1,210. Actions cache usage after the first prune on `main` was 12.18 GB → 4.07 GB (#2111, #2112).
+
+### Upgrade notes
+
+- Expect more abandoned sessions to close, and more closed checkouts to be removed, on the first passes after upgrade on repositories with leaked producer markers. The single host deleter slot, the memory-pressure check and the pass deadline pace the removals (#2114, #2115).
+- `artifact_use_auto_reconcile_kept_live` counts every marker the plan retains (pre-dispatch, outside the cohort, no registry witness, identity mismatch), not only live producers. A plan whose digest changed under a race counts as `_failed` (#2115).
+
 ## [0.8.198] - 2026-11-29
 
 ### Fixed
