@@ -2648,7 +2648,10 @@ mod lane_tests {
         assert_eq!(outcome, Outcome::OperationActive);
         assert_eq!(keep, Some(AbandonmentKeepReason::ArtifactProducerActive));
         assert_eq!(
-            phase_count(&recorder, "session_close_artifact_use_blocked_unknown_producer"),
+            phase_count(
+                &recorder,
+                "session_close_artifact_use_blocked_unknown_producer"
+            ),
             1
         );
         assert_eq!(
