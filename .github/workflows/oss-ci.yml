@@ -351,11 +351,38 @@ jobs:
       # Third-party crates already build without it (.cargo/config.toml), so
       # the restored dependency cache stays valid. Set on this step only:
       # rust-cache keys on CARGO_* variables present when it restores.
+      - name: Name the incremental cache generation
+        id: incr
+        run: echo "day=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+
+      # rust-cache restores the third-party artefacts but deletes the
+      # incremental directory, so every workspace crate compiled from scratch
+      # (aethyme-broker and its unit tests are ~150 s of the ~190 s build).
+      # Main keeps that directory in its own cache, one entry per day, and the
+      # archive build turns incremental on for itself only; third-party crates
+      # never build incrementally, so the restored dependency cache stays valid.
+      - name: Restore test-build incremental state
+        id: incr_restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: packages/aethyme/rust/target/debug/incremental
+          key: test-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-${{ steps.incr.outputs.day }}
+          restore-keys: |
+            test-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-
+
       - name: Build the test archive
         env:
           CARGO_PROFILE_DEV_DEBUG: "0"
           CARGO_PROFILE_TEST_DEBUG: "0"
+          CARGO_INCREMENTAL: "1"
         run: ../scripts/test-like-ci.sh --archive "$RUNNER_TEMP/rust-tests.tar.zst"
+
+      - name: Save test-build incremental state
+        if: ${{ success() && steps.incr_restore.outputs.cache-hit != 'true' && github.ref == 'refs/heads/agent/oss-ci-critical-path-speedup' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: packages/aethyme/rust/target/debug/incremental
+          key: test-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-${{ steps.incr.outputs.day }}
 
       - name: Record the build facts
         run: |
