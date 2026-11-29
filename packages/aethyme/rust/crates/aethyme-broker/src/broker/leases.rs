@@ -2758,7 +2758,7 @@ impl Broker {
                 // on error): any timeout makes the search inconclusive.
                 let timeouts_before = crate::git::git_timeout_generation();
                 let delivery = self
-                    .head_delivery(session, &checkout, &head, &queue)
+                    .head_delivery_for_landing(session, &checkout, &head, &queue)
                     .map_err(|_| unknown(LandedSessionDecline::LandingUnknown))?;
                 if crate::git::git_timeout_generation() != timeouts_before {
                     crate::phase_telemetry::add(
