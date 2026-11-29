@@ -5743,13 +5743,37 @@ impl LandedDeclineMemo {
         ))
     }
 
+    /// Why no remembered decline answered: `landed_decline_memo_miss_`
+    /// `no_record`, `head_changed`, `tip_changed` (same head, the tip moved),
+    /// or `other` (the remembered key differs in its evidence).
+    fn miss_counter(recorded: Option<&str>, key: &str) -> &'static str {
+        let Some(recorded) = recorded else {
+            return "landed_decline_memo_miss_no_record";
+        };
+        let mut recorded_parts = recorded.split(' ');
+        let mut key_parts = key.split(' ');
+        let (recorded_head, recorded_tip) = (recorded_parts.next(), recorded_parts.next());
+        let (head, tip) = (key_parts.next(), key_parts.next());
+        if recorded_head != head {
+            "landed_decline_memo_miss_head_changed"
+        } else if recorded_tip != tip {
+            "landed_decline_memo_miss_tip_changed"
+        } else {
+            "landed_decline_memo_miss_other"
+        }
+    }
+
     fn remembered(
         &self,
         session_id: i64,
         key: &str,
     ) -> Option<crate::broker::LandedSessionDecline> {
-        let (recorded, code) = self.entries.get(&session_id)?;
+        let Some((recorded, code)) = self.entries.get(&session_id) else {
+            crate::phase_telemetry::add(Self::miss_counter(None, key), Duration::ZERO);
+            return None;
+        };
         if recorded != key {
+            crate::phase_telemetry::add(Self::miss_counter(Some(recorded), key), Duration::ZERO);
             return None;
         }
         match code.as_str() {
@@ -18921,6 +18945,61 @@ mod tests {
             next_lap.landed_sessions_declined.get("no_landing_evidence"),
             Some(&3)
         );
+    }
+
+    /// One landed-lane pass under a fresh telemetry recorder: the report and
+    /// the pass's `phase_counts`.
+    #[cfg(unix)]
+    fn counted_landed_pass(
+        broker: &mut crate::Broker,
+    ) -> (
+        super::AutoCleanupReport,
+        std::collections::BTreeMap<String, u64>,
+    ) {
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let report = {
+            let _installed = crate::phase_telemetry::install(recorder.clone());
+            broker.auto_cleanup_now(None).unwrap().unwrap()
+        };
+        (report, recorder.totals().1)
+    }
+
+    /// Move the fetched default-branch tip by landing an unrelated session.
+    #[cfg(unix)]
+    fn move_default_tip(broker: &mut crate::Broker, label: &str) {
+        landed_lane_session(
+            broker,
+            label,
+            Some(aethyme_testkit::MergeStyle::MergeCommit),
+        );
+    }
+
+    /// A decline that does read the tip (`no_landing_evidence`) is still
+    /// keyed on it, and the memo says why it missed.
+    #[cfg(unix)]
+    #[test]
+    fn decline_memo_misses_are_attributed_to_their_cause() {
+        let (_owner, _storage, mut broker) = landed_lane_fixture(None);
+        let (session, _) = landed_lane_session(&mut broker, "never lands", None);
+        quiet_with_gone_holder(&mut broker, &session, 30);
+        let (_, first) = counted_landed_pass(&mut broker);
+        assert_eq!(
+            first.get("landed_decline_memo_miss_no_record"),
+            Some(&1),
+            "{first:?}"
+        );
+
+        let (_, same) = counted_landed_pass(&mut broker);
+        assert_eq!(same.get("landed_decline_memo_skips"), Some(&1), "{same:?}");
+
+        move_default_tip(&mut broker, "moves the default branch");
+        let (_, moved) = counted_landed_pass(&mut broker);
+        assert_eq!(
+            moved.get("landed_decline_memo_miss_tip_changed"),
+            Some(&1),
+            "{moved:?}"
+        );
+        assert_eq!(moved.get("landed_decline_memo_skips"), None, "{moved:?}");
     }
 
     /// `broker status` shows the last pass's landed-lane counts per reason.
