@@ -2107,7 +2107,25 @@ impl Broker {
         // then the archive-verified close at the class window).
         let class_window_reached = matches!(verdict, stale::StaleClassVerdict::Due { .. });
         process_table.note_early_safe_close(false);
-        if !class_window_reached {
+        if !class_window_reached && process_table.process_listing_denied() {
+            // A pass refused the process listing closes nothing: the early
+            // close below also needs a complete listing, so its Git checks
+            // (a status of the checkout, a remote ask) would only be thrown
+            // away. The session is deferred, with no not-due memory and no
+            // notice, for a pass that can list processes to judge.
+            crate::phase_telemetry::add(
+                "abandonment_safety_skipped_process_table_denied",
+                std::time::Duration::ZERO,
+            );
+            let notice_ahead = matches!(verdict, stale::StaleClassVerdict::NeedsNotice { .. });
+            if under_claims || !notice_ahead {
+                return Err(keep_with(
+                    process_table,
+                    AbandonmentKeepReason::HolderProcessTableDenied,
+                    AbandonedSessionCloseOutcome::HolderUnavailable,
+                ));
+            }
+        } else if !class_window_reached {
             match self.abandonment_safety_check(session) {
                 Ok(()) => {
                     process_table.note_early_safe_close(true);

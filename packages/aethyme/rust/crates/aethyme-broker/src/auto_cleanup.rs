@@ -5835,6 +5835,16 @@ impl LandedDeclineMemo {
             }
             _ => None,
         };
+        if entry.is_none() {
+            // The next lap's `no_record` misses come from these: a decline
+            // that depends on state outside the key (holder liveness,
+            // operations, uncommitted content, budget) is never remembered.
+            crate::phase_telemetry::add_keyed(
+                "landed_decline_memo_unrecorded",
+                decline.map_or("closed", crate::broker::LandedSessionDecline::code),
+                Duration::ZERO,
+            );
+        }
         let changed = match entry {
             Some(entry) => self.entries.insert(session_id, entry.clone()) != Some(entry),
             None => self.entries.remove(&session_id).is_some(),
@@ -19433,6 +19443,46 @@ mod tests {
             "{moved:?}"
         );
         assert_eq!(moved.get("landed_decline_memo_skips"), None, "{moved:?}");
+    }
+
+    /// A decline the memo cannot remember (here an unmerged pull request) is
+    /// counted by kind, so the next lap's `no_record` misses are attributable;
+    /// a remembered decline is not counted.
+    #[cfg(unix)]
+    #[test]
+    fn unrecordable_declines_are_attributed_by_kind() {
+        let (_owner, _storage, mut broker) = landed_lane_fixture(None);
+        let (never_lands, _) = landed_lane_session(&mut broker, "never lands", None);
+        quiet_with_gone_holder(&mut broker, &never_lands, 30);
+        let (open_pr, _) = landed_lane_session(&mut broker, "open pull request", None);
+        quiet_with_gone_holder(&mut broker, &open_pr, 30);
+        broker
+            .store()
+            .connection()
+            .execute(
+                "INSERT INTO pull_request_session_links (repository, pr_number, session_id, linked_at, link_source) VALUES ('fixture', 7, ?1, 1, 'watch')",
+                [open_pr.id],
+            )
+            .unwrap();
+
+        let recorder = crate::phase_telemetry::Recorder::default();
+        {
+            let _installed = crate::phase_telemetry::install(recorder.clone());
+            broker.auto_cleanup_now(None).unwrap().unwrap();
+        }
+        let attachments = recorder.attachments();
+        let unrecorded = attachments
+            .get("landed_decline_memo_unrecorded")
+            .expect("the unmerged-pull-request decline is not remembered");
+        assert_eq!(
+            unrecorded["pull_request_unmerged"]["count"],
+            serde_json::json!(1),
+            "{unrecorded}"
+        );
+        assert!(
+            unrecorded.get("no_landing_evidence").is_none(),
+            "a remembered decline is not unrecorded: {unrecorded}"
+        );
     }
 
     /// `broker status` shows the last pass's landed-lane counts per reason.
