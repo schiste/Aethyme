@@ -737,6 +737,8 @@ fn the_cargo_test_jobs_run_the_pull_request_suite() {
     let command = oss_shard[0]
         .strip_prefix("run: ")
         .unwrap()
+        // The main-branch shards keep hash partitions of twelve.
+        .replace("balanced:", "hash:")
         .replace("/10\"", "/12\"");
     let shard_lines: Vec<&str> = shard.iter().map(|line| line.trim()).collect();
     assert!(shard_lines.contains(&command.as_str()), "{command}");
