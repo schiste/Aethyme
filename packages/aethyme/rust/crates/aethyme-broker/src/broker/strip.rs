@@ -491,6 +491,44 @@ pub(crate) fn venv_unexpected_names(
 /// specification.
 const CACHEDIR_TAG_SIGNATURE: &[u8; 43] = b"Signature: 8a477f597d28d172789f06886806bc55";
 
+/// Which lane asked a checkout's regenerable directories to be discovered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DiscoveryLane {
+    /// The closed-checkout strip.
+    Closed,
+    /// The idle-session strip's candidate listing.
+    Idle,
+    /// The idle strip's re-sample of a checkout it kept.
+    IdleKeptSample,
+}
+
+/// Count what one discovery found, by lane: `checkout_strip_discover_<lane>_`
+/// `found` (at least one candidate), `nothing` (discovery completed with no
+/// candidate; the strip then has nothing to do) or `failed` (it could not
+/// complete: no `.git` entry, unreadable checkout, out of time). A discovery
+/// that stopped at a bound is counted by `checkout_strip_discover_bounded`
+/// (once per bound hit) as well as by its own outcome.
+pub(crate) fn note_discovery_outcome(
+    lane: DiscoveryLane,
+    result: &Result<Vec<StripCandidate>, String>,
+) {
+    use DiscoveryLane::{Closed, Idle, IdleKeptSample};
+    let name = match (lane, result) {
+        (Closed, Ok(found)) if !found.is_empty() => "checkout_strip_discover_closed_found",
+        (Closed, Ok(_)) => "checkout_strip_discover_closed_nothing",
+        (Closed, Err(_)) => "checkout_strip_discover_closed_failed",
+        (Idle, Ok(found)) if !found.is_empty() => "checkout_strip_discover_idle_found",
+        (Idle, Ok(_)) => "checkout_strip_discover_idle_nothing",
+        (Idle, Err(_)) => "checkout_strip_discover_idle_failed",
+        (IdleKeptSample, Ok(found)) if !found.is_empty() => {
+            "checkout_strip_discover_idle_kept_sample_found"
+        }
+        (IdleKeptSample, Ok(_)) => "checkout_strip_discover_idle_kept_sample_nothing",
+        (IdleKeptSample, Err(_)) => "checkout_strip_discover_idle_kept_sample_failed",
+    };
+    crate::phase_telemetry::add(name, Duration::ZERO);
+}
+
 /// The catalogued regenerable directories of `worktree`, found where they
 /// live without asking Git to walk anything: the checkout's top level and
 /// its sub-directories are listed, and the level below those
@@ -2004,6 +2042,7 @@ impl Broker {
         report.checkouts_listed += 1;
         let discover_started = Instant::now();
         let candidates = regenerable_candidates(&worktree, deadline);
+        note_discovery_outcome(DiscoveryLane::Closed, &candidates);
         report.discover_ms = report
             .discover_ms
             .saturating_add(elapsed_ms(discover_started));
@@ -2621,6 +2660,36 @@ mod tests {
         // Without a `.git` entry the checkout is not its own Git top level.
         std::fs::remove_file(root.join(".git")).unwrap();
         assert!(regenerable_candidates(&root, far()).is_err());
+    }
+
+    /// Each discovery is counted once by lane and outcome. Mutation caught:
+    /// swapping `found` and `nothing`, or not counting a failed discovery.
+    #[test]
+    fn discovery_outcomes_are_counted_by_lane() {
+        let dir = checkout();
+        let root = dir.path().canonicalize().unwrap();
+        let recorder = crate::phase_telemetry::Recorder::default();
+        {
+            let _installed = crate::phase_telemetry::install(recorder.clone());
+            let found = regenerable_candidates(&root, far());
+            note_discovery_outcome(DiscoveryLane::Closed, &found);
+            note_discovery_outcome(DiscoveryLane::Idle, &Ok(Vec::new()));
+            note_discovery_outcome(DiscoveryLane::Idle, &Err("no".into()));
+            note_discovery_outcome(DiscoveryLane::IdleKeptSample, &Ok(Vec::new()));
+        }
+        let (_, counts) = recorder.totals();
+        for (name, expected) in [
+            ("checkout_strip_discover_closed_found", 1),
+            ("checkout_strip_discover_idle_nothing", 1),
+            ("checkout_strip_discover_idle_failed", 1),
+            ("checkout_strip_discover_idle_kept_sample_nothing", 1),
+        ] {
+            assert_eq!(counts.get(name), Some(&expected), "{name}: {counts:?}");
+        }
+        assert!(
+            !counts.contains_key("checkout_strip_discover_closed_nothing"),
+            "{counts:?}"
+        );
     }
 
     /// Two Git calls judge every candidate of a checkout, each verdict its

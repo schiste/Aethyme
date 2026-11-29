@@ -1473,6 +1473,7 @@ impl Broker {
         report.strip.checkouts_listed += 1;
         let discover_started = Instant::now();
         let candidates = super::strip::regenerable_candidates(&worktree, deadline);
+        super::strip::note_discovery_outcome(super::strip::DiscoveryLane::Idle, &candidates);
         report.strip.discover_ms = report
             .strip
             .discover_ms
@@ -1824,9 +1825,13 @@ impl Broker {
             }
             let _span = crate::phase_telemetry::span("checkout_idle_strip_kept_sample");
             let checkout_deadline = deadline.min(Instant::now() + IDLE_STRIP_CHECKOUT_BUDGET);
-            let Ok(candidates) =
-                super::strip::regenerable_candidates(&kept.worktree, checkout_deadline)
-            else {
+            let discovered =
+                super::strip::regenerable_candidates(&kept.worktree, checkout_deadline);
+            super::strip::note_discovery_outcome(
+                super::strip::DiscoveryLane::IdleKeptSample,
+                &discovered,
+            );
+            let Ok(candidates) = discovered else {
                 continue;
             };
             let covered: Vec<_> = candidates

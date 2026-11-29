@@ -1221,6 +1221,28 @@ fn landed_search_memo_key(session_id: i64) -> String {
     format!("landed_lane.not_landed.{session_id}")
 }
 
+/// Why the landing-search memo did not answer: `landed_search_memo_miss_`
+/// `no_record` (nothing remembered), `head_changed` (the session head moved),
+/// `tip_changed` (same head, the default-branch tip moved) or `other` (a
+/// remembered value that matches neither, which should not happen).
+fn landed_search_memo_miss_counter(
+    recorded: Option<&str>,
+    head: &str,
+    upstream: &str,
+) -> &'static str {
+    let Some(recorded) = recorded else {
+        return "landed_search_memo_miss_no_record";
+    };
+    let mut parts = recorded.split(' ');
+    match (parts.next(), parts.next()) {
+        (Some(recorded_head), _) if recorded_head != head => "landed_search_memo_miss_head_changed",
+        (_, Some(recorded_tip)) if recorded_tip != upstream => {
+            "landed_search_memo_miss_tip_changed"
+        }
+        _ => "landed_search_memo_miss_other",
+    }
+}
+
 /// Meta key holding `"<head> <default-branch tip> <evidence>"` for the last
 /// HEAD the landing search proved landed, so a later lap answers with one
 /// ancestry check of the recorded tip instead of searching again.
@@ -2652,14 +2674,20 @@ impl Broker {
             }
             let memo_key = landed_search_memo_key(session.id);
             let memo_value = format!("{head} {upstream}");
-            if !on_upstream
-                && self
-                    .store_ref()
-                    .meta_get(&memo_key)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|recorded| recorded == memo_value)
-            {
+            let memo_hit = !on_upstream && {
+                let recorded = self.store_ref().meta_get(&memo_key).ok().flatten();
+                match recorded.as_deref() {
+                    Some(recorded) if recorded == memo_value => true,
+                    other => {
+                        crate::phase_telemetry::add(
+                            landed_search_memo_miss_counter(other, &head, &upstream),
+                            std::time::Duration::ZERO,
+                        );
+                        false
+                    }
+                }
+            };
+            if memo_hit {
                 crate::phase_telemetry::add(
                     "landed_landing_search_memo_skipped",
                     std::time::Duration::ZERO,
@@ -9047,6 +9075,24 @@ mod generic_guarded_exec_tests {
         )
         .unwrap();
         assert_eq!(close(), AbandonedSessionCloseOutcome::Closed);
+    }
+
+    #[test]
+    fn landing_search_memo_misses_name_their_cause() {
+        use super::landed_search_memo_miss_counter as counter;
+        assert_eq!(counter(None, "h", "t"), "landed_search_memo_miss_no_record");
+        assert_eq!(
+            counter(Some("old t"), "h", "t"),
+            "landed_search_memo_miss_head_changed"
+        );
+        assert_eq!(
+            counter(Some("h old"), "h", "t"),
+            "landed_search_memo_miss_tip_changed"
+        );
+        assert_eq!(
+            counter(Some("h t"), "h", "t"),
+            "landed_search_memo_miss_other"
+        );
     }
 
     /// What the file read of `no_session_commits` may answer: only a HEAD

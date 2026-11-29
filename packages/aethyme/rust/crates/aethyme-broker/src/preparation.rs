@@ -1674,7 +1674,7 @@ impl Broker {
             }
             Ok(Some(config)) => config,
             Err(error) => {
-                return Ok(invalid_status(session_id, error.to_string()));
+                return Ok(invalid_status_for(session_id, &error));
             }
         };
         self.preparation_status_for_config(session_id, root, &config, None)
@@ -1691,6 +1691,7 @@ impl Broker {
         probed: Option<(&[package_store::RuntimeIdentity], &str)>,
     ) -> Result<PreparationStatus, BrokerOpError> {
         let hook_required = config.steps.iter().any(|step| step.required_for_hooks);
+        let digest_span = crate::phase_telemetry::span("preparation_source_digest");
         let digest = match probed {
             Some((probes, nonce)) => preparation_source_digest_with(
                 root,
@@ -1701,12 +1702,19 @@ impl Broker {
             ),
             None => preparation_source_digest(root, config, session_id),
         };
+        drop(digest_span);
         let source_digest = match digest {
             Ok(digest) => digest,
-            Err(error) => return Ok(invalid_status(session_id, error.to_string())),
+            Err(error) => return Ok(invalid_status_for(session_id, &error)),
         };
-        let missing_outputs = missing_outputs(root, config)?;
-        let record = self.read_preparation_record(session_id)?;
+        let missing_outputs = {
+            let _span = crate::phase_telemetry::span("preparation_missing_outputs");
+            missing_outputs(root, config)?
+        };
+        let record = {
+            let _span = crate::phase_telemetry::span("preparation_record_read");
+            self.read_preparation_record(session_id)?
+        };
         let package_store = record
             .as_ref()
             .and_then(|record| record.package_store.clone());
@@ -1762,6 +1770,8 @@ impl Broker {
                     let (current, from_probe) = match probed {
                         Some((probes, _)) => (probes, true),
                         None => {
+                            let _span =
+                                crate::phase_telemetry::span("preparation_runtime_identities");
                             observed = runtime_identities(root, config);
                             (observed.as_slice(), false)
                         }
@@ -1779,7 +1789,10 @@ impl Broker {
                 Some(record.digest),
                 Some(record.source_digest),
             ),
-            Some(record) if stripped_since_prepared(self.main_root(), session_id) => (
+            Some(record) if {
+                let _span = crate::phase_telemetry::span("preparation_stripped_since_prepared");
+                stripped_since_prepared(self.main_root(), session_id)
+            } => (
                 PreparationState::Stale,
                 "regenerable directories were stripped while the session was idle; prepare again"
                     .into(),
@@ -7588,6 +7601,25 @@ fn release_grant(
         }
     }
     Ok(())
+}
+
+/// An `Invalid` status for `error`, counting its cause once. The cause names
+/// are a fixed list (`preparation_status_invalid_<cause>`): `config_error`
+/// (the declaration does not load, parse or serialize), `invalid_input` (a
+/// declared input is missing, a symlink, not a regular file, or changed while
+/// it was read), `unreadable_input` (an input or state file failed to open or
+/// read), `runtime_probe_failure` (a declared runtime executable cannot be
+/// resolved) and `other`.
+fn invalid_status_for(session_id: i64, error: &PreparationError) -> PreparationStatus {
+    let counter = match error {
+        PreparationError::InvalidConfig { .. } => "preparation_status_invalid_config_error",
+        PreparationError::InvalidInput { .. } => "preparation_status_invalid_invalid_input",
+        PreparationError::Io { .. } => "preparation_status_invalid_unreadable_input",
+        PreparationError::RuntimeProbe { .. } => "preparation_status_invalid_runtime_probe_failure",
+        _ => "preparation_status_invalid_other",
+    };
+    crate::phase_telemetry::add(counter, std::time::Duration::ZERO);
+    invalid_status(session_id, error.to_string())
 }
 
 fn invalid_status(session_id: i64, reason: String) -> PreparationStatus {
