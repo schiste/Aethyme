@@ -4,6 +4,27 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.196] - 2026-11-29
+
+### Changed
+
+- A landed or merged session whose landing proof was remembered no longer lists its worktree for unsaved work in the reproof before the claims, when `ignored_directory_sweep` is off. The same check (`uncommitted_reason`, with the same arguments: dirty and untracked files, in-progress operations, a stash made on the branch) still runs twice under the claims, in `landed_proof_still_holds` and in the last look before the close, and an error in either keeps the session. A memoized landed close now lists the worktree three times instead of four. On the busiest repository `git status` was the largest Git cost in gc: 4,721 calls / 869 s over 776 rows of 0.8.194 (#2103).
+- `git stash list` in the unsaved-work proof is reused within a worker process while the stash set provably has not changed: keyed on the stat of `logs/refs/stash`, `refs/stash` and `packed-refs` for the files ref backend, and of `reftable/tables.list` for reftable (which has none of those files). An unknown backend, a stat error, a `.git` that is not a directory, or an answer older than 60 s lists again. On 0.8.194 the proof listed stashes 1,059 times (148 s) (#2103).
+- The idle-strip activity look runs `git status` with `-c core.fsmonitor=false`, as the unsaved-work proofs already did, so a configured fsmonitor hook or daemon is never started per checkout (#2103).
+
+### Added
+
+- Counters `landed_reproof_clean_step_skipped`, `proof_stash_list_memo_hit`, `proof_stash_list_memo_miss`; span `proof_stash_list`. `landed_proof_still_holds` now also emits the `worktree_unclean_*` counter when it keeps a session as unclean. Documented in `cross-process-consumers.md` (#2103).
+
+### Build and release
+
+- OSS CI's test-archive build keeps its incremental state: a main-only job writes `target/debug/incremental` to a cache once per UTC day (about 1.5 GB) and the build restores it, with `CARGO_INCREMENTAL=1` on the archive step only. Before, rust-cache dropped that directory and every workspace crate compiled from scratch (`aethyme-broker` and its unit tests were ~150 s of a ~190 s build). Build job 197–252 s → 126–128 s on warm runs; the first runs after a toolchain or lockfile change build cold, about 70 s slower than before (#2104).
+- Measured from 0.8.195 on the busiest repository (first 35 minutes): strip `move_failed` refusals 64 (0.8.194, first 33 minutes) → 0, so no cause counter fired; idle checkouts stripped 53 of 83 examined, 306 directories (204 `node_modules` members, 52 `node_modules`, 50 venvs); idle backlog 349 → 163; free space on the repositories volume 367 → 452 GiB.
+
+### Upgrade notes
+
+- The `worktree_unclean_*` counters can now also count declines from the landed recheck under the claims (#2103).
+
 ## [0.8.195] - 2026-11-29
 
 ### Added
