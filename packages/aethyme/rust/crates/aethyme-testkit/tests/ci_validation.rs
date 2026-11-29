@@ -1217,6 +1217,43 @@ fn changed_workflows_have_read_only_permissions() {
 }
 
 #[test]
+fn only_the_cache_saving_jobs_prune_superseded_cache_entries() {
+    let oss = workflow("oss-ci.yml");
+    // Exactly two jobs may write to Actions, and only to delete cache entries
+    // of the keys they save on main.
+    assert_eq!(
+        oss.lines()
+            .filter(|line| line.trim() == "actions: write")
+            .count(),
+        2
+    );
+    for (job, step) in [
+        (
+            "  warm-rust-cache:",
+            "Delete superseded test-build incremental entries",
+        ),
+        ("  lint:", "Delete superseded clippy incremental entries"),
+    ] {
+        let job = block(&oss, job);
+        assert!(job.contains(&"      actions: write"), "{step}: permission");
+        let at = job
+            .iter()
+            .position(|line| line.contains(step))
+            .unwrap_or_else(|| panic!("missing step {step}"));
+        let body = &job[at..job.len().min(at + 10)];
+        assert!(
+            body.iter()
+                .any(|l| l.contains("github.ref == 'refs/heads/main'"))
+        );
+        assert!(body.iter().any(|l| l.trim() == "continue-on-error: true"));
+        assert!(
+            body.iter()
+                .any(|l| l.contains("prune-superseded-caches.sh"))
+        );
+    }
+}
+
+#[test]
 fn contract_gate_uses_broker_comparison_base_when_supplied() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()

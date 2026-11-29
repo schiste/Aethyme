@@ -763,6 +763,10 @@ jobs:
           - os: ubuntu-latest
             key: rust-tests
     runs-on: ${{ matrix.os }}
+    # Only to delete superseded incremental cache entries after the save.
+    permissions:
+      contents: read
+      actions: write
     defaults:
       run:
         working-directory: packages/aethyme/rust
@@ -828,6 +832,18 @@ jobs:
           path: packages/aethyme/rust/target/debug/incremental
           key: test-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-${{ steps.incr.outputs.day }}
 
+      # Restore keys carry the lockfile hash, so entries of an older hash can
+      # never be restored; they only crowd the dependency caches out of the
+      # repository's cache limit. Not fatal: the script only ever warns.
+      - name: Delete superseded test-build incremental entries
+        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.incr_restore.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEEP_KEY: test-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-${{ steps.incr.outputs.day }}
+        working-directory: ${{ github.workspace }}
+        run: .github/scripts/prune-superseded-caches.sh "test-incremental-${RUNNER_OS}-" "$KEEP_KEY"
+
   # ── Lint ────────────────────────────────────────────────────────────────
   # The workspace is fmt-clean and clippy-clean with zero warnings; this job
   # keeps it that way. Runs on pull requests and on pushes to main.
@@ -836,6 +852,10 @@ jobs:
     needs: classify_changes
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.classify_changes.result != 'success' || (needs.classify_changes.outputs.docs_fast != 'true' && needs.classify_changes.outputs.performance_fast != 'true')) }}
     runs-on: ubuntu-latest
+    # Only to delete superseded clippy cache entries after the save.
+    permissions:
+      contents: read
+      actions: write
     defaults:
       run:
         working-directory: packages/aethyme/rust
@@ -934,6 +954,16 @@ jobs:
         with:
           path: packages/aethyme/rust/target/debug/incremental
           key: clippy-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-${{ steps.clippy_incr.outputs.day }}
+
+      # See the test-build cache: older lockfile hashes are dead entries.
+      - name: Delete superseded clippy incremental entries
+        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEEP_KEY: clippy-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-${{ steps.clippy_incr.outputs.day }}
+        working-directory: ${{ github.workspace }}
+        run: .github/scripts/prune-superseded-caches.sh "clippy-incremental-${RUNNER_OS}-" "$KEEP_KEY"
 
       - name: Check dependency advisories, licenses and sources
         uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2
