@@ -1359,6 +1359,7 @@ impl Broker {
                 "measure_ms": report.measure_ms,
                 "memo_outdated": memo_outdated,
                 "refused": report.strip.refused,
+                "move_failed_causes": report.strip.move_failed_causes,
                 "more_remaining": report.strip.more_remaining,
                 "phase_ms": {
                     "discover": report.strip.discover_ms,
