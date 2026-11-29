@@ -8853,15 +8853,19 @@ impl Broker {
             return Ok(judged);
         }
         let now = now_ms();
-        let merged_pull_requests = self
-            .store_ref()
-            .open_sessions_with_merged_pull_request()?
-            .into_iter()
-            .collect::<std::collections::BTreeSet<_>>();
-        let follow_ups = self
-            .store_ref()
-            .open_adopted_sessions_on_spawned_checkouts()
-            .unwrap_or_default();
+        let (merged_pull_requests, follow_ups) = {
+            let _span = crate::phase_telemetry::span("landed_likely_candidate_reads");
+            let merged_pull_requests = self
+                .store_ref()
+                .open_sessions_with_merged_pull_request()?
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>();
+            let follow_ups = self
+                .store_ref()
+                .open_adopted_sessions_on_spawned_checkouts()
+                .unwrap_or_default();
+            (merged_pull_requests, follow_ups)
+        };
         // One `for-each-ref --merged` walk over every local branch: bounded by
         // the lane deadline and timed, since it runs before any session.
         let (merged_branches, tips) = {
@@ -8874,6 +8878,7 @@ impl Broker {
                 self.repo_handle().local_branch_tips().unwrap_or_default(),
             )
         };
+        let selection_span = crate::phase_telemetry::span("landed_likely_selection");
         let after = self
             .store_ref()
             .meta_get(LIKELY_LANDED_CURSOR_KEY)
@@ -8931,6 +8936,7 @@ impl Broker {
         // usually close. Branch ancestry alone follows, then the rotation.
         likely.sort_by_key(|session| likely_landed_order(session.id, &merged_pull_requests, after));
         likely.truncate(LIKELY_LANDED_PASS_LIMIT);
+        drop(selection_span);
         if likely.is_empty() {
             return Ok(judged);
         }
@@ -8956,12 +8962,18 @@ impl Broker {
             }
         }
         let mut process_table = crate::session_holder::RecordedHolderProcessTable::default();
-        process_table.prime(self.store_ref(), &ids, deadline);
+        {
+            let _span = crate::phase_telemetry::span("landed_likely_process_table_prime");
+            process_table.prime(self.store_ref(), &ids, deadline);
+        }
         for session in likely {
             if deadline_expired(deadline) {
                 break;
             }
-            let key = decline_memo.key(self, &session, upstream_tip);
+            let key = {
+                let _span = crate::phase_telemetry::span("landed_likely_memo_key");
+                decline_memo.key(self, &session, upstream_tip)
+            };
             if key
                 .as_ref()
                 .and_then(|key| decline_memo.remembered(session.id, key))
@@ -9052,6 +9064,15 @@ impl Broker {
             let merged_lane = merged_lane && !fell_back;
             let elapsed = started.elapsed();
             crate::phase_telemetry::add("landed_session_retirement", elapsed);
+            // The queue's own share of `landed_session_retirement` (the
+            // oldest-first lap adds the rest), and where it went by outcome.
+            crate::phase_telemetry::add("landed_likely_session", elapsed);
+            crate::phase_telemetry::add_keyed(
+                "landed_likely_session_by_outcome",
+                crate::broker::LandedSessionDecline::from_outcome(outcome)
+                    .map_or("closed", crate::broker::LandedSessionDecline::code),
+                elapsed,
+            );
             summary.landed_elapsed_ms = summary
                 .landed_elapsed_ms
                 .saturating_add(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
@@ -19249,6 +19270,47 @@ mod tests {
                 "{memo:?}"
             );
         }
+    }
+
+    /// The likely-landed queue reports its own per-session time, by outcome,
+    /// and the spans of its selection steps, apart from the oldest-first lap.
+    #[cfg(unix)]
+    #[test]
+    fn the_likely_landed_queue_attributes_its_time_by_outcome() {
+        let (_owner, _storage, mut broker) = landed_lane_fixture(None);
+        let root = broker.main_root().to_path_buf();
+        git(&root, &["remote", "set-head", "origin", "main"]);
+        let (landed, _) = landed_lane_session(
+            &mut broker,
+            "landed and attributed",
+            Some(aethyme_testkit::MergeStyle::MergeCommit),
+        );
+        record_merged_pull_request(&mut broker, landed.id, 22);
+        quiet_with_gone_holder(&mut broker, &landed, 30);
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let report = {
+            let _installed = crate::phase_telemetry::install(recorder.clone());
+            broker.auto_cleanup_now(None).unwrap().unwrap()
+        };
+        assert!(report.landed_sessions_closed >= 1, "{report:#?}");
+        let (_, counts) = recorder.totals();
+        for name in [
+            "landed_likely_session",
+            "landed_likely_candidate_reads",
+            "landed_likely_selection",
+            "landed_likely_process_table_prime",
+            "landed_likely_memo_key",
+        ] {
+            assert!(
+                counts.get(name).is_some_and(|count| *count >= 1),
+                "{name}: {counts:?}"
+            );
+        }
+        let attachments = recorder.attachments();
+        let by_outcome = attachments
+            .get("landed_likely_session_by_outcome")
+            .expect("per-outcome attribution");
+        assert_eq!(by_outcome["closed"]["count"], 1, "{by_outcome}");
     }
 
     /// The retirement cursor resumes where the last pass stopped instead of

@@ -1210,6 +1210,31 @@ impl Broker {
         head: &str,
         queue: &'q [MergeQueueEntry],
     ) -> Result<HeadDelivery<'q>, BrokerOpError> {
+        self.head_delivery_counting(session, checkout, head, queue, true)
+    }
+
+    /// [`Self::head_delivery`] for the landing proof, which reads only
+    /// `head_is_delivered`, `on_remote_default` and `default_landing`: the
+    /// count of unsubmitted commits (a submission plan and a `rev-list`, spent
+    /// only when the head is not delivered) is left at 0.
+    pub(crate) fn head_delivery_for_landing<'q>(
+        &self,
+        session: &Session,
+        checkout: &GitRepo,
+        head: &str,
+        queue: &'q [MergeQueueEntry],
+    ) -> Result<HeadDelivery<'q>, BrokerOpError> {
+        self.head_delivery_counting(session, checkout, head, queue, false)
+    }
+
+    fn head_delivery_counting<'q>(
+        &self,
+        session: &Session,
+        checkout: &GitRepo,
+        head: &str,
+        queue: &'q [MergeQueueEntry],
+        count_unsubmitted: bool,
+    ) -> Result<HeadDelivery<'q>, BrokerOpError> {
         let session_id = session.id;
         let latest_for_head = queue
             .iter()
@@ -1346,7 +1371,14 @@ impl Broker {
             || default_landing.is_some();
         let unsubmitted_commits = if head_is_delivered || remotely_durable_no_net {
             0
+        } else if !count_unsubmitted {
+            crate::phase_telemetry::add(
+                "head_delivery_unsubmitted_count_skipped",
+                std::time::Duration::ZERO,
+            );
+            0
         } else {
+            let _span = crate::phase_telemetry::span("head_delivery_unsubmitted_count");
             let integration_head = self.integration_tip();
             let pending_from_plan = integration_head.as_deref().and_then(|integration_head| {
                 self.build_submission_plan(session, head, integration_head)
