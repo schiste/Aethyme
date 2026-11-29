@@ -890,11 +890,20 @@ jobs:
       # Keep that directory in its own cache, written only by main, and turn
       # incremental on for this step only. Third-party crates never build
       # incrementally, so the restored dependency fingerprints stay valid.
+      # One entry per UTC day, like the test-build cache: a key ending in the
+      # commit SHA saved a fresh 0.6-1.3 GB entry on every main push and pushed
+      # the repository over its cache limit, evicting the dependency caches.
+      - name: Name the clippy cache generation
+        id: clippy_incr
+        run: |
+          echo "day=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+
       - name: Restore clippy incremental state
+        id: clippy_restore
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: packages/aethyme/rust/target/debug/incremental
-          key: clippy-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-${{ github.sha }}
+          key: clippy-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-${{ steps.clippy_incr.outputs.day }}
           restore-keys: |
             clippy-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-
 
@@ -903,14 +912,28 @@ jobs:
           CARGO_INCREMENTAL: "1"
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      # Only main writes this entry (about 625 MB); branch and dispatch runs
-      # restore it and never save, to stay inside the repository cache limit.
+      # Restored entries accumulate one session directory per run; keep only
+      # the newest session per crate (the one rustc reuses) and drop any
+      # unfinished `-working` session, so the entry stops growing.
+      - name: Prune stale incremental sessions
+        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.clippy_restore.outputs.cache-hit != 'true' }}
+        run: |
+          set -euo pipefail
+          cd target/debug/incremental
+          find . -mindepth 2 -maxdepth 2 -type d -name 's-*-working' -exec rm -rf {} +
+          for crate in */; do
+            ls -1dt "$crate"s-* 2>/dev/null | tail -n +2 | xargs -r rm -rf
+          done
+          du -sh .
+
+      # Only main writes this entry, and only when today's is not yet cached;
+      # branch and dispatch runs restore it and never save.
       - name: Save clippy incremental state
-        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.clippy_restore.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: packages/aethyme/rust/target/debug/incremental
-          key: clippy-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-${{ github.sha }}
+          key: clippy-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-${{ steps.clippy_incr.outputs.day }}
 
       - name: Check dependency advisories, licenses and sources
         uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2
