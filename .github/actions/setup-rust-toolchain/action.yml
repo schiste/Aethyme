@@ -1,0 +1,37 @@
+name: Set up the pinned Rust toolchain
+description: >-
+  Restore the toolchain rust-toolchain.toml pins (with its components) from the
+  Actions cache, or install it on a miss. The key hashes rust-toolchain.toml, so
+  a bump of the pin or its components misses and installs.
+runs:
+  using: composite
+  steps:
+    - name: Read the pinned channel
+      id: pin
+      shell: bash
+      run: |
+        set -euo pipefail
+        channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$GITHUB_WORKSPACE/rust-toolchain.toml")
+        test -n "$channel"
+        echo "channel=$channel" >> "$GITHUB_OUTPUT"
+    - name: Restore the Rust toolchain
+      id: cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.rustup/toolchains/${{ steps.pin.outputs.channel }}-*
+          ~/.rustup/update-hashes
+        key: aethyme-rustup-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}
+    # A hit is trusted only if the components answer; anything else installs.
+    - name: Install the Rust toolchain unless restored
+      shell: bash
+      env:
+        HIT: ${{ steps.cache.outputs.cache-hit }}
+      run: |
+        set -euo pipefail
+        cd "$GITHUB_WORKSPACE"
+        if [ "$HIT" = true ] && cargo fmt --version && cargo clippy --version; then
+          echo "Pinned toolchain restored from cache"
+        else
+          rustup toolchain install --profile minimal --no-self-update
+        fi

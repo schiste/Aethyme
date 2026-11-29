@@ -353,3 +353,132 @@ fn a_working_copy_changed_during_the_run_is_read_for_the_rest_of_it() {
         Some(&1)
     );
 }
+
+const TIP_MARKER: &str = ".env-check.json";
+
+/// A locally edited, behind primary checkout whose config lacks the marker
+/// while the default branch's tip declares it: the worker keeps the working
+/// copy (`local_edit`), and the strip pass must still honour the tip.
+fn edited_behind_repository() -> Repo {
+    let repo = behind_repository(NEW_CONFIG);
+    std::fs::write(
+        repo.root.join(".aethyme/config.toml"),
+        "[cleanup]\nstrict = true\n",
+    )
+    .unwrap();
+    repo
+}
+
+#[test]
+fn the_integration_tip_marker_strips_a_venv_the_checkout_config_does_not_declare() {
+    let repo = edited_behind_repository();
+    assert!(crate::auto_cleanup::venv_markers(&repo.root).is_empty());
+    let venv = repo.root.join("backend/.venv");
+    std::fs::create_dir_all(&venv).unwrap();
+    std::fs::write(venv.join("pyvenv.cfg"), "home = /usr\n").unwrap();
+    std::fs::write(venv.join(TIP_MARKER), "{}\n").unwrap();
+    assert_eq!(
+        crate::broker::venv_unexpected_names(&venv, &[]),
+        Ok(vec![TIP_MARKER.to_string()])
+    );
+
+    let recorder = crate::phase_telemetry::Recorder::default();
+    let markers = {
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+        crate::auto_cleanup::effective_venv_markers(&repo.root)
+    };
+    assert_eq!(markers, [TIP_MARKER]);
+    assert_eq!(
+        crate::broker::venv_unexpected_names(&venv, &markers),
+        Ok(Vec::new())
+    );
+    let (millis, counts) = recorder.totals();
+    assert_eq!(
+        counts.get("checkout_strip_venv_markers_from_integration"),
+        Some(&1)
+    );
+    assert!(millis.contains_key("checkout_strip_venv_markers_tip_read"));
+}
+
+#[test]
+fn a_marker_both_sources_declare_is_not_counted_as_tip_only() {
+    let repo = behind_repository(NEW_CONFIG);
+    std::fs::write(repo.root.join(".aethyme/config.toml"), NEW_CONFIG).unwrap();
+    let recorder = crate::phase_telemetry::Recorder::default();
+    let markers = {
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+        crate::auto_cleanup::effective_venv_markers(&repo.root)
+    };
+    assert_eq!(markers, [TIP_MARKER]);
+    let (_, counts) = recorder.totals();
+    assert_eq!(
+        counts.get("checkout_strip_venv_markers_from_integration"),
+        None
+    );
+}
+
+#[test]
+fn a_missing_or_invalid_tip_blob_falls_back_to_the_checkout_config() {
+    // No config file on the tip at all: only the working copy speaks.
+    let repo = behind_repository_with(|root| {
+        std::fs::remove_file(root.join(".aethyme/config.toml")).unwrap();
+    });
+    std::fs::write(
+        repo.root.join(".aethyme/config.toml"),
+        "[cleanup]\nvenv_markers = [\".local-marker\"]\n",
+    )
+    .unwrap();
+    assert_eq!(
+        crate::auto_cleanup::effective_venv_markers(&repo.root),
+        [".local-marker"]
+    );
+
+    // No fetched default branch.
+    let repo = edited_behind_repository();
+    git(
+        &repo.root,
+        &["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"],
+    );
+    assert!(crate::auto_cleanup::effective_venv_markers(&repo.root).is_empty());
+
+    // A tip value the validation refuses contributes nothing.
+    let repo = behind_repository("[cleanup]\nvenv_markers = [\".env\"]\n");
+    assert!(crate::auto_cleanup::effective_venv_markers(&repo.root).is_empty());
+}
+
+#[test]
+fn a_run_reads_the_integration_tip_once_and_counts_it_once() {
+    let repo = edited_behind_repository();
+    let recorder = crate::phase_telemetry::Recorder::default();
+    {
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+        let _scope = RunScope::enter(&repo.root);
+        for _ in 0..3 {
+            assert_eq!(
+                crate::auto_cleanup::effective_venv_markers(&repo.root),
+                [TIP_MARKER]
+            );
+        }
+        // Moving the tip mid-run changes nothing: the first read is shared,
+        // also with another thread.
+        git(
+            &repo.root,
+            &["update-ref", "refs/remotes/origin/main", &repo.old],
+        );
+        let root = repo.root.clone();
+        let other = std::thread::spawn(move || crate::auto_cleanup::effective_venv_markers(&root))
+            .join()
+            .unwrap();
+        assert_eq!(other, [TIP_MARKER]);
+    }
+    let (millis, counts) = recorder.totals();
+    assert_eq!(
+        counts.get("checkout_strip_venv_markers_from_integration"),
+        Some(&1)
+    );
+    assert_eq!(
+        counts.get("checkout_strip_venv_markers_tip_read"),
+        Some(&1),
+        "{millis:?}"
+    );
+}

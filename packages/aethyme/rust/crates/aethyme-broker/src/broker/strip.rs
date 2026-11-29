@@ -68,6 +68,12 @@ const STRIP_PROOF_UNDER_CLAIM_BUDGET: Duration = Duration::from_secs(5);
 /// does not list the same checkout again. A session closed again later (it
 /// was reused) is looked at again.
 pub(crate) const CHECKOUT_STRIP_DONE_KEY: &str = "checkout_strip.done";
+/// Meta key: the effective `venv_markers` (JSON: sorted names) the memo in
+/// [`CHECKOUT_STRIP_DONE_KEY`] was written under. A marker the set gained
+/// since sets the memo aside, so a checkout kept as `unexpected_content`
+/// under the old declarations is judged again; a lost one (a failed tip
+/// read) does not, and the set is never recorded after a failed tip read.
+pub(crate) const CHECKOUT_STRIP_MARKERS_KEY: &str = "checkout_strip.done_venv_markers";
 /// Meta key: sessions whose checkout folder was proven absent (ENOENT, its
 /// pool directory listable), with the close time seen (JSON: session id to
 /// `closed_at`); dropped when the folder shows up again in its pool's
@@ -193,6 +199,8 @@ pub(crate) struct CheckoutStripReport {
     /// Refusals by reason code: a checkout-level code keeps the whole
     /// checkout, a directory-level one only that directory.
     pub refused: BTreeMap<String, usize>,
+    /// Of the `move_failed` refusals, by `<step>.<cause>`.
+    pub move_failed_causes: BTreeMap<String, usize>,
     /// The cap or the deadline stopped the pass with checkouts left.
     pub more_remaining: bool,
     /// The run's open-file observation could not be taken: nothing was
@@ -483,6 +491,44 @@ pub(crate) fn venv_unexpected_names(
 /// specification.
 const CACHEDIR_TAG_SIGNATURE: &[u8; 43] = b"Signature: 8a477f597d28d172789f06886806bc55";
 
+/// Which lane asked a checkout's regenerable directories to be discovered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DiscoveryLane {
+    /// The closed-checkout strip.
+    Closed,
+    /// The idle-session strip's candidate listing.
+    Idle,
+    /// The idle strip's re-sample of a checkout it kept.
+    IdleKeptSample,
+}
+
+/// Count what one discovery found, by lane: `checkout_strip_discover_<lane>_`
+/// `found` (at least one candidate), `nothing` (discovery completed with no
+/// candidate; the strip then has nothing to do) or `failed` (it could not
+/// complete: no `.git` entry, unreadable checkout, out of time). A discovery
+/// that stopped at a bound is counted by `checkout_strip_discover_bounded`
+/// (once per bound hit) as well as by its own outcome.
+pub(crate) fn note_discovery_outcome(
+    lane: DiscoveryLane,
+    result: &Result<Vec<StripCandidate>, String>,
+) {
+    use DiscoveryLane::{Closed, Idle, IdleKeptSample};
+    let name = match (lane, result) {
+        (Closed, Ok(found)) if !found.is_empty() => "checkout_strip_discover_closed_found",
+        (Closed, Ok(_)) => "checkout_strip_discover_closed_nothing",
+        (Closed, Err(_)) => "checkout_strip_discover_closed_failed",
+        (Idle, Ok(found)) if !found.is_empty() => "checkout_strip_discover_idle_found",
+        (Idle, Ok(_)) => "checkout_strip_discover_idle_nothing",
+        (Idle, Err(_)) => "checkout_strip_discover_idle_failed",
+        (IdleKeptSample, Ok(found)) if !found.is_empty() => {
+            "checkout_strip_discover_idle_kept_sample_found"
+        }
+        (IdleKeptSample, Ok(_)) => "checkout_strip_discover_idle_kept_sample_nothing",
+        (IdleKeptSample, Err(_)) => "checkout_strip_discover_idle_kept_sample_failed",
+    };
+    crate::phase_telemetry::add(name, Duration::ZERO);
+}
+
 /// The catalogued regenerable directories of `worktree`, found where they
 /// live without asking Git to walk anything: the checkout's top level and
 /// its sub-directories are listed, and the level below those
@@ -696,7 +742,7 @@ fn prove_on_disk(
         Err("witness_missing")
             if candidate.kind == StripKind::NodeModules
                 && candidate.relative.contains('/')
-                && pnpm_member_node_modules(&path, &worktree.join("node_modules/.bin")) =>
+                && pnpm_member_node_modules(&path) =>
         {
             crate::phase_telemetry::add("checkout_strip_witness_pnpm_member", Duration::ZERO);
             Ok(())
@@ -708,22 +754,66 @@ fn prove_on_disk(
 /// Bytes a `.bin` shim may hold, at most.
 const PNPM_BIN_SHIM_MAX_BYTES: u64 = 64 * 1024;
 
+/// Tool-cache directories a pnpm member's `node_modules` may hold at its top
+/// level besides links: regenerable, never source.
+const PNPM_MEMBER_TOOL_CACHES: [&str; 3] = [".vite", ".vite-temp", ".cache"];
+
+/// Whether `content` (a `.bin` file's bytes) is a package-manager shim that
+/// pnpm generated: a POSIX or PowerShell shim starts with `#!`, a Windows
+/// `.cmd` shim with `@ECHO off` or `@SETLOCAL`; each names the pnpm store
+/// (`node_modules/.pnpm/`, or `node_modules\.pnpm\` in a `.cmd`).
+fn is_pnpm_shim(name: &str, content: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(content);
+    let starts = |prefix: &str| {
+        text.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    };
+    let signed = if name.ends_with(".cmd") {
+        starts("@ECHO off") || starts("@SETLOCAL")
+    } else {
+        starts("#!")
+    };
+    signed && (text.contains("node_modules/.pnpm/") || text.contains("node_modules\\.pnpm\\"))
+}
+
+/// The bytes of the regular file at `path`, never following a link and
+/// reading at most [`PNPM_BIN_SHIM_MAX_BYTES`]; `None` for a link, a
+/// non-regular file, an unreadable one or one over the limit.
+fn read_shim_bounded(path: &Path) -> Option<Vec<u8>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
+    let file = options.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut content = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(file, PNPM_BIN_SHIM_MAX_BYTES + 1),
+        &mut content,
+    )
+    .ok()?;
+    (content.len() as u64 <= PNPM_BIN_SHIM_MAX_BYTES).then_some(content)
+}
+
 /// Whether `path` is a pnpm workspace member's `node_modules` and nothing
 /// else (fail closed, top level and one level down only, bounded):
 ///
-/// - every entry is a symbolic link, a `.bin` directory, or an `@scope`
-///   directory;
-/// - `.bin` holds only symbolic links, or regular files that start with
-///   `#!` (pnpm's shell shims), are at most 64 KiB and whose name is also
-///   in the checkout's top-level `node_modules/.bin` (`top_bin`), where pnpm
-///   writes the same shims;
+/// - every entry is a symbolic link, a `.bin` directory, an `@scope`
+///   directory, or a tool cache directory (`.vite`, `.vite-temp`,
+///   `.cache`; not entered);
+/// - `.bin` holds only symbolic links, or regular files that are pnpm's
+///   generated shims: at most 64 KiB, starting `#!` (`@ECHO off` for a
+///   `.cmd`) and naming `node_modules/.pnpm/`. The shim's own signature
+///   proves it; the checkout's top-level `node_modules/.bin` is not
+///   consulted, so a member stays provable after the root was stripped;
 /// - an `@scope` directory holds only symbolic links;
 /// - at least one link points into a pnpm store (`node_modules/.pnpm/`).
 ///
 /// Links are never followed; renaming the directory moves the links, not
-/// what they point at. Anything else, a cache directory such as `.vite`
-/// included, keeps it as `witness_missing`.
-pub(crate) fn pnpm_member_node_modules(path: &Path, top_bin: &Path) -> bool {
+/// what they point at. Anything else keeps it as `witness_missing`.
+pub(crate) fn pnpm_member_node_modules(path: &Path) -> bool {
     let read = |directory: &Path| -> Option<Vec<std::fs::DirEntry>> {
         let mut entries = Vec::new();
         for entry in std::fs::read_dir(directory).ok()? {
@@ -746,6 +836,8 @@ pub(crate) fn pnpm_member_node_modules(path: &Path, top_bin: &Path) -> bool {
     let Some(entries) = read(path) else {
         return false;
     };
+    let mut shim_signature = false;
+    let mut tool_cache = false;
     for entry in &entries {
         let Ok(file_type) = entry.file_type() else {
             return false;
@@ -765,21 +857,21 @@ pub(crate) fn pnpm_member_node_modules(path: &Path, top_bin: &Path) -> bool {
                 if shim_type.is_symlink() {
                     continue;
                 }
+                let shim_name = shim.file_name();
                 let is_shim = shim_type.is_file()
-                    && std::fs::symlink_metadata(top_bin.join(shim.file_name())).is_ok()
                     && shim
                         .metadata()
                         .is_ok_and(|metadata| metadata.len() <= PNPM_BIN_SHIM_MAX_BYTES)
-                    && std::fs::File::open(shim.path())
-                        .and_then(|mut file| {
-                            let mut start = [0_u8; 2];
-                            std::io::Read::read_exact(&mut file, &mut start).map(|()| start)
-                        })
-                        .is_ok_and(|start| &start == b"#!");
+                    && read_shim_bounded(&shim.path()).is_some_and(|content| {
+                        is_pnpm_shim(&shim_name.to_string_lossy(), &content)
+                    });
                 if !is_shim {
                     return false;
                 }
+                shim_signature = true;
             }
+        } else if file_type.is_dir() && PNPM_MEMBER_TOOL_CACHES.contains(&&*name) {
+            tool_cache = true;
         } else if file_type.is_dir() && name.starts_with('@') && name.len() > 1 {
             let Some(links) = read(&entry.path()) else {
                 return false;
@@ -792,6 +884,17 @@ pub(crate) fn pnpm_member_node_modules(path: &Path, top_bin: &Path) -> bool {
             }
         } else {
             return false;
+        }
+    }
+    if store_link {
+        if shim_signature {
+            crate::phase_telemetry::add(
+                "checkout_strip_member_proved_by_shim_signature",
+                Duration::ZERO,
+            );
+        }
+        if tool_cache {
+            crate::phase_telemetry::add("checkout_strip_member_tool_cache_allowed", Duration::ZERO);
         }
     }
     store_link
@@ -973,6 +1076,23 @@ pub(super) fn transient_refusals(report: &CheckoutStripReport) -> usize {
         .filter_map(|code| report.refused.get(*code))
         .sum()
 }
+
+/// Count why a directory move failed, by `<step>.<cause>`: in the report,
+/// under the attachment `checkout_strip_move_failures` and as the phase
+/// counter `checkout_strip_move_failed_<step>_<cause>` (fixed names, never a
+/// path or an id). `move_failed` is counted separately and unchanged.
+fn note_move_failure(
+    report: &mut CheckoutStripReport,
+    failure: &crate::checkout_trash::StripMoveFailure,
+) {
+    let key = failure.key();
+    *report.move_failed_causes.entry(key.clone()).or_default() += 1;
+    crate::phase_telemetry::add(failure.counter(), Duration::ZERO);
+    crate::phase_telemetry::add_keyed(MOVE_FAILURES_ATTACHMENT, &key, Duration::ZERO);
+}
+
+/// Metric attachment of failed strip moves, keyed `<step>.<cause>`.
+const MOVE_FAILURES_ATTACHMENT: &str = "checkout_strip_move_failures";
 
 fn note_refusal(report: &mut CheckoutStripReport, code: &'static str) {
     *report.refused.entry(code.to_string()).or_default() += 1;
@@ -1430,9 +1550,19 @@ impl Broker {
         let listing_deadline = (Instant::now() + POOL_LISTING_BUDGET).min(deadline);
         let mut next_cursor = cursor;
         let mut lap_complete = true;
-        let done: BTreeMap<i64, i64> = self.meta_json(CHECKOUT_STRIP_DONE_KEY);
+        let effective = crate::auto_cleanup::effective_venv_markers_checked(self.main_root());
+        let venv_markers = effective.names;
+        let markers_changed = crate::auto_cleanup::venv_markers_gained(
+            &self.meta_json::<Vec<String>>(CHECKOUT_STRIP_MARKERS_KEY),
+            &venv_markers,
+        );
+        let done: BTreeMap<i64, i64> = if markers_changed {
+            crate::phase_telemetry::add("checkout_strip_memo_markers_changed", Duration::ZERO);
+            BTreeMap::new()
+        } else {
+            self.meta_json(CHECKOUT_STRIP_DONE_KEY)
+        };
         let backoff: BTreeMap<i64, StripBackoff> = self.meta_json(CHECKOUT_STRIP_BACKOFF_KEY);
-        let venv_markers = crate::auto_cleanup::venv_markers(self.main_root());
         let mut newly_done = BTreeMap::new();
         let absent: BTreeMap<i64, i64> = self.meta_json(CHECKOUT_STRIP_ABSENT_KEY);
         let mut newly_absent = BTreeMap::new();
@@ -1588,6 +1718,9 @@ impl Broker {
                 self.update_meta_json(
                     CHECKOUT_STRIP_DONE_KEY,
                     |stored: &mut BTreeMap<i64, i64>| {
+                        if markers_changed {
+                            stored.clear();
+                        }
                         stored.extend(newly_done.iter().map(|(id, at)| (*id, *at)));
                         while stored.len() > STRIP_DONE_MAX {
                             stored.pop_first();
@@ -1595,6 +1728,18 @@ impl Broker {
                     },
                 ),
             );
+            // Never after a failed tip read: the set is then incomplete.
+            if markers_changed && effective.tip_read {
+                crate::warn_unrecorded(
+                    "record the venv markers the strip memo was written under",
+                    self.update_meta_json(
+                        CHECKOUT_STRIP_MARKERS_KEY,
+                        |stored: &mut Vec<String>| {
+                            *stored = crate::auto_cleanup::venv_markers_record(&venv_markers);
+                        },
+                    ),
+                );
+            }
         }
         if !newly_absent.is_empty() || !absent_seen_again.is_empty() {
             crate::warn_unrecorded(
@@ -1689,6 +1834,7 @@ impl Broker {
                 "checkouts_stripped": report.checkouts_stripped,
                 "directories_stripped": report.directories_stripped,
                 "refused": report.refused,
+                "move_failed_causes": report.move_failed_causes,
                 "more_remaining": report.more_remaining,
                 "phase_ms": {
                     "folder_listing": report.folder_listing_ms,
@@ -1737,7 +1883,7 @@ impl Broker {
         };
         let mut report = CheckoutStripReport::default();
         let mut holders = crate::session_holder::RecordedHolderProcessTable::default();
-        let venv_markers = crate::auto_cleanup::venv_markers(self.main_root());
+        let venv_markers = crate::auto_cleanup::effective_venv_markers(self.main_root());
         match self.strip_one_checkout(
             &session,
             &mut run,
@@ -1896,6 +2042,7 @@ impl Broker {
         report.checkouts_listed += 1;
         let discover_started = Instant::now();
         let candidates = regenerable_candidates(&worktree, deadline);
+        note_discovery_outcome(DiscoveryLane::Closed, &candidates);
         report.discover_ms = report
             .discover_ms
             .saturating_add(elapsed_ms(discover_started));
@@ -2055,7 +2202,11 @@ impl Broker {
             let injected = false;
             let moved = if injected {
                 Err(crate::checkout_trash::StripMoveRefusal::Failed(
-                    "failure injected by the test".into(),
+                    crate::checkout_trash::StripMoveFailure {
+                        step: crate::checkout_trash::StripMoveStep::Rename,
+                        cause: "denied",
+                        message: "failure injected by the test".into(),
+                    },
                 ))
             } else {
                 crate::checkout_trash::move_directory_to_trash(
@@ -2064,7 +2215,7 @@ impl Broker {
                     &candidate.relative,
                     session_id,
                     &mut |trash_dir, entry, row| {
-                        self.record_checkout_trash_row(trash_dir, entry, row)
+                        self.record_checkout_trash_row_cause(trash_dir, entry, row)
                     },
                 )
             };
@@ -2088,8 +2239,9 @@ impl Broker {
                 Err(crate::checkout_trash::StripMoveRefusal::CrossesDevice) => {
                     note_refusal(report, "crosses_device");
                 }
-                Err(crate::checkout_trash::StripMoveRefusal::Failed(_)) => {
+                Err(crate::checkout_trash::StripMoveRefusal::Failed(failure)) => {
                     note_refusal(report, "move_failed");
+                    note_move_failure(report, &failure);
                 }
             }
         }
@@ -2258,7 +2410,7 @@ impl Broker {
         while days.len() > STRIP_DAYS_KEPT {
             days.pop_first();
         }
-        let declared = crate::auto_cleanup::venv_markers(self.main_root());
+        let declared = crate::auto_cleanup::effective_venv_markers(self.main_root());
         let mut venv_unexpected = previous.venv_unexpected.clone();
         for name in &strip.venv_unexpected {
             venv_unexpected.insert(name.clone(), now_ms);
@@ -2508,6 +2660,36 @@ mod tests {
         // Without a `.git` entry the checkout is not its own Git top level.
         std::fs::remove_file(root.join(".git")).unwrap();
         assert!(regenerable_candidates(&root, far()).is_err());
+    }
+
+    /// Each discovery is counted once by lane and outcome. Mutation caught:
+    /// swapping `found` and `nothing`, or not counting a failed discovery.
+    #[test]
+    fn discovery_outcomes_are_counted_by_lane() {
+        let dir = checkout();
+        let root = dir.path().canonicalize().unwrap();
+        let recorder = crate::phase_telemetry::Recorder::default();
+        {
+            let _installed = crate::phase_telemetry::install(recorder.clone());
+            let found = regenerable_candidates(&root, far());
+            note_discovery_outcome(DiscoveryLane::Closed, &found);
+            note_discovery_outcome(DiscoveryLane::Idle, &Ok(Vec::new()));
+            note_discovery_outcome(DiscoveryLane::Idle, &Err("no".into()));
+            note_discovery_outcome(DiscoveryLane::IdleKeptSample, &Ok(Vec::new()));
+        }
+        let (_, counts) = recorder.totals();
+        for (name, expected) in [
+            ("checkout_strip_discover_closed_found", 1),
+            ("checkout_strip_discover_idle_nothing", 1),
+            ("checkout_strip_discover_idle_failed", 1),
+            ("checkout_strip_discover_idle_kept_sample_nothing", 1),
+        ] {
+            assert_eq!(counts.get(name), Some(&expected), "{name}: {counts:?}");
+        }
+        assert!(
+            !counts.contains_key("checkout_strip_discover_closed_nothing"),
+            "{counts:?}"
+        );
     }
 
     /// Two Git calls judge every candidate of a checkout, each verdict its
@@ -2858,14 +3040,11 @@ mod tests {
         assert_eq!(StripKind::for_name("dist"), None);
     }
 
-    /// A pnpm workspace member's `node_modules` (links into the top-level
-    /// store, `.bin` shims, `@scope` directories of links) passes as that
-    /// tool's output; the checkout's own top-level one never does without
-    /// its marker, and anything else inside keeps it.
-    #[test]
-    fn a_pnpm_workspace_members_node_modules_has_a_narrow_witness() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+    const PNPM_SHIM: &str = "#!/bin/sh\nexport NODE_PATH=\"/r/node_modules/.pnpm/tsx@4/node_modules/tsx/node_modules\"\nexec node \"$@\"\n";
+
+    /// A member `node_modules` with a store link, a scope of links and a
+    /// pnpm shim that no root `.bin` holds.
+    fn pnpm_member_fixture(root: &Path) -> std::path::PathBuf {
         let member = root.join("packages/ui/node_modules");
         std::fs::create_dir_all(member.join(".bin")).unwrap();
         std::fs::create_dir_all(member.join("@types")).unwrap();
@@ -2875,23 +3054,30 @@ mod tests {
         )
         .unwrap();
         std::os::unix::fs::symlink("../../ui-kit", member.join("@types/ui-kit")).unwrap();
-        std::fs::write(member.join(".bin/tsc"), "#!/bin/sh\nexec node tsc \"$@\"\n").unwrap();
-        // pnpm writes the same shims into the top-level `.bin`.
-        let top_bin = root.join("node_modules/.bin");
-        std::fs::create_dir_all(&top_bin).unwrap();
-        std::fs::write(top_bin.join("tsc"), "#!/bin/sh\n").unwrap();
+        std::fs::write(member.join(".bin/tsx"), PNPM_SHIM).unwrap();
+        member
+    }
+
+    /// A pnpm workspace member's `node_modules` passes as that tool's
+    /// output by its shims' signature, with no root `.bin` at all (the root
+    /// may already be stripped); the checkout's own top-level one never
+    /// does without its marker.
+    #[test]
+    fn a_pnpm_workspace_members_node_modules_is_proved_by_shim_signature() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let member = pnpm_member_fixture(&root);
         let candidate = |relative: &str| StripCandidate {
             relative: relative.into(),
             kind: StripKind::NodeModules,
         };
-        assert!(pnpm_member_node_modules(&member, &top_bin));
+        assert!(!root.join("node_modules").exists());
+        assert!(pnpm_member_node_modules(&member));
         assert_eq!(
             prove_on_disk(&root, &candidate("packages/ui/node_modules"), &[]),
             Ok(())
         );
 
-        // The checkout's top-level `node_modules` with the same content is
-        // not a member: it needs its own marker.
         let top = root.join("node_modules");
         std::fs::create_dir_all(&top).unwrap();
         std::os::unix::fs::symlink(".pnpm/react@19.2.8/node_modules/react", top.join("react"))
@@ -2905,26 +3091,90 @@ mod tests {
         let plain = root.join("tools/x/node_modules");
         std::fs::create_dir_all(&plain).unwrap();
         std::os::unix::fs::symlink("../../../elsewhere", plain.join("dep")).unwrap();
-        assert!(!pnpm_member_node_modules(&plain, &top_bin));
+        assert!(!pnpm_member_node_modules(&plain));
+    }
 
-        // A cache directory, a regular file, a file in a scope or a `.bin`
-        // entry that is not a shim keeps the member.
-        std::fs::create_dir_all(member.join(".vite")).unwrap();
-        assert!(!pnpm_member_node_modules(&member, &top_bin));
-        std::fs::remove_dir_all(member.join(".vite")).unwrap();
+    /// A regular `.bin` file is a shim only with the `#!` start, the pnpm
+    /// store named inside and at most 64 KiB.
+    #[test]
+    fn a_bin_file_that_is_not_a_pnpm_shim_keeps_the_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let member = pnpm_member_fixture(&dir.path().canonicalize().unwrap());
+        let bin = member.join(".bin");
+        std::fs::write(bin.join("own"), "#!/bin/sh\necho mine\n").unwrap();
+        assert!(!pnpm_member_node_modules(&member), "no .pnpm reference");
+        std::fs::write(bin.join("own"), "node_modules/.pnpm/x\n").unwrap();
+        assert!(!pnpm_member_node_modules(&member), "no #! start");
+        let padding = "#".repeat(PNPM_BIN_SHIM_MAX_BYTES as usize);
+        std::fs::write(bin.join("own"), format!("{PNPM_SHIM}{padding}")).unwrap();
+        assert!(!pnpm_member_node_modules(&member), "over 64 KiB");
+        std::fs::write(bin.join("own"), "@ECHO off\r\n").unwrap();
+        assert!(!pnpm_member_node_modules(&member), "unsigned file");
+        std::fs::remove_file(bin.join("own")).unwrap();
+        assert!(pnpm_member_node_modules(&member));
+        // The Windows shim of the same tool passes.
+        std::fs::write(
+            bin.join("tsx.cmd"),
+            "@ECHO off\r\nSET NODE_PATH=C:\\r\\node_modules\\.pnpm\\tsx@4\\node_modules\r\n",
+        )
+        .unwrap();
+        assert!(pnpm_member_node_modules(&member));
+        // `@SETLOCAL` also starts a `.cmd` shim.
+        std::fs::write(
+            bin.join("tsx.cmd"),
+            "@SETLOCAL\r\nSET NODE_PATH=C:\\r\\node_modules\\.pnpm\\tsx@4\r\n",
+        )
+        .unwrap();
+        assert!(pnpm_member_node_modules(&member));
+        // The `.cmd` start is gated on the name: a `.cmd` that starts `#!`
+        // and a non-`.cmd` file that starts `@ECHO off` are both refused.
+        std::fs::write(bin.join("tsx.cmd"), PNPM_SHIM).unwrap();
+        assert!(!pnpm_member_node_modules(&member), "#! in a .cmd");
+        std::fs::write(
+            bin.join("tsx.cmd"),
+            "@ECHO off\r\nSET NODE_PATH=C:\\r\\node_modules\\.pnpm\\tsx@4\r\n",
+        )
+        .unwrap();
+        std::fs::write(
+            bin.join("other"),
+            "@ECHO off\r\nSET NODE_PATH=C:\\r\\node_modules\\.pnpm\\tsx@4\r\n",
+        )
+        .unwrap();
+        assert!(!pnpm_member_node_modules(&member), "@ECHO off, no .cmd");
+        std::fs::remove_file(bin.join("other")).unwrap();
+        assert!(pnpm_member_node_modules(&member));
+        // A link is never read through.
+        let outside = member.parent().unwrap().join("real-shim");
+        std::fs::write(&outside, PNPM_SHIM).unwrap();
+        assert!(read_shim_bounded(&outside).is_some());
+        std::os::unix::fs::symlink(&outside, member.join("shim-link")).unwrap();
+        assert!(read_shim_bounded(&member.join("shim-link")).is_none());
+    }
+
+    /// Tool caches are allowed at the top level of a member; any other
+    /// directory or file is not.
+    #[test]
+    fn a_member_may_hold_tool_caches_and_nothing_else_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let member = pnpm_member_fixture(&dir.path().canonicalize().unwrap());
+        for cache in [".vite", ".vite-temp", ".cache"] {
+            std::fs::create_dir_all(member.join(cache)).unwrap();
+            // Not entered: what a cache holds does not matter.
+            std::fs::write(member.join(cache).join("deps.json"), "{}\n").unwrap();
+            assert!(pnpm_member_node_modules(&member), "{cache}");
+        }
+        std::fs::create_dir_all(member.join(".other")).unwrap();
+        assert!(!pnpm_member_node_modules(&member));
+        std::fs::remove_dir_all(member.join(".other")).unwrap();
+        std::fs::write(member.join(".vite-file"), "x\n").unwrap();
+        assert!(!pnpm_member_node_modules(&member));
+        std::fs::remove_file(member.join(".vite-file")).unwrap();
         std::fs::write(member.join("notes.txt"), "mine\n").unwrap();
-        assert!(!pnpm_member_node_modules(&member, &top_bin));
+        assert!(!pnpm_member_node_modules(&member));
         std::fs::remove_file(member.join("notes.txt")).unwrap();
         std::fs::write(member.join("@types/own.d.ts"), "x\n").unwrap();
-        assert!(!pnpm_member_node_modules(&member, &top_bin));
+        assert!(!pnpm_member_node_modules(&member));
         std::fs::remove_file(member.join("@types/own.d.ts")).unwrap();
-        // A shim the top-level `.bin` does not also hold keeps it.
-        std::fs::write(member.join(".bin/own-tool"), "#!/bin/sh\n").unwrap();
-        assert!(!pnpm_member_node_modules(&member, &top_bin));
-        std::fs::remove_file(member.join(".bin/own-tool")).unwrap();
-        std::fs::write(member.join(".bin/data"), "not a shim\n").unwrap();
-        assert!(!pnpm_member_node_modules(&member, &top_bin));
-        std::fs::remove_file(member.join(".bin/data")).unwrap();
-        assert!(pnpm_member_node_modules(&member, &top_bin));
+        assert!(pnpm_member_node_modules(&member));
     }
 }

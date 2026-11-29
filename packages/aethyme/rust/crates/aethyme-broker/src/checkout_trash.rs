@@ -1192,14 +1192,104 @@ pub(crate) enum StripMoveRefusal {
     /// the checkout (a mount point), or the trash is.
     CrossesDevice,
     /// Anything else (the trash, the rename, the record): the directory
-    /// stays where it is.
-    Failed(String),
+    /// stays where it is. Which step failed and why is kept
+    /// ([`StripMoveFailure`]) and counted.
+    Failed(StripMoveFailure),
+}
+
+/// The step of [`move_directory_to_trash`] that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StripMoveStep {
+    /// The checkout is not directly inside the pool, or has no usable name.
+    Pool,
+    /// Opening (or creating) the pool's checkout trash.
+    TrashOpen,
+    /// Inspecting the checkout, a parent or the trash (`fstat`).
+    Stat,
+    /// Recording the pending trash row in the broker's store.
+    RecordPending,
+    /// The exclusive rename into the trash.
+    Rename,
+}
+
+impl StripMoveStep {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Pool => "pool",
+            Self::TrashOpen => "trash_open",
+            Self::Stat => "stat",
+            Self::RecordPending => "record_pending",
+            Self::Rename => "rename",
+        }
+    }
+}
+
+/// Where a strip move failed and why: the step, the cause as a counter-safe
+/// name ([`errno_cause`], a [`TrashOpenError`] cause, `not_in_pool`,
+/// `no_name`, or for the record `cas_exhausted` / `store_error`), and the
+/// message (which may name a path, and is never a metric key).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StripMoveFailure {
+    pub(crate) step: StripMoveStep,
+    pub(crate) cause: &'static str,
+    pub(crate) message: String,
+}
+
+impl StripMoveFailure {
+    fn io(step: StripMoveStep, error: &std::io::Error) -> Self {
+        Self {
+            step,
+            cause: errno_cause(error),
+            message: error.to_string(),
+        }
+    }
+
+    /// `<step>.<cause>`, the key it is counted under.
+    pub(crate) fn key(&self) -> String {
+        format!("{}.{}", self.step.code(), self.cause)
+    }
+
+    /// The phase counter of this failure, from a fixed mapping (a step and
+    /// cause pair that is not listed counts as `..._<step>_other`).
+    pub(crate) fn counter(&self) -> &'static str {
+        macro_rules! counters {
+            ($($step:literal => [$($cause:literal),+ $(,)?]),+ $(,)?) => {
+                match (self.step.code(), self.cause) {
+                    $($(
+                        ($step, $cause) => {
+                            concat!("checkout_strip_move_failed_", $step, "_", $cause)
+                        }
+                    )+)+
+                    _ => "checkout_strip_move_failed_other",
+                }
+            };
+        }
+        counters! {
+            "pool" => ["not_in_pool", "no_name"],
+            "trash_open" => [
+                "too_many_open_files", "no_space", "unsupported", "denied", "read_only",
+                "not_found", "exists", "busy", "io", "not_a_directory", "interrupted",
+                "other", "unknown", "not_private", "foreign_marker",
+            ],
+            "stat" => [
+                "too_many_open_files", "denied", "not_found", "io", "interrupted",
+                "other", "unknown",
+            ],
+            "record_pending" => ["cas_exhausted", "store_error"],
+            "rename" => [
+                "too_many_open_files", "no_space", "unsupported", "denied", "read_only",
+                "not_found", "exists", "busy", "io", "not_a_directory", "interrupted",
+                "other", "unknown",
+            ],
+        }
+    }
 }
 
 impl std::fmt::Display for StripMoveRefusal {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NotARealDirectory(reason) | Self::Failed(reason) => formatter.write_str(reason),
+            Self::NotARealDirectory(reason) => formatter.write_str(reason),
+            Self::Failed(failure) => formatter.write_str(&failure.message),
             Self::CrossesDevice => formatter.write_str("the directory is on another device"),
         }
     }
@@ -1221,21 +1311,39 @@ pub(crate) fn move_directory_to_trash(
     worktree: &Path,
     relative: &str,
     session_id: i64,
-    record_pending: &mut dyn FnMut(&Path, &str, TrashRow) -> Result<(), String>,
+    record_pending: &mut dyn FnMut(&Path, &str, TrashRow) -> Result<(), &'static str>,
 ) -> Result<StrippedDirectory, StripMoveRefusal> {
-    use StripMoveRefusal::{CrossesDevice, Failed, NotARealDirectory};
+    use StripMoveRefusal::{CrossesDevice, NotARealDirectory};
+    use StripMoveStep::{Pool, RecordPending, Rename, Stat, TrashOpen};
+    let failed = |step: StripMoveStep, cause: &'static str, message: String| {
+        StripMoveRefusal::Failed(StripMoveFailure {
+            step,
+            cause,
+            message,
+        })
+    };
     let _span = crate::phase_telemetry::span("checkout_strip_move");
     if worktree.parent() != Some(pool) {
-        return Err(Failed(format!(
-            "{} is not directly inside the pool {}",
-            worktree.display(),
-            pool.display()
-        )));
+        return Err(failed(
+            Pool,
+            "not_in_pool",
+            format!(
+                "{} is not directly inside the pool {}",
+                worktree.display(),
+                pool.display()
+            ),
+        ));
     }
     let checkout_name = worktree
         .file_name()
         .and_then(|name| name.to_str())
-        .ok_or_else(|| Failed(format!("{} has no usable name", worktree.display())))?
+        .ok_or_else(|| {
+            failed(
+                Pool,
+                "no_name",
+                format!("{} has no usable name", worktree.display()),
+            )
+        })?
         .to_owned();
     let components = relative.split('/').collect::<Vec<_>>();
     if components
@@ -1247,14 +1355,15 @@ pub(crate) fn move_directory_to_trash(
     let Some((last, parents)) = components.split_last() else {
         return Err(NotARealDirectory(format!("invalid path {relative:?}")));
     };
-    let trash = open_trash(pool).map_err(Failed)?;
+    let trash = open_trash_classified(pool)
+        .map_err(|error| failed(TrashOpen, error.cause, error.message))?;
     let checkout = openat_dir_nofollow(trash.pool.as_raw_fd(), &checkout_name)
         .map_err(|error| NotARealDirectory(format!("cannot open the checkout: {error}")))?;
     let checkout_device = fstat(checkout.as_raw_fd())
-        .map_err(|error| Failed(error.to_string()))?
+        .map_err(|error| StripMoveRefusal::Failed(StripMoveFailure::io(Stat, &error)))?
         .st_dev;
     let trash_device = fstat(trash.trash.as_raw_fd())
-        .map_err(|error| Failed(error.to_string()))?
+        .map_err(|error| StripMoveRefusal::Failed(StripMoveFailure::io(Stat, &error)))?
         .st_dev;
     if trash_device != checkout_device {
         return Err(CrossesDevice);
@@ -1267,7 +1376,7 @@ pub(crate) fn move_directory_to_trash(
             ))
         })?;
         if fstat(next.as_raw_fd())
-            .map_err(|error| Failed(error.to_string()))?
+            .map_err(|error| StripMoveRefusal::Failed(StripMoveFailure::io(Stat, &error)))?
             .st_dev
             != checkout_device
         {
@@ -1301,13 +1410,23 @@ pub(crate) fn move_directory_to_trash(
         verification: false,
         identity_mismatch: None,
     };
-    record_pending(&trash.path, &entry, row).map_err(Failed)?;
+    record_pending(&trash.path, &entry, row).map_err(|cause| {
+        failed(
+            RecordPending,
+            cause,
+            format!("cannot record the pending trash row for {relative}: {cause}"),
+        )
+    })?;
     rename_noreplace(parent.as_raw_fd(), last, trash.trash.as_raw_fd(), &entry).map_err(
         |error| {
             if error.raw_os_error() == Some(libc::EXDEV) {
                 CrossesDevice
             } else {
-                Failed(format!("cannot move {relative} into the trash: {error}"))
+                StripMoveRefusal::Failed(StripMoveFailure {
+                    step: Rename,
+                    cause: errno_cause(&error),
+                    message: format!("cannot move {relative} into the trash: {error}"),
+                })
             }
         },
     )?;
@@ -4605,5 +4724,106 @@ mod tests {
             holder.starts_with(&format!("pid {}", std::process::id())),
             "{holder}"
         );
+    }
+
+    /// A pool holding one checkout with `vendor/deps` in it.
+    fn strip_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = dir.path().join("pool");
+        let worktree = pool.join("checkout");
+        std::fs::create_dir_all(worktree.join("vendor/deps")).unwrap();
+        (dir, pool, worktree)
+    }
+
+    fn strip_failure(
+        pool: &Path,
+        worktree: &Path,
+        record: &mut dyn FnMut(&Path, &str, TrashRow) -> Result<(), &'static str>,
+    ) -> StripMoveFailure {
+        match move_directory_to_trash(pool, worktree, "vendor/deps", 7, record) {
+            Err(StripMoveRefusal::Failed(failure)) => failure,
+            other => panic!("expected a failed move, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_strip_move_outside_the_pool_fails_at_the_pool_step() {
+        let (_dir, pool, worktree) = strip_fixture();
+        let elsewhere = pool.join("nested");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let moved = elsewhere.join("checkout");
+        std::fs::rename(&worktree, &moved).unwrap();
+        let failure = strip_failure(&pool, &moved, &mut |_, _, _| Ok(()));
+        assert_eq!(failure.key(), "pool.not_in_pool");
+        assert_eq!(
+            failure.counter(),
+            "checkout_strip_move_failed_pool_not_in_pool"
+        );
+    }
+
+    #[test]
+    fn a_strip_move_with_a_refused_trash_fails_at_the_trash_open_step() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, pool, worktree) = strip_fixture();
+        open_trash(&pool).unwrap();
+        std::fs::set_permissions(pool.join(TRASH_DIR), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let failure = strip_failure(&pool, &worktree, &mut |_, _, _| Ok(()));
+        assert_eq!(failure.key(), "trash_open.not_private");
+        assert_eq!(
+            failure.counter(),
+            "checkout_strip_move_failed_trash_open_not_private"
+        );
+        assert!(worktree.join("vendor/deps").is_dir());
+    }
+
+    #[test]
+    fn a_strip_move_whose_record_fails_keeps_the_directory_and_names_the_cause() {
+        let (_dir, pool, worktree) = strip_fixture();
+        for cause in ["cas_exhausted", "store_error"] {
+            let failure = strip_failure(&pool, &worktree, &mut |_, _, _| Err(cause));
+            assert_eq!(failure.key(), format!("record_pending.{cause}"));
+            assert_eq!(
+                failure.counter(),
+                format!("checkout_strip_move_failed_record_pending_{cause}")
+            );
+            assert!(worktree.join("vendor/deps").is_dir());
+        }
+    }
+
+    #[test]
+    fn a_strip_move_the_filesystem_refuses_fails_at_the_rename_step() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: `geteuid` has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root ignores directory permissions
+        }
+        let (_dir, pool, worktree) = strip_fixture();
+        let vendor = worktree.join("vendor");
+        std::fs::set_permissions(&vendor, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let failure = strip_failure(&pool, &worktree, &mut |_, _, _| Ok(()));
+        std::fs::set_permissions(&vendor, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(failure.key(), "rename.denied");
+        assert_eq!(
+            failure.counter(),
+            "checkout_strip_move_failed_rename_denied"
+        );
+        assert!(worktree.join("vendor/deps").is_dir());
+    }
+
+    #[test]
+    fn a_strip_move_stat_failure_and_unlisted_causes_map_to_fixed_counters() {
+        let stat = StripMoveFailure::io(
+            StripMoveStep::Stat,
+            &std::io::Error::from_raw_os_error(libc::EIO),
+        );
+        assert_eq!(stat.key(), "stat.io");
+        assert_eq!(stat.counter(), "checkout_strip_move_failed_stat_io");
+        let unlisted = StripMoveFailure {
+            step: StripMoveStep::RecordPending,
+            cause: "no_space",
+            message: String::new(),
+        };
+        assert_eq!(unlisted.counter(), "checkout_strip_move_failed_other");
     }
 }
