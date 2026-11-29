@@ -897,6 +897,10 @@ description: Use after repo-onboarding or Explore when moving from orientation i
   that exact body and base. Use its literal checkbox syntax (for example,
   `- [x] **none**`), not prose such as `Contract: none`, and verify the checker
   accepts the prepared body.
+- After merging a workspace release into a branch that adds a workspace crate,
+  run `cargo metadata --locked` against the merged manifest. A clean textual
+  lockfile merge can retain the new crate’s old workspace version; reconcile
+  that entry and verify locked resolution before pushing.
 - When changing CLI help or flags, update the affected help snapshot and run
   the `help_snapshots` suite before the full broker gate; inspect aliases too.
 - Before changing CLI advice commands, trace the public resolver, aliases and
