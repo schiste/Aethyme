@@ -262,6 +262,8 @@ impl ProcessTable {
             Ok(crate::bounded_output::LimitedOutput::Completed(output)) => output,
             Ok(_) => return ProcessTableObservation::Failed,
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                // The `ps` child could not be started at all.
+                crate::phase_telemetry::add("holder_process_table_ps_denied_spawn", Duration::ZERO);
                 return ProcessTableObservation::Denied;
             }
             Err(_) => return ProcessTableObservation::Failed,
@@ -273,6 +275,8 @@ impl ProcessTable {
         }
         let stderr = String::from_utf8_lossy(&output.stderr);
         if stderr.contains("Operation not permitted") || stderr.contains("Permission denied") {
+            // `ps` ran and was refused the listing.
+            crate::phase_telemetry::add("holder_process_table_ps_denied_stderr", Duration::ZERO);
             ProcessTableObservation::Denied
         } else {
             ProcessTableObservation::Failed
@@ -699,7 +703,13 @@ fn assemble_native_table(
                 );
             }
             Err(libc::ESRCH) => {}
-            Err(libc::EPERM | libc::EACCES) => return Err(NativeListingFailure::Denied),
+            Err(libc::EPERM | libc::EACCES) => {
+                crate::phase_telemetry::add(
+                    "holder_process_table_native_denied_process_read",
+                    Duration::ZERO,
+                );
+                return Err(NativeListingFailure::Denied);
+            }
             Err(_) => return Err(NativeListingFailure::Failed),
         }
     }
@@ -753,7 +763,18 @@ fn list_kinfo_with_retries<T>(
             .err()
             .unwrap_or(NativeListingFailure::Failed)
     };
-    let needed = size_query().map_err(classify)?;
+    let needed = size_query().map_err(|errno| {
+        let failure = classify(errno);
+        if matches!(failure, NativeListingFailure::Denied) {
+            // The size query itself was refused: nothing of the listing was
+            // allowed, as under a sandbox that withholds `kern.proc`.
+            crate::phase_telemetry::add(
+                "holder_process_table_native_denied_size_query",
+                Duration::ZERO,
+            );
+        }
+        failure
+    })?;
     let mut capacity = needed / element.max(1) + 64;
     let mut refusal_retried = false;
     for _ in 0..KINFO_FETCH_ATTEMPTS {
@@ -772,7 +793,16 @@ fn list_kinfo_with_retries<T>(
                 );
                 capacity = capacity.saturating_mul(2);
             }
-            Err(errno) => return Err(classify(errno)),
+            Err(errno) => {
+                let failure = classify(errno);
+                if matches!(failure, NativeListingFailure::Denied) {
+                    crate::phase_telemetry::add(
+                        "holder_process_table_native_denied_fetch",
+                        Duration::ZERO,
+                    );
+                }
+                return Err(failure);
+            }
         }
     }
     Err(NativeListingFailure::Failed)
@@ -3196,6 +3226,82 @@ mod tests {
         );
         assert!(matches!(outcome, Err(NativeListingFailure::Failed)));
         assert_eq!(capacities.len(), KINFO_FETCH_ATTEMPTS);
+    }
+
+    /// Every way a listing can be refused has its own counter, so a denied
+    /// pass says which step was refused.
+    #[cfg(unix)]
+    #[test]
+    fn each_kind_of_refused_listing_has_its_own_counter() {
+        const ELEMENT: usize = 8;
+        let counted = |name: &str, body: &dyn Fn()| {
+            let recorder = crate::phase_telemetry::Recorder::default();
+            {
+                let _installed = crate::phase_telemetry::install(recorder.clone());
+                body();
+            }
+            recorder.totals().1.get(name).copied().unwrap_or(0)
+        };
+        assert_eq!(
+            counted("holder_process_table_native_denied_size_query", &|| {
+                let _ = list_kinfo_with_retries::<u8>(
+                    ELEMENT,
+                    || Err(libc::EPERM),
+                    |_| unreachable!("a refused size query lists nothing"),
+                );
+            }),
+            1
+        );
+        assert_eq!(
+            counted("holder_process_table_native_denied_fetch", &|| {
+                let _ = list_kinfo_with_retries::<u8>(
+                    ELEMENT,
+                    || Ok(10 * ELEMENT),
+                    |_| Err(libc::EPERM),
+                );
+            }),
+            1,
+            "only the final refusal is counted, not the retried one"
+        );
+        assert_eq!(
+            counted("holder_process_table_native_denied_fetch", &|| {
+                let _ =
+                    list_kinfo_with_retries::<u8>(ELEMENT, || Ok(10 * ELEMENT), |_| Err(libc::EIO));
+            }),
+            0,
+            "a failure that is not a refusal is not counted as one"
+        );
+        assert_eq!(
+            counted("holder_process_table_native_denied_process_read", &|| {
+                let _ = assemble_native_table(&[1, 5], 5, 1, |pid| {
+                    if pid == 5 {
+                        Err(libc::EPERM)
+                    } else {
+                        Err(libc::ESRCH)
+                    }
+                });
+            }),
+            1
+        );
+        assert_eq!(
+            counted("holder_process_table_ps_denied_spawn", &|| {
+                let mut command = Command::new("/nonexistent/ps-denied");
+                let _ =
+                    ProcessTable::observe_with_budget(&mut command, Duration::from_secs(5), 1024);
+            }),
+            0,
+            "a missing program is a failure, not a refusal"
+        );
+        assert_eq!(
+            counted("holder_process_table_ps_denied_stderr", &|| {
+                let mut command = Command::new("/bin/sh");
+                command.args(["-c", "echo 'ps: Operation not permitted' >&2; exit 1"]);
+                let observation =
+                    ProcessTable::observe_with_budget(&mut command, Duration::from_secs(5), 1024);
+                assert!(matches!(observation, ProcessTableObservation::Denied));
+            }),
+            1
+        );
     }
 
     /// A native listing is complete only when every read succeeded or found
