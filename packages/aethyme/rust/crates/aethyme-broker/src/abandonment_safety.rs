@@ -87,6 +87,25 @@ impl UnsafeReason {
     }
 }
 
+/// Count why a check could not be completed, then report it as not examined.
+/// The reason counter alone (`session_abandonment_kept_unsafe_not_examined`)
+/// cannot tell a failed remote ask from a failed `git status`.
+fn not_examined(cause: &'static str) -> UnsafeReason {
+    let counter = match cause {
+        "git_dir" => "abandonment_safety_not_examined_git_dir",
+        "in_progress_marker" => "abandonment_safety_not_examined_in_progress_marker",
+        "stash_listing" => "abandonment_safety_not_examined_stash_listing",
+        "remote_ask" => "abandonment_safety_not_examined_remote_ask",
+        "tracked_changes" => "abandonment_safety_not_examined_tracked_changes",
+        "index_flags_read" => "abandonment_safety_not_examined_index_flags_read",
+        "index_flags_hidden" => "abandonment_safety_not_examined_index_flags_hidden",
+        "untracked_scan" => "abandonment_safety_not_examined_untracked_scan",
+        _ => "abandonment_safety_not_examined_other",
+    };
+    crate::phase_telemetry::add(counter, Duration::ZERO);
+    UnsafeReason::NotExamined
+}
+
 /// One check of the rule, so a test can neuter it and show which fixture
 /// depends on it.
 #[cfg(test)]
@@ -205,7 +224,7 @@ impl crate::Broker {
             let git_dir = crate::git::checked_worktree_git_dir(checkout.root())
                 .ok()
                 .flatten()
-                .ok_or(UnsafeReason::NotExamined)?;
+                .ok_or_else(|| not_examined("git_dir"))?;
             for marker in [
                 "MERGE_HEAD",
                 "CHERRY_PICK_HEAD",
@@ -217,14 +236,14 @@ impl crate::Broker {
                 match std::fs::symlink_metadata(git_dir.join(marker)) {
                     Ok(_) => return Err(UnsafeReason::InProgress),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(_) => return Err(UnsafeReason::NotExamined),
+                    Err(_) => return Err(not_examined("in_progress_marker")),
                 }
             }
         }
         if !neutered(SafetyCheck::Stash) {
             let stashes = repo
                 .stash_subjects()
-                .map_err(|_| UnsafeReason::NotExamined)?;
+                .map_err(|_| not_examined("stash_listing"))?;
             let made_here = [
                 format!("WIP on {}:", session.branch),
                 format!("On {}:", session.branch),
@@ -284,7 +303,7 @@ impl crate::Broker {
                         let _span = crate::phase_telemetry::span("abandonment_safety_remote");
                         let destination = format!("refs/heads/{}", session.branch);
                         repo.remote_ref_oids("origin", std::slice::from_ref(&destination))
-                            .map_err(|_| UnsafeReason::NotExamined)?
+                            .map_err(|_| not_examined("remote_ask"))?
                             .remove(&destination)
                             .flatten()
                     };
@@ -311,7 +330,7 @@ impl crate::Broker {
         if let Some(checkout) = &checkout {
             let (staged, unstaged) = checkout
                 .tracked_change_kinds()
-                .map_err(|_| UnsafeReason::NotExamined)?;
+                .map_err(|_| not_examined("tracked_changes"))?;
             if staged && !neutered(SafetyCheck::Staged) {
                 return Err(UnsafeReason::Staged);
             }
@@ -321,14 +340,14 @@ impl crate::Broker {
             if !neutered(SafetyCheck::IndexFlags)
                 && checkout
                     .has_hidden_index_entries()
-                    .map_err(|_| UnsafeReason::NotExamined)?
+                    .map_err(|_| not_examined("index_flags_read"))?
             {
-                return Err(UnsafeReason::NotExamined);
+                return Err(not_examined("index_flags_hidden"));
             }
             if !neutered(SafetyCheck::Untracked)
                 && checkout
                     .has_untracked_files()
-                    .map_err(|_| UnsafeReason::NotExamined)?
+                    .map_err(|_| not_examined("untracked_scan"))?
             {
                 return Err(UnsafeReason::Untracked);
             }
