@@ -125,7 +125,9 @@ fn main_has_one_automatic_full_workspace_owner() {
     // The build starts with the run: it must not wait for the classifier.
     // Everything that consumes it (shards, verdict, telemetry) stays gated.
     assert!(
-        !build.iter().any(|line| line.trim_start().starts_with("needs:")),
+        !build
+            .iter()
+            .any(|line| line.trim_start().starts_with("needs:")),
         "the test build must not wait for classify_changes"
     );
     assert!(build.contains(&"    if: ${{ !cancelled() && github.event_name != 'push' }}"));

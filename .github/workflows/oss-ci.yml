@@ -284,7 +284,7 @@ jobs:
   # telemetry (job phases, shard balance, slowest and flaky tests).
   rust-tests-build:
     name: Rust workspace tests (build)
-    # No `needs: classify_changes`: the build starts with the run instead of
+    # No dependency on the classifier: the build starts with the run instead of
     # waiting ~20 s for the classifier. A docs or performance fast path wastes
     # this build, but its shards and telemetry stay gated on the classifier
     # below, and the `rust-tests` verdict ignores the build there.
