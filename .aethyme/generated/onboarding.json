@@ -94,7 +94,7 @@
         },
         {
           "kind": "ci_usage",
-          "detail": "workspace root mentioned 92 time(s) in CI",
+          "detail": "workspace root mentioned 94 time(s) in CI",
           "confidence": "medium"
         }
       ],
@@ -104,7 +104,7 @@
         "root_manifest": false,
         "declares_workspace": true,
         "member_count": 12,
-        "ci_mentions": 92,
+        "ci_mentions": 94,
         "executable_entrypoints": 1,
         "source_files": 1146
       }
@@ -528,7 +528,7 @@
       },
       {
         "kind": "ci_usage",
-        "detail": "workspace root mentioned 92 time(s) in CI",
+        "detail": "workspace root mentioned 94 time(s) in CI",
         "confidence": "medium"
       }
     ],
@@ -538,7 +538,7 @@
       "root_manifest": false,
       "declares_workspace": true,
       "member_count": 12,
-      "ci_mentions": 92,
+      "ci_mentions": 94,
       "executable_entrypoints": 1,
       "source_files": 1146
     }
@@ -792,9 +792,9 @@
     ]
   },
   "freshness": {
-    "source_digest": "d806f8294bef171dc9b037426cbc279044f248f91ad9f32ac57ecef3d422855f",
+    "source_digest": "845b4b1cc12a5841230120f4aa91807b7f4a2faa07dade80edfce698a76bddbc",
     "source_commit": null,
-    "source_file_count": 4077,
+    "source_file_count": 4078,
     "generator": "deterministic"
   },
   "notes": [
