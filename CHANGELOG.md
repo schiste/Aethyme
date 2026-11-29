@@ -4,6 +4,32 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.197] - 2026-11-29
+
+### Changed
+
+- A landed-lane decline for `no_session_commits` (the session's head is its diff base and no pull request merged) is remembered across default-branch moves when the session has no representation record. Before, the decline memo key carried the default-branch tip, so every merge to the default branch re-proved every such session. With a representation record the key keeps the tip, because a later tip can make the representing commit an ancestor. A remembered decline keeps the session; no close path changes (#2106).
+- `worktree_status_activity` is counted once per probe. A second `phase_telemetry::add` of the same name on success counted a completed probe twice, so its count and time read about double; readers comparing across this release will see them drop (#2106).
+
+### Added
+
+- Attribution for the largest unattributed gc costs on the busiest repository, where 51 gc rows of 0.8.195 spent 338 s in `preparation_status` (173 sessions kept as preparation-invalid, cause unknown), 250 s in `landed_landing_search` and 365 s in `checkout_strip_discover` with no reason or outcome recorded (#2106):
+  - `preparation_status` sub-spans `preparation_source_digest`, `preparation_missing_outputs`, `preparation_record_read`, `preparation_runtime_identities`, `preparation_stripped_since_prepared`; counters `preparation_status_invalid_{config_error,invalid_input,unreadable_input,runtime_probe_failure,other}`.
+  - Memo-miss reasons `landed_decline_memo_miss_{no_record,head_changed,tip_changed,other}` and `landed_search_memo_miss_{no_record,head_changed,tip_changed,other}`.
+  - Discovery outcomes `checkout_strip_discover_{closed,idle,idle_kept_sample}_{found,nothing,failed}`.
+  - Documented in `cross-process-consumers.md`.
+
+### Build and release
+
+- OSS CI's clippy incremental cache is saved once per UTC day on `main`, not once per commit, after pruning superseded incremental sessions. On 2026-11-29 `main` saved five entries of 0.66–1.31 GB (4.6 GB) under the per-commit key while the repository's Actions cache stood at 11.96 GB against its 10 GB limit, evicting the dependency caches the build and test jobs restore. Clippy step on a warm restore unchanged at 77 s (#2108).
+- Measured from 0.8.196 on the busiest repository (35 gc rows against 56 of 0.8.195): average gc run 105.5 s → 88.3 s; `git status` per run 38.0 calls / 7.37 s → 15.7 / 3.22 s; `git stash list` per run 12.2 / 1.72 s → 2.0 / 0.14 s (memo 78 hits, 17 misses); landed worktree-clean proof 4.15 s → 1.12 s per run (74 reproof listings skipped); free space on the repositories volume 452 → 490 GiB (#2103).
+- Not shipped: compiling `serde_json`, `sha2` and `aethyme-contracts` at opt-level 3 in the dev profile cut one 55.7 s test to 20.2 s, but over three runs per arm the slowest-shard median went 165 s → 189 s and total shard time 1,250 s → 1,380 s, so it was closed unmerged (#2107).
+
+### Upgrade notes
+
+- `worktree_status_activity` counts and time halve against earlier releases; this is the double count removed, not a speed-up (#2106).
+- Landed decline-memo miss counters can count the same session twice in one pass, once from the likely-landed queue and once from the main lap (#2106).
+
 ## [0.8.196] - 2026-11-29
 
 ### Changed
