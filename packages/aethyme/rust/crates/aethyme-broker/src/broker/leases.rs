@@ -9929,12 +9929,42 @@ mod generic_guarded_exec_tests {
     /// bound to a plain holder that is gone (its absence already recorded),
     /// optionally holding an explicit claim.
     #[cfg(unix)]
+    #[derive(Clone, Copy, PartialEq)]
+    enum PrecheckHolder {
+        GoneRecorded,
+        GoneUnrecorded,
+        AliveMovedOn,
+    }
+
+    #[cfg(unix)]
     fn precheck_session(
         broker: &mut Broker,
         repository: &Path,
         label: &str,
         explicit_claim: bool,
         task_lease: bool,
+    ) -> (
+        crate::Session,
+        crate::session_holder::RecordedHolderProcessTable,
+    ) {
+        precheck_session_with(
+            broker,
+            repository,
+            label,
+            explicit_claim,
+            task_lease,
+            PrecheckHolder::GoneRecorded,
+        )
+    }
+
+    #[cfg(unix)]
+    fn precheck_session_with(
+        broker: &mut Broker,
+        repository: &Path,
+        label: &str,
+        explicit_claim: bool,
+        task_lease: bool,
+        state: PrecheckHolder,
     ) -> (
         crate::Session,
         crate::session_holder::RecordedHolderProcessTable,
@@ -9975,15 +10005,40 @@ mod generic_guarded_exec_tests {
                 .unwrap()
                 .id
         };
-        broker
-            .store()
-            .append_event(
-                crate::events::SESSION_HOLDER_GONE,
-                Some(session.id),
-                Some(&crate::events::session_holder_gone_payload(&holder)),
-            )
-            .unwrap();
-        let mut table = synthetic_holder_process_table(session.id, binding_id, &holder, false);
+        if state == PrecheckHolder::GoneRecorded {
+            broker
+                .store()
+                .append_event(
+                    crate::events::SESSION_HOLDER_GONE,
+                    Some(session.id),
+                    Some(&crate::events::session_holder_gone_payload(&holder)),
+                )
+                .unwrap();
+        }
+        if state == PrecheckHolder::AliveMovedOn {
+            // The same process is bound to a newer session afterwards.
+            let other = broker
+                .start_worktree(&format!("{label} (newer)"), None)
+                .unwrap();
+            broker
+                .store()
+                .append_event(
+                    crate::events::SESSION_HOLDER_BOUND,
+                    Some(other.id),
+                    Some(&crate::events::session_holder_bound_payload(
+                        &holder,
+                        "registered",
+                        None,
+                    )),
+                )
+                .unwrap();
+        }
+        let mut table = synthetic_holder_process_table(
+            session.id,
+            binding_id,
+            &holder,
+            state == PrecheckHolder::AliveMovedOn,
+        );
         table.install_process_use_snapshot_for_test(crate::reclaim::OpenFileSnapshot::Complete(
             Vec::new(),
         ));
@@ -10114,6 +10169,79 @@ mod generic_guarded_exec_tests {
             assert!(!counts.contains_key(absent), "{counts:?}");
             assert!(!counts.contains_key("subprocess_git"), "{counts:?}");
             assert!(!counts.contains_key("landed_proof"), "{counts:?}");
+        }
+    }
+
+    /// A holder gone with no gone event recorded yet is not decided by the
+    /// pre-check: the full judgement records the event, which starts the
+    /// stale grace. A pre-check that declined it would never write it.
+    #[cfg(unix)]
+    #[test]
+    fn the_landed_precheck_leaves_an_unrecorded_gone_holder_to_the_full_judgement() {
+        let (repository, _storage, mut broker) = fixture();
+        let (session, mut table) = precheck_session_with(
+            &mut broker,
+            repository.path(),
+            "gone and unrecorded",
+            true,
+            false,
+            PrecheckHolder::GoneUnrecorded,
+        );
+        assert!(
+            broker
+                .store()
+                .latest_session_holder_gone_event(session.id)
+                .unwrap()
+                .is_none()
+        );
+        let (outcome, counts) = precheck_judgement(&mut broker, &session, &mut table);
+        for declined in [
+            "landed_precheck_declined_lease_held",
+            "landed_precheck_declined_operation_active",
+            "landed_precheck_declined_operation_unknown",
+        ] {
+            assert!(!counts.contains_key(declined), "{declined}: {counts:?}");
+        }
+        assert!(
+            broker
+                .store()
+                .latest_session_holder_gone_event(session.id)
+                .unwrap()
+                .is_some(),
+            "the full judgement recorded the gone holder: {outcome:?} {counts:?}"
+        );
+        assert_eq!(
+            outcome,
+            AbandonedSessionCloseOutcome::LeaseHeld,
+            "{counts:?}"
+        );
+    }
+
+    /// A live holder that moved on to a newer session, with an unexpired task
+    /// lease, is decided by the pre-check; with an expired task lease it is
+    /// assessed on another basis and falls through to the full judgement.
+    #[cfg(unix)]
+    #[test]
+    fn the_landed_precheck_decides_a_moved_on_live_holder_only_without_an_expired_task_lease() {
+        for expired in [false, true] {
+            let (repository, _storage, mut broker) = fixture();
+            let (session, mut table) = precheck_session_with(
+                &mut broker,
+                repository.path(),
+                "alive and moved on",
+                true,
+                expired,
+                PrecheckHolder::AliveMovedOn,
+            );
+            let (_, counts) = precheck_judgement(&mut broker, &session, &mut table);
+            assert_eq!(
+                counts.get("landed_precheck_declined_lease_held").copied(),
+                if expired { None } else { Some(1) },
+                "expired={expired}: {counts:?}"
+            );
+            if !expired {
+                assert!(!counts.contains_key("subprocess_git"), "{counts:?}");
+            }
         }
     }
 
