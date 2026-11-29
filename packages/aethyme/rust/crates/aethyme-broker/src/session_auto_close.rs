@@ -3258,6 +3258,70 @@ mod lane_tests {
         assert!(is_open(&broker, session.id));
     }
 
+    /// A pass that was refused the process listing closes nothing, so it
+    /// does not spend Git work on the early-close safety rule: the session is
+    /// deferred under the denial reason, with no not-due memory.
+    #[test]
+    fn a_refused_listing_skips_the_early_close_safety_check() {
+        let (_owner, _storage, mut broker) = early_fixture();
+        let (session, _) = session(&mut broker, "clean, listing refused", false);
+        quiet(&mut broker, &session, 2);
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        table.queue_denied_process_table_for_test();
+        assert_eq!(table.require_complete_listing(true), Err(true));
+
+        let outcome = broker
+            .try_close_abandoned_session(session.id, now_ms(), HOUR_MS, &mut table, true, None)
+            .unwrap();
+
+        assert_eq!(
+            outcome,
+            crate::broker::AbandonedSessionCloseOutcome::HolderUnavailable
+        );
+        assert_eq!(
+            table.keep_reason(),
+            Some(crate::broker::AbandonmentKeepReason::HolderProcessTableDenied)
+        );
+        assert_eq!(phase_count(&recorder, "abandonment_safety_check"), 0);
+        assert_eq!(
+            phase_count(&recorder, "abandonment_safety_skipped_process_table_denied"),
+            1
+        );
+        assert!(table.not_due_before().is_none(), "nothing is remembered");
+        assert!(is_open(&broker, session.id));
+    }
+
+    /// A check that could not be completed says which one, so the
+    /// `not_examined` keeps can be told apart.
+    #[test]
+    fn a_check_that_cannot_be_completed_counts_its_cause() {
+        let (_owner, _storage, mut broker) = early_fixture();
+        let fixtures = hazard_fixtures(&mut broker);
+        let (_, hidden, _) = fixtures
+            .iter()
+            .find(|(label, _, _)| *label == "assume_unchanged")
+            .expect("the hidden-index fixture");
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+        assert_eq!(
+            broker.abandonment_safety_check(hidden),
+            Err(UnsafeReason::NotExamined)
+        );
+        assert_eq!(
+            phase_count(
+                &recorder,
+                "abandonment_safety_not_examined_index_flags_hidden"
+            ),
+            1
+        );
+        assert_eq!(
+            phase_count(&recorder, "abandonment_safety_not_examined_remote_ask"),
+            0
+        );
+    }
+
     /// A session started but never committed to: HEAD is its diff base.
     fn no_work_session(broker: &mut crate::Broker, label: &str) -> (crate::Session, PathBuf) {
         let session = broker.start_worktree(label, None).unwrap();

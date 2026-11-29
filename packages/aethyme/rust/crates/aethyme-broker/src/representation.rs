@@ -824,9 +824,11 @@ struct LandingCacheKey {
     profile: LandingSearchProfile,
 }
 
-/// Complete immutable history verdicts scoped to one broker command. This is
-/// intentionally not stored on `Broker` or persisted: callers create it for a
-/// plan/audit invocation and pass it only through that invocation.
+/// Complete immutable history verdicts. Never persisted. Plan and audit
+/// callers create one per invocation; the landed lane keeps one on `Broker`
+/// (`landing_on_delivery_targets`) so a long gc pass does not repeat a search
+/// for the same exact commit pair. Keys hold full commit ids, so nothing here
+/// can answer for a different head or target.
 #[derive(Debug, Default)]
 pub(crate) struct LandingVerdictCache {
     verdicts: BTreeMap<LandingCacheKey, LandingVerdict>,
@@ -933,6 +935,16 @@ pub(crate) fn work_landed_with_cache(
         return work_landed_with_profile(repo, head, target, profile, deadline);
     };
     let repository_root = repo.root().to_path_buf();
+    let reused = |hit: bool| {
+        crate::phase_telemetry::add(
+            if hit {
+                "landing_search_verdict_cache_hit"
+            } else {
+                "landing_search_verdict_cache_miss"
+            },
+            std::time::Duration::ZERO,
+        );
+    };
 
     if repo.is_ancestor(&head_oid, &target_oid) {
         let key = LandingCacheKey {
@@ -962,8 +974,10 @@ pub(crate) fn work_landed_with_cache(
         profile,
     };
     if let Some(verdict) = cache.get(&key) {
+        reused(true);
         return Ok(verdict);
     }
+    reused(false);
 
     let verdict = work_landed_from_base(
         repo,
