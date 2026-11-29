@@ -4,6 +4,25 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.202] - 2026-11-29
+
+### Changed
+
+- The landed and merged-PR close lanes decline a session that holds an unexpired explicit claim (`lease_held`) or has running work (`operation_active` / `operation_unknown`) before the first-look `git status` and the landing proof, instead of after them. On the busiest repository, 0.8.201's likely-landed queue spent 382 s/h judging sessions. Of that, 159 s/h went to 81 `lease_held` declines (1.65 s each) and 56 s/h to 65 `operation_active` declines, each decided by a broker-DB fact only after the Git work. The pre-check reuses the same lease query, the same `assess_for_abandonment` policy and the same running-work checks, now one function (`running_work_keep`) shared with the judgement under the claims. It can only keep a session. It decides a holder state only when no write is needed: a gone holder that is already recorded, or a live holder that has moved on whose task lease has not expired. A gone holder that is not yet recorded falls through to the full judgement, which records it and starts the stale grace. A session can now be kept as `lease_held` or `operation_*` where an earlier keep (`not_landed`, `holder_alive`, `holder_unbound`) used to label it (#2127).
+
+### Added
+
+- Counters `landed_precheck_declined_{lease_held,operation_active,operation_unknown}`; spans `landed_precheck`, `landed_memo_key_head`, `landed_memo_key_store`. The last two attribute the roughly 190 ms per likely-landed memo key, which is neither Git nor file reads (#2127). Documented in `cross-process-consumers.md`.
+
+### Build and release
+
+- Release builds start beside the "tagged commit passed Aethyme Gates" wait instead of after it, and the release script tags right after the merge. Only the jobs that publish (attach to the GitHub release, signing, the Homebrew tap) need `verify-green-main` and require its success. The builds hold a read-only token with no secrets and no `id-token`, and their artifacts stay in the workflow run. The gate wait was about 2.5 minutes of the release critical path (#2128).
+- Measured from 0.8.201: the likely-landed queue's per-outcome timing (above) and the attach job at 1,004 s after the release workflow started. OSS CI's test build started at 3–4 s instead of 23–25 s (#2125).
+
+### Upgrade notes
+
+- The pre-check's running-work call also counts under `session_close_gates`, `session_close_operations` and `session_close_merge_queue`, and can run twice per queued session (#2127).
+
 ## [0.8.201] - 2026-11-29
 
 ### Changed
