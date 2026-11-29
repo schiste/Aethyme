@@ -4219,6 +4219,12 @@ pub(crate) fn proof_git_seam_for_test(
     )
 }
 
+/// Whether this thread runs proof-3 listings through the test script seam.
+#[cfg(test)]
+fn proof_git_seam_active() -> bool {
+    PROOF_GIT_PROGRAM_FOR_TEST.with(|cell| cell.borrow().is_some())
+}
+
 fn proof_git_command(dir: &Path, args: &[&str]) -> std::process::Command {
     #[cfg(test)]
     if let Some(script) = PROOF_GIT_PROGRAM_FOR_TEST.with(|cell| cell.borrow().clone()) {

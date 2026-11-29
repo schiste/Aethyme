@@ -1021,13 +1021,13 @@ thread_local! {
     /// Test seam: the pass deadline the late probe is asked under.
     pub(crate) static DEADLINE_AT_LATE_PROBE: std::cell::Cell<Option<std::time::Instant>> =
         const { std::cell::Cell::new(None) };
-    /// Test seams around the abandoned-session close: after its second look,
-    /// before it takes the lifecycle claim; and under the claim, just before
-    /// the compare-and-set.
     /// Test seam: after the reproof and the claims, just before the landed
     /// proof is re-checked under them.
     pub(crate) static BEFORE_LANDED_RECHECK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
         std::cell::RefCell::new(None);
+    /// Test seams around the abandoned-session close: after its second look,
+    /// before it takes the lifecycle claim; and under the claim, just before
+    /// the compare-and-set.
     pub(crate) static AFTER_SECOND_LOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
         std::cell::RefCell::new(None);
     pub(crate) static BEFORE_CLOSE_CAS: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
@@ -2915,7 +2915,15 @@ impl Broker {
             &policy,
         ) {
             Ok(None) => None,
-            Ok(Some(_)) => Some(LandedSessionDecline::WorktreeUnclean),
+            Ok(Some(reason)) => {
+                // The reproof may have skipped this listing, so this is
+                // where the kind of content that keeps the session is seen.
+                crate::phase_telemetry::add(
+                    worktree_unclean_counter(crate::auto_cleanup::kept_reason_code(&reason)),
+                    std::time::Duration::ZERO,
+                );
+                Some(LandedSessionDecline::WorktreeUnclean)
+            }
             Err(_) => Some(stopped_listing_decline(
                 deadline,
                 session_deadline,

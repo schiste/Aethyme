@@ -32,6 +32,19 @@ use std::time::{Duration, Instant};
 /// How long an answer is trusted whatever the key says.
 const MEMO_MAX_AGE: Duration = Duration::from_secs(60);
 
+#[cfg(test)]
+thread_local! {
+    /// Test seam: time added to this thread's reading of the clock.
+    static CLOCK_SKEW: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+}
+
+fn now() -> Instant {
+    #[cfg(test)]
+    return Instant::now() + CLOCK_SKEW.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    Instant::now()
+}
+
 /// Entries kept; a process judges a handful of repositories.
 const MEMO_MAX_ENTRIES: usize = 64;
 
@@ -56,6 +69,12 @@ pub(super) fn stash_listing(
     main_root: &Path,
     list: impl FnOnce() -> Result<String, String>,
 ) -> Result<String, String> {
+    // A test that runs the proof listings through its own program must see
+    // every call: the memo is process-wide, and a hit would skip that program.
+    #[cfg(test)]
+    if super::proof_git_seam_active() {
+        return list();
+    }
     // Read before the listing: a stash made while Git runs changes the key
     // the next call reads, so it can only cost a re-listing.
     let key = stash_key(main_root);
@@ -65,7 +84,7 @@ pub(super) fn stash_listing(
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(entry) = guard.get(main_root)
             && entry.key == *key
-            && entry.at.elapsed() < MEMO_MAX_AGE
+            && now().saturating_duration_since(entry.at) < MEMO_MAX_AGE
         {
             crate::phase_telemetry::add("proof_stash_list_memo_hit", Duration::ZERO);
             return Ok(entry.listing.clone());
@@ -82,7 +101,8 @@ pub(super) fn stash_listing(
     match key {
         Some(key) => {
             if guard.len() >= MEMO_MAX_ENTRIES && !guard.contains_key(main_root) {
-                guard.retain(|_, entry| entry.at.elapsed() < MEMO_MAX_AGE);
+                let current = now();
+                guard.retain(|_, entry| current.saturating_duration_since(entry.at) < MEMO_MAX_AGE);
                 if guard.len() >= MEMO_MAX_ENTRIES {
                     guard.clear();
                 }
@@ -92,7 +112,7 @@ pub(super) fn stash_listing(
                 Entry {
                     key,
                     listing: listing.clone(),
-                    at: Instant::now(),
+                    at: now(),
                 },
             );
         }
@@ -221,6 +241,12 @@ mod tests {
             .output()
             .unwrap();
         if !init.status.success() {
+            assert!(
+                std::env::var_os("AETHYME_REQUIRE_REFTABLE").is_none()
+                    && std::env::var_os("CI").is_none()
+                    || format != "reftable",
+                "this Git cannot init with --ref-format=reftable but the run requires it"
+            );
             return None;
         }
         std::fs::write(root.join("file"), "one\n").unwrap();
@@ -322,5 +348,54 @@ mod tests {
         );
         std::fs::write(&config, original).unwrap();
         assert!(stash_key(&root.join("missing")).is_none());
+    }
+
+    /// An answer is trusted for [`MEMO_MAX_AGE`] at most. Mutation caught:
+    /// an age cap that never expires.
+    #[test]
+    fn an_answer_older_than_the_cap_is_listed_again() {
+        let Some((_owner, root)) = repository("files") else {
+            return;
+        };
+        let children = Cell::new(0);
+        ask(&root, &children);
+        ask(&root, &children);
+        assert_eq!(children.get(), 1);
+        CLOCK_SKEW.with(|skew| skew.set(MEMO_MAX_AGE + Duration::from_secs(1)));
+        ask(&root, &children);
+        CLOCK_SKEW.with(|skew| skew.set(Duration::ZERO));
+        assert_eq!(children.get(), 2, "an expired answer is not served");
+    }
+
+    /// Each file of the files-backend key decides alone. Mutations caught:
+    /// leaving `packed-refs` or `logs/refs/stash` out of the key.
+    #[test]
+    fn each_files_backend_stash_file_changes_the_key_alone() {
+        let Some((_owner, root)) = repository("files") else {
+            return;
+        };
+        let children = Cell::new(0);
+        std::fs::write(root.join("file"), "two\n").unwrap();
+        git(&root, &["stash", "push", "-q"]);
+        assert_eq!(ask(&root, &children).lines().count(), 1);
+
+        // Only packed-refs appears: the loose ref and the reflog stay.
+        git(&root, &["pack-refs", "--all", "--no-prune"]);
+        assert!(root.join(".git/packed-refs").exists());
+        assert!(root.join(".git/refs/stash").exists());
+        ask(&root, &children);
+        assert_eq!(children.get(), 2, "packed-refs alone changed the key");
+
+        // Packing and pruning the loose ref moves the stash into packed-refs.
+        git(&root, &["pack-refs", "--all"]);
+        assert_eq!(ask(&root, &children).lines().count(), 1);
+        assert_eq!(children.get(), 3, "the loose ref's removal is seen");
+
+        // Only the reflog changes: expiring it empties the listing.
+        let before = std::fs::read(root.join(".git/refs/stash")).ok();
+        git(&root, &["reflog", "expire", "--expire=all", "refs/stash"]);
+        assert_eq!(before, std::fs::read(root.join(".git/refs/stash")).ok());
+        assert_eq!(ask(&root, &children), "", "an expired reflog is seen");
+        assert_eq!(children.get(), 4, "the reflog alone changed the key");
     }
 }
