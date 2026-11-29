@@ -278,7 +278,12 @@ jobs:
   # separate `cargo build --bins` resolved features without dev-dependencies.
   # `rust-tests-build` compiles every test and product binary once into a
   # nextest archive; each `rust-tests-shard` extracts it over a checkout of the
-  # same tree and runs one hash partition with the CI profile. `rust-tests`
+  # same tree and runs one partition with the CI profile: the tests packed
+  # into ten shards by measured duration (`rust/.config/test-weights.tsv`,
+  # regenerated with `scripts/nextest-weights.sh`), where a test without a
+  # weight is still packed and a shard that runs fewer tests than it was
+  # assigned fails. Plain hash partitioning left shard 7 the slowest in six
+  # runs in a row, by 15-90 s over the others. `rust-tests`
   # keeps the required check name: it passes only when the build, every shard
   # and the broker performance controls passed, and it publishes the run's
   # telemetry (job phases, shard balance, slowest and flaky tests).
@@ -372,6 +377,10 @@ jobs:
           restore-keys: |
             test-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-
 
+      - name: Check the shard packer
+        working-directory: .
+        run: packages/aethyme/scripts/test-nextest-shard.sh
+
       - name: Build the test archive
         env:
           CARGO_PROFILE_DEV_DEBUG: "0"
@@ -457,7 +466,7 @@ jobs:
           path: ${{ runner.temp }}/rust-tests-archive
 
       - name: Run workspace tests
-        run: ../scripts/test-like-ci.sh --from-archive "$RUNNER_TEMP/rust-tests-archive/rust-tests.tar.zst" --partition "hash:${{ matrix.shard }}/10"
+        run: ../scripts/test-like-ci.sh --from-archive "$RUNNER_TEMP/rust-tests-archive/rust-tests.tar.zst" --partition "balanced:${{ matrix.shard }}/10"
 
       - name: Upload the shard report
         if: ${{ always() }}

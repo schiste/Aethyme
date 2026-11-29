@@ -14,6 +14,9 @@
 #         # CI build job: compile the full workspace suite once into an archive
 #     packages/aethyme/scripts/test-like-ci.sh --from-archive FILE --partition hash:1/6
 #         # CI shard job: run one partition of that archive, with the CI profile
+#     packages/aethyme/scripts/test-like-ci.sh --from-archive FILE --partition balanced:1/10
+#         # the same, with shards packed by measured duration (nextest-shard.sh);
+#         # a test missing from rust/.config/test-weights.tsv is still run
 #     packages/aethyme/scripts/test-like-ci.sh --from-archive FILE --partition hash:1/6 --selection EXPR
 #         # the same, limited to a nextest filterset; a partition the filter
 #         # leaves empty passes, since the selection is split across shards
@@ -288,6 +291,27 @@ if [ "$coverage" = changed ]; then
     fi
 fi
 
+# `--partition balanced:K/N`: list the archive's tests, pack them into N shards
+# of near-equal measured duration (nextest-shard.sh over rust/.config/
+# test-weights.tsv) and select shard K through a nextest tool config. Sets
+# balanced_expected to the number of tests the shard must run. Returns nonzero
+# when it cannot, and the caller falls back to hash partitioning.
+balanced_expected=""
+balanced_setup() {
+    local spec="${1#balanced:}" dir="$2" archive="$3" workspace="$4" t0
+    local shard="${spec%/*}" count="${spec#*/}"
+    command -v jq >/dev/null 2>&1 || { echo "error: jq is required for balanced partitions" >&2; return 1; }
+    t0=$(date +%s)
+    (cd "$workspace" && cargo nextest list --archive-file "$archive" --extract-to "$workspace" --extract-overwrite --workspace-remap "$workspace" --message-format json) \
+        | jq -r '."rust-suites" | to_entries[] | .key as $b | .value.testcases | to_entries[]
+                 | select((.value.ignored | not) and .value."filter-match".status == "matches") | [$b, .key] | @tsv' \
+        >"$dir/list.tsv" || return 1
+    "$(dirname -- "$0")/nextest-shard.sh" --weights "$workspace/.config/test-weights.tsv" --list "$dir/list.tsv" \
+        --shard "$shard" --count "$count" --config "$dir/shard.toml" >"$dir/shard.out" || return 1
+    balanced_expected="$(sed -n 's/^count=//p' "$dir/shard.out")"
+    echo "Balanced shard $shard/$count: $balanced_expected of $(wc -l <"$dir/list.tsv" | tr -d ' ') tests, $(sed -n 's/^load=//p' "$dir/shard.out")s predicted (list and pack $(( $(date +%s) - t0 ))s)"
+}
+
 cd "$rust"
 started=$(date +%s)
 selection=()
@@ -315,9 +339,19 @@ elif [ "$coverage" = full ] || [ "$coverage" = from-archive ]; then
         else
             test_command=(cargo nextest run --archive-file "$archive_in" --extract-to "$rust" --extract-overwrite --workspace-remap "$rust" --profile ci --no-tests fail)
         fi
-        if [ -n "$partition" ]; then
-            test_command+=(--partition "$partition")
-        fi
+        case "$partition" in
+            "") ;;
+            balanced:*)
+                balanced_dir="$(mktemp -d "${TMPDIR:-/tmp}/aethyme-shard.XXXXXX")"
+                balanced_setup "$partition" "$balanced_dir" "$archive_in" "$rust" || balanced_dir=""
+                if [ -n "$balanced_dir" ]; then
+                    test_command+=(--tool-config-file "tool:$balanced_dir/shard.toml")
+                else
+                    echo "::warning::balanced shard setup failed; falling back to hash partitioning"
+                    test_command+=(--partition "hash:${partition#balanced:}")
+                fi ;;
+            *) test_command+=(--partition "$partition") ;;
+        esac
     fi
 else
     local_build_jobs="${CARGO_BUILD_JOBS:-1}"
@@ -347,6 +381,20 @@ status=0
 test_command+=("${filter[@]+"${filter[@]}"}" "${extra[@]+"${extra[@]}"}")
 "${test_command[@]}" || status=$?
 elapsed=$(( $(date +%s) - started ))
+# A balanced shard selects tests by name, so prove it ran every test it was
+# assigned: a name the filterset failed to match would otherwise pass silently.
+if [ -n "$balanced_expected" ]; then
+    junit="$rust/target/nextest/ci/junit.xml"
+    if [ -f "$junit" ]; then
+        ran="$(grep -c '<testcase ' "$junit" || true)"
+        if [ "$ran" -lt "$balanced_expected" ]; then
+            echo "error: balanced shard ran $ran tests but was assigned $balanced_expected; a test was skipped" >&2
+            status=1
+        else
+            echo "Balanced shard ran $ran of $balanced_expected assigned tests."
+        fi
+    fi
+fi
 if [ "${seed_local_target:-0}" -eq 1 ] && [ "$status" -eq 0 ]; then
     "$(dirname "$rust")/scripts/rust-target-seed.sh" publish
 fi
