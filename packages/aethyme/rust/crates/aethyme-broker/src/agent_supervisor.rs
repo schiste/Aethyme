@@ -254,23 +254,23 @@ fn await_ready_with_clock<R: std::io::Read>(
                         }
                         return Ok(());
                     }
-                    if let Some((frame, allowance)) = progress {
-                        if line == frame.as_bytes() {
-                            if now() >= deadline {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::TimedOut,
-                                    "agent supervisor readiness timed out",
-                                ));
-                            }
-                            drop(phase.take());
-                            phase = Some(crate::phase_telemetry::span(
-                                "agent_supervisor_cleanup_readiness",
+                    if let Some((frame, allowance)) = progress
+                        && line == frame.as_bytes()
+                    {
+                        if now() >= deadline {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "agent supervisor readiness timed out",
                             ));
-                            deadline = now() + allowance;
-                            progress = None;
-                            line.clear();
-                            continue;
                         }
+                        drop(phase.take());
+                        phase = Some(crate::phase_telemetry::span(
+                            "agent_supervisor_cleanup_readiness",
+                        ));
+                        deadline = now() + allowance;
+                        progress = None;
+                        line.clear();
+                        continue;
                     }
                     #[cfg(not(test))]
                     return Err(io::Error::other("invalid supervisor readiness response"));
