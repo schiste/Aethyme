@@ -1879,7 +1879,8 @@ mod lane_tests {
                     Some(AbandonmentKeepReason::PreparationInProgress),
                     "{label}"
                 );
-                assert_eq!(outcome == Outcome::Closed, !open, "{label}: {outcome:?}");
+                assert_eq!(outcome, Outcome::Closed, "{label}");
+                assert!(!open, "{label}");
             }
         }
     }
@@ -3055,6 +3056,39 @@ mod lane_tests {
         );
         assert!(!is_open(&broker, old.id));
         assert_eq!(phase_count(&recorder, "legacy_unbound_claims_released"), 1);
+    }
+
+    /// A legacy session with a running preparation keeps its claims: the
+    /// release asks the record and needs it idle, whatever the full status
+    /// says.
+    #[test]
+    fn a_legacy_session_with_a_running_preparation_keeps_its_claims() {
+        let (_owner, _storage, mut broker) = fixture("");
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+        let (session, worktree) = session(&mut broker, "legacy, preparing", false);
+        declare_preparation(&worktree);
+        write_preparation_record(&broker, &session, "in_progress");
+        broker
+            .store()
+            .claim_lease(session.id, "base.txt", None)
+            .unwrap();
+        age(&mut broker, &session, 80);
+        broker
+            .store()
+            .connection()
+            .execute(
+                "UPDATE sessions SET created_at = ?1 WHERE id = ?2",
+                rusqlite::params![1_791_158_400_000_i64 - 24 * HOUR_MS, session.id],
+            )
+            .unwrap();
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        assert_eq!(
+            close_abandoned_directly(&mut broker, &session, &mut table),
+            crate::broker::AbandonedSessionCloseOutcome::LeaseHeld
+        );
+        assert!(is_open(&broker, session.id));
+        assert_eq!(phase_count(&recorder, "legacy_unbound_claims_released"), 0);
     }
 
     /// A legacy session whose checkout a process still uses keeps its claim.
