@@ -5755,6 +5755,118 @@ mod lane_tests {
         }
     }
 
+    /// A landed session whose proof was remembered, with its policy file
+    /// written (`extra` appended) and the memo planted by one full judgement.
+    fn memoized_landed_session(
+        broker: &mut crate::Broker,
+        extra: &str,
+        label: &str,
+    ) -> (crate::Session, PathBuf) {
+        let (landed, worktree) = session(broker, label, true);
+        std::fs::write(
+            broker.main_root().join(".aethyme/config.toml"),
+            format!("[cleanup]\n{extra}").as_bytes(),
+        )
+        .unwrap();
+        quiet(broker, &landed, 30);
+        broker.landed_session_decline(&landed, None).unwrap();
+        assert!(
+            broker
+                .landed_session_decline(&landed, None)
+                .unwrap()
+                .memoized,
+            "the first judgement remembered the landing"
+        );
+        (landed, worktree)
+    }
+
+    /// The reproof before the claims leaves out proof 3's worktree-clean
+    /// listing, because the recheck under the claims lists it again just
+    /// before the close: the close of a memoized landing lists three times
+    /// (the memo judgement, the recheck and the last look under the claims),
+    /// not four. Mutations caught: the reproof still listing (count 4), and the recheck dropped (a file
+    /// that turns up after the judgement would no longer keep the session).
+    #[test]
+    fn a_memoized_landing_skips_the_reproof_listing_and_still_keeps_late_work() {
+        use crate::broker::AbandonedSessionCloseOutcome as Outcome;
+        let (_owner, _storage, mut broker) = fixture("");
+        let (landed, worktree) = memoized_landed_session(&mut broker, "", "memoized clean");
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let outcome = {
+            let _installed = crate::phase_telemetry::install(recorder.clone());
+            let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+            close_landed_directly(&mut broker, &landed, &mut table)
+        };
+        assert_eq!(outcome, Outcome::Closed);
+        assert_eq!(phase_count(&recorder, "proof_uncommitted_check"), 3);
+        assert_eq!(
+            phase_count(&recorder, "landed_reproof_clean_step_skipped"),
+            1
+        );
+
+        // Work that appears after the reproof, under the claims, is seen by the
+        // recheck and keeps a second session.
+        let (late, late_tree) = memoized_landed_session(&mut broker, "", "memoized late work");
+        let tracked = late_tree.join(format!("work-{}.txt", late.id));
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 3600);
+        crate::broker::BEFORE_LANDED_RECHECK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                std::fs::write(&tracked, "late edit\n").unwrap();
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&tracked)
+                    .unwrap()
+                    .set_modified(old)
+                    .unwrap();
+            }));
+        });
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let outcome = {
+            let _installed = crate::phase_telemetry::install(recorder.clone());
+            let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+            close_landed_directly(&mut broker, &late, &mut table)
+        };
+        crate::broker::BEFORE_LANDED_RECHECK.with(|hook| *hook.borrow_mut() = None);
+        assert_eq!(
+            outcome,
+            declined(crate::broker::LandedSessionDecline::WorktreeUnclean)
+        );
+        assert_eq!(
+            phase_count(&recorder, "landed_reproof_clean_step_skipped"),
+            1
+        );
+        assert!(is_open(&broker, late.id));
+        assert!(worktree.exists());
+    }
+
+    /// With `ignored_directory_sweep` on, the reproof keeps its ignored
+    /// content check (the recheck does not list ignored paths): it is not
+    /// skipped, and the ignored check runs for the memo judgement and again
+    /// in the reproof.
+    #[test]
+    fn a_memoized_landing_keeps_the_reproof_clean_step_when_the_sweep_is_on() {
+        let (_owner, _storage, mut broker) = fixture("");
+        let (landed, _) = memoized_landed_session(
+            &mut broker,
+            "ignored_directory_sweep = true\n",
+            "memoized with sweep",
+        );
+        let recorder = crate::phase_telemetry::Recorder::default();
+        {
+            let _installed = crate::phase_telemetry::install(recorder.clone());
+            let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+            close_landed_directly(&mut broker, &landed, &mut table);
+        }
+        assert_eq!(
+            phase_count(&recorder, "landed_reproof_clean_step_skipped"),
+            0
+        );
+        assert_eq!(
+            phase_count(&recorder, "landed_proof_ignored_checked_for_sweep"),
+            2
+        );
+    }
+
     /// The landed lane: a checkout the cleanup policy pins, a policy that
     /// turns removal off and one that cannot be read.
     #[test]
