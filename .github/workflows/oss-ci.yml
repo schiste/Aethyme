@@ -830,8 +830,33 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      # rust-cache restores the third-party artefacts but deletes the
+      # incremental directory, so clippy re-checked every workspace crate from
+      # scratch (about 90 s, almost all of it aethyme-broker and its tests).
+      # Keep that directory in its own cache, written only by main, and turn
+      # incremental on for this step only. Third-party crates never build
+      # incrementally, so the restored dependency fingerprints stay valid.
+      - name: Restore clippy incremental state
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: packages/aethyme/rust/target/debug/incremental
+          key: clippy-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            clippy-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-
+
       - name: Run clippy
+        env:
+          CARGO_INCREMENTAL: "1"
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      # Only main writes this entry (about 625 MB); branch and dispatch runs
+      # restore it and never save, to stay inside the repository cache limit.
+      - name: Save clippy incremental state
+        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: packages/aethyme/rust/target/debug/incremental
+          key: clippy-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-${{ github.sha }}
 
       - name: Check dependency advisories, licenses and sources
         uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2
