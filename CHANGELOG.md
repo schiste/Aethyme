@@ -4,6 +4,21 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.195] - 2026-11-29
+
+### Added
+
+- A strip move that fails is now counted by the step that failed and why, as `<step>.<cause>`: `pool`, `trash_open`, `stat`, `record_pending` (`cas_exhausted` or `store_error`) or `rename`, with the same counter-safe errno cause names used elsewhere. On the busiest repository, 0.8.194's idle strip moved 73 dependency directories into the trash in its first 33 minutes and refused 64 as `move_failed`, and the cause was discarded. The refusal code, its counter `checkout_strip_refused_move_failed` and its backoff are unchanged. New counters `checkout_strip_move_failed_<step>_<cause>` (an unlisted pair counts as `checkout_strip_move_failed_other`), attachment `checkout_strip_move_failures`, and field `move_failed_causes` in the `checkout_strip` and `checkout_idle_strip` attachments. Documented in `cross-process-consumers.md` (#2101).
+
+### Build and release
+
+- OSS CI's lint job keeps clippy's incremental state between runs: it restores `target/debug/incremental` from a cache keyed on the toolchain and lockfile, and only pushes to `main` save it. Before, the dependency cache was warm but every workspace crate was re-checked from scratch. Lint job median 204.5 s over the last 10 main runs → 151 s and 156 s on two warm runs; clippy step 109–149 s → 67–78 s (#2100).
+- Measured from 0.8.194 on the busiest repository (first 33 minutes against 126 minutes of 0.8.193): idle sessions stripped 0 of 1,766 examined → 73 of 160; `recent_file_activity` refusals 1,748 → 0; free space on the repositories volume 321 → 367 GiB. Git children by subcommand in that window: `status` 1,528 calls / 257 s, `cat-file` 232 / 58 s, `log` 33 / 51 s, `stash list` 277 / 39 s, `merge-base` 1,819 / 33 s.
+
+### Upgrade notes
+
+- `checkout_strip_move_failures` and `move_failed_causes` are new; older readers ignore them (#2101).
+
 ## [0.8.194] - 2026-11-29
 
 ### Changed
