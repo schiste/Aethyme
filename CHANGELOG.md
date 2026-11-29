@@ -4,6 +4,26 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.198] - 2026-11-29
+
+### Fixed
+
+- The session-close lanes that close abandoned, no-work and moved-on sessions, and the legacy unbound-claims release, now decide from the preparation record and its host lease instead of the full preparation status. The full status recomputed the source digest, which resolves each declared runtime (`node`, `pnpm`) on `PATH`. The gc sweep runs from a LaunchAgent whose environment is `/usr/bin:/bin:/usr/sbin:/sbin`, so on the busiest repository every one of 276 status reads in 70 gc rows of 0.8.197 failed as `preparation_status_invalid_runtime_probe_failure` (42 s, 39 s of it in the digest). Each failure kept the session as preparation-invalid, on a false reading. A running preparation (an `in_progress` record whose host lease is held, or one with no lease), a declaration that does not load, and an unreadable or mismatched record still keep the session. A missing or ended record counts as idle, since a session that was never prepared has nothing running. Interactive `submit prepare status` is unchanged (#2112).
+
+### Added
+
+- Counters `session_close_preparation_activity_{in_progress,idle,invalid,unreadable}`, documented in `cross-process-consumers.md` (#2112).
+
+### Build and release
+
+- OSS CI deletes superseded incremental cache entries on `main` after saving the current one. The keys embed a `Cargo.lock` hash that every release changes, and restore keys include it, so older entries could never be restored. They held about 8.3 GB of the repository's 12.18 GB of Actions cache, which is over the 10 GB limit, so GitHub was evicting the dependency caches the build and test jobs use. Measured value of a resident current entry: the test-archive build took 57–71 s on branch runs that restored it, against 159–258 s when it was stale or missing (#2111).
+- Measured from 0.8.197 on the busiest repository (45 heavy gc rows against 162 of 0.8.196): average heavy gc run 56.3 s → 41.7 s; Git children per run 208 / 16.8 s → 150 / 10.3 s; `git status` per run 41 / 7.3 s → 26 / 4.4 s; landed decline memo 797 skips against 375 first-time misses (#2106).
+- Not shipped: balancing the 10 test shards by measured test duration cut the slowest shard's test step by about 13 s at the median. The slowest shard's job time stayed within runner noise (216 s on hash partitioning over 6 runs, 214 s balanced over 5) and total shard time rose, so the PR was closed unmerged (#2110).
+
+### Upgrade notes
+
+- On repositories whose gc sweep runs without the declared runtimes on `PATH`, sessions that were kept as preparation-invalid now go on to the remaining close checks. Expect a burst of abandonment closes on the first passes after upgrade, bounded by the pass deadline (#2112).
+
 ## [0.8.197] - 2026-11-29
 
 ### Changed
