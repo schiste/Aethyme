@@ -315,6 +315,9 @@ fn landing_on_delivery_targets_searches_each_exact_commit_pair_once() {
     git(&["commit", "-qm", "squash"]);
     let squash = git(&["rev-parse", "HEAD"]);
     let searches = crate::representation::test_landing_search_calls;
+    let recorder = crate::phase_telemetry::Recorder::default();
+    let _installed = crate::phase_telemetry::install(recorder.clone());
+    let counted = |name: &str| recorder.totals().1.get(name).copied().unwrap_or(0);
 
     let before = searches();
     let first = broker
@@ -323,6 +326,8 @@ fn landing_on_delivery_targets_searches_each_exact_commit_pair_once() {
         .expect("content landed");
     assert_eq!(first.1, crate::LandingEvidence::Content);
     assert_eq!(searches(), before + 1);
+    assert_eq!(counted("landing_search_verdict_cache_miss"), 1);
+    assert_eq!(counted("landing_search_verdict_cache_hit"), 0);
     // Every later lap reads the same verdict without a search.
     for _ in 0..3 {
         let again = broker
@@ -331,6 +336,8 @@ fn landing_on_delivery_targets_searches_each_exact_commit_pair_once() {
         assert_eq!(again, Some(first.clone()));
     }
     assert_eq!(searches(), before + 1);
+    assert_eq!(counted("landing_search_verdict_cache_miss"), 1);
+    assert_eq!(counted("landing_search_verdict_cache_hit"), 3);
 
     // A later tip that descends from the first is a different key: full search.
     std::fs::write(repo.path().join("other.txt"), "other\n").unwrap();

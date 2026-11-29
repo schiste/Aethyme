@@ -4087,6 +4087,13 @@ impl Broker {
         // second look then re-checks only that HEAD and the default-branch
         // tip are those this fresh search proved, and that nothing new is in
         // the checkout.
+        //
+        // "Search again" may be answered by this process's own cached verdict
+        // for the identical (head, target) pair (`LandingVerdictCache`). That
+        // is equivalent to a fresh search: the search reads immutable
+        // objects, the key holds the full commit ids, and the merge base is
+        // recomputed live before the lookup, so a moved head, tip or base is a
+        // different key. Only the landed-proof memo is bypassed here.
         if let Some(remembered) = landed_proof.as_ref().filter(|proof| proof.memoized) {
             let _span = crate::phase_telemetry::span("landed_reproof_before_claims");
             match self.landed_session_decline_with_memo(
