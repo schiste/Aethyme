@@ -2371,7 +2371,9 @@ impl Broker {
         // lap and ran the whole content search each time. Keys are exact
         // commit ids, so a moved head or tip is a different key and searches
         // in full; only complete verdicts are kept. A re-entrant call (never
-        // expected) falls back to a throwaway cache.
+        // expected) falls back to a throwaway cache. A hit is equivalent to
+        // a fresh search: it reads immutable objects, keys hold full ids, and
+        // the merge base is recomputed live. The cache is size-capped.
         match self.landing_verdicts.try_borrow_mut() {
             Ok(mut shared) => {
                 self.landing_on_delivery_targets_with_cache(head, delivery_targets, &mut shared)

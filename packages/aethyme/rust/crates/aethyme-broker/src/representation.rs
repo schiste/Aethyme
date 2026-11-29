@@ -829,6 +829,11 @@ struct LandingCacheKey {
 /// (`landing_on_delivery_targets`) so a long gc pass does not repeat a search
 /// for the same exact commit pair. Keys hold full commit ids, so nothing here
 /// can answer for a different head or target.
+///
+/// Bounded: `verdicts` holds at most [`LANDING_VERDICT_CACHE_CAP`] entries
+/// (about 300 B each) and is cleared when full, so a long-lived broker cannot
+/// grow it without limit; clearing only costs a repeat search. `patch_ids`
+/// is bounded separately (see [`crate::git::PatchIdCache`]).
 #[derive(Debug, Default)]
 pub(crate) struct LandingVerdictCache {
     verdicts: BTreeMap<LandingCacheKey, LandingVerdict>,
@@ -836,6 +841,9 @@ pub(crate) struct LandingVerdictCache {
     #[cfg(test)]
     hits: usize,
 }
+
+/// Most verdicts one cache keeps before it is cleared.
+const LANDING_VERDICT_CACHE_CAP: usize = 4096;
 
 impl LandingVerdictCache {
     fn get(&mut self, key: &LandingCacheKey) -> Option<LandingVerdict> {
@@ -856,8 +864,20 @@ impl LandingVerdictCache {
                     ..
                 }
         ) {
-            self.verdicts.insert(key, verdict.clone());
+            self.insert_capped(key, verdict.clone(), LANDING_VERDICT_CACHE_CAP);
         }
+    }
+
+    /// Insert, clearing the map first when a new key would exceed `cap`.
+    fn insert_capped(&mut self, key: LandingCacheKey, verdict: LandingVerdict, cap: usize) {
+        if self.verdicts.len() >= cap && !self.verdicts.contains_key(&key) {
+            self.verdicts.clear();
+            crate::phase_telemetry::add(
+                "landing_search_verdict_cache_evicted",
+                std::time::Duration::ZERO,
+            );
+        }
+        self.verdicts.insert(key, verdict);
     }
 
     #[cfg(test)]
@@ -1707,6 +1727,45 @@ mod tests {
             not_landed
         );
         assert_eq!(cache.hits(), 2, "complete negative verdicts are reusable");
+    }
+
+    #[test]
+    fn landing_verdict_cache_clears_when_full_and_counts_it() {
+        let key = |n: usize| LandingCacheKey {
+            repository_root: PathBuf::from("/r"),
+            head: format!("{n:040x}"),
+            source_base: None,
+            target: "t".repeat(40),
+            profile: LandingSearchProfile::default(),
+        };
+        let landed = LandingVerdict::Landed {
+            evidence: LandingEvidence::Ancestry,
+            landed_by: None,
+        };
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+        let evicted = || {
+            recorder
+                .totals()
+                .1
+                .get("landing_search_verdict_cache_evicted")
+                .copied()
+                .unwrap_or(0)
+        };
+        let mut cache = LandingVerdictCache::default();
+        for n in 0..3 {
+            cache.insert_capped(key(n), landed.clone(), 3);
+        }
+        assert_eq!(cache.verdicts.len(), 3);
+        // Re-inserting a present key at the cap is not an eviction.
+        cache.insert_capped(key(1), landed.clone(), 3);
+        assert_eq!(cache.verdicts.len(), 3);
+        assert_eq!(evicted(), 0);
+        cache.insert_capped(key(3), landed.clone(), 3);
+        assert_eq!(evicted(), 1);
+        assert_eq!(cache.verdicts.len(), 1);
+        assert!(cache.verdicts.contains_key(&key(3)));
+        assert!(!cache.verdicts.contains_key(&key(0)));
     }
 
     #[test]
