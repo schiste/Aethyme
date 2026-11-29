@@ -199,6 +199,8 @@ pub(crate) struct CheckoutStripReport {
     /// Refusals by reason code: a checkout-level code keeps the whole
     /// checkout, a directory-level one only that directory.
     pub refused: BTreeMap<String, usize>,
+    /// Of the `move_failed` refusals, by `<step>.<cause>`.
+    pub move_failed_causes: BTreeMap<String, usize>,
     /// The cap or the deadline stopped the pass with checkouts left.
     pub more_remaining: bool,
     /// The run's open-file observation could not be taken: nothing was
@@ -1037,6 +1039,23 @@ pub(super) fn transient_refusals(report: &CheckoutStripReport) -> usize {
         .sum()
 }
 
+/// Count why a directory move failed, by `<step>.<cause>`: in the report,
+/// under the attachment `checkout_strip_move_failures` and as the phase
+/// counter `checkout_strip_move_failed_<step>_<cause>` (fixed names, never a
+/// path or an id). `move_failed` is counted separately and unchanged.
+fn note_move_failure(
+    report: &mut CheckoutStripReport,
+    failure: &crate::checkout_trash::StripMoveFailure,
+) {
+    let key = failure.key();
+    *report.move_failed_causes.entry(key.clone()).or_default() += 1;
+    crate::phase_telemetry::add(failure.counter(), Duration::ZERO);
+    crate::phase_telemetry::add_keyed(MOVE_FAILURES_ATTACHMENT, &key, Duration::ZERO);
+}
+
+/// Metric attachment of failed strip moves, keyed `<step>.<cause>`.
+const MOVE_FAILURES_ATTACHMENT: &str = "checkout_strip_move_failures";
+
 fn note_refusal(report: &mut CheckoutStripReport, code: &'static str) {
     *report.refused.entry(code.to_string()).or_default() += 1;
     crate::phase_telemetry::add(refused_counter(code), Duration::ZERO);
@@ -1777,6 +1796,7 @@ impl Broker {
                 "checkouts_stripped": report.checkouts_stripped,
                 "directories_stripped": report.directories_stripped,
                 "refused": report.refused,
+                "move_failed_causes": report.move_failed_causes,
                 "more_remaining": report.more_remaining,
                 "phase_ms": {
                     "folder_listing": report.folder_listing_ms,
@@ -2143,7 +2163,11 @@ impl Broker {
             let injected = false;
             let moved = if injected {
                 Err(crate::checkout_trash::StripMoveRefusal::Failed(
-                    "failure injected by the test".into(),
+                    crate::checkout_trash::StripMoveFailure {
+                        step: crate::checkout_trash::StripMoveStep::Rename,
+                        cause: "denied",
+                        message: "failure injected by the test".into(),
+                    },
                 ))
             } else {
                 crate::checkout_trash::move_directory_to_trash(
@@ -2152,7 +2176,7 @@ impl Broker {
                     &candidate.relative,
                     session_id,
                     &mut |trash_dir, entry, row| {
-                        self.record_checkout_trash_row(trash_dir, entry, row)
+                        self.record_checkout_trash_row_cause(trash_dir, entry, row)
                     },
                 )
             };
@@ -2176,8 +2200,9 @@ impl Broker {
                 Err(crate::checkout_trash::StripMoveRefusal::CrossesDevice) => {
                     note_refusal(report, "crosses_device");
                 }
-                Err(crate::checkout_trash::StripMoveRefusal::Failed(_)) => {
+                Err(crate::checkout_trash::StripMoveRefusal::Failed(failure)) => {
                     note_refusal(report, "move_failed");
+                    note_move_failure(report, &failure);
                 }
             }
         }

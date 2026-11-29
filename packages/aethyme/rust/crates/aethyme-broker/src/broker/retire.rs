@@ -1758,6 +1758,18 @@ impl Broker {
         self.meta_json(CHECKOUT_RETIREMENT_TRASH_ROWS_KEY)
     }
 
+    /// [`Self::record_checkout_trash_row`], answering a failure as its
+    /// counter-safe cause (`cas_exhausted` or `store_error`).
+    pub(crate) fn record_checkout_trash_row_cause(
+        &self,
+        trash_dir: &Path,
+        entry: &str,
+        row: crate::checkout_trash::TrashRow,
+    ) -> Result<(), &'static str> {
+        record_checkout_trash_row_classified_in(self.store_ref(), trash_dir, entry, row)
+            .map_err(|error| error.cause())
+    }
+
     /// Record a trash entry before the rename (pending).
     pub(crate) fn record_checkout_trash_row(
         &self,
@@ -5549,7 +5561,18 @@ fn record_checkout_trash_row_in(
     entry: &str,
     row: crate::checkout_trash::TrashRow,
 ) -> Result<(), String> {
-    update_store_meta_json(
+    record_checkout_trash_row_classified_in(store, trash_dir, entry, row)
+        .map_err(|error| error.to_string())
+}
+
+/// [`record_checkout_trash_row_in`], keeping why it failed.
+fn record_checkout_trash_row_classified_in(
+    store: &crate::BrokerStore,
+    trash_dir: &Path,
+    entry: &str,
+    row: crate::checkout_trash::TrashRow,
+) -> Result<(), MetaUpdateFailure> {
+    update_store_meta_json_classified(
         store,
         CHECKOUT_RETIREMENT_TRASH_ROWS_KEY,
         |rows: &mut crate::checkout_trash::TrashRows| {
@@ -5560,32 +5583,74 @@ fn record_checkout_trash_row_in(
     )
 }
 
+/// Why a compare-and-set update of a meta value failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum MetaUpdateFailure {
+    /// Every try lost to another writer.
+    CasExhausted(String),
+    /// The store (or serialisation) refused.
+    Store(String),
+}
+
+impl MetaUpdateFailure {
+    /// The counter-safe cause name.
+    pub(super) fn cause(&self) -> &'static str {
+        match self {
+            Self::CasExhausted(_) => "cas_exhausted",
+            Self::Store(_) => "store_error",
+        }
+    }
+}
+
+impl std::fmt::Display for MetaUpdateFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CasExhausted(message) | Self::Store(message) => formatter.write_str(message),
+        }
+    }
+}
+
 /// Change the JSON value at `key` atomically: read, change, then
 /// compare-and-set, retried when another writer got in between.
 fn update_store_meta_json<T>(
     store: &crate::BrokerStore,
     key: &str,
-    mut change: impl FnMut(&mut T),
+    change: impl FnMut(&mut T),
 ) -> Result<(), String>
 where
     T: serde::de::DeserializeOwned + serde::Serialize + Default,
 {
+    update_store_meta_json_classified(store, key, change).map_err(|error| error.to_string())
+}
+
+/// [`update_store_meta_json`], keeping why it failed.
+fn update_store_meta_json_classified<T>(
+    store: &crate::BrokerStore,
+    key: &str,
+    mut change: impl FnMut(&mut T),
+) -> Result<(), MetaUpdateFailure>
+where
+    T: serde::de::DeserializeOwned + serde::Serialize + Default,
+{
+    let store_error = |error: &dyn std::fmt::Display| MetaUpdateFailure::Store(error.to_string());
     for _ in 0..32 {
-        let current = store.meta_get(key).map_err(|error| error.to_string())?;
+        let current = store.meta_get(key).map_err(|error| store_error(&error))?;
         let mut value = current
             .as_deref()
             .and_then(|text| serde_json::from_str(text).ok())
             .unwrap_or_default();
         change(&mut value);
-        let next = serde_json::to_string(&value).map_err(|error| error.to_string())?;
+        let next = serde_json::to_string(&value).map_err(|error| store_error(&error))?;
         if store
             .meta_compare_and_set(key, current.as_deref(), &next)
-            .map_err(|error| error.to_string())?
+            .map_err(|error| store_error(&error))?
         {
             return Ok(());
         }
     }
-    Err(format!("{key} kept changing under concurrent writers"))
+    Err(MetaUpdateFailure::CasExhausted(format!(
+        "{key} kept changing under concurrent writers"
+    )))
 }
 
 fn slot_is_under_temporary_root(slot: &Path, temporary: &Path) -> bool {
@@ -12764,11 +12829,41 @@ mod tests {
             "{report:#?}"
         );
         assert_eq!(
+            report.strip.move_failed_causes.get("rename.denied"),
+            Some(&1),
+            "{report:#?}"
+        );
+        assert_eq!(
             report.strip.refused.get("member_root_kept"),
             Some(&2),
             "{report:#?}"
         );
         crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// A compare-and-set update that loses every try names itself
+    /// `cas_exhausted`, and a refused write `store_error`; a free key
+    /// updates.
+    #[test]
+    fn a_meta_update_names_why_it_failed() {
+        let (_owner, _storage, broker) = fixture();
+        let store = broker.store_ref();
+        let key = "test.contended";
+        store.meta_set(key, "0").unwrap();
+        let mut tries = 0_u32;
+        let lost = update_store_meta_json_classified(store, key, |value: &mut u32| {
+            // Another writer gets in on every try, between read and write.
+            tries += 1;
+            store.meta_set(key, &(tries + 100).to_string()).unwrap();
+            *value += 1;
+        });
+        assert_eq!(tries, 32);
+        let lost = lost.unwrap_err();
+        assert!(matches!(lost, MetaUpdateFailure::CasExhausted(_)), "{lost}");
+        assert_eq!(lost.cause(), "cas_exhausted");
+        assert_eq!(MetaUpdateFailure::Store("x".into()).cause(), "store_error");
+        update_store_meta_json_classified(store, key, |value: &mut u32| *value += 1).unwrap();
+        assert_eq!(store.meta_get(key).unwrap().as_deref(), Some("133"));
     }
 
     /// A member kept as `witness_missing` under the earlier rules is looked
