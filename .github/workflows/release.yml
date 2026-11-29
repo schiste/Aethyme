@@ -12,6 +12,11 @@ jobs:
   # Recovery plan P1.2: a release is cut only from a commit that is on main and
   # whose Aethyme Gates run passed. v0.7.25 was tagged one minute after main's
   # gates failed; this job makes that impossible rather than a matter of care.
+  #
+  # The builds start beside this job instead of after it: they publish nothing
+  # (read-only token, no secrets, no id-token; their artifacts stay in the
+  # workflow run), so the gate wait overlaps them. Every job that publishes
+  # needs this one and requires its success.
   verify-green-main:
     name: Tagged commit passed Aethyme Gates on main
     runs-on: ubuntu-latest
@@ -37,7 +42,6 @@ jobs:
 
   build:
     name: Build (${{ matrix.target }})
-    needs: verify-green-main
     strategy:
       matrix:
         include:
@@ -222,7 +226,6 @@ jobs:
 
   build-windows:
     name: Build (x86_64-pc-windows-msvc)
-    needs: verify-green-main
     runs-on: windows-latest
     defaults:
       run:
@@ -274,7 +277,8 @@ jobs:
 
   release:
     name: Attach to GitHub release
-    needs: [build, build-windows]
+    needs: [verify-green-main, build, build-windows]
+    if: ${{ success() && needs.verify-green-main.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -463,8 +467,8 @@ jobs:
   # get no formula: Homebrew exposes one current version.
   homebrew-tap:
     name: Homebrew tap
-    needs: release
-    if: ${{ !contains(github.ref_name, '-') }}
+    needs: [verify-green-main, release]
+    if: ${{ success() && needs.verify-green-main.result == 'success' && !contains(github.ref_name, '-') }}
     permissions:
       contents: read
     uses: ./.github/workflows/homebrew-tap.yml
