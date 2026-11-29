@@ -426,7 +426,12 @@ fn reconciliation_fixture_reopens_with_owned_host_state_and_worktrees() {
     let expected_state = common::fixture_host_state_dir(&fixture.repo);
     let repository = fixture.repo.canonicalize().unwrap();
     assert_eq!(state, expected_state);
-    assert!(state.starts_with(repository.join(".git")));
+    assert!(
+        state
+            .canonicalize()
+            .unwrap()
+            .starts_with(repository.join(".git"))
+    );
     let worktrees = broker.worktree_root().to_path_buf();
     assert_eq!(
         worktrees,
