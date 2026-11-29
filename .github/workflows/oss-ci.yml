@@ -135,10 +135,10 @@ jobs:
         with:
           persist-credentials: false
 
+      # Installs the toolchain rust-toolchain.toml pins, with its components, so
+      # no later cargo step downloads it again.
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust-toolchain
 
       - name: Check formatting before Rust work
         working-directory: packages/aethyme/rust
@@ -148,18 +148,25 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: packages/aethyme/rust
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # The dev-profile dependency cache the test jobs share. This job
+          # proves behaviour with no interpreter, not release performance, so it
+          # installs the dev profile and reuses that cache instead of building
+          # the workspace crates optimized (about 330 s of the 403 s install).
+          shared-key: rust-tests
+          save-if: false
 
       # One shared, cached target directory for the three installs: by default
       # each `cargo install` builds the shared dependencies again in its own
-      # temporary directory.
+      # temporary directory. `--debug` installs the dev profile; no debug info,
+      # as in the test archive build, so the restored cache stays valid.
       - name: Install the router and its sibling binaries
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/packages/aethyme/rust/target
+          CARGO_PROFILE_DEV_DEBUG: "0"
         run: |
-          cargo install --path packages/aethyme/rust/crates/aethyme-cli --locked
-          cargo install --path packages/aethyme/rust/crates/aethyme-engine --locked
-          cargo install --path packages/aethyme/rust/crates/aethyme-graph-indexer --locked
+          cargo install --debug --path packages/aethyme/rust/crates/aethyme-cli --locked
+          cargo install --debug --path packages/aethyme/rust/crates/aethyme-engine --locked
+          cargo install --debug --path packages/aethyme/rust/crates/aethyme-graph-indexer --locked
 
       - name: Exercise the product surface with no interpreter reachable
         run: |
@@ -292,9 +299,7 @@ jobs:
           fetch-depth: 0
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust-toolchain
 
       - name: Check formatting before Rust work
         run: cargo fmt --all -- --check
@@ -346,10 +351,32 @@ jobs:
       # Third-party crates already build without it (.cargo/config.toml), so
       # the restored dependency cache stays valid. Set on this step only:
       # rust-cache keys on CARGO_* variables present when it restores.
+      - name: Name the incremental cache generation
+        id: incr
+        run: |
+          echo "day=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+
+      # rust-cache restores the third-party artefacts but deletes the
+      # incremental directory, so every workspace crate compiled from scratch
+      # (aethyme-broker and its unit tests are ~150 s of the ~190 s build).
+      # `warm-rust-cache` keeps that directory in its own cache, written only
+      # by main, one entry per day (about 1.5 GB), and the archive build turns
+      # incremental on for itself only; third-party crates never build
+      # incrementally, so the restored dependency cache stays valid.
+      - name: Restore test-build incremental state
+        id: incr_restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: packages/aethyme/rust/target/debug/incremental
+          key: test-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-${{ steps.incr.outputs.day }}
+          restore-keys: |
+            test-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-
+
       - name: Build the test archive
         env:
           CARGO_PROFILE_DEV_DEBUG: "0"
           CARGO_PROFILE_TEST_DEBUG: "0"
+          CARGO_INCREMENTAL: "1"
         run: ../scripts/test-like-ci.sh --archive "$RUNNER_TEMP/rust-tests.tar.zst"
 
       - name: Record the build facts
@@ -405,8 +432,8 @@ jobs:
 
       # A few tests run cargo themselves; install the pinned toolchain in its
       # own step so its cost shows in the job's timings.
-      - name: Install the pinned Rust toolchain
-        run: rustup toolchain install
+      - name: Set up Rust
+        uses: ./.github/actions/setup-rust-toolchain
 
       - name: Download cargo-nextest from the build job
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -588,9 +615,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust-toolchain
 
       - name: Check formatting before Rust work
         run: cargo fmt --all -- --check
@@ -607,6 +632,73 @@ jobs:
 
       - name: Run doctests
         run: cargo test --locked --workspace --doc
+
+  # ── Policy guard on main ────────────────────────────────────────────────
+  # Main's push run skips the test shards, so a template or skill change that
+  # broke the generated agent policy (its token budget, in
+  # enhance_cli::agents_document_includes_broker_protocol_only_when_configured)
+  # went unnoticed there. This runs only the enhance crate's tests and the CLI's
+  # enhance tests, and only when the push touched the crate or the skills.
+  enhance-policy-guard:
+    name: Enhance policy guard
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: packages/aethyme/rust
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Detect enhance or skills changes
+        id: scope
+        working-directory: .
+        env:
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          # An all-zero or unreachable `before` (new branch, force push) means
+          # the changed set is unknown: run the guard.
+          if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ] \
+            || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed="$(git diff --name-only "$BEFORE" "$AFTER" -- \
+            packages/aethyme/rust/crates/aethyme-enhance/ packages/aethyme/skills/)"
+          if [ -n "$changed" ]; then
+            printf '%s\n' "$changed"
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Rust
+        if: steps.scope.outputs.run == 'true'
+        uses: ./.github/actions/setup-rust-toolchain
+
+      # Restores the cache `warm-rust-cache` saves from main; this job never
+      # saves, so it cannot evict it.
+      - name: Cache Rust build
+        if: steps.scope.outputs.run == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: packages/aethyme/rust
+          shared-key: rust-tests
+          save-if: false
+
+      - name: Test the enhance crate
+        if: steps.scope.outputs.run == 'true'
+        run: cargo test --locked -p aethyme-enhance
+
+      - name: Test the CLI enhance commands
+        if: steps.scope.outputs.run == 'true'
+        run: cargo test --locked -p aethyme-cli --test it -- enhance_cli
 
   # ── Tested tree ─────────────────────────────────────────────────────────
   # A workflow_dispatch run tests the dispatched branch's head. Once both
@@ -671,6 +763,10 @@ jobs:
           - os: ubuntu-latest
             key: rust-tests
     runs-on: ${{ matrix.os }}
+    # Only to delete superseded incremental cache entries after the save.
+    permissions:
+      contents: read
+      actions: write
     defaults:
       run:
         working-directory: packages/aethyme/rust
@@ -681,9 +777,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust-toolchain
 
       - name: Check formatting before Rust work
         run: cargo fmt --all -- --check
@@ -706,6 +800,50 @@ jobs:
           cargo nextest run --locked --workspace --no-run
           cargo test --locked --workspace --examples --no-run
 
+      # Produce the incremental state `rust-tests-build` restores: the same
+      # command and profile settings, so rustc finds it reusable. One entry per
+      # day; later pushes that day restore it and skip the save.
+      - name: Name the incremental cache generation
+        id: incr
+        run: |
+          echo "day=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore test-build incremental state
+        id: incr_restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: packages/aethyme/rust/target/debug/incremental
+          key: test-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-${{ steps.incr.outputs.day }}
+          restore-keys: |
+            test-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-
+
+      - name: Build the test archive incrementally
+        if: ${{ steps.incr_restore.outputs.cache-hit != 'true' }}
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          CARGO_INCREMENTAL: "1"
+        run: ../scripts/test-like-ci.sh --archive "$RUNNER_TEMP/rust-tests.tar.zst"
+
+      - name: Save test-build incremental state
+        if: ${{ success() && steps.incr_restore.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: packages/aethyme/rust/target/debug/incremental
+          key: test-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-${{ steps.incr.outputs.day }}
+
+      # Restore keys carry the lockfile hash, so entries of an older hash can
+      # never be restored; they only crowd the dependency caches out of the
+      # repository's cache limit. Not fatal: the script only ever warns.
+      - name: Delete superseded test-build incremental entries
+        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.incr_restore.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEEP_KEY: test-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-${{ steps.incr.outputs.day }}
+        working-directory: ${{ github.workspace }}
+        run: .github/scripts/prune-superseded-caches.sh "test-incremental-${RUNNER_OS}-" "$KEEP_KEY"
+
   # ── Lint ────────────────────────────────────────────────────────────────
   # The workspace is fmt-clean and clippy-clean with zero warnings; this job
   # keeps it that way. Runs on pull requests and on pushes to main.
@@ -714,6 +852,10 @@ jobs:
     needs: classify_changes
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.classify_changes.result != 'success' || (needs.classify_changes.outputs.docs_fast != 'true' && needs.classify_changes.outputs.performance_fast != 'true')) }}
     runs-on: ubuntu-latest
+    # Only to delete superseded clippy cache entries after the save.
+    permissions:
+      contents: read
+      actions: write
     defaults:
       run:
         working-directory: packages/aethyme/rust
@@ -724,10 +866,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
+        uses: ./.github/actions/setup-rust-toolchain
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -765,8 +904,66 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      # rust-cache restores the third-party artefacts but deletes the
+      # incremental directory, so clippy re-checked every workspace crate from
+      # scratch (about 90 s, almost all of it aethyme-broker and its tests).
+      # Keep that directory in its own cache, written only by main, and turn
+      # incremental on for this step only. Third-party crates never build
+      # incrementally, so the restored dependency fingerprints stay valid.
+      # One entry per UTC day, like the test-build cache: a key ending in the
+      # commit SHA saved a fresh 0.6-1.3 GB entry on every main push and pushed
+      # the repository over its cache limit, evicting the dependency caches.
+      - name: Name the clippy cache generation
+        id: clippy_incr
+        run: |
+          echo "day=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore clippy incremental state
+        id: clippy_restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: packages/aethyme/rust/target/debug/incremental
+          key: clippy-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-${{ steps.clippy_incr.outputs.day }}
+          restore-keys: |
+            clippy-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-
+
       - name: Run clippy
+        env:
+          CARGO_INCREMENTAL: "1"
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      # Restored entries accumulate one session directory per run; keep only
+      # the newest session per crate (the one rustc reuses) and drop any
+      # unfinished `-working` session, so the entry stops growing.
+      - name: Prune stale incremental sessions
+        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.clippy_restore.outputs.cache-hit != 'true' }}
+        run: |
+          set -euo pipefail
+          cd target/debug/incremental
+          find . -mindepth 2 -maxdepth 2 -type d -name 's-*-working' -exec rm -rf {} +
+          for crate in */; do
+            ls -1dt "$crate"s-* 2>/dev/null | tail -n +2 | xargs -r rm -rf
+          done
+          du -sh .
+
+      # Only main writes this entry, and only when today's is not yet cached;
+      # branch and dispatch runs restore it and never save.
+      - name: Save clippy incremental state
+        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.clippy_restore.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: packages/aethyme/rust/target/debug/incremental
+          key: clippy-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-${{ steps.clippy_incr.outputs.day }}
+
+      # See the test-build cache: older lockfile hashes are dead entries.
+      - name: Delete superseded clippy incremental entries
+        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEEP_KEY: clippy-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-${{ steps.clippy_incr.outputs.day }}
+        working-directory: ${{ github.workspace }}
+        run: .github/scripts/prune-superseded-caches.sh "clippy-incremental-${RUNNER_OS}-" "$KEEP_KEY"
 
       - name: Check dependency advisories, licenses and sources
         uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2

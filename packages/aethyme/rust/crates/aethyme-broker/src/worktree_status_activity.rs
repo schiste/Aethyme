@@ -19,8 +19,15 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// The longest the status call may take.
+/// The longest the status call may take for a caller with no budget of its
+/// own (the status and cleanup readers).
 pub(crate) const STATUS_ACTIVITY_BUDGET: Duration = Duration::from_secs(2);
+/// The longest the idle strip's status look may take, when its checkout
+/// budget leaves room for it and for the walk that follows a timeout.
+pub(crate) const IDLE_STRIP_STATUS_BUDGET_MAX: Duration = Duration::from_secs(8);
+/// What the idle strip keeps back for the modification-time walk (see
+/// [`MTIME_WALK_BUDGET`]) when it sizes its status look.
+pub(crate) const IDLE_STRIP_WALK_RESERVE: Duration = MTIME_WALK_BUDGET;
 /// Changed paths examined at most.
 pub(crate) const STATUS_ACTIVITY_PATH_CAP: usize = 2_000;
 /// Status output read at most.
@@ -232,12 +239,21 @@ pub(crate) fn status_activity(worktree: &Path, budget: Duration, cap: usize) -> 
     command
         .args([
             "--no-optional-locks",
+            // A user's fsmonitor setting must not start a daemon for each of
+            // hundreds of checkouts; the answer is the same without it.
+            "-c",
+            "core.fsmonitor=false",
             "status",
             "--porcelain=v1",
             "-z",
             "--untracked-files=all",
         ])
         .current_dir(worktree);
+    // A read-only child of the throttled worker runs at ordinary disk
+    // priority, like the other read-only Git children: at the throttle the
+    // idle strip's status answered in 1.3 s or not at all, against 0.06 to
+    // 0.2 s standalone on the same checkouts.
+    crate::git::prepare_git_child_io(&mut command);
     // A checkout whose status call already ran out of time in this process
     // gets the same answer at once: the worker's lanes ask about the same
     // checkouts several times a run, and on the busiest repository the
@@ -259,7 +275,7 @@ pub(crate) fn status_activity(worktree: &Path, budget: Duration, cap: usize) -> 
     }
     let output = match crate::bounded_output::output_limited(
         &mut command,
-        budget.min(STATUS_ACTIVITY_BUDGET),
+        budget,
         STATUS_ACTIVITY_MAX_BYTES,
     ) {
         Ok(crate::bounded_output::LimitedOutput::Completed(output)) if output.status.success() => {
@@ -301,7 +317,9 @@ pub(crate) fn status_activity(worktree: &Path, budget: Duration, cap: usize) -> 
     if !activity.complete {
         crate::phase_telemetry::add("worktree_status_activity_capped", Duration::ZERO);
     }
-    crate::phase_telemetry::add("worktree_status_activity", started.elapsed());
+    // No `add("worktree_status_activity", ..)` here: the span at the top
+    // already counts this call and times it, and an `add` on top of it counted
+    // every completed call twice (count and time).
     activity
 }
 
@@ -328,32 +346,61 @@ pub(crate) fn remember_timeout(worktree: &Path) {
 /// The idle strip's one look, in [`note_look`] and its siblings.
 pub(crate) const IDLE_STRIP_LOOK: &str = "idle_strip";
 
-/// Whether the changed files show activity at or after `since`: `Some(true)`
-/// when one does, `Some(false)` when every changed path was examined and none
-/// does, `None` when the probe could not tell (timeout, failure, or the cap
-/// reached without evidence): the caller keeps its previous behaviour.
-pub(crate) fn recent_status_activity(worktree: &Path, since: SystemTime) -> Option<bool> {
+/// The status budget of the idle strip's look with `remaining` of the
+/// checkout's time left: [`IDLE_STRIP_STATUS_BUDGET_MAX`] while the walk's
+/// reserve still fits after it, otherwise what is left of `remaining` beyond
+/// that reserve, and never less than the shared [`STATUS_ACTIVITY_BUDGET`]
+/// (or `remaining` itself, when that is shorter).
+pub(crate) fn idle_strip_status_budget(remaining: Duration) -> Duration {
+    IDLE_STRIP_STATUS_BUDGET_MAX
+        .min(remaining.saturating_sub(IDLE_STRIP_WALK_RESERVE))
+        .max(STATUS_ACTIVITY_BUDGET.min(remaining))
+}
+
+/// What the changed-file probe concluded for the idle strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StatusVerdict {
+    /// `Some(true)`: activity at or after the time asked; `Some(false)`:
+    /// every changed path was examined and none; `None`: could not tell.
+    pub activity: Option<bool>,
+    /// The `git status` call ran out of its time (now or earlier in this
+    /// process), as opposed to failing or reaching its cap.
+    pub timed_out: bool,
+}
+
+/// Whether the changed files show activity at or after `since`, within
+/// `budget`: see [`StatusVerdict`]. When it cannot tell (timeout, failure, or
+/// the cap reached without evidence) the caller keeps its previous behaviour.
+pub(crate) fn recent_status_activity(
+    worktree: &Path,
+    since: SystemTime,
+    budget: Duration,
+) -> StatusVerdict {
     let since_ms = since
         .duration_since(UNIX_EPOCH)
         .ok()
         .and_then(|since| i64::try_from(since.as_millis()).ok())
         .unwrap_or(0);
     let started = Instant::now();
-    let activity = status_activity(worktree, STATUS_ACTIVITY_BUDGET, STATUS_ACTIVITY_PATH_CAP);
+    crate::phase_telemetry::add_keyed("worktree_activity_look_budget", IDLE_STRIP_LOOK, budget);
+    let activity = status_activity(worktree, budget, STATUS_ACTIVITY_PATH_CAP);
     note_look(IDLE_STRIP_LOOK, started.elapsed(), activity.timed_out);
     // Asked only once nothing cheaper showed activity.
     if activity.newest_ms.is_some_and(|newest| newest >= since_ms) {
         count_look("worktree_activity_probe_newest", IDLE_STRIP_LOOK);
         note_probe_changed_verdict(IDLE_STRIP_LOOK, activity.complete);
     }
-    if activity.newest_ms.is_some_and(|newest| newest >= since_ms) {
-        return Some(true);
-    }
-    if activity.complete {
+    let verdict = if activity.newest_ms.is_some_and(|newest| newest >= since_ms) {
+        Some(true)
+    } else if activity.complete {
         Some(false)
     } else {
         crate::phase_telemetry::add("worktree_status_activity_fallback", Duration::ZERO);
         None
+    };
+    StatusVerdict {
+        activity: verdict,
+        timed_out: activity.timed_out,
     }
 }
 
@@ -369,6 +416,16 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
+/// How the walk recognises a dependency directory the checkout's ignore
+/// rules hide: `candidate` (a cheap test on a directory's name and path)
+/// picks the directories worth asking about, and `ignored` answers for all
+/// the ones the walk has found so far in a single call (one `git
+/// check-ignore` per wave, not one per directory), as many answers as paths.
+pub(crate) struct DependencyRoots<'a> {
+    pub candidate: &'a dyn Fn(&Path, &str) -> bool,
+    pub ignored: &'a dyn Fn(&[PathBuf]) -> Vec<bool>,
+}
+
 /// When `git status` cannot finish in time: walk the checkout (every file
 /// and directory, ignored ones included, links not followed) for any
 /// modification time at or after `since`, until `deadline` or `cap`
@@ -376,7 +433,9 @@ thread_local! {
 /// catalogue the status probe excludes), and a directory `regenerable`
 /// accepts (the caller passes the strip catalogue's own witness check, so
 /// a tracked source directory merely named like a regenerable one is
-/// walked). `Some(true)`: one found (activity); `Some(false)`: the walk
+/// walked) and a directory `dependency_roots` accepts (a catalogued name the
+/// checkout's ignore rules hide, with no witness; its own time is still
+/// read). `Some(true)`: one found (activity); `Some(false)`: the walk
 /// finished and found none, which proves nothing else changed; `None`: it
 /// stopped at its deadline or cap (the caller keeps the session).
 pub(crate) fn recent_mtime_walk(
@@ -385,10 +444,14 @@ pub(crate) fn recent_mtime_walk(
     deadline: Instant,
     cap: usize,
     regenerable: &dyn Fn(&Path, &str) -> bool,
+    dependency_roots: &DependencyRoots<'_>,
 ) -> Option<bool> {
     let _span = crate::phase_telemetry::span("worktree_mtime_walk");
     let mut read = 0_usize;
     let mut stack = vec![worktree.to_path_buf()];
+    // Candidate dependency directories found, not yet entered: asked about
+    // together once the stack runs dry (their own time is read already).
+    let mut deferred: Vec<PathBuf> = Vec::new();
     let newer =
         |metadata: &std::fs::Metadata| metadata.modified().is_ok_and(|modified| modified >= since);
     let runtime = |path: &Path, directory: bool| {
@@ -403,7 +466,25 @@ pub(crate) fn recent_mtime_walk(
         crate::phase_telemetry::add("worktree_mtime_walk_found_recent", Duration::ZERO);
         return Some(true);
     }
-    while let Some(directory) = stack.pop() {
+    loop {
+        let Some(directory) = stack.pop() else {
+            if deferred.is_empty() {
+                break;
+            }
+            let candidates = std::mem::take(&mut deferred);
+            let answers = (dependency_roots.ignored)(&candidates);
+            for (path, ignored) in candidates.into_iter().zip(answers) {
+                if ignored {
+                    crate::phase_telemetry::add(
+                        "worktree_mtime_walk_skipped_dependency_root",
+                        Duration::ZERO,
+                    );
+                } else {
+                    stack.push(path);
+                }
+            }
+            continue;
+        };
         let Ok(entries) = std::fs::read_dir(&directory) else {
             crate::phase_telemetry::add("worktree_mtime_walk_incomplete", Duration::ZERO);
             return None;
@@ -436,6 +517,21 @@ pub(crate) fn recent_mtime_walk(
             if newer(&metadata) {
                 crate::phase_telemetry::add("worktree_mtime_walk_found_recent", Duration::ZERO);
                 return Some(true);
+            }
+            // A dependency directory the checkout's ignore rules hide but
+            // that has no strip witness (a workspace package's
+            // `node_modules` without its manager's marker): its own time
+            // was read above (a fresh install moves it), its contents are
+            // not the agent's work, and walking them is what ran the walk
+            // out of time (100 000 entries and more per checkout). Whether
+            // the rules hide it is asked in one batch (see `deferred`).
+            if metadata.is_dir()
+                && name
+                    .to_str()
+                    .is_some_and(|name| (dependency_roots.candidate)(&path, name))
+            {
+                deferred.push(path);
+                continue;
             }
             if metadata.is_dir() {
                 stack.push(path);
@@ -513,6 +609,79 @@ mod tests {
             "{counts:?}"
         );
         assert!(!counts.contains_key("subprocess_git"), "{counts:?}");
+    }
+
+    /// A user's `core.fsmonitor` hook is not run by the activity look, so no
+    /// monitor starts per checkout. Mutation caught: the pin removed (the
+    /// hook runs and leaves its marker).
+    #[cfg(unix)]
+    #[test]
+    fn the_activity_look_does_not_run_a_configured_fsmonitor() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join("checkout");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let git = |args: &[&str]| {
+            let mut command = std::process::Command::new("git");
+            for (key, _) in std::env::vars_os() {
+                if key.to_string_lossy().starts_with("GIT_") {
+                    command.env_remove(key);
+                }
+            }
+            let output = command.args(args).current_dir(&worktree).output().unwrap();
+            assert!(output.status.success(), "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        let marker = dir.path().join("fsmonitor-ran");
+        let hook = dir.path().join("hook.sh");
+        std::fs::write(
+            &hook,
+            format!("#!/bin/sh\ntouch '{}'\nprintf '\\0'\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git(&["config", "core.fsmonitor", &hook.to_string_lossy()]);
+        std::fs::write(worktree.join("file"), "x\n").unwrap();
+        let activity = status_activity(&worktree, STATUS_ACTIVITY_BUDGET, STATUS_ACTIVITY_PATH_CAP);
+        assert!(!activity.timed_out);
+        assert!(!marker.exists(), "the fsmonitor hook ran");
+    }
+
+    /// A completed probe is one `worktree_status_activity` occurrence, not two:
+    /// the span counts and times it. Mutation caught: an `add` of the same name
+    /// beside the span.
+    #[cfg(unix)]
+    #[test]
+    fn a_completed_probe_is_counted_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join("checkout");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let mut command = std::process::Command::new("git");
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("GIT_") {
+                command.env_remove(key);
+            }
+        }
+        let output = command
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&worktree)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        std::fs::write(worktree.join("file"), "x\n").unwrap();
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let activity = {
+            let _installed = crate::phase_telemetry::install(recorder.clone());
+            status_activity(&worktree, STATUS_ACTIVITY_BUDGET, STATUS_ACTIVITY_PATH_CAP)
+        };
+        assert!(!activity.timed_out);
+        assert_eq!(activity.paths_examined, 1);
+        let (_, counts) = recorder.totals();
+        assert_eq!(
+            counts.get("worktree_status_activity"),
+            Some(&1),
+            "{counts:?}"
+        );
     }
 
     /// What decided a look is recorded once, under its name. Mutations
@@ -669,19 +838,28 @@ mod tests {
                 .unwrap();
         };
         // Clean checkout: nothing changed, so nothing says active.
-        assert_eq!(recent_status_activity(worktree, since), Some(false));
+        assert_eq!(
+            recent_status_activity(worktree, since, STATUS_ACTIVITY_BUDGET).activity,
+            Some(false)
+        );
         assert_eq!(probed_just_before(worktree), "after_probe");
         // The broker writing its own runtime files is not activity.
         std::fs::create_dir_all(worktree.join(".aethyme/run")).unwrap();
         std::fs::write(worktree.join(".aethyme/run/state.json"), "{}\n").unwrap();
         std::fs::write(worktree.join(".aethyme/broker.db-wal"), "wal\n").unwrap();
-        assert_eq!(recent_status_activity(worktree, since), Some(false));
+        assert_eq!(
+            recent_status_activity(worktree, since, STATUS_ACTIVITY_BUDGET).activity,
+            Some(false)
+        );
         std::fs::write(worktree.join("src/a/b/c.rs"), "two\n").unwrap();
         set(&worktree.join("src/a/b"), old);
         let recorder = crate::phase_telemetry::Recorder::default();
         {
             let _installed = crate::phase_telemetry::install(recorder.clone());
-            assert_eq!(recent_status_activity(worktree, since), Some(true));
+            assert_eq!(
+                recent_status_activity(worktree, since, STATUS_ACTIVITY_BUDGET).activity,
+                Some(true)
+            );
         }
         let attached = recorder.attachments();
         for name in [
@@ -692,14 +870,20 @@ mod tests {
             assert_eq!(attached[name][IDLE_STRIP_LOOK]["count"], 1, "{name}");
         }
         set(&worktree.join("src/a/b/c.rs"), old);
-        assert_eq!(recent_status_activity(worktree, since), Some(false));
+        assert_eq!(
+            recent_status_activity(worktree, since, STATUS_ACTIVITY_BUDGET).activity,
+            Some(false)
+        );
         // A deep edit inside a new untracked directory is seen too.
         std::fs::create_dir_all(worktree.join("fresh/x/y")).unwrap();
         std::fs::write(worktree.join("fresh/x/y/z.rs"), "new\n").unwrap();
         for dir in ["fresh/x/y", "fresh/x", "fresh", ""] {
             set(&worktree.join(dir), old);
         }
-        assert_eq!(recent_status_activity(worktree, since), Some(true));
+        assert_eq!(
+            recent_status_activity(worktree, since, STATUS_ACTIVITY_BUDGET).activity,
+            Some(true)
+        );
         set(&worktree.join("fresh/x/y/z.rs"), old);
         // Over the cap without evidence: the caller decides.
         let capped = status_activity(worktree, STATUS_ACTIVITY_BUDGET, 0);
@@ -741,8 +925,19 @@ mod tests {
                 .set_modified(SystemTime::now())
                 .unwrap();
         };
+        let dependency_root = DependencyRoots {
+            candidate: &|_: &Path, _: &str| false,
+            ignored: &|paths: &[PathBuf]| vec![false; paths.len()],
+        };
         let walk = |deadline: Instant, cap: usize| {
-            recent_mtime_walk(worktree, since, deadline, cap, &regenerable)
+            recent_mtime_walk(
+                worktree,
+                since,
+                deadline,
+                cap,
+                &regenerable,
+                &dependency_root,
+            )
         };
         age_tree_for_test(worktree, old);
         // The regenerable tree and the broker's runtime files do not count.
@@ -767,5 +962,71 @@ mod tests {
         // Its cap and its deadline fail closed.
         assert_eq!(walk(far(), 1), None);
         assert_eq!(walk(Instant::now(), MTIME_WALK_ENTRIES), None);
+    }
+
+    /// An ignored dependency directory without a witness is not walked (its
+    /// 100 000 entries ran the walk out of time), yet its own time still
+    /// counts, and an unignored directory of the same name is walked.
+    #[test]
+    fn the_mtime_walk_skips_unwitnessed_dependency_roots_but_reads_their_time() {
+        let root = tempfile::tempdir().unwrap();
+        let worktree = root.path();
+        std::fs::create_dir_all(worktree.join("apps/web/node_modules/dep")).unwrap();
+        std::fs::write(worktree.join("apps/web/node_modules/dep/index.js"), "x\n").unwrap();
+        std::fs::create_dir_all(worktree.join("src/node_modules")).unwrap();
+        std::fs::write(worktree.join("src/node_modules/mod.js"), "x\n").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(10 * 3_600);
+        let since = SystemTime::now() - Duration::from_secs(4 * 3_600);
+        let never = |_: &Path, _: &str| false;
+        let ignored_only_apps = |path: &Path, name: &str| {
+            name == "node_modules" && path.starts_with(worktree.join("apps"))
+        };
+        let far = || Instant::now() + MTIME_WALK_BUDGET;
+        let touch = |path: &str| {
+            std::fs::File::open(worktree.join(path))
+                .unwrap()
+                .set_modified(SystemTime::now())
+                .unwrap();
+        };
+        let batches = std::cell::Cell::new(0_usize);
+        let walk = |dependency: &dyn Fn(&Path, &str) -> bool, cap: usize| {
+            let ignored = |paths: &[PathBuf]| {
+                batches.set(batches.get() + 1);
+                paths
+                    .iter()
+                    .map(|path| {
+                        dependency(path, path.file_name().and_then(|n| n.to_str()).unwrap())
+                    })
+                    .collect()
+            };
+            recent_mtime_walk(
+                worktree,
+                since,
+                far(),
+                cap,
+                &never,
+                &DependencyRoots {
+                    candidate: &|_: &Path, name: &str| name == "node_modules",
+                    ignored: &ignored,
+                },
+            )
+        };
+        age_tree_for_test(worktree, old);
+        touch("apps/web/node_modules/dep/index.js");
+        // Skipped: the recent file inside is not seen, and the entries it
+        // holds do not count against the cap (the walk finishes at 6).
+        assert_eq!(walk(&ignored_only_apps, 6), Some(false));
+        // Both `node_modules` directories were asked about together.
+        assert_eq!(batches.get(), 1);
+        // Not skipped when nothing says it is an ignored dependency root.
+        assert_eq!(walk(&never, MTIME_WALK_ENTRIES), Some(true));
+        // The root's own time is evidence even when its contents are skipped.
+        age_tree_for_test(worktree, old);
+        touch("apps/web/node_modules");
+        assert_eq!(walk(&ignored_only_apps, MTIME_WALK_ENTRIES), Some(true));
+        // An unignored directory of the same name is walked.
+        age_tree_for_test(worktree, old);
+        touch("src/node_modules/mod.js");
+        assert_eq!(walk(&ignored_only_apps, MTIME_WALK_ENTRIES), Some(true));
     }
 }

@@ -35,6 +35,32 @@ struct Accumulated {
 }
 
 impl Accumulated {
+    /// See [`add_keyed`]; under the caller's lock, in this recorder.
+    fn add_keyed(&mut self, name: &'static str, key: &str, elapsed: Duration) {
+        let millis = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        let object = self
+            .attachments
+            .entry(name)
+            .or_insert_with(|| serde_json::Value::Object(Default::default()));
+        if let serde_json::Value::Object(keys) = object {
+            let entry = keys
+                .entry(key.to_string())
+                .or_insert_with(|| serde_json::json!({"count": 0, "total_ms": 0, "max_ms": 0}));
+            let read = |entry: &serde_json::Value, field: &str| {
+                entry
+                    .get(field)
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0)
+            };
+            let updated = serde_json::json!({
+                "count": read(entry, "count").saturating_add(1),
+                "total_ms": read(entry, "total_ms").saturating_add(millis),
+                "max_ms": read(entry, "max_ms").max(millis),
+            });
+            *entry = updated;
+        }
+    }
+
     fn add(&mut self, name: &'static str, start: Instant, end: Instant) {
         let entry = self.totals.entry(name).or_default();
         entry.micros = entry
@@ -106,6 +132,9 @@ pub(crate) struct Span {
     /// Where this span is registered as open, so an interrupted command can
     /// say which spans it was inside.
     open: Option<(Recorder, u64)>,
+    /// A Git child's subcommand key: on drop the span's time is also added
+    /// to the `git_child_by_subcommand` breakdown.
+    git_subcommand: Option<&'static str>,
 }
 
 impl Drop for Span {
@@ -117,10 +146,26 @@ impl Drop for Span {
             if let Ok(mut accumulated) = recorder.0.lock() {
                 accumulated.open.remove(&id);
                 accumulated.add(self.name, self.started, ended);
+                // The same recorder and lock as `subprocess_git`, so the
+                // breakdown and the total cannot diverge.
+                if let Some(key) = self.git_subcommand {
+                    accumulated.add_keyed(
+                        "git_child_by_subcommand",
+                        key,
+                        ended.saturating_duration_since(self.started),
+                    );
+                }
             }
             return;
         }
         record(self.name, self.started, ended);
+        if let Some(key) = self.git_subcommand {
+            add_keyed(
+                "git_child_by_subcommand",
+                key,
+                ended.saturating_duration_since(self.started),
+            );
+        }
     }
 }
 
@@ -142,6 +187,7 @@ pub(crate) fn span(name: &'static str) -> Span {
         name,
         started,
         open,
+        git_subcommand: None,
     }
 }
 
@@ -200,28 +246,7 @@ pub(crate) fn add_keyed(name: &'static str, key: &str, elapsed: Duration) {
         if let Some(recorder) = active.borrow().as_ref()
             && let Ok(mut accumulated) = recorder.0.lock()
         {
-            let millis = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-            let object = accumulated
-                .attachments
-                .entry(name)
-                .or_insert_with(|| serde_json::Value::Object(Default::default()));
-            if let serde_json::Value::Object(keys) = object {
-                let entry = keys
-                    .entry(key.to_string())
-                    .or_insert_with(|| serde_json::json!({"count": 0, "total_ms": 0, "max_ms": 0}));
-                let read = |entry: &serde_json::Value, field: &str| {
-                    entry
-                        .get(field)
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(0)
-                };
-                let updated = serde_json::json!({
-                    "count": read(entry, "count").saturating_add(1),
-                    "total_ms": read(entry, "total_ms").saturating_add(millis),
-                    "max_ms": read(entry, "max_ms").max(millis),
-                });
-                *entry = updated;
-            }
+            accumulated.add_keyed(name, key, elapsed);
         }
     });
 }
@@ -266,11 +291,20 @@ pub(crate) fn subprocess_span(command: &std::process::Command) -> Span {
     let git = std::path::Path::new(command.get_program())
         .file_stem()
         .is_some_and(|stem| stem == "git");
-    span(if git {
+    let mut span = span(if git {
         "subprocess_git"
     } else {
         "subprocess_other"
-    })
+    });
+    if git {
+        let args = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+        span.git_subcommand = Some(crate::git::git_subcommand_key(&args));
+    }
+    span
 }
 
 impl Recorder {
@@ -603,5 +637,26 @@ mod tests {
         let (_, counts) = recorder.totals();
         assert_eq!(counts.get("subprocess_git"), Some(&1));
         assert_eq!(counts.get("subprocess_other"), Some(&1));
+    }
+
+    #[test]
+    fn git_children_are_broken_down_by_subcommand() {
+        let recorder = Recorder::default();
+        let _installed = install(recorder.clone());
+        for args in [
+            vec!["-C", "/some/path", "status", "--porcelain"],
+            vec!["status"],
+            vec!["stash", "list"],
+            vec!["frobnicate", "/secret/path"],
+        ] {
+            let mut command = std::process::Command::new("git");
+            command.args(args);
+            drop(subprocess_span(&command));
+        }
+        let by = recorder.0.lock().unwrap().attachments["git_child_by_subcommand"].clone();
+        assert_eq!(by["status"]["count"], 2);
+        assert_eq!(by["stash_list"]["count"], 1);
+        assert_eq!(by["other"]["count"], 1);
+        assert!(!by.to_string().contains("secret"));
     }
 }

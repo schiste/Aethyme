@@ -4,6 +4,224 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.198] - 2026-11-29
+
+### Fixed
+
+- The session-close lanes that close abandoned, no-work and moved-on sessions, and the legacy unbound-claims release, now decide from the preparation record and its host lease instead of the full preparation status. The full status recomputed the source digest, which resolves each declared runtime (`node`, `pnpm`) on `PATH`. The gc sweep runs from a LaunchAgent whose environment is `/usr/bin:/bin:/usr/sbin:/sbin`, so on the busiest repository every one of 276 status reads in 70 gc rows of 0.8.197 failed as `preparation_status_invalid_runtime_probe_failure` (42 s, 39 s of it in the digest). Each failure kept the session as preparation-invalid, on a false reading. A running preparation (an `in_progress` record whose host lease is held, or one with no lease), a declaration that does not load, and an unreadable or mismatched record still keep the session. A missing or ended record counts as idle, since a session that was never prepared has nothing running. Interactive `submit prepare status` is unchanged (#2112).
+
+### Added
+
+- Counters `session_close_preparation_activity_{in_progress,idle,invalid,unreadable}`, documented in `cross-process-consumers.md` (#2112).
+
+### Build and release
+
+- OSS CI deletes superseded incremental cache entries on `main` after saving the current one. The keys embed a `Cargo.lock` hash that every release changes, and restore keys include it, so older entries could never be restored. They held about 8.3 GB of the repository's 12.18 GB of Actions cache, which is over the 10 GB limit, so GitHub was evicting the dependency caches the build and test jobs use. Measured value of a resident current entry: the test-archive build took 57–71 s on branch runs that restored it, against 159–258 s when it was stale or missing (#2111).
+- Measured from 0.8.197 on the busiest repository (45 heavy gc rows against 162 of 0.8.196): average heavy gc run 56.3 s → 41.7 s; Git children per run 208 / 16.8 s → 150 / 10.3 s; `git status` per run 41 / 7.3 s → 26 / 4.4 s; landed decline memo 797 skips against 375 first-time misses (#2106).
+- Not shipped: balancing the 10 test shards by measured test duration cut the slowest shard's test step by about 13 s at the median. The slowest shard's job time stayed within runner noise (216 s on hash partitioning over 6 runs, 214 s balanced over 5) and total shard time rose, so the PR was closed unmerged (#2110).
+
+### Upgrade notes
+
+- On repositories whose gc sweep runs without the declared runtimes on `PATH`, sessions that were kept as preparation-invalid now go on to the remaining close checks. Expect a burst of abandonment closes on the first passes after upgrade, bounded by the pass deadline (#2112).
+
+## [0.8.197] - 2026-11-29
+
+### Changed
+
+- A landed-lane decline for `no_session_commits` (the session's head is its diff base and no pull request merged) is remembered across default-branch moves when the session has no representation record. Before, the decline memo key carried the default-branch tip, so every merge to the default branch re-proved every such session. With a representation record the key keeps the tip, because a later tip can make the representing commit an ancestor. A remembered decline keeps the session; no close path changes (#2106).
+- `worktree_status_activity` is counted once per probe. A second `phase_telemetry::add` of the same name on success counted a completed probe twice, so its count and time read about double; readers comparing across this release will see them drop (#2106).
+
+### Added
+
+- Attribution for the largest unattributed gc costs on the busiest repository, where 51 gc rows of 0.8.195 spent 338 s in `preparation_status` (173 sessions kept as preparation-invalid, cause unknown), 250 s in `landed_landing_search` and 365 s in `checkout_strip_discover` with no reason or outcome recorded (#2106):
+  - `preparation_status` sub-spans `preparation_source_digest`, `preparation_missing_outputs`, `preparation_record_read`, `preparation_runtime_identities`, `preparation_stripped_since_prepared`; counters `preparation_status_invalid_{config_error,invalid_input,unreadable_input,runtime_probe_failure,other}`.
+  - Memo-miss reasons `landed_decline_memo_miss_{no_record,head_changed,tip_changed,other}` and `landed_search_memo_miss_{no_record,head_changed,tip_changed,other}`.
+  - Discovery outcomes `checkout_strip_discover_{closed,idle,idle_kept_sample}_{found,nothing,failed}`.
+  - Documented in `cross-process-consumers.md`.
+
+### Build and release
+
+- OSS CI's clippy incremental cache is saved once per UTC day on `main`, not once per commit, after pruning superseded incremental sessions. On 2026-11-29 `main` saved five entries of 0.66–1.31 GB (4.6 GB) under the per-commit key while the repository's Actions cache stood at 11.96 GB against its 10 GB limit, evicting the dependency caches the build and test jobs restore. Clippy step on a warm restore unchanged at 77 s (#2108).
+- Measured from 0.8.196 on the busiest repository (35 gc rows against 56 of 0.8.195): average gc run 105.5 s → 88.3 s; `git status` per run 38.0 calls / 7.37 s → 15.7 / 3.22 s; `git stash list` per run 12.2 / 1.72 s → 2.0 / 0.14 s (memo 78 hits, 17 misses); landed worktree-clean proof 4.15 s → 1.12 s per run (74 reproof listings skipped); free space on the repositories volume 452 → 490 GiB (#2103).
+- Not shipped: compiling `serde_json`, `sha2` and `aethyme-contracts` at opt-level 3 in the dev profile cut one 55.7 s test to 20.2 s, but over three runs per arm the slowest-shard median went 165 s → 189 s and total shard time 1,250 s → 1,380 s, so it was closed unmerged (#2107).
+
+### Upgrade notes
+
+- `worktree_status_activity` counts and time halve against earlier releases; this is the double count removed, not a speed-up (#2106).
+- Landed decline-memo miss counters can count the same session twice in one pass, once from the likely-landed queue and once from the main lap (#2106).
+
+## [0.8.196] - 2026-11-29
+
+### Changed
+
+- A landed or merged session whose landing proof was remembered no longer lists its worktree for unsaved work in the reproof before the claims, when `ignored_directory_sweep` is off. The same check (`uncommitted_reason`, with the same arguments: dirty and untracked files, in-progress operations, a stash made on the branch) still runs twice under the claims, in `landed_proof_still_holds` and in the last look before the close, and an error in either keeps the session. A memoized landed close now lists the worktree three times instead of four. On the busiest repository `git status` was the largest Git cost in gc: 4,721 calls / 869 s over 776 rows of 0.8.194 (#2103).
+- `git stash list` in the unsaved-work proof is reused within a worker process while the stash set provably has not changed: keyed on the stat of `logs/refs/stash`, `refs/stash` and `packed-refs` for the files ref backend, and of `reftable/tables.list` for reftable (which has none of those files). An unknown backend, a stat error, a `.git` that is not a directory, or an answer older than 60 s lists again. On 0.8.194 the proof listed stashes 1,059 times (148 s) (#2103).
+- The idle-strip activity look runs `git status` with `-c core.fsmonitor=false`, as the unsaved-work proofs already did, so a configured fsmonitor hook or daemon is never started per checkout (#2103).
+
+### Added
+
+- Counters `landed_reproof_clean_step_skipped`, `proof_stash_list_memo_hit`, `proof_stash_list_memo_miss`; span `proof_stash_list`. `landed_proof_still_holds` now also emits the `worktree_unclean_*` counter when it keeps a session as unclean. Documented in `cross-process-consumers.md` (#2103).
+
+### Build and release
+
+- OSS CI's test-archive build keeps its incremental state: a main-only job writes `target/debug/incremental` to a cache once per UTC day (about 1.5 GB) and the build restores it, with `CARGO_INCREMENTAL=1` on the archive step only. Before, rust-cache dropped that directory and every workspace crate compiled from scratch (`aethyme-broker` and its unit tests were ~150 s of a ~190 s build). Build job 197–252 s → 126–128 s on warm runs; the first runs after a toolchain or lockfile change build cold, about 70 s slower than before (#2104).
+- Measured from 0.8.195 on the busiest repository (first 35 minutes): strip `move_failed` refusals 64 (0.8.194, first 33 minutes) → 0, so no cause counter fired; idle checkouts stripped 53 of 83 examined, 306 directories (204 `node_modules` members, 52 `node_modules`, 50 venvs); idle backlog 349 → 163; free space on the repositories volume 367 → 452 GiB.
+
+### Upgrade notes
+
+- The `worktree_unclean_*` counters can now also count declines from the landed recheck under the claims (#2103).
+
+## [0.8.195] - 2026-11-29
+
+### Added
+
+- A strip move that fails is now counted by the step that failed and why, as `<step>.<cause>`: `pool`, `trash_open`, `stat`, `record_pending` (`cas_exhausted` or `store_error`) or `rename`, with the same counter-safe errno cause names used elsewhere. On the busiest repository, 0.8.194's idle strip moved 73 dependency directories into the trash in its first 33 minutes and refused 64 as `move_failed`, and the cause was discarded. The refusal code, its counter `checkout_strip_refused_move_failed` and its backoff are unchanged. New counters `checkout_strip_move_failed_<step>_<cause>` (an unlisted pair counts as `checkout_strip_move_failed_other`), attachment `checkout_strip_move_failures`, and field `move_failed_causes` in the `checkout_strip` and `checkout_idle_strip` attachments. Documented in `cross-process-consumers.md` (#2101).
+
+### Build and release
+
+- OSS CI's lint job keeps clippy's incremental state between runs: it restores `target/debug/incremental` from a cache keyed on the toolchain and lockfile, and only pushes to `main` save it. Before, the dependency cache was warm but every workspace crate was re-checked from scratch. Lint job median 204.5 s over the last 10 main runs → 151 s and 156 s on two warm runs; clippy step 109–149 s → 67–78 s (#2100).
+- Measured from 0.8.194 on the busiest repository (first 33 minutes against 126 minutes of 0.8.193): idle sessions stripped 0 of 1,766 examined → 73 of 160; `recent_file_activity` refusals 1,748 → 0; free space on the repositories volume 321 → 367 GiB. Git children by subcommand in that window: `status` 1,528 calls / 257 s, `cat-file` 232 / 58 s, `log` 33 / 51 s, `stash list` 277 / 39 s, `merge-base` 1,819 / 33 s.
+
+### Upgrade notes
+
+- `checkout_strip_move_failures` and `move_failed_causes` are new; older readers ignore them (#2101).
+
+## [0.8.194] - 2026-11-29
+
+### Changed
+
+- The idle strip no longer mistakes a rewritten reflog for a commit. On the busiest repository, 0.8.193 examined 568 idle sessions in 9 passes and stripped none: 552 were refused `recent_file_activity` on `git_reflog` evidence, because a bulk `git gc` (reflog expire) at 23:19 had rewritten 705 of 711 worktree reflogs without adding an entry; their newest entries were weeks old. A recent `logs/HEAD` mtime now counts only when the newest entry's time is inside the activity window. The tail is read with a 4 KiB bound and without following links; an unreadable, empty, oversized or malformed last line, or an entry dated in the future, still counts as activity (#2098).
+- After a clean `git status`, the unsaved-work proof reads the checkout's `.git` entry directly instead of running `git rev-parse --absolute-git-dir`, one fewer Git child per clean candidate. A missing, malformed or dangling entry keeps the checkout, as a failed `rev-parse` did (#2093).
+
+### Added
+
+- Attachment `git_child_by_subcommand` (`{count, total_ms, max_ms}` per Git subcommand, from a fixed list of operation names; anything else is `other`), recorded with `subprocess_git` in the same recorder. On the busiest repository gc rows logged about 122,000 Git children in 301 runs with no way to attribute them (#2093).
+- Counters `proof_git_dir_read_directly` (#2093), `checkout_idle_strip_activity_reflog_rewritten_uncorroborated` and `checkout_idle_strip_activity_reflog_unparsable` (#2098). Documented in `cross-process-consumers.md`.
+
+### Build and release
+
+- OSS CI's "Product path (no Python on PATH)" job installs the router and its siblings in the dev profile (`cargo install --debug --locked`) on the shared test dependency cache. It was the workflow's longest job, 434 s median with a 403 s release-mode install; two runs took 171 s and 130 s (#2095).
+- Measured from 0.8.193 on the busiest repository: `unexpected_content` refusals 92 (8 passes) → 0; `checkout_strip_venv_markers_from_integration` 9, `tip_read_failed` 0; free space on the repositories volume 256 → 321 GiB.
+
+### Upgrade notes
+
+- Expect the first passes after upgrade to strip many idle sessions on repositories whose reflogs a recent `git gc` rewrote (#2098).
+- A commit made with a pinned committer date (`GIT_COMMITTER_DATE`) writes that date into the reflog, so it is no longer reflog evidence; `HEAD`, file and status evidence still apply, and the strip only removes regenerable dependency directories (#2098).
+- `git_child_by_subcommand` is new in gc and command rows; older readers ignore it (#2093).
+
+## [0.8.193] - 2026-11-28
+
+### Changed
+
+- The idle strip honours `[cleanup] venv_markers` declared on the default branch, not only in the main checkout's working tree. On the busiest repository, 0.8.192 refused 92 of 134 refused sessions in its first 8 passes as `unexpected_content`, all for one regenerable file its environment check writes into `backend/.venv` (587 worktrees). The repository had declared that file on its default branch ten days earlier, but its main checkout was 11,419 commits behind with local edits, so the declaration was invisible. The effective markers are now the union of the working-tree declaration and the one at `origin/HEAD`, both through the same validation (exact, safe file names; credential names rejected; regular files only). The tip can only add markers. It is read once per worker run under a 5 s Git deadline; a failed read contributes nothing (#2091).
+- Sessions kept as `unexpected_content` are judged again when the effective marker set gains a name. Before, both the idle strip and the retired-checkout strip remembered them as done for good. The set is recorded only after a usable tip read, and a smaller set never resets anything, so a Git timeout does not re-examine every session (#2091).
+
+### Added
+
+- Span `checkout_strip_venv_markers_tip_read`; counters `checkout_strip_venv_markers_from_integration`, `checkout_strip_venv_markers_tip_read_failed`, `checkout_idle_strip_memo_markers_changed`, `checkout_strip_memo_markers_changed`; meta keys `checkout_strip.idle_done_venv_markers` and `checkout_strip.done_venv_markers`. Documented in `cross-process-consumers.md` (#2091).
+
+### Build and release
+
+- OSS CI's cargo jobs restore the pinned Rust toolchain from a cache keyed on `rust-toolchain.toml`, through the composite action `.github/actions/setup-rust-toolchain`, and install it only on a miss or when rustfmt or clippy is absent. The toolchain step went from 7–11 s to 2–4 s per job on a hit across the 7 cargo jobs; a miss costs the same as before plus a 1–4 s save (#2090).
+- Measured from 0.8.192 on the busiest repository (first 31 minutes against 136 minutes of 0.8.191): sessions stripped per minute 0.48 → 3.1, sessions examined per pass 8.4 → 17, status-look fallbacks 146 → 1, `activity_unknown` 132 → 1, `witness_missing` 276 → 0, member `node_modules` removed 62 → 288.
+
+### Upgrade notes
+
+- Expect a burst of venv removals on repositories whose default branch declares `venv_markers` that their main checkout lacks (#2091).
+- Other `[cleanup]` keys are still read from the main checkout when it has local edits; only `venv_markers` takes the default branch into account (#2091).
+
+## [0.8.192] - 2026-11-28
+
+### Changed
+
+- The idle strip's activity probes run at ordinary I/O priority and the status look gets its own budget. On the busiest repository with 0.8.191, 46 of 67 status looks (69%) timed out at 2 s, although the same `git status` takes 0.06–0.2 s standalone: the throttled gc worker's status and ignore-check children skipped `prepare_git_child_io`. The fallback walk then ran out at 5 s 41 times and found activity 0 times, so about 60% of examined sessions were refused `activity_unknown` at about 7 s each, and only about 7 sessions fit in a 45 s pass against a backlog of about 450. Now both probes run at ordinary I/O, the idle strip's status look gets up to 8 s of the 15 s checkout budget (other callers keep 2 s), the ignore check is one batched `git check-ignore --stdin` per walk instead of one process per directory, and a session whose status still times out is refused `activity_unknown_status_timeout` with a 2 h backoff (#2088).
+- pnpm workspace members' `node_modules` are provable on their own. On the busiest repository `witness_missing` was the largest refusal (603 in 300 passes, counted per directory): members whose `.bin` held shims absent from the root `.bin` (for example `tsx`, `wrangler`), members holding `.vite`/`.vite-temp`/`.cache`, and members whose root was already stripped could never be proven. A regular `.bin` file is now a shim when it is at most 64 KiB, starts with `#!` (or a `.cmd` starts with `@ECHO off`/`@SETLOCAL`) and references the pnpm store; it is read without following links. Those tool caches are allowed and not entered. All other guards and the Git ignored/tracked proofs are unchanged. `IDLE_STRIP_RULES` is 4, so sessions kept under the old rule are examined again (#2086).
+- Removals whose size was not measured are counted in `removed_unmeasured` instead of adding 0 to `removed_bytes`; the authoritative reclaimed figure is `bytes_freed_by_strip` from the trash drain (#2086).
+
+### Added
+
+- Refusal kind `activity_unknown_status_timeout`; `worktree_activity_look_budget`, `worktree_ignore_check_batch` (#2088); counters `checkout_strip_member_proved_by_shim_signature`, `checkout_strip_member_tool_cache_allowed`, `checkout_idle_strip_removed_unmeasured`, field `removed_unmeasured` (#2086). Documented in `cross-process-consumers.md`.
+
+### Build and release
+
+- OSS CI's cargo jobs install the toolchain pinned in `rust-toolchain.toml` instead of an unused `stable`, whose install was followed by a hidden download of the pinned toolchain inside the first cargo step. Setup plus format check went from 27–29 s to 18–20 s in three jobs; the lint job went from 14 to 18 s (#2087).
+- Measured from 0.8.191 (#2083): superseded pull-request contract checks are cancelled.
+
+### Upgrade notes
+
+- Consumers keying on `activity_unknown` should also read `activity_unknown_status_timeout` (#2088).
+- `removed_bytes` now covers measured removals only; read `removed_unmeasured` and `bytes_freed_by_strip` (#2086).
+- Expect a burst of member `node_modules` removals on pnpm repositories after upgrade, from sessions re-examined under rules version 4 (#2086).
+
+## [0.8.191] - 2026-11-28
+
+### Changed
+
+- Detached gc workers (continuation, trash catch-up, retirement lane) launch the installed binary when it is newer than the running one. Each worker spawned its successor from its own executable, so after 0.8.190 was installed the busiest repository's chain kept running 0.8.189 for about an hour (9 idle-strip passes, all on the old version) while other repositories had moved on. The installed router/engine pair from the installer receipt's `current` link is used only when its version banner parses to a strictly newer version; an equal, older or unreadable one keeps the running pair, so an older binary never opens a database a newer one migrated. Cargo, Homebrew and archive installs are unchanged (#2082).
+- The idle strip no longer gives up on loaded volumes. On the busiest repository, 0.8.190 refused 19 of 26 examined sessions as `activity_unknown`: 21 of 24 activity looks timed out, because the fallback mtime walk descended entry by entry into workspace packages' `node_modules` (100k+ entries) that carry no package-manager marker. The walk now skips a `node_modules`, `.venv`, `.pnpm-store` or `target` directory the checkout's own ignore rules hide, still reading that directory's own time; on four stale sessions the walk went from 0.97–2.67 s to about 0.35 s. `activity_unknown` backs off 30 minutes instead of 2 hours (#2084).
+
+### Added
+
+- Counter `gc_continuation_upgraded` (#2082); span `worktree_ignore_check` and counter `worktree_mtime_walk_skipped_dependency_root` (#2084). Documented in `cross-process-consumers.md`.
+
+### Build and release
+
+- A newer push or body edit cancels a pull request's in-progress cross-process contract check. The check ran up to 7 times per pull request; the last 60 runs took 153 runner-minutes, about 2.5 minutes each, and roughly 75–100 of those would have been saved. Merges read the newest check run for the head commit, which always completes (#2083).
+- Measured from 0.8.190 (#2079): main's "Run all gates" job took 177–184 s over three runs, down from 261 s.
+
+### Upgrade notes
+
+- Workers still running an older version switch at their next spawn; the first upgrade that benefits is the one after this release (#2082).
+- A tracked file force-added inside an ignored dependency directory is seen by the `git status` probe but no longer by the fallback walk (#2084).
+
+## [0.8.190] - 2026-11-28
+
+### Changed
+
+- The idle strip no longer mistakes a Git index refresh for work. On the busiest repository, 0.8.189 examined 596 idle sessions in 47 minutes and stripped one: 557 were refused as `recent_file_activity`, 140 of them only because some tool's plain `git status` had rewritten their index (about 170 indexes rewritten in one 12-minute burst on sessions idle up to 7 days). Activity is now a moved `HEAD` (checkout), a new reflog entry in `logs/HEAD` (commit, reset, stash, merge), a changed or new file found by the status probe, or a recently created dependency tree among the strip's candidates (`node_modules` and its `.modules.yaml`/`.package-lock.json`, `.venv` and its `pyvenv.cfg`). The index mtime, the checkout root's mtime and the tracked top-level directories' mtimes are no longer evidence on their own. Open-file, working-directory, artifact-use and producer-marker protections are unchanged and still run before any removal (#2080).
+- A `recent_file_activity` refusal backs off for 30 minutes, or until the session's activity moves, instead of re-running the whole precondition chain every pass (#2080).
+- The checkout byte estimate also measures up to 8 refused sessions per pass, after the stripped ones, within the existing 3 s pass budget. When nothing is measured, `storage status` reports the estimate as unmeasured instead of 0 bytes (#2080).
+
+### Added
+
+- Activity evidence kinds `git_reflog` and `regenerable_root`; counters `checkout_idle_strip_activity_index_uncorroborated`, `checkout_idle_strip_activity_checkout_directory_uncorroborated`, `checkout_idle_strip_kept_sampled`; span `checkout_idle_strip_kept_sample`. All documented in `cross-process-consumers.md` (#2080).
+
+### Build and release
+
+- Main's contract gate runs the router the Aethyme Gates job has just built from the same tree (`AETHYME_CONTRACT_BIN`) instead of `cargo run`. The broker refreshes every tree file's mtime before a gate with a managed cache, so `cargo run` recompiled the workspace for 102 s even with the cache warm; "Run all gates" was 261 s on v0.8.189 and is expected near 160 s. Local and pull-request runs still build from the worktree (#2079).
+- A nightly macOS job refreshes the `rust-tests-macos` cache that release test builds restore. Only release tags ran that build, and tags cannot save the cache, so v0.8.189's macOS test build started cold (327 crates, 1,035 s); expected about 10 minutes off the release's macOS test tail (#2079).
+
+### Upgrade notes
+
+- `estimated_checkout_bytes` (storage ledger) and `estimated_bytes` (meta `checkout_strip.byte_estimate`) are omitted when unmeasured; `storage status --json` shows `null` for the aggregate. Older readers still parse the record and read 0 as before (#2080).
+- Sessions in a refusal backoff are not counted in `idle_backlog` (#2080).
+- Expect the first passes after upgrade to strip many idle sessions on busy repositories that 0.8.189 kept for an index refresh (#2080).
+
+## [0.8.189] - 2026-11-28
+
+### Changed
+
+- Sessions idle past the artifact max age (24 h) now actually lose their dependency trees. On the busiest repository 143 idle-strip passes in a day examined 657 checkouts and stripped none: refusals were not remembered, so the same oldest sessions headed every pass; guarded-exec receipts left `running` by killed commands blocked 91 sessions forever; and a `backend/.venv` whose interpreter was not declared was never proven removable (566 kept, 0 removed). Now a stale receipt older than the max age no longer blocks an idle session (the artifact-use marker and the open-file and working-directory checks still protect a running command), six refusal kinds back off for 2 h unless the session's activity moves, an environment root is removable when the session's last completed preparation created its `pyvenv.cfg`, and pacing scales with the backlog and yields to installs and gates. A stripped session re-prepares on next use. About 835 idle sessions were waiting, each holding roughly 0.5–2 GB of `node_modules` and `.venv` (#2076).
+- A cleaned session's `ARCHIVED-SESSION.txt` tombstone folder is removed after the max age when restore does not need it; its branch stays protected until `recovery_archive_days` either way (#2076).
+- Command-metrics rows omit zero phase timings and counts, a count of 1 beside a timing, and null or empty fields; absent means zero, empty, or one occurrence beside a timing. Sampled rows shrink about 30% (exec rows 39%); the busiest repository writes 65–89 MB of metrics a day (#2073).
+- The generated agent policy is back under its 1,200-token budget (#2074).
+
+### Added
+
+- `storage status` estimates checkout bytes per worktree root (`checkouts.open_checkouts`, `sampled_checkouts`, `estimated_checkout_bytes`), from paced samples of regenerable trees; before, checkouts were counted but never sized (#2076).
+- Counters `checkout_idle_strip_skipped_backoff`, `_stale_receipts_ignored`, `_covered_environment_root_recorded`, `_yielded_to_foreground`, `_backlog_floor`; spans `checkout_idle_strip_foreground_check`, `_estimate` (#2076).
+
+### Build and release
+
+- Main's Aethyme Gates prebuild and cache the managed cache the cross-process-contract gate actually uses (`rust-contract-v1`) instead of a directory the gate never read, so the gate no longer rebuilds the CLI from a cold target dir. Warm, the "Run all gates" job drops from 6m02 to about 3m (#2077).
+- A push to main that changes the agent-policy templates runs the enhance tests, so a policy over its token budget can no longer turn main red unnoticed (#2075).
+- `profile_open.py` reads compacted metrics rows (#2075).
+
+### Upgrade notes
+
+- Readers of command-metrics rows must treat a missing phase timing or count as 0 (or a count of 1 beside a timing) and a missing field as null or empty (#2073).
+- The first day after upgrade re-examines every idle session once; expect heavy but paced deletion of `node_modules` and `.venv` from sessions idle more than 24 h (#2076).
+
 ## [0.8.188] - 2026-11-27
 
 ### Added

@@ -126,6 +126,11 @@ const RETIRE_STRIP_MIN_SHARE: std::time::Duration = std::time::Duration::from_se
 const RETIRE_LAP_MIN_SHARE: std::time::Duration = std::time::Duration::from_secs(20);
 const RETIRE_CLEANED_LAP_MIN_SHARE: std::time::Duration = std::time::Duration::from_secs(10);
 const RETIRE_IDLE_STRIP_MIN_SHARE: std::time::Duration = std::time::Duration::from_secs(15);
+/// The idle strip's floor while at least [`RETIRE_IDLE_STRIP_BACKLOG_AT`]
+/// idle open sessions wait: the pass drains them within a day instead of
+/// examining a handful per run (it still yields the disk to foreground work).
+const RETIRE_IDLE_STRIP_BACKLOG_MIN_SHARE: std::time::Duration = std::time::Duration::from_secs(45);
+const RETIRE_IDLE_STRIP_BACKLOG_AT: usize = 40;
 /// Next run when nothing is left to do.
 const RETIRE_IDLE_RECHECK_MS: i64 = 10 * 60 * 1_000;
 /// Next run while a lap or the trash is unfinished.
@@ -1753,6 +1758,18 @@ impl Broker {
         self.meta_json(CHECKOUT_RETIREMENT_TRASH_ROWS_KEY)
     }
 
+    /// [`Self::record_checkout_trash_row`], answering a failure as its
+    /// counter-safe cause (`cas_exhausted` or `store_error`).
+    pub(crate) fn record_checkout_trash_row_cause(
+        &self,
+        trash_dir: &Path,
+        entry: &str,
+        row: crate::checkout_trash::TrashRow,
+    ) -> Result<(), &'static str> {
+        record_checkout_trash_row_classified_in(self.store_ref(), trash_dir, entry, row)
+            .map_err(|error| error.cause())
+    }
+
     /// Record a trash entry before the rename (pending).
     pub(crate) fn record_checkout_trash_row(
         &self,
@@ -3023,6 +3040,44 @@ impl Broker {
                 .is_some_and(|age| age.as_secs() >= u64::from(days) * 86_400)
     }
 
+    /// Whether the tombstone at `path` is older than the host's artifact max
+    /// age and nothing needs it any more (see
+    /// [`Self::tombstone_older_than_without_need`]). `false` when the max age
+    /// is off.
+    fn tombstone_past_max_age(&self, session_id: i64, path: &Path) -> bool {
+        super::strip_idle::artifact_max_age_ms(self.storage_context().host_state_dir.as_deref())
+            .is_some_and(|age| self.tombstone_older_than_without_need(session_id, path, age))
+    }
+
+    /// Whether the tombstone at `path` is at least `age_ms` old and
+    /// `start --reuse` does not need it: it names no archive (the work is in
+    /// Git; the restore recreates the checkout from the branch), or the
+    /// archive it names is the one this repository's own record names, which
+    /// the restore finds without the note. A tombstone naming an archive the
+    /// record does not (or cannot be read) stays: it may be the only thing
+    /// that does.
+    fn tombstone_older_than_without_need(&self, session_id: i64, path: &Path, age_ms: i64) -> bool {
+        let Ok(Some(note)) = super::tombstone::read_checkout_tombstone(path) else {
+            return false;
+        };
+        let old_enough = std::fs::metadata(path.join(super::tombstone::TOMBSTONE_FILE))
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| {
+                i64::try_from(age.as_millis()).is_ok_and(|elapsed| elapsed >= age_ms)
+            });
+        if !old_enough {
+            return false;
+        }
+        match super::tombstone::note_archive(&note) {
+            None => true,
+            Some(named) => {
+                matches!(self.recorded_archive(session_id), Ok(Some(recorded)) if recorded == named)
+            }
+        }
+    }
+
     /// Whether `session_id`'s checkout was retired through an archive that is
     /// still there, for a decision that deletes when there is none: `None`
     /// when the record cannot be read, or when the recorded archive cannot be
@@ -3870,7 +3925,18 @@ impl Broker {
                         strip_deadline,
                         super::strip::STRIP_CHECKOUTS_PER_RUN,
                     );
-                    let idle_deadline = share(1, 4, RETIRE_IDLE_STRIP_MIN_SHARE);
+                    let idle_backlog: usize =
+                        this.meta_json(super::strip_idle::IDLE_STRIP_BACKLOG_KEY);
+                    let idle_floor = if idle_backlog >= RETIRE_IDLE_STRIP_BACKLOG_AT {
+                        crate::phase_telemetry::add(
+                            "checkout_idle_strip_backlog_floor",
+                            std::time::Duration::ZERO,
+                        );
+                        RETIRE_IDLE_STRIP_BACKLOG_MIN_SHARE
+                    } else {
+                        RETIRE_IDLE_STRIP_MIN_SHARE
+                    };
+                    let idle_deadline = share(1, 4, idle_floor);
                     run.deadline = idle_deadline;
                     report.idle_strip = this.strip_idle_open_checkouts(
                         run,
@@ -4152,6 +4218,8 @@ impl Broker {
         {
             let backlog = &progress.strip.backlog;
             let today = progress.strip.days.last_key_value().map(|(_, day)| day);
+            let byte_estimate: super::strip_idle::CheckoutByteEstimate =
+                self.meta_json(super::strip_idle::IDLE_STRIP_ESTIMATE_KEY);
             crate::warn_unrecorded(
                 "record checkout counts in the storage ledger",
                 crate::storage_ledger::record_checkout_counts(
@@ -4165,6 +4233,11 @@ impl Broker {
                         last_checkouts_stripped: progress.strip.last_checkouts_stripped,
                         last_directories_stripped: progress.strip.last_directories_stripped,
                         observed_at_ms: backlog.observed_at_ms,
+                        worktree_root: byte_estimate.worktree_root,
+                        open_checkouts: byte_estimate.open_checkouts,
+                        sampled_checkouts: byte_estimate.sampled,
+                        measured_checkout_bytes: byte_estimate.measured_bytes,
+                        estimated_checkout_bytes: byte_estimate.estimated_bytes,
                         sessions_created_today: today.map_or(0, |day| day.sessions_created),
                         checkouts_retired_today: today.map_or(0, |day| day.checkouts_retired),
                     },
@@ -4295,7 +4368,9 @@ impl Broker {
                         "checkout_retirement_tombstone_skipped",
                         std::time::Duration::ZERO,
                     );
-                    if self.tombstone_expired(Path::new(&session.worktree_path))
+                    let tombstone_path = Path::new(&session.worktree_path);
+                    if (self.tombstone_expired(tombstone_path)
+                        || self.tombstone_past_max_age(session.id, tombstone_path))
                         && super::tombstone::remove_checkout_tombstone(Path::new(
                             &session.worktree_path,
                         ))
@@ -5486,7 +5561,18 @@ fn record_checkout_trash_row_in(
     entry: &str,
     row: crate::checkout_trash::TrashRow,
 ) -> Result<(), String> {
-    update_store_meta_json(
+    record_checkout_trash_row_classified_in(store, trash_dir, entry, row)
+        .map_err(|error| error.to_string())
+}
+
+/// [`record_checkout_trash_row_in`], keeping why it failed.
+fn record_checkout_trash_row_classified_in(
+    store: &crate::BrokerStore,
+    trash_dir: &Path,
+    entry: &str,
+    row: crate::checkout_trash::TrashRow,
+) -> Result<(), MetaUpdateFailure> {
+    update_store_meta_json_classified(
         store,
         CHECKOUT_RETIREMENT_TRASH_ROWS_KEY,
         |rows: &mut crate::checkout_trash::TrashRows| {
@@ -5497,32 +5583,74 @@ fn record_checkout_trash_row_in(
     )
 }
 
+/// Why a compare-and-set update of a meta value failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum MetaUpdateFailure {
+    /// Every try lost to another writer.
+    CasExhausted(String),
+    /// The store (or serialisation) refused.
+    Store(String),
+}
+
+impl MetaUpdateFailure {
+    /// The counter-safe cause name.
+    pub(super) fn cause(&self) -> &'static str {
+        match self {
+            Self::CasExhausted(_) => "cas_exhausted",
+            Self::Store(_) => "store_error",
+        }
+    }
+}
+
+impl std::fmt::Display for MetaUpdateFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CasExhausted(message) | Self::Store(message) => formatter.write_str(message),
+        }
+    }
+}
+
 /// Change the JSON value at `key` atomically: read, change, then
 /// compare-and-set, retried when another writer got in between.
 fn update_store_meta_json<T>(
     store: &crate::BrokerStore,
     key: &str,
-    mut change: impl FnMut(&mut T),
+    change: impl FnMut(&mut T),
 ) -> Result<(), String>
 where
     T: serde::de::DeserializeOwned + serde::Serialize + Default,
 {
+    update_store_meta_json_classified(store, key, change).map_err(|error| error.to_string())
+}
+
+/// [`update_store_meta_json`], keeping why it failed.
+fn update_store_meta_json_classified<T>(
+    store: &crate::BrokerStore,
+    key: &str,
+    mut change: impl FnMut(&mut T),
+) -> Result<(), MetaUpdateFailure>
+where
+    T: serde::de::DeserializeOwned + serde::Serialize + Default,
+{
+    let store_error = |error: &dyn std::fmt::Display| MetaUpdateFailure::Store(error.to_string());
     for _ in 0..32 {
-        let current = store.meta_get(key).map_err(|error| error.to_string())?;
+        let current = store.meta_get(key).map_err(|error| store_error(&error))?;
         let mut value = current
             .as_deref()
             .and_then(|text| serde_json::from_str(text).ok())
             .unwrap_or_default();
         change(&mut value);
-        let next = serde_json::to_string(&value).map_err(|error| error.to_string())?;
+        let next = serde_json::to_string(&value).map_err(|error| store_error(&error))?;
         if store
             .meta_compare_and_set(key, current.as_deref(), &next)
-            .map_err(|error| error.to_string())?
+            .map_err(|error| store_error(&error))?
         {
             return Ok(());
         }
     }
-    Err(format!("{key} kept changing under concurrent writers"))
+    Err(MetaUpdateFailure::CasExhausted(format!(
+        "{key} kept changing under concurrent writers"
+    )))
 }
 
 fn slot_is_under_temporary_root(slot: &Path, temporary: &Path) -> bool {
@@ -9044,6 +9172,142 @@ mod tests {
         );
     }
 
+    /// A behind, locally edited primary checkout (its config lacks the
+    /// marker) while the default branch's tip declares it: a real strip of
+    /// a closed checkout removes the venv holding the marker file. A strip
+    /// that ran before the tip declared it (and so remembered the checkout
+    /// as handled) judges the checkout again once the declaration lands.
+    #[test]
+    fn a_marker_declared_only_on_the_integration_tip_strips_the_venv() {
+        let (_owner, _storage, mut broker) = fixture();
+        let root = broker.main_root().to_path_buf();
+        let base = git(&root, &["rev-parse", "HEAD"]).trim().to_string();
+        let local = "[cleanup]\nstrict = false\n";
+        let publish_tip = |config: &str| {
+            std::fs::write(root.join(".aethyme/config.toml"), config).unwrap();
+            git(&root, &["add", "-f", ".aethyme/config.toml"]);
+            git(&root, &["commit", "-qm", "tip"]);
+            git(&root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+            git(&root, &["reset", "-q", "--hard", &base]);
+            std::fs::write(root.join(".aethyme/config.toml"), local).unwrap();
+        };
+        let info = root.join(".git/info");
+        std::fs::create_dir_all(&info).unwrap();
+        std::fs::write(info.join("exclude"), ".venv/\n").unwrap();
+        let (_session, worktree) = closed(&mut broker, "tip marker", |_| {});
+        publish_tip(local);
+        let venv = worktree.join("backend/.venv");
+        std::fs::create_dir_all(venv.join("lib/python3.12/site-packages/dep")).unwrap();
+        std::fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        std::fs::write(venv.join(".env-check.json"), "{}\n").unwrap();
+
+        let before = strip_pass(&broker);
+        assert_eq!(before.directories_stripped, 0, "{before:#?}");
+        assert!(venv.exists());
+
+        publish_tip("[cleanup]\nvenv_markers = [\".env-check.json\"]\n");
+        assert_eq!(
+            aethyme_config::read_config_toml(&root.join(".aethyme"), "config")
+                .unwrap()
+                .unwrap()
+                .1,
+            local
+        );
+        let after = strip_pass(&broker);
+        assert_eq!(after.directories_stripped, 1, "{after:#?}");
+        assert!(!venv.exists());
+        assert!(worktree.join("backend").is_dir());
+    }
+
+    /// The strip memo records the marker set it was written under. A failed
+    /// tip read or a removed declaration only shrinks the set and leaves
+    /// the memo alone (and is never recorded); a gained marker sends
+    /// remembered checkouts back to be judged.
+    #[test]
+    fn the_strip_memo_resets_only_when_a_marker_is_gained() {
+        let (_owner, _storage, mut broker) = fixture();
+        let root = broker.main_root().to_path_buf();
+        let base = git(&root, &["rev-parse", "HEAD"]).trim().to_string();
+        let local = "[cleanup]\nstrict = false\n";
+        let publish_tip = |config: &str| {
+            std::fs::write(root.join(".aethyme/config.toml"), config).unwrap();
+            git(&root, &["add", "-f", ".aethyme/config.toml"]);
+            git(&root, &["commit", "-qm", "tip"]);
+            git(&root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+            git(&root, &["reset", "-q", "--hard", &base]);
+            std::fs::write(root.join(".aethyme/config.toml"), local).unwrap();
+        };
+        let tip_with = |name: &str| format!("[cleanup]\nvenv_markers = [\"{name}\"]\n");
+        let info = root.join(".git/info");
+        std::fs::create_dir_all(&info).unwrap();
+        std::fs::write(info.join("exclude"), ".venv/\n").unwrap();
+        let (_session, worktree) = closed(&mut broker, "memo markers", |_| {});
+        let venv = worktree.join("backend/.venv");
+        std::fs::create_dir_all(venv.join("lib")).unwrap();
+        std::fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        std::fs::write(venv.join(".env-check.json"), "{}\n").unwrap();
+        let recorded = |broker: &crate::Broker| {
+            broker.meta_json::<Vec<String>>(super::super::strip::CHECKOUT_STRIP_MARKERS_KEY)
+        };
+
+        publish_tip(&tip_with(".env-check.json"));
+        let first = strip_pass(&broker);
+        assert_eq!(first.directories_stripped, 1, "{first:#?}");
+        assert_eq!(recorded(&broker), [".env-check.json"]);
+
+        // A failed tip read (origin/HEAD pointing outside origin/ is a Git
+        // error): the set shrinks, the memo is kept and not rewritten.
+        git(
+            &root,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/heads/main",
+            ],
+        );
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let failed = {
+            let _installed = crate::phase_telemetry::install(recorder.clone());
+            strip_pass(&broker)
+        };
+        assert_eq!(failed.skipped_remembered, 1, "{failed:#?}");
+        assert_eq!(recorded(&broker), [".env-check.json"]);
+        assert_eq!(
+            recorder
+                .totals()
+                .1
+                .get("checkout_strip_venv_markers_tip_read_failed"),
+            Some(&1)
+        );
+
+        // A marker gained locally while the tip is unreadable is judged
+        // again, but the incomplete set is not recorded.
+        std::fs::write(root.join(".aethyme/config.toml"), tip_with(".local-marker")).unwrap();
+        let local_gain = strip_pass(&broker);
+        assert_eq!(local_gain.skipped_remembered, 0, "{local_gain:#?}");
+        assert_eq!(recorded(&broker), [".env-check.json"]);
+
+        // The declaration removed on a readable tip: still kept, not stored.
+        git(
+            &root,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        );
+        publish_tip(local);
+        let removed = strip_pass(&broker);
+        assert_eq!(removed.skipped_remembered, 1, "{removed:#?}");
+        assert_eq!(recorded(&broker), [".env-check.json"]);
+
+        // A marker gained: the checkout is judged again and the set stored.
+        publish_tip(&tip_with(".other-marker"));
+        let gained = strip_pass(&broker);
+        assert_eq!(gained.skipped_remembered, 0, "{gained:#?}");
+        assert_eq!(recorded(&broker), [".other-marker"]);
+    }
+
     /// A checkout kept only for a transient reason (here every Git probe
     /// fails) is backed off: the next pass skips it without counting it
     /// toward the cap, so a newer checkout is still stripped; once the
@@ -11202,6 +11466,34 @@ mod tests {
         assert!(worktree.join("base.txt").is_file());
     }
 
+    /// Past the artifact max age a tombstone goes when the restore does not
+    /// need it: it names no archive, or the one this repository's record
+    /// names. One naming an archive the record does not stays. Mutations
+    /// caught: removing a tombstone whose archive only it names, ignoring the
+    /// age.
+    #[test]
+    fn a_tombstone_past_the_max_age_goes_unless_only_it_names_the_archive() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (session, worktree, _) = retired_with_archive(&mut broker, "max age");
+        assert!(broker.tombstone_older_than_without_need(session.id, &worktree, 0));
+        assert!(!broker.tombstone_older_than_without_need(session.id, &worktree, 3_600_000));
+        // A record that names another archive: the note is the only link.
+        let note = note_at(&worktree);
+        let named = super::super::tombstone::note_archive(&note).unwrap();
+        let elsewhere = named.with_file_name("not-the-recorded-one");
+        let rewritten = note.replace(
+            &named.display().to_string(),
+            &elsewhere.display().to_string(),
+        );
+        assert_ne!(rewritten, note);
+        std::fs::write(
+            worktree.join(super::super::tombstone::TOMBSTONE_FILE),
+            rewritten,
+        )
+        .unwrap();
+        assert!(!broker.tombstone_older_than_without_need(session.id, &worktree, 0));
+    }
+
     /// A tombstone expires only when its archive is proven gone. Mutation
     /// caught: reading a directory that is gone with its volume as a removed
     /// archive.
@@ -12402,7 +12694,11 @@ mod tests {
                 member.join("dep"),
             )
             .unwrap();
-            std::fs::write(member.join(".bin/tsc"), "#!/bin/sh\n").unwrap();
+            std::fs::write(
+                member.join(".bin/tsc"),
+                "#!/bin/sh\nexport NODE_PATH=\"/r/node_modules/.pnpm/dep@1/node_modules\"\n",
+            )
+            .unwrap();
             // A member holding a file of its own: not a proved member.
             std::fs::create_dir_all(worktree.join("apps/b/node_modules")).unwrap();
             std::fs::write(worktree.join("apps/b/node_modules/cache.js"), "x\n").unwrap();
@@ -12433,7 +12729,7 @@ mod tests {
                 std::time::SystemTime::now() - Duration::from_secs(10 * 3_600),
             );
             let admin = PathBuf::from(git(&worktree, &["rev-parse", "--absolute-git-dir"]).trim());
-            for name in ["index", "HEAD"] {
+            for name in ["index", "HEAD", "logs/HEAD"] {
                 std::fs::File::options()
                     .write(true)
                     .open(admin.join(name))
@@ -12533,10 +12829,139 @@ mod tests {
             "{report:#?}"
         );
         assert_eq!(
+            report.strip.move_failed_causes.get("rename.denied"),
+            Some(&1),
+            "{report:#?}"
+        );
+        assert_eq!(
             report.strip.refused.get("member_root_kept"),
             Some(&2),
             "{report:#?}"
         );
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// A compare-and-set update that loses every try names itself
+    /// `cas_exhausted`, and a refused write `store_error`; a free key
+    /// updates.
+    #[test]
+    fn a_meta_update_names_why_it_failed() {
+        let (_owner, _storage, broker) = fixture();
+        let store = broker.store_ref();
+        let key = "test.contended";
+        store.meta_set(key, "0").unwrap();
+        let mut tries = 0_u32;
+        let lost = update_store_meta_json_classified(store, key, |value: &mut u32| {
+            // Another writer gets in on every try, between read and write.
+            tries += 1;
+            store.meta_set(key, &(tries + 100).to_string()).unwrap();
+            *value += 1;
+        });
+        assert_eq!(tries, 32);
+        let lost = lost.unwrap_err();
+        assert!(matches!(lost, MetaUpdateFailure::CasExhausted(_)), "{lost}");
+        assert_eq!(lost.cause(), "cas_exhausted");
+        assert_eq!(MetaUpdateFailure::Store("x".into()).cause(), "store_error");
+        update_store_meta_json_classified(store, key, |value: &mut u32| *value += 1).unwrap();
+        assert_eq!(store.meta_get(key).unwrap().as_deref(), Some("133"));
+    }
+
+    /// A member kept as `witness_missing` under the earlier rules is looked
+    /// at again once the rules version moved, even though the session is
+    /// recorded as handled and the root `node_modules` is gone by then.
+    #[test]
+    fn a_rules_bump_reexamines_members_kept_under_the_old_rule() {
+        let (_owner, _storage, mut broker) = fixture();
+        exclude_node_modules(&broker);
+        crate::session_holder::set_process_use_snapshot_for_tests(Some(
+            crate::reclaim::OpenFileSnapshot::Complete(Vec::new()),
+        ));
+        let open = broker.start_worktree("rules bump", None).unwrap();
+        let worktree = PathBuf::from(&open.worktree_path);
+        std::fs::create_dir_all(worktree.join(".aethyme")).unwrap();
+        std::fs::write(
+            worktree.join(".aethyme/prepare.toml"),
+            "schema_version = 1\n\n[[steps]]\nname = \"js\"\ncommand = [\"sh\", \"-c\", \"true\"]\n\
+             inputs = [\"lock.file\"]\noutputs = [\"node_modules/\"]\ncache = \"repository_shared\"\n\
+             required_for_hooks = false\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(worktree.join("node_modules/.pnpm/dep@1/node_modules/dep"))
+            .unwrap();
+        std::fs::write(
+            worktree.join("node_modules/.modules.yaml"),
+            "layoutVersion: 5\n",
+        )
+        .unwrap();
+        let member = worktree.join("apps/a/node_modules");
+        std::fs::create_dir_all(member.join(".bin")).unwrap();
+        std::os::unix::fs::symlink(
+            "../../../node_modules/.pnpm/dep@1/node_modules/dep",
+            member.join("dep"),
+        )
+        .unwrap();
+        std::fs::write(
+            member.join(".bin/tsx"),
+            "#!/bin/sh\nexport NODE_PATH=\"/r/node_modules/.pnpm/dep@1/node_modules\"\n",
+        )
+        .unwrap();
+        // Something the proof does not allow keeps the member.
+        std::fs::create_dir_all(member.join(".unknown")).unwrap();
+        let activity = crate::clock::epoch_ms() - 5 * 3_600_000;
+        let age = |broker: &mut crate::Broker| {
+            broker
+                .store()
+                .connection()
+                .execute(
+                    "UPDATE sessions SET last_activity_at = ?1 WHERE id = ?2",
+                    rusqlite::params![activity, open.id],
+                )
+                .unwrap();
+            crate::worktree_status_activity::age_tree_for_test(
+                &worktree,
+                std::time::SystemTime::now() - Duration::from_secs(10 * 3_600),
+            );
+            let admin = PathBuf::from(git(&worktree, &["rev-parse", "--absolute-git-dir"]).trim());
+            for name in ["index", "HEAD", "logs/HEAD"] {
+                std::fs::File::options()
+                    .write(true)
+                    .open(admin.join(name))
+                    .unwrap()
+                    .set_modified(std::time::SystemTime::now() - Duration::from_secs(10 * 3_600))
+                    .unwrap();
+            }
+        };
+        let pass = |broker: &mut crate::Broker| {
+            let far = Instant::now() + Duration::from_secs(600);
+            let mut run = broker
+                .begin_checkout_retirement_run(far)
+                .unwrap()
+                .expect("open paths resolve");
+            broker.strip_idle_open_checkouts(&mut run, far, 100)
+        };
+        age(&mut broker);
+        let report = pass(&mut broker);
+        assert!(!worktree.join("node_modules").exists(), "{report:#?}");
+        assert!(member.join("dep").symlink_metadata().is_ok(), "{report:#?}");
+
+        // The member now fits the rules, but the session is handled.
+        std::fs::remove_dir(member.join(".unknown")).unwrap();
+        age(&mut broker);
+        let report = pass(&mut broker);
+        assert!(member.join("dep").symlink_metadata().is_ok(), "{report:#?}");
+
+        // The rules version moved: the session is examined once more.
+        broker
+            .update_meta_json(
+                super::super::strip_idle::IDLE_STRIP_RULES_KEY,
+                |rules: &mut u32| {
+                    *rules = 3;
+                },
+            )
+            .unwrap();
+        age(&mut broker);
+        let report = pass(&mut broker);
+        assert!(!member.exists(), "{report:#?}");
         crate::session_holder::set_process_use_snapshot_for_tests(None);
     }
 
@@ -12595,7 +13020,7 @@ mod tests {
         let old = std::time::SystemTime::now() - Duration::from_secs(10 * 3_600);
         crate::worktree_status_activity::age_tree_for_test(&worktree, old);
         let admin = PathBuf::from(git(&worktree, &["rev-parse", "--absolute-git-dir"]).trim());
-        for name in ["index", "HEAD"] {
+        for name in ["index", "HEAD", "logs/HEAD"] {
             std::fs::File::options()
                 .write(true)
                 .open(admin.join(name))
@@ -12692,7 +13117,10 @@ mod tests {
             let mut paths = vec![
                 admin.join("index"),
                 admin.join("HEAD"),
+                admin.join("logs/HEAD"),
                 worktree.to_path_buf(),
+                worktree.join("node_modules"),
+                worktree.join("node_modules/.modules.yaml"),
             ];
             for name in git(worktree, &["ls-tree", "-d", "--name-only", "HEAD"]).lines() {
                 paths.push(worktree.join(name));
@@ -12748,12 +13176,13 @@ mod tests {
             crate::reclaim::OpenFileSnapshot::Complete(Vec::new()),
         ));
 
-        // Idle by session activity, but the Git index was just written
-        // (an agent working by absolute paths): not idle.
-        let index = PathBuf::from(git(&worktree, &["rev-parse", "--absolute-git-dir"]).trim())
-            .join("index");
+        // Idle by session activity, but `HEAD` was just rewritten (a
+        // checkout by an agent working by absolute paths): not idle. A
+        // commit's reflog is covered in strip_idle's own tests with real Git.
+        let head =
+            PathBuf::from(git(&worktree, &["rev-parse", "--absolute-git-dir"]).trim()).join("HEAD");
         age_files(&worktree);
-        std::fs::File::open(&index)
+        std::fs::File::open(&head)
             .unwrap()
             .set_modified(std::time::SystemTime::now())
             .unwrap();
@@ -12765,6 +13194,9 @@ mod tests {
             "{recent:#?}"
         );
         assert!(worktree.join("node_modules").exists());
+        // The refusal is remembered for a while; new session activity
+        // arms the next checks.
+        idle_since(&mut broker, 5, 1);
 
         // A preparation running (its shared lock on the checkout): skipped,
         // not remembered as handled.
@@ -13138,5 +13570,345 @@ mod tests {
             Some(stamped.as_str()),
             "not expired again within the interval"
         );
+    }
+
+    /// A refusal that lasts (here: the checkout is gone) is remembered with
+    /// the session's activity, and the session is not examined again until
+    /// the backoff ends or its activity moves, so it cannot hold the head of
+    /// the oldest-first order. Mutations caught: not remembering the refusal,
+    /// ignoring the activity, never expiring the backoff.
+    #[test]
+    fn a_lasting_idle_refusal_is_not_examined_again_until_its_backoff_ends() {
+        use super::super::strip_idle::{IDLE_STRIP_REFUSED_KEY, IdleStripReport};
+        let (_owner, _storage, mut broker) = fixture();
+        let open = broker
+            .start_worktree("vanished idle session", None)
+            .unwrap();
+        let set_activity = |broker: &mut crate::Broker, hours: i64| {
+            broker
+                .store()
+                .connection()
+                .execute(
+                    "UPDATE sessions SET last_activity_at = ?1 WHERE id = ?2",
+                    rusqlite::params![crate::clock::epoch_ms() - hours * 3_600_000, open.id],
+                )
+                .unwrap();
+        };
+        set_activity(&mut broker, 5);
+        std::fs::remove_dir_all(&open.worktree_path).unwrap();
+        let pass = |broker: &mut crate::Broker| -> IdleStripReport {
+            let far = Instant::now() + Duration::from_secs(600);
+            let mut run = broker
+                .begin_checkout_retirement_run(far)
+                .unwrap()
+                .expect("open paths resolve");
+            broker.strip_idle_open_checkouts(&mut run, far, 100)
+        };
+
+        let first = pass(&mut broker);
+        assert_eq!(
+            first.strip.refused.get("checkout_missing"),
+            Some(&1),
+            "{first:#?}"
+        );
+        assert_eq!(first.skipped_backoff, 0);
+        let second = pass(&mut broker);
+        assert_eq!(second.skipped_backoff, 1, "{second:#?}");
+        assert!(second.strip.refused.is_empty(), "{second:#?}");
+        assert_eq!(second.idle_backlog, 0, "{second:#?}");
+
+        // New activity (still idle for the threshold) arms it again.
+        set_activity(&mut broker, 6);
+        let moved = pass(&mut broker);
+        assert_eq!(
+            moved.strip.refused.get("checkout_missing"),
+            Some(&1),
+            "{moved:#?}"
+        );
+
+        // The backoff ends after its interval.
+        broker
+            .update_meta_json(
+                IDLE_STRIP_REFUSED_KEY,
+                |stored: &mut std::collections::BTreeMap<i64, (i64, i64)>| {
+                    for (_, at) in stored.values_mut() {
+                        *at -= 3 * 3_600_000;
+                    }
+                },
+            )
+            .unwrap();
+        let later = pass(&mut broker);
+        assert_eq!(
+            later.strip.refused.get("checkout_missing"),
+            Some(&1),
+            "{later:#?}"
+        );
+    }
+
+    /// An idle session with a declared `node_modules`, every file aged
+    /// beyond the idle window.
+    fn aged_idle_session_with_node_modules(
+        broker: &mut crate::Broker,
+        task: &str,
+    ) -> (i64, PathBuf, PathBuf) {
+        let open = broker.start_worktree(task, None).unwrap();
+        let worktree = PathBuf::from(&open.worktree_path);
+        std::fs::create_dir_all(worktree.join(".aethyme")).unwrap();
+        std::fs::write(
+            worktree.join(".aethyme/prepare.toml"),
+            "schema_version = 1\n\n[[steps]]\nname = \"deps\"\ncommand = [\"sh\", \"-c\", \"true\"]\n\
+             inputs = [\"lock.file\"]\noutputs = [\"node_modules/\"]\ncache = \"repository_shared\"\n\
+             required_for_hooks = false\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(worktree.join("node_modules/dep")).unwrap();
+        std::fs::write(worktree.join("node_modules/dep/index.js"), "x\n").unwrap();
+        std::fs::write(
+            worktree.join("node_modules/.modules.yaml"),
+            "layoutVersion: 5\n",
+        )
+        .unwrap();
+        broker
+            .store()
+            .connection()
+            .execute(
+                "UPDATE sessions SET last_activity_at = ?1 WHERE id = ?2",
+                rusqlite::params![crate::clock::epoch_ms() - 5 * 3_600_000, open.id],
+            )
+            .unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(10 * 3_600);
+        crate::worktree_status_activity::age_tree_for_test(&worktree, old);
+        let admin = PathBuf::from(git(&worktree, &["rev-parse", "--absolute-git-dir"]).trim());
+        for name in ["index", "HEAD", "logs/HEAD"] {
+            std::fs::File::options()
+                .write(true)
+                .open(admin.join(name))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        (open.id, worktree, admin)
+    }
+
+    /// A fresh Git index alone (a plain `git status` by an editor refreshes
+    /// it) is not activity: the session is stripped. With a freshly modified
+    /// tracked file it is kept as `recent_file_activity`, backs off for 30
+    /// minutes (not the 2 hours of the lasting refusals), lapses when the
+    /// backoff ends or the session's activity moves, and the kept checkout's
+    /// bytes are measured for the estimate. Mutations caught: the index
+    /// counting as activity, no backoff for the refusal, the 2-hour backoff,
+    /// ignoring the activity key, not measuring a kept checkout.
+    #[test]
+    fn a_fresh_index_alone_does_not_keep_an_idle_session_and_file_activity_backs_off() {
+        use super::super::strip_idle::{IDLE_STRIP_REFUSED_KEY, IdleStripReport};
+        let (_owner, _storage, mut broker) = fixture();
+        exclude_node_modules(&broker);
+        crate::session_holder::set_process_use_snapshot_for_tests(Some(
+            crate::reclaim::OpenFileSnapshot::Complete(Vec::new()),
+        ));
+        let pass = |broker: &mut crate::Broker| -> IdleStripReport {
+            let far = Instant::now() + Duration::from_secs(600);
+            let mut run = broker
+                .begin_checkout_retirement_run(far)
+                .unwrap()
+                .expect("open paths resolve");
+            broker.strip_idle_open_checkouts(&mut run, far, 100)
+        };
+
+        // Only the index is fresh.
+        let (_id, stat_refreshed, admin) =
+            aged_idle_session_with_node_modules(&mut broker, "index stat refresh");
+        std::fs::File::options()
+            .write(true)
+            .open(admin.join("index"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now())
+            .unwrap();
+        let report = pass(&mut broker);
+        assert_eq!(report.strip.checkouts_stripped, 1, "{report:#?}");
+        assert_eq!(report.kept_recent_files, 0, "{report:#?}");
+        assert!(!stat_refreshed.join("node_modules").exists());
+
+        // A tracked file modified a minute ago.
+        let (id, edited, _admin) = aethyme_edited_session(&mut broker);
+        let report = pass(&mut broker);
+        assert_eq!(report.kept_recent_files, 1, "{report:#?}");
+        assert_eq!(
+            report.strip.refused.get("recent_file_activity"),
+            Some(&1),
+            "{report:#?}"
+        );
+        assert!(edited.join("node_modules/dep/index.js").exists());
+        assert_eq!(report.kept_sampled, 1, "{report:#?}");
+        assert!(
+            report.samples.get(&id).is_some_and(|bytes| *bytes > 0),
+            "{report:#?}"
+        );
+
+        // Within its 30 minutes it is not examined again.
+        let again = pass(&mut broker);
+        assert_eq!(again.skipped_backoff, 1, "{again:#?}");
+        assert_eq!(again.kept_recent_files, 0, "{again:#?}");
+        let shift = |broker: &mut crate::Broker, minutes: i64| {
+            broker
+                .update_meta_json(
+                    IDLE_STRIP_REFUSED_KEY,
+                    |stored: &mut std::collections::BTreeMap<i64, (i64, i64)>| {
+                        for (_, at) in stored.values_mut() {
+                            *at -= minutes * 60_000;
+                        }
+                    },
+                )
+                .unwrap();
+        };
+        shift(&mut broker, 20);
+        assert_eq!(pass(&mut broker).skipped_backoff, 1);
+        // It lapses after 30 minutes in all.
+        shift(&mut broker, 15);
+        let lapsed = pass(&mut broker);
+        assert_eq!(lapsed.skipped_backoff, 0, "{lapsed:#?}");
+        assert_eq!(lapsed.kept_recent_files, 1, "{lapsed:#?}");
+
+        // And when the session's activity moves, at once.
+        assert_eq!(pass(&mut broker).skipped_backoff, 1);
+        broker
+            .store()
+            .connection()
+            .execute(
+                "UPDATE sessions SET last_activity_at = ?1 WHERE id = ?2",
+                rusqlite::params![crate::clock::epoch_ms() - 6 * 3_600_000, id],
+            )
+            .unwrap();
+        let moved = pass(&mut broker);
+        assert_eq!(moved.skipped_backoff, 0, "{moved:#?}");
+        assert_eq!(moved.kept_recent_files, 1, "{moved:#?}");
+
+        // A dependency directory installed just now (gitignored, so the
+        // changed-file probe never sees it) keeps the session even though
+        // everything else is old; an old one with a fresh index (above) did
+        // not.
+        let (_id, installing, _admin) =
+            aged_idle_session_with_node_modules(&mut broker, "fresh install");
+        set_file_mtime(
+            &installing.join("node_modules/.modules.yaml"),
+            std::time::SystemTime::now(),
+        );
+        let installed = pass(&mut broker);
+        assert_eq!(
+            installed.strip.refused.get("recent_file_activity"),
+            Some(&1),
+            "{installed:#?}"
+        );
+        assert!(installing.join("node_modules/dep/index.js").exists());
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    fn set_file_mtime(path: &Path, when: std::time::SystemTime) {
+        std::fs::File::open(path)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+    }
+
+    /// An aged idle session whose first tracked file was modified just now.
+    fn aethyme_edited_session(broker: &mut crate::Broker) -> (i64, PathBuf, PathBuf) {
+        let (id, worktree, admin) =
+            aged_idle_session_with_node_modules(broker, "tracked file edited");
+        let tracked = git(&worktree, &["ls-files"]);
+        let tracked = tracked.lines().next().expect("a tracked file").to_owned();
+        std::fs::write(worktree.join(&tracked), "edited just now\n").unwrap();
+        (id, worktree, admin)
+    }
+
+    /// A session idle past the artifact max age ignores a guarded command's
+    /// stale receipt, but a command that is in fact running still holds the
+    /// checkout's artifact-use lock: the strip refuses as `checkout_busy`
+    /// and removes nothing. Mutation caught: letting the ignored receipt
+    /// skip the lock.
+    #[test]
+    fn a_live_guarded_command_with_an_old_receipt_still_refuses_as_checkout_busy() {
+        let (_owner, _storage, mut broker) = fixture();
+        exclude_node_modules(&broker);
+        crate::session_holder::set_process_use_snapshot_for_tests(Some(
+            crate::reclaim::OpenFileSnapshot::Complete(Vec::new()),
+        ));
+        let open = broker
+            .start_worktree("old receipt, live command", None)
+            .unwrap();
+        let worktree = PathBuf::from(&open.worktree_path);
+        std::fs::create_dir_all(worktree.join(".aethyme")).unwrap();
+        std::fs::write(
+            worktree.join(".aethyme/prepare.toml"),
+            "schema_version = 1\n\n[[steps]]\nname = \"deps\"\ncommand = [\"sh\", \"-c\", \"true\"]\n\
+             inputs = [\"lock.file\"]\noutputs = [\"node_modules/\"]\ncache = \"repository_shared\"\n\
+             required_for_hooks = false\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(worktree.join("node_modules/dep")).unwrap();
+        std::fs::write(worktree.join("node_modules/dep/index.js"), "x\n").unwrap();
+        std::fs::write(
+            worktree.join("node_modules/.modules.yaml"),
+            "layoutVersion: 5\n",
+        )
+        .unwrap();
+        let receipt = broker.store().begin_guarded_exec_receipt(open.id).unwrap();
+        broker
+            .store()
+            .mark_guarded_exec_running(open.id, &receipt)
+            .unwrap();
+        let now = crate::clock::epoch_ms();
+        let long_ago = now - 48 * 3_600_000;
+        broker
+            .store()
+            .connection()
+            .execute(
+                "UPDATE guarded_exec_receipts SET created_at_ms = ?1, updated_at_ms = ?1 \
+                 WHERE receipt_id = ?2",
+                rusqlite::params![long_ago, receipt],
+            )
+            .unwrap();
+        broker
+            .store()
+            .connection()
+            .execute(
+                "UPDATE sessions SET last_activity_at = ?1 WHERE id = ?2",
+                rusqlite::params![long_ago, open.id],
+            )
+            .unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(40 * 3_600);
+        crate::worktree_status_activity::age_tree_for_test(&worktree, old);
+        let admin = PathBuf::from(git(&worktree, &["rev-parse", "--absolute-git-dir"]).trim());
+        for name in ["index", "HEAD", "logs/HEAD"] {
+            std::fs::File::options()
+                .write(true)
+                .open(admin.join(name))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        let crate::file_lock::artifact_use::ArtifactUseScopeAdmission::Admitted(_running) =
+            crate::file_lock::artifact_use::begin_artifact_use_scope(broker.main_root(), &worktree)
+                .unwrap()
+        else {
+            panic!("artifact-use scope admitted");
+        };
+        let far = Instant::now() + Duration::from_secs(600);
+        let mut run = broker
+            .begin_checkout_retirement_run(far)
+            .unwrap()
+            .expect("open paths resolve");
+        let report = broker.strip_idle_open_checkouts(&mut run, far, 100);
+        assert_eq!(
+            report.strip.refused.get("checkout_busy"),
+            Some(&1),
+            "{report:#?}"
+        );
+        assert_eq!(
+            report.strip.refused.get("operation_unresolved"),
+            None,
+            "{report:#?}"
+        );
+        assert!(worktree.join("node_modules").exists());
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
     }
 }
