@@ -2605,6 +2605,104 @@ mod lane_tests {
             .unwrap()
     }
 
+    /// A `running` artifact-use marker left by a producer proved gone does
+    /// not keep an abandoned session; a live producer's marker, a marker
+    /// without a process identity, and a held lock still do, each counted
+    /// under its own name.
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn an_exited_artifact_producer_does_not_keep_an_abandoned_session() {
+        use crate::broker::{AbandonedSessionCloseOutcome as Outcome, AbandonmentKeepReason};
+        use crate::file_lock::artifact_use as au;
+        use std::os::unix::process::CommandExt;
+        let spawn = || {
+            std::process::Command::new("sleep")
+                .arg("30")
+                .process_group(0)
+                .spawn()
+                .unwrap()
+        };
+        let judge = |broker: &mut crate::Broker, session: &crate::Session| {
+            let recorder = crate::phase_telemetry::Recorder::default();
+            let installed = crate::phase_telemetry::install(recorder.clone());
+            let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+            let outcome = close_abandoned_directly(broker, session, &mut table);
+            drop(installed);
+            (outcome, table.keep_reason(), recorder)
+        };
+        let (_owner, _storage, mut broker) = fixture("");
+        let (session, tree) = session(&mut broker, "producer markers", false);
+        // The artifact-use check runs for a versioned task binding.
+        quiet_with_task_lease(&mut broker, &session, 80);
+        let root = broker.main_root().to_path_buf();
+
+        // A live producer keeps the session.
+        let mut live = spawn();
+        let live_pid = i32::try_from(live.id()).unwrap();
+        let live_identity = au::ProcessStartIdentity::capture(live_pid, live_pid).unwrap();
+        let live_marker =
+            au::write_running_marker_for_test(&root, &tree, "live", Some(live_identity)).unwrap();
+        let (outcome, keep, recorder) = judge(&mut broker, &session);
+        live.kill().unwrap();
+        live.wait().unwrap();
+        assert_eq!(outcome, Outcome::OperationActive);
+        assert_eq!(keep, Some(AbandonmentKeepReason::ArtifactProducerActive));
+        assert_eq!(
+            phase_count(&recorder, "session_close_artifact_use_blocked_unknown_producer"),
+            1
+        );
+        assert_eq!(
+            phase_count(&recorder, "session_close_artifact_use_stale_recovered"),
+            0
+        );
+        assert!(is_open(&broker, session.id));
+        std::fs::remove_file(&live_marker).unwrap();
+
+        // A marker with no process identity cannot be proved gone.
+        let bare = au::write_running_marker_for_test(&root, &tree, "bare", None).unwrap();
+        let (_, keep, _) = judge(&mut broker, &session);
+        assert_eq!(keep, Some(AbandonmentKeepReason::ArtifactProducerActive));
+        std::fs::remove_file(&bare).unwrap();
+
+        // A held lock is contention.
+        {
+            let au::ArtifactUseScopeAdmission::Admitted(_scope) =
+                au::begin_artifact_use_scope(&root, &tree).unwrap()
+            else {
+                panic!("scope admitted");
+            };
+            let (_, keep, recorder) = judge(&mut broker, &session);
+            assert_eq!(keep, Some(AbandonmentKeepReason::ArtifactProducerActive));
+            assert_eq!(
+                phase_count(&recorder, "session_close_artifact_use_blocked_contended"),
+                1
+            );
+        }
+
+        // A producer proved gone does not keep it, and its marker stays.
+        let mut dead = spawn();
+        let dead_pid = i32::try_from(dead.id()).unwrap();
+        let dead_identity = au::ProcessStartIdentity::capture(dead_pid, dead_pid).unwrap();
+        dead.kill().unwrap();
+        dead.wait().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !crate::gates::gate_process_group_absent(dead_pid)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let gone =
+            au::write_running_marker_for_test(&root, &tree, "gone", Some(dead_identity)).unwrap();
+        let (outcome, keep, recorder) = judge(&mut broker, &session);
+        assert_eq!(outcome, Outcome::Closed, "{keep:?}");
+        assert_eq!(
+            phase_count(&recorder, "session_close_artifact_use_stale_recovered"),
+            1
+        );
+        assert!(!is_open(&broker, session.id));
+        assert!(gone.exists(), "the close never removes the marker");
+    }
+
     /// The abandonment window treats a moved-on live holder as no holder of
     /// the older session: unlanded commits do not keep a clean checkout, and
     /// they survive every later removal pass with their branch. (Uncommitted
