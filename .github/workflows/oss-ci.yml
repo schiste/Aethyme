@@ -284,8 +284,11 @@ jobs:
   # telemetry (job phases, shard balance, slowest and flaky tests).
   rust-tests-build:
     name: Rust workspace tests (build)
-    needs: classify_changes
-    if: ${{ !cancelled() && github.event_name != 'push' && (needs.classify_changes.result != 'success' || (needs.classify_changes.outputs.docs_fast != 'true' && needs.classify_changes.outputs.performance_fast != 'true')) }}
+    # No dependency on the classifier: the build starts with the run instead of
+    # waiting ~20 s for the classifier. A docs or performance fast path wastes
+    # this build, but its shards and telemetry stay gated on the classifier
+    # below, and the `rust-tests` verdict ignores the build there.
+    if: ${{ !cancelled() && github.event_name != 'push' }}
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -413,7 +416,7 @@ jobs:
   rust-tests-shard:
     name: Rust workspace tests (shard ${{ matrix.shard }}/10)
     needs: [classify_changes, rust-tests-build]
-    if: ${{ !cancelled() && needs.rust-tests-build.result == 'success' }}
+    if: ${{ !cancelled() && needs.rust-tests-build.result == 'success' && (needs.classify_changes.result != 'success' || (needs.classify_changes.outputs.docs_fast != 'true' && needs.classify_changes.outputs.performance_fast != 'true')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -549,14 +552,14 @@ jobs:
           [[ "$BUILD" == success && "$SHARDS" == success && "$CONTROLS" == success ]]
 
       - name: Download the shard reports
-        if: ${{ always() && needs.rust-tests-build.result == 'success' }}
+        if: ${{ always() && needs.rust-tests-build.result == 'success' && (needs.classify_changes.result != 'success' || (needs.classify_changes.outputs.docs_fast != 'true' && needs.classify_changes.outputs.performance_fast != 'true')) }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: rust-tests-junit-shard-*
           path: ${{ runner.temp }}/rust-tests-junit
 
       - name: Download the build telemetry
-        if: ${{ always() && needs.rust-tests-build.result == 'success' }}
+        if: ${{ always() && needs.rust-tests-build.result == 'success' && (needs.classify_changes.result != 'success' || (needs.classify_changes.outputs.docs_fast != 'true' && needs.classify_changes.outputs.performance_fast != 'true')) }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: rust-tests-build
@@ -565,7 +568,7 @@ jobs:
       # Job timings are best effort: an unreadable API leaves the summary
       # saying so, and never fails the check that the tests already decided.
       - name: Summarize the run
-        if: ${{ always() && needs.rust-tests-build.result == 'success' }}
+        if: ${{ always() && needs.rust-tests-build.result == 'success' && (needs.classify_changes.result != 'success' || (needs.classify_changes.outputs.docs_fast != 'true' && needs.classify_changes.outputs.performance_fast != 'true')) }}
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
@@ -589,7 +592,7 @@ jobs:
           cat "$out/summary.md" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the run telemetry
-        if: ${{ always() && needs.rust-tests-build.result == 'success' }}
+        if: ${{ always() && needs.rust-tests-build.result == 'success' && (needs.classify_changes.result != 'success' || (needs.classify_changes.outputs.docs_fast != 'true' && needs.classify_changes.outputs.performance_fast != 'true')) }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: rust-test-telemetry

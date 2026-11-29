@@ -122,8 +122,15 @@ fn main_has_one_automatic_full_workspace_owner() {
     assert!(rust.contains(&"    if: ${{ !cancelled() && github.event_name != 'push' }}"));
     assert!(rust.contains(&"    needs: [classify_changes, rust-tests-build, rust-tests-shard, broker-performance-controls]"));
     let build = block(&oss, "  rust-tests-build:");
-    assert!(build.contains(&"    needs: classify_changes"));
-    assert!(build.contains(&"    if: ${{ !cancelled() && github.event_name != 'push' && (needs.classify_changes.result != 'success' || (needs.classify_changes.outputs.docs_fast != 'true' && needs.classify_changes.outputs.performance_fast != 'true')) }}"));
+    // The build starts with the run: it must not wait for the classifier.
+    // Everything that consumes it (shards, verdict, telemetry) stays gated.
+    assert!(
+        !build
+            .iter()
+            .any(|line| line.trim_start().starts_with("needs:")),
+        "the test build must not wait for classify_changes"
+    );
+    assert!(build.contains(&"    if: ${{ !cancelled() && github.event_name != 'push' }}"));
     // The workspace suite runs under nextest. `cargo test --workspace
     // --examples` once stood in for it, but a target flag narrows cargo's
     // selection to examples only, so it ran three binaries.
@@ -138,10 +145,7 @@ fn main_has_one_automatic_full_workspace_owner() {
     );
     let shard = block(&oss, "  rust-tests-shard:");
     assert!(shard.contains(&"    needs: [classify_changes, rust-tests-build]"));
-    assert!(
-        shard
-            .contains(&"    if: ${{ !cancelled() && needs.rust-tests-build.result == 'success' }}")
-    );
+    assert!(shard.contains(&"    if: ${{ !cancelled() && needs.rust-tests-build.result == 'success' && (needs.classify_changes.result != 'success' || (needs.classify_changes.outputs.docs_fast != 'true' && needs.classify_changes.outputs.performance_fast != 'true')) }}"));
     assert!(shard.contains(&"      fail-fast: false"));
     assert!(shard.contains(&"        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]"));
     assert!(shard.contains(&"        run: ../scripts/test-like-ci.sh --from-archive \"$RUNNER_TEMP/rust-tests-archive/rust-tests.tar.zst\" --partition \"hash:${{ matrix.shard }}/10\""));
@@ -171,10 +175,10 @@ fn main_has_one_automatic_full_workspace_owner() {
             "if: ${{ needs.classify_changes.result == 'success' && (needs.classify_changes.outputs.docs_fast == 'true' || needs.classify_changes.outputs.performance_fast == 'true') }}",
             "if: ${{ needs.classify_changes.result == 'success' && needs.classify_changes.outputs.performance_fast == 'true' }}",
             "if: ${{ needs.classify_changes.result != 'success' || (needs.classify_changes.outputs.docs_fast != 'true' && needs.classify_changes.outputs.performance_fast != 'true') }}",
-            "if: ${{ always() && needs.rust-tests-build.result == 'success' }}",
-            "if: ${{ always() && needs.rust-tests-build.result == 'success' }}",
-            "if: ${{ always() && needs.rust-tests-build.result == 'success' }}",
-            "if: ${{ always() && needs.rust-tests-build.result == 'success' }}",
+            "if: ${{ always() && needs.rust-tests-build.result == 'success' && (needs.classify_changes.result != 'success' || (needs.classify_changes.outputs.docs_fast != 'true' && needs.classify_changes.outputs.performance_fast != 'true')) }}",
+            "if: ${{ always() && needs.rust-tests-build.result == 'success' && (needs.classify_changes.result != 'success' || (needs.classify_changes.outputs.docs_fast != 'true' && needs.classify_changes.outputs.performance_fast != 'true')) }}",
+            "if: ${{ always() && needs.rust-tests-build.result == 'success' && (needs.classify_changes.result != 'success' || (needs.classify_changes.outputs.docs_fast != 'true' && needs.classify_changes.outputs.performance_fast != 'true')) }}",
+            "if: ${{ always() && needs.rust-tests-build.result == 'success' && (needs.classify_changes.result != 'success' || (needs.classify_changes.outputs.docs_fast != 'true' && needs.classify_changes.outputs.performance_fast != 'true')) }}",
         ],
         "Not on push; parity toolchain and parity on either fast path; performance validation; the full-suite verdict; four telemetry steps"
     );
