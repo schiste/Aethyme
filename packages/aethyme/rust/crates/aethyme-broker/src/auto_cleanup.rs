@@ -33,6 +33,7 @@ use crate::types::{Session, SessionCleanupState, SessionOrigin};
 use crate::{Broker, BrokerOpError, GitRepo};
 
 mod fast_judging;
+mod stash_list_memo;
 use fast_judging::{CheckKind, timed};
 
 /// Fallback classification for ignored files and artifact-root symlinks.
@@ -4218,6 +4219,12 @@ pub(crate) fn proof_git_seam_for_test(
     )
 }
 
+/// Whether this thread runs proof-3 listings through the test script seam.
+#[cfg(test)]
+fn proof_git_seam_active() -> bool {
+    PROOF_GIT_PROGRAM_FOR_TEST.with(|cell| cell.borrow().is_some())
+}
+
 fn proof_git_command(dir: &Path, args: &[&str]) -> std::process::Command {
     #[cfg(test)]
     if let Some(script) = PROOF_GIT_PROGRAM_FOR_TEST.with(|cell| cell.borrow().clone()) {
@@ -4994,7 +5001,9 @@ pub(crate) fn stash_made_on_branch(
     main_root: &Path,
     branch: &str,
 ) -> Result<Option<String>, String> {
-    let stashes = git(main_root, &["stash", "list", "--format=%gs"])?;
+    let stashes = stash_list_memo::stash_listing(main_root, || {
+        git(main_root, &["stash", "list", "--format=%gs"])
+    })?;
     let made_here = [format!("WIP on {branch}:"), format!("On {branch}:")];
     Ok(stashes
         .lines()

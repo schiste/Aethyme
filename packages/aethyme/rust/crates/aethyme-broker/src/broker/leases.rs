@@ -1021,6 +1021,10 @@ thread_local! {
     /// Test seam: the pass deadline the late probe is asked under.
     pub(crate) static DEADLINE_AT_LATE_PROBE: std::cell::Cell<Option<std::time::Instant>> =
         const { std::cell::Cell::new(None) };
+    /// Test seam: after the reproof and the claims, just before the landed
+    /// proof is re-checked under them.
+    pub(crate) static BEFORE_LANDED_RECHECK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        std::cell::RefCell::new(None);
     /// Test seams around the abandoned-session close: after its second look,
     /// before it takes the lifecycle claim; and under the claim, just before
     /// the compare-and-set.
@@ -2332,7 +2336,7 @@ impl Broker {
         deadline: Option<std::time::Instant>,
     ) -> Result<LandedProof, LandedSessionDecline> {
         let session_deadline = self.landed_proof_session_deadline(session.id, deadline);
-        self.landed_session_decline_with_memo(session, deadline, session_deadline, true)
+        self.landed_session_decline_with_memo(session, deadline, session_deadline, true, false)
     }
 
     /// The consecutive `proof_timed_out` streaks, by session id, as
@@ -2565,12 +2569,20 @@ impl Broker {
     /// the claims before a close that rested on one. `session_deadline` is
     /// the one session deadline of this judgement (the earlier of the pass
     /// deadline and the session's budget); `deadline` the pass's own.
+    /// `clean_rechecked_under_claims` leaves out proof 3's worktree-clean
+    /// listing: the caller is the reproof before the claims, and
+    /// [`Self::landed_proof_still_holds`] lists the same uncommitted,
+    /// untracked, in-progress and stash evidence under the claims, right
+    /// before the close, so the first listing only duplicates the last one.
+    /// Not honoured when `ignored_directory_sweep` is on: the recheck does
+    /// not list ignored content.
     fn landed_session_decline_with_memo(
         &self,
         session: &crate::Session,
         deadline: Option<std::time::Instant>,
         session_deadline: Option<std::time::Instant>,
         use_memo: bool,
+        clean_rechecked_under_claims: bool,
     ) -> Result<LandedProof, LandedSessionDecline> {
         // Every Git child of the proof (the content search and the proof-3
         // listings alike) stops at the session deadline.
@@ -2748,7 +2760,13 @@ impl Broker {
         if out_of_budget() {
             return Err(exhausted());
         }
-        let clean = {
+        let clean = if clean_rechecked_under_claims && !policy.ignored_directory_sweep {
+            crate::phase_telemetry::add(
+                "landed_reproof_clean_step_skipped",
+                std::time::Duration::ZERO,
+            );
+            Ok(None)
+        } else {
             // Proof 3, timed on its own: an uncommitted-path listing that
             // crawled on a loaded host was the untimed part of `landed_proof`.
             // Closing deletes nothing, so by default the proof asks only what
@@ -2897,7 +2915,15 @@ impl Broker {
             &policy,
         ) {
             Ok(None) => None,
-            Ok(Some(_)) => Some(LandedSessionDecline::WorktreeUnclean),
+            Ok(Some(reason)) => {
+                // The reproof may have skipped this listing, so this is
+                // where the kind of content that keeps the session is seen.
+                crate::phase_telemetry::add(
+                    worktree_unclean_counter(crate::auto_cleanup::kept_reason_code(&reason)),
+                    std::time::Duration::ZERO,
+                );
+                Some(LandedSessionDecline::WorktreeUnclean)
+            }
             Err(_) => Some(stopped_listing_decline(
                 deadline,
                 session_deadline,
@@ -3723,6 +3749,7 @@ impl Broker {
                 deadline,
                 session_deadline,
                 true,
+                false,
             ) {
                 Ok(proof) => Some(proof),
                 Err(reason) => {
@@ -3929,6 +3956,7 @@ impl Broker {
                 deadline,
                 session_deadline,
                 true,
+                false,
             ) {
                 Ok(proof) => landed_proof = Some(proof),
                 Err(reason) => {
@@ -4020,6 +4048,7 @@ impl Broker {
                 deadline,
                 session_deadline,
                 false,
+                true,
             ) {
                 Ok(fresh) if fresh.head == remembered.head && !fresh.memoized => {
                     landed_proof = Some(fresh);
@@ -4852,6 +4881,12 @@ impl Broker {
                     AbandonedSessionCloseOutcome::Changed,
                 ));
             };
+            #[cfg(test)]
+            BEFORE_LANDED_RECHECK.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().as_mut() {
+                    hook();
+                }
+            });
             let moved = {
                 let _span = crate::phase_telemetry::span("landed_proof_recheck");
                 self.landed_proof_still_holds(&current, proof, deadline, session_deadline)
