@@ -4409,28 +4409,32 @@ impl Broker {
             }
             // Asked only inside this block: a Landed close of a session whose
             // holder has no task lease and has not moved on never reaches it.
-            // The landed lanes already proved the work landed, so only a
-            // running preparation, or one that cannot be ruled out, keeps the
-            // session: the declaration and the record answer that. An invalid
+            // Every lane asks the declaration and the preparation record, not
+            // the prepared state: only a running preparation, or one that
+            // cannot be ruled out, keeps the session. Whether the prepared
+            // state is usable (an input or runtime missing, say, as under a
+            // bare launchd PATH) says nothing about whether anyone is
+            // preparing, and hashing every input for it cost 276 digests
+            // and 39 s in 70 gc passes on one busy repository. An invalid
             // or unknown answer is `operation_unknown`, so past the landed
             // window a merged-pull-request session is retried in the Landed
-            // lane, which may skip this block. Every other lane keeps the
-            // full status, input hashes included.
-            let preparation = if require_landed {
-                self.preparation_activity(&current).map_err(drop)
-            } else {
-                self.preparation_status(session_id)
-                    .map(|status| match status.state {
-                        crate::PreparationState::InProgress => {
-                            crate::preparation::PreparationActivity::InProgress
-                        }
-                        crate::PreparationState::Invalid => {
-                            crate::preparation::PreparationActivity::Invalid
-                        }
-                        _ => crate::preparation::PreparationActivity::Idle,
-                    })
-                    .map_err(drop)
-            };
+            // lane, which may skip this block.
+            let preparation = self.preparation_activity(&current).map_err(drop);
+            crate::phase_telemetry::add(
+                match &preparation {
+                    Ok(crate::preparation::PreparationActivity::InProgress) => {
+                        "session_close_preparation_activity_in_progress"
+                    }
+                    Ok(crate::preparation::PreparationActivity::Idle) => {
+                        "session_close_preparation_activity_idle"
+                    }
+                    Ok(crate::preparation::PreparationActivity::Invalid) => {
+                        "session_close_preparation_activity_invalid"
+                    }
+                    Err(()) => "session_close_preparation_activity_unreadable",
+                },
+                std::time::Duration::ZERO,
+            );
             match preparation {
                 Ok(crate::preparation::PreparationActivity::InProgress) => {
                     return Ok(keep_with(
@@ -4762,11 +4766,8 @@ impl Broker {
                     Ok(false)
                 )
                 && matches!(
-                    self.preparation_status(session_id),
-                    Ok(status) if !matches!(
-                        status.state,
-                        crate::PreparationState::InProgress | crate::PreparationState::Invalid
-                    )
+                    self.preparation_activity(&current),
+                    Ok(crate::preparation::PreparationActivity::Idle)
                 );
             if legacy_claims_released {
                 crate::phase_telemetry::add(

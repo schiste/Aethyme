@@ -1796,52 +1796,93 @@ mod lane_tests {
         }
     }
 
-    /// The abandonment and no-work lanes keep the full status: a missing
-    /// declared input still keeps their session.
+    /// The abandonment and no-work lanes ask the record, not the prepared
+    /// state: a declared input or runtime that cannot be found (the full
+    /// status reads `invalid`, as under a bare launchd PATH) no longer keeps
+    /// a session when no preparation runs, and no input is hashed. A running
+    /// one still keeps it.
     #[test]
-    fn the_abandonment_and_no_work_lanes_still_read_the_full_status() {
+    fn the_abandonment_and_no_work_lanes_ask_the_record_not_the_full_status() {
         use crate::broker::{AbandonedSessionCloseOutcome as Outcome, AbandonmentKeepReason};
         let (_owner, _storage, mut broker) = fixture("");
         crate::host_boot::set_boot_time_ms_for_tests(Some(now_ms() - HOUR_MS));
-        let (abandoned, abandoned_tree) = session(&mut broker, "abandoned", false);
-        declare_preparation(&abandoned_tree);
-        quiet_with_task_lease(&mut broker, &abandoned, 80);
-        let (idle, idle_tree) = no_work_session(&mut broker, "no work");
-        declare_preparation(&idle_tree);
-        quiet(&mut broker, &idle, 5);
-
-        let mut judge = |no_work: bool, session: &crate::Session| {
+        let computed = || crate::preparation::SOURCE_DIGESTS_COMPUTED.with(std::cell::Cell::get);
+        let mut judged = Vec::new();
+        for (running, no_work) in [(false, false), (false, true), (true, false), (true, true)] {
+            let label = format!("running {running}, no work {no_work}");
+            let (session, tree) = if no_work {
+                no_work_session(&mut broker, &label)
+            } else {
+                session(&mut broker, &label, false)
+            };
+            declare_preparation(&tree);
+            if running {
+                write_preparation_record(&broker, &session, "in_progress");
+            }
+            if no_work {
+                quiet(&mut broker, &session, 5);
+            } else {
+                quiet_with_task_lease(&mut broker, &session, 80);
+            }
+            // The full status is `invalid` either way: the declared input
+            // does not exist, so it never looks at the record.
+            assert_eq!(
+                broker.preparation_status(session.id).unwrap().state,
+                crate::PreparationState::Invalid,
+                "{label}"
+            );
+            let before = computed();
             let recorder = crate::phase_telemetry::Recorder::default();
-            let _installed = crate::phase_telemetry::install(recorder.clone());
+            let installed = crate::phase_telemetry::install(recorder.clone());
             let mut table = crate::session_holder::RecordedHolderProcessTable::default();
             let outcome = if no_work {
-                close_no_work_directly(&mut broker, session, &mut table)
+                close_no_work_directly(&mut broker, &session, &mut table)
             } else {
-                close_abandoned_directly(&mut broker, session, &mut table)
+                close_abandoned_directly(&mut broker, &session, &mut table)
             };
-            (
+            drop(installed);
+            assert_eq!(computed(), before, "{label}");
+            judged.push((
+                label,
+                running,
                 outcome,
                 table.keep_reason(),
                 phase_count(&recorder, "preparation_status"),
                 phase_count(&recorder, "preparation_record_check"),
-            )
-        };
-        let judged = [judge(false, &abandoned), judge(true, &idle)];
+                phase_count(&recorder, "session_close_preparation_activity_in_progress"),
+                phase_count(&recorder, "session_close_preparation_activity_idle"),
+                is_open(&broker, session.id),
+            ));
+        }
         crate::host_boot::set_boot_time_ms_for_tests(None);
 
-        for judged in judged {
-            assert_eq!(
-                judged,
-                (
-                    Outcome::OperationEvidenceUnavailable,
+        for (label, running, outcome, keep, status, record, in_progress, idle, open) in judged {
+            assert_eq!((status, record), (0, 1), "{label}");
+            if running {
+                assert_eq!(outcome, Outcome::OperationActive, "{label}");
+                assert_eq!(keep, Some(AbandonmentKeepReason::PreparationInProgress));
+                assert_eq!((in_progress, idle, open), (1, 0, true), "{label}");
+            } else {
+                assert_eq!((in_progress, idle), (0, 1), "{label}");
+                assert_ne!(
+                    keep,
                     Some(AbandonmentKeepReason::PreparationInvalid),
-                    1,
-                    0
-                )
-            );
+                    "{label}"
+                );
+                assert_ne!(
+                    keep,
+                    Some(AbandonmentKeepReason::PreparationUnknown),
+                    "{label}"
+                );
+                assert_ne!(
+                    keep,
+                    Some(AbandonmentKeepReason::PreparationInProgress),
+                    "{label}"
+                );
+                assert_eq!(outcome, Outcome::Closed, "{label}");
+                assert!(!open, "{label}");
+            }
         }
-        assert!(is_open(&broker, abandoned.id));
-        assert!(is_open(&broker, idle.id));
     }
 
     /// What the full status cannot use (a symlinked or unreadable declared
@@ -3015,6 +3056,39 @@ mod lane_tests {
         );
         assert!(!is_open(&broker, old.id));
         assert_eq!(phase_count(&recorder, "legacy_unbound_claims_released"), 1);
+    }
+
+    /// A legacy session with a running preparation keeps its claims: the
+    /// release asks the record and needs it idle, whatever the full status
+    /// says.
+    #[test]
+    fn a_legacy_session_with_a_running_preparation_keeps_its_claims() {
+        let (_owner, _storage, mut broker) = fixture("");
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+        let (session, worktree) = session(&mut broker, "legacy, preparing", false);
+        declare_preparation(&worktree);
+        write_preparation_record(&broker, &session, "in_progress");
+        broker
+            .store()
+            .claim_lease(session.id, "base.txt", None)
+            .unwrap();
+        age(&mut broker, &session, 80);
+        broker
+            .store()
+            .connection()
+            .execute(
+                "UPDATE sessions SET created_at = ?1 WHERE id = ?2",
+                rusqlite::params![1_791_158_400_000_i64 - 24 * HOUR_MS, session.id],
+            )
+            .unwrap();
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        assert_eq!(
+            close_abandoned_directly(&mut broker, &session, &mut table),
+            crate::broker::AbandonedSessionCloseOutcome::LeaseHeld
+        );
+        assert!(is_open(&broker, session.id));
+        assert_eq!(phase_count(&recorder, "legacy_unbound_claims_released"), 0);
     }
 
     /// A legacy session whose checkout a process still uses keeps its claim.
