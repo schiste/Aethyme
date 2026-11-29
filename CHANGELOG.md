@@ -4,6 +4,30 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.200] - 2026-11-29
+
+### Changed
+
+- A landing search verdict is reused for the life of the broker process, not one call. A gc on the busiest repository examines 58–68 distinct sessions about 374–432 times over about 27 laps. The reproof before the claims (`landed_reproof_before_claims`, which searches without the persisted landed memo) re-ran the content search for the same exact commit pair every lap, about 30 searches of roughly 2.7 s per run, because every call built a throwaway verdict cache. The cache key is the full head id, the merge base (recomputed live before each lookup), the full target id and the search profile, so a moved head or tip searches again in full. Only complete verdicts are stored: a deadline, a query or byte budget, or a truncated window is never stored. Ancestry is still checked live, and the claim-time recheck `landed_proof_still_holds` does no search. The persisted landed memo is still never trusted for a close. Counters `landing_search_verdict_cache_{hit,miss}` (#2120).
+- A session-close pass that the OS refuses the process listing (a sandboxed caller, where `sysctl(KERN_PROC_ALL)` and spawning `ps` both fail with EPERM) no longer runs the early-close Git safety check, whose result it could not use. On the busiest repository one such gc run took 296 s and ran 1,342 `git status` children. The session is still kept as `holder_process_table_denied`, with no not-due memory, for a pass that can list processes to judge (#2117).
+
+### Added
+
+- Counters that attribute each refused process-listing step (`holder_process_table_native_denied_{size_query,fetch,process_read}`, `holder_process_table_ps_denied_{spawn,stderr}`), each cause of an early-close check that could not complete (`abandonment_safety_not_examined_*`) and `abandonment_safety_skipped_process_table_denied` (#2117).
+- Keyed counter `landed_decline_memo_unrecorded`, which counts landed declines the memo deliberately does not remember (for example `pull_request_unmerged`, `holder_unknown`, `operation_active`, `worktree_unclean`, `budget_exhausted`), by decline code. On the busiest repository these, together with first sightings, account for the roughly 14 `landed_decline_memo_miss_no_record` per run (#2118).
+- All documented in `cross-process-consumers.md`.
+
+### Build and release
+
+- First measured release on the attach-gated install (0.8.199): 22.5 minutes from the release workflow's start to the installed binaries, against 47–59 minutes for 0.8.196–0.8.198, which waited for the non-gating macOS suite. The macOS suite then passed, and was reported 39 minutes later.
+- Not shipped: 14 test shards instead of 10. Over five runs the slowest shard's median went from 216 s to 191 s, but only 3 of 5 runs were under 210 s (two took 221 s and 224 s, inside the 10-shard range), and total shard compute rose about 13%. Closed unmerged (#2119).
+- Release builds were inspected: the macOS build spends about 10 of its 16.5 minutes compiling the workspace's own crates at opt-level 3 on a 3-core runner, and dependencies take about 1.5 minutes. A dependency cache cannot help, because a tag run restores only `main`'s caches and `main` does not build macOS.
+- Measured from 0.8.199 on the busiest repository (146 heavy gc rows against 187 of 0.8.198): CPU per run 22.1 s → 16.9 s; Git children 16.1 s → 13.5 s; `git status` per run 40 → 25; worktree status checks 5.1 s → 2.8 s; abandonment checks 5.2 s → 1.6 s; `artifact_producer_active` keeps 774 → 58 blocked; 86 markers of exited producers passed; stale open sessions 417 → 379. Average wall per run rose 42.5 s → 49.1 s, all of it in reclamation work: strip passes, the strip backlog, the trash drain and deleter-slot time, as closed sessions' directories are now removed. This was measured at a load average of 21–25 (#2114).
+
+### Upgrade notes
+
+- `landing_search_verdict_cache_hit` can answer a reproof from a verdict computed earlier in the same process for the identical commit pair. Replace refs, grafts and lazy partial-clone fetches are not pinned for the landing search, so a verdict affected by one now lasts for the process (#2120).
+
 ## [0.8.199] - 2026-11-29
 
 ### Fixed
