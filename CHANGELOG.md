@@ -4,6 +4,42 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.207] - 2026-11-30
+
+### Changed
+
+- **Aged gate result rows are expired unattended, together with their logs.** Gate result rows older than `[retention] gate_results_days` (30) that are not on an open session are expired by an hourly worker lane: at most 200 rows per pass, with a 10 s budget. Before this, they were removed only by a reviewed `gc plan` and `gc apply --confirm`. On the busiest repository, 904 of 2,290 rows were past retention, and rows still named about 1.29 GB of gate logs.
+  - The lane uses the same selection as `gc plan`, factored out and shared. Manual `gc plan` and `gc apply` are unchanged.
+  - A clearing marker is kept while an older uncleared row of the same gate and tree remains.
+  - Rows are deleted first, in batches that are refused if any row changed. A log is then unlinked only if no remaining row names it and it has not been modified for 24 hours. A run in progress can be writing a log with the same name.
+  - Unlinks go through the same directory, inode and symlink guards as the orphan lane, and through the unattended deletion pacer.
+  - A cursor moves past rows kept for an unsafe log path, so they cannot stall the lane.
+  - An unreadable database removes nothing.
+  - A cache hit that would have returned an expired row becomes a miss, and the gate runs again (#2145).
+- **Remote-tracking refs of branches deleted on the remote are pruned unattended.** On the busiest repository, 5,258 of 6,818 `refs/remotes/origin/*` were already deleted on GitHub, because Aethyme never fetched with `--prune`.
+  - The lane makes one bounded `ls-remote`, then deletes gone branches' tracking refs: at most 2,000 per pass, in an `update-ref --stdin` transaction with old-value checks.
+  - It only acts on the remote of the tracked default branch, and only with the standard fetch refspec.
+  - It never touches the default branch's ref or `HEAD`.
+  - It prunes nothing unless the listing contains the default branch at a commit that exists locally. That guards against a remote URL pointing at the wrong repository.
+  - It keeps any ref whose tip is not reachable from a local branch, a tag, `refs/aethyme/*` or the default branch's tracking ref.
+  - A failed listing or containment check prunes nothing (#2144).
+- **Abandoned pack temp files are removed.** `tmp_*` regular files of 24 hours or more directly in `<git common dir>/objects/pack/` are removed, at most 2,000 per pass, hourly. On the busiest repository, 226 such files (46 MB) were reported by `git count-objects` as garbage. `[cleanup] prune_stale_git_litter = false` turns off both this lane and the remote-tracking lane (#2144).
+
+### Added
+
+- Spans, counters and attachments `gate_row_expiry` and `ref_backlog`, and meta keys `gate_rows.last_pass_ms`, `gate_rows.cursor_id` and `ref_backlog.*`. All documented in `cross-process-consumers.md` (#2144, #2145).
+- Configuration key `[cleanup] prune_stale_git_litter`, default `true` (#2144).
+
+### Build and release
+
+- No CI change in this release. The per-release CI-improvement rule is waived for the cleanup-focused work.
+- 0.8.206 measured on the busiest repository: gate logs went from 2,368 to 2,221 in its first passes. That is the 147 orphaned logs (116 MB); logs a row names were left alone.
+- 0.8.205 continued to close moved-on sessions: stale open sessions went from 443 before that upgrade to 366 by 21:09.
+
+### Upgrade notes
+
+- On busy repositories, the first passes after the upgrade remove many remote-tracking refs, about 2,000 per hour. A deleted remote branch you still want locally can be fetched again by name.
+
 ## [0.8.206] - 2026-11-30
 
 ### Changed
