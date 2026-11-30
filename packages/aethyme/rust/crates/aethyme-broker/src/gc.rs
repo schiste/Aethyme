@@ -1329,6 +1329,11 @@ pub struct ArtifactSweepOutcome {
     pub complete: bool,
     /// The checkout auto-cleanup pass that ran in this sweep (#588), if any.
     pub auto_cleanup: Option<crate::AutoCleanupReport>,
+    /// The pass examined every closed session of its lap (no budget stopped
+    /// it) and the lap is still incomplete: what remains are queued
+    /// interrupted removals or blockers, not unvisited sessions. Another
+    /// pass right away would walk the same sessions again.
+    pub lap_exhausted: bool,
 }
 
 impl ArtifactSweepOutcome {
@@ -1342,6 +1347,7 @@ impl ArtifactSweepOutcome {
             blockers: ArtifactSweepBlockerSummary::default(),
             complete,
             auto_cleanup,
+            lap_exhausted: false,
         }
     }
 }
@@ -12510,6 +12516,20 @@ impl Broker {
                 ))?;
                 return Ok(());
             }
+            if pass_entries_reclaimed == 0 && outcome.lap_exhausted {
+                // Every session was examined and nothing was unlinked: the
+                // rest is queued or blocked work that only time or a new
+                // request changes. A second pass would walk the same
+                // sessions for the same result; wait for the retry time.
+                crate::phase_telemetry::add(
+                    "artifact_worker_cache_pass_lap_exhausted_stop",
+                    Duration::ZERO,
+                );
+                self.defer_artifact_sweep_worker(&format!(
+                    "lap_exhausted_no_progress passes={passes} entries={entries_reclaimed}"
+                ))?;
+                return Ok(());
+            }
             if pass_entries_reclaimed == 0 {
                 no_progress_passes = no_progress_passes.saturating_add(1);
                 if no_progress_passes >= ARTIFACT_SWEEP_WORKER_NO_PROGRESS_PASSES {
@@ -13646,6 +13666,7 @@ impl Broker {
                 }),
         );
         let mut visited_any = false;
+        let mut lap_exhausted = false;
         loop {
             // Checked before the session is taken, so the cursor names the
             // last session actually visited and the next pass starts here.
@@ -13660,6 +13681,8 @@ impl Broker {
                 sessions.extend(pages.next_page(self.store())?);
             }
             let Some(session) = sessions.pop_front() else {
+                // The pages ran out: no budget stopped this walk.
+                lap_exhausted = true;
                 break;
             };
             crate::phase_telemetry::add("artifact_sweep_sessions_visited", Duration::ZERO);
@@ -13979,6 +14002,12 @@ impl Broker {
                     .ok()
                     .is_none_or(|canonical| !revoked_targets.contains(&canonical))
             });
+            if !pending_in_worktree.is_empty() {
+                crate::phase_telemetry::add(
+                    "artifact_sweep_interrupted_paths_resume_attempted",
+                    Duration::ZERO,
+                );
+            }
             pending_in_worktree.extend(found);
             let mut found = pending_in_worktree;
             if !ignored_directory_candidates.is_empty() {
@@ -14558,7 +14587,19 @@ impl Broker {
             blockers: blocker_summary,
             complete: scan_completed,
             auto_cleanup,
+            lap_exhausted: lap_exhausted && !scan_completed,
         };
+        if lap_exhausted && !scan_completed {
+            crate::phase_telemetry::add("artifact_sweep_lap_exhausted_incomplete", Duration::ZERO);
+            // Interrupted removals still queued after every session was
+            // examined, and the blockers that held them back.
+            for _ in 0..interrupted_paths.len().min(1_000) {
+                crate::phase_telemetry::add(
+                    "artifact_sweep_interrupted_paths_still_queued",
+                    Duration::ZERO,
+                );
+            }
+        }
         self.record_last_artifact_sweep_report(now, scope, &outcome);
         Ok((outcome, entries_reclaimed))
     }
@@ -18674,6 +18715,126 @@ mod tests {
         Broker::open_with_options(root, options).unwrap()
     }
 
+    fn lap_loop_fixture() -> (tempfile::TempDir, crate::test_storage::TestStorage) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("README.md"), "fixture\n").unwrap();
+        git(root, &["add", "README.md"]);
+        git(root, &["commit", "-qm", "fixture"]);
+        std::fs::create_dir_all(root.join(".aethyme")).unwrap();
+        (tmp, crate::test_storage::TestStorage::new())
+    }
+
+    fn count_artifact_loop_passes(exhausted: bool) -> (usize, bool) {
+        let (tmp, storage) = lap_loop_fixture();
+        let mut broker = storage.open(tmp.path()).unwrap();
+        broker
+            .artifact_sweep_meta_set(ARTIFACT_SWEEP_RECOVERY_REQUESTED_KEY, "7")
+            .unwrap();
+        let policy = load_retention_policy(tmp.path()).unwrap();
+        let mut passes = 0usize;
+        broker
+            .run_artifact_sweep_recovery_worker_loop(
+                &policy,
+                7,
+                Some(ARTIFACT_SWEEP_WORKER_MAX_PASSES),
+                None,
+                |_broker, _policy, _remaining| {
+                    passes += 1;
+                    Ok((
+                        ArtifactSweepOutcome {
+                            lap_exhausted: exhausted,
+                            ..ArtifactSweepOutcome::no_work(false, None)
+                        },
+                        0,
+                    ))
+                },
+            )
+            .unwrap();
+        let deferred = test_worker_retry_pending(&mut broker, now_ms()).unwrap();
+        (passes, deferred)
+    }
+
+    #[test]
+    fn exhausted_lap_without_progress_stops_the_worker_after_one_pass() {
+        let (passes, deferred) = count_artifact_loop_passes(true);
+        assert_eq!(passes, 1, "an exhausted lap that unlinked nothing is not repeated");
+        assert!(deferred, "the request waits for its retry time");
+        // Control: the same outcome from a pass stopped by its budget keeps
+        // the three-pass no-progress allowance.
+        let (passes, deferred) = count_artifact_loop_passes(false);
+        assert_eq!(passes, ARTIFACT_SWEEP_WORKER_NO_PROGRESS_PASSES);
+        assert!(deferred);
+    }
+
+    #[test]
+    fn exhausted_lap_with_progress_keeps_going() {
+        let (tmp, storage) = lap_loop_fixture();
+        let mut broker = storage.open(tmp.path()).unwrap();
+        broker
+            .artifact_sweep_meta_set(ARTIFACT_SWEEP_RECOVERY_REQUESTED_KEY, "7")
+            .unwrap();
+        let policy = load_retention_policy(tmp.path()).unwrap();
+        let mut passes = 0usize;
+        broker
+            .run_artifact_sweep_recovery_worker_loop(
+                &policy,
+                7,
+                Some(ARTIFACT_SWEEP_WORKER_MAX_PASSES),
+                None,
+                |_broker, _policy, _remaining| {
+                    passes += 1;
+                    let reclaimed = usize::from(passes == 1);
+                    Ok((
+                        ArtifactSweepOutcome {
+                            lap_exhausted: true,
+                            ..ArtifactSweepOutcome::no_work(false, None)
+                        },
+                        reclaimed,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(passes, 2, "unlinking entries earns one more pass, then the lap stops");
+    }
+
+    #[test]
+    fn sweep_pass_that_examines_every_session_but_stays_incomplete_reports_it() {
+        let (tmp, storage) = lap_loop_fixture();
+        let root = tmp.path().to_path_buf();
+        std::fs::write(
+            root.join(".aethyme/broker.toml"),
+            "[retention]\nartifact_reclaim_days = 0\nartifact_sweep_budget_ms = 5000\n",
+        )
+        .unwrap();
+        let mut broker = storage.open(&root).unwrap();
+        let live = broker.start_worktree("live alias owner", None).unwrap();
+        let worktree = PathBuf::from(&live.worktree_path);
+        let now = now_ms();
+        let connection = rusqlite::Connection::open(broker.store().db_path()).unwrap();
+        // A closed row that names the live session's checkout: it is
+        // sheltered, so the lap cannot finish, but every session is examined.
+        connection
+            .execute(
+                "INSERT INTO sessions (worktree_path, branch, origin, status,
+                 cleanup_state, closed_at, created_at, updated_at, last_activity_at)
+             VALUES (?1, 'agent/leftover', 'adopted', 'cleaned', 'closed', ?2, ?2, ?2, ?2)",
+                rusqlite::params![worktree.to_string_lossy(), now - 10 * 86_400_000],
+            )
+            .unwrap();
+        drop(connection);
+        let policy = load_retention_policy(&root).unwrap();
+        let (outcome, _) = broker
+            .sweep_artifacts_autonomously_with_progress(
+                &policy,
+                ArtifactSweepScope::AutomaticContinuation,
+            )
+            .unwrap();
+        assert!(!outcome.complete, "{outcome:?}");
+        assert!(outcome.lap_exhausted, "{outcome:?}");
+    }
+
     #[test]
     fn incomplete_worker_keeps_request_and_a_new_pressure_request_retries_it() {
         let tmp = tempfile::tempdir().unwrap();
@@ -18705,6 +18866,7 @@ mod tests {
                             directories_reclaimed: 0,
                             complete: false,
                             auto_cleanup: None,
+                            lap_exhausted: false,
                             ..ArtifactSweepOutcome::no_work(false, None)
                         },
                         0,
@@ -18749,6 +18911,7 @@ mod tests {
                             entries_reclaimed: 1,
                             complete: true,
                             auto_cleanup: None,
+                            lap_exhausted: false,
                             ..ArtifactSweepOutcome::no_work(true, None)
                         },
                         1,
@@ -20115,6 +20278,7 @@ mod tests {
                             entries_reclaimed: 1,
                             complete: false,
                             auto_cleanup: None,
+                            lap_exhausted: false,
                             ..ArtifactSweepOutcome::no_work(false, None)
                         },
                         1,
@@ -20166,6 +20330,7 @@ mod tests {
                             entries_reclaimed: 1,
                             complete: true,
                             auto_cleanup: None,
+                            lap_exhausted: false,
                             ..ArtifactSweepOutcome::no_work(true, None)
                         },
                         1,
@@ -20220,6 +20385,7 @@ mod tests {
                             directories_reclaimed: 0,
                             complete: false,
                             auto_cleanup: None,
+                            lap_exhausted: false,
                             ..ArtifactSweepOutcome::no_work(false, None)
                         },
                         1,
@@ -21498,6 +21664,7 @@ mod tests {
                     entries_reclaimed: 1,
                     complete: true,
                     auto_cleanup: None,
+                    lap_exhausted: false,
                     ..ArtifactSweepOutcome::no_work(true, None)
                 },
                 1,
