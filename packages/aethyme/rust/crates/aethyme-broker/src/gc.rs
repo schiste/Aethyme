@@ -9843,12 +9843,18 @@ impl Broker {
         // Closed checkouts waiting: the retirement lane process judges them
         // continuously at normal disk priority, instead of this worker's
         // closed lap sharing its throttled 180 s window.
-        self.start_checkout_retirement_lane();
+        {
+            let _span = crate::phase_telemetry::span("artifact_worker_lane_launch");
+            self.start_checkout_retirement_lane();
+        }
         let result = self.run_artifact_sweep_recovery_worker_lanes();
         // Recorded before the lock goes back (a worker admitted at once finds
         // it) and before the measurement walk, which can last minutes and
         // would otherwise move the recorded end time past its own work.
-        self.record_unattended_pass_end(pass_start_fingerprint);
+        {
+            let _span = crate::phase_telemetry::span("artifact_worker_pass_end_record");
+            self.record_unattended_pass_end(pass_start_fingerprint);
+        }
         release_worker_lock();
         if !lane_started {
             // Entries the lanes moved into the trash during this run.
@@ -10311,7 +10317,10 @@ impl Broker {
         // runs when the removal opens the tree, before any pacer gate. A slot
         // busy for one directory ends the sweep's waiting for the others;
         // the cache lane starts with a fresh pass either way.
-        crate::git_probe_cache::sweep_stale_probe_directories();
+        {
+            let _span = crate::phase_telemetry::span("artifact_worker_probe_directory_sweep");
+            crate::git_probe_cache::sweep_stale_probe_directories();
+        }
         unattended_pacing::clear_host_deleter_busy();
         // Removal is what frees a checkout slot: it goes first, before
         // retirement and cache work, under capacity pressure with the
@@ -10423,11 +10432,23 @@ impl Broker {
                         let deadline =
                             Instant::now() + artifact_worker_cache_pass_budget(remaining);
                         unattended_pacing::clear_host_deleter_busy();
-                        let pass = broker.sweep_artifacts_autonomously_with_deadline(
-                            policy,
-                            ArtifactSweepScope::AutomaticContinuation,
-                            Some(deadline),
-                        );
+                        let pass = {
+                            let _span = crate::phase_telemetry::span("artifact_worker_cache_pass");
+                            broker.sweep_artifacts_autonomously_with_deadline(
+                                policy,
+                                ArtifactSweepScope::AutomaticContinuation,
+                                Some(deadline),
+                            )
+                        };
+                        if pass
+                            .as_ref()
+                            .is_ok_and(|(outcome, _)| outcome.entries_reclaimed == 0)
+                        {
+                            crate::phase_telemetry::add(
+                                "artifact_worker_cache_pass_reclaimed_nothing",
+                                Duration::ZERO,
+                            );
+                        }
                         // Each tree removal gives the deleter slot back when
                         // it returns; nothing of this pass keeps it into the
                         // next one's discovery.
@@ -13373,7 +13394,11 @@ impl Broker {
             .collect::<Vec<_>>();
         let mut closed_cohort_index_failed = false;
         let closed_cohort_index_unresolved = if ignored_directory_policy.is_some() {
-            match self.advance_cleanup_cohort_scan(Some(discovery_deadline))? {
+            let cohort_scan = {
+                let _span = crate::phase_telemetry::span("artifact_sweep_cohort_scan");
+                self.advance_cleanup_cohort_scan(Some(discovery_deadline))?
+            };
+            match cohort_scan {
                 Some(state) if state.complete => {
                     closed_cohort_index_failed = state.unresolved_rows > 0;
                     state.unresolved_rows
@@ -13402,17 +13427,22 @@ impl Broker {
             let storage_context = self.storage_context().clone();
             let mut cache_bindings = Vec::new();
             let mut bindings_fully_enumerated = true;
-            match storage_context.preparation_cache_root_binding() {
-                Ok(Some(binding)) => cache_bindings.push(binding),
-                Ok(None) => {}
-                Err(_) => bindings_fully_enumerated = false,
-            }
-            match self.worktree_volume_preparation_cache_root_bindings() {
-                Ok(bindings) => cache_bindings.extend(bindings),
-                Err(_) => bindings_fully_enumerated = false,
+            {
+                let _span = crate::phase_telemetry::span("artifact_sweep_cache_bindings");
+                match storage_context.preparation_cache_root_binding() {
+                    Ok(Some(binding)) => cache_bindings.push(binding),
+                    Ok(None) => {}
+                    Err(_) => bindings_fully_enumerated = false,
+                }
+                match self.worktree_volume_preparation_cache_root_bindings() {
+                    Ok(bindings) => cache_bindings.extend(bindings),
+                    Err(_) => bindings_fully_enumerated = false,
+                }
             }
             cache_bindings.sort_by(|left, right| left.path.cmp(&right.path));
             cache_bindings.dedup_by(|left, right| left.path == right.path);
+            let preparation_recovery_span =
+                crate::phase_telemetry::span("artifact_sweep_cache_recovery");
             let preparation_sweep = match storage_context.host_resource_db_path.as_deref() {
                 Some(resource_db_path) => {
                     crate::storage::recover_preparation_caches_for_bindings(
@@ -13432,6 +13462,7 @@ impl Broker {
                     ),
                 },
             };
+            drop(preparation_recovery_span);
             preparation_entries_reclaimed = preparation_sweep.filesystem_entries_reclaimed;
             preparation_cache_bytes_reclaimed = preparation_sweep.bytes_reclaimed;
             preparation_bytes_accounting_complete = preparation_sweep.complete;
@@ -13625,11 +13656,13 @@ impl Broker {
                 break;
             }
             if sessions.is_empty() {
+                let _span = crate::phase_telemetry::span("artifact_sweep_session_page");
                 sessions.extend(pages.next_page(self.store())?);
             }
             let Some(session) = sessions.pop_front() else {
                 break;
             };
+            crate::phase_telemetry::add("artifact_sweep_sessions_visited", Duration::ZERO);
             visited_any = true;
             last_visited = session.id;
             let mut session_scan_complete = true;
@@ -13656,6 +13689,7 @@ impl Broker {
                 let cohort = if closed_cohort_index_failed {
                     None
                 } else {
+                    let _span = crate::phase_telemetry::span("artifact_sweep_cohort_lookup");
                     self.closed_artifact_checkout_cohort_for_session(
                         session.id,
                         &root,
@@ -13717,6 +13751,7 @@ impl Broker {
                 }
             }
             let ownership = {
+                let _span = crate::phase_telemetry::span("artifact_sweep_ownership_proof");
                 let _git_deadline = crate::git::limit_git_until(discovery_deadline);
                 self.is_broker_owned_worktree_checked(&session, &root)
             };
@@ -13750,6 +13785,7 @@ impl Broker {
                 }
             }
             let checkout_result = {
+                let _span = crate::phase_telemetry::span("artifact_sweep_git_discover");
                 let _git_deadline = crate::git::limit_git_until(discovery_deadline);
                 GitRepo::discover(&root)
             };
@@ -13773,13 +13809,17 @@ impl Broker {
             let mut ignored_directory_candidates = BTreeSet::new();
             let mut ignored_directory_discovery_complete = true;
             if let Some(cleanup_policy) = ignored_directory_policy.as_ref() {
-                match discover_ignored_directory_roots_bounded(
+                let ignored_discovery_span =
+                    crate::phase_telemetry::span("artifact_sweep_ignored_discovery");
+                let ignored_discovery_result = discover_ignored_directory_roots_bounded(
                     &root,
                     &checkout,
                     &policy.artefact_directories,
                     discovery_deadline,
                     discovery_entry_budget,
-                ) {
+                );
+                drop(ignored_discovery_span);
+                match ignored_discovery_result {
                     Ok(discovery) => {
                         ignored_directory_discovery_complete = discovery.complete;
                         if expected_ignored_cohort.is_some()
@@ -13831,6 +13871,7 @@ impl Broker {
                     }
                 }
             }
+            let artifact_walk_span = crate::phase_telemetry::span("artifact_sweep_artifact_walk");
             let discovery = match ignored_directory_discovery.as_ref() {
                 Some(ignored) => collect_artifact_dirs_bounded_with_opaque_ignored_roots(
                     &root,
@@ -13852,6 +13893,7 @@ impl Broker {
                     discovery_entry_budget,
                 ),
             };
+            drop(artifact_walk_span);
             let discovery_complete = discovery.complete && ignored_directory_discovery_complete;
             let mut found = discovery.classified;
             // Interrupted trees are injected ahead of newly discovered caches:
@@ -13946,6 +13988,7 @@ impl Broker {
                         .any(|ignored_root| dir.starts_with(ignored_root))
                 });
                 if let Some(cleanup_policy) = ignored_directory_policy.as_ref() {
+                    let _span = crate::phase_telemetry::span("artifact_sweep_ignored_reclaim");
                     let ignored_progress = self.reclaim_ignored_directory_roots_under_claims(
                         &root,
                         expected_ignored_cohort.as_ref(),
@@ -13978,6 +14021,7 @@ impl Broker {
                     continue;
                 };
                 let ignored = {
+                    let _span = crate::phase_telemetry::span("artifact_sweep_git_ignore_check");
                     let _git_deadline = crate::git::limit_git_until(discovery_deadline);
                     checkout.path_is_ignored_checked(&relative)
                 };
@@ -14470,7 +14514,12 @@ impl Broker {
         // close is about one session's build output (#588). Its failure must
         // not stop the sweep any more than the sweep's may stop a command.
         let auto_cleanup = if closed_session_id.is_none() && scope_runs_checkout_cleanup(scope) {
-            match self.auto_remove_disposable_checkouts(Some(checkout_cleanup_deadline)) {
+            let checkout_cleanup_span =
+                crate::phase_telemetry::span("artifact_sweep_checkout_cleanup");
+            let cleanup_result =
+                self.auto_remove_disposable_checkouts(Some(checkout_cleanup_deadline));
+            drop(checkout_cleanup_span);
+            match cleanup_result {
                 Ok(report) => {
                     // This runs under the sweep's GC lock. A detached cleanup
                     // pass holds that same lock through generation completion,
@@ -23024,6 +23073,64 @@ mod tests {
             "artifact reclamation must leave the checkout protected by its unrepresented commit"
         );
         assert!(worktree.join("README.md").is_file());
+    }
+
+    #[test]
+    fn automatic_continuation_pass_records_its_step_spans() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("repository");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join(".gitignore"), "/.aethyme/\n/target/\n").unwrap();
+        std::fs::write(root.join("README.md"), "fixture\n").unwrap();
+        git(&root, &["add", ".gitignore", "README.md"]);
+        git(&root, &["commit", "-qm", "fixture"]);
+        git(&root, &["remote", "add", "origin", "."]);
+        git(
+            &root,
+            &["fetch", "-q", "origin", "main:refs/remotes/origin/main"],
+        );
+        git(&root, &["remote", "set-head", "origin", "main"]);
+        std::fs::create_dir_all(root.join(".aethyme")).unwrap();
+        std::fs::write(
+            root.join(".aethyme/broker.toml"),
+            "[retention]\nclosed_worktrees_days = 30\nclosed_worktree_grace_hours = 0\nauto_cleanup_worktrees_on_finish = false\nartifact_reclaim_days = 0\nartifact_sweep_budget_ms = 5000\nartifact_sweep_interval_hours = 1\n",
+        )
+        .unwrap();
+        let storage = crate::test_storage::TestStorage::new();
+        let mut broker = storage.open(&root).unwrap();
+        let session = broker.start_worktree("span fixture", None).unwrap();
+        let worktree = PathBuf::from(&session.worktree_path);
+        broker.close(session.id).unwrap();
+        let cache = worktree.join("target");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("CACHEDIR.TAG"), "Signature: 8a477f597d28d172\n").unwrap();
+        std::fs::write(cache.join("payload"), b"cache").unwrap();
+        let policy = load_retention_policy(&root).unwrap();
+
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let installed = crate::phase_telemetry::install(recorder.clone());
+        broker
+            .sweep_artifacts_autonomously(&policy, ArtifactSweepScope::AutomaticContinuation)
+            .unwrap();
+        drop(installed);
+
+        let counts = recorder.totals().1;
+        for name in [
+            "artifact_sweep_cache_bindings",
+            "artifact_sweep_cache_recovery",
+            "artifact_sweep_session_page",
+            "artifact_sweep_sessions_visited",
+            "artifact_sweep_ownership_proof",
+            "artifact_sweep_git_discover",
+            "artifact_sweep_artifact_walk",
+            "artifact_sweep_git_ignore_check",
+        ] {
+            assert!(
+                counts.get(name).is_some_and(|count| *count > 0),
+                "{name} was not recorded: {counts:?}"
+            );
+        }
     }
 
     #[test]
