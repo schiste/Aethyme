@@ -7069,7 +7069,7 @@ mod lane_tests {
         assert!(is_open(&broker, sessions[5].id));
     }
 
-    /// With less than five seconds left in the pass, the rescue is put off
+    /// With too little time left in the pass, the rescue is put off
     /// rather than started: no push, the session kept.
     #[test]
     fn a_rescue_is_put_off_when_the_pass_deadline_is_near() {
@@ -7080,6 +7080,9 @@ mod lane_tests {
         quiet(&mut broker, &session, 80);
 
         let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        // The least time left that starts a rescue is raised above the
+        // deadline, so the test does not depend on how fast the pass runs.
+        crate::session_rescue::set_min_time_left_for_test(Some(Duration::from_secs(3_600)));
         let outcome = broker
             .try_close_abandoned_session(
                 session.id,
@@ -7087,9 +7090,10 @@ mod lane_tests {
                 72 * HOUR_MS,
                 &mut table,
                 true,
-                Some(std::time::Instant::now() + Duration::from_millis(4_500)),
+                Some(std::time::Instant::now() + Duration::from_secs(600)),
             )
             .unwrap();
+        crate::session_rescue::set_min_time_left_for_test(None);
         assert_eq!(outcome, crate::broker::AbandonedSessionCloseOutcome::NotDue);
         assert!(remote_refs(&origin, "refs/aethyme").is_empty());
         assert_eq!(
@@ -7097,5 +7101,95 @@ mod lane_tests {
             1
         );
         assert!(is_open(&broker, session.id));
+    }
+
+    /// A dead session whose rescue push was left ambiguous (and whose ref did
+    /// land) keeps no operation unresolved forever: the close path settles the
+    /// row from the remote first, then the rescue is verified and the session
+    /// closes.
+    #[test]
+    fn an_ambiguous_rescue_row_of_a_dead_session_is_settled_then_the_session_closes() {
+        let (_owner, _storage, mut broker, origin) = rescue_fixture(3);
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+        let root = broker.main_root().to_path_buf();
+        let (session, worktree) = session(&mut broker, "ambiguous rescue", false);
+        let head = git_out(&worktree, &["rev-parse", "HEAD"]);
+        let reference = format!("refs/aethyme/rescue/{}", session.id);
+        git(
+            &root,
+            &["push", "-q", "origin", &format!("{head}:{reference}")],
+        );
+        quiet_with_task_lease(&mut broker, &session, 80);
+        let repository = broker
+            .repo_handle()
+            .resolve_remote_target("origin", None)
+            .unwrap()
+            .coordination_key;
+        let refspec = format!("{head}:{reference}");
+        let id = broker
+            .store()
+            .create_coordinated_operation(&crate::NewCoordinatedOperation {
+                session_id: session.id,
+                provider: crate::OperationProvider::Git,
+                repository,
+                scope: format!("session-rescue:{reference}"),
+                effect: crate::OperationEffect::Write,
+                authorization_reason: Some("simulated rescue push".into()),
+                command_json: serde_json::to_string(&["git", "push", "origin", refspec.as_str()])
+                    .unwrap(),
+                pid: i64::MAX,
+                host_operation_id: None,
+                identity_provenance: crate::OperationIdentityProvenance::VerifiedCanonical,
+            })
+            .unwrap()
+            .id;
+        let details = serde_json::json!({
+            "failure_class": "coordinated_operation_timeout",
+            "remote_outcome": "unknown",
+            "push_reconciliation": {
+                "planning": "planned",
+                "plan": {
+                    "remote": "origin",
+                    "destinations": [{
+                        "destination_ref": reference,
+                        "pre_push_sha": null,
+                        "proposed_sha": head,
+                    }],
+                },
+            },
+        });
+        broker
+            .store()
+            .transition_coordinated_operation(id, crate::OperationStatus::Running, None, None)
+            .unwrap();
+        broker
+            .store()
+            .transition_coordinated_operation(
+                id,
+                crate::OperationStatus::OutcomeUnknown,
+                None,
+                Some(&details.to_string()),
+            )
+            .unwrap();
+
+        let mut table = gone_holder_table(&broker, &session);
+        assert_eq!(
+            close_abandoned_directly(&mut broker, &session, &mut table),
+            crate::broker::AbandonedSessionCloseOutcome::Closed
+        );
+        assert_eq!(
+            broker
+                .store_ref()
+                .coordinated_operation(id)
+                .unwrap()
+                .unwrap()
+                .status,
+            crate::OperationStatus::ReconciledSucceeded
+        );
+        assert_eq!(remote_ref(&origin, &reference), Some(head));
+        assert_eq!(phase_count(&recorder, "session_rescue_row_settled"), 1);
+        assert_eq!(phase_count(&recorder, "session_closed_after_rescue"), 1);
+        assert!(!is_open(&broker, session.id));
     }
 }

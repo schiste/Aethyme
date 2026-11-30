@@ -62,6 +62,30 @@ pub(crate) const MAX_RESCUES_PER_PASS: u32 = 5;
 const PUSH_WAIT_MAX_SECS: u64 = 60;
 /// Less than this left of the pass deadline: defer to a later pass.
 const MIN_TIME_LEFT: Duration = Duration::from_secs(5);
+
+#[cfg(test)]
+thread_local! {
+    static MIN_TIME_LEFT_FOR_TEST: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Override the least pass time left that starts a rescue, on this thread
+/// (tests only), so the deferral does not depend on a real clock.
+#[cfg(test)]
+pub(crate) fn set_min_time_left_for_test(left: Option<Duration>) {
+    MIN_TIME_LEFT_FOR_TEST.with(|cell| cell.set(left));
+}
+
+#[cfg(test)]
+fn min_time_left() -> Duration {
+    MIN_TIME_LEFT_FOR_TEST.with(|cell| cell.get().unwrap_or(MIN_TIME_LEFT))
+}
+
+#[cfg(not(test))]
+const fn min_time_left() -> Duration {
+    MIN_TIME_LEFT
+}
+
 const BACKOFF_BASE_MS: i64 = 60 * 60 * 1000;
 const BACKOFF_MAX_MS: i64 = 24 * 60 * 60 * 1000;
 const AUTHORIZATION: &str = "repository policy cleanup.rescue_unpushed_after_days \
@@ -204,7 +228,7 @@ impl Broker {
         let wait_secs = match deadline {
             Some(deadline) => {
                 let left = deadline.saturating_duration_since(Instant::now());
-                if left < MIN_TIME_LEFT {
+                if left < min_time_left() {
                     crate::phase_telemetry::add("session_rescue_deferred_deadline", Duration::ZERO);
                     return RescueDecision::Keep {
                         revisit_at_ms: None,

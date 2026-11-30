@@ -4180,6 +4180,25 @@ fn an_unknown_rescue_push_does_not_block_other_sessions() {
     assert_eq!(still.status, OperationStatus::OutcomeUnknown);
 }
 
+/// A write that addresses refs wholesale (a glob refspec, the matching
+/// refspec `:`) may write the rescue ref, so it stays blocked by an ambiguous
+/// rescue like one that names the ref.
+#[cfg(unix)]
+#[test]
+fn glob_and_matching_refspecs_stay_blocked_by_an_unknown_rescue_push() {
+    let mut fx = LaneFixture::new(&["rescued", "wholesale"]);
+    let proposed = fx.commit_plain(0, "maybe rescued\n");
+    let (unknown, _) = record_unknown_rescue_push(&mut fx, 0, &proposed, 0, None);
+    for wholesale in ["refs/aethyme/*:refs/aethyme/*", "refs/*", ":", "+:"] {
+        match fx.try_now(request(fx.sessions[1], &["tag", "probe-tag", wholesale])) {
+            Err(BrokerOpError::CoordinatedOperationBlocked { operation_id, .. }) => {
+                assert_eq!(operation_id, unknown, "{wholesale}")
+            }
+            other => panic!("{wholesale} must stay blocked by {unknown}: {other:?}"),
+        }
+    }
+}
+
 /// A caller cannot declare the reserved rescue scope to make an ambiguous
 /// write of its own non-blocking.
 #[cfg(unix)]

@@ -3996,6 +3996,17 @@ impl Broker {
                 AbandonedSessionCloseOutcome::ActiveProcess,
             ));
         }
+        // A rescue push of this session left ambiguous would keep it open as
+        // an unresolved operation, and nothing else retries it: settle it
+        // from the remote first. Only a session with an unresolved operation
+        // pays for the remote read.
+        if lane == SessionCloseLane::Abandonment
+            && self
+                .session_operations_unresolved_since_boot(session_id)
+                .unwrap_or(false)
+        {
+            self.settle_own_rescue_rows(session_id, deadline);
+        }
         // An adopted session keeps the full window: its diff base is the
         // adopted HEAD, which can carry work done before the adoption.
         if no_work_lane && candidate.origin != crate::SessionOrigin::Spawned {
