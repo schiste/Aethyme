@@ -96,6 +96,7 @@ mod gate_database;
 mod outbox;
 pub use gate_database::GateBrokerDatabase;
 mod gate_debris;
+mod gate_log_retention;
 mod gate_profile;
 pub use gate_debris::{
     CONTAINER_RUNTIME_ENV, CliContainerRuntime, ContainerRuntime, DOCTOR_PLAN_SCHEMA_VERSION,

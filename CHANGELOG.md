@@ -4,6 +4,58 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.206] - 2026-11-30
+
+### Changed
+
+- The unattended gc worker removes orphaned gate logs older than 24 hours from `<repo>/.aethyme/logs/gates/`. An orphaned log is one no `gate_results` row names. Typical sources are cache-miss starts that never recorded a row, and interrupted runs.
+  - Before this, gate logs were removed only together with their row, through a reviewed `gc plan`, so logs without a row were never removed. On the busiest repository, 2,331 logs older than 24 hours (1.4 GB) had piled up since September. 147 of them (116 MB) are orphans.
+  - Any log a row still names is kept, at any age and for any session. Cached results return their row's log, and `gc plan` ages those out with their rows.
+  - A pass runs at most once an hour after a complete listing. It examines at most 5,000 entries, removes at most 500, and is bounded by a 10 s budget.
+  - Unlinks go through the unattended deletion pacer and count as work done for worker pacing.
+  - The pass never follows a symlink and never leaves the gates directory. It stops if the directory's device or inode changes during the pass. An unreadable database removes nothing (#2136).
+
+### Added
+
+- Spans `gate_log_retention`, `gate_log_retention_referenced`, `gate_log_retention_prune`, `gate_log_retention_resolve`, `gate_log_retention_open_dir` and the timing `gate_log_retention_unlink`. Counters `gate_log_retention_skipped_not_due`, `gate_log_retention_references_unreadable`, `_dir_unresolved`, `_read_dir_failed`, `_remove_failed`, `_dir_changed` and `_paced_stop`, and the attachment `gate_log_retention`. All documented in `cross-process-consumers.md` (#2136).
+
+### Build and release
+
+- No CI change in this release. The per-release CI-improvement rule is waived for the cleanup-focused work.
+- 0.8.205 measured on the busiest repository: stale open sessions went from 443 (14:01, before the upgrade) to 394–399 over the following three hours, where they had been growing by about 4 an hour.
+  - In 18 gc rows, the worker closed 55 sessions whose holder was gone and 2 whose holder had moved on, and set aside 73 moved-on claims.
+  - `lease_held` keeps fell from about 11–13 per pass to about 3.
+  - Worktrees went from 640 to 609–622.
+- The 0.8.205 release workflow's non-gating macOS suite was cancelled twice by the runner: the build job at 15 minutes, then three shards at about 20 minutes. The macOS nightly passed on the same commit.
+
+## [0.8.205] - 2026-11-30
+
+### Changed
+
+- **Claims of moved-on holders stop keeping stale sessions.** A stale session whose holder process is alive but has moved on no longer keeps its explicit claims forever. "Moved on" means the same pid and start time was bound to another session after this session's last activity.
+  - The claims stop keeping the session `[leases] stale_grace_minutes` (default 15) after that binding. This applies in the landed pre-check, the post-judgement lease test and the abandonment assessment.
+  - Why: on the busiest repository, about 253 of roughly 400 stale sessions were kept as `lease_held` only this way. Long-lived agent processes bind many sessions in turn (one pid held 82 sessions), and their claims, usually taken without `--ttl`, held forever.
+  - These still hold: a bind-back, newer activity, an unrecorded holder, a shared service and an unavailable process table. The claim-time recheck still applies.
+  - Every other safety check still runs: process use, gates, operations, merge queue, landed proof, cleanliness and unpushed work.
+  - `leases explain`, status and conflict checks for live sessions are unchanged (#2137).
+- **Orphaned running writes stop keeping sessions.** A coordinated write still marked `running`, quiet past the stale grace, no longer keeps a session or its checkout. This requires its owner process to be proven gone (ESRCH), and its recorded provider process, if any, to be proven gone too.
+  - The operation row is left unchanged and nothing is retried.
+  - Closing the session records `operation.orphaned_running` once per operation.
+  - The same exclusion applies wherever unresolved operations gate a lane: session close, checkout retirement, the dependency strip and the idle strip (#2137).
+
+### Added
+
+- Counters `lease_claim_ignored_holder_moved_on` and `operation_orphaned_keep_skipped` (both counted per assessment), span `session_orphaned_operations`, and event `operation.orphaned_running`. All documented in `cross-process-consumers.md` (#2137).
+
+### Build and release
+
+- No CI change in this release. The per-release CI-improvement rule is waived for the cleanup-focused work.
+- 0.8.204 on the busiest repository: worker cache passes ran once per retry window, as intended (`artifact_worker_cache_pass_reclaimed_nothing` 5.7/h). Its effect on gc CPU and wall time is not yet readable. The window was dominated by I/O stalls at a load average near 107 (one `for-each-ref` took 601 s).
+
+### Upgrade notes
+
+- Expect a burst of stale-session closes on busy repositories right after the upgrade, as sessions held by moved-on holders become closable. Their checkouts then go through the archive and paced retirement. Watch `session_abandonment_kept_lease_held` fall, and the retirement and archive counters rise.
+
 ## [0.8.204] - 2026-11-30
 
 ### Changed
