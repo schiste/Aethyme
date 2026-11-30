@@ -889,12 +889,12 @@ pub(crate) fn venv_markers_record(markers: &[String]) -> Vec<String> {
     names
 }
 
-/// Every key `[cleanup]` may hold, whichever reader consumes it: the one
-/// list both [`AutoCleanupPolicy`]'s parser (which refuses any other key)
-/// and `certify`'s known-key table use.
 /// `[cleanup]` key: turn off the ref-backlog lane (`ref_backlog.rs`).
 pub(crate) const PRUNE_STALE_GIT_LITTER_KEY: &str = "prune_stale_git_litter";
 
+/// Every key `[cleanup]` may hold, whichever reader consumes it: the one
+/// list both [`AutoCleanupPolicy`]'s parser (which refuses any other key)
+/// and `certify`'s known-key table use.
 pub(crate) const CLEANUP_CONFIG_KEYS: &[&str] = &[
     "auto_remove",
     "strict",

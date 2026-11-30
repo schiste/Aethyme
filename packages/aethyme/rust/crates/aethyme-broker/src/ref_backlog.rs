@@ -263,6 +263,54 @@ fn standard_fetch_refspec(
     Ok(text.lines().map(str::trim).collect::<Vec<_>>() == [expected.as_str()])
 }
 
+/// Whether `oid` names a commit in this repository.
+fn commit_exists(root: &std::path::Path, oid: &str, budget: Duration) -> bool {
+    oid.len() >= 40
+        && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && run_git(
+            root,
+            &["cat-file", "-e", &format!("{oid}^{{commit}}")],
+            None,
+            budget,
+        )
+        .is_ok()
+}
+
+/// The tips of `refs` that some commit of is reachable from no local branch,
+/// tag, `refs/aethyme/*` ref or `keep_ref`: one `git rev-list --stdin --not
+/// ...`, whose output holds every commit those tips reach that nothing else
+/// does. Any failure (including the deadline) is an error, so the caller
+/// prunes nothing.
+fn uncontained_tips(
+    root: &std::path::Path,
+    refs: &[&TrackingRef],
+    keep_ref: &str,
+    budget: Duration,
+) -> Result<BTreeSet<String>, String> {
+    let mut input = String::new();
+    for reference in refs {
+        input.push_str(&reference.object_id);
+        input.push('\n');
+    }
+    let output = run_git(
+        root,
+        &[
+            "rev-list",
+            "--stdin",
+            "--not",
+            "--branches",
+            "--tags",
+            "--glob=refs/aethyme/*",
+            keep_ref,
+        ],
+        Some(input.as_bytes()),
+        budget,
+    )?;
+    let text = std::str::from_utf8(&output.stdout)
+        .map_err(|_| "rev-list output was not UTF-8".to_string())?;
+    Ok(text.lines().map(str::to_string).collect())
+}
+
 /// Delete `refs` (name below `refs/remotes/<remote>/`, expected object) in
 /// one transaction with old-value checks; when the transaction fails (a ref
 /// moved since it was read), retry one ref at a time and keep the ones that
@@ -492,6 +540,16 @@ impl crate::Broker {
             rule.skip("remote_listing_empty");
             return (rule, IDLE_INTERVAL_MS);
         }
+        // A listing that does not hold the default branch at a commit this
+        // repository has is not this remote's listing (a wrong URL, a
+        // repointed remote, a partial answer): prune nothing from it.
+        let default_listed_here = remote_heads
+            .get(&default.branch)
+            .is_some_and(|oid| commit_exists(&root, oid, budget()));
+        if !default_listed_here {
+            rule.skip("default_branch_missing_from_listing");
+            return (rule, IDLE_INTERVAL_MS);
+        }
         let remote_branches = remote_heads.into_keys().collect::<BTreeSet<_>>();
         let mut doomed: Vec<&TrackingRef> = Vec::new();
         for reference in &listed {
@@ -503,6 +561,27 @@ impl crate::Broker {
             }
         }
         let capped = rule.kept_by_reason.contains_key("pass_cap");
+        if doomed.is_empty() {
+            return (rule, IDLE_INTERVAL_MS);
+        }
+        // Only refs whose commits stay reachable from a local branch, a tag,
+        // a recovery ref or the default branch's tracking ref go: deleting
+        // the last ref to a commit would leave it to Git's gc.
+        let uncontained = {
+            let _span = crate::phase_telemetry::span("ref_backlog_remote_containment");
+            uncontained_tips(&root, &doomed, &default.tracking_ref, budget())
+        };
+        let Ok(uncontained) = uncontained else {
+            rule.skip("containment_check_failed");
+            return (rule, RETRY_INTERVAL_MS);
+        };
+        doomed.retain(|reference| {
+            let contained = !uncontained.contains(&reference.object_id);
+            if !contained {
+                rule.keep("tip_not_contained");
+            }
+            contained
+        });
         if doomed.is_empty() {
             return (rule, IDLE_INTERVAL_MS);
         }

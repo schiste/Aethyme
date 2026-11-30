@@ -1,5 +1,7 @@
 use super::*;
 
+use std::collections::BTreeSet;
+
 use std::path::{Path, PathBuf};
 
 fn git(root: &Path, args: &[&str]) -> String {
@@ -120,23 +122,115 @@ fn a_tracking_ref_of_a_branch_still_on_the_remote_is_kept() {
 
 #[test]
 fn the_default_branch_tracking_ref_is_never_pruned() {
+    let remote_set: BTreeSet<String> = ["other".to_string()].into();
+    let reference = TrackingRef {
+        name: "main".into(),
+        object_id: "0".repeat(40),
+        symbolic: false,
+    };
+    assert_eq!(
+        judge_tracking_ref(&reference, "main", &remote_set),
+        Verdict::Keep("default_branch")
+    );
+}
+
+#[test]
+fn a_nonempty_listing_without_the_default_branch_prunes_nothing() {
     let fixture = fixture();
     fixture.remote_branch("gone");
     fixture.remote_branch("other");
-    // The remote no longer lists the default branch at all.
     fixture.delete_on_remote("main");
     fixture.delete_on_remote("gone");
 
     let (rule, _) = fixture.prune(100);
 
-    assert_eq!(rule.skipped, None, "{rule:?}");
-    assert!(fixture.tracking("main"), "origin/main must stay: {rule:?}");
-    assert!(!fixture.tracking("gone"));
     assert_eq!(
-        rule.kept_by_reason.get("default_branch"),
+        rule.skipped.as_deref(),
+        Some("default_branch_missing_from_listing"),
+        "{rule:?}"
+    );
+    assert!(fixture.tracking("main"), "origin/main must stay: {rule:?}");
+    assert!(fixture.tracking("gone"));
+    assert_eq!(rule.removed, 0);
+}
+
+#[test]
+fn a_listing_whose_default_branch_commit_is_unknown_here_prunes_nothing() {
+    let fixture = fixture();
+    fixture.remote_branch("gone");
+    // Another repository answers for the remote: its main is a commit this
+    // repository does not have.
+    let other = fixture.root.with_file_name("elsewhere");
+    std::fs::create_dir_all(&other).unwrap();
+    git(&other, &["init", "-q", "-b", "main"]);
+    git(
+        &other,
+        &["commit", "-q", "--allow-empty", "-m", "unrelated history"],
+    );
+    git(
+        &fixture.root,
+        &["remote", "set-url", "origin", other.to_str().unwrap()],
+    );
+
+    let (rule, _) = fixture.prune(100);
+
+    assert_eq!(
+        rule.skipped.as_deref(),
+        Some("default_branch_missing_from_listing"),
+        "{rule:?}"
+    );
+    assert!(fixture.tracking("gone"));
+}
+
+#[test]
+fn a_tracking_ref_whose_tip_exists_only_on_that_ref_is_kept() {
+    let fixture = fixture();
+    // A branch with a commit nothing else holds once its local branch and the
+    // remote branch are gone.
+    git(&fixture.root, &["switch", "-q", "-c", "unique"]);
+    git(
+        &fixture.root,
+        &["commit", "-q", "--allow-empty", "-m", "only work"],
+    );
+    git(&fixture.root, &["push", "-q", "origin", "unique"]);
+    git(&fixture.root, &["switch", "-q", "main"]);
+    git(&fixture.root, &["branch", "-q", "-D", "unique"]);
+    fixture.remote_branch("contained");
+    fixture.delete_on_remote("unique");
+    fixture.delete_on_remote("contained");
+
+    let (rule, _) = fixture.prune(100);
+
+    assert_eq!(rule.skipped, None, "{rule:?}");
+    assert!(
+        fixture.tracking("unique"),
+        "its commit would be lost: {rule:?}"
+    );
+    assert!(!fixture.tracking("contained"), "{rule:?}");
+    assert_eq!(
+        rule.kept_by_reason.get("tip_not_contained"),
         Some(&1),
         "{rule:?}"
     );
+    assert_eq!(rule.removed, 1);
+}
+
+#[test]
+fn a_tip_contained_in_a_local_branch_is_pruned() {
+    let fixture = fixture();
+    git(&fixture.root, &["switch", "-q", "-c", "kept-locally"]);
+    git(
+        &fixture.root,
+        &["commit", "-q", "--allow-empty", "-m", "work"],
+    );
+    git(&fixture.root, &["push", "-q", "origin", "kept-locally"]);
+    git(&fixture.root, &["switch", "-q", "main"]);
+    fixture.delete_on_remote("kept-locally");
+
+    let (rule, _) = fixture.prune(100);
+
+    assert!(!fixture.tracking("kept-locally"), "{rule:?}");
+    assert_eq!(rule.removed, 1, "{rule:?}");
 }
 
 #[test]
