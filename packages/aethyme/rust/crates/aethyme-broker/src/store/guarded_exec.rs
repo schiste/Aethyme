@@ -436,6 +436,7 @@ impl super::BrokerStore {
     /// Whether this session still owns an unresolved coordinated operation or
     /// guarded command, not counting receipts whose command provably died
     /// with an earlier boot. Read-only: nothing is settled here.
+    #[cfg(test)]
     pub(crate) fn session_has_unresolved_operations_since_boot(
         &self,
         session_id: i64,
@@ -451,12 +452,28 @@ impl super::BrokerStore {
     /// receipt its killed command never settled, not a command in flight.
     /// An `outcome_unknown` receipt and every coordinated operation still
     /// count. `None` counts every receipt.
+    #[cfg(test)]
     pub(crate) fn session_has_unresolved_operations_ignoring_stale_receipts(
         &self,
         session_id: i64,
         evidence: &crate::host_boot::BootEvidence,
         stale_before_ms: Option<i64>,
     ) -> Result<bool, BrokerError> {
+        self.session_has_unresolved_operations_excluding(session_id, evidence, stale_before_ms, &[])
+    }
+
+    /// As above, additionally not counting the coordinated operations in
+    /// `orphaned_operation_ids` (rows the caller proved left behind by a
+    /// gone owner). Only the keep decision changes; the rows are untouched.
+    pub(crate) fn session_has_unresolved_operations_excluding(
+        &self,
+        session_id: i64,
+        evidence: &crate::host_boot::BootEvidence,
+        stale_before_ms: Option<i64>,
+        orphaned_operation_ids: &[i64],
+    ) -> Result<bool, BrokerError> {
+        let orphaned = serde_json::to_string(orphaned_operation_ids)
+            .expect("operation ids serialize as a JSON array");
         self.conn
             .query_row(
                 &format!(
@@ -464,6 +481,7 @@ impl super::BrokerStore {
                         SELECT 1 FROM coordinated_operations
                         WHERE session_id = ?1 AND effect <> 'read'
                           AND status IN ('prepared', 'running', 'outcome_unknown')
+                          AND id NOT IN (SELECT value FROM json_each(?5))
                      ) OR EXISTS(
                         SELECT 1 FROM guarded_exec_receipts
                         WHERE session_id = ?1
@@ -478,7 +496,8 @@ impl super::BrokerStore {
                     session_id,
                     evidence.boot_id,
                     evidence.cutoff_ms,
-                    stale_before_ms
+                    stale_before_ms,
+                    orphaned
                 ],
                 |row| row.get(0),
             )
