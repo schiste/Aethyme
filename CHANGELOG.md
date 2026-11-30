@@ -4,6 +4,30 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.206] - 2026-11-30
+
+### Changed
+
+- The unattended gc worker removes orphaned gate logs older than 24 hours from `<repo>/.aethyme/logs/gates/`. An orphaned log is one no `gate_results` row names. Typical sources are cache-miss starts that never recorded a row, and interrupted runs.
+  - Before this, gate logs were removed only together with their row, through a reviewed `gc plan`, so logs without a row were never removed. On the busiest repository, 2,331 logs older than 24 hours (1.4 GB) had piled up since September. 147 of them (116 MB) are orphans.
+  - Any log a row still names is kept, at any age and for any session. Cached results return their row's log, and `gc plan` ages those out with their rows.
+  - A pass runs at most once an hour after a complete listing. It examines at most 5,000 entries, removes at most 500, and is bounded by a 10 s budget.
+  - Unlinks go through the unattended deletion pacer and count as work done for worker pacing.
+  - The pass never follows a symlink and never leaves the gates directory. It stops if the directory's device or inode changes during the pass. An unreadable database removes nothing (#2136).
+
+### Added
+
+- Spans `gate_log_retention`, `gate_log_retention_referenced`, `gate_log_retention_prune`, `gate_log_retention_resolve`, `gate_log_retention_open_dir` and the timing `gate_log_retention_unlink`. Counters `gate_log_retention_skipped_not_due`, `gate_log_retention_references_unreadable`, `_dir_unresolved`, `_read_dir_failed`, `_remove_failed`, `_dir_changed` and `_paced_stop`, and the attachment `gate_log_retention`. All documented in `cross-process-consumers.md` (#2136).
+
+### Build and release
+
+- No CI change in this release. The per-release CI-improvement rule is waived for the cleanup-focused work.
+- 0.8.205 measured on the busiest repository: stale open sessions went from 443 (14:01, before the upgrade) to 394–399 over the following three hours, where they had been growing by about 4 an hour.
+  - In 18 gc rows, the worker closed 55 sessions whose holder was gone and 2 whose holder had moved on, and set aside 73 moved-on claims.
+  - `lease_held` keeps fell from about 11–13 per pass to about 3.
+  - Worktrees went from 640 to 609–622.
+- The 0.8.205 release workflow's non-gating macOS suite was cancelled twice by the runner: the build job at 15 minutes, then three shards at about 20 minutes. The macOS nightly passed on the same commit.
+
 ## [0.8.205] - 2026-11-30
 
 ### Changed
