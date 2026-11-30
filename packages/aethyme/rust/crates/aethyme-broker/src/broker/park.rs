@@ -326,7 +326,7 @@ fn restore_and_prepare_command(session_id: i64) -> String {
 /// The harmless write command that restores a parked session's checkout for
 /// a repository that declares no preparation.
 fn restore_only_command(session_id: i64) -> String {
-    format!("aethyme broker exec --session {session_id} -- true")
+    format!("aethyme broker advanced exec --session {session_id} -- true")
 }
 
 /// The parked record of `session_id`, read from `store` (a snapshot is
@@ -2083,7 +2083,7 @@ mod tests {
         let (_owner, _storage, broker) = fixture();
         assert_eq!(
             broker.parked_restore_command(7),
-            "aethyme broker exec --session 7 -- true"
+            "aethyme broker advanced exec --session 7 -- true"
         );
         std::fs::write(
             broker.main_root().join(".aethyme/prepare.toml"),
