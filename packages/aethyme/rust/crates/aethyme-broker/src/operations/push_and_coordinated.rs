@@ -576,6 +576,27 @@ fn recorded_provider_gone(details: &serde_json::Value) -> bool {
         })
 }
 
+/// Whether an operation still marked `running` was left behind: its owner
+/// (the broker process that carried it out) is proven gone, and so is the
+/// provider process it recorded, when it recorded one. Proves nothing about
+/// the operation's outcome: a remote write left this way stays `running`
+/// for `operations reconcile`. An unreadable provider identity, or a pid
+/// that still exists (including a reused one), is not proof.
+pub(crate) fn running_operation_orphaned(operation: &CoordinatedOperation) -> bool {
+    if operation.status != OperationStatus::Running || operation.finished_at.is_some() {
+        return false;
+    }
+    if !process_is_gone(operation.pid) {
+        return false;
+    }
+    let details = operation
+        .details_json
+        .as_deref()
+        .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())
+        .unwrap_or_else(|| json!({}));
+    details.get("provider_process").is_none() || recorded_provider_gone(&details)
+}
+
 fn try_reconcile_session_push_inner(
     broker: &mut Broker,
     operation: &CoordinatedOperation,

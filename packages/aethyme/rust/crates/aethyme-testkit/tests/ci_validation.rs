@@ -942,6 +942,78 @@ fn macos_nightly_warms_the_release_test_cache() {
     assert!(!warm.contains("needs:"));
 }
 
+/// The release builds start beside the gate wait, so publication is gated by
+/// what the publishing jobs need, not by what the builds wait for.
+#[test]
+fn release_builds_overlap_the_gate_wait_and_publication_requires_it() {
+    let release = workflow("release.yml");
+    for job in ["  build:", "  build-windows:"] {
+        let body = block(&release, job);
+        assert!(
+            !body
+                .iter()
+                .any(|line| line.trim_start().starts_with("needs:")),
+            "{job} must not wait for verify-green-main"
+        );
+        // Builds publish nothing: no secrets, no OIDC, no write scope, no
+        // release upload; artifacts go to the workflow run only.
+        for banned in [
+            "secrets.",
+            "id-token",
+            "contents: write",
+            "gh-release",
+            "gh release",
+            "cosign",
+            "homebrew-tap",
+        ] {
+            assert!(
+                !body.iter().any(|line| line.contains(banned)),
+                "{job} must not use {banned}"
+            );
+        }
+    }
+    assert_eq!(
+        block(&release, "permissions:"),
+        ["  actions: read", "  contents: read"]
+    );
+
+    let attach = block(&release, "  release:");
+    assert!(attach.contains(&"    needs: [verify-green-main, build, build-windows]"));
+    assert!(
+        attach.contains(&"    if: ${{ success() && needs.verify-green-main.result == 'success' }}")
+    );
+
+    let tap = block(&release, "  homebrew-tap:");
+    assert!(tap.contains(&"    needs: [verify-green-main, release]"));
+    assert!(tap.iter().any(|line| {
+        line.trim_start().starts_with("if:")
+            && line.contains("needs.verify-green-main.result == 'success'")
+    }));
+
+    // Only `release` and `homebrew-tap` write; any other job with write scope,
+    // secrets or OIDC would publish without the gate.
+    let mut job = String::new();
+    for line in release.lines() {
+        if line.starts_with("  ")
+            && !line.starts_with("   ")
+            && !line.trim_start().starts_with('#')
+            && line.trim_end().ends_with(':')
+        {
+            job = line.trim().to_owned();
+        }
+        if !line.trim_start().starts_with('#')
+            && (line.contains("contents: write")
+                || line.contains("id-token")
+                || line.contains("secrets."))
+        {
+            assert!(
+                job == "release:" || job == "homebrew-tap:",
+                "{job} must not publish"
+            );
+        }
+    }
+}
+
 /// Every release tag runs the workspace suite on macOS, with the commands of
 /// the Linux shards. It stays off pull requests and off merges to main (each
 /// merge queued a ~55 minute run nobody read) and is no required check.
