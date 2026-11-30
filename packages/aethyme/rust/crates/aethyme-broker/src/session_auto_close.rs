@@ -7304,4 +7304,34 @@ mod lane_tests {
         );
         assert!(is_open(&broker, dirty.id));
     }
+
+    /// A parked session has no checkout, yet its unpushed head is rescued: the
+    /// push runs from the primary checkout and the kept branch ref stands in
+    /// for HEAD.
+    #[test]
+    fn a_parked_sessions_head_is_rescued_then_the_session_closes() {
+        let (_owner, _storage, mut broker, origin) = rescue_fixture(3);
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+        crate::host_boot::set_boot_time_ms_for_tests(Some(now_ms() - HOUR_MS));
+        let (session, worktree) = session(&mut broker, "parked and unpushed", false);
+        let head = git_out(&worktree, &["rev-parse", "HEAD"]);
+        quiet(&mut broker, &session, 80);
+        broker.park_for_test(session.id);
+        assert!(!worktree.exists());
+
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        let outcome = close_abandoned_directly(&mut broker, &session, &mut table);
+        crate::host_boot::set_boot_time_ms_for_tests(None);
+        assert_eq!(
+            outcome,
+            crate::broker::AbandonedSessionCloseOutcome::Closed,
+            "{:?}",
+            table.keep_reason()
+        );
+        let reference = format!("refs/aethyme/rescue/{}", session.id);
+        assert_eq!(remote_ref(&origin, &reference), Some(head));
+        assert_eq!(phase_count(&recorder, "session_closed_after_rescue"), 1);
+        assert!(!is_open(&broker, session.id));
+    }
 }
