@@ -87,6 +87,30 @@ impl UnsafeReason {
     }
 }
 
+/// The tips of a session no safe place holds (see
+/// [`crate::Broker::rescue_assessment`]).
+#[derive(Debug, Default)]
+struct TipFindings {
+    head: Option<String>,
+    branch: Option<String>,
+}
+
+/// What the rescue finds on a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RescueAssessment {
+    /// Committed work only, held by this one commit.
+    Commit(String),
+    /// Every tip is contained: there is nothing to rescue.
+    NothingToRescue,
+    /// A stash, an operation in progress, or a staged, unstaged or untracked
+    /// change: never committed on the agent's behalf.
+    Uncommitted,
+    /// HEAD and the branch each hold a commit the other does not.
+    MultipleTips,
+    /// A check could not be completed.
+    NotExamined,
+}
+
 /// Count why a check could not be completed, then report it as not examined.
 /// The reason counter alone (`session_abandonment_kept_unsafe_not_examined`)
 /// cannot tell a failed remote ask from a failed `git status`.
@@ -214,6 +238,52 @@ impl crate::Broker {
     }
 
     fn abandonment_safety_verdict(&self, session: &crate::Session) -> Result<(), UnsafeReason> {
+        self.abandonment_safety_verdict_deferring(session, None)
+    }
+
+    /// What the rescue needs to know about `session`: the tips no safe place
+    /// holds, and whether anything else (a stash, an operation in progress,
+    /// a staged or unstaged change, an untracked file) is on the session.
+    /// Every check of the rule runs, so a tip that is not contained does not
+    /// hide a dirty tree; the answer is evaluated now, never remembered.
+    pub(crate) fn rescue_assessment(&self, session: &crate::Session) -> RescueAssessment {
+        let _span = crate::phase_telemetry::span("session_rescue_assess");
+        let mut findings = TipFindings::default();
+        match self.abandonment_safety_verdict_deferring(session, Some(&mut findings)) {
+            Err(
+                UnsafeReason::InProgress
+                | UnsafeReason::Stash
+                | UnsafeReason::Staged
+                | UnsafeReason::Unstaged
+                | UnsafeReason::Untracked,
+            ) => RescueAssessment::Uncommitted,
+            Err(_) => RescueAssessment::NotExamined,
+            Ok(()) => match (findings.head, findings.branch) {
+                (None, None) => RescueAssessment::NothingToRescue,
+                (Some(head), None) => RescueAssessment::Commit(head),
+                (None, Some(branch)) => RescueAssessment::Commit(branch),
+                (Some(head), Some(branch)) if head == branch => RescueAssessment::Commit(head),
+                (Some(head), Some(branch)) => {
+                    // One rescue ref names one commit: the branch tip may
+                    // stay out only when HEAD already holds it.
+                    match self.repo_handle().is_ancestor_checked(&branch, &head) {
+                        Ok(true) => RescueAssessment::Commit(head),
+                        Ok(false) => RescueAssessment::MultipleTips,
+                        Err(_) => RescueAssessment::NotExamined,
+                    }
+                }
+            },
+        }
+    }
+
+    /// The rule of the module documentation. With `tips`, a HEAD or branch
+    /// tip that no safe place holds is recorded there instead of ending the
+    /// evaluation, so the rest of the rule is read too.
+    fn abandonment_safety_verdict_deferring(
+        &self,
+        session: &crate::Session,
+        mut tips: Option<&mut TipFindings>,
+    ) -> Result<(), UnsafeReason> {
         let repo = self.repo_handle();
         let worktree = std::path::Path::new(&session.worktree_path);
         let checkout_exists = std::fs::symlink_metadata(worktree).is_ok();
@@ -323,13 +393,19 @@ impl crate::Broker {
             && !neutered(SafetyCheck::HeadContained)
             && !contained(head)?
         {
-            return Err(UnsafeReason::HeadNotContained);
+            match tips.as_deref_mut() {
+                Some(findings) => findings.head = Some(head.clone()),
+                None => return Err(UnsafeReason::HeadNotContained),
+            }
         }
         if let Some(branch_tip) = &branch_tip
             && !neutered(SafetyCheck::BranchContained)
             && !contained(branch_tip)?
         {
-            return Err(UnsafeReason::BranchNotContained);
+            match tips {
+                Some(findings) => findings.branch = Some(branch_tip.clone()),
+                None => return Err(UnsafeReason::BranchNotContained),
+            }
         }
 
         // The working tree last: these walk it.
