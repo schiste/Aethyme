@@ -616,7 +616,10 @@ untracked) and stashes are never committed for the agent: such a session takes
 the unchanged path and is counted as `session_rescue_skipped_uncommitted`. A
 push that fails, whose outcome is unknown, or that does not read back keeps the
 session open and backs off (one hour, doubling to a day); at most five rescue
-pushes run per pass.
+pushes run per pass. The push runs the repository's pre-push hook (never
+`--no-verify`): a hook refusal keeps the session and backs off
+(`session_rescue_failed_hook_refused`). Rescue refs are readable by anyone with
+fetch access to the remote, so unreviewed commits become visible to them.
 
 Checkout capacity is configured with `[worktrees] max_checkouts = <count>` in
 `.aethyme/config.toml` on the fetched default branch. A working-copy edit alone

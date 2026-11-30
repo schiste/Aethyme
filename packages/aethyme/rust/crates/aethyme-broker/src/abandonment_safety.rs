@@ -260,10 +260,7 @@ impl crate::Broker {
                 (Some(head), Some(branch)) => {
                     // One rescue ref names one commit: the branch tip may
                     // stay out only when HEAD already holds it.
-                    match self
-                        .repo_handle()
-                        .is_ancestor_checked(&branch, &head)
-                    {
+                    match self.repo_handle().is_ancestor_checked(&branch, &head) {
                         Ok(true) => RescueAssessment::Commit(head),
                         Ok(false) => RescueAssessment::MultipleTips,
                         Err(_) => RescueAssessment::NotExamined,

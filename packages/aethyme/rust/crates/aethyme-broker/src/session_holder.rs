@@ -1611,7 +1611,8 @@ impl RecordedHolderProcessTable {
 
     /// Count one more rescue push started in this pass.
     pub(crate) fn note_rescue_started(&self) {
-        self.rescues_started.set(self.rescues_started.get().saturating_add(1));
+        self.rescues_started
+            .set(self.rescues_started.get().saturating_add(1));
     }
 
     /// Forget the last keep reason, before judging another session.

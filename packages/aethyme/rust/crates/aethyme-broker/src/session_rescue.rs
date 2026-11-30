@@ -17,6 +17,11 @@
 //!   operation in progress, or a staged, unstaged or untracked change leaves
 //!   the session on today's path (the recovery archive after the class
 //!   window); it is counted as `session_rescue_skipped_uncommitted`.
+//! - **Hooks run.** The push never skips the repository's pre-push hook
+//!   (`--no-verify` is never used): its secret scan must see rescued commits.
+//!   A refusal keeps the session with a back-off
+//!   (`session_rescue_failed_hook_refused`) and is never retried without the
+//!   hook. Rescue refs are readable by anyone with fetch access to the remote.
 //! - **The push** sends the session HEAD to
 //!   `refs/aethyme/rescue/<session-id>` on `origin` as a coordinated Git
 //!   write, a plain create (no force). The ref already at that commit counts
@@ -86,6 +91,7 @@ enum Failure {
     RemoteAsk,
     RefConflict,
     PushFailed,
+    HookRefused,
     PushUnknown,
     NotVerified,
 }
@@ -98,6 +104,7 @@ impl Failure {
             Self::RemoteAsk => "remote_ask",
             Self::RefConflict => "ref_conflict",
             Self::PushFailed => "push_failed",
+            Self::HookRefused => "hook_refused",
             Self::PushUnknown => "push_unknown",
             Self::NotVerified => "not_verified",
         }
@@ -110,17 +117,37 @@ impl Failure {
             Self::RemoteAsk => "session_rescue_failed_remote_ask",
             Self::RefConflict => "session_rescue_failed_ref_conflict",
             Self::PushFailed => "session_rescue_failed_push_failed",
+            Self::HookRefused => "session_rescue_failed_hook_refused",
             Self::PushUnknown => "session_rescue_failed_push_unknown",
             Self::NotVerified => "session_rescue_failed_not_verified",
         }
     }
 }
 
+/// Whether the repository has an active `pre-push` hook (Git resolves
+/// `core.hooksPath`).
+fn pre_push_hook_present(root: &std::path::Path) -> bool {
+    let Ok(output) = std::process::Command::new("git")
+        .args(["rev-parse", "--git-path", "hooks/pre-push"])
+        .current_dir(root)
+        .output()
+    else {
+        return false;
+    };
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let path = std::path::Path::new(&path);
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    };
+    path.is_file()
+}
+
 /// The ref a session's head is rescued under, or `None` when `session_id`
 /// or `commit` could make an unsafe name. Only ever under [`RESCUE_REF_PREFIX`].
 fn rescue_ref_names(session_id: i64, commit: &str) -> Option<(String, String)> {
-    if session_id < 0 || commit.len() < 12 || !commit.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
+    if session_id < 0 || commit.len() < 12 || !commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
     let primary = format!("{RESCUE_REF_PREFIX}{session_id}");
@@ -182,17 +209,18 @@ impl Broker {
         }
         if process_table.rescues_started() >= MAX_RESCUES_PER_PASS {
             crate::phase_telemetry::add("session_rescue_deferred_pass_limit", Duration::ZERO);
-            return RescueDecision::Keep { revisit_at_ms: None };
+            return RescueDecision::Keep {
+                revisit_at_ms: None,
+            };
         }
         let wait_secs = match deadline {
             Some(deadline) => {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left < MIN_TIME_LEFT {
-                    crate::phase_telemetry::add(
-                        "session_rescue_deferred_deadline",
-                        Duration::ZERO,
-                    );
-                    return RescueDecision::Keep { revisit_at_ms: None };
+                    crate::phase_telemetry::add("session_rescue_deferred_deadline", Duration::ZERO);
+                    return RescueDecision::Keep {
+                        revisit_at_ms: None,
+                    };
                 }
                 left.as_secs().min(PUSH_WAIT_MAX_SECS)
             }
@@ -226,7 +254,13 @@ impl Broker {
     fn clear_rescue_backoff(&mut self, session_id: i64) {
         // An absent record is a cleared one; a write that fails only leaves
         // a backoff that lapses by itself.
-        if self.store_ref().meta_get(&backoff_key(session_id)).ok().flatten().is_some() {
+        if self
+            .store_ref()
+            .meta_get(&backoff_key(session_id))
+            .ok()
+            .flatten()
+            .is_some()
+        {
             let _ = self.store().meta_set(&backoff_key(session_id), "{}");
         }
     }
@@ -358,7 +392,6 @@ impl Broker {
                 authorization_reason: Some(AUTHORIZATION.to_string()),
                 args: vec![
                     "push".into(),
-                    "--no-verify".into(),
                     target.remote_name.clone(),
                     format!("{commit}:{reference}"),
                 ],
@@ -371,12 +404,21 @@ impl Broker {
                 crate::phase_telemetry::add("session_rescue_pushed", Duration::ZERO);
                 Ok(())
             }
-            Ok(report)
-                if report.operation.status == crate::OperationStatus::OutcomeUnknown =>
-            {
+            Ok(report) if report.operation.status == crate::OperationStatus::OutcomeUnknown => {
                 Err(Failure::PushUnknown)
             }
-            Ok(_) => Err(Failure::PushFailed),
+            Ok(report) => {
+                // A pre-push hook that refuses (the secret scan of a
+                // repository) stops the push before the remote is asked: no
+                // retry skips it, and the session waits.
+                let remote_refused = report.stderr.contains("[remote rejected]")
+                    || report.stderr.contains("! [rejected]");
+                if !remote_refused && pre_push_hook_present(&main_root) {
+                    Err(Failure::HookRefused)
+                } else {
+                    Err(Failure::PushFailed)
+                }
+            }
             Err(_) => Err(Failure::PushFailed),
         }
     }

@@ -58,7 +58,12 @@ pub(crate) fn with_work_class(payload: &str, work_class: &str) -> String {
 
 /// `payload` with `rescue` set: the remote ref that holds the session's
 /// unpushed head, pushed and read back before the close.
-pub(crate) fn with_rescue_ref(payload: &str, remote: &str, reference: &str, commit: &str) -> String {
+pub(crate) fn with_rescue_ref(
+    payload: &str,
+    remote: &str,
+    reference: &str,
+    commit: &str,
+) -> String {
     let mut value: Value =
         serde_json::from_str(payload).unwrap_or_else(|_| Value::Object(Default::default()));
     if let Value::Object(fields) = &mut value {
@@ -232,7 +237,12 @@ fn close_reason_text(payload: &Value) -> String {
     let rescue = payload.get("rescue").and_then(|rescue| {
         Some(format!(
             "; its head {} was pushed to {} on {} before the close (restore it with `{}`)",
-            rescue.get("commit")?.as_str()?.chars().take(12).collect::<String>(),
+            rescue
+                .get("commit")?
+                .as_str()?
+                .chars()
+                .take(12)
+                .collect::<String>(),
             rescue.get("ref")?.as_str()?,
             rescue.get("remote")?.as_str()?,
             rescue.get("restore")?.as_str()?,
@@ -6753,7 +6763,10 @@ mod lane_tests {
         assert_eq!(phase_count(&recorder, "session_rescue_verified"), 1);
         assert_eq!(phase_count(&recorder, "session_closed_after_rescue"), 1);
         // The session branch itself is still local-only.
-        assert_eq!(remote_ref(&origin, &format!("refs/heads/{}", session.branch)), None);
+        assert_eq!(
+            remote_ref(&origin, &format!("refs/heads/{}", session.branch)),
+            None
+        );
         assert!(
             broker
                 .repo_handle()
@@ -6777,7 +6790,10 @@ mod lane_tests {
         let mut table = crate::session_holder::RecordedHolderProcessTable::default();
         close_abandoned_directly(&mut broker, &session, &mut table);
         assert!(remote_refs(&origin, "refs/aethyme").is_empty());
-        assert_eq!(phase_count(&recorder, "session_rescue_skipped_uncommitted"), 1);
+        assert_eq!(
+            phase_count(&recorder, "session_rescue_skipped_uncommitted"),
+            1
+        );
         assert_eq!(phase_count(&recorder, "session_rescue_pushed"), 0);
         assert_eq!(phase_count(&recorder, "session_closed_after_rescue"), 0);
         assert_eq!(
@@ -6845,7 +6861,10 @@ mod lane_tests {
             crate::broker::AbandonedSessionCloseOutcome::NotDue
         );
         assert!(is_open(&broker, session.id));
-        assert_eq!(phase_count(&recorder, "session_rescue_failed_push_failed"), 1);
+        assert_eq!(
+            phase_count(&recorder, "session_rescue_failed_push_failed"),
+            1
+        );
         assert_eq!(phase_count(&recorder, "session_closed_after_rescue"), 0);
         let record: Value = serde_json::from_str(
             &broker
@@ -6865,7 +6884,10 @@ mod lane_tests {
             crate::broker::AbandonedSessionCloseOutcome::NotDue
         );
         assert_eq!(phase_count(&recorder, "session_rescue_backoff_held"), 1);
-        assert_eq!(phase_count(&recorder, "session_rescue_failed_push_failed"), 1);
+        assert_eq!(
+            phase_count(&recorder, "session_rescue_failed_push_failed"),
+            1
+        );
         assert!(is_open(&broker, session.id));
     }
 
@@ -6891,7 +6913,10 @@ mod lane_tests {
         );
         assert!(is_open(&broker, session.id));
         assert_eq!(phase_count(&recorder, "session_rescue_pushed"), 1);
-        assert_eq!(phase_count(&recorder, "session_rescue_failed_not_verified"), 1);
+        assert_eq!(
+            phase_count(&recorder, "session_rescue_failed_not_verified"),
+            1
+        );
         assert_eq!(phase_count(&recorder, "session_rescue_verified"), 0);
         assert_eq!(phase_count(&recorder, "session_closed_after_rescue"), 0);
     }
@@ -6909,7 +6934,10 @@ mod lane_tests {
         let (same, same_worktree) = session(&mut broker, "ref already at head", false);
         let same_head = git_out(&same_worktree, &["rev-parse", "HEAD"]);
         let same_ref = format!("refs/aethyme/rescue/{}", same.id);
-        git(&root, &["push", "-q", "origin", &format!("{same_head}:{same_ref}")]);
+        git(
+            &root,
+            &["push", "-q", "origin", &format!("{same_head}:{same_ref}")],
+        );
         quiet(&mut broker, &same, 80);
         let mut table = crate::session_holder::RecordedHolderProcessTable::default();
         assert_eq!(
@@ -6925,7 +6953,10 @@ mod lane_tests {
         let other_head = git_out(&other_worktree, &["rev-parse", "HEAD"]);
         let base = git_out(&root, &["rev-parse", "main"]);
         let other_ref = format!("refs/aethyme/rescue/{}", other.id);
-        git(&root, &["push", "-q", "origin", &format!("{base}:{other_ref}")]);
+        git(
+            &root,
+            &["push", "-q", "origin", &format!("{base}:{other_ref}")],
+        );
         quiet(&mut broker, &other, 80);
         let mut table = crate::session_holder::RecordedHolderProcessTable::default();
         assert_eq!(
@@ -6938,5 +6969,50 @@ mod lane_tests {
         assert_eq!(close_payload(&broker, other.id)["rescue"]["ref"], suffixed);
         assert_eq!(phase_count(&recorder, "session_rescue_pushed"), 1);
         assert_eq!(phase_count(&recorder, "session_closed_after_rescue"), 2);
+    }
+
+    /// A pre-push hook that refuses stops the rescue: no ref is created, the
+    /// session is kept with a back-off, and the push is not retried without
+    /// the hook.
+    #[test]
+    fn a_refusing_pre_push_hook_keeps_the_session() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_owner, _storage, mut broker, origin) = rescue_fixture(3);
+        let root = broker.main_root().to_path_buf();
+        let hooks = PathBuf::from(git_out(&root, &["rev-parse", "--git-common-dir"]));
+        let hooks = if hooks.is_absolute() {
+            hooks
+        } else {
+            root.join(hooks)
+        }
+        .join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("pre-push");
+        std::fs::write(&hook, "#!/bin/sh\necho secret scan refused >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+        let (session, _) = session(&mut broker, "hook refuses", false);
+        quiet(&mut broker, &session, 80);
+
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        assert_eq!(
+            close_abandoned_directly(&mut broker, &session, &mut table),
+            crate::broker::AbandonedSessionCloseOutcome::NotDue
+        );
+        assert!(is_open(&broker, session.id));
+        assert!(remote_refs(&origin, "refs/aethyme").is_empty());
+        assert_eq!(
+            phase_count(&recorder, "session_rescue_failed_hook_refused"),
+            1
+        );
+        assert_eq!(phase_count(&recorder, "session_rescue_pushed"), 0);
+        assert!(
+            broker
+                .store_ref()
+                .meta_get(&format!("session_rescue.backoff.{}", session.id))
+                .unwrap()
+                .is_some()
+        );
     }
 }

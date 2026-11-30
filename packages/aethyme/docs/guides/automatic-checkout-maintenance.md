@@ -485,6 +485,7 @@ counted (`session_rescue_skipped_uncommitted`) and take the unchanged path. A
 failed, unknown or unverified push keeps the session and backs off one hour,
 doubling per failure up to a day (meta `session_rescue.backoff.<id>`). A
 repository with no remote has nothing to rescue to and is unchanged.
+The push runs the repository's pre-push hook (never `--no-verify`); a refusal keeps the session with a back-off (`session_rescue_failed_hook_refused`). Rescue refs are readable by anyone with fetch access to the remote.
 
 A session waits for both windows: the abandonment window first, then its
 class window, both counted from its newest activity. The class is read with
