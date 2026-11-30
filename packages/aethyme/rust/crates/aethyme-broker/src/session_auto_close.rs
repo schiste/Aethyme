@@ -6628,4 +6628,116 @@ mod lane_tests {
         );
         assert!(is_open(&broker, merged.id));
     }
+
+    /// A parked session has no checkout, yet closes through every automatic
+    /// lane: the kept branch ref is the safety, and the parked record's
+    /// commit stands in for the checkout's HEAD.
+    #[test]
+    fn a_parked_session_closes_through_every_automatic_lane() {
+        use crate::broker::AbandonedSessionCloseOutcome::Closed;
+        let (_owner, _storage, mut broker) = fixture("");
+
+        // Merged pull request.
+        let (merged, merged_tree) = merged_candidate(&mut broker, "parked, merged pull request");
+        quiet(&mut broker, &merged, 3);
+        broker.park_for_test(merged.id);
+        assert!(!merged_tree.exists());
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        assert_eq!(
+            close_directly(&mut broker, &merged, &mut table),
+            Closed,
+            "merged pull request lane: {:?}",
+            table.keep_reason()
+        );
+        assert!(!is_open(&broker, merged.id));
+
+        // Landed.
+        let (landed, _) = session(&mut broker, "parked, landed", true);
+        quiet(&mut broker, &landed, 30);
+        broker.park_for_test(landed.id);
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        assert_eq!(
+            close_landed_directly(&mut broker, &landed, &mut table),
+            Closed,
+            "landed lane: {:?}",
+            table.keep_reason()
+        );
+        assert!(!is_open(&broker, landed.id));
+
+        // Abandoned: work pushed to the remote, then quiet past the window.
+        crate::host_boot::set_boot_time_ms_for_tests(Some(now_ms() - HOUR_MS));
+        let (abandoned, _) = session(&mut broker, "parked, abandoned", false);
+        let root = broker.main_root().to_path_buf();
+        aethyme_testkit::push_branch(&root, &abandoned.branch);
+        quiet(&mut broker, &abandoned, 80);
+        broker.park_for_test(abandoned.id);
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        assert_eq!(
+            close_abandoned_directly(&mut broker, &abandoned, &mut table),
+            Closed,
+            "abandonment lane: {:?}",
+            table.keep_reason()
+        );
+        assert!(!is_open(&broker, abandoned.id));
+
+        // No work.
+        let (idle, _) = no_work_session(&mut broker, "parked, no work");
+        quiet(&mut broker, &idle, 5);
+        broker.park_for_test(idle.id);
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        assert_eq!(
+            close_no_work_directly(&mut broker, &idle, &mut table),
+            Closed,
+            "no-work lane: {:?}",
+            table.keep_reason()
+        );
+        crate::host_boot::set_boot_time_ms_for_tests(None);
+        assert!(!is_open(&broker, idle.id));
+    }
+
+    /// A parked session whose branch moved since the park is kept, not
+    /// closed: its recorded commit no longer stands for the branch. Once its
+    /// checkout is recreated the full checks run again, and a dirty checkout
+    /// keeps the session.
+    #[test]
+    fn a_parked_session_is_kept_when_its_branch_moved_or_its_checkout_is_dirty() {
+        use crate::broker::AbandonedSessionCloseOutcome::Closed;
+        let (_owner, _storage, mut broker) = fixture("");
+
+        // The branch moved after the park: the landed proofs, which need a
+        // head to prove, keep the session. (The abandonment lane judges a
+        // session with a missing checkout by age and its branch as before.)
+        let (moved, _) = merged_candidate(&mut broker, "parked, branch moved");
+        quiet(&mut broker, &moved, 3);
+        broker.park_for_test(moved.id);
+        let root = broker.main_root().to_path_buf();
+        git(&root, &["branch", "-f", &moved.branch, "origin/main~0"]);
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        let outcome = close_directly(&mut broker, &moved, &mut table);
+        assert_ne!(
+            outcome,
+            Closed,
+            "merged lane kept: {:?}",
+            table.keep_reason()
+        );
+        assert!(is_open(&broker, moved.id));
+        assert!(broker.parked_head(&moved).is_none());
+
+        // Checkout recreated: the full checks run, and untracked work keeps it.
+        let (dirty, tree) = merged_candidate(&mut broker, "parked, restored, dirty");
+        quiet(&mut broker, &dirty, 3);
+        broker.park_for_test(dirty.id);
+        broker.restore_parked_checkout(dirty.id).unwrap().unwrap();
+        std::fs::write(tree.join("unsaved.txt"), "work\n").unwrap();
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        let outcome = close_directly(&mut broker, &dirty, &mut table);
+        crate::host_boot::set_boot_time_ms_for_tests(None);
+        assert_ne!(
+            outcome,
+            Closed,
+            "dirty checkout kept: {:?}",
+            table.keep_reason()
+        );
+        assert!(is_open(&broker, dirty.id));
+    }
 }

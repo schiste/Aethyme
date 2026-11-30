@@ -2287,11 +2287,16 @@ impl Broker {
         // HEAD must be the session branch itself, and that branch must still
         // be its diff base: a detached HEAD or another branch at the base
         // can hide commits on the session branch.
-        let Ok(checkout) = crate::git::GitRepo::discover(worktree) else {
+        // A parked session has no checkout: the branch ref, which its
+        // parked record says is where its checkout was, is all there is.
+        let parked = self.parked_head(session).is_some();
+        let Ok(checkout) =
+            crate::git::GitRepo::discover(if parked { self.main_root() } else { worktree })
+        else {
             return Some(AbandonmentKeepReason::NoWorkSessionCommits);
         };
         let branch_ref = format!("refs/heads/{}", session.branch);
-        if checkout.symbolic_ref("HEAD").as_deref() != Some(branch_ref.as_str()) {
+        if !parked && checkout.symbolic_ref("HEAD").as_deref() != Some(branch_ref.as_str()) {
             return Some(AbandonmentKeepReason::NoWorkSessionCommits);
         }
         match (
@@ -2304,12 +2309,16 @@ impl Broker {
         let Ok(policy) = crate::auto_cleanup::AutoCleanupPolicy::load(self.main_root()) else {
             return Some(AbandonmentKeepReason::NoWorkWorktreeDirty);
         };
-        match crate::auto_cleanup::uncommitted_reason(
-            worktree,
-            Some(session.branch.as_str()),
-            self.main_root(),
-            &policy,
-        ) {
+        match if parked {
+            Ok(None)
+        } else {
+            crate::auto_cleanup::uncommitted_reason(
+                worktree,
+                Some(session.branch.as_str()),
+                self.main_root(),
+                &policy,
+            )
+        } {
             Ok(None) => {}
             Ok(Some(_)) | Err(_) => return Some(AbandonmentKeepReason::NoWorkWorktreeDirty),
         }
@@ -2754,14 +2763,23 @@ impl Broker {
             return Err(exhausted());
         }
         let worktree = std::path::Path::new(&session.worktree_path);
+        // A parked session has no checkout: its recorded head, which the
+        // kept branch still holds, stands in for the checkout's HEAD.
+        let parked_head = self.parked_head(session);
         let (checkout, head) = {
             let _span = crate::phase_telemetry::span("landed_proof_checkout_read");
-            let checkout = crate::git::GitRepo::discover(worktree)
-                .map_err(|_| unknown(LandedSessionDecline::WorktreeUnavailable))?;
-            let head = checkout
-                .head_commit()
-                .map_err(|_| unknown(LandedSessionDecline::WorktreeUnavailable))?;
-            (checkout, head)
+            if let Some(head) = parked_head.clone() {
+                let checkout = crate::git::GitRepo::discover(self.main_root())
+                    .map_err(|_| unknown(LandedSessionDecline::WorktreeUnavailable))?;
+                (checkout, head)
+            } else {
+                let checkout = crate::git::GitRepo::discover(worktree)
+                    .map_err(|_| unknown(LandedSessionDecline::WorktreeUnavailable))?;
+                let head = checkout
+                    .head_commit()
+                    .map_err(|_| unknown(LandedSessionDecline::WorktreeUnavailable))?;
+                (checkout, head)
+            }
         };
         let Some((upstream_ref, upstream)) = self.repo_handle().upstream_default() else {
             return Err(LandedSessionDecline::NoLandingEvidence);
@@ -2914,7 +2932,11 @@ impl Broker {
         if out_of_budget() {
             return Err(exhausted());
         }
-        let clean = if clean_rechecked_under_claims && !policy.ignored_directory_sweep {
+        let clean = if parked_head.is_some() {
+            // Nothing uncommitted can exist: the park proved it and kept
+            // nothing but regenerable output.
+            Ok(None)
+        } else if clean_rechecked_under_claims && !policy.ignored_directory_sweep {
             crate::phase_telemetry::add(
                 "landed_reproof_clean_step_skipped",
                 std::time::Duration::ZERO,
@@ -3043,7 +3065,8 @@ impl Broker {
             return Some(reason);
         }
         let worktree = std::path::Path::new(&session.worktree_path);
-        match current_checkout_head(worktree) {
+        let parked_head = self.parked_head(session);
+        match current_checkout_head(worktree).or_else(|| parked_head.clone()) {
             Some(head) if head == proof.head => {}
             Some(_) => return Some(LandedSessionDecline::MovedBeforeClose),
             None => return Some(LandedSessionDecline::WorktreeUnavailable),
@@ -3062,12 +3085,16 @@ impl Broker {
         let Ok(policy) = crate::auto_cleanup::AutoCleanupPolicy::load(self.main_root()) else {
             return Some(LandedSessionDecline::PolicyUnavailable);
         };
-        match crate::auto_cleanup::uncommitted_reason(
-            worktree,
-            Some(session.branch.as_str()),
-            self.main_root(),
-            &policy,
-        ) {
+        match if parked_head.is_some() {
+            Ok(None)
+        } else {
+            crate::auto_cleanup::uncommitted_reason(
+                worktree,
+                Some(session.branch.as_str()),
+                self.main_root(),
+                &policy,
+            )
+        } {
             Ok(None) => None,
             Ok(Some(reason)) => {
                 // The reproof may have skipped this listing, so this is
@@ -4849,39 +4876,45 @@ impl Broker {
                 }
             }
             let worktree = std::path::Path::new(&current.worktree_path);
-            match std::fs::symlink_metadata(worktree) {
-                Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
-                _ => {
-                    return Ok(keep_with(
-                        process_table,
-                        AbandonmentKeepReason::CheckoutNotDirectory,
-                        AbandonedSessionCloseOutcome::OperationEvidenceUnavailable,
-                    ));
+            // A parked session has no checkout and so no artifact-use
+            // lock or producers there: its branch ref is the safety.
+            let parked_absent = std::fs::symlink_metadata(worktree)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                && self.parked_head(&current).is_some();
+            if !parked_absent {
+                match std::fs::symlink_metadata(worktree) {
+                    Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+                    _ => {
+                        return Ok(keep_with(
+                            process_table,
+                            AbandonmentKeepReason::CheckoutNotDirectory,
+                            AbandonedSessionCloseOutcome::OperationEvidenceUnavailable,
+                        ));
+                    }
                 }
-            }
-            // A `running` marker whose producer is proved gone (PID and
-            // start token absent or reused, process group absent, checked
-            // twice) leaks when a guarded command or gate is killed. It does
-            // not keep an abandoned session: measured on one busy repository,
-            // 165 keeps in 38 gc passes were all such markers. Markers
-            // without that proof, and a held lock, still keep it.
-            let reclaimer = {
-                let _span = crate::phase_telemetry::span("session_close_artifact_use");
-                crate::file_lock::artifact_use::try_artifact_use_reclaimer_past_exited_producers(
-                    self.main_root(),
-                    worktree,
-                )
-            };
-            if let Ok((_, passed)) = &reclaimer {
-                for _ in 0..*passed {
-                    crate::phase_telemetry::add(
-                        "session_close_artifact_use_stale_recovered",
-                        std::time::Duration::ZERO,
-                    );
+                // A `running` marker whose producer is proved gone (PID and
+                // start token absent or reused, process group absent, checked
+                // twice) leaks when a guarded command or gate is killed. It does
+                // not keep an abandoned session: measured on one busy repository,
+                // 165 keeps in 38 gc passes were all such markers. Markers
+                // without that proof, and a held lock, still keep it.
+                let reclaimer = {
+                    let _span = crate::phase_telemetry::span("session_close_artifact_use");
+                    crate::file_lock::artifact_use::try_artifact_use_reclaimer_past_exited_producers(
+                        self.main_root(),
+                        worktree,
+                    )
+                };
+                if let Ok((_, passed)) = &reclaimer {
+                    for _ in 0..*passed {
+                        crate::phase_telemetry::add(
+                            "session_close_artifact_use_stale_recovered",
+                            std::time::Duration::ZERO,
+                        );
+                    }
                 }
-            }
-            let reclaimer = reclaimer.map(|(attempt, _)| attempt);
-            match reclaimer {
+                let reclaimer = reclaimer.map(|(attempt, _)| attempt);
+                match reclaimer {
                 Ok(crate::file_lock::artifact_use::ArtifactUseReclaimTry::Acquired(reclaimer)) => {
                     _artifact_use_reclaimer = Some(reclaimer);
                 }
@@ -4932,6 +4965,7 @@ impl Broker {
                         AbandonedSessionCloseOutcome::OperationEvidenceUnavailable,
                     ));
                 }
+            }
             }
             if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
                 return Ok(keep_with(
@@ -5389,7 +5423,7 @@ impl Broker {
             let (head_now, activity_now) = {
                 let _span = crate::phase_telemetry::span("landed_close_head_and_activity");
                 (
-                    current_checkout_head(worktree),
+                    current_checkout_head(worktree).or_else(|| self.parked_head(&current)),
                     self.look_at_activity(&current, &close_look)
                         .ok()
                         .map(Option::unwrap_or_default),
@@ -5455,12 +5489,16 @@ impl Broker {
             let last_look = {
                 let _span = crate::phase_telemetry::span("landed_close_last_look");
                 let _git_deadline = session_deadline.map(crate::git::limit_git_until);
-                crate::auto_cleanup::uncommitted_reason(
-                    worktree,
-                    Some(current.branch.as_str()),
-                    self.main_root(),
-                    &policy,
-                )
+                if self.parked_head(&current).is_some() {
+                    Ok(None)
+                } else {
+                    crate::auto_cleanup::uncommitted_reason(
+                        worktree,
+                        Some(current.branch.as_str()),
+                        self.main_root(),
+                        &policy,
+                    )
+                }
             };
             let changed = match last_look {
                 Ok(None) => None,
