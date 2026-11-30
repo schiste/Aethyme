@@ -5698,6 +5698,62 @@ struct LandedDeclineMemo {
     /// Local branch tips from one `for-each-ref` listing, so a memo key
     /// reads a checkout's HEAD from its files instead of two Git processes.
     branch_tips: Option<std::collections::BTreeMap<String, String>>,
+    /// Each registered worktree's checked-out branch or detached commit
+    /// from one `git worktree list` (a child at ordinary disk priority), so
+    /// a memo key reads no file in the checkout: in the throttled worker
+    /// (`IOPOL_THROTTLE`) every cold file read waited ~110 ms on the worktree
+    /// volume, 30 to 130 times a pass.
+    worktree_heads: Option<std::collections::HashMap<PathBuf, ListedHead>>,
+}
+
+/// What `git worktree list` says a worktree has checked out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ListedHead {
+    /// A branch ref (`refs/heads/...`), resolved against the pass's tips as
+    /// a checkout's `HEAD` file would be.
+    Branch(String),
+    /// A detached `HEAD` commit.
+    Detached(String),
+}
+
+impl ListedHead {
+    pub(crate) fn from_inventory(
+        entries: Vec<crate::git::GitWorktreeInfo>,
+    ) -> std::collections::HashMap<PathBuf, ListedHead> {
+        entries
+            .into_iter()
+            .filter(|entry| !entry.bare)
+            .filter_map(|entry| {
+                let listed = match (entry.branch, entry.head) {
+                    (Some(branch), _) => ListedHead::Branch(branch),
+                    (None, Some(head)) if entry.detached => ListedHead::Detached(head),
+                    _ => return None,
+                };
+                Some((entry.path, listed))
+            })
+            .collect()
+    }
+}
+
+/// A checkout's HEAD commit from the pass's worktree listing and branch
+/// tips, the same value [`head_from_checkout_files`] reads from the files
+/// (a branch resolves through `tips`, a detached `HEAD` is its hex id).
+/// `None` when the worktree is not listed under exactly this path or
+/// anything is unusual, so the caller reads the files.
+pub(crate) fn head_from_worktree_listing(
+    worktree: &Path,
+    listing: &std::collections::HashMap<PathBuf, ListedHead>,
+    tips: Option<&std::collections::BTreeMap<String, String>>,
+) -> Option<String> {
+    match listing.get(worktree)? {
+        ListedHead::Branch(reference) => tips?.get(reference.as_str()).cloned(),
+        ListedHead::Detached(head)
+            if head.len() >= 40 && head.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+        {
+            Some(head.clone())
+        }
+        ListedHead::Detached(_) => None,
+    }
 }
 
 impl LandedDeclineMemo {
@@ -5713,10 +5769,39 @@ impl LandedDeclineMemo {
             let _span = crate::phase_telemetry::span("landed_memo_branch_tips");
             broker.repo_handle().local_branch_tips()
         };
+        let worktree_heads = {
+            let _span = crate::phase_telemetry::span("landed_memo_worktree_heads");
+            broker
+                .repo_handle()
+                .worktree_inventory()
+                .ok()
+                .map(ListedHead::from_inventory)
+        };
         Self {
             entries,
             branch_tips,
+            worktree_heads,
         }
+    }
+
+    /// A checkout's HEAD for the memo key: the pass's worktree listing,
+    /// then the checkout's files, then Git; `None` when none can say.
+    fn head_of(&self, worktree: &Path) -> Option<String> {
+        if let Some(head) = self.worktree_heads.as_ref().and_then(|listing| {
+            head_from_worktree_listing(worktree, listing, self.branch_tips.as_ref())
+        }) {
+            crate::phase_telemetry::add("landed_memo_head_from_listing", Duration::ZERO);
+            return Some(head);
+        }
+        if let Some(head) = self
+            .branch_tips
+            .as_ref()
+            .and_then(|tips| head_from_checkout_files(worktree, tips))
+        {
+            crate::phase_telemetry::add("landed_memo_head_from_files", Duration::ZERO);
+            return Some(head);
+        }
+        checkout_head(worktree)
     }
 
     /// What the decline depended on, or `None` when it cannot be read (then
@@ -5730,17 +5815,7 @@ impl LandedDeclineMemo {
         let tip = upstream_tip?;
         let worktree = Path::new(&session.worktree_path);
         let head_span = crate::phase_telemetry::span("landed_memo_key_head");
-        let head = match self
-            .branch_tips
-            .as_ref()
-            .and_then(|tips| head_from_checkout_files(worktree, tips))
-        {
-            Some(head) => {
-                crate::phase_telemetry::add("landed_memo_head_from_files", Duration::ZERO);
-                head
-            }
-            None => checkout_head(worktree)?,
-        };
+        let head = self.head_of(worktree)?;
         drop(head_span);
         let _store_span = crate::phase_telemetry::span("landed_memo_key_store");
         let store = broker.store_ref();
@@ -11053,6 +11128,61 @@ impl Broker {
 
 #[cfg(test)]
 mod tests {
+    /// The memo key's HEAD comes from the pass's worktree listing without
+    /// touching the checkout: the path below does not exist, so only the
+    /// listing can answer. A path the listing does not hold exactly, a
+    /// branch with no tip and a malformed detached id all decline (and the
+    /// files, then Git, answer, as before).
+    #[test]
+    fn the_memo_head_comes_from_the_worktree_listing_not_the_checkout() {
+        use super::{LandedDeclineMemo, ListedHead};
+        use std::collections::{BTreeMap, HashMap};
+        use std::path::PathBuf;
+
+        let ghost = PathBuf::from("/nonexistent-memo-head/listed");
+        let oid = "a".repeat(40);
+        let detached = "b".repeat(40);
+        let tips = BTreeMap::from([("refs/heads/work".to_string(), oid.clone())]);
+        let listing = HashMap::from([
+            (ghost.clone(), ListedHead::Branch("refs/heads/work".into())),
+            (
+                PathBuf::from("/nonexistent-memo-head/detached"),
+                ListedHead::Detached(detached.clone()),
+            ),
+            (
+                PathBuf::from("/nonexistent-memo-head/no-tip"),
+                ListedHead::Branch("refs/heads/unborn".into()),
+            ),
+            (
+                PathBuf::from("/nonexistent-memo-head/short"),
+                ListedHead::Detached("abc".into()),
+            ),
+        ]);
+        let memo = LandedDeclineMemo {
+            branch_tips: Some(tips),
+            worktree_heads: Some(listing),
+            ..LandedDeclineMemo::default()
+        };
+        assert_eq!(memo.head_of(&ghost), Some(oid));
+        assert_eq!(
+            memo.head_of(Path::new("/nonexistent-memo-head/detached")),
+            Some(detached)
+        );
+        for declined in ["no-tip", "short", "unlisted"] {
+            assert_eq!(
+                memo.head_of(&Path::new("/nonexistent-memo-head").join(declined)),
+                None,
+                "{declined}"
+            );
+        }
+        // Without a listing nothing answers for the missing checkout.
+        let without = LandedDeclineMemo {
+            branch_tips: memo.branch_tips.clone(),
+            ..LandedDeclineMemo::default()
+        };
+        assert_eq!(without.head_of(&ghost), None);
+    }
+
     #[test]
     fn retirement_reference_reads_honor_and_restore_git_deadlines() {
         use std::time::{Duration, Instant};
