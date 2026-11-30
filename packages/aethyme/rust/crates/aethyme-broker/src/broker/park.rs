@@ -124,6 +124,7 @@ pub(crate) enum ParkRefusal {
     Changed,
     CheckoutBusy,
     TrashRefused,
+    WorktreeState,
 }
 
 impl ParkRefusal {
@@ -154,6 +155,7 @@ impl ParkRefusal {
             Self::Changed => "changed",
             Self::CheckoutBusy => "checkout_busy",
             Self::TrashRefused => "trash_refused",
+            Self::WorktreeState => "worktree_state",
         }
     }
 
@@ -184,6 +186,7 @@ impl ParkRefusal {
             Self::Changed => "checkout_park_refused_changed",
             Self::CheckoutBusy => "checkout_park_refused_checkout_busy",
             Self::TrashRefused => "checkout_park_refused_trash_refused",
+            Self::WorktreeState => "checkout_park_refused_worktree_state",
         }
     }
 
@@ -202,6 +205,7 @@ impl ParkRefusal {
                 | Self::HeadUnpushed
                 | Self::HeadDiverged
                 | Self::IgnoredNotRegenerable
+                | Self::WorktreeState
         )
     }
 }
@@ -216,6 +220,9 @@ pub(crate) enum ParkCheck {
     ProcessUse,
     Pushed,
     Ignored,
+    WorktreeState,
+    AcceptExisting,
+    BranchCleanup,
 }
 
 #[cfg(test)]
@@ -243,6 +250,9 @@ enum ParkCheck {
     ProcessUse,
     Pushed,
     Ignored,
+    WorktreeState,
+    AcceptExisting,
+    BranchCleanup,
 }
 
 #[cfg(not(test))]
@@ -287,15 +297,29 @@ impl ParkRestore {
     }
 }
 
-/// Commands that need the session's checkout: for an open parked session
-/// they recreate it first. `status` does so only for an explicit session.
-pub(crate) fn command_restores_parked_checkout(subcommand: &str, explicit_session: bool) -> bool {
-    match subcommand {
-        "status" => explicit_session,
-        "push" | "submit" | "finish" | "exec" | "prepare" | "advance" | "sync" | "commit"
-        | "git" | "gh" | "gates" => true,
-        _ => false,
-    }
+/// Commands that write in the session's checkout: for an open parked
+/// session they recreate it first. Reads (`status`, `readiness`, `doctor`)
+/// show the parked state and the command that restores, and `finish`, `close`
+/// and `cleanup` close a parked session without a checkout.
+pub(crate) fn command_restores_parked_checkout(subcommand: &str) -> bool {
+    matches!(
+        subcommand,
+        "push"
+            | "submit"
+            | "exec"
+            | "prepare"
+            | "advance"
+            | "sync"
+            | "commit"
+            | "git"
+            | "gh"
+            | "gates"
+    )
+}
+
+/// The command that restores a parked session's checkout (and prepares it).
+pub(crate) fn parked_restore_command(session_id: i64) -> String {
+    format!("aethyme broker submit prepare --session {session_id}")
 }
 
 /// The parked record of `session_id`, read from `store` (a snapshot is
@@ -323,6 +347,53 @@ impl Broker {
     /// The parked record of `session_id`, if its checkout is parked.
     pub(crate) fn parked_checkout(&self, session_id: i64) -> Option<ParkedCheckout> {
         parked_checkout_in(self.store_ref(), session_id)
+    }
+
+    /// The commit a parked session's checkout was parked at, while its
+    /// checkout is absent and the kept branch still holds that commit: the
+    /// auto-close lanes judge a parked session by it instead of by a
+    /// checkout's HEAD. `None` for any other session.
+    pub(crate) fn parked_head(&self, session: &Session) -> Option<String> {
+        if !std::fs::symlink_metadata(&session.worktree_path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            return None;
+        }
+        let parked = self.parked_checkout(session.id)?;
+        let tip = self
+            .repo_handle()
+            .resolve_ref(&format!("refs/heads/{}", parked.branch))?;
+        (parked.path == session.worktree_path
+            && parked.branch == session.branch
+            && tip == parked.head)
+            .then_some(parked.head)
+    }
+
+    /// Park `session_id` as the pass would, without its judgement: record
+    /// the commit the kept branch holds and remove the checkout (tests only).
+    #[cfg(test)]
+    pub(crate) fn park_for_test(&mut self, session_id: i64) {
+        let session = self.store_ref().session(session_id).unwrap();
+        let head = self
+            .repo_handle()
+            .resolve_ref(&format!("refs/heads/{}", session.branch))
+            .expect("the session branch exists");
+        let record = ParkedCheckout {
+            branch: session.branch.clone(),
+            head,
+            path: session.worktree_path.clone(),
+            parked_at_ms: crate::clock::epoch_ms(),
+        };
+        self.update_meta_json(
+            CHECKOUT_PARKED_KEY,
+            |stored: &mut BTreeMap<i64, ParkedCheckout>| {
+                stored.insert(session_id, record.clone());
+            },
+        )
+        .unwrap();
+        self.repo
+            .worktree_remove_registered(Path::new(&session.worktree_path), true)
+            .unwrap();
     }
 
     /// Every parked session.
@@ -539,6 +610,9 @@ impl Broker {
         }
         if self.trash_pool_for(session, &worktree).is_none() {
             return Err(ParkRefusal::NotOwned);
+        }
+        if !neutered(ParkCheck::WorktreeState) && has_per_worktree_state(&worktree) {
+            return Err(ParkRefusal::WorktreeState);
         }
         if !neutered(ParkCheck::Operation) {
             match self.session_operations_unresolved_since_boot(session.id) {
@@ -780,9 +854,12 @@ impl Broker {
         }
         let note = format!(
             "The checkout of session {id} was parked: its work is on the remote branch {} at {}, \
-             and the folder was freed. Any `aethyme broker status --session {id}` (or push, submit, \
-             exec, prepare, finish) recreates it at {}.",
-            session.branch, plan.head, session.worktree_path
+             and the folder was freed. `{}` (or any push, submit, exec or other command that writes \
+             in it) recreates it at {}; `finish` closes the session without it.",
+            session.branch,
+            plan.head,
+            parked_restore_command(id),
+            session.worktree_path
         );
         if let Err(error) = self.store().record_automation_note(
             crate::session_auto_close::NOTE_SENDER,
@@ -812,7 +889,8 @@ impl Broker {
     /// recorded path: from the local branch, else the remote-tracking branch,
     /// else the recorded commit. Verifies the HEAD, flags the preparation
     /// stale and clears the parked record. `Ok(None)` when the session is not
-    /// parked. A failure changes nothing and says how to retry.
+    /// parked. A failure removes what the restore made (the checkout, and a branch it
+    /// created), keeps the record and says how to retry.
     pub(crate) fn restore_parked_checkout(
         &self,
         session_id: i64,
@@ -822,7 +900,7 @@ impl Broker {
             return Ok(None);
         };
         let session = self.store_ref().session(session_id)?;
-        let retry = format!("aethyme broker status --session {session_id}");
+        let retry = parked_restore_command(session_id);
         let refuse = |reason: String| {
             crate::phase_telemetry::add("checkout_park_restore_failed", Duration::ZERO);
             BrokerOpError::DirtyWorktree {
@@ -837,7 +915,7 @@ impl Broker {
         }
         let Some(_claim) = self.try_claim_worktree_lifecycle("retire")? else {
             return Err(refuse(
-                "another checkout lifecycle operation is running; retry in a moment".into(),
+                "another checkout lifecycle operation is running (a retirement run or another restore); retry in a few seconds".into(),
             ));
         };
         let restored = self
@@ -850,7 +928,60 @@ impl Broker {
             false,
         );
         crate::phase_telemetry::add("checkout_park_restored", Duration::ZERO);
+        crate::phase_telemetry::add(
+            match restored.source {
+                "the local branch" => "checkout_park_restored_local",
+                "the remote branch" => "checkout_park_restored_remote",
+                "the recorded commit" => "checkout_park_restored_commit",
+                _ => "checkout_park_restored_already_present",
+            },
+            Duration::ZERO,
+        );
         Ok(Some(restored))
+    }
+
+    /// Accept a checkout already at the recorded path: a registered worktree
+    /// of the session branch whose HEAD is the parked commit or descends from
+    /// it (a crash between the record and the move, or work done since).
+    fn accept_existing_checkout(
+        &self,
+        parked: &ParkedCheckout,
+        path: &Path,
+    ) -> Result<ParkRestore, String> {
+        let refuse = || {
+            crate::phase_telemetry::add(
+                "checkout_park_restore_refused_path_exists",
+                Duration::ZERO,
+            );
+            format!(
+                "cannot restore the parked checkout: {} exists and is not a checkout of branch {} at or after {}",
+                path.display(),
+                parked.branch,
+                parked.head
+            )
+        };
+        if neutered(ParkCheck::AcceptExisting) {
+            return Err(refuse());
+        }
+        let repo = self.repo_handle();
+        let registered = repo
+            .worktree_paths()
+            .map(|paths| paths.iter().any(|known| same_path(known, path)))
+            .unwrap_or(false);
+        let checkout = crate::git::GitRepo::discover(path).map_err(|_| refuse())?;
+        let on_branch = checkout.current_branch().ok().as_deref() == Some(parked.branch.as_str());
+        let head = checkout.head_commit().map_err(|_| refuse())?;
+        let descends = head == parked.head
+            || matches!(repo.is_ancestor_checked(&parked.head, &head), Ok(true));
+        if !registered || !on_branch || !descends {
+            return Err(refuse());
+        }
+        Ok(ParkRestore {
+            path: path.to_path_buf(),
+            head,
+            source: "the checkout already there",
+            next_action: None,
+        })
     }
 
     fn recreate_parked_checkout(
@@ -859,64 +990,50 @@ impl Broker {
         parked: &ParkedCheckout,
     ) -> Result<ParkRestore, String> {
         let path = PathBuf::from(&parked.path);
-        let next_action = |this: &Self| this.flag_restored_dependencies(&path, session.id);
-        if std::fs::symlink_metadata(&path).is_ok() {
-            // Somebody recreated it: accepted only when it is that checkout.
-            let head = crate::git::GitRepo::discover(&path)
-                .ok()
-                .and_then(|checkout| checkout.head_commit().ok());
-            return match head {
-                Some(head) if head == parked.head => Ok(ParkRestore {
-                    path: path.clone(),
-                    head,
-                    source: "the checkout already there",
-                    next_action: None,
-                }),
-                _ => Err(format!(
-                    "cannot restore the parked checkout: {} exists and is not that checkout",
-                    path.display()
-                )),
-            };
-        }
         let repo = self.repo_handle();
+        if std::fs::symlink_metadata(&path).is_ok() {
+            return self.accept_existing_checkout(parked, &path);
+        }
         let main_root = self.main_root();
         let path_text = path.to_string_lossy().into_owned();
         let local = format!("refs/heads/{}", parked.branch);
         let tracking = format!("refs/remotes/origin/{}", parked.branch);
-        let (source, command): (&'static str, Vec<String>) = if repo.resolve_ref(&local).is_some() {
-            (
-                "the local branch",
-                vec![
-                    "worktree".into(),
-                    "add".into(),
-                    path_text,
-                    parked.branch.clone(),
-                ],
-            )
+        // A registration left for the missing folder (the move renamed it but
+        // its deregistration failed) would refuse the add: override it.
+        let stale_registration = repo
+            .worktree_paths()
+            .map(|paths| paths.iter().any(|known| same_path(known, &path)))
+            .unwrap_or(false);
+        if stale_registration {
+            crate::phase_telemetry::add("checkout_park_restore_stale_registration", Duration::ZERO);
+        }
+        let mut add = vec!["worktree".to_string(), "add".to_string()];
+        if stale_registration {
+            add.push("--force".into());
+        }
+        // The branch is created by the restore for the last two sources.
+        let (source, created_branch, command): (&'static str, bool, Vec<String>) = if repo
+            .resolve_ref(&local)
+            .is_some()
+        {
+            add.extend([path_text, parked.branch.clone()]);
+            ("the local branch", false, add)
         } else if repo.resolve_ref(&tracking).is_some() {
-            (
-                "the remote branch",
-                vec![
-                    "worktree".into(),
-                    "add".into(),
-                    "-b".into(),
-                    parked.branch.clone(),
-                    path_text,
-                    format!("origin/{}", parked.branch),
-                ],
-            )
+            add.extend([
+                "-b".into(),
+                parked.branch.clone(),
+                path_text,
+                format!("origin/{}", parked.branch),
+            ]);
+            ("the remote branch", true, add)
         } else if repo.resolve_ref(&parked.head).is_some() {
-            (
-                "the recorded commit",
-                vec![
-                    "worktree".into(),
-                    "add".into(),
-                    "-b".into(),
-                    parked.branch.clone(),
-                    path_text,
-                    parked.head.clone(),
-                ],
-            )
+            add.extend([
+                "-b".into(),
+                parked.branch.clone(),
+                path_text,
+                parked.head.clone(),
+            ]);
+            ("the recorded commit", true, add)
         } else {
             return Err(format!(
                 "cannot restore the parked checkout: branch {} is gone locally and on its remote-tracking ref, and commit {} is not in this repository (fetch it with `git fetch origin {}`)",
@@ -943,21 +1060,82 @@ impl Broker {
             Err(_) => false,
         };
         if !verified {
-            // A checkout that is not the parked one is removed again.
-            let _ = self.repo.worktree_remove_registered(&path, true);
+            // What the restore made goes again: the checkout and, when the
+            // restore created it, the branch (a branch left at the wrong
+            // commit would make every later restore fail).
+            let mut left_behind = String::new();
+            if let Err(error) = self.repo.worktree_remove_registered(&path, true) {
+                crate::phase_telemetry::add("checkout_park_restore_cleanup_failed", Duration::ZERO);
+                left_behind.push_str(&format!(
+                    "; the checkout it made could not be removed ({error})"
+                ));
+            }
+            if created_branch && !neutered(ParkCheck::BranchCleanup) {
+                match super::retire::run_git_text(main_root, &["branch", "-D", &parked.branch]) {
+                    Ok(_) => crate::phase_telemetry::add(
+                        "checkout_park_restore_branch_removed",
+                        Duration::ZERO,
+                    ),
+                    Err(error) => {
+                        crate::phase_telemetry::add(
+                            "checkout_park_restore_cleanup_failed",
+                            Duration::ZERO,
+                        );
+                        left_behind.push_str(&format!(
+                            "; the branch it created could not be removed ({error})"
+                        ));
+                    }
+                }
+            }
             return Err(format!(
-                "cannot restore the parked checkout: it came back at {} instead of {}",
+                "cannot restore the parked checkout: it came back at {} instead of {}{left_behind}",
                 head.unwrap_or_else(|error| format!("an unreadable HEAD ({error})")),
                 parked.head
             ));
         }
         Ok(ParkRestore {
             head: head.unwrap_or_default(),
-            next_action: next_action(self),
+            next_action: self.flag_restored_dependencies(&path, session.id),
             path,
             source,
         })
     }
+}
+
+/// Whether two paths name one folder (equal, or equal parents by their
+/// resolved form and equal names: the folder itself may be missing).
+fn same_path(known: &Path, path: &Path) -> bool {
+    if known == path {
+        return true;
+    }
+    match (
+        known.parent(),
+        path.parent(),
+        known.file_name(),
+        path.file_name(),
+    ) {
+        (Some(known_parent), Some(parent), Some(known_name), Some(name)) => {
+            known_name == name
+                && matches!(
+                    (known_parent.canonicalize(), parent.canonicalize()),
+                    (Ok(left), Ok(right)) if left == right
+                )
+        }
+        _ => false,
+    }
+}
+
+/// Whether the checkout holds Git state of its own that the move into the
+/// trash would drop: a per-worktree config, per-worktree refs, or submodule
+/// Git directories. An unreadable Git directory counts as state.
+fn has_per_worktree_state(worktree: &Path) -> bool {
+    let Ok(Some(git_dir)) = crate::git::checked_worktree_git_dir(worktree) else {
+        return true;
+    };
+    let non_empty = |relative: &str| {
+        std::fs::read_dir(git_dir.join(relative)).is_ok_and(|mut entries| entries.next().is_some())
+    };
+    git_dir.join("config.worktree").exists() || non_empty("refs/worktree") || non_empty("modules")
 }
 
 /// A cause bounded for an attachment.
@@ -1255,6 +1433,20 @@ mod tests {
             vec![],
         );
 
+        let (state, tree) = pushed(broker, "worktree state");
+        let git_dir = PathBuf::from(git(&tree, &["rev-parse", "--absolute-git-dir"]).trim());
+        std::fs::write(
+            git_dir.join("config.worktree"),
+            "[core]\n\tsparseCheckout = false\n",
+        )
+        .unwrap();
+        add(
+            ParkRefusal::WorktreeState,
+            &state,
+            vec![ParkCheck::WorktreeState],
+            vec![],
+        );
+
         let (fresh, _) = pushed(broker, "not stale");
         broker
             .store()
@@ -1460,7 +1652,7 @@ mod tests {
             .to_string();
         drop(installed);
         assert!(error.contains("next_action"), "{error}");
-        assert!(error.contains(&format!("aethyme broker status --session {}", session.id)));
+        assert!(error.contains(&parked_restore_command(session.id)));
         assert!(!worktree.exists());
         assert!(broker.parked_checkout(session.id).is_some());
         assert_eq!(
@@ -1593,6 +1785,229 @@ mod tests {
         let report = broker.park_stale_checkouts(&mut run, far, 2);
         assert_eq!(report.parked, 2, "{report:#?}");
         assert!(report.more_remaining);
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// A checkout the move renamed but did not deregister is registered at a
+    /// missing path: the restore overrides that registration.
+    #[test]
+    fn a_stale_registration_does_not_block_the_restore() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (session, worktree) = stale_pushed(&mut broker, "stale registration");
+        assert_eq!(pass(&mut broker).parked, 1);
+        // Put the registration back, then take the folder away from under it.
+        git(
+            broker.main_root(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                worktree.to_str().unwrap(),
+                &session.branch,
+            ],
+        );
+        std::fs::rename(&worktree, worktree.with_extension("moved")).unwrap();
+        assert!(
+            git(broker.main_root(), &["worktree", "list", "--porcelain"])
+                .contains(&session.worktree_path)
+        );
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let installed = crate::phase_telemetry::install(recorder.clone());
+        let restored = broker.restore_parked_checkout(session.id).unwrap().unwrap();
+        drop(installed);
+        assert_eq!(restored.source, "the local branch");
+        assert!(worktree.join("base.txt").exists());
+        assert_eq!(
+            recorder
+                .totals()
+                .1
+                .get("checkout_park_restore_stale_registration"),
+            Some(&1)
+        );
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// A restore that creates the branch and then cannot verify the commit
+    /// deletes that branch, so the next restore, once the source is right,
+    /// succeeds instead of failing for good.
+    #[test]
+    fn a_branch_the_restore_created_at_the_wrong_commit_does_not_stay() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (session, worktree) = stale_pushed(&mut broker, "wrong commit");
+        let head = git(&worktree, &["rev-parse", "HEAD"]).trim().to_string();
+        assert_eq!(pass(&mut broker).parked, 1);
+        git(broker.main_root(), &["branch", "-D", &session.branch]);
+        let tracking = format!("refs/remotes/origin/{}", session.branch);
+        git(
+            broker.main_root(),
+            &["update-ref", &tracking, "origin/main"],
+        );
+        let neuters = [(true, "kept"), (false, "removed")];
+        for (neutered_cleanup, outcome) in neuters {
+            neuter_for_test(if neutered_cleanup {
+                &[ParkCheck::BranchCleanup]
+            } else {
+                &[]
+            });
+            assert!(broker.restore_parked_checkout(session.id).is_err());
+            assert!(!worktree.exists());
+            let left = branch_tip(&broker, &session.branch).is_some();
+            assert_eq!(
+                left, neutered_cleanup,
+                "branch {outcome} after a failed restore"
+            );
+            if neutered_cleanup {
+                git(broker.main_root(), &["branch", "-D", &session.branch]);
+            }
+        }
+        neuter_for_test(&[]);
+        // The source is right again.
+        git(broker.main_root(), &["update-ref", &tracking, &head]);
+        let restored = broker.restore_parked_checkout(session.id).unwrap().unwrap();
+        assert_eq!(restored.source, "the remote branch");
+        assert_eq!(git(&worktree, &["rev-parse", "HEAD"]).trim(), head);
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// A checkout of the session branch already at the recorded path, at the
+    /// parked commit or beyond it (a crash after the record was written, or
+    /// commits made since), is accepted and the record cleared; anything
+    /// else there is refused and counted.
+    #[test]
+    fn an_existing_checkout_of_the_branch_is_accepted() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (session, worktree) = stale_pushed(&mut broker, "already there");
+        assert_eq!(pass(&mut broker).parked, 1);
+        git(
+            broker.main_root(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                worktree.to_str().unwrap(),
+                &session.branch,
+            ],
+        );
+        std::fs::write(worktree.join("later.txt"), "later\n").unwrap();
+        git(&worktree, &["add", "later.txt"]);
+        git(&worktree, &["commit", "-qm", "work since"]);
+        let later = git(&worktree, &["rev-parse", "HEAD"]).trim().to_string();
+
+        neuter_for_test(&[ParkCheck::AcceptExisting]);
+        assert!(broker.restore_parked_checkout(session.id).is_err());
+        assert!(broker.parked_checkout(session.id).is_some());
+        neuter_for_test(&[]);
+
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let installed = crate::phase_telemetry::install(recorder.clone());
+        let restored = broker.restore_parked_checkout(session.id).unwrap().unwrap();
+        drop(installed);
+        assert_eq!(restored.source, "the checkout already there");
+        assert_eq!(restored.head, later);
+        assert!(broker.parked_checkout(session.id).is_none());
+        assert_eq!(
+            recorder
+                .totals()
+                .1
+                .get("checkout_park_restored_already_present"),
+            Some(&1)
+        );
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// A folder at the path that is no checkout of the branch is refused and
+    /// counted, and left alone.
+    #[test]
+    fn a_foreign_folder_at_the_path_is_refused() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (session, worktree) = stale_pushed(&mut broker, "foreign folder");
+        assert_eq!(pass(&mut broker).parked, 1);
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(worktree.join("mine.txt"), "not yours\n").unwrap();
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let installed = crate::phase_telemetry::install(recorder.clone());
+        assert!(broker.restore_parked_checkout(session.id).is_err());
+        drop(installed);
+        assert!(worktree.join("mine.txt").exists());
+        assert!(broker.parked_checkout(session.id).is_some());
+        assert_eq!(
+            recorder
+                .totals()
+                .1
+                .get("checkout_park_restore_refused_path_exists"),
+            Some(&1)
+        );
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// `status` and `finish` never restore: `status` shows the parked state
+    /// and the command that restores, and `finish` closes the session without
+    /// a checkout.
+    #[test]
+    fn status_shows_the_parked_state_and_finish_needs_no_checkout() {
+        assert!(!command_restores_parked_checkout("status"));
+        assert!(!command_restores_parked_checkout("finish"));
+        assert!(!command_restores_parked_checkout("close"));
+        assert!(command_restores_parked_checkout("push"));
+        let (_owner, _storage, mut broker) = fixture();
+        let (session, worktree) = stale_pushed(&mut broker, "status and finish");
+        assert_eq!(pass(&mut broker).parked, 1);
+        let advice = broker
+            .session_status_advice(session.id, crate::clock::epoch_ms())
+            .unwrap();
+        let row = advice
+            .iter()
+            .find(|row| row.id == "checkout_parked")
+            .expect("status says the checkout is parked");
+        assert_eq!(row.commands, vec![parked_restore_command(session.id)]);
+        assert!(!worktree.exists(), "status restored nothing");
+        let report = broker.finish(session.id).unwrap();
+        assert!(report.closed, "{report:#?}");
+        assert!(!worktree.exists(), "finish restored nothing");
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// The checkout's HEAD moving between the judgement and the move keeps
+    /// the checkout and records nothing.
+    #[test]
+    fn a_commit_between_the_verdict_and_the_move_keeps_the_checkout() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (session, worktree) = stale_pushed(&mut broker, "moved head");
+        let plan = judge(&broker, session.id).expect("parkable");
+        std::fs::write(worktree.join("late.txt"), "late\n").unwrap();
+        git(&worktree, &["add", "late.txt"]);
+        git(&worktree, &["commit", "-qm", "late"]);
+        let far = Instant::now() + Duration::from_secs(600);
+        let mut run = broker.begin_checkout_retirement_run(far).unwrap().unwrap();
+        let current = broker.store_ref().session(session.id).unwrap();
+        assert_eq!(
+            broker.park_under_claim(&current, &plan, &mut run, far),
+            Err(ParkRefusal::Changed)
+        );
+        assert!(worktree.exists());
+        assert!(broker.parked_checkout(session.id).is_none());
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// A move into the trash that fails leaves the checkout in place and
+    /// rolls the parked record back.
+    #[test]
+    fn a_failed_move_rolls_the_record_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_owner, _storage, mut broker) = fixture();
+        let (session, worktree) = stale_pushed(&mut broker, "failed move");
+        let plan = judge(&broker, session.id).expect("parkable");
+        let pool = worktree.parent().unwrap().to_path_buf();
+        let original = std::fs::metadata(&pool).unwrap().permissions();
+        std::fs::set_permissions(&pool, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let far = Instant::now() + Duration::from_secs(600);
+        let mut run = broker.begin_checkout_retirement_run(far).unwrap().unwrap();
+        let current = broker.store_ref().session(session.id).unwrap();
+        let outcome = broker.park_under_claim(&current, &plan, &mut run, far);
+        std::fs::set_permissions(&pool, original).unwrap();
+        assert_eq!(outcome, Err(ParkRefusal::TrashRefused));
+        assert!(worktree.exists());
+        assert!(broker.parked_checkout(session.id).is_none());
         crate::session_holder::set_process_use_snapshot_for_tests(None);
     }
 }

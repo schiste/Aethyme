@@ -3071,7 +3071,7 @@ fn restore_parked_checkout_for_command(
     };
     if !context.session_open
         || parsed.read_only_snapshot
-        || !crate::broker::command_restores_parked_checkout(subcommand, parsed.session.is_some())
+        || !crate::broker::command_restores_parked_checkout(subcommand)
     {
         return Ok(());
     }

@@ -195,6 +195,24 @@ impl Broker {
                 commands: vec![crate::preparation::prepare_command(session_id)],
             });
         }
+        if let Some(parked) = self.parked_checkout(session_id) {
+            crate::phase_telemetry::add("status_checkout_parked_advice", std::time::Duration::ZERO);
+            advice.push(StatusAdvice {
+                id: "checkout_parked",
+                severity: StatusAdviceSeverity::Notice,
+                reason: "checkout_parked",
+                summary: format!(
+                    "session {session_id}'s checkout was parked: its work is on the remote branch {} \
+                     at {}; a command that writes in it recreates it, and `finish` closes the \
+                     session without it",
+                    parked.branch, parked.head
+                ),
+                session_id: Some(session_id),
+                queue_entry_id: None,
+                evidence: Vec::new(),
+                commands: vec![crate::broker::parked_restore_command(session_id)],
+            });
+        }
         advice.extend(stalled_submit_advice(
             &crate::submit_progress::in_flight_for_sessions(
                 &self.main_root,
