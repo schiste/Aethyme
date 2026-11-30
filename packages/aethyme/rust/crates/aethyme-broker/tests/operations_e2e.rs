@@ -4111,15 +4111,20 @@ fn record_unknown_rescue_push(
         )
         .unwrap();
     let ended = unix_ms().saturating_sub(ended_ms_ago);
-    fx.broker
-        .store()
-        .connection()
+    age_operation(fx, id, ended);
+    (id, rescue_ref)
+}
+
+/// Set when journaled operation `id` ended.
+#[cfg(unix)]
+fn age_operation(fx: &mut LaneFixture, id: i64, ended_ms: i64) {
+    rusqlite::Connection::open(fx.broker.store().db_path())
+        .unwrap()
         .execute(
             "UPDATE coordinated_operations SET finished_at = ?1, updated_at = ?1 WHERE id = ?2",
-            rusqlite::params![ended, id],
+            rusqlite::params![ended_ms, id],
         )
         .unwrap();
-    (id, rescue_ref)
 }
 
 #[cfg(unix)]
@@ -4227,14 +4232,7 @@ fn an_unknown_rescue_push_stays_unknown_until_it_is_proven_not_to_have_happened(
         fx.try_now(request(fx.sessions[0], &["branch", "young"]))
             .is_err()
     );
-    fx.broker
-        .store()
-        .connection()
-        .execute(
-            "UPDATE coordinated_operations SET finished_at = ?1, updated_at = ?1 WHERE id = ?2",
-            rusqlite::params![unix_ms() - 11 * 60 * 1000, unknown],
-        )
-        .unwrap();
+    age_operation(&mut fx, unknown, unix_ms() - 11 * 60 * 1000);
     assert!(
         fx.try_now(request(fx.sessions[0], &["branch", "no-provider"]))
             .is_err()
