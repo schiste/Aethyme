@@ -383,6 +383,11 @@ impl Broker {
             Duration::ZERO,
         );
         self.record_checkout_retirement_lane_run(&lane);
+        // Retiring checkouts creates trash and cleanup work for the paced
+        // background pass; a lane that hit its cap left a backlog.
+        if lane.retired > 0 || lane.end_reason == "cap" {
+            record_unattended_work_signal_in(self.store_ref());
+        }
         crate::phase_telemetry::attach(
             "checkout_retirement_lane",
             serde_json::to_value(&lane).unwrap_or_default(),

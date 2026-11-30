@@ -4,6 +4,91 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.205] - 2026-11-30
+
+### Changed
+
+- **Claims of moved-on holders stop keeping stale sessions.** A stale session whose holder process is alive but has moved on no longer keeps its explicit claims forever. "Moved on" means the same pid and start time was bound to another session after this session's last activity.
+  - The claims stop keeping the session `[leases] stale_grace_minutes` (default 15) after that binding. This applies in the landed pre-check, the post-judgement lease test and the abandonment assessment.
+  - Why: on the busiest repository, about 253 of roughly 400 stale sessions were kept as `lease_held` only this way. Long-lived agent processes bind many sessions in turn (one pid held 82 sessions), and their claims, usually taken without `--ttl`, held forever.
+  - These still hold: a bind-back, newer activity, an unrecorded holder, a shared service and an unavailable process table. The claim-time recheck still applies.
+  - Every other safety check still runs: process use, gates, operations, merge queue, landed proof, cleanliness and unpushed work.
+  - `leases explain`, status and conflict checks for live sessions are unchanged (#2137).
+- **Orphaned running writes stop keeping sessions.** A coordinated write still marked `running`, quiet past the stale grace, no longer keeps a session or its checkout. This requires its owner process to be proven gone (ESRCH), and its recorded provider process, if any, to be proven gone too.
+  - The operation row is left unchanged and nothing is retried.
+  - Closing the session records `operation.orphaned_running` once per operation.
+  - The same exclusion applies wherever unresolved operations gate a lane: session close, checkout retirement, the dependency strip and the idle strip (#2137).
+
+### Added
+
+- Counters `lease_claim_ignored_holder_moved_on` and `operation_orphaned_keep_skipped` (both counted per assessment), span `session_orphaned_operations`, and event `operation.orphaned_running`. All documented in `cross-process-consumers.md` (#2137).
+
+### Build and release
+
+- No CI change in this release. The per-release CI-improvement rule is waived for the cleanup-focused work.
+- 0.8.204 on the busiest repository: worker cache passes ran once per retry window, as intended (`artifact_worker_cache_pass_reclaimed_nothing` 5.7/h). Its effect on gc CPU and wall time is not yet readable. The window was dominated by I/O stalls at a load average near 107 (one `for-each-ref` took 601 s).
+
+### Upgrade notes
+
+- Expect a burst of stale-session closes on busy repositories right after the upgrade, as sessions held by moved-on holders become closable. Their checkouts then go through the archive and paced retirement. Watch `session_abandonment_kept_lease_held` fall, and the retirement and archive counters rise.
+
+## [0.8.204] - 2026-11-30
+
+### Changed
+
+- The detached gc worker runs one cache pass per retry window when the pass's lap is exhausted, meaning its loop ran out of pages without completing, instead of up to three passes that make no progress. On the busiest repository the lap never completes: 14 interrupted paths, all from one cleaned session's leftover checkout, keep every lap partial, so each pass wraps and re-walks every session. Worker runs with cache passes averaged 57 s of system CPU, against 4 s without. A new request still clears the retry. Deletion, resume and proof logic are unchanged, and the leftover paths still go through the original proofs and the paced deleter (#2134).
+
+### Added
+
+- Spans and counters for the detached worker's cache pass, which had none. On 0.8.203 its heaviest row took 222 s, with 107 s of system CPU and only about 70 s covered by spans (#2133). Documented in `cross-process-consumers.md`.
+
+### Build and release
+
+- No CI change in this release. The per-release CI-improvement rule is waived for the cleanup-focused work.
+- Measured from 0.8.203 on the busiest repository, per wall-clock hour against 0.8.202: heavy gc passes 57 → 33, with the median gap 19 s → 61 s; landed memo key head 38 s → 0 s; child CPU 697 s → 606 s; Git children 9,014 → 8,428. gc self-CPU stayed flat at about 729 s, caused by the repeated cache passes fixed above.
+
+## [0.8.203] - 2026-11-30
+
+### Changed
+
+- Unattended gc worker passes are paced when they have nothing new. On the busiest repository, broker commands started a `gc __continue-artifacts` worker whenever any lane was due, with no minimum interval. On 0.8.202, heavy passes ran with a median gap of 22 s and lasted a median of 16 s. 57 of 71 did no cache, capacity, retirement or sync work, mostly started by the always-due compaction lane and the retirement timer. As passes got cheaper they ran more often: about 72 → 143 gc rows/h, with gc self-CPU at 86 → 250 s/h user and 230 → 432 s/h system.
+  - An admission is now paced only if every due lane is soft (compaction, the retirement timer, steady removal). It is not paced if the trigger list is empty, or if the fingerprint changed since the last pass: cleanup authority and witness revisions, a work signal bumped on session close and trash entry, or the default tip.
+  - A paced pass waits 30 s after a pass that acted and 180 s after one that changed nothing. "Acted" includes removals, a deleter slot, deferrals, pressure yields, a fingerprint change, and explicit requests still held. The separate trash catch-up and retirement lanes bump the work signal when they removed entries or ended on their cap.
+  - Hard triggers are never paced: cache backlog, requested checkout cleanup, session retirement, capacity pressure, measurement, the main-checkout sync and pressure recovery. Neither are foreground commands or the trash catch-up lane. Pacing only withholds the spawn, and every read failure runs the pass (#2131).
+- The landed memo key's head comes from one `git worktree list` per pass, not per-session reads of each worktree's `.git` files. Those reads cost 4–113 ms each (55 s/h on the busiest repository), most likely because the gc worker's own reads run at throttled I/O priority on a busy volume, while its Git children run at ordinary priority. A worktree not listed exactly, or a failed listing, falls back to the previous file read, then to Git (#2130).
+
+### Added
+
+- Counters `gc_pass_pacing_{skipped_idle_window,skipped_acted_window,ran_new_work,ran_window_elapsed,ran_no_prior_pass,ran_clock_went_back,bypassed_hard_trigger}`, span `worker_admission_pacing`, and on the worker's row `gc_pass_trigger_<lane>` (#2131). Span `landed_memo_worktree_heads` and counter `landed_memo_head_from_listing` (#2130). Documented in `cross-process-consumers.md`.
+
+### Build and release
+
+- First measured release with the release builds overlapping the gate wait (0.8.202, #2128): the tag was pushed 7 s after the release PR merged, instead of about 3.7 minutes, and the release was attached 18.6 minutes after the merge, against 20.3 minutes for 0.8.201. The gate wait (3.5 minutes) overlapped the builds completely. This time the macOS build ran about 90 s slower than the previous release.
+- Measured from 0.8.202 on the busiest repository, per wall-clock hour against 0.8.201: likely-landed queue 515 → 357 s (−31%); `lease_held` declines 195 → 34 s; `operation_active` 87 → 55 s; Git children 9,350 → 8,293; 1,120 sessions declined by the pre-check with no Git (#2127). gc self-CPU rose for the pass-frequency reason fixed above.
+
+### Upgrade notes
+
+- Soft cleanup work, meaning compaction, retirement-timer passes and steady removal, can start up to 180 s later than before when nothing changed (#2131).
+
+## [0.8.202] - 2026-11-29
+
+### Changed
+
+- The landed and merged-PR close lanes decline a session that holds an unexpired explicit claim (`lease_held`) or has running work (`operation_active` / `operation_unknown`) before the first-look `git status` and the landing proof, instead of after them. On the busiest repository, 0.8.201's likely-landed queue spent 382 s/h judging sessions. Of that, 159 s/h went to 81 `lease_held` declines (1.65 s each) and 56 s/h to 65 `operation_active` declines, each decided by a broker-DB fact only after the Git work. The pre-check reuses the same lease query, the same `assess_for_abandonment` policy and the same running-work checks, now one function (`running_work_keep`) shared with the judgement under the claims. It can only keep a session. It decides a holder state only when no write is needed: a gone holder that is already recorded, or a live holder that has moved on whose task lease has not expired. A gone holder that is not yet recorded falls through to the full judgement, which records it and starts the stale grace. A session can now be kept as `lease_held` or `operation_*` where an earlier keep (`not_landed`, `holder_alive`, `holder_unbound`) used to label it (#2127).
+
+### Added
+
+- Counters `landed_precheck_declined_{lease_held,operation_active,operation_unknown}`; spans `landed_precheck`, `landed_memo_key_head`, `landed_memo_key_store`. The last two attribute the roughly 190 ms per likely-landed memo key, which is neither Git nor file reads (#2127). Documented in `cross-process-consumers.md`.
+
+### Build and release
+
+- Release builds start beside the "tagged commit passed Aethyme Gates" wait instead of after it, and the release script tags right after the merge. Only the jobs that publish (attach to the GitHub release, signing, the Homebrew tap) need `verify-green-main` and require its success. The builds hold a read-only token with no secrets and no `id-token`, and their artifacts stay in the workflow run. The gate wait was about 2.5 minutes of the release critical path (#2128).
+- Measured from 0.8.201: the likely-landed queue's per-outcome timing (above) and the attach job at 1,004 s after the release workflow started. OSS CI's test build started at 3–4 s instead of 23–25 s (#2125).
+
+### Upgrade notes
+
+- The pre-check's running-work call also counts under `session_close_gates`, `session_close_operations` and `session_close_merge_queue`, and can run twice per queued session (#2127).
+
 ## [0.8.201] - 2026-11-29
 
 ### Changed

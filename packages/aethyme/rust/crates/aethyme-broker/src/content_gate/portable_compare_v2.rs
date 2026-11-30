@@ -863,6 +863,18 @@ fn evidence_capabilities_with_mode(
     let gates = policy["gates"].as_array().ok_or("invalid gates")?;
     for gate in gates {
         let kind = gate["kind"].as_str().ok_or("invalid gate kind")?;
+        // Plain-text paragraph detection does not establish which paragraphs are lists.
+        // Validate this option even when no item check is available.
+        let excludes_lists =
+            if matches!(kind, "similar_sentence_lengths" | "sentence_opening_window") {
+                match gate.get("exclude_list_paragraphs") {
+                    None => false,
+                    Some(Value::Bool(value)) => *value,
+                    Some(_) => return Err("invalid list exclusion option"),
+                }
+            } else {
+                false
+            };
         for entry in entries
             .iter()
             .filter(|entry| entry.get("after").is_some_and(|v| !v.is_null()))
@@ -899,7 +911,8 @@ fn evidence_capabilities_with_mode(
                 | "sentence_length_variance"
                 | "inline_triple_candidates"
                 | "duplicate_paragraphs" => {
-                    entry["media_type"] == "text/plain" && !plain_text_paragraphs
+                    entry["media_type"] == "text/plain"
+                        && (!plain_text_paragraphs || excludes_lists)
                 }
                 "sentence_length" | "sentence_character_length" => {
                     gate["paragraphs_only"] == true
@@ -2025,6 +2038,54 @@ mod tests {
                         "{kind} {media} {status}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn list_aware_paragraph_checks_require_structure_even_with_plain_paragraphs() {
+        for kind in ["similar_sentence_lengths", "sentence_opening_window"] {
+            for exclusion in [None, Some(false), Some(true)] {
+                let mut gate = json!({"id":"rhythm","kind":kind});
+                if let Some(value) = exclusion {
+                    gate["exclude_list_paragraphs"] = json!(value);
+                }
+                let policy = json!({"gates":[gate]});
+                for media in ["text/plain", "text/markdown", "text/html"] {
+                    let change =
+                        json!({"entries":[{"entity_id":"article","media_type":media,"after":{}}]});
+                    for paragraphs in [false, true] {
+                        for status in ["passed", "failed", "not_checked"] {
+                            let check = json!({"status":status});
+                            let checks = BTreeMap::from([("gate:7:article:rhythm", &check)]);
+                            let missing =
+                                media == "text/plain" && (!paragraphs || exclusion == Some(true));
+                            assert_eq!(
+                                evidence_capabilities_with_mode(
+                                    &policy, &change, &checks, None, None, paragraphs
+                                )
+                                .is_ok(),
+                                !missing || status == "not_checked",
+                                "{kind} {exclusion:?} {media} {paragraphs} {status}"
+                            );
+                        }
+                    }
+                }
+            }
+            for invalid in [json!(null), json!(1), json!("true")] {
+                let policy = json!({"gates":[{"id":"rhythm","kind":kind,"exclude_list_paragraphs":invalid}]});
+                let change = json!({"entries":[]});
+                assert!(
+                    evidence_capabilities_with_mode(
+                        &policy,
+                        &change,
+                        &BTreeMap::new(),
+                        None,
+                        None,
+                        true
+                    )
+                    .is_err()
+                );
             }
         }
     }
