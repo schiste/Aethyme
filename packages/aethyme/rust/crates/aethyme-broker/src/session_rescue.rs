@@ -8,7 +8,7 @@
 //! because the work exists nowhere but the local checkout.
 //!
 //! A session is a candidate when the abandonment lane has already passed
-//! every other close check under both claims (no live process use, no running
+//! every other close check under the per-session operation claim (no live process use, no running
 //! operation or gate, not in the merge queue, holder gone or moved on), its
 //! work class is `unpushed`, and it has been idle for
 //! `[cleanup] rescue_unpushed_after_days` (default 3, `0` is off). Then:
@@ -22,6 +22,11 @@
 //!   A refusal keeps the session with a back-off
 //!   (`session_rescue_failed_hook_refused`) and is never retried without the
 //!   hook. Rescue refs are readable by anyone with fetch access to the remote.
+//! - **Ambiguity stays small.** The push's journal row carries a scope the
+//!   broker derives from the exact command line (`session-rescue:<ref>`,
+//!   never declarable). An `outcome_unknown` rescue does not block other
+//!   sessions' writes, only its own session's and any write naming the ref;
+//!   the next admission settles it from `ls-remote` of that ref.
 //! - **The push** sends the session HEAD to
 //!   `refs/aethyme/rescue/<session-id>` on `origin` as a coordinated Git
 //!   write, a plain create (no force). The ref already at that commit counts
@@ -40,6 +45,8 @@
 //! `session.abandoned` event and the automation note name the rescue ref,
 //! and the recovery archive is still written when the checkout is retired.
 //! Restore with `git fetch origin refs/aethyme/rescue/<id>`.
+//!
+//! Known limit: rescue refs are never deleted from the remote (a follow-up).
 
 use std::time::{Duration, Instant};
 
@@ -124,26 +131,6 @@ impl Failure {
     }
 }
 
-/// Whether the repository has an active `pre-push` hook (Git resolves
-/// `core.hooksPath`).
-fn pre_push_hook_present(root: &std::path::Path) -> bool {
-    let Ok(output) = std::process::Command::new("git")
-        .args(["rev-parse", "--git-path", "hooks/pre-push"])
-        .current_dir(root)
-        .output()
-    else {
-        return false;
-    };
-    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let path = std::path::Path::new(&path);
-    let path = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        root.join(path)
-    };
-    path.is_file()
-}
-
 /// The ref a session's head is rescued under, or `None` when `session_id`
 /// or `commit` could make an unsafe name. Only ever under [`RESCUE_REF_PREFIX`].
 fn rescue_ref_names(session_id: i64, commit: &str) -> Option<(String, String)> {
@@ -157,7 +144,8 @@ fn rescue_ref_names(session_id: i64, commit: &str) -> Option<(String, String)> {
 
 impl Broker {
     /// Decide and, for a candidate, perform the rescue of `session` before
-    /// the abandonment window closes it. Called under both claims, after the
+    /// the abandonment window closes it. Called under the per-session operation
+    /// claim (the lifecycle claim is taken later, for the close), after the
     /// work class read `unpushed` and every other check passed.
     pub(crate) fn rescue_before_close(
         &mut self,
@@ -377,14 +365,24 @@ impl Broker {
             return Err(Failure::PushFailed);
         }
         let _span = crate::phase_telemetry::span("session_rescue_push");
-        let main_root = self.main_root().to_path_buf();
+        // From the session's own checkout, so a hook that looks at the working
+        // tree judges the session's commit; its checkout missing, from the
+        // primary checkout (the objects are shared).
+        let session_checkout = std::path::PathBuf::from(&session.worktree_path);
+        let cwd = if session_checkout.is_dir() {
+            session_checkout
+        } else {
+            self.main_root().to_path_buf()
+        };
         let report = self.run_coordinated_operation_at_with_wait(
             CoordinatedCommand {
                 session_id: session.id,
                 provider: OperationProvider::Git,
                 repository: None,
                 resolved_target: Some(target.clone()),
-                scope: Some(format!("session-rescue:{reference}")),
+                // The broker derives the reserved `session-rescue:` scope
+                // from this exact command line; it cannot be declared.
+                scope: None,
                 declared_effect: Some(OperationEffect::Write),
                 destructive_confirmed: false,
                 cross_session: None,
@@ -396,7 +394,7 @@ impl Broker {
                     format!("{commit}:{reference}"),
                 ],
             },
-            &main_root,
+            &cwd,
             QueueWait::Seconds(wait_secs),
         );
         match report {
@@ -408,16 +406,31 @@ impl Broker {
                 Err(Failure::PushUnknown)
             }
             Ok(report) => {
-                // A pre-push hook that refuses (the secret scan of a
-                // repository) stops the push before the remote is asked: no
-                // retry skips it, and the session waits.
-                let remote_refused = report.stderr.contains("[remote rejected]")
-                    || report.stderr.contains("! [rejected]");
-                if !remote_refused && pre_push_hook_present(&main_root) {
+                // Read from the coordinator's own outcome, not from stderr: a
+                // pre-push hook that ended the push (Git's trace shows the
+                // hook failed) journals that no ref update was sent. Network,
+                // authentication and timeout failures never carry it.
+                let refused = report
+                    .operation
+                    .details_json
+                    .as_deref()
+                    .and_then(|details| serde_json::from_str::<serde_json::Value>(details).ok())
+                    .is_some_and(|details| {
+                        details.get("failure_class").is_none()
+                            && details["push_reconciliation"]["evidence"]["remote_write_contact"]
+                                .as_str()
+                                == Some("not_contacted")
+                    });
+                if refused {
                     Err(Failure::HookRefused)
                 } else {
                     Err(Failure::PushFailed)
                 }
+            }
+            // A hook the broker ran ahead of the push (`hooks_outside_lock`)
+            // refused it before it was journaled as a push.
+            Err(error) if error.to_string().contains("pre-push hook refused") => {
+                Err(Failure::HookRefused)
             }
             Err(_) => Err(Failure::PushFailed),
         }

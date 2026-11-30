@@ -620,6 +620,7 @@ pushes run per pass. The push runs the repository's pre-push hook (never
 `--no-verify`): a hook refusal keeps the session and backs off
 (`session_rescue_failed_hook_refused`). Rescue refs are readable by anyone with
 fetch access to the remote, so unreviewed commits become visible to them.
+Rescue refs are never deleted from the remote (a follow-up). An ambiguous rescue push settles from `ls-remote` of its ref and never blocks other sessions' writes.
 
 Checkout capacity is configured with `[worktrees] max_checkouts = <count>` in
 `.aethyme/config.toml` on the fetched default branch. A working-copy edit alone
