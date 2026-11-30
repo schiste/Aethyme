@@ -387,3 +387,40 @@ fn the_opt_out_turns_the_lane_off() {
     assert!(fixture.broker.run_ref_backlog_lane().is_none());
     assert!(fixture.tracking("gone"));
 }
+
+#[test]
+fn the_lane_removes_stale_pack_temp_files_of_the_repository_and_keeps_young_ones() {
+    let fixture = fixture();
+    let pack_dir = fixture.root.join(".git/objects/pack");
+    std::fs::create_dir_all(&pack_dir).unwrap();
+    let old = pack_dir.join("tmp_idx_old");
+    let young = pack_dir.join("tmp_idx_young");
+    for path in [&old, &young] {
+        std::fs::write(path, b"x").unwrap();
+    }
+    std::fs::File::options()
+        .write(true)
+        .open(&old)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(2 * 24 * 3600))
+        .unwrap();
+
+    let summary = fixture.broker.run_ref_backlog_lane().expect("a pass runs");
+
+    assert_eq!(summary.pack_tmp.removed, 1, "{summary:?}");
+    assert!(!old.exists());
+    assert!(
+        young.exists(),
+        "a young temp file may belong to a live pack operation"
+    );
+    // Gated: a new stale file waits for the next hour.
+    std::fs::write(&old, b"x").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&old)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(2 * 24 * 3600))
+        .unwrap();
+    assert!(fixture.broker.run_ref_backlog_lane().is_none());
+    assert!(old.exists());
+}

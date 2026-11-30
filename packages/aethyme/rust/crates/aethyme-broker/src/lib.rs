@@ -223,6 +223,7 @@ mod recommendations;
 mod reconciliation;
 mod release_compatibility;
 pub mod release_manifest;
+mod pack_temp_files;
 mod ref_backlog;
 mod remote_branch_cleanup;
 mod remote_target;

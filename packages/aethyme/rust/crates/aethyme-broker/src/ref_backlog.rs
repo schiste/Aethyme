@@ -15,6 +15,9 @@
 //! and never on an empty or failed remote listing. Every delete names the
 //! object the ref was read at, so a ref a concurrent fetch moved stays.
 //!
+//! Pack temp files: `objects/pack/tmp_*` regular files older than 24 hours
+//! ([`crate::pack_temp_files`]).
+//!
 //! Not done here: the recovery-prerequisite refs
 //! (`refs/aethyme/recovery-prerequisites/v1/`). A schema v6 archive's full
 //! verification requires those refs to be installed exactly, so releasing
@@ -32,6 +35,10 @@ use crate::bounded_output::LimitedOutput;
 
 /// Broker meta key: the earliest epoch-ms the remote-tracking rule runs again.
 const REMOTE_PRUNE_DUE_KEY: &str = "ref_backlog.remote_prune.next_due_ms";
+/// Broker meta key: the earliest epoch-ms the pack temp file rule runs again.
+const PACK_TMP_DUE_KEY: &str = "ref_backlog.pack_tmp.next_due_ms";
+/// Re-run gap of the pack temp file rule.
+const PACK_TMP_INTERVAL_MS: i64 = 3_600_000;
 /// Broker meta key: the last pass's summary ([`RefBacklogSummary`]).
 pub(crate) const SUMMARY_KEY: &str = "ref_backlog.summary";
 /// Re-run gap after a pass that failed to read local or remote refs.
@@ -55,6 +62,8 @@ const LISTING_MAX_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) struct RefBacklogSummary {
     pub(crate) at: i64,
     pub(crate) remote_tracking: RuleSummary,
+    #[serde(default)]
+    pub(crate) pack_tmp: RuleSummary,
 }
 
 /// One rule's counters for one pass.
@@ -352,7 +361,8 @@ impl crate::Broker {
                 .is_none_or(|next| next <= now)
         };
         let remote_due = due(REMOTE_PRUNE_DUE_KEY);
-        if !remote_due {
+        let pack_tmp_due = due(PACK_TMP_DUE_KEY);
+        if !remote_due && !pack_tmp_due {
             return None;
         }
         let _span = crate::phase_telemetry::span("ref_backlog_pass");
@@ -370,6 +380,16 @@ impl crate::Broker {
                     .meta_set(REMOTE_PRUNE_DUE_KEY, &now.saturating_add(gap).to_string()),
             );
         }
+        if pack_tmp_due {
+            summary.pack_tmp = self.remove_stale_pack_temp_files();
+            crate::warn_unrecorded(
+                "schedule the pack temp file rule",
+                self.store_ref().meta_set(
+                    PACK_TMP_DUE_KEY,
+                    &now.saturating_add(PACK_TMP_INTERVAL_MS).to_string(),
+                ),
+            );
+        }
         attach_summary(&summary);
         crate::warn_unrecorded(
             "record the ref-backlog summary",
@@ -382,6 +402,22 @@ impl crate::Broker {
                 }),
         );
         Some(summary)
+    }
+
+    /// The pack temp file rule on this repository's object store.
+    pub(crate) fn remove_stale_pack_temp_files(&self) -> RuleSummary {
+        let mut rule = RuleSummary::default();
+        let Ok(common) = self.repo_handle().git_common_dir() else {
+            rule.ran = true;
+            rule.skip("git_directory_unreadable");
+            return rule;
+        };
+        crate::pack_temp_files::remove_stale(
+            &common.join("objects").join("pack"),
+            std::time::SystemTime::now(),
+            crate::pack_temp_files::MIN_AGE,
+            crate::pack_temp_files::FILES_PER_PASS,
+        )
     }
 
     /// The remote-tracking rule. Returns its counters and the gap before the
@@ -492,16 +528,19 @@ impl crate::Broker {
 }
 
 fn attach_summary(summary: &RefBacklogSummary) {
-    let rule = &summary.remote_tracking;
+    let counters = |rule: &RuleSummary| {
+        serde_json::json!({
+            "examined": rule.examined,
+            "removed": rule.removed,
+            "kept_by_reason": rule.kept_by_reason,
+            "skipped": rule.skipped,
+        })
+    };
     crate::phase_telemetry::attach(
         "ref_backlog",
         serde_json::json!({
-            "remote_tracking": {
-                "examined": rule.examined,
-                "removed": rule.removed,
-                "kept_by_reason": rule.kept_by_reason,
-                "skipped": rule.skipped,
-            },
+            "remote_tracking": counters(&summary.remote_tracking),
+            "pack_tmp": counters(&summary.pack_tmp),
         }),
     );
 }
