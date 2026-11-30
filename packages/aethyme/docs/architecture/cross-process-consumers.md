@@ -1308,6 +1308,47 @@ the timer lane.
   `gc.artifact_sweep.*.coalesced_requests` now counts every open that found
   the worker running, not only those that had found work due first.
 
+## Unattended worker passes are paced when nothing is new (2026-11-30)
+
+Any broker open can admit the detached `gc __continue-artifacts` worker.
+Three lanes stay due without an outside cause: the compaction index, the
+closed-checkout retirement timer and the steady removal of landed checkouts.
+On Mockup 0.8.202 a worker ran about every 22 s (median gap, 71 of 98 `gc`
+rows), 57 of the 71 worker runs ran none of the cache, capacity, session
+retirement or sync lanes (the compaction lane ran in 65), and 68 spawned the
+retirement lane process. Faster passes had become more passes (about 72 to 143 `gc`
+rows an hour) instead of less work.
+
+An admission that only those soft lanes asked for now starts a worker when
+something new can have created work, or after a window: 30 s after a pass
+that acted, 180 s after one that changed nothing. Explicit requests (cache
+backlog, requested checkout cleanup, session retirement, capacity pressure, a
+queued measurement, the main-checkout sync timer, a pressure recovery request)
+and foreground commands (`gc apply`, `cleanup`, `finish`, an interactive `gc
+sweep`) are never paced, and neither is the trash catch-up lane. Pacing only
+withholds the spawn: the due state stays durable.
+
+State, in broker meta: `gc.unattended_pass.last` (end time, whether the pass
+acted, and a fingerprint of cleanup authority and witness revisions, the work
+signal and the default branch tip, all read at the pass's end so its own
+changes are absorbed) and `gc.unattended_pass.work_signal_ms` (bumped when a
+session closes or a checkout enters the trash). A pass acted when it removed
+or moved something, deferred a deletion, or changed the fingerprint.
+
+- **Phase counters (introduced), admitting command's row.**
+  `gc_pass_pacing_skipped_idle_window` and `gc_pass_pacing_skipped_acted_window`
+  (spawn withheld); `gc_pass_pacing_ran_new_work`, `_ran_window_elapsed`,
+  `_ran_no_prior_pass`, `_ran_clock_went_back` (soft admission allowed, with
+  the reason); `gc_pass_pacing_bypassed_hard_trigger` (an explicit request was
+  due). Span `worker_admission_pacing`.
+- **Trigger source, worker's row.** The launcher passes the due lanes in
+  `AETHYME_GC_PASS_TRIGGER`; the worker counts each as
+  `gc_pass_trigger_<name>`: `compact`, `retirement_timer`, `steady_removal`,
+  `cache_backlog`, `checkout_cleanup`, `session_retirement`,
+  `capacity_pressure`, `measurement`, `main_checkout_sync`,
+  `recovery_request`, or `gc_pass_trigger_unknown` (launched by an older
+  binary).
+
 ## Worktree watch streams and changed-path reuse counts (2026-11-19)
 
 A lease scan asks Git which files each session changed unless the host

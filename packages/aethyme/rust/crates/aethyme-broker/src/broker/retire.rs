@@ -5545,6 +5545,14 @@ pub(crate) fn trash_verification_slot_in(
 
 /// [`Broker::request_checkout_retirement_run`] over a store handle.
 fn request_checkout_retirement_run_in(store: &crate::BrokerStore) {
+    // New work for the paced background pass (see `gc::pass_pacing`).
+    crate::warn_unrecorded(
+        "record the unattended pass work signal",
+        store.meta_set(
+            crate::gc::pass_pacing::WORK_SIGNAL_KEY,
+            &crate::clock::epoch_ms().to_string(),
+        ),
+    );
     crate::warn_unrecorded(
         "request a checkout retirement run",
         store.meta_set(
