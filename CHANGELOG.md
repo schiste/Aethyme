@@ -4,6 +4,21 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.204] - 2026-11-30
+
+### Changed
+
+- The detached gc worker runs one cache pass per retry window when the pass's lap is exhausted, meaning its loop ran out of pages without completing, instead of up to three passes that make no progress. On the busiest repository the lap never completes: 14 interrupted paths, all from one cleaned session's leftover checkout, keep every lap partial, so each pass wraps and re-walks every session. Worker runs with cache passes averaged 57 s of system CPU, against 4 s without. A new request still clears the retry. Deletion, resume and proof logic are unchanged, and the leftover paths still go through the original proofs and the paced deleter (#2134).
+
+### Added
+
+- Spans and counters for the detached worker's cache pass, which had none. On 0.8.203 its heaviest row took 222 s, with 107 s of system CPU and only about 70 s covered by spans (#2133). Documented in `cross-process-consumers.md`.
+
+### Build and release
+
+- No CI change in this release. The per-release CI-improvement rule is waived for the cleanup-focused work.
+- Measured from 0.8.203 on the busiest repository, per wall-clock hour against 0.8.202: heavy gc passes 57 → 33, with the median gap 19 s → 61 s; landed memo key head 38 s → 0 s; child CPU 697 s → 606 s; Git children 9,014 → 8,428. gc self-CPU stayed flat at about 729 s, caused by the repeated cache passes fixed above.
+
 ## [0.8.203] - 2026-11-30
 
 ### Changed
