@@ -1594,6 +1594,43 @@ mod lane_tests {
         );
     }
 
+    /// The worktree listing gives the memo key the HEAD the checkout's files
+    /// and Git give, for a branch, a detached checkout and the main checkout.
+    #[test]
+    fn a_head_from_the_worktree_listing_equals_the_files_and_git() {
+        let (_owner, _storage, mut broker) = fixture("");
+        let (_, worktree) = session(&mut broker, "head from listing", false);
+        let (_, other) = session(&mut broker, "head from listing detached", false);
+        git(&other, &["checkout", "-q", "--detach"]);
+        let repo = broker.repo_handle();
+        let tips = repo.local_branch_tips().unwrap();
+        let listing =
+            crate::auto_cleanup::ListedHead::from_inventory(repo.worktree_inventory().unwrap());
+        for checkout in [&worktree, &other] {
+            let from_listing =
+                crate::auto_cleanup::head_from_worktree_listing(checkout, &listing, Some(&tips))
+                    .expect("listed");
+            let from_files =
+                crate::auto_cleanup::head_from_checkout_files(checkout, &tips).unwrap();
+            let from_git = crate::git::GitRepo::discover(checkout)
+                .unwrap()
+                .head_commit()
+                .unwrap();
+            assert_eq!(from_listing, from_files, "{checkout:?}");
+            assert_eq!(from_listing, from_git, "{checkout:?}");
+        }
+        // A commit moves the branch tip: the listing, read with fresh tips,
+        // still agrees.
+        git(&worktree, &["commit", "-q", "--allow-empty", "-m", "move"]);
+        let tips = repo.local_branch_tips().unwrap();
+        let listing =
+            crate::auto_cleanup::ListedHead::from_inventory(repo.worktree_inventory().unwrap());
+        assert_eq!(
+            crate::auto_cleanup::head_from_worktree_listing(&worktree, &listing, Some(&tips)),
+            crate::auto_cleanup::head_from_checkout_files(&worktree, &tips)
+        );
+    }
+
     /// One merged, landed, clean session quiet for three hours, closed or
     /// kept by a direct call with `table` as its process observation.
     fn merged_candidate(broker: &mut crate::Broker, label: &str) -> (crate::Session, PathBuf) {
