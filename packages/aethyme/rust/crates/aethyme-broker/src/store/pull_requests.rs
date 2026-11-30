@@ -2382,6 +2382,40 @@ impl BrokerStore {
             .map_err(BrokerError::from)
     }
 
+    /// When the same holder process (`pid` and recorded start time) was first
+    /// bound to a different session after `after_event_id` and `after_ts`:
+    /// the moment it moved on from `session_id`. `None` when it has not.
+    /// Same filter as [`Self::newer_holder_binding_elsewhere`]. Event log only.
+    pub(crate) fn first_holder_binding_elsewhere_ts(
+        &self,
+        session_id: i64,
+        after_event_id: i64,
+        after_ts: i64,
+        pid: i64,
+        started: &str,
+    ) -> Result<Option<i64>, BrokerError> {
+        self.conn
+            .query_row(
+                "SELECT ts FROM events
+                 WHERE kind = ?1 AND id > ?2 AND ts > ?3
+                   AND session_id IS NOT NULL AND session_id <> ?4
+                   AND json_extract(payload_json, '$.pid') = ?5
+                   AND json_extract(payload_json, '$.started') = ?6
+                 ORDER BY id ASC LIMIT 1",
+                params![
+                    crate::events::SESSION_HOLDER_BOUND,
+                    after_event_id,
+                    after_ts,
+                    session_id,
+                    pid,
+                    started
+                ],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(BrokerError::from)
+    }
+
     /// Latest `session.holder_gone` event for one session.
     pub fn latest_session_holder_gone_event(
         &self,
