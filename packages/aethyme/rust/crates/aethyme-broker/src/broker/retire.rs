@@ -5034,6 +5034,16 @@ impl Broker {
                 std::time::Duration::ZERO,
             );
         }
+        // The lane is its own process: its unlinks are not in the worker's
+        // pacer summary. Tell the paced pass that trash work is going on.
+        if crate::gc::pass_pacing::trash_lane_left_activity(
+            unlinks as usize,
+            sum(|lap| lap.entries_removed as u64) as usize,
+            laps.last()
+                .is_some_and(|lap| lap.end == TrashCatchupEnd::Cap),
+        ) {
+            record_unattended_work_signal_in(self.store_ref());
+        }
         crate::phase_telemetry::attach(
             "checkout_trash_catchup",
             serde_json::json!({
@@ -5543,9 +5553,8 @@ pub(crate) fn trash_verification_slot_in(
     }
 }
 
-/// [`Broker::request_checkout_retirement_run`] over a store handle.
-fn request_checkout_retirement_run_in(store: &crate::BrokerStore) {
-    // New work for the paced background pass (see `gc::pass_pacing`).
+/// New work for the paced background pass (see `gc::pass_pacing`).
+fn record_unattended_work_signal_in(store: &crate::BrokerStore) {
     crate::warn_unrecorded(
         "record the unattended pass work signal",
         store.meta_set(
@@ -5553,6 +5562,11 @@ fn request_checkout_retirement_run_in(store: &crate::BrokerStore) {
             &crate::clock::epoch_ms().to_string(),
         ),
     );
+}
+
+/// [`Broker::request_checkout_retirement_run`] over a store handle.
+fn request_checkout_retirement_run_in(store: &crate::BrokerStore) {
+    record_unattended_work_signal_in(store);
     crate::warn_unrecorded(
         "request a checkout retirement run",
         store.meta_set(

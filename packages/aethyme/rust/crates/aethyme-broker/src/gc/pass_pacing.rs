@@ -120,6 +120,35 @@ pub(super) fn is_hard_trigger(trigger: &str) -> bool {
     !matches!(trigger, "compact" | "steady_removal" | "retirement_timer")
 }
 
+/// Whether a pass acted: it removed or moved something, deferred a deletion,
+/// changed what can create work while it ran, or left requests behind.
+pub(super) fn pass_acted(
+    start: Option<&Fingerprint>,
+    end: &Fingerprint,
+    pacing: Option<&super::UnattendedPacingSummary>,
+    requests_held: bool,
+) -> bool {
+    start != Some(end)
+        || requests_held
+        || pacing.is_some_and(|summary| {
+            summary.entries_removed > 0
+                || summary.host_slot_acquisitions > 0
+                || summary.host_slot_busy > 0
+                || summary.pressure_yields > 0
+        })
+}
+
+/// Whether the trash catch-up lane, which runs in its own process and so is
+/// invisible to the worker's pacer summary, did or left work: it removed
+/// something, or stopped on its cap with the trash still behind.
+pub(crate) fn trash_lane_left_activity(
+    unlinks: usize,
+    entries_removed: usize,
+    capped: bool,
+) -> bool {
+    unlinks > 0 || entries_removed > 0 || capped
+}
+
 pub(super) fn read_last_pass(store: &BrokerStore) -> Option<LastPass> {
     store
         .meta_get(LAST_PASS_KEY)
@@ -255,6 +284,65 @@ mod tests {
         for soft in ["compact", "steady_removal", "retirement_timer"] {
             assert!(!is_hard_trigger(soft), "{soft}");
         }
+    }
+
+    fn summary_with(
+        change: impl FnOnce(&mut crate::gc::UnattendedPacingSummary),
+    ) -> crate::gc::UnattendedPacingSummary {
+        let mut summary = crate::gc::UnattendedPacingSummary::default();
+        change(&mut summary);
+        summary
+    }
+
+    #[test]
+    fn a_pass_acted_when_it_removed_deferred_changed_or_left_work() {
+        let start = fingerprint(5);
+        let quiet = summary_with(|_| {});
+        // A do-nothing pass did not act.
+        assert!(!pass_acted(
+            Some(&start),
+            &fingerprint(5),
+            Some(&quiet),
+            false
+        ));
+        assert!(!pass_acted(Some(&start), &fingerprint(5), None, false));
+        // Removals, a taken slot, a deferred deletion, a pressure yield.
+        for summary in [
+            summary_with(|s| s.entries_removed = 1),
+            summary_with(|s| s.host_slot_acquisitions = 1),
+            summary_with(|s| s.host_slot_busy = 1),
+            summary_with(|s| s.pressure_yields = 1),
+        ] {
+            assert!(pass_acted(
+                Some(&start),
+                &fingerprint(5),
+                Some(&summary),
+                false
+            ));
+        }
+        // A fingerprint change, or an unknown start.
+        assert!(pass_acted(
+            Some(&start),
+            &fingerprint(6),
+            Some(&quiet),
+            false
+        ));
+        assert!(pass_acted(None, &fingerprint(5), Some(&quiet), false));
+        // Requests still held.
+        assert!(pass_acted(
+            Some(&start),
+            &fingerprint(5),
+            Some(&quiet),
+            true
+        ));
+    }
+
+    #[test]
+    fn the_trash_lane_counts_removals_and_a_capped_backlog() {
+        assert!(!trash_lane_left_activity(0, 0, false));
+        assert!(trash_lane_left_activity(10, 0, false));
+        assert!(trash_lane_left_activity(0, 1, false));
+        assert!(trash_lane_left_activity(0, 0, true));
     }
 
     #[test]

@@ -2799,9 +2799,11 @@ fn recovery_archive_disposition(
     })
 }
 
-/// Names of what made the admission due, for pacing and the worker's row.
-#[allow(clippy::too_many_arguments)]
-fn admission_triggers(
+/// Every flag the admission guard reads. The guard and the trigger names
+/// both come from [`Self::triggers`], and destructuring there is exhaustive,
+/// so a flag added here without a trigger name does not compile.
+#[derive(Debug, Clone, Copy, Default)]
+struct AdmissionDue {
     pressure_request: bool,
     artifact_due: bool,
     checkout_cleanup_due: bool,
@@ -2811,28 +2813,44 @@ fn admission_triggers(
     measurement_due: bool,
     checkout_retirement_due: bool,
     main_checkout_sync_due: bool,
-) -> Vec<&'static str> {
-    [
-        (pressure_request, "recovery_request"),
-        (artifact_due, "cache_backlog"),
-        (checkout_cleanup_due, "checkout_cleanup"),
-        (session_retirement_due, "session_retirement"),
-        (compact_due, "compact"),
-        (
-            removal_trigger == Some(CheckoutRemovalTrigger::Pressure),
-            "capacity_pressure",
-        ),
-        (
-            removal_trigger == Some(CheckoutRemovalTrigger::Steady),
-            "steady_removal",
-        ),
-        (measurement_due, "measurement"),
-        (checkout_retirement_due, "retirement_timer"),
-        (main_checkout_sync_due, "main_checkout_sync"),
-    ]
-    .into_iter()
-    .filter_map(|(due, name)| due.then_some(name))
-    .collect()
+}
+
+impl AdmissionDue {
+    /// Names of what made the admission due, for pacing and the worker's row.
+    fn triggers(self) -> Vec<&'static str> {
+        let Self {
+            pressure_request,
+            artifact_due,
+            checkout_cleanup_due,
+            session_retirement_due,
+            compact_due,
+            removal_trigger,
+            measurement_due,
+            checkout_retirement_due,
+            main_checkout_sync_due,
+        } = self;
+        [
+            (pressure_request, "recovery_request"),
+            (artifact_due, "cache_backlog"),
+            (checkout_cleanup_due, "checkout_cleanup"),
+            (session_retirement_due, "session_retirement"),
+            (compact_due, "compact"),
+            (
+                removal_trigger == Some(CheckoutRemovalTrigger::Pressure),
+                "capacity_pressure",
+            ),
+            (
+                removal_trigger == Some(CheckoutRemovalTrigger::Steady),
+                "steady_removal",
+            ),
+            (measurement_due, "measurement"),
+            (checkout_retirement_due, "retirement_timer"),
+            (main_checkout_sync_due, "main_checkout_sync"),
+        ]
+        .into_iter()
+        .filter_map(|(due, name)| due.then_some(name))
+        .collect()
+    }
 }
 
 fn now_ms() -> i64 {
@@ -9635,19 +9653,10 @@ impl Broker {
             let namespace = self.artifact_sweep_namespace()?.to_string();
             artifact_due &= !worker_retry_pending(self.store(), &namespace, now)?;
         }
-        if !(artifact_due
-            || checkout_cleanup_due
-            || session_retirement_due
-            || compact_due
-            || capacity_removal_due
-            || measurement_due
-            || checkout_retirement_due
-            || main_checkout_sync_due)
-        {
-            return Ok(());
-        }
-        let triggers = admission_triggers(
-            pressure_request,
+        // A pressure request alone never admits a worker: it only marks the
+        // trigger list below.
+        let due = AdmissionDue {
+            pressure_request: false,
             artifact_due,
             checkout_cleanup_due,
             session_retirement_due,
@@ -9656,7 +9665,15 @@ impl Broker {
             measurement_due,
             checkout_retirement_due,
             main_checkout_sync_due,
-        );
+        };
+        if due.triggers().is_empty() {
+            return Ok(());
+        }
+        let triggers = AdmissionDue {
+            pressure_request,
+            ..due
+        }
+        .triggers();
         drop(due_checks);
         if self.unattended_pass_paced(&triggers) {
             return Ok(());
@@ -9828,6 +9845,10 @@ impl Broker {
         // closed lap sharing its throttled 180 s window.
         self.start_checkout_retirement_lane();
         let result = self.run_artifact_sweep_recovery_worker_lanes();
+        // Recorded before the lock goes back (a worker admitted at once finds
+        // it) and before the measurement walk, which can last minutes and
+        // would otherwise move the recorded end time past its own work.
+        self.record_unattended_pass_end(pass_start_fingerprint);
         release_worker_lock();
         if !lane_started {
             // Entries the lanes moved into the trash during this run.
@@ -9838,7 +9859,6 @@ impl Broker {
         // shows why a run removed nothing; after the measurement, so its
         // pacer pauses are in the summary and the run's metric row.
         self.persist_unattended_pacing_summary();
-        self.record_unattended_pass_end(pass_start_fingerprint);
         result
     }
 
@@ -9861,21 +9881,31 @@ impl Broker {
         }
     }
 
-    /// Record how this pass ended, for the next admission's pacing. A pass
-    /// acted when it removed or moved something, deferred a deletion or
-    /// changed what can create work while it ran.
-    fn record_unattended_pass_end(&self, start: Option<pass_pacing::Fingerprint>) {
+    /// Whether requests the worker could not finish are still held: they
+    /// stay durable across a deadline deferral or an overrun. Compaction is
+    /// left out: it is due without an outside cause and would pin the pass as
+    /// acting forever.
+    fn explicit_requests_held(&mut self) -> bool {
+        let artifact = self.artifact_sweep_backlog_pending().unwrap_or(false)
+            && crate::AutoCleanupPolicy::artifact_sweep_allowed(self.main_root());
+        artifact
+            || self
+                .auto_checkout_cleanup_recovery_requested()
+                .unwrap_or(false)
+            || self
+                .session_retirement_recovery_requested()
+                .unwrap_or(false)
+    }
+
+    /// Record how this pass ended, for the next admission's pacing (see
+    /// [`pass_pacing::pass_acted`]).
+    fn record_unattended_pass_end(&mut self, start: Option<pass_pacing::Fingerprint>) {
         let Some(end) = self.pass_pacing_fingerprint() else {
             return;
         };
         let pacing = unattended_pacing::current_summary(now_ms());
-        let acted = start.as_ref() != Some(&end)
-            || pacing.is_some_and(|summary| {
-                summary.entries_removed > 0
-                    || summary.host_slot_acquisitions > 0
-                    || summary.host_slot_busy > 0
-                    || summary.pressure_yields > 0
-            });
+        let held = self.explicit_requests_held();
+        let acted = pass_pacing::pass_acted(start.as_ref(), &end, pacing.as_ref(), held);
         pass_pacing::write_last_pass(
             self.store_ref(),
             &pass_pacing::LastPass {
@@ -9889,7 +9919,8 @@ impl Broker {
     /// Whether pacing skips this admission: only soft lanes asked for it, the
     /// last pass ended recently, and nothing new can have created work.
     fn unattended_pass_paced(&self, triggers: &[&'static str]) -> bool {
-        if triggers.iter().copied().any(pass_pacing::is_hard_trigger) {
+        // An empty list means a due lane without a trigger name: not paced.
+        if triggers.is_empty() || triggers.iter().copied().any(pass_pacing::is_hard_trigger) {
             crate::phase_telemetry::add("gc_pass_pacing_bypassed_hard_trigger", Duration::ZERO);
             return false;
         }
@@ -16460,6 +16491,68 @@ mod tests {
             Some(&1),
             "{counters:?}"
         );
+    }
+
+    #[test]
+    fn an_empty_trigger_list_is_never_paced() {
+        let root = tempfile::tempdir().unwrap();
+        let (_storage, broker) = pacing_fixture_broker(root.path());
+        idle_last_pass(&broker, now_ms());
+        assert!(!broker.unattended_pass_paced(&[]));
+        assert!(broker.unattended_pass_paced(&["compact"]));
+    }
+
+    #[test]
+    fn every_admission_due_flag_has_a_trigger_name() {
+        let none = AdmissionDue::default();
+        assert!(none.triggers().is_empty());
+        let single = [
+            AdmissionDue {
+                pressure_request: true,
+                ..none
+            },
+            AdmissionDue {
+                artifact_due: true,
+                ..none
+            },
+            AdmissionDue {
+                checkout_cleanup_due: true,
+                ..none
+            },
+            AdmissionDue {
+                session_retirement_due: true,
+                ..none
+            },
+            AdmissionDue {
+                compact_due: true,
+                ..none
+            },
+            AdmissionDue {
+                removal_trigger: Some(CheckoutRemovalTrigger::Pressure),
+                ..none
+            },
+            AdmissionDue {
+                removal_trigger: Some(CheckoutRemovalTrigger::Steady),
+                ..none
+            },
+            AdmissionDue {
+                measurement_due: true,
+                ..none
+            },
+            AdmissionDue {
+                checkout_retirement_due: true,
+                ..none
+            },
+            AdmissionDue {
+                main_checkout_sync_due: true,
+                ..none
+            },
+        ];
+        for due in single {
+            let triggers = due.triggers();
+            assert_eq!(triggers.len(), 1, "{due:?}");
+            assert!(pass_pacing::trigger_counter(triggers[0]).is_some());
+        }
     }
 
     #[test]
