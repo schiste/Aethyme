@@ -26,6 +26,7 @@ mod background_priority;
 #[cfg(test)]
 mod journal_drift_tests;
 pub(crate) mod metrics_trim;
+pub(crate) mod pass_pacing;
 mod resume_backoff;
 mod tree_removal;
 pub(crate) mod unattended_pacing;
@@ -2796,6 +2797,60 @@ fn recovery_archive_disposition(
             ),
         )
     })
+}
+
+/// Every flag the admission guard reads. The guard and the trigger names
+/// both come from [`Self::triggers`], and destructuring there is exhaustive,
+/// so a flag added here without a trigger name does not compile.
+#[derive(Debug, Clone, Copy, Default)]
+struct AdmissionDue {
+    pressure_request: bool,
+    artifact_due: bool,
+    checkout_cleanup_due: bool,
+    session_retirement_due: bool,
+    compact_due: bool,
+    removal_trigger: Option<CheckoutRemovalTrigger>,
+    measurement_due: bool,
+    checkout_retirement_due: bool,
+    main_checkout_sync_due: bool,
+}
+
+impl AdmissionDue {
+    /// Names of what made the admission due, for pacing and the worker's row.
+    fn triggers(self) -> Vec<&'static str> {
+        let Self {
+            pressure_request,
+            artifact_due,
+            checkout_cleanup_due,
+            session_retirement_due,
+            compact_due,
+            removal_trigger,
+            measurement_due,
+            checkout_retirement_due,
+            main_checkout_sync_due,
+        } = self;
+        [
+            (pressure_request, "recovery_request"),
+            (artifact_due, "cache_backlog"),
+            (checkout_cleanup_due, "checkout_cleanup"),
+            (session_retirement_due, "session_retirement"),
+            (compact_due, "compact"),
+            (
+                removal_trigger == Some(CheckoutRemovalTrigger::Pressure),
+                "capacity_pressure",
+            ),
+            (
+                removal_trigger == Some(CheckoutRemovalTrigger::Steady),
+                "steady_removal",
+            ),
+            (measurement_due, "measurement"),
+            (checkout_retirement_due, "retirement_timer"),
+            (main_checkout_sync_due, "main_checkout_sync"),
+        ]
+        .into_iter()
+        .filter_map(|(due, name)| due.then_some(name))
+        .collect()
+    }
 }
 
 fn now_ms() -> i64 {
@@ -9537,6 +9592,17 @@ impl Broker {
             let _span = crate::phase_telemetry::span("worker_admission_compact_backfill");
             self.reconcile_compact_checkout_backfill()?;
         }
+        self.admit_artifact_sweep_worker(&root, pressure_request)
+    }
+
+    /// The admission checks and launch after the process-level suppression
+    /// checks: separate so tests reach the due checks and the pacing.
+    fn admit_artifact_sweep_worker(
+        &mut self,
+        root: &Path,
+        pressure_request: bool,
+    ) -> Result<(), BrokerOpError> {
+        let root = root.to_path_buf();
         // A live worker makes the due checks moot: nothing below may start a
         // second one, and a request that is due stays durable for the open
         // after the worker exits. Most opens on a busy repository found the
@@ -9587,18 +9653,31 @@ impl Broker {
             let namespace = self.artifact_sweep_namespace()?.to_string();
             artifact_due &= !worker_retry_pending(self.store(), &namespace, now)?;
         }
-        if !(artifact_due
-            || checkout_cleanup_due
-            || session_retirement_due
-            || compact_due
-            || capacity_removal_due
-            || measurement_due
-            || checkout_retirement_due
-            || main_checkout_sync_due)
-        {
+        // A pressure request alone never admits a worker: it only marks the
+        // trigger list below.
+        let due = AdmissionDue {
+            pressure_request: false,
+            artifact_due,
+            checkout_cleanup_due,
+            session_retirement_due,
+            compact_due,
+            removal_trigger,
+            measurement_due,
+            checkout_retirement_due,
+            main_checkout_sync_due,
+        };
+        if due.triggers().is_empty() {
             return Ok(());
         }
+        let triggers = AdmissionDue {
+            pressure_request,
+            ..due
+        }
+        .triggers();
         drop(due_checks);
+        if self.unattended_pass_paced(&triggers) {
+            return Ok(());
+        }
         let _launch = crate::phase_telemetry::span("worker_admission_launch");
         let Some((router, _engine)) = artifact_worker_binaries() else {
             if steady_removal_due {
@@ -9690,6 +9769,7 @@ impl Broker {
                 return Ok(());
             }
         };
+        command.env(pass_pacing::TRIGGER_ENV, triggers.join(","));
         configure_artifact_worker_process_group(&mut command);
         // Under the process-wide spawn lock: the worker lives for minutes and
         // must not inherit a pipe another thread is spawning a child with.
@@ -9751,6 +9831,8 @@ impl Broker {
         // For `broker status`: which `[cleanup]` source this run resolved.
         crate::cleanup_config::record_active(self.store_ref(), self.main_root());
         let worker_started = Instant::now();
+        self.record_unattended_pass_triggers();
+        let pass_start_fingerprint = self.pass_pacing_fingerprint();
         // The trash catch-up lane starts with the worker, as a process of
         // its own: the volume is usually idle early in a run, which is when
         // deletion is fast, and the other lanes take minutes. A separate
@@ -9763,6 +9845,10 @@ impl Broker {
         // closed lap sharing its throttled 180 s window.
         self.start_checkout_retirement_lane();
         let result = self.run_artifact_sweep_recovery_worker_lanes();
+        // Recorded before the lock goes back (a worker admitted at once finds
+        // it) and before the measurement walk, which can last minutes and
+        // would otherwise move the recorded end time past its own work.
+        self.record_unattended_pass_end(pass_start_fingerprint);
         release_worker_lock();
         if !lane_started {
             // Entries the lanes moved into the trash during this run.
@@ -9774,6 +9860,78 @@ impl Broker {
         // pacer pauses are in the summary and the run's metric row.
         self.persist_unattended_pacing_summary();
         result
+    }
+
+    fn pass_pacing_fingerprint(&self) -> Option<pass_pacing::Fingerprint> {
+        pass_pacing::read_fingerprint(self.store_ref(), self.remote_tracking_default_tip())
+    }
+
+    /// Count why this worker was admitted, from the launcher's trigger list.
+    fn record_unattended_pass_triggers(&self) {
+        let names = std::env::var(pass_pacing::TRIGGER_ENV).unwrap_or_default();
+        let mut counted = false;
+        for name in names.split(',') {
+            if let Some(counter) = pass_pacing::trigger_counter(name) {
+                crate::phase_telemetry::add(counter, Duration::ZERO);
+                counted = true;
+            }
+        }
+        if !counted {
+            crate::phase_telemetry::add("gc_pass_trigger_unknown", Duration::ZERO);
+        }
+    }
+
+    /// Whether requests the worker could not finish are still held: they
+    /// stay durable across a deadline deferral or an overrun. Compaction is
+    /// left out: it is due without an outside cause and would pin the pass as
+    /// acting forever.
+    fn explicit_requests_held(&mut self) -> bool {
+        let artifact = self.artifact_sweep_backlog_pending().unwrap_or(false)
+            && crate::AutoCleanupPolicy::artifact_sweep_allowed(self.main_root());
+        artifact
+            || self
+                .auto_checkout_cleanup_recovery_requested()
+                .unwrap_or(false)
+            || self
+                .session_retirement_recovery_requested()
+                .unwrap_or(false)
+    }
+
+    /// Record how this pass ended, for the next admission's pacing (see
+    /// [`pass_pacing::pass_acted`]).
+    fn record_unattended_pass_end(&mut self, start: Option<pass_pacing::Fingerprint>) {
+        let Some(end) = self.pass_pacing_fingerprint() else {
+            return;
+        };
+        let pacing = unattended_pacing::current_summary(now_ms());
+        let held = self.explicit_requests_held();
+        let acted = pass_pacing::pass_acted(start.as_ref(), &end, pacing.as_ref(), held);
+        pass_pacing::write_last_pass(
+            self.store_ref(),
+            &pass_pacing::LastPass {
+                ended_ms: now_ms(),
+                acted,
+                fingerprint: end,
+            },
+        );
+    }
+
+    /// Whether pacing skips this admission: only soft lanes asked for it, the
+    /// last pass ended recently, and nothing new can have created work.
+    fn unattended_pass_paced(&self, triggers: &[&'static str]) -> bool {
+        // An empty list means a due lane without a trigger name: not paced.
+        if triggers.is_empty() || triggers.iter().copied().any(pass_pacing::is_hard_trigger) {
+            crate::phase_telemetry::add("gc_pass_pacing_bypassed_hard_trigger", Duration::ZERO);
+            return false;
+        }
+        let _span = crate::phase_telemetry::span("worker_admission_pacing");
+        let last = pass_pacing::read_last_pass(self.store_ref());
+        let Some(current) = self.pass_pacing_fingerprint() else {
+            return false;
+        };
+        let verdict = pass_pacing::decide(last.as_ref(), now_ms(), &current);
+        crate::phase_telemetry::add(verdict.counter(), Duration::ZERO);
+        matches!(verdict, pass_pacing::Verdict::Skip(_))
     }
 
     /// Whether this detached worker should start the trash catch-up lane:
@@ -16255,6 +16413,173 @@ mod tests {
         }
         assert_eq!(broker.take_coalesced_artifact_worker_requests().unwrap(), 3);
         assert_eq!(broker.take_coalesced_artifact_worker_requests().unwrap(), 0);
+    }
+
+    fn idle_last_pass(broker: &Broker, ended_ms: i64) {
+        let fingerprint = broker.pass_pacing_fingerprint().expect("fingerprint");
+        pass_pacing::write_last_pass(
+            broker.store_ref(),
+            &pass_pacing::LastPass {
+                ended_ms,
+                acted: false,
+                fingerprint,
+            },
+        );
+    }
+
+    fn admission_counters(
+        broker: &mut Broker,
+        root: &Path,
+    ) -> std::collections::BTreeMap<String, u64> {
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let installed = crate::phase_telemetry::install(recorder.clone());
+        broker.admit_artifact_sweep_worker(root, false).unwrap();
+        drop(installed);
+        recorder
+            .totals()
+            .1
+            .iter()
+            .map(|(name, count)| (name.to_string(), *count))
+            .collect()
+    }
+
+    #[test]
+    fn an_idle_unattended_pass_inside_the_window_is_skipped() {
+        let root = tempfile::tempdir().unwrap();
+        let (_storage, mut broker) = pacing_fixture_broker(root.path());
+        // The first admission claims the one-shot main-checkout sync slot,
+        // which is a hard trigger; the next one has only soft lanes due.
+        admission_counters(&mut broker, root.path());
+        idle_last_pass(&broker, now_ms());
+        let counters = admission_counters(&mut broker, root.path());
+        assert_eq!(
+            counters.get("gc_pass_pacing_skipped_idle_window"),
+            Some(&1),
+            "{counters:?}"
+        );
+        assert!(!counters.contains_key("gc_pass_pacing_ran_new_work"));
+        assert!(!counters.contains_key("worker_admission_launch"));
+    }
+
+    #[test]
+    fn new_work_since_the_last_pass_is_admitted_immediately() {
+        let root = tempfile::tempdir().unwrap();
+        let (_storage, mut broker) = pacing_fixture_broker(root.path());
+        admission_counters(&mut broker, root.path());
+        idle_last_pass(&broker, now_ms());
+        // A closed session or a trashed checkout asks for a retirement run.
+        std::thread::sleep(Duration::from_millis(2));
+        broker.request_checkout_retirement_run();
+        let counters = admission_counters(&mut broker, root.path());
+        assert_eq!(
+            counters.get("gc_pass_pacing_ran_new_work"),
+            Some(&1),
+            "{counters:?}"
+        );
+        assert!(!counters.contains_key("gc_pass_pacing_skipped_idle_window"));
+    }
+
+    #[test]
+    fn an_idle_pass_older_than_the_window_is_admitted() {
+        let root = tempfile::tempdir().unwrap();
+        let (_storage, mut broker) = pacing_fixture_broker(root.path());
+        admission_counters(&mut broker, root.path());
+        idle_last_pass(&broker, now_ms() - pass_pacing::IDLE_WINDOW_MS - 1);
+        let counters = admission_counters(&mut broker, root.path());
+        assert_eq!(
+            counters.get("gc_pass_pacing_ran_window_elapsed"),
+            Some(&1),
+            "{counters:?}"
+        );
+    }
+
+    #[test]
+    fn an_empty_trigger_list_is_never_paced() {
+        let root = tempfile::tempdir().unwrap();
+        let (_storage, broker) = pacing_fixture_broker(root.path());
+        idle_last_pass(&broker, now_ms());
+        assert!(!broker.unattended_pass_paced(&[]));
+        assert!(broker.unattended_pass_paced(&["compact"]));
+    }
+
+    #[test]
+    fn every_admission_due_flag_has_a_trigger_name() {
+        let none = AdmissionDue::default();
+        assert!(none.triggers().is_empty());
+        let single = [
+            AdmissionDue {
+                pressure_request: true,
+                ..none
+            },
+            AdmissionDue {
+                artifact_due: true,
+                ..none
+            },
+            AdmissionDue {
+                checkout_cleanup_due: true,
+                ..none
+            },
+            AdmissionDue {
+                session_retirement_due: true,
+                ..none
+            },
+            AdmissionDue {
+                compact_due: true,
+                ..none
+            },
+            AdmissionDue {
+                removal_trigger: Some(CheckoutRemovalTrigger::Pressure),
+                ..none
+            },
+            AdmissionDue {
+                removal_trigger: Some(CheckoutRemovalTrigger::Steady),
+                ..none
+            },
+            AdmissionDue {
+                measurement_due: true,
+                ..none
+            },
+            AdmissionDue {
+                checkout_retirement_due: true,
+                ..none
+            },
+            AdmissionDue {
+                main_checkout_sync_due: true,
+                ..none
+            },
+        ];
+        for due in single {
+            let triggers = due.triggers();
+            assert_eq!(triggers.len(), 1, "{due:?}");
+            assert!(pass_pacing::trigger_counter(triggers[0]).is_some());
+        }
+    }
+
+    #[test]
+    fn an_explicit_request_is_never_paced() {
+        let root = tempfile::tempdir().unwrap();
+        let (_storage, mut broker) = pacing_fixture_broker(root.path());
+        admission_counters(&mut broker, root.path());
+        idle_last_pass(&broker, now_ms());
+        // A pressure recovery request (the explicit lane) bypasses pacing.
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let installed = crate::phase_telemetry::install(recorder.clone());
+        broker
+            .admit_artifact_sweep_worker(root.path(), true)
+            .unwrap();
+        drop(installed);
+        let totals = recorder.totals().1;
+        assert_eq!(totals.get("gc_pass_pacing_bypassed_hard_trigger"), Some(&1));
+        assert!(!totals.contains_key("gc_pass_pacing_skipped_idle_window"));
+        assert!(!pass_pacing::is_hard_trigger("compact"));
+        assert!(
+            broker.unattended_pass_paced(&["retirement_timer"]),
+            "soft lanes alone are paced"
+        );
+        assert!(
+            !broker.unattended_pass_paced(&["retirement_timer", "checkout_cleanup"]),
+            "an explicit cleanup request is not"
+        );
     }
 
     /// A worker whose singleton another worker keeps through the handoff
