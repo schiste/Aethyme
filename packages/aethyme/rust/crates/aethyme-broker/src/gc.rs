@@ -10217,6 +10217,9 @@ impl Broker {
         // Local branches of cleaned sessions whose work is merged: one
         // bounded slice per run.
         self.run_merged_branch_lane();
+        // Git litter that slows every ref listing: remote-tracking refs of
+        // branches deleted on the remote. Gated per rule, bounded per pass.
+        self.run_ref_backlog_lane();
         // Gate logs older than 24 h that no gate result row names: once an hour.
         self.run_gate_log_retention_lane();
         // Aged gate result rows of closed sessions and their logs: once an hour.

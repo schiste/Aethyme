@@ -889,6 +889,9 @@ pub(crate) fn venv_markers_record(markers: &[String]) -> Vec<String> {
     names
 }
 
+/// `[cleanup]` key: turn off the ref-backlog lane (`ref_backlog.rs`).
+pub(crate) const PRUNE_STALE_GIT_LITTER_KEY: &str = "prune_stale_git_litter";
+
 /// Every key `[cleanup]` may hold, whichever reader consumes it: the one
 /// list both [`AutoCleanupPolicy`]'s parser (which refuses any other key)
 /// and `certify`'s known-key table use.
@@ -904,6 +907,7 @@ pub(crate) const CLEANUP_CONFIG_KEYS: &[&str] = &[
     VENV_MARKERS_CONFIG_KEY,
     IDLE_STRIP_CONFIG_KEY,
     "delete_merged_session_branches",
+    PRUNE_STALE_GIT_LITTER_KEY,
     crate::stale_session_policy::LANDED_KEY,
     crate::stale_session_policy::PUSHED_KEY,
     crate::stale_session_policy::UNPUSHED_KEY,
@@ -1027,6 +1031,12 @@ impl AutoCleanupPolicy {
                     // Read by the merged-branch lane; validated here.
                     value.as_bool().ok_or_else(|| {
                         "[cleanup] delete_merged_session_branches must be true or false".to_string()
+                    })?;
+                }
+                PRUNE_STALE_GIT_LITTER_KEY => {
+                    // Read by the ref-backlog lane; validated here.
+                    value.as_bool().ok_or_else(|| {
+                        format!("[cleanup] {PRUNE_STALE_GIT_LITTER_KEY} must be true or false")
                     })?;
                 }
                 ABANDONED_OPERATION_CONFIG_KEY => {
@@ -20880,6 +20890,7 @@ recovery_archive_bound_gib = 20
 venv_markers = []
 idle_strip_after_hours = 4
 delete_merged_session_branches = true
+prune_stale_git_litter = true
 stale_landed_close_after_hours = 4
 stale_pushed_close_after_hours = 24
 stale_unpushed_close_after_hours = 24

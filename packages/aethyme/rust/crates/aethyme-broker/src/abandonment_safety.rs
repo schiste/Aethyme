@@ -152,7 +152,7 @@ pub(crate) enum SafetyCheck {
 
 #[cfg(test)]
 thread_local! {
-    static NEUTERED: std::cell::Cell<Option<SafetyCheck>> = const { std::cell::Cell::new(None) };
+    static NEUTERED: std::cell::RefCell<Vec<SafetyCheck>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]
@@ -170,12 +170,18 @@ pub(crate) fn fail_next_looks_for_test(looks: u32) {
 /// Skip `check` on this thread until `None` (tests only).
 #[cfg(test)]
 pub(crate) fn neuter_for_test(check: Option<SafetyCheck>) {
-    NEUTERED.with(|neutered| neutered.set(check));
+    NEUTERED.with(|neutered| *neutered.borrow_mut() = check.into_iter().collect());
+}
+
+/// Skip every check in `checks` on this thread until cleared (tests only).
+#[cfg(test)]
+pub(crate) fn neuter_all_for_test(checks: &[SafetyCheck]) {
+    NEUTERED.with(|neutered| *neutered.borrow_mut() = checks.to_vec());
 }
 
 #[cfg(test)]
 fn neutered(check: SafetyCheck) -> bool {
-    NEUTERED.with(|neutered| neutered.get() == Some(check))
+    NEUTERED.with(|neutered| neutered.borrow().contains(&check))
 }
 
 #[cfg(not(test))]
