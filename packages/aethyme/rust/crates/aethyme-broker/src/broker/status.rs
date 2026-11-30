@@ -2697,6 +2697,8 @@ impl Broker {
         let live_sessions = self.store.live_sessions()?;
         let mut missing_worktrees = Vec::new();
         let mut missing_worktrees_cut = false;
+        // A parked session's checkout is absent on purpose.
+        let parked = self.parked_checkouts();
         for session in &live_sessions {
             if std::time::Instant::now() >= deadline {
                 missing_worktrees_cut = true;
@@ -2705,7 +2707,8 @@ impl Broker {
             if matches!(
                 session.status,
                 SessionStatus::Active | SessionStatus::Idle | SessionStatus::Stale
-            ) && !Path::new(&session.worktree_path).exists()
+            ) && !parked.contains_key(&session.id)
+                && !Path::new(&session.worktree_path).exists()
             {
                 missing_worktrees.push(session.id);
             }

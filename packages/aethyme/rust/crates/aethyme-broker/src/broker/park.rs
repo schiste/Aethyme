@@ -1,0 +1,1514 @@
+//! Park the checkout of a stale open session whose work is on the remote.
+//!
+//! A stale session is often kept on purpose (an unmerged pull request, work
+//! someone may resume), yet its checkout is reconstructible from the pushed
+//! branch. On the busiest repository 613 registered worktrees against 37
+//! active or idle sessions made every `git worktree list`, `status` and
+//! `for-each-ref` call, and every gc pass, pay for the 416 stale ones.
+//!
+//! Parking frees the worktree and keeps the session open. It is one step of
+//! the retirement run ([`Broker::park_stale_checkouts`], after the idle
+//! strip), under the same pacing, lifecycle claim and trash path as a
+//! closed checkout's retirement: the checkout is moved into the pool's
+//! private trash by `remove_checkout_through_trash` and the host deleter
+//! unlinks it later; nothing is deleted inline. The session branch ref is
+//! kept.
+//!
+//! A checkout is parked only when all of these hold (judged by
+//! [`Broker::park_verdict`], cheapest first; each refusal has its own
+//! counter, `checkout_park_refused_<reason>`):
+//!
+//! - the session is open and spawned, recorded stale, and its holder was seen
+//!   gone for longer than the stale grace (`not_stale`);
+//! - no running or unknown coordinated operation or gate, no start holding
+//!   the folder, no other open session using the path;
+//! - no process has its working directory or an open file in the checkout,
+//!   by a complete open-file observation (`process_using_checkout`);
+//! - the checkout's HEAD, the session branch and the branch as the remote
+//!   holds it now (`ls-remote`, never the tracking ref) are the same commit
+//!   (`head_unpushed`, `head_diverged`);
+//! - nothing is staged, unstaged or untracked, no stash was made on the
+//!   branch, no merge, rebase, cherry-pick, revert or bisect is in progress
+//!   (the abandonment rule, [`Broker::abandonment_safety_check`]);
+//! - every ignored path is catalogued regenerable output (the closed
+//!   checkout's proof 3, `unclean_reason`: `[cleanup] regenerable` and the
+//!   dependency, venv and build directories the strip pass treats as
+//!   disposable), otherwise `ignored_not_regenerable`.
+//!
+//! The parked state is recorded in the broker meta table (no schema change:
+//! JSON session id to branch, HEAD and path) before the move and rolled back
+//! if the checkout did not move. Restore is
+//! [`Broker::restore_parked_checkout`]: under the lifecycle claim it checks
+//! the branch out again at the recorded path (from the local branch, else
+//! the remote-tracking branch, else the recorded commit), verifies the HEAD,
+//! flags the preparation stale (regenerable directories are not kept) and
+//! clears the record. The session commands that need a checkout restore on
+//! their own ([`command_restores_parked_checkout`]); `start --reuse` goes
+//! through `recreate_retired_checkout`. A parked session judged landed or
+//! abandoned closes without a checkout: the retirement lap records it cleaned
+//! from its trash tombstone, and the parked record is dropped as soon as the
+//! session is no longer open.
+
+use super::*;
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+/// Meta key: parked sessions (JSON: session id to [`ParkedCheckout`]).
+pub(crate) const CHECKOUT_PARKED_KEY: &str = "checkout_park.parked";
+/// Meta key: sessions refused for a reason that lasts (JSON: session id to
+/// `[last_activity_at, refused_at_ms]`); not examined again for
+/// [`PARK_REFUSAL_BACKOFF_MS`] unless their activity moves, so the same
+/// refused sessions cannot take every pass.
+const CHECKOUT_PARK_REFUSED_KEY: &str = "checkout_park.refused";
+/// Parks per pass, at most.
+pub(crate) const PARKS_PER_PASS: usize = 10;
+/// Sessions examined per pass, at most (each may ask the remote once).
+const EXAMINED_PER_PASS: usize = 40;
+/// How long a lasting refusal keeps a session from being examined again.
+const PARK_REFUSAL_BACKOFF_MS: i64 = 2 * 3_600_000;
+/// Remembered records at most; the lowest ids go first.
+const PARK_MEMO_MAX: usize = 16_384;
+/// The longest one checkout may take to judge and move.
+const PARK_CHECKOUT_BUDGET: Duration = Duration::from_secs(20);
+/// The fingerprint of the note left for a parked session.
+pub(crate) const PARK_NOTE_FINGERPRINT: &str = "checkout-parked";
+
+/// What was recorded when a checkout was parked.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ParkedCheckout {
+    pub branch: String,
+    /// The commit the checkout, the branch and the remote branch shared.
+    pub head: String,
+    /// The checkout's path, where a restore recreates it.
+    pub path: String,
+    pub parked_at_ms: i64,
+}
+
+/// What one park pass did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ParkReport {
+    pub examined: usize,
+    pub parked: usize,
+    /// Sessions skipped: a lasting refusal still backing off.
+    pub skipped_backoff: usize,
+    /// Refusals by reason code.
+    pub refused: BTreeMap<&'static str, usize>,
+    /// Candidates were left for the next pass (cap or deadline).
+    pub more_remaining: bool,
+}
+
+/// Why a session's checkout is not parked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParkRefusal {
+    NotStale,
+    HolderUnknown,
+    CheckoutMissing,
+    NotOwned,
+    OperationRunning,
+    OperationUnknown,
+    GateRunning,
+    GatesUnknown,
+    StartReserved,
+    OpenSession,
+    ProcessUsingCheckout,
+    ProcessUseUnknown,
+    InProgress,
+    Stash,
+    Dirty,
+    Untracked,
+    HeadUnpushed,
+    HeadDiverged,
+    IgnoredNotRegenerable,
+    NotExamined,
+    LifecycleBusy,
+    Changed,
+    CheckoutBusy,
+    TrashRefused,
+}
+
+impl ParkRefusal {
+    /// The reason code, as shown in reports.
+    pub(crate) const fn code(self) -> &'static str {
+        match self {
+            Self::NotStale => "not_stale",
+            Self::HolderUnknown => "holder_unknown",
+            Self::CheckoutMissing => "checkout_missing",
+            Self::NotOwned => "not_owned",
+            Self::OperationRunning => "operation_running",
+            Self::OperationUnknown => "operation_unknown",
+            Self::GateRunning => "gate_running",
+            Self::GatesUnknown => "gates_unknown",
+            Self::StartReserved => "start_reserved",
+            Self::OpenSession => "open_session",
+            Self::ProcessUsingCheckout => "process_using_checkout",
+            Self::ProcessUseUnknown => "process_use_unknown",
+            Self::InProgress => "in_progress",
+            Self::Stash => "stash",
+            Self::Dirty => "dirty",
+            Self::Untracked => "untracked",
+            Self::HeadUnpushed => "head_unpushed",
+            Self::HeadDiverged => "head_diverged",
+            Self::IgnoredNotRegenerable => "ignored_not_regenerable",
+            Self::NotExamined => "not_examined",
+            Self::LifecycleBusy => "lifecycle_busy",
+            Self::Changed => "changed",
+            Self::CheckoutBusy => "checkout_busy",
+            Self::TrashRefused => "trash_refused",
+        }
+    }
+
+    /// The counter one refusal for this reason adds.
+    pub(crate) const fn counter(self) -> &'static str {
+        match self {
+            Self::NotStale => "checkout_park_refused_not_stale",
+            Self::HolderUnknown => "checkout_park_refused_holder_unknown",
+            Self::CheckoutMissing => "checkout_park_refused_checkout_missing",
+            Self::NotOwned => "checkout_park_refused_not_owned",
+            Self::OperationRunning => "checkout_park_refused_operation_running",
+            Self::OperationUnknown => "checkout_park_refused_operation_unknown",
+            Self::GateRunning => "checkout_park_refused_gate_running",
+            Self::GatesUnknown => "checkout_park_refused_gates_unknown",
+            Self::StartReserved => "checkout_park_refused_start_reserved",
+            Self::OpenSession => "checkout_park_refused_open_session",
+            Self::ProcessUsingCheckout => "checkout_park_refused_process_using_checkout",
+            Self::ProcessUseUnknown => "checkout_park_refused_process_use_unknown",
+            Self::InProgress => "checkout_park_refused_in_progress",
+            Self::Stash => "checkout_park_refused_stash",
+            Self::Dirty => "checkout_park_refused_dirty",
+            Self::Untracked => "checkout_park_refused_untracked",
+            Self::HeadUnpushed => "checkout_park_refused_head_unpushed",
+            Self::HeadDiverged => "checkout_park_refused_head_diverged",
+            Self::IgnoredNotRegenerable => "checkout_park_refused_ignored_not_regenerable",
+            Self::NotExamined => "checkout_park_refused_not_examined",
+            Self::LifecycleBusy => "checkout_park_refused_lifecycle_busy",
+            Self::Changed => "checkout_park_refused_changed",
+            Self::CheckoutBusy => "checkout_park_refused_checkout_busy",
+            Self::TrashRefused => "checkout_park_refused_trash_refused",
+        }
+    }
+
+    /// A refusal that outlasts a pass and is not asked again for
+    /// [`PARK_REFUSAL_BACKOFF_MS`] unless the session's activity moves;
+    /// every other refusal is judged again at the next pass.
+    const fn lasting(self) -> bool {
+        matches!(
+            self,
+            Self::NotOwned
+                | Self::CheckoutMissing
+                | Self::InProgress
+                | Self::Stash
+                | Self::Dirty
+                | Self::Untracked
+                | Self::HeadUnpushed
+                | Self::HeadDiverged
+                | Self::IgnoredNotRegenerable
+        )
+    }
+}
+
+/// One check of the rule that a test can skip (the abandonment rule's own
+/// checks are neutered through `abandonment_safety::SafetyCheck`).
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParkCheck {
+    Stale,
+    Operation,
+    ProcessUse,
+    Pushed,
+    Ignored,
+}
+
+#[cfg(test)]
+thread_local! {
+    static NEUTERED: std::cell::RefCell<Vec<ParkCheck>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Skip every check in `checks` on this thread until cleared (tests only).
+#[cfg(test)]
+pub(crate) fn neuter_for_test(checks: &[ParkCheck]) {
+    NEUTERED.with(|neutered| *neutered.borrow_mut() = checks.to_vec());
+}
+
+#[cfg(test)]
+fn neutered(check: ParkCheck) -> bool {
+    NEUTERED.with(|neutered| neutered.borrow().contains(&check))
+}
+
+#[cfg(not(test))]
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+enum ParkCheck {
+    Stale,
+    Operation,
+    ProcessUse,
+    Pushed,
+    Ignored,
+}
+
+#[cfg(not(test))]
+const fn neutered(_check: ParkCheck) -> bool {
+    false
+}
+
+/// What a judgement proved: the commit all three tips share.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParkPlan {
+    pub head: String,
+    pub worktree: PathBuf,
+}
+
+/// A restored checkout, for the command's output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParkRestore {
+    pub path: PathBuf,
+    pub head: String,
+    /// What the checkout was recreated from.
+    pub source: &'static str,
+    /// The command that rebuilds the dependencies a restore never brings
+    /// back, when the repository declares a preparation.
+    pub next_action: Option<String>,
+}
+
+impl ParkRestore {
+    /// The lines printed after a restore.
+    pub(crate) fn lines(&self, session_id: i64) -> Vec<String> {
+        let mut lines = vec![format!(
+            "Restored the parked checkout of session {session_id} at {} from {} (HEAD {}).",
+            self.path.display(),
+            self.source,
+            self.head
+        )];
+        if let Some(next) = &self.next_action {
+            lines.push(format!(
+                "Dependencies are not restored; prepare the session again before building or testing: {next}"
+            ));
+        }
+        lines
+    }
+}
+
+/// Commands that need the session's checkout: for an open parked session
+/// they recreate it first. `status` does so only for an explicit session.
+pub(crate) fn command_restores_parked_checkout(subcommand: &str, explicit_session: bool) -> bool {
+    match subcommand {
+        "status" => explicit_session,
+        "push" | "submit" | "finish" | "exec" | "prepare" | "advance" | "sync" | "commit"
+        | "git" | "gh" | "gates" => true,
+        _ => false,
+    }
+}
+
+/// The parked record of `session_id`, read from `store` (a snapshot is
+/// enough).
+pub(crate) fn parked_checkout_in(
+    store: &crate::BrokerStore,
+    session_id: i64,
+) -> Option<ParkedCheckout> {
+    store
+        .meta_get(CHECKOUT_PARKED_KEY)
+        .ok()
+        .flatten()
+        .and_then(|value| serde_json::from_str::<BTreeMap<i64, ParkedCheckout>>(&value).ok())
+        .and_then(|mut parked| parked.remove(&session_id))
+}
+
+/// The remote tip of the session branch next to the local tips.
+enum PushedProof {
+    Pushed,
+    Unpushed,
+    Diverged,
+}
+
+impl Broker {
+    /// The parked record of `session_id`, if its checkout is parked.
+    pub(crate) fn parked_checkout(&self, session_id: i64) -> Option<ParkedCheckout> {
+        parked_checkout_in(self.store_ref(), session_id)
+    }
+
+    /// Every parked session.
+    pub(crate) fn parked_checkouts(&self) -> BTreeMap<i64, ParkedCheckout> {
+        self.meta_json(CHECKOUT_PARKED_KEY)
+    }
+
+    /// Park the checkouts of stale open sessions whose work is on the remote,
+    /// oldest activity first, at most `cap` parks and [`EXAMINED_PER_PASS`]
+    /// examinations, until `deadline`, with the evidence of `run` (one
+    /// open-file observation for the whole pass). See the module
+    /// documentation for the rules.
+    pub(crate) fn park_stale_checkouts(
+        &mut self,
+        run: &mut super::retire::RetireRun,
+        deadline: Instant,
+        cap: usize,
+    ) -> ParkReport {
+        let _span = crate::phase_telemetry::span("checkout_park_pass");
+        let mut report = ParkReport::default();
+        let deadline = deadline.min(run.deadline());
+        let now_ms = crate::clock::epoch_ms();
+        let live = match self.store_ref().live_sessions() {
+            Ok(sessions) => sessions,
+            Err(error) => {
+                crate::warn_unrecorded::<(), _>("list sessions to park", Err(error));
+                return report;
+            }
+        };
+        // A record of a session that is no longer open is dropped: a parked
+        // session judged landed or abandoned closes without a checkout.
+        let mut parked = self.parked_checkouts();
+        if !parked.is_empty() {
+            let open: std::collections::BTreeSet<i64> = live
+                .iter()
+                .filter(|session| session.cleanup_state == crate::SessionCleanupState::Open)
+                .map(|session| session.id)
+                .collect();
+            let gone: Vec<i64> = parked
+                .keys()
+                .filter(|id| !open.contains(id))
+                .copied()
+                .collect();
+            if !gone.is_empty() {
+                crate::warn_unrecorded(
+                    "drop parked records of sessions no longer open",
+                    self.update_meta_json(
+                        CHECKOUT_PARKED_KEY,
+                        |stored: &mut BTreeMap<i64, ParkedCheckout>| {
+                            for id in &gone {
+                                stored.remove(id);
+                            }
+                        },
+                    ),
+                );
+                for id in gone {
+                    parked.remove(&id);
+                    crate::phase_telemetry::add("checkout_park_record_dropped", Duration::ZERO);
+                }
+            }
+        }
+        let mut candidates: Vec<Session> = live
+            .into_iter()
+            .filter(|session| {
+                session.cleanup_state == crate::SessionCleanupState::Open
+                    && session.origin == crate::SessionOrigin::Spawned
+                    && session.status == crate::SessionStatus::Stale
+                    && !parked.contains_key(&session.id)
+            })
+            .collect();
+        if candidates.is_empty() {
+            crate::phase_telemetry::add("checkout_park_nothing_to_examine", Duration::ZERO);
+            return report;
+        }
+        candidates.sort_by_key(|session| (session.last_activity_at, session.id));
+        let refused_before: BTreeMap<i64, (i64, i64)> = self.meta_json(CHECKOUT_PARK_REFUSED_KEY);
+        let mut newly_refused: BTreeMap<i64, (i64, i64)> = BTreeMap::new();
+        let mut cleared: Vec<i64> = Vec::new();
+        let mut table: Option<Option<crate::session_holder::ProcessTable>> = None;
+        for session in &candidates {
+            if refused_before
+                .get(&session.id)
+                .is_some_and(|(activity, at)| {
+                    *activity == session.last_activity_at
+                        && now_ms.saturating_sub(*at) < PARK_REFUSAL_BACKOFF_MS
+                })
+            {
+                report.skipped_backoff += 1;
+                crate::phase_telemetry::add("checkout_park_skipped_backoff", Duration::ZERO);
+                continue;
+            }
+            if report.parked >= cap
+                || report.examined >= EXAMINED_PER_PASS
+                || Instant::now() >= deadline
+            {
+                report.more_remaining = true;
+                break;
+            }
+            report.examined += 1;
+            crate::phase_telemetry::add("checkout_park_examined", Duration::ZERO);
+            let checkout_deadline = deadline.min(Instant::now() + PARK_CHECKOUT_BUDGET);
+            match self.park_checkout(session, run, &mut table, checkout_deadline, now_ms) {
+                Ok(()) => {
+                    report.parked += 1;
+                    cleared.push(session.id);
+                    crate::phase_telemetry::add("checkout_park_parked", Duration::ZERO);
+                }
+                Err(refusal) => {
+                    *report.refused.entry(refusal.code()).or_default() += 1;
+                    crate::phase_telemetry::add(refusal.counter(), Duration::ZERO);
+                    if refusal.lasting() {
+                        newly_refused.insert(session.id, (session.last_activity_at, now_ms));
+                    } else {
+                        cleared.push(session.id);
+                    }
+                    if refusal == ParkRefusal::ProcessUseUnknown {
+                        report.more_remaining = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !newly_refused.is_empty() || !cleared.is_empty() {
+            crate::warn_unrecorded(
+                "remember sessions the park pass refused",
+                self.update_meta_json(
+                    CHECKOUT_PARK_REFUSED_KEY,
+                    |stored: &mut BTreeMap<i64, (i64, i64)>| {
+                        for id in &cleared {
+                            stored.remove(id);
+                        }
+                        stored.extend(newly_refused.iter().map(|(id, seen)| (*id, *seen)));
+                        stored.retain(|_, (_, at)| {
+                            now_ms.saturating_sub(*at) < 8 * PARK_REFUSAL_BACKOFF_MS
+                        });
+                        while stored.len() > PARK_MEMO_MAX {
+                            stored.pop_first();
+                        }
+                    },
+                ),
+            );
+        }
+        crate::phase_telemetry::attach(
+            "checkout_park",
+            serde_json::json!({
+                "candidates": candidates.len(),
+                "examined": report.examined,
+                "parked": report.parked,
+                "skipped_backoff": report.skipped_backoff,
+                "refused": report.refused,
+                "more_remaining": report.more_remaining,
+            }),
+        );
+        report
+    }
+
+    /// Judge, then park, one session's checkout.
+    fn park_checkout(
+        &mut self,
+        session: &Session,
+        run: &mut super::retire::RetireRun,
+        table: &mut Option<Option<crate::session_holder::ProcessTable>>,
+        deadline: Instant,
+        now_ms: i64,
+    ) -> Result<(), ParkRefusal> {
+        let _git_deadline = crate::git::limit_git_until(deadline);
+        let plan = self.park_verdict(session, run, table, deadline, now_ms)?;
+        self.park_under_claim(session, &plan, run, deadline)
+    }
+
+    /// Whether `session`'s checkout may be parked now, without changing
+    /// anything: the proofs of the module documentation, cheapest first.
+    pub(crate) fn park_verdict(
+        &self,
+        session: &Session,
+        run: &mut super::retire::RetireRun,
+        table: &mut Option<Option<crate::session_holder::ProcessTable>>,
+        deadline: Instant,
+        now_ms: i64,
+    ) -> Result<ParkPlan, ParkRefusal> {
+        let _span = crate::phase_telemetry::span("checkout_park_verdict");
+        // Recorded stale, holder gone past the stale grace.
+        if !neutered(ParkCheck::Stale) {
+            if session.status != crate::SessionStatus::Stale {
+                return Err(ParkRefusal::NotStale);
+            }
+            let table = table.get_or_insert_with(crate::session_holder::ProcessTable::snapshot);
+            let Some(table) = table.as_ref() else {
+                return Err(ParkRefusal::HolderUnknown);
+            };
+            let (observation, pid) =
+                crate::lease_liveness::observe_holder(self.store_ref(), session.id, Some(table), now_ms)
+                    .map_err(|_| ParkRefusal::HolderUnknown)?;
+            let (liveness, evidence) = crate::lease_liveness::classify(
+                false,
+                &observation,
+                pid,
+                session.last_activity_at,
+                now_ms,
+                crate::lease_liveness::LeaseLivenessPolicy::load(self.main_root()),
+            );
+            if liveness != crate::lease_liveness::LeaseLiveness::Stale || evidence.holds {
+                return Err(ParkRefusal::NotStale);
+            }
+        }
+        let worktree = PathBuf::from(&session.worktree_path);
+        match std::fs::symlink_metadata(&worktree) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+            _ => return Err(ParkRefusal::CheckoutMissing),
+        }
+        if self.trash_pool_for(session, &worktree).is_none() {
+            return Err(ParkRefusal::NotOwned);
+        }
+        if !neutered(ParkCheck::Operation) {
+            match self.session_operations_unresolved_since_boot(session.id) {
+                Ok(false) => {}
+                Ok(true) => return Err(ParkRefusal::OperationRunning),
+                Err(_) => return Err(ParkRefusal::OperationUnknown),
+            }
+        }
+        match crate::gates::checked_running_session_gates_until(
+            self.main_root(),
+            session.id,
+            || Instant::now() >= deadline,
+            256,
+        ) {
+            Some(gates) if gates.is_empty() => {}
+            Some(_) => return Err(ParkRefusal::GateRunning),
+            None => return Err(ParkRefusal::GatesUnknown),
+        }
+        if crate::start_reservation::path_is_reserved(self.main_root(), &worktree) {
+            return Err(ParkRefusal::StartReserved);
+        }
+        if run.open_session_keep(session.id, &worktree).is_some() {
+            return Err(ParkRefusal::OpenSession);
+        }
+        if !neutered(ParkCheck::ProcessUse) {
+            let snapshot = run
+                .process_use()
+                .map_err(|_| ParkRefusal::ProcessUseUnknown)?;
+            if crate::reclaim::open_file_snapshot_blocker_for_worktree(&snapshot, &worktree)
+                .is_some()
+            {
+                return Err(ParkRefusal::ProcessUsingCheckout);
+            }
+        }
+        let checkout = crate::git::GitRepo::discover(&worktree).map_err(|_| ParkRefusal::NotExamined)?;
+        let head = checkout.head_commit().map_err(|_| ParkRefusal::NotExamined)?;
+        if !neutered(ParkCheck::Pushed) {
+            match self.pushed_proof(session, &head)? {
+                PushedProof::Pushed => {}
+                PushedProof::Unpushed => return Err(ParkRefusal::HeadUnpushed),
+                PushedProof::Diverged => return Err(ParkRefusal::HeadDiverged),
+            }
+        }
+        // In progress, stash, staged, unstaged and untracked: the
+        // abandonment rule, which also holds the tips against the remote.
+        self.abandonment_safety_check(session).map_err(|reason| {
+            use crate::abandonment_safety::UnsafeReason;
+            match reason {
+                UnsafeReason::InProgress => ParkRefusal::InProgress,
+                UnsafeReason::Stash => ParkRefusal::Stash,
+                UnsafeReason::Staged | UnsafeReason::Unstaged => ParkRefusal::Dirty,
+                UnsafeReason::Untracked => ParkRefusal::Untracked,
+                UnsafeReason::HeadNotContained | UnsafeReason::BranchNotContained => {
+                    ParkRefusal::HeadUnpushed
+                }
+                UnsafeReason::Unreadable | UnsafeReason::NotExamined => ParkRefusal::NotExamined,
+            }
+        })?;
+        self.ignored_content_proof(&worktree)?;
+        Ok(ParkPlan { head, worktree })
+    }
+
+    /// The checkout's HEAD, the session branch and the branch as the remote
+    /// holds it now are one commit.
+    fn pushed_proof(&self, session: &Session, head: &str) -> Result<PushedProof, ParkRefusal> {
+        let repo = self.repo_handle();
+        let branch_tip = repo.resolve_ref(&format!("refs/heads/{}", session.branch));
+        if branch_tip.as_deref() != Some(head) {
+            return Ok(PushedProof::Unpushed);
+        }
+        let destination = format!("refs/heads/{}", session.branch);
+        let remote_tip = {
+            let _span = crate::phase_telemetry::span("checkout_park_remote");
+            repo.remote_ref_oids("origin", std::slice::from_ref(&destination))
+                .map_err(|_| ParkRefusal::NotExamined)?
+                .remove(&destination)
+                .flatten()
+        };
+        Ok(match remote_tip {
+            None => PushedProof::Unpushed,
+            Some(remote) if remote == head => PushedProof::Pushed,
+            // The local branch is ahead of the remote: not pushed.
+            Some(remote) if matches!(repo.is_ancestor_checked(&remote, head), Ok(true)) => {
+                PushedProof::Unpushed
+            }
+            Some(_) => PushedProof::Diverged,
+        })
+    }
+
+    /// Every ignored path is catalogued regenerable output (the ignored half
+    /// of a closed checkout's proof 3).
+    fn ignored_content_proof(&self, worktree: &Path) -> Result<(), ParkRefusal> {
+        if neutered(ParkCheck::Ignored) {
+            return Ok(());
+        }
+        let policy = crate::auto_cleanup::AutoCleanupPolicy::load(self.main_root())
+            .map_err(|_| ParkRefusal::NotExamined)?;
+        match crate::auto_cleanup::ignored_content_reason(worktree, &policy) {
+            Ok(None) => Ok(()),
+            Ok(Some(_)) => Err(ParkRefusal::IgnoredNotRegenerable),
+            Err(_) => Err(ParkRefusal::NotExamined),
+        }
+    }
+
+    /// The closed checkout's whole proof 3 once more, under the claim:
+    /// nothing was written since the judgement.
+    fn unchanged_since_judgement(&self, session: &Session, worktree: &Path) -> Result<(), ParkRefusal> {
+        let policy = crate::auto_cleanup::AutoCleanupPolicy::load(self.main_root())
+            .map_err(|_| ParkRefusal::NotExamined)?;
+        match crate::auto_cleanup::unclean_reason(
+            worktree,
+            Some(session.branch.as_str()),
+            self.main_root(),
+            &policy,
+        ) {
+            Ok(None) => Ok(()),
+            Ok(Some(_)) => Err(ParkRefusal::Changed),
+            Err(_) => Err(ParkRefusal::NotExamined),
+        }
+    }
+
+    /// Under the lifecycle claim: re-check what may have changed since the
+    /// judgement, record the parked state, then move the checkout into the
+    /// trash. The record is rolled back if the checkout did not move.
+    fn park_under_claim(
+        &mut self,
+        session: &Session,
+        plan: &ParkPlan,
+        run: &mut super::retire::RetireRun,
+        deadline: Instant,
+    ) -> Result<(), ParkRefusal> {
+        let worktree = &plan.worktree;
+        let _claim = match self.try_claim_worktree_lifecycle("retire") {
+            Ok(Some(claim)) => claim,
+            Ok(None) | Err(_) => return Err(ParkRefusal::LifecycleBusy),
+        };
+        match self.store_ref().session(session.id) {
+            Ok(current)
+                if current.cleanup_state == crate::SessionCleanupState::Open
+                    && current.worktree_path == session.worktree_path
+                    && current.last_activity_at == session.last_activity_at => {}
+            _ => return Err(ParkRefusal::Changed),
+        }
+        if crate::start_reservation::path_is_reserved(self.main_root(), worktree) {
+            return Err(ParkRefusal::StartReserved);
+        }
+        // `submit prepare` holds this lock shared while it writes; busy means
+        // a preparation (or a guarded command) is running in the checkout.
+        let _checkout_lock =
+            match crate::file_lock::artifact_use::try_artifact_use_reclaimer_past_exited_producers(
+                self.main_root(),
+                worktree,
+            ) {
+                Ok((crate::file_lock::artifact_use::ArtifactUseReclaimTry::Acquired(lock), _)) => {
+                    lock
+                }
+                Ok((crate::file_lock::artifact_use::ArtifactUseReclaimTry::Blocked(_), _))
+                | Err(_) => return Err(ParkRefusal::CheckoutBusy),
+            };
+        if !neutered(ParkCheck::ProcessUse)
+            && run
+                .process_use_age()
+                .is_none_or(|age| age > super::strip_idle::PROCESS_USE_FRESH_FOR)
+        {
+            let fresh = crate::session_holder::retirement_run_process_use_snapshot(
+                deadline.saturating_duration_since(Instant::now()),
+            );
+            match fresh {
+                crate::reclaim::OpenFileSnapshot::Complete(_) => {
+                    if crate::reclaim::open_file_snapshot_blocker_for_worktree(&fresh, worktree)
+                        .is_some()
+                    {
+                        return Err(ParkRefusal::ProcessUsingCheckout);
+                    }
+                }
+                crate::reclaim::OpenFileSnapshot::Incomplete { .. } => {
+                    return Err(ParkRefusal::ProcessUseUnknown);
+                }
+            }
+        }
+        // The same commit still, and still nothing but regenerable output.
+        let head_now = crate::git::GitRepo::discover(worktree)
+            .ok()
+            .and_then(|checkout| checkout.head_commit().ok());
+        if head_now.as_deref() != Some(plan.head.as_str()) {
+            return Err(ParkRefusal::Changed);
+        }
+        self.unchanged_since_judgement(session, worktree)?;
+        let record = ParkedCheckout {
+            branch: session.branch.clone(),
+            head: plan.head.clone(),
+            path: session.worktree_path.clone(),
+            parked_at_ms: crate::clock::epoch_ms(),
+        };
+        let id = session.id;
+        crate::warn_unrecorded(
+            "record the parked checkout",
+            self.update_meta_json(
+                CHECKOUT_PARKED_KEY,
+                |stored: &mut BTreeMap<i64, ParkedCheckout>| {
+                    stored.insert(id, record.clone());
+                    while stored.len() > PARK_MEMO_MAX {
+                        stored.pop_first();
+                    }
+                },
+            ),
+        );
+        if self.parked_checkout(id).as_ref() != Some(&record) {
+            // Without its record a parked checkout could not be restored.
+            return Err(ParkRefusal::NotExamined);
+        }
+        let current = self
+            .store_ref()
+            .session(id)
+            .map_err(|_| ParkRefusal::Changed)?;
+        let moved = {
+            let _span = crate::phase_telemetry::span("checkout_park_move");
+            self.remove_checkout_through_trash(&current, worktree, true)
+        };
+        // Decided by where the checkout is, not by the move's result: a
+        // rename that happened but whose registration cleanup failed has
+        // parked it all the same.
+        if worktree.exists() {
+            if let Err(error) = &moved {
+                crate::phase_telemetry::attach(
+                    "checkout_park_move_failed",
+                    serde_json::json!(bounded_cause(&error.to_string())),
+                );
+            }
+            self.forget_parked(id);
+            return Err(ParkRefusal::TrashRefused);
+        }
+        let note = format!(
+            "The checkout of session {id} was parked: its work is on the remote branch {} at {}, \
+             and the folder was freed. Any `aethyme broker status --session {id}` (or push, submit, \
+             exec, prepare, finish) recreates it at {}.",
+            session.branch, plan.head, session.worktree_path
+        );
+        if let Err(error) = self.store().record_automation_note(
+            crate::session_auto_close::NOTE_SENDER,
+            id,
+            &note,
+            Some(PARK_NOTE_FINGERPRINT),
+        ) {
+            crate::phase_telemetry::add("checkout_park_note_failed", Duration::ZERO);
+            crate::warn_unrecorded::<(), _>("leave the parked checkout note", Err(error));
+        }
+        Ok(())
+    }
+
+    fn forget_parked(&self, session_id: i64) {
+        crate::warn_unrecorded(
+            "drop a parked record",
+            self.update_meta_json(
+                CHECKOUT_PARKED_KEY,
+                |stored: &mut BTreeMap<i64, ParkedCheckout>| {
+                    stored.remove(&session_id);
+                },
+            ),
+        );
+    }
+
+    /// Recreate the checkout of the parked open session `session_id` at its
+    /// recorded path: from the local branch, else the remote-tracking branch,
+    /// else the recorded commit. Verifies the HEAD, flags the preparation
+    /// stale and clears the parked record. `Ok(None)` when the session is not
+    /// parked. A failure changes nothing and says how to retry.
+    pub(crate) fn restore_parked_checkout(
+        &self,
+        session_id: i64,
+    ) -> Result<Option<ParkRestore>, BrokerOpError> {
+        let _span = crate::phase_telemetry::span("checkout_park_restore");
+        let Some(parked) = self.parked_checkout(session_id) else {
+            return Ok(None);
+        };
+        let session = self.store_ref().session(session_id)?;
+        let retry = format!("aethyme broker status --session {session_id}");
+        let refuse = |reason: String| {
+            crate::phase_telemetry::add("checkout_park_restore_failed", Duration::ZERO);
+            BrokerOpError::DirtyWorktree {
+                id: session_id,
+                reason: format!("{reason}; next_action: run `{retry}` again once it is resolved"),
+            }
+        };
+        if session.cleanup_state != crate::SessionCleanupState::Open {
+            // Closed since: it closes without a checkout.
+            self.forget_parked(session_id);
+            return Ok(None);
+        }
+        let Some(_claim) = self.try_claim_worktree_lifecycle("retire")? else {
+            return Err(refuse(
+                "another checkout lifecycle operation is running; retry in a moment".into(),
+            ));
+        };
+        let restored = self
+            .recreate_parked_checkout(&session, &parked)
+            .map_err(refuse)?;
+        self.forget_parked(session_id);
+        self.mark_session_in_set(
+            super::retire::CHECKOUT_RETIREMENT_TRASHED_SESSIONS_KEY,
+            session_id,
+            false,
+        );
+        crate::phase_telemetry::add("checkout_park_restored", Duration::ZERO);
+        Ok(Some(restored))
+    }
+
+    fn recreate_parked_checkout(
+        &self,
+        session: &Session,
+        parked: &ParkedCheckout,
+    ) -> Result<ParkRestore, String> {
+        let path = PathBuf::from(&parked.path);
+        let next_action = |this: &Self| this.flag_restored_dependencies(&path, session.id);
+        if std::fs::symlink_metadata(&path).is_ok() {
+            // Somebody recreated it: accepted only when it is that checkout.
+            let head = crate::git::GitRepo::discover(&path)
+                .ok()
+                .and_then(|checkout| checkout.head_commit().ok());
+            return match head {
+                Some(head) if head == parked.head => Ok(ParkRestore {
+                    path: path.clone(),
+                    head,
+                    source: "the checkout already there",
+                    next_action: None,
+                }),
+                _ => Err(format!(
+                    "cannot restore the parked checkout: {} exists and is not that checkout",
+                    path.display()
+                )),
+            };
+        }
+        let repo = self.repo_handle();
+        let main_root = self.main_root();
+        let path_text = path.to_string_lossy().into_owned();
+        let local = format!("refs/heads/{}", parked.branch);
+        let tracking = format!("refs/remotes/origin/{}", parked.branch);
+        let (source, command): (&'static str, Vec<String>) = if repo.resolve_ref(&local).is_some()
+        {
+            (
+                "the local branch",
+                vec!["worktree".into(), "add".into(), path_text, parked.branch.clone()],
+            )
+        } else if repo.resolve_ref(&tracking).is_some() {
+            (
+                "the remote branch",
+                vec![
+                    "worktree".into(),
+                    "add".into(),
+                    "-b".into(),
+                    parked.branch.clone(),
+                    path_text,
+                    format!("origin/{}", parked.branch),
+                ],
+            )
+        } else if repo.resolve_ref(&parked.head).is_some() {
+            (
+                "the recorded commit",
+                vec![
+                    "worktree".into(),
+                    "add".into(),
+                    "-b".into(),
+                    parked.branch.clone(),
+                    path_text,
+                    parked.head.clone(),
+                ],
+            )
+        } else {
+            return Err(format!(
+                "cannot restore the parked checkout: branch {} is gone locally and on its remote-tracking ref, and commit {} is not in this repository (fetch it with `git fetch origin {}`)",
+                parked.branch, parked.head, parked.branch
+            ));
+        };
+        let arguments = command.iter().map(String::as_str).collect::<Vec<_>>();
+        super::retire::run_git_text(main_root, &arguments)
+            .map_err(|error| format!("cannot restore the parked checkout: {error}"))?;
+        let head = crate::git::GitRepo::discover(&path)
+            .map_err(|error| error.to_string())
+            .and_then(|checkout| checkout.head_commit().map_err(|error| error.to_string()));
+        let verified = match &head {
+            Ok(head) if *head == parked.head => true,
+            // Work added to the branch since is fine: the parked commit is
+            // part of it.
+            Ok(head) => {
+                let moved = matches!(repo.is_ancestor_checked(&parked.head, head), Ok(true));
+                if moved {
+                    crate::phase_telemetry::add("checkout_park_restore_head_moved", Duration::ZERO);
+                }
+                moved
+            }
+            Err(_) => false,
+        };
+        if !verified {
+            // A checkout that is not the parked one is removed again.
+            let _ = self.repo.worktree_remove_registered(&path, true);
+            return Err(format!(
+                "cannot restore the parked checkout: it came back at {} instead of {}",
+                head.unwrap_or_else(|error| format!("an unreadable HEAD ({error})")),
+                parked.head
+            ));
+        }
+        Ok(ParkRestore {
+            head: head.unwrap_or_default(),
+            next_action: next_action(self),
+            path,
+            source,
+        })
+    }
+}
+
+/// A cause bounded for an attachment.
+fn bounded_cause(text: &str) -> String {
+    text.chars().take(240).collect()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::abandonment_safety::{SafetyCheck, neuter_all_for_test};
+    use std::process::Command;
+
+    fn git(root: &Path, args: &[&str]) -> String {
+        let mut command = Command::new("git");
+        let git_keys = std::env::vars_os()
+            .map(|(key, _)| key)
+            .filter(|key| key.to_string_lossy().starts_with("GIT_"))
+            .collect::<Vec<_>>();
+        for key in git_keys {
+            command.env_remove(key);
+        }
+        let output = command.args(args).current_dir(root).output().unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    /// A repository with a local `origin`, a rule ignoring a file nothing
+    /// regenerates, no closed-checkout grace and no process using any
+    /// checkout.
+    fn fixture() -> (
+        tempfile::TempDir,
+        crate::test_storage::TestStorage,
+        crate::Broker,
+    ) {
+        let owner = tempfile::tempdir().unwrap();
+        let root = owner.path().join("repository");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["config", "user.name", "Park test"]);
+        git(&root, &["config", "user.email", "park@example.invalid"]);
+        std::fs::write(root.join(".gitignore"), "/.aethyme/\nsecrets.local\n.DS_Store\n.aeptus-cache/\n").unwrap();
+        std::fs::write(root.join("base.txt"), "base\n").unwrap();
+        git(&root, &["add", ".gitignore", "base.txt"]);
+        git(&root, &["commit", "-qm", "fixture"]);
+        aethyme_testkit::ensure_origin(&root);
+        git(&root, &["remote", "set-head", "origin", "main"]);
+        std::fs::create_dir_all(root.join(".aethyme")).unwrap();
+        std::fs::write(
+            root.join(".aethyme/broker.toml"),
+            "[retention]\nsession_abandoned_after_hours = 72\nclosed_worktree_grace_hours = 0\n",
+        )
+        .unwrap();
+        let storage = crate::test_storage::TestStorage::new();
+        let broker = storage.open(&root).unwrap();
+        crate::session_holder::set_process_use_snapshot_for_tests(Some(
+            crate::reclaim::OpenFileSnapshot::Complete(Vec::new()),
+        ));
+        (owner, storage, broker)
+    }
+
+    /// A session with one pushed commit, left stale: its holder is gone past
+    /// the stale grace.
+    fn stale_pushed(broker: &mut crate::Broker, label: &str) -> (crate::Session, PathBuf) {
+        let (session, worktree) = pushed(broker, label);
+        make_stale(broker, &session);
+        (session, worktree)
+    }
+
+    /// A session with one pushed commit, still live (starting another
+    /// session refreshes the others' status, so staleness is set last).
+    fn pushed(broker: &mut crate::Broker, label: &str) -> (crate::Session, PathBuf) {
+        let session = broker.start_worktree(label, None).unwrap();
+        let worktree = PathBuf::from(&session.worktree_path);
+        let file = format!("work-{}.txt", session.id);
+        std::fs::write(worktree.join(&file), format!("{label}\n")).unwrap();
+        git(&worktree, &["add", &file]);
+        git(&worktree, &["commit", "-qm", label]);
+        let root = broker.main_root().to_path_buf();
+        aethyme_testkit::push_branch(&root, &session.branch);
+        (session, worktree)
+    }
+
+    fn make_stale(broker: &mut crate::Broker, session: &crate::Session) {
+        let holder = crate::session_holder::AgentProcess {
+            pid: i64::MAX,
+            started: "Mon Jan 1 00:00:00 2024".into(),
+            command: "fixture-agent".into(),
+        };
+        broker
+            .store()
+            .append_event(
+                crate::events::SESSION_HOLDER_BOUND,
+                Some(session.id),
+                Some(&crate::events::session_holder_bound_payload(
+                    &holder, "fixture", None,
+                )),
+            )
+            .unwrap();
+        crate::lease_liveness::record_gone_holders(
+            broker.store(),
+            &[session.id],
+            &crate::session_holder::ProcessTable::parse(""),
+        )
+        .unwrap();
+        let eight_hours = 8 * 3_600_000_i64;
+        broker
+            .store()
+            .connection()
+            .execute(
+                "UPDATE events SET ts = ts - 3600000 WHERE session_id = ?1 AND kind = ?2",
+                rusqlite::params![session.id, crate::events::SESSION_HOLDER_GONE],
+            )
+            .unwrap();
+        broker
+            .store()
+            .connection()
+            .execute(
+                "UPDATE sessions SET status = 'stale', last_activity_at = ?1 WHERE id = ?2",
+                rusqlite::params![crate::clock::epoch_ms() - eight_hours, session.id],
+            )
+            .unwrap();
+    }
+
+    fn judge(broker: &crate::Broker, session_id: i64) -> Result<ParkPlan, ParkRefusal> {
+        let session = broker.store_ref().session(session_id).unwrap();
+        let far = Instant::now() + Duration::from_secs(600);
+        let mut run = broker
+            .begin_checkout_retirement_run(far)
+            .unwrap()
+            .expect("open paths resolve");
+        let mut table = None;
+        broker.park_verdict(&session, &mut run, &mut table, far, crate::clock::epoch_ms())
+    }
+
+    fn pass(broker: &mut crate::Broker) -> ParkReport {
+        let far = Instant::now() + Duration::from_secs(600);
+        let mut run = broker
+            .begin_checkout_retirement_run(far)
+            .unwrap()
+            .expect("open paths resolve");
+        broker.park_stale_checkouts(&mut run, far, PARKS_PER_PASS)
+    }
+
+    fn is_open(broker: &crate::Broker, session_id: i64) -> bool {
+        broker.store_ref().session(session_id).unwrap().cleanup_state
+            == crate::SessionCleanupState::Open
+    }
+
+    fn branch_tip(broker: &crate::Broker, branch: &str) -> Option<String> {
+        broker.repo_handle().resolve_ref(&format!("refs/heads/{branch}"))
+    }
+
+    /// One stale pushed session per precondition, each breaking only it.
+    struct Case {
+        refusal: ParkRefusal,
+        session: i64,
+        /// The checks that, skipped, let this session park.
+        neuters: (Vec<ParkCheck>, Vec<SafetyCheck>),
+    }
+
+    fn cases(broker: &mut crate::Broker) -> (i64, Vec<Case>) {
+        let (clean, _) = pushed(broker, "clean");
+        let mut cases = Vec::new();
+        let mut add = |refusal, session: &crate::Session, park, safety| {
+            cases.push(Case {
+                refusal,
+                session: session.id,
+                neuters: (park, safety),
+            });
+        };
+
+        let (dirty, tree) = pushed(broker, "dirty");
+        std::fs::write(tree.join("base.txt"), "changed\n").unwrap();
+        add(
+            ParkRefusal::Dirty,
+            &dirty,
+            vec![],
+            vec![SafetyCheck::Staged, SafetyCheck::Unstaged],
+        );
+
+        let (untracked, tree) = pushed(broker, "untracked");
+        std::fs::write(tree.join("notes.txt"), "notes\n").unwrap();
+        add(ParkRefusal::Untracked, &untracked, vec![], vec![SafetyCheck::Untracked]);
+
+        let (stash, tree) = pushed(broker, "stash");
+        std::fs::write(tree.join("base.txt"), "stashed\n").unwrap();
+        git(&tree, &["stash"]);
+        add(ParkRefusal::Stash, &stash, vec![], vec![SafetyCheck::Stash]);
+
+        let (progress, tree) = pushed(broker, "in progress");
+        let git_dir = PathBuf::from(git(&tree, &["rev-parse", "--absolute-git-dir"]).trim());
+        std::fs::write(git_dir.join("MERGE_HEAD"), "0".repeat(40)).unwrap();
+        add(
+            ParkRefusal::InProgress,
+            &progress,
+            vec![],
+            vec![SafetyCheck::InProgress],
+        );
+
+        let (unpushed, tree) = pushed(broker, "unpushed");
+        std::fs::write(tree.join("more.txt"), "more\n").unwrap();
+        git(&tree, &["add", "more.txt"]);
+        git(&tree, &["commit", "-qm", "local only"]);
+        add(
+            ParkRefusal::HeadUnpushed,
+            &unpushed,
+            vec![ParkCheck::Pushed],
+            vec![SafetyCheck::HeadContained, SafetyCheck::BranchContained],
+        );
+
+        let (diverged, tree) = pushed(broker, "diverged");
+        std::fs::write(tree.join("more.txt"), "remote side\n").unwrap();
+        git(&tree, &["add", "more.txt"]);
+        git(&tree, &["commit", "-qm", "remote side"]);
+        let root = broker.main_root().to_path_buf();
+        aethyme_testkit::push_branch(&root, &diverged.branch);
+        git(&tree, &["reset", "-q", "--hard", "HEAD~1"]);
+        std::fs::write(tree.join("more.txt"), "local side\n").unwrap();
+        git(&tree, &["add", "more.txt"]);
+        git(&tree, &["commit", "-qm", "local side"]);
+        add(
+            ParkRefusal::HeadDiverged,
+            &diverged,
+            vec![ParkCheck::Pushed],
+            vec![SafetyCheck::HeadContained, SafetyCheck::BranchContained],
+        );
+
+        let (ignored, tree) = pushed(broker, "ignored");
+        std::fs::write(tree.join("secrets.local"), "token\n").unwrap();
+        add(
+            ParkRefusal::IgnoredNotRegenerable,
+            &ignored,
+            vec![ParkCheck::Ignored],
+            vec![],
+        );
+
+        let (operation, _) = pushed(broker, "operation");
+        broker
+            .store()
+            .connection()
+            .execute(
+                "INSERT INTO coordinated_operations (session_id, provider, repository, \
+                 scope, effect, status, command_json, pid, created_at, updated_at) \
+                 VALUES (?1, 'git', 'fixture', 'scope', 'write', 'running', '[]', 1, 1, 1)",
+                [operation.id],
+            )
+            .unwrap();
+        add(
+            ParkRefusal::OperationRunning,
+            &operation,
+            vec![ParkCheck::Operation],
+            vec![],
+        );
+
+        let (process, tree) = pushed(broker, "process");
+        crate::session_holder::set_process_use_snapshot_for_tests(Some(
+            crate::reclaim::OpenFileSnapshot::Complete(vec![crate::reclaim::OpenFileUse {
+                pid: std::process::id(),
+                command: "Finder".into(),
+                descriptor: "7".into(),
+                file_type: Some("DIR".into()),
+                path: std::fs::canonicalize(&tree).unwrap(),
+            }]),
+        ));
+        add(
+            ParkRefusal::ProcessUsingCheckout,
+            &process,
+            vec![ParkCheck::ProcessUse],
+            vec![],
+        );
+
+        let (fresh, _) = pushed(broker, "not stale");
+        broker
+            .store()
+            .connection()
+            .execute(
+                "UPDATE sessions SET status = 'active' WHERE id = ?1",
+                [fresh.id],
+            )
+            .unwrap();
+        add(ParkRefusal::NotStale, &fresh, vec![ParkCheck::Stale], vec![]);
+        let mut stale_ids: Vec<crate::Session> = cases
+            .iter()
+            .filter(|case| case.session != fresh.id)
+            .map(|case| broker.store_ref().session(case.session).unwrap())
+            .collect();
+        stale_ids.push(clean.clone());
+        for session in &stale_ids {
+            make_stale(broker, session);
+        }
+        (clean.id, cases)
+    }
+
+    /// Every precondition refuses its own session with its own reason, a
+    /// clean pushed stale session is judged parkable, and breaking one
+    /// precondition (in the code) lets exactly its session through.
+    #[test]
+    fn each_precondition_refuses_exactly_its_session() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (clean, cases) = cases(&mut broker);
+        assert!(judge(&broker, clean).is_ok(), "{:?}", judge(&broker, clean));
+        for case in &cases {
+            assert_eq!(
+                judge(&broker, case.session).unwrap_err(),
+                case.refusal,
+                "{}",
+                case.refusal.code()
+            );
+        }
+        for broken in &cases {
+            neuter_for_test(&broken.neuters.0);
+            neuter_all_for_test(&broken.neuters.1);
+            for case in &cases {
+                let verdict = judge(&broker, case.session);
+                // Unpushed and diverged heads are one precondition.
+                if case.neuters == broken.neuters {
+                    assert!(
+                        verdict.is_ok(),
+                        "without the {} check its session parks: {verdict:?}",
+                        broken.refusal.code()
+                    );
+                } else {
+                    assert_eq!(
+                        verdict.unwrap_err(),
+                        case.refusal,
+                        "without the {} check, {} still refuses",
+                        broken.refusal.code(),
+                        case.refusal.code()
+                    );
+                }
+            }
+            neuter_for_test(&[]);
+            neuter_all_for_test(&[]);
+        }
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// Each refusal is counted under its own name, and the pass parks
+    /// only the clean session.
+    #[test]
+    fn the_pass_counts_each_refusal_and_parks_only_the_clean_session() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (clean, cases) = cases(&mut broker);
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let installed = crate::phase_telemetry::install(recorder.clone());
+        let report = pass(&mut broker);
+        drop(installed);
+        assert_eq!(report.parked, 1, "{report:#?}");
+        assert!(broker.parked_checkout(clean).is_some());
+        let counters = recorder.totals().1;
+        assert_eq!(counters.get("checkout_park_parked"), Some(&1));
+        // A session not recorded stale is never a candidate of the pass.
+        for case in cases.iter().filter(|case| case.refusal != ParkRefusal::NotStale) {
+            assert_eq!(
+                counters.get(case.refusal.counter()),
+                Some(&1),
+                "{}: {counters:?}",
+                case.refusal.code()
+            );
+            assert!(broker.parked_checkout(case.session).is_none());
+        }
+        // Lasting refusals are not examined again until activity moves.
+        let again = pass(&mut broker);
+        assert_eq!(again.parked, 0);
+        assert!(again.skipped_backoff >= 6, "{again:#?}");
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// Park, then restore: the checkout comes back at its path with the same
+    /// HEAD, the branch ref was kept, the session stayed open, and the record
+    /// is cleared.
+    #[test]
+    fn a_parked_checkout_is_restored_with_its_head() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (session, worktree) = stale_pushed(&mut broker, "round trip");
+        let head = git(&worktree, &["rev-parse", "HEAD"]).trim().to_string();
+        let report = pass(&mut broker);
+        assert_eq!(report.parked, 1, "{report:#?}");
+        assert!(!worktree.exists());
+        assert!(is_open(&broker, session.id));
+        assert_eq!(branch_tip(&broker, &session.branch).as_deref(), Some(head.as_str()));
+        let parked = broker.parked_checkout(session.id).unwrap();
+        assert_eq!(
+            (parked.branch.as_str(), parked.head.as_str(), parked.path.as_str()),
+            (session.branch.as_str(), head.as_str(), session.worktree_path.as_str())
+        );
+        // No registration is left for the folder.
+        assert!(!git(broker.main_root(), &["worktree", "list", "--porcelain"])
+            .contains(&session.worktree_path));
+
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let installed = crate::phase_telemetry::install(recorder.clone());
+        let restored = broker.restore_parked_checkout(session.id).unwrap().unwrap();
+        drop(installed);
+        assert_eq!(restored.head, head);
+        assert_eq!(restored.source, "the local branch");
+        assert_eq!(git(&worktree, &["rev-parse", "HEAD"]).trim(), head);
+        assert!(worktree.join(format!("work-{}.txt", session.id)).exists());
+        assert!(broker.parked_checkout(session.id).is_none());
+        assert!(is_open(&broker, session.id));
+        let counters = recorder.totals().1;
+        assert_eq!(counters.get("checkout_park_restored"), Some(&1));
+        assert_eq!(counters.get("checkout_park_restore_failed"), None);
+        // Not parked any more: nothing to do.
+        assert!(broker.restore_parked_checkout(session.id).unwrap().is_none());
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// With the local branch gone, the checkout comes back from the
+    /// remote-tracking branch at the recorded commit.
+    #[test]
+    fn a_checkout_is_restored_from_the_remote_when_the_local_branch_is_gone() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (session, worktree) = stale_pushed(&mut broker, "branch deleted");
+        let head = git(&worktree, &["rev-parse", "HEAD"]).trim().to_string();
+        assert_eq!(pass(&mut broker).parked, 1);
+        git(broker.main_root(), &["branch", "-D", &session.branch]);
+        assert!(branch_tip(&broker, &session.branch).is_none());
+
+        let restored = broker.restore_parked_checkout(session.id).unwrap().unwrap();
+        assert_eq!(restored.source, "the remote branch");
+        assert_eq!(git(&worktree, &["rev-parse", "HEAD"]).trim(), head);
+        assert_eq!(branch_tip(&broker, &session.branch).as_deref(), Some(head.as_str()));
+        assert!(broker.parked_checkout(session.id).is_none());
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// A restore that cannot verify the commit removes what it made, keeps
+    /// the record and says how to retry.
+    #[test]
+    fn a_restore_that_cannot_verify_the_head_changes_nothing() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (session, worktree) = stale_pushed(&mut broker, "moved branch");
+        assert_eq!(pass(&mut broker).parked, 1);
+        // The branch was rewritten to an unrelated commit meanwhile.
+        git(
+            broker.main_root(),
+            &["branch", "-f", &session.branch, "origin/main"],
+        );
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let installed = crate::phase_telemetry::install(recorder.clone());
+        let error = broker
+            .restore_parked_checkout(session.id)
+            .unwrap_err()
+            .to_string();
+        drop(installed);
+        assert!(error.contains("next_action"), "{error}");
+        assert!(error.contains(&format!("aethyme broker status --session {}", session.id)));
+        assert!(!worktree.exists());
+        assert!(broker.parked_checkout(session.id).is_some());
+        assert_eq!(
+            recorder.totals().1.get("checkout_park_restore_failed"),
+            Some(&1)
+        );
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// While another holder has the lifecycle claim nothing is recreated.
+    #[test]
+    fn a_restore_takes_the_lifecycle_claim() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (session, worktree) = stale_pushed(&mut broker, "claimed");
+        assert_eq!(pass(&mut broker).parked, 1);
+        let held = broker.try_claim_worktree_lifecycle("retire").unwrap().unwrap();
+        let error = broker
+            .restore_parked_checkout(session.id)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("lifecycle"), "{error}");
+        assert!(!worktree.exists());
+        drop(held);
+        assert!(broker.restore_parked_checkout(session.id).unwrap().is_some());
+        assert!(worktree.exists());
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// `start --reuse` goes through the retirement restore, which recreates a
+    /// parked session's checkout from its branch.
+    #[test]
+    fn reuse_recreates_a_parked_checkout() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (session, worktree) = stale_pushed(&mut broker, "reused");
+        assert_eq!(pass(&mut broker).parked, 1);
+        assert!(broker.recreate_retired_checkout(&worktree).unwrap());
+        assert!(worktree.join(format!("work-{}.txt", session.id)).exists());
+        assert!(broker.parked_checkout(session.id).is_none());
+        // Idempotent.
+        assert!(!broker.recreate_retired_checkout(&worktree).unwrap());
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// A parked session later judged landed or abandoned closes without a
+    /// checkout: the lap records it cleaned and its parked record goes.
+    #[test]
+    fn a_parked_session_closes_normally_without_a_checkout() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (session, worktree) = stale_pushed(&mut broker, "closes");
+        let head = git(&worktree, &["rev-parse", "HEAD"]).trim().to_string();
+        assert_eq!(pass(&mut broker).parked, 1);
+        // Landed: its commit is on the default branch now.
+        let root = broker.main_root().to_path_buf();
+        git(&root, &["merge", "-q", "--ff-only", &head]);
+        git(&root, &["push", "-q", "origin", "main"]);
+        broker
+            .close_abandoning_unpushed(session.id, "landed while parked")
+            .unwrap();
+        assert!(!worktree.exists());
+        let far = Instant::now() + Duration::from_secs(600);
+        let report = broker.run_checkout_retirement(far).unwrap();
+        assert!(
+            broker.store_ref().session(session.id).unwrap().cleanup_state
+                == crate::SessionCleanupState::Cleaned,
+            "{report:#?}"
+        );
+        assert!(broker.parked_checkout(session.id).is_none());
+        assert_eq!(branch_tip(&broker, &session.branch).as_deref(), Some(head.as_str()));
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// Finder metadata and a directory the repository declares in
+    /// `[cleanup] regenerable` do not keep a checkout from parking; the same
+    /// directory undeclared does.
+    #[test]
+    fn ds_store_and_a_declared_regenerable_directory_do_not_block_parking() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (session, worktree) = stale_pushed(&mut broker, "ignored but disposable");
+        std::fs::write(worktree.join(".DS_Store"), "finder\n").unwrap();
+        std::fs::create_dir_all(worktree.join(".aeptus-cache")).unwrap();
+        std::fs::write(worktree.join(".aeptus-cache/entry"), "cache\n").unwrap();
+        assert_eq!(
+            judge(&broker, session.id).unwrap_err(),
+            ParkRefusal::IgnoredNotRegenerable
+        );
+        std::fs::write(
+            broker.main_root().join(".aethyme/config.toml"),
+            "[cleanup]\nregenerable = [\".aeptus-cache\"]\n",
+        )
+        .unwrap();
+        assert!(judge(&broker, session.id).is_ok(), "{:?}", judge(&broker, session.id));
+        assert_eq!(pass(&mut broker).parked, 1);
+        assert!(!worktree.exists());
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// Parks per pass are capped, and a pass with nothing stale is cheap.
+    #[test]
+    fn a_pass_parks_at_most_its_cap_and_does_nothing_without_candidates() {
+        let (_owner, _storage, mut broker) = fixture();
+        let empty = pass(&mut broker);
+        assert_eq!(empty, ParkReport::default());
+        let made: Vec<_> = (0..3)
+            .map(|index| pushed(&mut broker, &format!("capped {index}")).0)
+            .collect();
+        for session in &made {
+            make_stale(&mut broker, session);
+        }
+        let far = Instant::now() + Duration::from_secs(600);
+        let mut run = broker.begin_checkout_retirement_run(far).unwrap().unwrap();
+        let report = broker.park_stale_checkouts(&mut run, far, 2);
+        assert_eq!(report.parked, 2, "{report:#?}");
+        assert!(report.more_remaining);
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+}

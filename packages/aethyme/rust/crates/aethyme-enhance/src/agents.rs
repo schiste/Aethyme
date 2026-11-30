@@ -1032,6 +1032,20 @@ blocked.
    cleanliness, and current ownership before retiring a session or removing
    its checkout.
 
+   A stale open session whose branch is pushed (checkout, local branch and
+   the remote branch are one commit; nothing staged, unstaged, untracked or
+   stashed; no merge or rebase in progress; ignored files only regenerable
+   output; no process, gate or operation using it) has its checkout parked:
+   the folder is freed through the trash, the session stays open and keeps its
+   branch, and the broker notes the commit. Commands that need the checkout
+   (`status --session <id>`, `push`, `submit`, `finish`, `exec`, `prepare`,
+   `advance`, `sync`, `commit`, `git`, `gh`, `gates`, and `start --reuse` on
+   the path) recreate it first at the same path from the local branch, else
+   the remote branch, verify the commit, and mark preparation stale: run the
+   printed `submit prepare` before building. A failed restore changes nothing
+   and prints `next_action`: rerun `aethyme broker status --session <id>`.
+   A parked session judged landed or abandoned closes without a checkout.
+
    A repository cleanup report must account for the primary checkout as well
    as session worktrees. Resolve the shared Git directory and report objects,
    conflict-resolution cache, worktree administration and recovery history
