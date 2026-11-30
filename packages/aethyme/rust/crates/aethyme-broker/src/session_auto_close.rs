@@ -6628,4 +6628,70 @@ mod lane_tests {
         );
         assert!(is_open(&broker, merged.id));
     }
+
+    /// A parked session has no checkout, yet closes through every automatic
+    /// lane: the kept branch ref is the safety, and the parked record's
+    /// commit stands in for the checkout's HEAD.
+    #[test]
+    fn a_parked_session_closes_through_every_automatic_lane() {
+        use crate::broker::AbandonedSessionCloseOutcome::Closed;
+        let (_owner, _storage, mut broker) = fixture("");
+
+        // Merged pull request.
+        let (merged, merged_tree) = merged_candidate(&mut broker, "parked, merged pull request");
+        quiet(&mut broker, &merged, 3);
+        broker.park_for_test(merged.id);
+        assert!(!merged_tree.exists());
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        assert_eq!(
+            close_directly(&mut broker, &merged, &mut table),
+            Closed,
+            "merged pull request lane: {:?}",
+            table.keep_reason()
+        );
+        assert!(!is_open(&broker, merged.id));
+
+        // Landed.
+        let (landed, _) = session(&mut broker, "parked, landed", true);
+        quiet(&mut broker, &landed, 30);
+        broker.park_for_test(landed.id);
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        assert_eq!(
+            close_landed_directly(&mut broker, &landed, &mut table),
+            Closed,
+            "landed lane: {:?}",
+            table.keep_reason()
+        );
+        assert!(!is_open(&broker, landed.id));
+
+        // Abandoned: work pushed to the remote, then quiet past the window.
+        crate::host_boot::set_boot_time_ms_for_tests(Some(now_ms() - HOUR_MS));
+        let (abandoned, _) = session(&mut broker, "parked, abandoned", false);
+        let root = broker.main_root().to_path_buf();
+        aethyme_testkit::push_branch(&root, &abandoned.branch);
+        quiet(&mut broker, &abandoned, 80);
+        broker.park_for_test(abandoned.id);
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        assert_eq!(
+            close_abandoned_directly(&mut broker, &abandoned, &mut table),
+            Closed,
+            "abandonment lane: {:?}",
+            table.keep_reason()
+        );
+        assert!(!is_open(&broker, abandoned.id));
+
+        // No work.
+        let (idle, _) = no_work_session(&mut broker, "parked, no work");
+        quiet(&mut broker, &idle, 5);
+        broker.park_for_test(idle.id);
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        assert_eq!(
+            close_no_work_directly(&mut broker, &idle, &mut table),
+            Closed,
+            "no-work lane: {:?}",
+            table.keep_reason()
+        );
+        crate::host_boot::set_boot_time_ms_for_tests(None);
+        assert!(!is_open(&broker, idle.id));
+    }
 }
