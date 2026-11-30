@@ -1594,6 +1594,43 @@ mod lane_tests {
         );
     }
 
+    /// The worktree listing gives the memo key the HEAD the checkout's files
+    /// and Git give, for a branch, a detached checkout and the main checkout.
+    #[test]
+    fn a_head_from_the_worktree_listing_equals_the_files_and_git() {
+        let (_owner, _storage, mut broker) = fixture("");
+        let (_, worktree) = session(&mut broker, "head from listing", false);
+        let (_, other) = session(&mut broker, "head from listing detached", false);
+        git(&other, &["checkout", "-q", "--detach"]);
+        let repo = broker.repo_handle();
+        let tips = repo.local_branch_tips().unwrap();
+        let listing =
+            crate::auto_cleanup::ListedHead::from_inventory(repo.worktree_inventory().unwrap());
+        for checkout in [&worktree, &other] {
+            let from_listing =
+                crate::auto_cleanup::head_from_worktree_listing(checkout, &listing, Some(&tips))
+                    .expect("listed");
+            let from_files =
+                crate::auto_cleanup::head_from_checkout_files(checkout, &tips).unwrap();
+            let from_git = crate::git::GitRepo::discover(checkout)
+                .unwrap()
+                .head_commit()
+                .unwrap();
+            assert_eq!(from_listing, from_files, "{checkout:?}");
+            assert_eq!(from_listing, from_git, "{checkout:?}");
+        }
+        // A commit moves the branch tip: the listing, read with fresh tips,
+        // still agrees.
+        git(&worktree, &["commit", "-q", "--allow-empty", "-m", "move"]);
+        let tips = repo.local_branch_tips().unwrap();
+        let listing =
+            crate::auto_cleanup::ListedHead::from_inventory(repo.worktree_inventory().unwrap());
+        assert_eq!(
+            crate::auto_cleanup::head_from_worktree_listing(&worktree, &listing, Some(&tips)),
+            crate::auto_cleanup::head_from_checkout_files(&worktree, &tips)
+        );
+    }
+
     /// One merged, landed, clean session quiet for three hours, closed or
     /// kept by a direct call with `table` as its process observation.
     fn merged_candidate(broker: &mut crate::Broker, label: &str) -> (crate::Session, PathBuf) {
@@ -1796,52 +1833,93 @@ mod lane_tests {
         }
     }
 
-    /// The abandonment and no-work lanes keep the full status: a missing
-    /// declared input still keeps their session.
+    /// The abandonment and no-work lanes ask the record, not the prepared
+    /// state: a declared input or runtime that cannot be found (the full
+    /// status reads `invalid`, as under a bare launchd PATH) no longer keeps
+    /// a session when no preparation runs, and no input is hashed. A running
+    /// one still keeps it.
     #[test]
-    fn the_abandonment_and_no_work_lanes_still_read_the_full_status() {
+    fn the_abandonment_and_no_work_lanes_ask_the_record_not_the_full_status() {
         use crate::broker::{AbandonedSessionCloseOutcome as Outcome, AbandonmentKeepReason};
         let (_owner, _storage, mut broker) = fixture("");
         crate::host_boot::set_boot_time_ms_for_tests(Some(now_ms() - HOUR_MS));
-        let (abandoned, abandoned_tree) = session(&mut broker, "abandoned", false);
-        declare_preparation(&abandoned_tree);
-        quiet_with_task_lease(&mut broker, &abandoned, 80);
-        let (idle, idle_tree) = no_work_session(&mut broker, "no work");
-        declare_preparation(&idle_tree);
-        quiet(&mut broker, &idle, 5);
-
-        let mut judge = |no_work: bool, session: &crate::Session| {
+        let computed = || crate::preparation::SOURCE_DIGESTS_COMPUTED.with(std::cell::Cell::get);
+        let mut judged = Vec::new();
+        for (running, no_work) in [(false, false), (false, true), (true, false), (true, true)] {
+            let label = format!("running {running}, no work {no_work}");
+            let (session, tree) = if no_work {
+                no_work_session(&mut broker, &label)
+            } else {
+                session(&mut broker, &label, false)
+            };
+            declare_preparation(&tree);
+            if running {
+                write_preparation_record(&broker, &session, "in_progress");
+            }
+            if no_work {
+                quiet(&mut broker, &session, 5);
+            } else {
+                quiet_with_task_lease(&mut broker, &session, 80);
+            }
+            // The full status is `invalid` either way: the declared input
+            // does not exist, so it never looks at the record.
+            assert_eq!(
+                broker.preparation_status(session.id).unwrap().state,
+                crate::PreparationState::Invalid,
+                "{label}"
+            );
+            let before = computed();
             let recorder = crate::phase_telemetry::Recorder::default();
-            let _installed = crate::phase_telemetry::install(recorder.clone());
+            let installed = crate::phase_telemetry::install(recorder.clone());
             let mut table = crate::session_holder::RecordedHolderProcessTable::default();
             let outcome = if no_work {
-                close_no_work_directly(&mut broker, session, &mut table)
+                close_no_work_directly(&mut broker, &session, &mut table)
             } else {
-                close_abandoned_directly(&mut broker, session, &mut table)
+                close_abandoned_directly(&mut broker, &session, &mut table)
             };
-            (
+            drop(installed);
+            assert_eq!(computed(), before, "{label}");
+            judged.push((
+                label,
+                running,
                 outcome,
                 table.keep_reason(),
                 phase_count(&recorder, "preparation_status"),
                 phase_count(&recorder, "preparation_record_check"),
-            )
-        };
-        let judged = [judge(false, &abandoned), judge(true, &idle)];
+                phase_count(&recorder, "session_close_preparation_activity_in_progress"),
+                phase_count(&recorder, "session_close_preparation_activity_idle"),
+                is_open(&broker, session.id),
+            ));
+        }
         crate::host_boot::set_boot_time_ms_for_tests(None);
 
-        for judged in judged {
-            assert_eq!(
-                judged,
-                (
-                    Outcome::OperationEvidenceUnavailable,
+        for (label, running, outcome, keep, status, record, in_progress, idle, open) in judged {
+            assert_eq!((status, record), (0, 1), "{label}");
+            if running {
+                assert_eq!(outcome, Outcome::OperationActive, "{label}");
+                assert_eq!(keep, Some(AbandonmentKeepReason::PreparationInProgress));
+                assert_eq!((in_progress, idle, open), (1, 0, true), "{label}");
+            } else {
+                assert_eq!((in_progress, idle), (0, 1), "{label}");
+                assert_ne!(
+                    keep,
                     Some(AbandonmentKeepReason::PreparationInvalid),
-                    1,
-                    0
-                )
-            );
+                    "{label}"
+                );
+                assert_ne!(
+                    keep,
+                    Some(AbandonmentKeepReason::PreparationUnknown),
+                    "{label}"
+                );
+                assert_ne!(
+                    keep,
+                    Some(AbandonmentKeepReason::PreparationInProgress),
+                    "{label}"
+                );
+                assert_eq!(outcome, Outcome::Closed, "{label}");
+                assert!(!open, "{label}");
+            }
         }
-        assert!(is_open(&broker, abandoned.id));
-        assert!(is_open(&broker, idle.id));
     }
 
     /// What the full status cannot use (a symlinked or unreadable declared
@@ -2564,6 +2642,107 @@ mod lane_tests {
             .unwrap()
     }
 
+    /// A `running` artifact-use marker left by a producer proved gone does
+    /// not keep an abandoned session; a live producer's marker, a marker
+    /// without a process identity, and a held lock still do, each counted
+    /// under its own name.
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn an_exited_artifact_producer_does_not_keep_an_abandoned_session() {
+        use crate::broker::{AbandonedSessionCloseOutcome as Outcome, AbandonmentKeepReason};
+        use crate::file_lock::artifact_use as au;
+        use std::os::unix::process::CommandExt;
+        let spawn = || {
+            std::process::Command::new("sleep")
+                .arg("30")
+                .process_group(0)
+                .spawn()
+                .unwrap()
+        };
+        let judge = |broker: &mut crate::Broker, session: &crate::Session| {
+            let recorder = crate::phase_telemetry::Recorder::default();
+            let installed = crate::phase_telemetry::install(recorder.clone());
+            let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+            let outcome = close_abandoned_directly(broker, session, &mut table);
+            drop(installed);
+            (outcome, table.keep_reason(), recorder)
+        };
+        let (_owner, _storage, mut broker) = fixture("");
+        let (session, tree) = session(&mut broker, "producer markers", false);
+        // The artifact-use check runs for a versioned task binding.
+        quiet_with_task_lease(&mut broker, &session, 80);
+        let root = broker.main_root().to_path_buf();
+
+        // A live producer keeps the session.
+        let mut live = spawn();
+        let live_pid = i32::try_from(live.id()).unwrap();
+        let live_identity = au::ProcessStartIdentity::capture(live_pid, live_pid).unwrap();
+        let live_marker =
+            au::write_running_marker_for_test(&root, &tree, "live", Some(live_identity)).unwrap();
+        let (outcome, keep, recorder) = judge(&mut broker, &session);
+        live.kill().unwrap();
+        live.wait().unwrap();
+        assert_eq!(outcome, Outcome::OperationActive);
+        assert_eq!(keep, Some(AbandonmentKeepReason::ArtifactProducerActive));
+        assert_eq!(
+            phase_count(
+                &recorder,
+                "session_close_artifact_use_blocked_unknown_producer"
+            ),
+            1
+        );
+        assert_eq!(
+            phase_count(&recorder, "session_close_artifact_use_stale_recovered"),
+            0
+        );
+        assert!(is_open(&broker, session.id));
+        std::fs::remove_file(&live_marker).unwrap();
+
+        // A marker with no process identity cannot be proved gone.
+        let bare = au::write_running_marker_for_test(&root, &tree, "bare", None).unwrap();
+        let (_, keep, _) = judge(&mut broker, &session);
+        assert_eq!(keep, Some(AbandonmentKeepReason::ArtifactProducerActive));
+        std::fs::remove_file(&bare).unwrap();
+
+        // A held lock is contention.
+        {
+            let au::ArtifactUseScopeAdmission::Admitted(_scope) =
+                au::begin_artifact_use_scope(&root, &tree).unwrap()
+            else {
+                panic!("scope admitted");
+            };
+            let (_, keep, recorder) = judge(&mut broker, &session);
+            assert_eq!(keep, Some(AbandonmentKeepReason::ArtifactProducerActive));
+            assert_eq!(
+                phase_count(&recorder, "session_close_artifact_use_blocked_contended"),
+                1
+            );
+        }
+
+        // A producer proved gone does not keep it, and its marker stays.
+        let mut dead = spawn();
+        let dead_pid = i32::try_from(dead.id()).unwrap();
+        let dead_identity = au::ProcessStartIdentity::capture(dead_pid, dead_pid).unwrap();
+        dead.kill().unwrap();
+        dead.wait().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !crate::gates::gate_process_group_absent(dead_pid)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let gone =
+            au::write_running_marker_for_test(&root, &tree, "gone", Some(dead_identity)).unwrap();
+        let (outcome, keep, recorder) = judge(&mut broker, &session);
+        assert_eq!(outcome, Outcome::Closed, "{keep:?}");
+        assert_eq!(
+            phase_count(&recorder, "session_close_artifact_use_stale_recovered"),
+            1
+        );
+        assert!(!is_open(&broker, session.id));
+        assert!(gone.exists(), "the close never removes the marker");
+    }
+
     /// The abandonment window treats a moved-on live holder as no holder of
     /// the older session: unlanded commits do not keep a clean checkout, and
     /// they survive every later removal pass with their branch. (Uncommitted
@@ -3017,6 +3196,39 @@ mod lane_tests {
         assert_eq!(phase_count(&recorder, "legacy_unbound_claims_released"), 1);
     }
 
+    /// A legacy session with a running preparation keeps its claims: the
+    /// release asks the record and needs it idle, whatever the full status
+    /// says.
+    #[test]
+    fn a_legacy_session_with_a_running_preparation_keeps_its_claims() {
+        let (_owner, _storage, mut broker) = fixture("");
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+        let (session, worktree) = session(&mut broker, "legacy, preparing", false);
+        declare_preparation(&worktree);
+        write_preparation_record(&broker, &session, "in_progress");
+        broker
+            .store()
+            .claim_lease(session.id, "base.txt", None)
+            .unwrap();
+        age(&mut broker, &session, 80);
+        broker
+            .store()
+            .connection()
+            .execute(
+                "UPDATE sessions SET created_at = ?1 WHERE id = ?2",
+                rusqlite::params![1_791_158_400_000_i64 - 24 * HOUR_MS, session.id],
+            )
+            .unwrap();
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        assert_eq!(
+            close_abandoned_directly(&mut broker, &session, &mut table),
+            crate::broker::AbandonedSessionCloseOutcome::LeaseHeld
+        );
+        assert!(is_open(&broker, session.id));
+        assert_eq!(phase_count(&recorder, "legacy_unbound_claims_released"), 0);
+    }
+
     /// A legacy session whose checkout a process still uses keeps its claim.
     #[test]
     fn a_legacy_sessions_claim_is_kept_while_a_process_uses_its_checkout() {
@@ -3081,6 +3293,70 @@ mod lane_tests {
             0
         );
         assert!(is_open(&broker, session.id));
+    }
+
+    /// A pass that was refused the process listing closes nothing, so it
+    /// does not spend Git work on the early-close safety rule: the session is
+    /// deferred under the denial reason, with no not-due memory.
+    #[test]
+    fn a_refused_listing_skips_the_early_close_safety_check() {
+        let (_owner, _storage, mut broker) = early_fixture();
+        let (session, _) = session(&mut broker, "clean, listing refused", false);
+        quiet(&mut broker, &session, 2);
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        table.queue_denied_process_table_for_test();
+        assert_eq!(table.require_complete_listing(true), Err(true));
+
+        let outcome = broker
+            .try_close_abandoned_session(session.id, now_ms(), HOUR_MS, &mut table, true, None)
+            .unwrap();
+
+        assert_eq!(
+            outcome,
+            crate::broker::AbandonedSessionCloseOutcome::HolderUnavailable
+        );
+        assert_eq!(
+            table.keep_reason(),
+            Some(crate::broker::AbandonmentKeepReason::HolderProcessTableDenied)
+        );
+        assert_eq!(phase_count(&recorder, "abandonment_safety_check"), 0);
+        assert_eq!(
+            phase_count(&recorder, "abandonment_safety_skipped_process_table_denied"),
+            1
+        );
+        assert!(table.not_due_before().is_none(), "nothing is remembered");
+        assert!(is_open(&broker, session.id));
+    }
+
+    /// A check that could not be completed says which one, so the
+    /// `not_examined` keeps can be told apart.
+    #[test]
+    fn a_check_that_cannot_be_completed_counts_its_cause() {
+        let (_owner, _storage, mut broker) = early_fixture();
+        let fixtures = hazard_fixtures(&mut broker);
+        let (_, hidden, _) = fixtures
+            .iter()
+            .find(|(label, _, _)| *label == "assume_unchanged")
+            .expect("the hidden-index fixture");
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+        assert_eq!(
+            broker.abandonment_safety_check(hidden),
+            Err(UnsafeReason::NotExamined)
+        );
+        assert_eq!(
+            phase_count(
+                &recorder,
+                "abandonment_safety_not_examined_index_flags_hidden"
+            ),
+            1
+        );
+        assert_eq!(
+            phase_count(&recorder, "abandonment_safety_not_examined_remote_ask"),
+            0
+        );
     }
 
     /// A session started but never committed to: HEAD is its diff base.
@@ -5753,6 +6029,118 @@ mod lane_tests {
                 )
             );
         }
+    }
+
+    /// A landed session whose proof was remembered, with its policy file
+    /// written (`extra` appended) and the memo planted by one full judgement.
+    fn memoized_landed_session(
+        broker: &mut crate::Broker,
+        extra: &str,
+        label: &str,
+    ) -> (crate::Session, PathBuf) {
+        let (landed, worktree) = session(broker, label, true);
+        std::fs::write(
+            broker.main_root().join(".aethyme/config.toml"),
+            format!("[cleanup]\n{extra}").as_bytes(),
+        )
+        .unwrap();
+        quiet(broker, &landed, 30);
+        broker.landed_session_decline(&landed, None).unwrap();
+        assert!(
+            broker
+                .landed_session_decline(&landed, None)
+                .unwrap()
+                .memoized,
+            "the first judgement remembered the landing"
+        );
+        (landed, worktree)
+    }
+
+    /// The reproof before the claims leaves out proof 3's worktree-clean
+    /// listing, because the recheck under the claims lists it again just
+    /// before the close: the close of a memoized landing lists three times
+    /// (the memo judgement, the recheck and the last look under the claims),
+    /// not four. Mutations caught: the reproof still listing (count 4), and the recheck dropped (a file
+    /// that turns up after the judgement would no longer keep the session).
+    #[test]
+    fn a_memoized_landing_skips_the_reproof_listing_and_still_keeps_late_work() {
+        use crate::broker::AbandonedSessionCloseOutcome as Outcome;
+        let (_owner, _storage, mut broker) = fixture("");
+        let (landed, worktree) = memoized_landed_session(&mut broker, "", "memoized clean");
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let outcome = {
+            let _installed = crate::phase_telemetry::install(recorder.clone());
+            let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+            close_landed_directly(&mut broker, &landed, &mut table)
+        };
+        assert_eq!(outcome, Outcome::Closed);
+        assert_eq!(phase_count(&recorder, "proof_uncommitted_check"), 3);
+        assert_eq!(
+            phase_count(&recorder, "landed_reproof_clean_step_skipped"),
+            1
+        );
+
+        // Work that appears after the reproof, under the claims, is seen by the
+        // recheck and keeps a second session.
+        let (late, late_tree) = memoized_landed_session(&mut broker, "", "memoized late work");
+        let tracked = late_tree.join(format!("work-{}.txt", late.id));
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 3600);
+        crate::broker::BEFORE_LANDED_RECHECK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                std::fs::write(&tracked, "late edit\n").unwrap();
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&tracked)
+                    .unwrap()
+                    .set_modified(old)
+                    .unwrap();
+            }));
+        });
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let outcome = {
+            let _installed = crate::phase_telemetry::install(recorder.clone());
+            let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+            close_landed_directly(&mut broker, &late, &mut table)
+        };
+        crate::broker::BEFORE_LANDED_RECHECK.with(|hook| *hook.borrow_mut() = None);
+        assert_eq!(
+            outcome,
+            declined(crate::broker::LandedSessionDecline::WorktreeUnclean)
+        );
+        assert_eq!(
+            phase_count(&recorder, "landed_reproof_clean_step_skipped"),
+            1
+        );
+        assert!(is_open(&broker, late.id));
+        assert!(worktree.exists());
+    }
+
+    /// With `ignored_directory_sweep` on, the reproof keeps its ignored
+    /// content check (the recheck does not list ignored paths): it is not
+    /// skipped, and the ignored check runs for the memo judgement and again
+    /// in the reproof.
+    #[test]
+    fn a_memoized_landing_keeps_the_reproof_clean_step_when_the_sweep_is_on() {
+        let (_owner, _storage, mut broker) = fixture("");
+        let (landed, _) = memoized_landed_session(
+            &mut broker,
+            "ignored_directory_sweep = true\n",
+            "memoized with sweep",
+        );
+        let recorder = crate::phase_telemetry::Recorder::default();
+        {
+            let _installed = crate::phase_telemetry::install(recorder.clone());
+            let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+            close_landed_directly(&mut broker, &landed, &mut table);
+        }
+        assert_eq!(
+            phase_count(&recorder, "landed_reproof_clean_step_skipped"),
+            0
+        );
+        assert_eq!(
+            phase_count(&recorder, "landed_proof_ignored_checked_for_sweep"),
+            2
+        );
     }
 
     /// The landed lane: a checkout the cleanup policy pins, a policy that

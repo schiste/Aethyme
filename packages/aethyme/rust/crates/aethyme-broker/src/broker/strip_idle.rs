@@ -639,6 +639,115 @@ fn recent_regenerable_root(
     })
 }
 
+/// The most of a reflog read to find its newest entry.
+const REFLOG_TAIL_BYTES: u64 = 4096;
+
+/// What the newest line of a reflog says.
+#[derive(Debug, PartialEq, Eq)]
+enum ReflogTail {
+    /// The committer time (Unix seconds) of the newest entry.
+    Entry(u64),
+    /// Empty, unreadable, oversized or malformed: nothing proves it old.
+    Unproven,
+}
+
+/// Whether a reflog whose file time is recent holds a recent entry. Fails
+/// closed: a read error or an unparsable newest line is activity, and an
+/// entry time in the future (clock skew) is too, since it is not before
+/// `since`. A recent file with an old newest entry (a bulk rewrite) is not
+/// activity and is counted.
+fn newest_reflog_entry_is_activity(reflog: &Path, since: std::time::SystemTime) -> bool {
+    match read_reflog_tail(reflog) {
+        ReflogTail::Entry(entry) => {
+            let since = since
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_secs());
+            if entry >= since {
+                return true;
+            }
+            crate::phase_telemetry::add(
+                "checkout_idle_strip_activity_reflog_rewritten_uncorroborated",
+                Duration::ZERO,
+            );
+            false
+        }
+        ReflogTail::Unproven => {
+            crate::phase_telemetry::add(
+                "checkout_idle_strip_activity_reflog_unparsable",
+                Duration::ZERO,
+            );
+            true
+        }
+    }
+}
+
+/// Reads at most [`REFLOG_TAIL_BYTES`] from the end of the reflog (never
+/// following a link) and parses the committer time of its last line,
+/// `<old> <new> <name> <<email>> <epoch> <tz>\t<message>`.
+fn read_reflog_tail(reflog: &Path) -> ReflogTail {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(reflog)
+    else {
+        return ReflogTail::Unproven;
+    };
+    let Ok(metadata) = file.metadata() else {
+        return ReflogTail::Unproven;
+    };
+    if !metadata.is_file() {
+        return ReflogTail::Unproven;
+    }
+    let length = metadata.len();
+    let start = length.saturating_sub(REFLOG_TAIL_BYTES);
+    let mut bytes = Vec::new();
+    if file.seek(SeekFrom::Start(start)).is_err()
+        || file
+            .take(REFLOG_TAIL_BYTES)
+            .read_to_end(&mut bytes)
+            .is_err()
+    {
+        return ReflogTail::Unproven;
+    }
+    parse_reflog_tail(&bytes, start == 0)
+}
+
+/// The newest entry of `bytes`, the end of a reflog; `whole` when `bytes`
+/// begin at the start of the file (so the first line is complete).
+fn parse_reflog_tail(bytes: &[u8], whole: bool) -> ReflogTail {
+    let trimmed = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    let line = match trimmed.iter().rposition(|byte| *byte == b'\n') {
+        Some(newline) => &trimmed[newline + 1..],
+        // No line break: the line is cut off at the front unless the read
+        // began at the start of the file.
+        None if whole => trimmed,
+        None => return ReflogTail::Unproven,
+    };
+    let Some(header) = line
+        .iter()
+        .position(|byte| *byte == b'\t')
+        .map(|tab| &line[..tab])
+    else {
+        return ReflogTail::Unproven;
+    };
+    let Ok(header) = std::str::from_utf8(header) else {
+        return ReflogTail::Unproven;
+    };
+    let mut fields = header.rsplit(' ');
+    let (Some(zone), Some(epoch)) = (fields.next(), fields.next()) else {
+        return ReflogTail::Unproven;
+    };
+    let zone_ok = zone.len() == 5
+        && zone.starts_with(['+', '-'])
+        && zone[1..].bytes().all(|byte| byte.is_ascii_digit());
+    match epoch.parse::<u64>() {
+        Ok(epoch) if zone_ok => ReflogTail::Entry(epoch),
+        _ => ReflogTail::Unproven,
+    }
+}
+
 /// File-system evidence that someone worked in `worktree` since `since`:
 /// `HEAD` (a checkout or switch), its reflog (a commit, reset or stash), or a changed file found by the changed-file
 /// probe or the modification-time walk; `None` when there is none.
@@ -674,7 +783,11 @@ pub(crate) fn recent_file_activity(
         }
         // `git commit`, `reset` and `stash` do not touch `HEAD` but append
         // to its reflog; a plain `git status` (an index refresh) does not.
-        if newer(&admin.join("logs").join("HEAD")) {
+        // The file's time is only a pre-filter: `git reflog expire`, `gc` or
+        // `maintenance` rewrite every reflog without adding an entry, so a
+        // recent time counts only when the newest entry is itself recent.
+        let reflog = admin.join("logs").join("HEAD");
+        if newer(&reflog) && newest_reflog_entry_is_activity(&reflog, since) {
             crate::worktree_status_activity::note_index_head_decides(
                 crate::worktree_status_activity::IDLE_STRIP_LOOK,
             );
@@ -1246,6 +1359,7 @@ impl Broker {
                 "measure_ms": report.measure_ms,
                 "memo_outdated": memo_outdated,
                 "refused": report.strip.refused,
+                "move_failed_causes": report.strip.move_failed_causes,
                 "more_remaining": report.strip.more_remaining,
                 "phase_ms": {
                     "discover": report.strip.discover_ms,
@@ -1359,6 +1473,7 @@ impl Broker {
         report.strip.checkouts_listed += 1;
         let discover_started = Instant::now();
         let candidates = super::strip::regenerable_candidates(&worktree, deadline);
+        super::strip::note_discovery_outcome(super::strip::DiscoveryLane::Idle, &candidates);
         report.strip.discover_ms = report
             .strip
             .discover_ms
@@ -1710,9 +1825,13 @@ impl Broker {
             }
             let _span = crate::phase_telemetry::span("checkout_idle_strip_kept_sample");
             let checkout_deadline = deadline.min(Instant::now() + IDLE_STRIP_CHECKOUT_BUDGET);
-            let Ok(candidates) =
-                super::strip::regenerable_candidates(&kept.worktree, checkout_deadline)
-            else {
+            let discovered =
+                super::strip::regenerable_candidates(&kept.worktree, checkout_deadline);
+            super::strip::note_discovery_outcome(
+                super::strip::DiscoveryLane::IdleKeptSample,
+                &discovered,
+            );
+            let Ok(candidates) = discovered else {
                 continue;
             };
             let covered: Vec<_> = candidates
@@ -2348,6 +2467,164 @@ mod tests {
             recent_file_activity(&linked, since, far()),
             Some("git_reflog")
         );
+    }
+
+    /// A repository whose only commit is `age_hours` old (a real entry in
+    /// `.git/logs/HEAD`), everything else aged past the window.
+    fn repository_with_commit_aged(
+        root: &Path,
+        age_hours: u64,
+    ) -> (PathBuf, std::time::SystemTime) {
+        let worktree = root.join("repo");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let git = |args: &[&str], date: Option<String>| {
+            let mut command = crate::git::git_command();
+            command
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(&worktree);
+            if let Some(date) = date {
+                command
+                    .env("GIT_COMMITTER_DATE", &date)
+                    .env("GIT_AUTHOR_DATE", date);
+            }
+            assert!(command.status().unwrap().success(), "git {args:?}");
+        };
+        git(&["init", "-q"], None);
+        std::fs::write(worktree.join("a.txt"), "x\n").unwrap();
+        git(&["add", "."], None);
+        let entry = std::time::SystemTime::now() - Duration::from_secs(age_hours * 3600);
+        let epoch = entry
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        git(&["commit", "-qm", "init"], Some(format!("{epoch} +0000")));
+        let old = std::time::SystemTime::now() - Duration::from_secs(10 * 3600);
+        for path in [
+            worktree.join(".git/index"),
+            worktree.join(".git/HEAD"),
+            worktree.join("a.txt"),
+            worktree.clone(),
+        ] {
+            set_mtime(&path, old);
+        }
+        let since = std::time::SystemTime::now() - Duration::from_secs(4 * 3600);
+        (worktree, since)
+    }
+
+    /// A bulk reflog rewrite (`reflog expire`, `gc`) moves the file's time
+    /// without adding an entry: not activity. Mutation caught: treating the
+    /// file time alone as evidence.
+    #[test]
+    fn a_rewritten_reflog_with_an_old_newest_entry_is_not_activity() {
+        let root = tempfile::tempdir().unwrap();
+        let (worktree, since) = repository_with_commit_aged(root.path(), 72);
+        let far = Instant::now() + Duration::from_secs(60);
+        assert!(
+            crate::git::git_command()
+                .args(["reflog", "expire", "--expire=never", "--all"])
+                .current_dir(&worktree)
+                .status()
+                .unwrap()
+                .success()
+        );
+        set_mtime(
+            &worktree.join(".git/logs/HEAD"),
+            std::time::SystemTime::now(),
+        );
+        assert_eq!(recent_file_activity(&worktree, since, far), None);
+    }
+
+    /// A real commit within the window is activity. Mutation caught: a
+    /// parser or comparison that calls every entry old.
+    #[test]
+    fn a_fresh_reflog_entry_is_activity() {
+        let root = tempfile::tempdir().unwrap();
+        let (worktree, since) = repository_with_commit_aged(root.path(), 0);
+        let far = Instant::now() + Duration::from_secs(60);
+        assert_eq!(
+            recent_file_activity(&worktree, since, far),
+            Some("git_reflog")
+        );
+    }
+
+    /// An unparsable newest line is kept as activity (fail closed), even
+    /// when the entries before it are old. Mutation caught: treating an
+    /// unparsable line as old.
+    #[test]
+    fn a_garbage_newest_reflog_line_is_activity() {
+        let root = tempfile::tempdir().unwrap();
+        let (worktree, since) = repository_with_commit_aged(root.path(), 72);
+        let far = Instant::now() + Duration::from_secs(60);
+        let reflog = worktree.join(".git/logs/HEAD");
+        let mut text = std::fs::read_to_string(&reflog).unwrap();
+        text.push_str("this is not a reflog entry\n");
+        std::fs::write(&reflog, text).unwrap();
+        assert_eq!(
+            recent_file_activity(&worktree, since, far),
+            Some("git_reflog")
+        );
+    }
+
+    /// An old file time is no activity whatever the content (the cheap
+    /// pre-filter), and the tail parser fails closed on every malformed
+    /// shape and reads a well-formed one.
+    #[test]
+    fn the_reflog_tail_parser_reads_entries_and_fails_closed() {
+        let entry = |epoch: u64| {
+            format!(
+                "{0} {0} A B <a@b> {epoch} +0200\tcommit: x\n",
+                "0".repeat(40)
+            )
+        };
+        let two = format!("{}{}", entry(100), entry(200));
+        assert_eq!(
+            parse_reflog_tail(two.as_bytes(), true),
+            ReflogTail::Entry(200)
+        );
+        assert_eq!(
+            parse_reflog_tail(entry(7).trim_end().as_bytes(), true),
+            ReflogTail::Entry(7)
+        );
+        assert_eq!(parse_reflog_tail(b"", true), ReflogTail::Unproven);
+        assert_eq!(parse_reflog_tail(b"\n", true), ReflogTail::Unproven);
+        assert_eq!(parse_reflog_tail(b"junk\n", true), ReflogTail::Unproven);
+        assert_eq!(
+            parse_reflog_tail(b"a b 12 +02\tm\n", true),
+            ReflogTail::Unproven
+        );
+        assert_eq!(
+            parse_reflog_tail(b"a b xx +0200\tm\n", true),
+            ReflogTail::Unproven
+        );
+        assert_eq!(
+            parse_reflog_tail(b"a b 12 +0200 no tab\n", true),
+            ReflogTail::Unproven
+        );
+        // The newest line is longer than the bytes read: cut off in front.
+        assert_eq!(
+            parse_reflog_tail(b"ome 12 +0200\tmessage\n", false),
+            ReflogTail::Unproven
+        );
+        // A future entry (clock skew) is not before the window.
+        let since = std::time::SystemTime::now() - Duration::from_secs(3600);
+        let root = tempfile::tempdir().unwrap();
+        let reflog = root.path().join("HEAD");
+        let future = std::time::SystemTime::now() + Duration::from_secs(86_400);
+        let epoch = future
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        std::fs::write(&reflog, entry(epoch)).unwrap();
+        assert!(newest_reflog_entry_is_activity(&reflog, since));
+        // A missing reflog and a link are unproven, hence activity.
+        assert!(newest_reflog_entry_is_activity(
+            &root.path().join("none"),
+            since
+        ));
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&reflog, &link).unwrap();
+        assert!(newest_reflog_entry_is_activity(&link, since));
     }
 
     /// A covered directory the strip would remove that was created or

@@ -239,6 +239,10 @@ pub(crate) fn status_activity(worktree: &Path, budget: Duration, cap: usize) -> 
     command
         .args([
             "--no-optional-locks",
+            // A user's fsmonitor setting must not start a daemon for each of
+            // hundreds of checkouts; the answer is the same without it.
+            "-c",
+            "core.fsmonitor=false",
             "status",
             "--porcelain=v1",
             "-z",
@@ -313,7 +317,9 @@ pub(crate) fn status_activity(worktree: &Path, budget: Duration, cap: usize) -> 
     if !activity.complete {
         crate::phase_telemetry::add("worktree_status_activity_capped", Duration::ZERO);
     }
-    crate::phase_telemetry::add("worktree_status_activity", started.elapsed());
+    // No `add("worktree_status_activity", ..)` here: the span at the top
+    // already counts this call and times it, and an `add` on top of it counted
+    // every completed call twice (count and time).
     activity
 }
 
@@ -603,6 +609,79 @@ mod tests {
             "{counts:?}"
         );
         assert!(!counts.contains_key("subprocess_git"), "{counts:?}");
+    }
+
+    /// A user's `core.fsmonitor` hook is not run by the activity look, so no
+    /// monitor starts per checkout. Mutation caught: the pin removed (the
+    /// hook runs and leaves its marker).
+    #[cfg(unix)]
+    #[test]
+    fn the_activity_look_does_not_run_a_configured_fsmonitor() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join("checkout");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let git = |args: &[&str]| {
+            let mut command = std::process::Command::new("git");
+            for (key, _) in std::env::vars_os() {
+                if key.to_string_lossy().starts_with("GIT_") {
+                    command.env_remove(key);
+                }
+            }
+            let output = command.args(args).current_dir(&worktree).output().unwrap();
+            assert!(output.status.success(), "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        let marker = dir.path().join("fsmonitor-ran");
+        let hook = dir.path().join("hook.sh");
+        std::fs::write(
+            &hook,
+            format!("#!/bin/sh\ntouch '{}'\nprintf '\\0'\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git(&["config", "core.fsmonitor", &hook.to_string_lossy()]);
+        std::fs::write(worktree.join("file"), "x\n").unwrap();
+        let activity = status_activity(&worktree, STATUS_ACTIVITY_BUDGET, STATUS_ACTIVITY_PATH_CAP);
+        assert!(!activity.timed_out);
+        assert!(!marker.exists(), "the fsmonitor hook ran");
+    }
+
+    /// A completed probe is one `worktree_status_activity` occurrence, not two:
+    /// the span counts and times it. Mutation caught: an `add` of the same name
+    /// beside the span.
+    #[cfg(unix)]
+    #[test]
+    fn a_completed_probe_is_counted_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join("checkout");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let mut command = std::process::Command::new("git");
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("GIT_") {
+                command.env_remove(key);
+            }
+        }
+        let output = command
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&worktree)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        std::fs::write(worktree.join("file"), "x\n").unwrap();
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let activity = {
+            let _installed = crate::phase_telemetry::install(recorder.clone());
+            status_activity(&worktree, STATUS_ACTIVITY_BUDGET, STATUS_ACTIVITY_PATH_CAP)
+        };
+        assert!(!activity.timed_out);
+        assert_eq!(activity.paths_examined, 1);
+        let (_, counts) = recorder.totals();
+        assert_eq!(
+            counts.get("worktree_status_activity"),
+            Some(&1),
+            "{counts:?}"
+        );
     }
 
     /// What decided a look is recorded once, under its name. Mutations

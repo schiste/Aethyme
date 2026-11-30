@@ -2311,7 +2311,7 @@ impl Broker {
         Some((head_ref, tip))
     }
 
-    pub(super) fn remote_tracking_default_tip(&self) -> Option<String> {
+    pub(crate) fn remote_tracking_default_tip(&self) -> Option<String> {
         let head_ref = self.repo.symbolic_ref("refs/remotes/origin/HEAD")?;
         let branch = head_ref.strip_prefix("refs/remotes/origin/")?;
         if branch.is_empty() || branch == "HEAD" {

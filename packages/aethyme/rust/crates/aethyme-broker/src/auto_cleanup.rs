@@ -32,7 +32,12 @@ use std::time::{Duration, Instant};
 use crate::types::{Session, SessionCleanupState, SessionOrigin};
 use crate::{Broker, BrokerOpError, GitRepo};
 
+/// Closed checkouts whose leaked artifact-use markers one apply pass may
+/// reconcile; the rest wait for the next pass.
+const AUTO_RECONCILE_MAX_CHECKOUTS_PER_PASS: usize = 16;
+
 mod fast_judging;
+mod stash_list_memo;
 use fast_judging::{CheckKind, timed};
 
 /// Fallback classification for ignored files and artifact-root symlinks.
@@ -4218,6 +4223,12 @@ pub(crate) fn proof_git_seam_for_test(
     )
 }
 
+/// Whether this thread runs proof-3 listings through the test script seam.
+#[cfg(test)]
+fn proof_git_seam_active() -> bool {
+    PROOF_GIT_PROGRAM_FOR_TEST.with(|cell| cell.borrow().is_some())
+}
+
 fn proof_git_command(dir: &Path, args: &[&str]) -> std::process::Command {
     #[cfg(test)]
     if let Some(script) = PROOF_GIT_PROGRAM_FOR_TEST.with(|cell| cell.borrow().clone()) {
@@ -4994,7 +5005,9 @@ pub(crate) fn stash_made_on_branch(
     main_root: &Path,
     branch: &str,
 ) -> Result<Option<String>, String> {
-    let stashes = git(main_root, &["stash", "list", "--format=%gs"])?;
+    let stashes = stash_list_memo::stash_listing(main_root, || {
+        git(main_root, &["stash", "list", "--format=%gs"])
+    })?;
     let made_here = [format!("WIP on {branch}:"), format!("On {branch}:")];
     Ok(stashes
         .lines()
@@ -5666,12 +5679,81 @@ const LIKELY_LANDED_PASS_LIMIT: usize = 64;
 /// by everything their proof read. A remembered decline only skips the
 /// landed lane; it never closes anything, and the abandonment window still
 /// applies.
+/// What a landed-lane decline depended on. `full` carries the default-branch
+/// tip. `tipless` is set only for a session with no representation record:
+/// its `no_session_commits` decline (head equal to the diff base, no merged
+/// pull request) reads nothing the tip can change, and carries `*` where the
+/// tip would be. With a representation record the decision does read the tip
+/// (its representing commit may land on a later tip), so there is no tipless
+/// key.
+#[derive(Debug)]
+struct DeclineMemoKey {
+    full: String,
+    tipless: Option<String>,
+}
+
 #[derive(Debug, Default)]
 struct LandedDeclineMemo {
     entries: std::collections::BTreeMap<i64, (String, String)>,
     /// Local branch tips from one `for-each-ref` listing, so a memo key
     /// reads a checkout's HEAD from its files instead of two Git processes.
     branch_tips: Option<std::collections::BTreeMap<String, String>>,
+    /// Each registered worktree's checked-out branch or detached commit
+    /// from one `git worktree list` (a child at ordinary disk priority), so
+    /// a memo key reads no file in the checkout: in the throttled worker
+    /// (`IOPOL_THROTTLE`) every cold file read waited ~110 ms on the worktree
+    /// volume, 30 to 130 times a pass.
+    worktree_heads: Option<std::collections::HashMap<PathBuf, ListedHead>>,
+}
+
+/// What `git worktree list` says a worktree has checked out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ListedHead {
+    /// A branch ref (`refs/heads/...`), resolved against the pass's tips as
+    /// a checkout's `HEAD` file would be.
+    Branch(String),
+    /// A detached `HEAD` commit.
+    Detached(String),
+}
+
+impl ListedHead {
+    pub(crate) fn from_inventory(
+        entries: Vec<crate::git::GitWorktreeInfo>,
+    ) -> std::collections::HashMap<PathBuf, ListedHead> {
+        entries
+            .into_iter()
+            .filter(|entry| !entry.bare)
+            .filter_map(|entry| {
+                let listed = match (entry.branch, entry.head) {
+                    (Some(branch), _) => ListedHead::Branch(branch),
+                    (None, Some(head)) if entry.detached => ListedHead::Detached(head),
+                    _ => return None,
+                };
+                Some((entry.path, listed))
+            })
+            .collect()
+    }
+}
+
+/// A checkout's HEAD commit from the pass's worktree listing and branch
+/// tips, the same value [`head_from_checkout_files`] reads from the files
+/// (a branch resolves through `tips`, a detached `HEAD` is its hex id).
+/// `None` when the worktree is not listed under exactly this path or
+/// anything is unusual, so the caller reads the files.
+pub(crate) fn head_from_worktree_listing(
+    worktree: &Path,
+    listing: &std::collections::HashMap<PathBuf, ListedHead>,
+    tips: Option<&std::collections::BTreeMap<String, String>>,
+) -> Option<String> {
+    match listing.get(worktree)? {
+        ListedHead::Branch(reference) => tips?.get(reference.as_str()).cloned(),
+        ListedHead::Detached(head)
+            if head.len() >= 40 && head.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+        {
+            Some(head.clone())
+        }
+        ListedHead::Detached(_) => None,
+    }
 }
 
 impl LandedDeclineMemo {
@@ -5687,10 +5769,39 @@ impl LandedDeclineMemo {
             let _span = crate::phase_telemetry::span("landed_memo_branch_tips");
             broker.repo_handle().local_branch_tips()
         };
+        let worktree_heads = {
+            let _span = crate::phase_telemetry::span("landed_memo_worktree_heads");
+            broker
+                .repo_handle()
+                .worktree_inventory()
+                .ok()
+                .map(ListedHead::from_inventory)
+        };
         Self {
             entries,
             branch_tips,
+            worktree_heads,
         }
+    }
+
+    /// A checkout's HEAD for the memo key: the pass's worktree listing,
+    /// then the checkout's files, then Git; `None` when none can say.
+    fn head_of(&self, worktree: &Path) -> Option<String> {
+        if let Some(head) = self.worktree_heads.as_ref().and_then(|listing| {
+            head_from_worktree_listing(worktree, listing, self.branch_tips.as_ref())
+        }) {
+            crate::phase_telemetry::add("landed_memo_head_from_listing", Duration::ZERO);
+            return Some(head);
+        }
+        if let Some(head) = self
+            .branch_tips
+            .as_ref()
+            .and_then(|tips| head_from_checkout_files(worktree, tips))
+        {
+            crate::phase_telemetry::add("landed_memo_head_from_files", Duration::ZERO);
+            return Some(head);
+        }
+        checkout_head(worktree)
     }
 
     /// What the decline depended on, or `None` when it cannot be read (then
@@ -5700,23 +5811,19 @@ impl LandedDeclineMemo {
         broker: &Broker,
         session: &Session,
         upstream_tip: Option<&str>,
-    ) -> Option<String> {
+    ) -> Option<DeclineMemoKey> {
         let tip = upstream_tip?;
         let worktree = Path::new(&session.worktree_path);
-        let head = match self
-            .branch_tips
-            .as_ref()
-            .and_then(|tips| head_from_checkout_files(worktree, tips))
-        {
-            Some(head) => {
-                crate::phase_telemetry::add("landed_memo_head_from_files", Duration::ZERO);
-                head
-            }
-            None => checkout_head(worktree)?,
-        };
+        let head_span = crate::phase_telemetry::span("landed_memo_key_head");
+        let head = self.head_of(worktree)?;
+        drop(head_span);
+        let _store_span = crate::phase_telemetry::span("landed_memo_key_store");
         let store = broker.store_ref();
         let merged = store
             .session_has_merged_pull_request_link(session.id)
+            .ok()?;
+        let unmerged = store
+            .session_has_unmerged_pull_request_link(session.id)
             .ok()?;
         let represented = store
             .session_representation(session.id, &head)
@@ -5729,18 +5836,53 @@ impl LandedDeclineMemo {
             .latest_session_holder_event(session.id)
             .ok()?
             .map_or_else(|| "none".to_string(), |event| event.id.to_string());
-        Some(format!(
-            "{head} {tip} merged={merged} represented={represented} holder={holder}"
-        ))
+        let tipless = (!represented).then(|| {
+            format!(
+                "{head} * base={} merged={merged} unmerged={unmerged} holder={holder}",
+                session.diff_base.as_deref().unwrap_or("none")
+            )
+        });
+        Some(DeclineMemoKey {
+            full: format!("{head} {tip} merged={merged} represented={represented} holder={holder}"),
+            tipless,
+        })
+    }
+
+    /// Why no remembered decline answered: `landed_decline_memo_miss_`
+    /// `no_record`, `head_changed`, `tip_changed` (same head, the tip moved),
+    /// or `other` (the remembered key differs in its evidence or the code is
+    /// not one that is skipped).
+    fn miss_counter(recorded: Option<&str>, key: &DeclineMemoKey) -> &'static str {
+        let Some(recorded) = recorded else {
+            return "landed_decline_memo_miss_no_record";
+        };
+        let mut recorded_parts = recorded.split(' ');
+        let mut full_parts = key.full.split(' ');
+        let (recorded_head, recorded_tip) = (recorded_parts.next(), recorded_parts.next());
+        let (head, tip) = (full_parts.next(), full_parts.next());
+        if recorded_head != head {
+            "landed_decline_memo_miss_head_changed"
+        } else if recorded_tip != tip && recorded_tip != Some("*") {
+            "landed_decline_memo_miss_tip_changed"
+        } else {
+            "landed_decline_memo_miss_other"
+        }
     }
 
     fn remembered(
         &self,
         session_id: i64,
-        key: &str,
+        key: &DeclineMemoKey,
     ) -> Option<crate::broker::LandedSessionDecline> {
-        let (recorded, code) = self.entries.get(&session_id)?;
-        if recorded != key {
+        let Some((recorded, code)) = self.entries.get(&session_id) else {
+            crate::phase_telemetry::add(Self::miss_counter(None, key), Duration::ZERO);
+            return None;
+        };
+        let matches_full = *recorded == key.full;
+        let matches_tipless =
+            code == "no_session_commits" && key.tipless.as_deref() == Some(recorded.as_str());
+        if !matches_full && !matches_tipless {
+            crate::phase_telemetry::add(Self::miss_counter(Some(recorded), key), Duration::ZERO);
             return None;
         }
         match code.as_str() {
@@ -5757,21 +5899,30 @@ impl LandedDeclineMemo {
         &mut self,
         broker: &Broker,
         session_id: i64,
-        key: Option<&str>,
+        key: Option<&DeclineMemoKey>,
         decline: Option<crate::broker::LandedSessionDecline>,
     ) {
         use crate::broker::LandedSessionDecline as Decline;
         let entry = match (key, decline) {
-            (
-                Some(key),
-                Some(
-                    reason @ (Decline::NoSessionCommits
-                    | Decline::NoLandingEvidence
-                    | Decline::HolderUnbound),
-                ),
-            ) => Some((key.to_string(), reason.code().to_string())),
+            (Some(key), Some(reason @ Decline::NoSessionCommits)) => Some((
+                key.tipless.clone().unwrap_or_else(|| key.full.clone()),
+                reason.code().to_string(),
+            )),
+            (Some(key), Some(reason @ (Decline::NoLandingEvidence | Decline::HolderUnbound))) => {
+                Some((key.full.clone(), reason.code().to_string()))
+            }
             _ => None,
         };
+        if entry.is_none() {
+            // The next lap's `no_record` misses come from these: a decline
+            // that depends on state outside the key (holder liveness,
+            // operations, uncommitted content, budget) is never remembered.
+            crate::phase_telemetry::add_keyed(
+                "landed_decline_memo_unrecorded",
+                decline.map_or("closed", crate::broker::LandedSessionDecline::code),
+                Duration::ZERO,
+            );
+        }
         let changed = match entry {
             Some(entry) => self.entries.insert(session_id, entry.clone()) != Some(entry),
             None => self.entries.remove(&session_id).is_some(),
@@ -8453,7 +8604,7 @@ impl Broker {
                 None
             };
             let remembered = memo_key
-                .as_deref()
+                .as_ref()
                 .and_then(|key| decline_memo.remembered(session.id, key));
             if let Some(reason) = remembered {
                 // Same head, same default-branch tip, same pull-request and
@@ -8497,7 +8648,7 @@ impl Broker {
                     summary.landed_closed += 1;
                     crate::phase_telemetry::add("landed_sessions_closed", elapsed);
                 }
-                decline_memo.record(self, session.id, memo_key.as_deref(), landed_decline);
+                decline_memo.record(self, session.id, memo_key.as_ref(), landed_decline);
                 self.record_landed_budget_outcome(
                     session.id,
                     landed_decline == Some(crate::broker::LandedSessionDecline::BudgetExhausted),
@@ -8780,15 +8931,19 @@ impl Broker {
             return Ok(judged);
         }
         let now = now_ms();
-        let merged_pull_requests = self
-            .store_ref()
-            .open_sessions_with_merged_pull_request()?
-            .into_iter()
-            .collect::<std::collections::BTreeSet<_>>();
-        let follow_ups = self
-            .store_ref()
-            .open_adopted_sessions_on_spawned_checkouts()
-            .unwrap_or_default();
+        let (merged_pull_requests, follow_ups) = {
+            let _span = crate::phase_telemetry::span("landed_likely_candidate_reads");
+            let merged_pull_requests = self
+                .store_ref()
+                .open_sessions_with_merged_pull_request()?
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>();
+            let follow_ups = self
+                .store_ref()
+                .open_adopted_sessions_on_spawned_checkouts()
+                .unwrap_or_default();
+            (merged_pull_requests, follow_ups)
+        };
         // One `for-each-ref --merged` walk over every local branch: bounded by
         // the lane deadline and timed, since it runs before any session.
         let (merged_branches, tips) = {
@@ -8801,6 +8956,7 @@ impl Broker {
                 self.repo_handle().local_branch_tips().unwrap_or_default(),
             )
         };
+        let selection_span = crate::phase_telemetry::span("landed_likely_selection");
         let after = self
             .store_ref()
             .meta_get(LIKELY_LANDED_CURSOR_KEY)
@@ -8858,6 +9014,7 @@ impl Broker {
         // usually close. Branch ancestry alone follows, then the rotation.
         likely.sort_by_key(|session| likely_landed_order(session.id, &merged_pull_requests, after));
         likely.truncate(LIKELY_LANDED_PASS_LIMIT);
+        drop(selection_span);
         if likely.is_empty() {
             return Ok(judged);
         }
@@ -8883,14 +9040,48 @@ impl Broker {
             }
         }
         let mut process_table = crate::session_holder::RecordedHolderProcessTable::default();
-        process_table.prime(self.store_ref(), &ids, deadline);
+        {
+            let _span = crate::phase_telemetry::span("landed_likely_process_table_prime");
+            process_table.prime(self.store_ref(), &ids, deadline);
+        }
         for session in likely {
             if deadline_expired(deadline) {
                 break;
             }
-            let key = decline_memo.key(self, &session, upstream_tip);
+            // A session the landed pre-check declines (a held claim, running
+            // work) needs no memo key: such a decline is never remembered, so
+            // the key would be read for nothing. A session with a remembered
+            // decline keeps the key and the memo's own skip.
+            let allow_snapshot = match deadline {
+                Some(deadline) => {
+                    deadline.saturating_duration_since(Instant::now())
+                        > crate::session_holder::PROCESS_TABLE_TIMEOUT + Duration::from_millis(100)
+                }
+                None => true,
+            };
+            let merged_lane = merged_pull_request_lane(
+                &session,
+                &merged_pull_requests,
+                &follow_ups,
+                merged_window_ms,
+            );
+            let prechecked = !decline_memo.entries.contains_key(&session.id)
+                && self.landed_precheck_would_decline(
+                    &session,
+                    merged_lane,
+                    now_ms(),
+                    &mut process_table,
+                    allow_snapshot,
+                    deadline,
+                );
+            let key = if prechecked {
+                None
+            } else {
+                let _span = crate::phase_telemetry::span("landed_likely_memo_key");
+                decline_memo.key(self, &session, upstream_tip)
+            };
             if key
-                .as_deref()
+                .as_ref()
                 .and_then(|key| decline_memo.remembered(session.id, key))
                 .is_some()
             {
@@ -8899,13 +9090,6 @@ impl Broker {
             let _grant =
                 (grant == Some(session.id)).then(|| crate::broker::long_proof_grant(session.id));
             judged.insert(session.id);
-            let allow_snapshot = match deadline {
-                Some(deadline) => {
-                    deadline.saturating_duration_since(Instant::now())
-                        > crate::session_holder::PROCESS_TABLE_TIMEOUT + Duration::from_millis(100)
-                }
-                None => true,
-            };
             summary.landed_examined += 1;
             crate::phase_telemetry::add("landed_sessions_examined", Duration::ZERO);
             crate::phase_telemetry::add_distinct("landed_sessions_examined", session.id);
@@ -8914,12 +9098,6 @@ impl Broker {
             // A spawned session whose every pull request merged takes the
             // shorter merged window and its stricter running-work checks; any
             // other session keeps the landed window.
-            let merged_lane = merged_pull_request_lane(
-                &session,
-                &merged_pull_requests,
-                &follow_ups,
-                merged_window_ms,
-            );
             let outcome = if merged_lane {
                 summary.merged_examined += 1;
                 crate::phase_telemetry::add("landed_merged_pr_examined", Duration::ZERO);
@@ -8979,6 +9157,15 @@ impl Broker {
             let merged_lane = merged_lane && !fell_back;
             let elapsed = started.elapsed();
             crate::phase_telemetry::add("landed_session_retirement", elapsed);
+            // The queue's own share of `landed_session_retirement` (the
+            // oldest-first lap adds the rest), and where it went by outcome.
+            crate::phase_telemetry::add("landed_likely_session", elapsed);
+            crate::phase_telemetry::add_keyed(
+                "landed_likely_session_by_outcome",
+                crate::broker::LandedSessionDecline::from_outcome(outcome)
+                    .map_or("closed", crate::broker::LandedSessionDecline::code),
+                elapsed,
+            );
             summary.landed_elapsed_ms = summary
                 .landed_elapsed_ms
                 .saturating_add(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
@@ -8994,7 +9181,7 @@ impl Broker {
             {
                 self.mark_landed_proof_unprovable(session.id);
             }
-            decline_memo.record(self, session.id, key.as_deref(), decline);
+            decline_memo.record(self, session.id, key.as_ref(), decline);
             match decline {
                 None => {
                     summary.landed_closed += 1;
@@ -10133,6 +10320,115 @@ impl Broker {
         })
     }
 
+    /// Remove the leaked artifact-use markers of one closed checkout that the
+    /// explicit reconcile proof clears (`gc artifact-use reconcile`), reusing
+    /// its plan and apply unchanged: closed cohort, registry witness, running
+    /// marker with a recorded identity whose PID/start token and process group
+    /// are gone, and the held-lock refusal. Pre-dispatch markers, markers
+    /// without an identity and live producers stay. Only marker files are
+    /// removed, under the caller's lifecycle claim; the checkout is not
+    /// touched. Returns whether any marker was removed.
+    fn auto_reconcile_artifact_use_markers(
+        &mut self,
+        candidate: &AutoCleanupCandidate,
+        deadline: Option<Instant>,
+    ) -> bool {
+        use crate::file_lock::artifact_use::{
+            ArtifactUseReconcileDisposition as Disposition,
+            ArtifactUseReconcileOutcomeKind as Outcome,
+        };
+        let _span = crate::phase_telemetry::span("artifact_use_auto_reconcile");
+        let count = |name: &'static str| crate::phase_telemetry::add(name, Duration::ZERO);
+        let session_id = candidate.spawned_owner.id;
+        let cohort = match self.closed_artifact_checkout_cohort_for_session_readonly(
+            session_id,
+            &candidate.worktree,
+            deadline,
+        ) {
+            Ok(ClosedArtifactCheckoutCohortResolution::Available(cohort)) => cohort,
+            _ => {
+                count("artifact_use_auto_reconcile_kept_unproven");
+                return false;
+            }
+        };
+        let primary_root = self.main_root().to_path_buf();
+        let registry = (|| {
+            let repository = crate::GitRepo::discover(&primary_root).ok()?;
+            let git_common_dir = repository.git_common_dir().ok()?;
+            let repository_key =
+                crate::host_state::repository_key(&primary_root, Some(&git_common_dir));
+            let host_database = self.host_operation_database_path().ok()?;
+            crate::worktree_registry::artifact_use_primary_root_witness_guard(
+                &host_database,
+                &primary_root,
+                &repository_key,
+            )
+            .ok()
+        })();
+        let Some(registry) = registry else {
+            count("artifact_use_auto_reconcile_kept_unproven");
+            return false;
+        };
+        let failed = |error: &std::io::Error| {
+            // A held lock or busy layout is a live user, not a failure.
+            count(if error.kind() == std::io::ErrorKind::WouldBlock {
+                "artifact_use_auto_reconcile_kept_live"
+            } else {
+                "artifact_use_auto_reconcile_failed"
+            });
+        };
+        let plan = match crate::file_lock::artifact_use::plan_artifact_use_marker_reconciliation(
+            &primary_root,
+            &candidate.worktree,
+            session_id,
+            &cohort,
+            &registry,
+        ) {
+            Ok(plan) => plan,
+            Err(error) => {
+                failed(&error);
+                return false;
+            }
+        };
+        let mut removable = 0_usize;
+        for marker in &plan.markers {
+            match &marker.disposition {
+                Disposition::RemoveIfConfirmed => removable += 1,
+                Disposition::Retain { .. } => count("artifact_use_auto_reconcile_kept_live"),
+                Disposition::Unknown { .. } => count("artifact_use_auto_reconcile_kept_unproven"),
+            }
+        }
+        if removable == 0 {
+            return false;
+        }
+        match crate::file_lock::artifact_use::apply_artifact_use_marker_reconciliation(
+            &primary_root,
+            &candidate.worktree,
+            session_id,
+            &cohort,
+            &registry,
+            &plan.digest,
+        ) {
+            Ok(report) => {
+                let mut removed = false;
+                for outcome in &report.outcomes {
+                    if matches!(outcome.outcome, Outcome::Removed { .. }) {
+                        removed = true;
+                        count("artifact_use_auto_reconcile_removed");
+                    }
+                }
+                if report.stopped.is_some() {
+                    count("artifact_use_auto_reconcile_failed");
+                }
+                removed
+            }
+            Err(error) => {
+                failed(&error);
+                false
+            }
+        }
+    }
+
     /// Revalidate every proof for each selected checkout, under the lock and
     /// immediately before removal, then remove the ones that still pass.
     pub(crate) fn auto_cleanup_apply(
@@ -10220,6 +10516,7 @@ impl Broker {
             self.record_auto_cleanup_report(&report)?;
             return Ok(report);
         }
+        let mut auto_reconciled = 0_usize;
         let mut attempted_any = false;
         let mut apply_gate_checks = AutoCleanupGateChecks::default();
         // Checkouts whose removal the deletion gate put off.
@@ -10242,16 +10539,38 @@ impl Broker {
                     ..Default::default()
                 });
             };
-            let artifact_use_reclaimer =
-                match crate::file_lock::artifact_use::try_artifact_use_reclaimer(
-                    self.main_root(),
-                    &candidate.worktree,
-                ) {
-                    Ok(crate::file_lock::artifact_use::ArtifactUseReclaimTry::Acquired(
-                        reclaimer,
-                    )) => reclaimer,
-                    Ok(crate::file_lock::artifact_use::ArtifactUseReclaimTry::Blocked(block)) => {
-                        let reason = match block {
+            let mut reclaim_attempt = crate::file_lock::artifact_use::try_artifact_use_reclaimer(
+                self.main_root(),
+                &candidate.worktree,
+            );
+            // Markers leaked by killed producers keep a closed checkout
+            // forever. Remove the ones the explicit reconcile proof clears,
+            // bounded per pass, then look again; the removal below still goes
+            // through this strict check.
+            if matches!(
+                &reclaim_attempt,
+                Ok(
+                    crate::file_lock::artifact_use::ArtifactUseReclaimTry::Blocked(
+                        crate::file_lock::artifact_use::ArtifactUseReclaimBlock::UnknownProducer { .. }
+                    )
+                )
+            ) && auto_reconciled < AUTO_RECONCILE_MAX_CHECKOUTS_PER_PASS
+                && !deadline_expired(deadline)
+            {
+                auto_reconciled += 1;
+                if self.auto_reconcile_artifact_use_markers(&candidate, deadline) {
+                    reclaim_attempt = crate::file_lock::artifact_use::try_artifact_use_reclaimer(
+                        self.main_root(),
+                        &candidate.worktree,
+                    );
+                }
+            }
+            let artifact_use_reclaimer = match reclaim_attempt {
+                Ok(crate::file_lock::artifact_use::ArtifactUseReclaimTry::Acquired(reclaimer)) => {
+                    reclaimer
+                }
+                Ok(crate::file_lock::artifact_use::ArtifactUseReclaimTry::Blocked(block)) => {
+                    let reason = match block {
                             crate::file_lock::artifact_use::ArtifactUseReclaimBlock::Contended => {
                                 "checkout has an active artifact producer; kept the worktree"
                             }
@@ -10262,17 +10581,17 @@ impl Broker {
                                 "artifact-use protection is unavailable; kept the worktree"
                             }
                         };
-                        keep_it(&mut report, reason.into());
-                        continue;
-                    }
-                    Err(error) => {
-                        keep_it(
-                            &mut report,
-                            format!("artifact-use inventory failed; kept the worktree: {error}"),
-                        );
-                        continue;
-                    }
-                };
+                    keep_it(&mut report, reason.into());
+                    continue;
+                }
+                Err(error) => {
+                    keep_it(
+                        &mut report,
+                        format!("artifact-use inventory failed; kept the worktree: {error}"),
+                    );
+                    continue;
+                }
+            };
             let _artifact_use_reclaimer = artifact_use_reclaimer;
             if let Some(reason) = crate::reclaim::open_file_snapshot_blocker_for_worktree(
                 &open_file_snapshot,
@@ -10809,6 +11128,61 @@ impl Broker {
 
 #[cfg(test)]
 mod tests {
+    /// The memo key's HEAD comes from the pass's worktree listing without
+    /// touching the checkout: the path below does not exist, so only the
+    /// listing can answer. A path the listing does not hold exactly, a
+    /// branch with no tip and a malformed detached id all decline (and the
+    /// files, then Git, answer, as before).
+    #[test]
+    fn the_memo_head_comes_from_the_worktree_listing_not_the_checkout() {
+        use super::{LandedDeclineMemo, ListedHead};
+        use std::collections::{BTreeMap, HashMap};
+        use std::path::PathBuf;
+
+        let ghost = PathBuf::from("/nonexistent-memo-head/listed");
+        let oid = "a".repeat(40);
+        let detached = "b".repeat(40);
+        let tips = BTreeMap::from([("refs/heads/work".to_string(), oid.clone())]);
+        let listing = HashMap::from([
+            (ghost.clone(), ListedHead::Branch("refs/heads/work".into())),
+            (
+                PathBuf::from("/nonexistent-memo-head/detached"),
+                ListedHead::Detached(detached.clone()),
+            ),
+            (
+                PathBuf::from("/nonexistent-memo-head/no-tip"),
+                ListedHead::Branch("refs/heads/unborn".into()),
+            ),
+            (
+                PathBuf::from("/nonexistent-memo-head/short"),
+                ListedHead::Detached("abc".into()),
+            ),
+        ]);
+        let memo = LandedDeclineMemo {
+            branch_tips: Some(tips),
+            worktree_heads: Some(listing),
+            ..LandedDeclineMemo::default()
+        };
+        assert_eq!(memo.head_of(&ghost), Some(oid));
+        assert_eq!(
+            memo.head_of(Path::new("/nonexistent-memo-head/detached")),
+            Some(detached)
+        );
+        for declined in ["no-tip", "short", "unlisted"] {
+            assert_eq!(
+                memo.head_of(&Path::new("/nonexistent-memo-head").join(declined)),
+                None,
+                "{declined}"
+            );
+        }
+        // Without a listing nothing answers for the missing checkout.
+        let without = LandedDeclineMemo {
+            branch_tips: memo.branch_tips.clone(),
+            ..LandedDeclineMemo::default()
+        };
+        assert_eq!(without.head_of(&ghost), None);
+    }
+
     #[test]
     fn retirement_reference_reads_honor_and_restore_git_deadlines() {
         use std::time::{Duration, Instant};
@@ -14793,6 +15167,190 @@ mod tests {
         assert_eq!(entry.apply_code.as_deref(), Some("artifact_use"));
     }
 
+    /// Counters, leftover markers and whether the checkout is still there
+    /// after unattended capacity removal passes over a merged closed checkout
+    /// whose marker `plant` leaves behind.
+    #[cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
+    fn unattended_marker_case(
+        plant: impl FnOnce(&Path, &Path, i64) -> Box<dyn FnOnce()>,
+    ) -> (std::collections::BTreeMap<String, u64>, usize, bool) {
+        let (_owner, _storage, mut broker) = landed_lane_fixture(None);
+        let (blocked_session, blocked) = closed_landed_checkout(&mut broker, "marked");
+        let (_filler, filler) = closed_landed_checkout(&mut broker, "filler");
+        record_merged_pull_request(&mut broker, blocked_session.id, 78);
+        let root = broker.main_root().to_path_buf();
+        let cleanup = plant(&root, &blocked, blocked_session.id);
+        std::fs::write(
+            root.join(".aethyme/config.toml"),
+            "[worktrees]\nmax_checkouts = 1\n",
+        )
+        .unwrap();
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let installed = crate::phase_telemetry::install(recorder.clone());
+        for _ in 0..4 {
+            if !blocked.exists() && !filler.exists() {
+                break;
+            }
+            let _ = broker.run_capacity_removal_slice(Instant::now()).unwrap();
+        }
+        drop(installed);
+        cleanup();
+        let mut markers = 0;
+        if let Ok(entries) = std::fs::read_dir(root.join(".aethyme/run/artifact-use")) {
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().ends_with(".markers") {
+                    markers += std::fs::read_dir(entry.path()).unwrap().count();
+                }
+            }
+        }
+        let counters = recorder
+            .totals()
+            .1
+            .into_iter()
+            .filter(|(name, _)| name.starts_with("artifact_use_auto_reconcile_"))
+            .collect();
+        (counters, markers, blocked.exists())
+    }
+
+    #[cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
+    fn plant_process_marker(
+        root: &Path,
+        checkout: &Path,
+        session_id: i64,
+        command: &str,
+        leader_exits: bool,
+    ) -> (std::process::Child, i32) {
+        use std::os::unix::process::CommandExt;
+        let admission = crate::file_lock::artifact_use::begin_artifact_use(
+            root,
+            checkout,
+            session_id,
+            "auto-reconcile-case",
+        )
+        .unwrap();
+        let crate::file_lock::artifact_use::ArtifactUseAdmission::Admitted(mut producer) =
+            admission
+        else {
+            panic!("artifact-use protocol should be available for this test");
+        };
+        let mut child = Command::new("sh")
+            .args(["-c", command])
+            .stdin(std::process::Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = i32::try_from(child.id()).unwrap();
+        producer.mark_process_started(&child, pgid).unwrap();
+        drop(producer);
+        if leader_exits {
+            drop(child.stdin.take());
+            child.wait().unwrap();
+        }
+        (child, pgid)
+    }
+
+    /// Unattended removal reconciles the leaked markers of a closed checkout
+    /// (the explicit proof, run automatically) and then removes the checkout.
+    #[cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn unattended_cleanup_reconciles_a_dead_producers_marker_and_removes_the_checkout() {
+        let (counters, markers, blocked_exists) = unattended_marker_case(|root, checkout, id| {
+            let (mut child, _) = plant_process_marker(root, checkout, id, "exit 0", false);
+            child.wait().unwrap();
+            Box::new(|| {})
+        });
+        assert_eq!(
+            counters.get("artifact_use_auto_reconcile_removed"),
+            Some(&1),
+            "{counters:?}"
+        );
+        assert_eq!(markers, 0, "the proven marker is removed");
+        assert!(
+            !blocked_exists,
+            "the strict removal then takes the checkout: {counters:?}"
+        );
+    }
+
+    /// Markers the proof does not clear are never touched, and keep the
+    /// checkout.
+    #[cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn unattended_cleanup_leaves_live_unproven_and_pre_dispatch_markers() {
+        // A live producer.
+        let (counters, markers, blocked_exists) = unattended_marker_case(|root, checkout, id| {
+            let (mut child, _) = plant_process_marker(root, checkout, id, "read x", false);
+            Box::new(move || {
+                drop(child.stdin.take());
+                child.wait().unwrap();
+            })
+        });
+        assert_eq!((markers, blocked_exists), (1, true), "{counters:?}");
+        assert_eq!(counters.get("artifact_use_auto_reconcile_removed"), None);
+        assert!(
+            counters
+                .get("artifact_use_auto_reconcile_kept_live")
+                .is_some_and(|n| *n >= 1),
+            "{counters:?}"
+        );
+
+        // A pre-dispatch marker.
+        let (counters, markers, blocked_exists) = unattended_marker_case(|root, checkout, id| {
+            let admission = crate::file_lock::artifact_use::begin_artifact_use(
+                root,
+                checkout,
+                id,
+                "auto-reconcile-pre",
+            )
+            .unwrap();
+            drop(admission);
+            Box::new(|| {})
+        });
+        assert_eq!((markers, blocked_exists), (1, true), "{counters:?}");
+        assert_eq!(counters.get("artifact_use_auto_reconcile_removed"), None);
+
+        // A running marker without a process identity.
+        let (counters, markers, blocked_exists) = unattended_marker_case(|root, checkout, id| {
+            let path = crate::file_lock::artifact_use::write_running_marker_for_test(
+                root,
+                checkout,
+                "identity-less",
+                None,
+            )
+            .unwrap();
+            // The helper names session 1; rewrite it to the session under test.
+            let mut marker: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            marker["session_id"] = id.into();
+            std::fs::write(&path, serde_json::to_vec(&marker).unwrap()).unwrap();
+            Box::new(|| {})
+        });
+        assert_eq!((markers, blocked_exists), (1, true), "{counters:?}");
+        assert_eq!(counters.get("artifact_use_auto_reconcile_removed"), None);
+        assert!(
+            counters
+                .get("artifact_use_auto_reconcile_kept_unproven")
+                .is_some_and(|n| *n >= 1),
+            "{counters:?}"
+        );
+
+        // A leader that exited while a descendant keeps its group alive.
+        let (counters, markers, blocked_exists) = unattended_marker_case(|root, checkout, id| {
+            let (_, pgid) = plant_process_marker(root, checkout, id, "sleep 30 & read x", true);
+            Box::new(move || {
+                // SAFETY: SIGKILL to the test's own process group.
+                unsafe { libc::kill(-pgid, libc::SIGKILL) };
+            })
+        });
+        assert_eq!((markers, blocked_exists), (1, true), "{counters:?}");
+        assert_eq!(counters.get("artifact_use_auto_reconcile_removed"), None);
+        assert!(
+            counters
+                .get("artifact_use_auto_reconcile_kept_unproven")
+                .is_some_and(|n| *n >= 1),
+            "{counters:?}"
+        );
+    }
+
     /// `count` closed spawned checkouts with no checkout cleanup request, and
     /// a complete path index.
     #[cfg(unix)]
@@ -15891,6 +16449,13 @@ mod tests {
                 )),
             )
             .unwrap();
+        age_session_activity(broker, session, hours);
+    }
+
+    /// Push a session's recorded and Git-visible activity `hours` into the
+    /// past without binding another holder event.
+    #[cfg(unix)]
+    fn age_session_activity(broker: &mut crate::Broker, session: &crate::Session, hours: u64) {
         let old_time = std::time::SystemTime::now() - Duration::from_secs(hours * 60 * 60);
         let old_ms = old_time
             .duration_since(std::time::UNIX_EPOCH)
@@ -18855,6 +19420,47 @@ mod tests {
         }
     }
 
+    /// The likely-landed queue reports its own per-session time, by outcome,
+    /// and the spans of its selection steps, apart from the oldest-first lap.
+    #[cfg(unix)]
+    #[test]
+    fn the_likely_landed_queue_attributes_its_time_by_outcome() {
+        let (_owner, _storage, mut broker) = landed_lane_fixture(None);
+        let root = broker.main_root().to_path_buf();
+        git(&root, &["remote", "set-head", "origin", "main"]);
+        let (landed, _) = landed_lane_session(
+            &mut broker,
+            "landed and attributed",
+            Some(aethyme_testkit::MergeStyle::MergeCommit),
+        );
+        record_merged_pull_request(&mut broker, landed.id, 22);
+        quiet_with_gone_holder(&mut broker, &landed, 30);
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let report = {
+            let _installed = crate::phase_telemetry::install(recorder.clone());
+            broker.auto_cleanup_now(None).unwrap().unwrap()
+        };
+        assert!(report.landed_sessions_closed >= 1, "{report:#?}");
+        let (_, counts) = recorder.totals();
+        for name in [
+            "landed_likely_session",
+            "landed_likely_candidate_reads",
+            "landed_likely_selection",
+            "landed_likely_process_table_prime",
+            "landed_likely_memo_key",
+        ] {
+            assert!(
+                counts.get(name).is_some_and(|count| *count >= 1),
+                "{name}: {counts:?}"
+            );
+        }
+        let attachments = recorder.attachments();
+        let by_outcome = attachments
+            .get("landed_likely_session_by_outcome")
+            .expect("per-outcome attribution");
+        assert_eq!(by_outcome["closed"]["count"], 1, "{by_outcome}");
+    }
+
     /// The retirement cursor resumes where the last pass stopped instead of
     /// restarting from the oldest session, and the report says where it is.
     #[cfg(unix)]
@@ -18911,6 +19517,181 @@ mod tests {
         assert_eq!(
             next_lap.landed_sessions_declined.get("no_landing_evidence"),
             Some(&3)
+        );
+    }
+
+    /// One landed-lane pass under a fresh telemetry recorder: the report and
+    /// the pass's `phase_counts`.
+    #[cfg(unix)]
+    fn counted_landed_pass(
+        broker: &mut crate::Broker,
+    ) -> (
+        super::AutoCleanupReport,
+        std::collections::BTreeMap<String, u64>,
+    ) {
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let report = {
+            let _installed = crate::phase_telemetry::install(recorder.clone());
+            broker.auto_cleanup_now(None).unwrap().unwrap()
+        };
+        (report, recorder.totals().1)
+    }
+
+    /// Move the fetched default-branch tip by landing an unrelated session.
+    #[cfg(unix)]
+    fn move_default_tip(broker: &mut crate::Broker, label: &str) {
+        landed_lane_session(
+            broker,
+            label,
+            Some(aethyme_testkit::MergeStyle::MergeCommit),
+        );
+    }
+
+    /// A session that never committed has no work to have landed whatever the
+    /// default branch does, so its `no_session_commits` decline survives a
+    /// tip move: no proof runs, and the skip is counted.
+    #[cfg(unix)]
+    #[test]
+    fn a_no_session_commits_decline_is_remembered_across_a_tip_move() {
+        let (_owner, _storage, mut broker) = landed_lane_fixture(None);
+        let session = broker.start_worktree("never committed", None).unwrap();
+        quiet_with_gone_holder(&mut broker, &session, 30);
+        let (first, _) = counted_landed_pass(&mut broker);
+        assert_eq!(first.landed_sessions_examined, 1, "{first:#?}");
+        assert_eq!(
+            first.landed_sessions_declined.get("no_session_commits"),
+            Some(&1),
+            "{first:#?}"
+        );
+
+        move_default_tip(&mut broker, "moves the default branch");
+        let (second, counts) = counted_landed_pass(&mut broker);
+        assert_eq!(
+            counts.get("landed_decline_memo_skips"),
+            Some(&1),
+            "{counts:?}"
+        );
+        assert_eq!(
+            second.landed_sessions_examined, 0,
+            "no proof runs: {second:#?}"
+        );
+        assert_eq!(
+            second.landed_sessions_declined.get("no_session_commits"),
+            Some(&1),
+            "{second:#?}"
+        );
+    }
+
+    /// The tipless memo is bound to the head: once the session commits it is
+    /// proved again.
+    #[cfg(unix)]
+    #[test]
+    fn a_no_session_commits_decline_is_proved_again_after_the_session_commits() {
+        let (_owner, _storage, mut broker) = landed_lane_fixture(None);
+        let session = broker.start_worktree("commits later", None).unwrap();
+        quiet_with_gone_holder(&mut broker, &session, 30);
+        counted_landed_pass(&mut broker);
+        move_default_tip(&mut broker, "moves the default branch");
+
+        let worktree = PathBuf::from(&session.worktree_path);
+        std::fs::write(worktree.join("later.txt"), "later\n").unwrap();
+        git(&worktree, &["add", "later.txt"]);
+        git(&worktree, &["commit", "-qm", "later"]);
+        // The same holder event: only the head changed.
+        age_session_activity(&mut broker, &session, 30);
+        let (report, counts) = counted_landed_pass(&mut broker);
+        assert_eq!(counts.get("landed_decline_memo_skips"), None, "{counts:?}");
+        assert_eq!(report.landed_sessions_examined, 1, "{report:#?}");
+        assert_eq!(
+            report.landed_sessions_declined.get("no_landing_evidence"),
+            Some(&1),
+            "{report:#?}"
+        );
+    }
+
+    /// The tipless memo is bound to the merged-pull-request state: a merged
+    /// pull request makes the same head provably landed.
+    #[cfg(unix)]
+    #[test]
+    fn a_no_session_commits_decline_is_proved_again_when_a_pull_request_merges() {
+        let (_owner, _storage, mut broker) = landed_lane_fixture(None);
+        let session = broker.start_worktree("merged elsewhere", None).unwrap();
+        quiet_with_gone_holder(&mut broker, &session, 30);
+        counted_landed_pass(&mut broker);
+        move_default_tip(&mut broker, "moves the default branch");
+        record_merged_pull_request(&mut broker, session.id, 31);
+
+        let (report, counts) = counted_landed_pass(&mut broker);
+        assert_eq!(counts.get("landed_decline_memo_skips"), None, "{counts:?}");
+        assert_eq!(report.landed_sessions_examined, 1, "{report:#?}");
+        assert_eq!(report.landed_sessions_closed, 1, "{report:#?}");
+    }
+
+    /// A decline that does read the tip (`no_landing_evidence`) is still
+    /// keyed on it, and the memo says why it missed.
+    #[cfg(unix)]
+    #[test]
+    fn decline_memo_misses_are_attributed_to_their_cause() {
+        let (_owner, _storage, mut broker) = landed_lane_fixture(None);
+        let (session, _) = landed_lane_session(&mut broker, "never lands", None);
+        quiet_with_gone_holder(&mut broker, &session, 30);
+        let (_, first) = counted_landed_pass(&mut broker);
+        assert_eq!(
+            first.get("landed_decline_memo_miss_no_record"),
+            Some(&1),
+            "{first:?}"
+        );
+
+        let (_, same) = counted_landed_pass(&mut broker);
+        assert_eq!(same.get("landed_decline_memo_skips"), Some(&1), "{same:?}");
+
+        move_default_tip(&mut broker, "moves the default branch");
+        let (_, moved) = counted_landed_pass(&mut broker);
+        assert_eq!(
+            moved.get("landed_decline_memo_miss_tip_changed"),
+            Some(&1),
+            "{moved:?}"
+        );
+        assert_eq!(moved.get("landed_decline_memo_skips"), None, "{moved:?}");
+    }
+
+    /// A decline the memo cannot remember (here an unmerged pull request) is
+    /// counted by kind, so the next lap's `no_record` misses are attributable;
+    /// a remembered decline is not counted.
+    #[cfg(unix)]
+    #[test]
+    fn unrecordable_declines_are_attributed_by_kind() {
+        let (_owner, _storage, mut broker) = landed_lane_fixture(None);
+        let (never_lands, _) = landed_lane_session(&mut broker, "never lands", None);
+        quiet_with_gone_holder(&mut broker, &never_lands, 30);
+        let (open_pr, _) = landed_lane_session(&mut broker, "open pull request", None);
+        quiet_with_gone_holder(&mut broker, &open_pr, 30);
+        broker
+            .store()
+            .connection()
+            .execute(
+                "INSERT INTO pull_request_session_links (repository, pr_number, session_id, linked_at, link_source) VALUES ('fixture', 7, ?1, 1, 'watch')",
+                [open_pr.id],
+            )
+            .unwrap();
+
+        let recorder = crate::phase_telemetry::Recorder::default();
+        {
+            let _installed = crate::phase_telemetry::install(recorder.clone());
+            broker.auto_cleanup_now(None).unwrap().unwrap();
+        }
+        let attachments = recorder.attachments();
+        let unrecorded = attachments
+            .get("landed_decline_memo_unrecorded")
+            .expect("the unmerged-pull-request decline is not remembered");
+        assert_eq!(
+            unrecorded["pull_request_unmerged"]["count"],
+            serde_json::json!(1),
+            "{unrecorded}"
+        );
+        assert!(
+            unrecorded.get("no_landing_evidence").is_none(),
+            "a remembered decline is not unrecorded: {unrecorded}"
         );
     }
 

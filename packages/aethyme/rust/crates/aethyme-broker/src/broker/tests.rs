@@ -274,6 +274,127 @@ fn finish_reuses_only_current_recorded_representation_without_a_history_walk() {
     );
 }
 
+/// The landed lane asks the same (head, target) question every lap of one
+/// gc pass; the broker's verdict cache answers the repeats, and any other
+/// head or target (a tip that moved, one that does not descend from the
+/// first, a head that moved) is searched in full.
+#[test]
+fn landing_on_delivery_targets_searches_each_exact_commit_pair_once() {
+    let (repo, git) = landing_fixture();
+    let base = git(&["rev-parse", "HEAD"]);
+    let storage = crate::test_storage::TestStorage::new();
+    let mut broker = storage.open(repo.path()).unwrap();
+    let session = broker.start_worktree("search-once", None).unwrap();
+    let worktree = Path::new(&session.worktree_path);
+    let work_git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(worktree)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    std::fs::write(worktree.join("feature.txt"), "work\n").unwrap();
+    work_git(&["add", "feature.txt"]);
+    work_git(&["commit", "-qm", "feature"]);
+    let head = crate::GitRepo::discover(worktree)
+        .unwrap()
+        .head_commit()
+        .unwrap();
+    // A squash lands the content under a different commit id.
+    std::fs::write(repo.path().join("feature.txt"), "work\n").unwrap();
+    git(&["add", "feature.txt"]);
+    git(&["commit", "-qm", "squash"]);
+    let squash = git(&["rev-parse", "HEAD"]);
+    let searches = crate::representation::test_landing_search_calls;
+    let recorder = crate::phase_telemetry::Recorder::default();
+    let _installed = crate::phase_telemetry::install(recorder.clone());
+    let counted = |name: &str| recorder.totals().1.get(name).copied().unwrap_or(0);
+
+    let before = searches();
+    let first = broker
+        .landing_on_delivery_targets(&head, std::slice::from_ref(&squash))
+        .unwrap()
+        .expect("content landed");
+    assert_eq!(first.1, crate::LandingEvidence::Content);
+    assert_eq!(searches(), before + 1);
+    assert_eq!(counted("landing_search_verdict_cache_miss"), 1);
+    assert_eq!(counted("landing_search_verdict_cache_hit"), 0);
+    // Every later lap reads the same verdict without a search.
+    for _ in 0..3 {
+        let again = broker
+            .landing_on_delivery_targets(&head, std::slice::from_ref(&squash))
+            .unwrap();
+        assert_eq!(again, Some(first.clone()));
+    }
+    assert_eq!(searches(), before + 1);
+    assert_eq!(counted("landing_search_verdict_cache_miss"), 1);
+    assert_eq!(counted("landing_search_verdict_cache_hit"), 3);
+
+    // A later tip that descends from the first is a different key: full search.
+    std::fs::write(repo.path().join("other.txt"), "other\n").unwrap();
+    git(&["add", "other.txt"]);
+    git(&["commit", "-qm", "unrelated"]);
+    let later = git(&["rev-parse", "HEAD"]);
+    let moved = searches();
+    assert!(
+        broker
+            .landing_on_delivery_targets(&head, std::slice::from_ref(&later))
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(searches(), moved + 1);
+
+    // A tip that does not descend from the first, without the work: a full
+    // search, and the remembered landing on the other tip is no evidence here.
+    git(&["checkout", "-q", "-b", "elsewhere", &base]);
+    std::fs::write(repo.path().join("elsewhere.txt"), "x\n").unwrap();
+    git(&["add", "elsewhere.txt"]);
+    git(&["commit", "-qm", "elsewhere"]);
+    let elsewhere = git(&["rev-parse", "HEAD"]);
+    let diverged = searches();
+    assert_eq!(
+        broker
+            .landing_on_delivery_targets(&head, std::slice::from_ref(&elsewhere))
+            .unwrap(),
+        None
+    );
+    assert_eq!(searches(), diverged + 1);
+    // The negative is answered from the cache too, and stays negative.
+    assert_eq!(
+        broker
+            .landing_on_delivery_targets(&head, std::slice::from_ref(&elsewhere))
+            .unwrap(),
+        None
+    );
+    assert_eq!(searches(), diverged + 1);
+
+    // A head that moved is a different key: full search against the old tip.
+    std::fs::write(worktree.join("more.txt"), "more\n").unwrap();
+    work_git(&["add", "more.txt"]);
+    work_git(&["commit", "-qm", "more"]);
+    let moved_head = crate::GitRepo::discover(worktree)
+        .unwrap()
+        .head_commit()
+        .unwrap();
+    let head_moved = searches();
+    assert_eq!(
+        broker
+            .landing_on_delivery_targets(&moved_head, std::slice::from_ref(&squash))
+            .unwrap(),
+        None
+    );
+    assert_eq!(searches(), head_moved + 1);
+}
+
 #[test]
 fn no_net_session_requires_a_current_remote_before_skipping_the_history_walk() {
     let (repo, git) = landing_fixture();
@@ -1454,4 +1575,48 @@ fn a_claim_nothing_overlaps_does_not_assess_other_sessions() {
         SessionStatus::Exited,
         "an overlapping claim still assesses its holder"
     );
+}
+
+#[test]
+fn the_landing_proof_skips_the_unsubmitted_commit_count_the_proof_never_reads() {
+    let (repo, _git) = landing_fixture();
+    let storage = crate::test_storage::TestStorage::new();
+    let mut broker = storage.open(repo.path()).unwrap();
+    let session = broker.start_worktree("proof-no-count", None).unwrap();
+    let worktree = Path::new(&session.worktree_path);
+    let work_git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(worktree)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}");
+    };
+    std::fs::write(worktree.join("unlanded.txt"), "never landed\n").unwrap();
+    work_git(&["add", "unlanded.txt"]);
+    work_git(&["commit", "-qm", "unlanded"]);
+    let checkout = crate::GitRepo::discover(worktree).unwrap();
+    let head = checkout.head_commit().unwrap();
+    let recorder = crate::phase_telemetry::Recorder::default();
+    let _installed = crate::phase_telemetry::install(recorder.clone());
+    let counted = |name: &str| recorder.totals().1.get(name).copied().unwrap_or(0);
+
+    let full = broker
+        .head_delivery(&session, &checkout, &head, &[])
+        .unwrap();
+    assert!(!full.head_is_delivered);
+    assert!(full.unsubmitted_commits > 0, "the finish path still counts");
+    assert_eq!(counted("head_delivery_unsubmitted_count_skipped"), 0);
+
+    let proof = broker
+        .head_delivery_for_landing(&session, &checkout, &head, &[])
+        .unwrap();
+    assert!(!proof.head_is_delivered);
+    assert!(!proof.on_remote_default && proof.default_landing.is_none());
+    assert_eq!(proof.unsubmitted_commits, 0);
+    assert_eq!(counted("head_delivery_unsubmitted_count_skipped"), 1);
 }

@@ -2366,8 +2366,24 @@ impl Broker {
         head: &str,
         delivery_targets: &[String],
     ) -> Result<Option<(String, crate::LandingEvidence, Option<String>)>, BrokerOpError> {
-        let mut landing_cache = crate::representation::LandingVerdictCache::default();
-        self.landing_on_delivery_targets_with_cache(head, delivery_targets, &mut landing_cache)
+        // The broker's own cache: a pass that judges the same sessions lap
+        // after lap (gc's landed lane) asked this question again for every
+        // lap and ran the whole content search each time. Keys are exact
+        // commit ids, so a moved head or tip is a different key and searches
+        // in full; only complete verdicts are kept. A re-entrant call (never
+        // expected) falls back to a throwaway cache. A hit is equivalent to
+        // a fresh search: it reads immutable objects, keys hold full ids, and
+        // the merge base is recomputed live. The cache is size-capped.
+        match self.landing_verdicts.try_borrow_mut() {
+            Ok(mut shared) => {
+                self.landing_on_delivery_targets_with_cache(head, delivery_targets, &mut shared)
+            }
+            Err(_) => self.landing_on_delivery_targets_with_cache(
+                head,
+                delivery_targets,
+                &mut crate::representation::LandingVerdictCache::default(),
+            ),
+        }
     }
 
     fn landing_on_delivery_targets_with_cache(

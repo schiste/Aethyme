@@ -26,6 +26,7 @@ mod background_priority;
 #[cfg(test)]
 mod journal_drift_tests;
 pub(crate) mod metrics_trim;
+pub(crate) mod pass_pacing;
 mod resume_backoff;
 mod tree_removal;
 pub(crate) mod unattended_pacing;
@@ -1328,6 +1329,11 @@ pub struct ArtifactSweepOutcome {
     pub complete: bool,
     /// The checkout auto-cleanup pass that ran in this sweep (#588), if any.
     pub auto_cleanup: Option<crate::AutoCleanupReport>,
+    /// The pass examined every closed session of its lap (no budget stopped
+    /// it) and the lap is still incomplete: what remains are queued
+    /// interrupted removals or blockers, not unvisited sessions. Another
+    /// pass right away would walk the same sessions again.
+    pub lap_exhausted: bool,
 }
 
 impl ArtifactSweepOutcome {
@@ -1341,6 +1347,7 @@ impl ArtifactSweepOutcome {
             blockers: ArtifactSweepBlockerSummary::default(),
             complete,
             auto_cleanup,
+            lap_exhausted: false,
         }
     }
 }
@@ -2796,6 +2803,60 @@ fn recovery_archive_disposition(
             ),
         )
     })
+}
+
+/// Every flag the admission guard reads. The guard and the trigger names
+/// both come from [`Self::triggers`], and destructuring there is exhaustive,
+/// so a flag added here without a trigger name does not compile.
+#[derive(Debug, Clone, Copy, Default)]
+struct AdmissionDue {
+    pressure_request: bool,
+    artifact_due: bool,
+    checkout_cleanup_due: bool,
+    session_retirement_due: bool,
+    compact_due: bool,
+    removal_trigger: Option<CheckoutRemovalTrigger>,
+    measurement_due: bool,
+    checkout_retirement_due: bool,
+    main_checkout_sync_due: bool,
+}
+
+impl AdmissionDue {
+    /// Names of what made the admission due, for pacing and the worker's row.
+    fn triggers(self) -> Vec<&'static str> {
+        let Self {
+            pressure_request,
+            artifact_due,
+            checkout_cleanup_due,
+            session_retirement_due,
+            compact_due,
+            removal_trigger,
+            measurement_due,
+            checkout_retirement_due,
+            main_checkout_sync_due,
+        } = self;
+        [
+            (pressure_request, "recovery_request"),
+            (artifact_due, "cache_backlog"),
+            (checkout_cleanup_due, "checkout_cleanup"),
+            (session_retirement_due, "session_retirement"),
+            (compact_due, "compact"),
+            (
+                removal_trigger == Some(CheckoutRemovalTrigger::Pressure),
+                "capacity_pressure",
+            ),
+            (
+                removal_trigger == Some(CheckoutRemovalTrigger::Steady),
+                "steady_removal",
+            ),
+            (measurement_due, "measurement"),
+            (checkout_retirement_due, "retirement_timer"),
+            (main_checkout_sync_due, "main_checkout_sync"),
+        ]
+        .into_iter()
+        .filter_map(|(due, name)| due.then_some(name))
+        .collect()
+    }
 }
 
 fn now_ms() -> i64 {
@@ -9537,6 +9598,17 @@ impl Broker {
             let _span = crate::phase_telemetry::span("worker_admission_compact_backfill");
             self.reconcile_compact_checkout_backfill()?;
         }
+        self.admit_artifact_sweep_worker(&root, pressure_request)
+    }
+
+    /// The admission checks and launch after the process-level suppression
+    /// checks: separate so tests reach the due checks and the pacing.
+    fn admit_artifact_sweep_worker(
+        &mut self,
+        root: &Path,
+        pressure_request: bool,
+    ) -> Result<(), BrokerOpError> {
+        let root = root.to_path_buf();
         // A live worker makes the due checks moot: nothing below may start a
         // second one, and a request that is due stays durable for the open
         // after the worker exits. Most opens on a busy repository found the
@@ -9587,18 +9659,31 @@ impl Broker {
             let namespace = self.artifact_sweep_namespace()?.to_string();
             artifact_due &= !worker_retry_pending(self.store(), &namespace, now)?;
         }
-        if !(artifact_due
-            || checkout_cleanup_due
-            || session_retirement_due
-            || compact_due
-            || capacity_removal_due
-            || measurement_due
-            || checkout_retirement_due
-            || main_checkout_sync_due)
-        {
+        // A pressure request alone never admits a worker: it only marks the
+        // trigger list below.
+        let due = AdmissionDue {
+            pressure_request: false,
+            artifact_due,
+            checkout_cleanup_due,
+            session_retirement_due,
+            compact_due,
+            removal_trigger,
+            measurement_due,
+            checkout_retirement_due,
+            main_checkout_sync_due,
+        };
+        if due.triggers().is_empty() {
             return Ok(());
         }
+        let triggers = AdmissionDue {
+            pressure_request,
+            ..due
+        }
+        .triggers();
         drop(due_checks);
+        if self.unattended_pass_paced(&triggers) {
+            return Ok(());
+        }
         let _launch = crate::phase_telemetry::span("worker_admission_launch");
         let Some((router, _engine)) = artifact_worker_binaries() else {
             if steady_removal_due {
@@ -9690,6 +9775,7 @@ impl Broker {
                 return Ok(());
             }
         };
+        command.env(pass_pacing::TRIGGER_ENV, triggers.join(","));
         configure_artifact_worker_process_group(&mut command);
         // Under the process-wide spawn lock: the worker lives for minutes and
         // must not inherit a pipe another thread is spawning a child with.
@@ -9751,6 +9837,8 @@ impl Broker {
         // For `broker status`: which `[cleanup]` source this run resolved.
         crate::cleanup_config::record_active(self.store_ref(), self.main_root());
         let worker_started = Instant::now();
+        self.record_unattended_pass_triggers();
+        let pass_start_fingerprint = self.pass_pacing_fingerprint();
         // The trash catch-up lane starts with the worker, as a process of
         // its own: the volume is usually idle early in a run, which is when
         // deletion is fast, and the other lanes take minutes. A separate
@@ -9761,8 +9849,18 @@ impl Broker {
         // Closed checkouts waiting: the retirement lane process judges them
         // continuously at normal disk priority, instead of this worker's
         // closed lap sharing its throttled 180 s window.
-        self.start_checkout_retirement_lane();
+        {
+            let _span = crate::phase_telemetry::span("artifact_worker_lane_launch");
+            self.start_checkout_retirement_lane();
+        }
         let result = self.run_artifact_sweep_recovery_worker_lanes();
+        // Recorded before the lock goes back (a worker admitted at once finds
+        // it) and before the measurement walk, which can last minutes and
+        // would otherwise move the recorded end time past its own work.
+        {
+            let _span = crate::phase_telemetry::span("artifact_worker_pass_end_record");
+            self.record_unattended_pass_end(pass_start_fingerprint);
+        }
         release_worker_lock();
         if !lane_started {
             // Entries the lanes moved into the trash during this run.
@@ -9774,6 +9872,78 @@ impl Broker {
         // pacer pauses are in the summary and the run's metric row.
         self.persist_unattended_pacing_summary();
         result
+    }
+
+    fn pass_pacing_fingerprint(&self) -> Option<pass_pacing::Fingerprint> {
+        pass_pacing::read_fingerprint(self.store_ref(), self.remote_tracking_default_tip())
+    }
+
+    /// Count why this worker was admitted, from the launcher's trigger list.
+    fn record_unattended_pass_triggers(&self) {
+        let names = std::env::var(pass_pacing::TRIGGER_ENV).unwrap_or_default();
+        let mut counted = false;
+        for name in names.split(',') {
+            if let Some(counter) = pass_pacing::trigger_counter(name) {
+                crate::phase_telemetry::add(counter, Duration::ZERO);
+                counted = true;
+            }
+        }
+        if !counted {
+            crate::phase_telemetry::add("gc_pass_trigger_unknown", Duration::ZERO);
+        }
+    }
+
+    /// Whether requests the worker could not finish are still held: they
+    /// stay durable across a deadline deferral or an overrun. Compaction is
+    /// left out: it is due without an outside cause and would pin the pass as
+    /// acting forever.
+    fn explicit_requests_held(&mut self) -> bool {
+        let artifact = self.artifact_sweep_backlog_pending().unwrap_or(false)
+            && crate::AutoCleanupPolicy::artifact_sweep_allowed(self.main_root());
+        artifact
+            || self
+                .auto_checkout_cleanup_recovery_requested()
+                .unwrap_or(false)
+            || self
+                .session_retirement_recovery_requested()
+                .unwrap_or(false)
+    }
+
+    /// Record how this pass ended, for the next admission's pacing (see
+    /// [`pass_pacing::pass_acted`]).
+    fn record_unattended_pass_end(&mut self, start: Option<pass_pacing::Fingerprint>) {
+        let Some(end) = self.pass_pacing_fingerprint() else {
+            return;
+        };
+        let pacing = unattended_pacing::current_summary(now_ms());
+        let held = self.explicit_requests_held();
+        let acted = pass_pacing::pass_acted(start.as_ref(), &end, pacing.as_ref(), held);
+        pass_pacing::write_last_pass(
+            self.store_ref(),
+            &pass_pacing::LastPass {
+                ended_ms: now_ms(),
+                acted,
+                fingerprint: end,
+            },
+        );
+    }
+
+    /// Whether pacing skips this admission: only soft lanes asked for it, the
+    /// last pass ended recently, and nothing new can have created work.
+    fn unattended_pass_paced(&self, triggers: &[&'static str]) -> bool {
+        // An empty list means a due lane without a trigger name: not paced.
+        if triggers.is_empty() || triggers.iter().copied().any(pass_pacing::is_hard_trigger) {
+            crate::phase_telemetry::add("gc_pass_pacing_bypassed_hard_trigger", Duration::ZERO);
+            return false;
+        }
+        let _span = crate::phase_telemetry::span("worker_admission_pacing");
+        let last = pass_pacing::read_last_pass(self.store_ref());
+        let Some(current) = self.pass_pacing_fingerprint() else {
+            return false;
+        };
+        let verdict = pass_pacing::decide(last.as_ref(), now_ms(), &current);
+        crate::phase_telemetry::add(verdict.counter(), Duration::ZERO);
+        matches!(verdict, pass_pacing::Verdict::Skip(_))
     }
 
     /// Whether this detached worker should start the trash catch-up lane:
@@ -10153,7 +10323,10 @@ impl Broker {
         // runs when the removal opens the tree, before any pacer gate. A slot
         // busy for one directory ends the sweep's waiting for the others;
         // the cache lane starts with a fresh pass either way.
-        crate::git_probe_cache::sweep_stale_probe_directories();
+        {
+            let _span = crate::phase_telemetry::span("artifact_worker_probe_directory_sweep");
+            crate::git_probe_cache::sweep_stale_probe_directories();
+        }
         unattended_pacing::clear_host_deleter_busy();
         // Removal is what frees a checkout slot: it goes first, before
         // retirement and cache work, under capacity pressure with the
@@ -10265,11 +10438,23 @@ impl Broker {
                         let deadline =
                             Instant::now() + artifact_worker_cache_pass_budget(remaining);
                         unattended_pacing::clear_host_deleter_busy();
-                        let pass = broker.sweep_artifacts_autonomously_with_deadline(
-                            policy,
-                            ArtifactSweepScope::AutomaticContinuation,
-                            Some(deadline),
-                        );
+                        let pass = {
+                            let _span = crate::phase_telemetry::span("artifact_worker_cache_pass");
+                            broker.sweep_artifacts_autonomously_with_deadline(
+                                policy,
+                                ArtifactSweepScope::AutomaticContinuation,
+                                Some(deadline),
+                            )
+                        };
+                        if pass
+                            .as_ref()
+                            .is_ok_and(|(outcome, _)| outcome.entries_reclaimed == 0)
+                        {
+                            crate::phase_telemetry::add(
+                                "artifact_worker_cache_pass_reclaimed_nothing",
+                                Duration::ZERO,
+                            );
+                        }
                         // Each tree removal gives the deleter slot back when
                         // it returns; nothing of this pass keeps it into the
                         // next one's discovery.
@@ -12331,6 +12516,20 @@ impl Broker {
                 ))?;
                 return Ok(());
             }
+            if pass_entries_reclaimed == 0 && outcome.lap_exhausted {
+                // Every session was examined and nothing was unlinked: the
+                // rest is queued or blocked work that only time or a new
+                // request changes. A second pass would walk the same
+                // sessions for the same result; wait for the retry time.
+                crate::phase_telemetry::add(
+                    "artifact_worker_cache_pass_lap_exhausted_stop",
+                    Duration::ZERO,
+                );
+                self.defer_artifact_sweep_worker(&format!(
+                    "lap_exhausted_no_progress passes={passes} entries={entries_reclaimed}"
+                ))?;
+                return Ok(());
+            }
             if pass_entries_reclaimed == 0 {
                 no_progress_passes = no_progress_passes.saturating_add(1);
                 if no_progress_passes >= ARTIFACT_SWEEP_WORKER_NO_PROGRESS_PASSES {
@@ -13215,7 +13414,11 @@ impl Broker {
             .collect::<Vec<_>>();
         let mut closed_cohort_index_failed = false;
         let closed_cohort_index_unresolved = if ignored_directory_policy.is_some() {
-            match self.advance_cleanup_cohort_scan(Some(discovery_deadline))? {
+            let cohort_scan = {
+                let _span = crate::phase_telemetry::span("artifact_sweep_cohort_scan");
+                self.advance_cleanup_cohort_scan(Some(discovery_deadline))?
+            };
+            match cohort_scan {
                 Some(state) if state.complete => {
                     closed_cohort_index_failed = state.unresolved_rows > 0;
                     state.unresolved_rows
@@ -13244,17 +13447,22 @@ impl Broker {
             let storage_context = self.storage_context().clone();
             let mut cache_bindings = Vec::new();
             let mut bindings_fully_enumerated = true;
-            match storage_context.preparation_cache_root_binding() {
-                Ok(Some(binding)) => cache_bindings.push(binding),
-                Ok(None) => {}
-                Err(_) => bindings_fully_enumerated = false,
-            }
-            match self.worktree_volume_preparation_cache_root_bindings() {
-                Ok(bindings) => cache_bindings.extend(bindings),
-                Err(_) => bindings_fully_enumerated = false,
+            {
+                let _span = crate::phase_telemetry::span("artifact_sweep_cache_bindings");
+                match storage_context.preparation_cache_root_binding() {
+                    Ok(Some(binding)) => cache_bindings.push(binding),
+                    Ok(None) => {}
+                    Err(_) => bindings_fully_enumerated = false,
+                }
+                match self.worktree_volume_preparation_cache_root_bindings() {
+                    Ok(bindings) => cache_bindings.extend(bindings),
+                    Err(_) => bindings_fully_enumerated = false,
+                }
             }
             cache_bindings.sort_by(|left, right| left.path.cmp(&right.path));
             cache_bindings.dedup_by(|left, right| left.path == right.path);
+            let preparation_recovery_span =
+                crate::phase_telemetry::span("artifact_sweep_cache_recovery");
             let preparation_sweep = match storage_context.host_resource_db_path.as_deref() {
                 Some(resource_db_path) => {
                     crate::storage::recover_preparation_caches_for_bindings(
@@ -13274,6 +13482,7 @@ impl Broker {
                     ),
                 },
             };
+            drop(preparation_recovery_span);
             preparation_entries_reclaimed = preparation_sweep.filesystem_entries_reclaimed;
             preparation_cache_bytes_reclaimed = preparation_sweep.bytes_reclaimed;
             preparation_bytes_accounting_complete = preparation_sweep.complete;
@@ -13457,6 +13666,7 @@ impl Broker {
                 }),
         );
         let mut visited_any = false;
+        let mut lap_exhausted = false;
         loop {
             // Checked before the session is taken, so the cursor names the
             // last session actually visited and the next pass starts here.
@@ -13467,11 +13677,15 @@ impl Broker {
                 break;
             }
             if sessions.is_empty() {
+                let _span = crate::phase_telemetry::span("artifact_sweep_session_page");
                 sessions.extend(pages.next_page(self.store())?);
             }
             let Some(session) = sessions.pop_front() else {
+                // The pages ran out: no budget stopped this walk.
+                lap_exhausted = true;
                 break;
             };
+            crate::phase_telemetry::add("artifact_sweep_sessions_visited", Duration::ZERO);
             visited_any = true;
             last_visited = session.id;
             let mut session_scan_complete = true;
@@ -13498,6 +13712,7 @@ impl Broker {
                 let cohort = if closed_cohort_index_failed {
                     None
                 } else {
+                    let _span = crate::phase_telemetry::span("artifact_sweep_cohort_lookup");
                     self.closed_artifact_checkout_cohort_for_session(
                         session.id,
                         &root,
@@ -13559,6 +13774,7 @@ impl Broker {
                 }
             }
             let ownership = {
+                let _span = crate::phase_telemetry::span("artifact_sweep_ownership_proof");
                 let _git_deadline = crate::git::limit_git_until(discovery_deadline);
                 self.is_broker_owned_worktree_checked(&session, &root)
             };
@@ -13592,6 +13808,7 @@ impl Broker {
                 }
             }
             let checkout_result = {
+                let _span = crate::phase_telemetry::span("artifact_sweep_git_discover");
                 let _git_deadline = crate::git::limit_git_until(discovery_deadline);
                 GitRepo::discover(&root)
             };
@@ -13615,13 +13832,17 @@ impl Broker {
             let mut ignored_directory_candidates = BTreeSet::new();
             let mut ignored_directory_discovery_complete = true;
             if let Some(cleanup_policy) = ignored_directory_policy.as_ref() {
-                match discover_ignored_directory_roots_bounded(
+                let ignored_discovery_span =
+                    crate::phase_telemetry::span("artifact_sweep_ignored_discovery");
+                let ignored_discovery_result = discover_ignored_directory_roots_bounded(
                     &root,
                     &checkout,
                     &policy.artefact_directories,
                     discovery_deadline,
                     discovery_entry_budget,
-                ) {
+                );
+                drop(ignored_discovery_span);
+                match ignored_discovery_result {
                     Ok(discovery) => {
                         ignored_directory_discovery_complete = discovery.complete;
                         if expected_ignored_cohort.is_some()
@@ -13673,6 +13894,7 @@ impl Broker {
                     }
                 }
             }
+            let artifact_walk_span = crate::phase_telemetry::span("artifact_sweep_artifact_walk");
             let discovery = match ignored_directory_discovery.as_ref() {
                 Some(ignored) => collect_artifact_dirs_bounded_with_opaque_ignored_roots(
                     &root,
@@ -13694,6 +13916,7 @@ impl Broker {
                     discovery_entry_budget,
                 ),
             };
+            drop(artifact_walk_span);
             let discovery_complete = discovery.complete && ignored_directory_discovery_complete;
             let mut found = discovery.classified;
             // Interrupted trees are injected ahead of newly discovered caches:
@@ -13779,6 +14002,12 @@ impl Broker {
                     .ok()
                     .is_none_or(|canonical| !revoked_targets.contains(&canonical))
             });
+            if !pending_in_worktree.is_empty() {
+                crate::phase_telemetry::add(
+                    "artifact_sweep_interrupted_paths_resume_attempted",
+                    Duration::ZERO,
+                );
+            }
             pending_in_worktree.extend(found);
             let mut found = pending_in_worktree;
             if !ignored_directory_candidates.is_empty() {
@@ -13788,6 +14017,7 @@ impl Broker {
                         .any(|ignored_root| dir.starts_with(ignored_root))
                 });
                 if let Some(cleanup_policy) = ignored_directory_policy.as_ref() {
+                    let _span = crate::phase_telemetry::span("artifact_sweep_ignored_reclaim");
                     let ignored_progress = self.reclaim_ignored_directory_roots_under_claims(
                         &root,
                         expected_ignored_cohort.as_ref(),
@@ -13820,6 +14050,7 @@ impl Broker {
                     continue;
                 };
                 let ignored = {
+                    let _span = crate::phase_telemetry::span("artifact_sweep_git_ignore_check");
                     let _git_deadline = crate::git::limit_git_until(discovery_deadline);
                     checkout.path_is_ignored_checked(&relative)
                 };
@@ -14312,7 +14543,12 @@ impl Broker {
         // close is about one session's build output (#588). Its failure must
         // not stop the sweep any more than the sweep's may stop a command.
         let auto_cleanup = if closed_session_id.is_none() && scope_runs_checkout_cleanup(scope) {
-            match self.auto_remove_disposable_checkouts(Some(checkout_cleanup_deadline)) {
+            let checkout_cleanup_span =
+                crate::phase_telemetry::span("artifact_sweep_checkout_cleanup");
+            let cleanup_result =
+                self.auto_remove_disposable_checkouts(Some(checkout_cleanup_deadline));
+            drop(checkout_cleanup_span);
+            match cleanup_result {
                 Ok(report) => {
                     // This runs under the sweep's GC lock. A detached cleanup
                     // pass holds that same lock through generation completion,
@@ -14351,7 +14587,19 @@ impl Broker {
             blockers: blocker_summary,
             complete: scan_completed,
             auto_cleanup,
+            lap_exhausted: lap_exhausted && !scan_completed,
         };
+        if lap_exhausted && !scan_completed {
+            crate::phase_telemetry::add("artifact_sweep_lap_exhausted_incomplete", Duration::ZERO);
+            // Interrupted removals still queued after every session was
+            // examined, and the blockers that held them back.
+            for _ in 0..interrupted_paths.len().min(1_000) {
+                crate::phase_telemetry::add(
+                    "artifact_sweep_interrupted_paths_still_queued",
+                    Duration::ZERO,
+                );
+            }
+        }
         self.record_last_artifact_sweep_report(now, scope, &outcome);
         Ok((outcome, entries_reclaimed))
     }
@@ -16255,6 +16503,173 @@ mod tests {
         }
         assert_eq!(broker.take_coalesced_artifact_worker_requests().unwrap(), 3);
         assert_eq!(broker.take_coalesced_artifact_worker_requests().unwrap(), 0);
+    }
+
+    fn idle_last_pass(broker: &Broker, ended_ms: i64) {
+        let fingerprint = broker.pass_pacing_fingerprint().expect("fingerprint");
+        pass_pacing::write_last_pass(
+            broker.store_ref(),
+            &pass_pacing::LastPass {
+                ended_ms,
+                acted: false,
+                fingerprint,
+            },
+        );
+    }
+
+    fn admission_counters(
+        broker: &mut Broker,
+        root: &Path,
+    ) -> std::collections::BTreeMap<String, u64> {
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let installed = crate::phase_telemetry::install(recorder.clone());
+        broker.admit_artifact_sweep_worker(root, false).unwrap();
+        drop(installed);
+        recorder
+            .totals()
+            .1
+            .iter()
+            .map(|(name, count)| (name.to_string(), *count))
+            .collect()
+    }
+
+    #[test]
+    fn an_idle_unattended_pass_inside_the_window_is_skipped() {
+        let root = tempfile::tempdir().unwrap();
+        let (_storage, mut broker) = pacing_fixture_broker(root.path());
+        // The first admission claims the one-shot main-checkout sync slot,
+        // which is a hard trigger; the next one has only soft lanes due.
+        admission_counters(&mut broker, root.path());
+        idle_last_pass(&broker, now_ms());
+        let counters = admission_counters(&mut broker, root.path());
+        assert_eq!(
+            counters.get("gc_pass_pacing_skipped_idle_window"),
+            Some(&1),
+            "{counters:?}"
+        );
+        assert!(!counters.contains_key("gc_pass_pacing_ran_new_work"));
+        assert!(!counters.contains_key("worker_admission_launch"));
+    }
+
+    #[test]
+    fn new_work_since_the_last_pass_is_admitted_immediately() {
+        let root = tempfile::tempdir().unwrap();
+        let (_storage, mut broker) = pacing_fixture_broker(root.path());
+        admission_counters(&mut broker, root.path());
+        idle_last_pass(&broker, now_ms());
+        // A closed session or a trashed checkout asks for a retirement run.
+        std::thread::sleep(Duration::from_millis(2));
+        broker.request_checkout_retirement_run();
+        let counters = admission_counters(&mut broker, root.path());
+        assert_eq!(
+            counters.get("gc_pass_pacing_ran_new_work"),
+            Some(&1),
+            "{counters:?}"
+        );
+        assert!(!counters.contains_key("gc_pass_pacing_skipped_idle_window"));
+    }
+
+    #[test]
+    fn an_idle_pass_older_than_the_window_is_admitted() {
+        let root = tempfile::tempdir().unwrap();
+        let (_storage, mut broker) = pacing_fixture_broker(root.path());
+        admission_counters(&mut broker, root.path());
+        idle_last_pass(&broker, now_ms() - pass_pacing::IDLE_WINDOW_MS - 1);
+        let counters = admission_counters(&mut broker, root.path());
+        assert_eq!(
+            counters.get("gc_pass_pacing_ran_window_elapsed"),
+            Some(&1),
+            "{counters:?}"
+        );
+    }
+
+    #[test]
+    fn an_empty_trigger_list_is_never_paced() {
+        let root = tempfile::tempdir().unwrap();
+        let (_storage, broker) = pacing_fixture_broker(root.path());
+        idle_last_pass(&broker, now_ms());
+        assert!(!broker.unattended_pass_paced(&[]));
+        assert!(broker.unattended_pass_paced(&["compact"]));
+    }
+
+    #[test]
+    fn every_admission_due_flag_has_a_trigger_name() {
+        let none = AdmissionDue::default();
+        assert!(none.triggers().is_empty());
+        let single = [
+            AdmissionDue {
+                pressure_request: true,
+                ..none
+            },
+            AdmissionDue {
+                artifact_due: true,
+                ..none
+            },
+            AdmissionDue {
+                checkout_cleanup_due: true,
+                ..none
+            },
+            AdmissionDue {
+                session_retirement_due: true,
+                ..none
+            },
+            AdmissionDue {
+                compact_due: true,
+                ..none
+            },
+            AdmissionDue {
+                removal_trigger: Some(CheckoutRemovalTrigger::Pressure),
+                ..none
+            },
+            AdmissionDue {
+                removal_trigger: Some(CheckoutRemovalTrigger::Steady),
+                ..none
+            },
+            AdmissionDue {
+                measurement_due: true,
+                ..none
+            },
+            AdmissionDue {
+                checkout_retirement_due: true,
+                ..none
+            },
+            AdmissionDue {
+                main_checkout_sync_due: true,
+                ..none
+            },
+        ];
+        for due in single {
+            let triggers = due.triggers();
+            assert_eq!(triggers.len(), 1, "{due:?}");
+            assert!(pass_pacing::trigger_counter(triggers[0]).is_some());
+        }
+    }
+
+    #[test]
+    fn an_explicit_request_is_never_paced() {
+        let root = tempfile::tempdir().unwrap();
+        let (_storage, mut broker) = pacing_fixture_broker(root.path());
+        admission_counters(&mut broker, root.path());
+        idle_last_pass(&broker, now_ms());
+        // A pressure recovery request (the explicit lane) bypasses pacing.
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let installed = crate::phase_telemetry::install(recorder.clone());
+        broker
+            .admit_artifact_sweep_worker(root.path(), true)
+            .unwrap();
+        drop(installed);
+        let totals = recorder.totals().1;
+        assert_eq!(totals.get("gc_pass_pacing_bypassed_hard_trigger"), Some(&1));
+        assert!(!totals.contains_key("gc_pass_pacing_skipped_idle_window"));
+        assert!(!pass_pacing::is_hard_trigger("compact"));
+        assert!(
+            broker.unattended_pass_paced(&["retirement_timer"]),
+            "soft lanes alone are paced"
+        );
+        assert!(
+            !broker.unattended_pass_paced(&["retirement_timer", "checkout_cleanup"]),
+            "an explicit cleanup request is not"
+        );
     }
 
     /// A worker whose singleton another worker keeps through the handoff
@@ -18300,6 +18715,132 @@ mod tests {
         Broker::open_with_options(root, options).unwrap()
     }
 
+    fn lap_loop_fixture() -> (tempfile::TempDir, crate::test_storage::TestStorage) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("README.md"), "fixture\n").unwrap();
+        git(root, &["add", "README.md"]);
+        git(root, &["commit", "-qm", "fixture"]);
+        std::fs::create_dir_all(root.join(".aethyme")).unwrap();
+        (tmp, crate::test_storage::TestStorage::new())
+    }
+
+    fn count_artifact_loop_passes(exhausted: bool) -> (usize, bool) {
+        let (tmp, storage) = lap_loop_fixture();
+        let mut broker = storage.open(tmp.path()).unwrap();
+        broker
+            .artifact_sweep_meta_set(ARTIFACT_SWEEP_RECOVERY_REQUESTED_KEY, "7")
+            .unwrap();
+        let policy = load_retention_policy(tmp.path()).unwrap();
+        let mut passes = 0usize;
+        broker
+            .run_artifact_sweep_recovery_worker_loop(
+                &policy,
+                7,
+                Some(ARTIFACT_SWEEP_WORKER_MAX_PASSES),
+                None,
+                |_broker, _policy, _remaining| {
+                    passes += 1;
+                    Ok((
+                        ArtifactSweepOutcome {
+                            lap_exhausted: exhausted,
+                            ..ArtifactSweepOutcome::no_work(false, None)
+                        },
+                        0,
+                    ))
+                },
+            )
+            .unwrap();
+        let deferred = test_worker_retry_pending(&mut broker, now_ms()).unwrap();
+        (passes, deferred)
+    }
+
+    #[test]
+    fn exhausted_lap_without_progress_stops_the_worker_after_one_pass() {
+        let (passes, deferred) = count_artifact_loop_passes(true);
+        assert_eq!(
+            passes, 1,
+            "an exhausted lap that unlinked nothing is not repeated"
+        );
+        assert!(deferred, "the request waits for its retry time");
+        // Control: the same outcome from a pass stopped by its budget keeps
+        // the three-pass no-progress allowance.
+        let (passes, deferred) = count_artifact_loop_passes(false);
+        assert_eq!(passes, ARTIFACT_SWEEP_WORKER_NO_PROGRESS_PASSES);
+        assert!(deferred);
+    }
+
+    #[test]
+    fn exhausted_lap_with_progress_keeps_going() {
+        let (tmp, storage) = lap_loop_fixture();
+        let mut broker = storage.open(tmp.path()).unwrap();
+        broker
+            .artifact_sweep_meta_set(ARTIFACT_SWEEP_RECOVERY_REQUESTED_KEY, "7")
+            .unwrap();
+        let policy = load_retention_policy(tmp.path()).unwrap();
+        let mut passes = 0usize;
+        broker
+            .run_artifact_sweep_recovery_worker_loop(
+                &policy,
+                7,
+                Some(ARTIFACT_SWEEP_WORKER_MAX_PASSES),
+                None,
+                |_broker, _policy, _remaining| {
+                    passes += 1;
+                    let reclaimed = usize::from(passes == 1);
+                    Ok((
+                        ArtifactSweepOutcome {
+                            lap_exhausted: true,
+                            ..ArtifactSweepOutcome::no_work(false, None)
+                        },
+                        reclaimed,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            passes, 2,
+            "unlinking entries earns one more pass, then the lap stops"
+        );
+    }
+
+    #[test]
+    fn sweep_pass_that_examines_every_session_but_stays_incomplete_reports_it() {
+        let (tmp, storage) = lap_loop_fixture();
+        let root = tmp.path().to_path_buf();
+        std::fs::write(
+            root.join(".aethyme/broker.toml"),
+            "[retention]\nartifact_reclaim_days = 0\nartifact_sweep_budget_ms = 5000\n",
+        )
+        .unwrap();
+        let mut broker = storage.open(&root).unwrap();
+        let live = broker.start_worktree("live alias owner", None).unwrap();
+        let worktree = PathBuf::from(&live.worktree_path);
+        let now = now_ms();
+        let connection = rusqlite::Connection::open(broker.store().db_path()).unwrap();
+        // A closed row that names the live session's checkout: it is
+        // sheltered, so the lap cannot finish, but every session is examined.
+        connection
+            .execute(
+                "INSERT INTO sessions (worktree_path, branch, origin, status,
+                 cleanup_state, closed_at, created_at, updated_at, last_activity_at)
+             VALUES (?1, 'agent/leftover', 'adopted', 'cleaned', 'closed', ?2, ?2, ?2, ?2)",
+                rusqlite::params![worktree.to_string_lossy(), now - 10 * 86_400_000],
+            )
+            .unwrap();
+        drop(connection);
+        let policy = load_retention_policy(&root).unwrap();
+        let (outcome, _) = broker
+            .sweep_artifacts_autonomously_with_progress(
+                &policy,
+                ArtifactSweepScope::AutomaticContinuation,
+            )
+            .unwrap();
+        assert!(!outcome.complete, "{outcome:?}");
+        assert!(outcome.lap_exhausted, "{outcome:?}");
+    }
+
     #[test]
     fn incomplete_worker_keeps_request_and_a_new_pressure_request_retries_it() {
         let tmp = tempfile::tempdir().unwrap();
@@ -18331,6 +18872,7 @@ mod tests {
                             directories_reclaimed: 0,
                             complete: false,
                             auto_cleanup: None,
+                            lap_exhausted: false,
                             ..ArtifactSweepOutcome::no_work(false, None)
                         },
                         0,
@@ -18375,6 +18917,7 @@ mod tests {
                             entries_reclaimed: 1,
                             complete: true,
                             auto_cleanup: None,
+                            lap_exhausted: false,
                             ..ArtifactSweepOutcome::no_work(true, None)
                         },
                         1,
@@ -19741,6 +20284,7 @@ mod tests {
                             entries_reclaimed: 1,
                             complete: false,
                             auto_cleanup: None,
+                            lap_exhausted: false,
                             ..ArtifactSweepOutcome::no_work(false, None)
                         },
                         1,
@@ -19792,6 +20336,7 @@ mod tests {
                             entries_reclaimed: 1,
                             complete: true,
                             auto_cleanup: None,
+                            lap_exhausted: false,
                             ..ArtifactSweepOutcome::no_work(true, None)
                         },
                         1,
@@ -19846,6 +20391,7 @@ mod tests {
                             directories_reclaimed: 0,
                             complete: false,
                             auto_cleanup: None,
+                            lap_exhausted: false,
                             ..ArtifactSweepOutcome::no_work(false, None)
                         },
                         1,
@@ -21124,6 +21670,7 @@ mod tests {
                     entries_reclaimed: 1,
                     complete: true,
                     auto_cleanup: None,
+                    lap_exhausted: false,
                     ..ArtifactSweepOutcome::no_work(true, None)
                 },
                 1,
@@ -22699,6 +23246,64 @@ mod tests {
             "artifact reclamation must leave the checkout protected by its unrepresented commit"
         );
         assert!(worktree.join("README.md").is_file());
+    }
+
+    #[test]
+    fn automatic_continuation_pass_records_its_step_spans() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("repository");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join(".gitignore"), "/.aethyme/\n/target/\n").unwrap();
+        std::fs::write(root.join("README.md"), "fixture\n").unwrap();
+        git(&root, &["add", ".gitignore", "README.md"]);
+        git(&root, &["commit", "-qm", "fixture"]);
+        git(&root, &["remote", "add", "origin", "."]);
+        git(
+            &root,
+            &["fetch", "-q", "origin", "main:refs/remotes/origin/main"],
+        );
+        git(&root, &["remote", "set-head", "origin", "main"]);
+        std::fs::create_dir_all(root.join(".aethyme")).unwrap();
+        std::fs::write(
+            root.join(".aethyme/broker.toml"),
+            "[retention]\nclosed_worktrees_days = 30\nclosed_worktree_grace_hours = 0\nauto_cleanup_worktrees_on_finish = false\nartifact_reclaim_days = 0\nartifact_sweep_budget_ms = 5000\nartifact_sweep_interval_hours = 1\n",
+        )
+        .unwrap();
+        let storage = crate::test_storage::TestStorage::new();
+        let mut broker = storage.open(&root).unwrap();
+        let session = broker.start_worktree("span fixture", None).unwrap();
+        let worktree = PathBuf::from(&session.worktree_path);
+        broker.close(session.id).unwrap();
+        let cache = worktree.join("target");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("CACHEDIR.TAG"), "Signature: 8a477f597d28d172\n").unwrap();
+        std::fs::write(cache.join("payload"), b"cache").unwrap();
+        let policy = load_retention_policy(&root).unwrap();
+
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let installed = crate::phase_telemetry::install(recorder.clone());
+        broker
+            .sweep_artifacts_autonomously(&policy, ArtifactSweepScope::AutomaticContinuation)
+            .unwrap();
+        drop(installed);
+
+        let counts = recorder.totals().1;
+        for name in [
+            "artifact_sweep_cache_bindings",
+            "artifact_sweep_cache_recovery",
+            "artifact_sweep_session_page",
+            "artifact_sweep_sessions_visited",
+            "artifact_sweep_ownership_proof",
+            "artifact_sweep_git_discover",
+            "artifact_sweep_artifact_walk",
+            "artifact_sweep_git_ignore_check",
+        ] {
+            assert!(
+                counts.get(name).is_some_and(|count| *count > 0),
+                "{name} was not recorded: {counts:?}"
+            );
+        }
     }
 
     #[test]
