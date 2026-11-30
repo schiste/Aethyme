@@ -3813,7 +3813,7 @@ mod lane_tests {
             .store()
             .claim_lease(claimed.id, "base.txt", None)
             .unwrap();
-        let _ = held_by_live_holder(&mut broker, &claimed, &holder, 80);
+        let _unused_table = held_by_live_holder(&mut broker, &claimed, &holder, 80);
         let (newer, _) = session(&mut broker, "the agent's next task", false);
         bind_holder(&mut broker, &newer, &holder);
         age_binding(&mut broker, &newer, grace_minutes);

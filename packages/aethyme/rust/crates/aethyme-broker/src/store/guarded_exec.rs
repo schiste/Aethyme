@@ -436,6 +436,7 @@ impl super::BrokerStore {
     /// Whether this session still owns an unresolved coordinated operation or
     /// guarded command, not counting receipts whose command provably died
     /// with an earlier boot. Read-only: nothing is settled here.
+    #[cfg(test)]
     pub(crate) fn session_has_unresolved_operations_since_boot(
         &self,
         session_id: i64,
@@ -451,6 +452,7 @@ impl super::BrokerStore {
     /// receipt its killed command never settled, not a command in flight.
     /// An `outcome_unknown` receipt and every coordinated operation still
     /// count. `None` counts every receipt.
+    #[cfg(test)]
     pub(crate) fn session_has_unresolved_operations_ignoring_stale_receipts(
         &self,
         session_id: i64,

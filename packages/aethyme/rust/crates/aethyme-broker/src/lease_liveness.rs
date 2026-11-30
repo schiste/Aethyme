@@ -474,8 +474,10 @@ pub(crate) fn assess_for_abandonment_with_task_lease_expiry(
         now_ms,
         policy,
         true,
-        Some((session_id, expired_at)),
-        None,
+        Some((
+            session_id,
+            HolderObservation::TaskLeaseExpired { since: expired_at },
+        )),
     )
 }
 
@@ -501,8 +503,12 @@ pub(crate) fn assess_for_abandonment_moved_on(
         now_ms,
         policy,
         true,
-        None,
-        Some((session_id, moved_on_since)),
+        Some((
+            session_id,
+            HolderObservation::MovedOn {
+                since: moved_on_since,
+            },
+        )),
     )
 }
 
@@ -522,7 +528,6 @@ fn assess_for_cleanup(
         policy,
         abandoned_session,
         None,
-        None,
     )
 }
 
@@ -533,8 +538,7 @@ fn assess_for_cleanup_with_task_lease_expiry(
     now_ms: i64,
     policy: LeaseLivenessPolicy,
     abandoned_session: bool,
-    task_lease_expiry: Option<(i64, i64)>,
-    moved_on: Option<(i64, i64)>,
+    running_as: Option<(i64, HolderObservation)>,
 ) -> Result<Vec<LeaseLivenessView>, crate::BrokerOpError> {
     let mut holders = std::collections::HashMap::new();
     let mut views = Vec::with_capacity(leases.len());
@@ -549,16 +553,14 @@ fn assess_for_cleanup_with_task_lease_expiry(
                     now_ms,
                     abandoned_session,
                 )?;
+                // The caller's typed evidence (a task lease expiry, a holder
+                // that moved on) replaces only an exact running holder: an
+                // unrecorded holder or an unreadable table is never converted.
                 if matches!(observation, HolderObservation::Running)
-                    && let Some((expired_session_id, since)) = task_lease_expiry
-                    && expired_session_id == lease.session_id
+                    && let Some((typed_session_id, typed)) = &running_as
+                    && *typed_session_id == lease.session_id
                 {
-                    observation = HolderObservation::TaskLeaseExpired { since };
-                } else if matches!(observation, HolderObservation::Running)
-                    && let Some((moved_session_id, since)) = moved_on
-                    && moved_session_id == lease.session_id
-                {
-                    observation = HolderObservation::MovedOn { since };
+                    observation = typed.clone();
                 }
                 entry.insert((
                     (observation, pid),
