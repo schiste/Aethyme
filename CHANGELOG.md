@@ -4,6 +4,29 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.203] - 2026-11-30
+
+### Changed
+
+- Unattended gc worker passes are paced when they have nothing new. On the busiest repository, broker commands started a `gc __continue-artifacts` worker whenever any lane was due, with no minimum interval. On 0.8.202, heavy passes ran with a median gap of 22 s and lasted a median of 16 s. 57 of 71 did no cache, capacity, retirement or sync work, mostly started by the always-due compaction lane and the retirement timer. As passes got cheaper they ran more often: about 72 → 143 gc rows/h, with gc self-CPU at 86 → 250 s/h user and 230 → 432 s/h system.
+  - An admission is now paced only if every due lane is soft (compaction, the retirement timer, steady removal). It is not paced if the trigger list is empty, or if the fingerprint changed since the last pass: cleanup authority and witness revisions, a work signal bumped on session close and trash entry, or the default tip.
+  - A paced pass waits 30 s after a pass that acted and 180 s after one that changed nothing. "Acted" includes removals, a deleter slot, deferrals, pressure yields, a fingerprint change, and explicit requests still held. The separate trash catch-up and retirement lanes bump the work signal when they removed entries or ended on their cap.
+  - Hard triggers are never paced: cache backlog, requested checkout cleanup, session retirement, capacity pressure, measurement, the main-checkout sync and pressure recovery. Neither are foreground commands or the trash catch-up lane. Pacing only withholds the spawn, and every read failure runs the pass (#2131).
+- The landed memo key's head comes from one `git worktree list` per pass, not per-session reads of each worktree's `.git` files. Those reads cost 4–113 ms each (55 s/h on the busiest repository), most likely because the gc worker's own reads run at throttled I/O priority on a busy volume, while its Git children run at ordinary priority. A worktree not listed exactly, or a failed listing, falls back to the previous file read, then to Git (#2130).
+
+### Added
+
+- Counters `gc_pass_pacing_{skipped_idle_window,skipped_acted_window,ran_new_work,ran_window_elapsed,ran_no_prior_pass,ran_clock_went_back,bypassed_hard_trigger}`, span `worker_admission_pacing`, and on the worker's row `gc_pass_trigger_<lane>` (#2131). Span `landed_memo_worktree_heads` and counter `landed_memo_head_from_listing` (#2130). Documented in `cross-process-consumers.md`.
+
+### Build and release
+
+- First measured release with the release builds overlapping the gate wait (0.8.202, #2128): the tag was pushed 7 s after the release PR merged, instead of about 3.7 minutes, and the release was attached 18.6 minutes after the merge, against 20.3 minutes for 0.8.201. The gate wait (3.5 minutes) overlapped the builds completely. This time the macOS build ran about 90 s slower than the previous release.
+- Measured from 0.8.202 on the busiest repository, per wall-clock hour against 0.8.201: likely-landed queue 515 → 357 s (−31%); `lease_held` declines 195 → 34 s; `operation_active` 87 → 55 s; Git children 9,350 → 8,293; 1,120 sessions declined by the pre-check with no Git (#2127). gc self-CPU rose for the pass-frequency reason fixed above.
+
+### Upgrade notes
+
+- Soft cleanup work, meaning compaction, retirement-timer passes and steady removal, can start up to 180 s later than before when nothing changed (#2131).
+
 ## [0.8.202] - 2026-11-29
 
 ### Changed
