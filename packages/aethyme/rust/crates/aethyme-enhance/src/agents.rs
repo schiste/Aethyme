@@ -1043,8 +1043,9 @@ blocked.
    `gates`, and `start --reuse` on the path) recreate it first at the same
    path from the local branch, else the remote branch, verify the commit, and
    mark preparation stale: run the printed `submit prepare` before building.
-   A failed restore leaves nothing behind and prints `next_action`: rerun
-   `aethyme broker submit prepare --session <id>`.
+   A failed restore leaves nothing behind and prints `next_action`: rerun the
+   printed restoring command (`submit prepare --session <id>`, or `exec
+   --session <id> -- true` when no preparation is declared).
    `finish` and the automatic close lanes close a parked session without a
    checkout.
 

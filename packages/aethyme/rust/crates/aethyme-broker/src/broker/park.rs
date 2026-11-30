@@ -317,9 +317,16 @@ pub(crate) fn command_restores_parked_checkout(subcommand: &str) -> bool {
     )
 }
 
-/// The command that restores a parked session's checkout (and prepares it).
-pub(crate) fn parked_restore_command(session_id: i64) -> String {
-    format!("aethyme broker submit prepare --session {session_id}")
+/// The command that restores a parked session's checkout for a repository
+/// that declares a preparation: it restores, then prepares.
+fn restore_and_prepare_command(session_id: i64) -> String {
+    crate::preparation::prepare_command(session_id)
+}
+
+/// The harmless write command that restores a parked session's checkout for
+/// a repository that declares no preparation.
+fn restore_only_command(session_id: i64) -> String {
+    format!("aethyme broker exec --session {session_id} -- true")
 }
 
 /// The parked record of `session_id`, read from `store` (a snapshot is
@@ -394,6 +401,16 @@ impl Broker {
         self.repo
             .worktree_remove_registered(Path::new(&session.worktree_path), true)
             .unwrap();
+    }
+
+    /// The command that restores `session_id`'s parked checkout: the prepare
+    /// command when the repository declares a preparation (the restore marks
+    /// it stale), otherwise a no-op `exec`, which does not depend on one.
+    pub(crate) fn parked_restore_command(&self, session_id: i64) -> String {
+        match crate::preparation::load_config(self.main_root()) {
+            Ok(Some(_)) => restore_and_prepare_command(session_id),
+            _ => restore_only_command(session_id),
+        }
     }
 
     /// Every parked session.
@@ -858,7 +875,7 @@ impl Broker {
              in it) recreates it at {}; `finish` closes the session without it.",
             session.branch,
             plan.head,
-            parked_restore_command(id),
+            self.parked_restore_command(id),
             session.worktree_path
         );
         if let Err(error) = self.store().record_automation_note(
@@ -900,7 +917,7 @@ impl Broker {
             return Ok(None);
         };
         let session = self.store_ref().session(session_id)?;
-        let retry = parked_restore_command(session_id);
+        let retry = self.parked_restore_command(session_id);
         let refuse = |reason: String| {
             crate::phase_telemetry::add("checkout_park_restore_failed", Duration::ZERO);
             BrokerOpError::DirtyWorktree {
@@ -999,7 +1016,9 @@ impl Broker {
         let local = format!("refs/heads/{}", parked.branch);
         let tracking = format!("refs/remotes/origin/{}", parked.branch);
         // A registration left for the missing folder (the move renamed it but
-        // its deregistration failed) would refuse the add: override it.
+        // its deregistration failed) would refuse the add. Only that one
+        // entry is removed (never `add --force`, which would also override a
+        // branch checked out in another worktree).
         let stale_registration = repo
             .worktree_paths()
             .map(|paths| paths.iter().any(|known| same_path(known, &path)))
@@ -1008,9 +1027,6 @@ impl Broker {
             crate::phase_telemetry::add("checkout_park_restore_stale_registration", Duration::ZERO);
         }
         let mut add = vec!["worktree".to_string(), "add".to_string()];
-        if stale_registration {
-            add.push("--force".into());
-        }
         // The branch is created by the restore for the last two sources.
         let (source, created_branch, command): (&'static str, bool, Vec<String>) = if repo
             .resolve_ref(&local)
@@ -1040,6 +1056,15 @@ impl Broker {
                 parked.branch, parked.head, parked.branch
             ));
         };
+        if stale_registration {
+            self.repo
+                .worktree_remove_registered(&path, true)
+                .map_err(|error| {
+                    format!(
+                        "cannot restore the parked checkout: the registration left for the missing folder could not be removed ({error})"
+                    )
+                })?;
+        }
         let arguments = command.iter().map(String::as_str).collect::<Vec<_>>();
         super::retire::run_git_text(main_root, &arguments)
             .map_err(|error| format!("cannot restore the parked checkout: {error}"))?;
@@ -1652,7 +1677,7 @@ mod tests {
             .to_string();
         drop(installed);
         assert!(error.contains("next_action"), "{error}");
-        assert!(error.contains(&parked_restore_command(session.id)));
+        assert!(error.contains(&broker.parked_restore_command(session.id)));
         assert!(!worktree.exists());
         assert!(broker.parked_checkout(session.id).is_some());
         assert_eq!(
@@ -1959,7 +1984,10 @@ mod tests {
             .iter()
             .find(|row| row.id == "checkout_parked")
             .expect("status says the checkout is parked");
-        assert_eq!(row.commands, vec![parked_restore_command(session.id)]);
+        assert_eq!(
+            row.commands,
+            vec![broker.parked_restore_command(session.id)]
+        );
         assert!(!worktree.exists(), "status restored nothing");
         let report = broker.finish(session.id).unwrap();
         assert!(report.closed, "{report:#?}");
@@ -2009,5 +2037,67 @@ mod tests {
         assert!(worktree.exists());
         assert!(broker.parked_checkout(session.id).is_none());
         crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// A branch checked out in another worktree is not overridden: the restore
+    /// is refused, nothing is created, and the record stays.
+    #[test]
+    fn a_branch_checked_out_elsewhere_refuses_the_restore() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (session, worktree) = stale_pushed(&mut broker, "branch elsewhere");
+        assert_eq!(pass(&mut broker).parked, 1);
+        let elsewhere = worktree.with_extension("elsewhere");
+        git(
+            broker.main_root(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                elsewhere.to_str().unwrap(),
+                &session.branch,
+            ],
+        );
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let installed = crate::phase_telemetry::install(recorder.clone());
+        let error = broker
+            .restore_parked_checkout(session.id)
+            .unwrap_err()
+            .to_string();
+        drop(installed);
+        assert!(error.contains("already"), "{error}");
+        assert!(error.contains(&broker.parked_restore_command(session.id)));
+        assert!(!worktree.exists());
+        assert!(elsewhere.exists(), "the other checkout is untouched");
+        assert!(broker.parked_checkout(session.id).is_some());
+        assert_eq!(
+            recorder.totals().1.get("checkout_park_restore_failed"),
+            Some(&1)
+        );
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// The command that restores does not depend on a preparation: the
+    /// repository here declares none.
+    #[test]
+    fn the_restore_command_needs_no_preparation_when_none_is_declared() {
+        let (_owner, _storage, broker) = fixture();
+        assert_eq!(
+            broker.parked_restore_command(7),
+            "aethyme broker exec --session 7 -- true"
+        );
+        std::fs::write(
+            broker.main_root().join(".aethyme/prepare.toml"),
+            "[[step]]\nname = \"deps\"\ncommand = \"true\"\noutputs = [\"node_modules\"]\n",
+        )
+        .unwrap();
+        if matches!(
+            crate::preparation::load_config(broker.main_root()),
+            Ok(Some(_))
+        ) {
+            assert_eq!(
+                broker.parked_restore_command(7),
+                "aethyme broker submit prepare --session 7"
+            );
+        }
     }
 }

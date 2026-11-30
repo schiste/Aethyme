@@ -210,7 +210,7 @@ impl Broker {
                 session_id: Some(session_id),
                 queue_entry_id: None,
                 evidence: Vec::new(),
-                commands: vec![crate::broker::parked_restore_command(session_id)],
+                commands: vec![self.parked_restore_command(session_id)],
             });
         }
         advice.extend(stalled_submit_advice(
