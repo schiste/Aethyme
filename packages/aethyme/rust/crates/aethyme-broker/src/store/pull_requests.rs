@@ -103,6 +103,37 @@ fn gc_row_content_fingerprint(
     Ok(format!("sha256:{:x}", digest.finalize()))
 }
 
+/// How a caller narrows the shared gate result selection. The reviewed
+/// `gc plan` and `gc apply` take all of it, in id order.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GateSelection {
+    /// At most this many rows, oldest id first.
+    pub(crate) limit: Option<usize>,
+    /// Keep a clearing marker row while an older row of the same gate and
+    /// tree remains: the marker is what stops that older row from satisfying
+    /// the gate cache, so it must outlive the row it overrides.
+    pub(crate) keep_clear_markers_over_older_rows: bool,
+}
+
+impl GateSelection {
+    pub(crate) const REVIEWED: GateSelection = GateSelection {
+        limit: None,
+        keep_clear_markers_over_older_rows: false,
+    };
+}
+
+const GATE_CLEAR_MARKER_GUARD_SQL: &str = "
+               AND NOT (
+                   r.cleared_at IS NOT NULL
+                   AND EXISTS (
+                       SELECT 1 FROM gate_results older
+                       WHERE older.gate_name = r.gate_name
+                         AND older.tree_hash = r.tree_hash
+                         AND older.id < r.id
+                         AND older.cleared_at IS NULL
+                   )
+               )";
+
 fn attach_gc_row_content_fingerprints(
     conn: &rusqlite::Connection,
     candidates: &mut [crate::GcRowCandidate],
@@ -1602,6 +1633,128 @@ impl BrokerStore {
         )
     }
 
+    /// The oldest gate result rows the unattended expiry lane may remove:
+    /// the reviewed selection, bounded by `limit`, with each row's content
+    /// fingerprint so `delete_gc_rows` re-checks the exact row it reads.
+    pub(crate) fn gate_expiry_candidates(
+        &self,
+        gate_cutoff: i64,
+        limit: usize,
+    ) -> Result<Vec<crate::GcRowCandidate>, BrokerError> {
+        let mut rows = Self::gc_gate_candidates_on(
+            &self.conn,
+            gate_cutoff,
+            None,
+            GateSelection {
+                limit: Some(limit),
+                keep_clear_markers_over_older_rows: true,
+            },
+        )?;
+        attach_gc_row_content_fingerprints(&self.conn, &mut rows)?;
+        Ok(rows)
+    }
+
+    /// Why gate result rows are not due, for telemetry: `(total, aged,
+    /// aged_open_session, aged_clear_marker_kept)`.
+    pub(crate) fn gate_expiry_kept_counts(
+        &self,
+        gate_cutoff: i64,
+    ) -> Result<(u64, u64, u64, u64), BrokerError> {
+        let count = |sql: &str| -> Result<u64, BrokerError> {
+            Ok(self
+                .conn
+                .query_row(sql, [gate_cutoff], |row| row.get::<_, i64>(0))?
+                .max(0) as u64)
+        };
+        let total = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM gate_results", [], |row| {
+                row.get::<_, i64>(0)
+            })?
+            .max(0) as u64;
+        let aged = count("SELECT COUNT(*) FROM gate_results r WHERE r.created_at < ?1")?;
+        let open = count(
+            "SELECT COUNT(*) FROM gate_results r
+             WHERE r.created_at < ?1
+               AND EXISTS (SELECT 1 FROM sessions s
+                           WHERE s.id = r.session_id AND s.cleanup_state = 'open')",
+        )?;
+        let guarded = count(&format!(
+            "SELECT COUNT(*) FROM gate_results r
+             WHERE r.created_at < ?1
+               AND NOT EXISTS (SELECT 1 FROM sessions s
+                               WHERE s.id = r.session_id AND s.cleanup_state = 'open')
+               AND NOT (1 = 1 {GATE_CLEAR_MARKER_GUARD_SQL})"
+        ))?;
+        Ok((total, aged, open, guarded))
+    }
+
+    /// Whether any gate result row still names the log file `name`, matched on
+    /// the file name alone (and over-matching on SQL wildcards, which only
+    /// keeps more logs): a log some row names is a cache hit's log.
+    pub(crate) fn gate_log_named_by_any_row(&self, name: &str) -> Result<bool, BrokerError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM gate_results
+                           WHERE log_path = ?1 OR log_path LIKE ?2)",
+            rusqlite::params![name, format!("%/{name}")],
+            |row| row.get::<_, bool>(0),
+        )?)
+    }
+
+    /// The gate result rows past `gate_cutoff` whose session is not open (or
+    /// is missing). This is the one selection `gc plan`, `gc apply` and the
+    /// unattended expiry lane share; `selection` only narrows it.
+    fn gc_gate_candidates_on(
+        conn: &rusqlite::Connection,
+        gate_cutoff: i64,
+        gate_ids: Option<&[i64]>,
+        selection: GateSelection,
+    ) -> Result<Vec<crate::GcRowCandidate>, BrokerError> {
+        use crate::{GcRowCandidate, GcRowKind};
+
+        let mut gate_sql = String::from(
+            "SELECT r.id, r.created_at,
+                    length(r.gate_name) + length(r.tree_hash)
+                      + COALESCE(length(r.definition_hash), 0)
+                      + COALESCE(length(r.log_path), 0) + 96,
+                    r.log_path
+             FROM gate_results r
+             WHERE r.created_at < ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM sessions s
+                   WHERE s.id = r.session_id AND s.cleanup_state = 'open'
+               )",
+        );
+        let mut gate_parameters = vec![rusqlite::types::Value::Integer(gate_cutoff)];
+        let mut next_parameter = 2;
+        append_gc_id_filter(
+            &mut gate_sql,
+            "r.id",
+            gate_ids,
+            &mut next_parameter,
+            &mut gate_parameters,
+        );
+        if selection.keep_clear_markers_over_older_rows {
+            gate_sql.push_str(GATE_CLEAR_MARKER_GUARD_SQL);
+        }
+        gate_sql.push_str(" ORDER BY r.id");
+        if let Some(limit) = selection.limit {
+            gate_sql.push_str(&format!(" LIMIT {limit}"));
+        }
+        let mut gates = conn.prepare(&gate_sql)?;
+        let rows = gates.query_map(rusqlite::params_from_iter(gate_parameters.iter()), |row| {
+            Ok(GcRowCandidate {
+                kind: GcRowKind::GateResult,
+                id: row.get(0)?,
+                recorded_at: row.get(1)?,
+                estimated_bytes: row.get::<_, i64>(2)?.max(0) as u64,
+                gate_log_path: row.get(3)?,
+                content_fingerprint: None,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
     fn gc_row_candidates_on(
         conn: &rusqlite::Connection,
         event_cutoff: i64,
@@ -1721,41 +1874,12 @@ impl BrokerStore {
         event_candidates.sort_unstable_by_key(|candidate| candidate.id);
         candidates.extend(event_candidates);
 
-        let mut gate_sql = String::from(
-            "SELECT r.id, r.created_at,
-                    length(r.gate_name) + length(r.tree_hash)
-                      + COALESCE(length(r.definition_hash), 0)
-                      + COALESCE(length(r.log_path), 0) + 96,
-                    r.log_path
-             FROM gate_results r
-             WHERE r.created_at < ?1
-               AND NOT EXISTS (
-                   SELECT 1 FROM sessions s
-                   WHERE s.id = r.session_id AND s.cleanup_state = 'open'
-               )",
-        );
-        let mut gate_parameters = vec![rusqlite::types::Value::Integer(gate_cutoff)];
-        let mut next_parameter = 2;
-        append_gc_id_filter(
-            &mut gate_sql,
-            "r.id",
+        candidates.extend(Self::gc_gate_candidates_on(
+            conn,
+            gate_cutoff,
             gate_ids.as_deref(),
-            &mut next_parameter,
-            &mut gate_parameters,
-        );
-        gate_sql.push_str(" ORDER BY r.id");
-        let mut gates = conn.prepare(&gate_sql)?;
-        let rows = gates.query_map(rusqlite::params_from_iter(gate_parameters.iter()), |row| {
-            Ok(GcRowCandidate {
-                kind: GcRowKind::GateResult,
-                id: row.get(0)?,
-                recorded_at: row.get(1)?,
-                estimated_bytes: row.get::<_, i64>(2)?.max(0) as u64,
-                gate_log_path: row.get(3)?,
-                content_fingerprint: None,
-            })
-        })?;
-        candidates.extend(rows.collect::<Result<Vec<_>, _>>()?);
+            GateSelection::REVIEWED,
+        )?);
 
         let eligible_queue_ids = if only.is_some() {
             let mut query = String::from(

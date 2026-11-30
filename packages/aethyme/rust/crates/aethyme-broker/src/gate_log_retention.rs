@@ -3,7 +3,8 @@
 //! Every gate run writes a log there; a failed run renames it to
 //! `<name>.fail-<ms>.log` and the row records that renamed path. The reviewed
 //! `gc plan` removes the log of a `gate_results` row once the row ages out
-//! (`gate_results_days`), so a log some row names is `gc plan`'s to remove.
+//! (`gate_results_days`), so a log some row names is `gc plan`'s to remove, or
+//! the aged-row lane's (`gate_row_expiry`), which runs right after this one.
 //! A log no row names never had a row to age out (a run that never recorded
 //! one, an interrupted run, or a row removed by an earlier plan whose file
 //! removal was interrupted), and nothing else listed the directory. On the
@@ -101,6 +102,79 @@ fn identity(path: &Path) -> Option<(u64, u64)> {
     std::fs::metadata(path).ok().map(|_| (0, 0))
 }
 
+/// The gate log directory as one pass resolved it: a real directory inside
+/// the repository, with the device and inode it had then. The orphan lane and
+/// the aged-row expiry lane both unlink only through this.
+pub(crate) struct GateDir {
+    resolved: std::path::PathBuf,
+    captured: (u64, u64),
+}
+
+/// What a row's log path is, judged against the directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LogState {
+    /// No such file: nothing to unlink.
+    Missing,
+    /// A regular file directly inside the gate log directory (byte length).
+    Safe(u64),
+    /// A link, a non-regular entry, a file outside the directory, or a path
+    /// that cannot be inspected: never unlinked.
+    Unsafe(&'static str),
+}
+
+impl GateDir {
+    /// `None` unless `.aethyme/logs/gates` resolves, through every ancestor,
+    /// to a directory inside the repository root: a link anywhere on the way
+    /// would let an unlink leave it.
+    pub(crate) fn resolve(main_root: &Path) -> Option<GateDir> {
+        let _span = crate::phase_telemetry::span("gate_log_retention_resolve");
+        let resolved = match (
+            std::fs::canonicalize(main_root.join(GATE_LOG_DIR)),
+            std::fs::canonicalize(main_root),
+        ) {
+            (Ok(resolved), Ok(root)) if resolved == root.join(GATE_LOG_DIR) => resolved,
+            _ => return None,
+        };
+        let captured = identity(&resolved)?;
+        Some(GateDir { resolved, captured })
+    }
+
+    /// Still the directory the pass resolved: a swap since then (a link put
+    /// in place of an ancestor, the directory replaced) is not.
+    pub(crate) fn unchanged(&self) -> bool {
+        identity(&self.resolved) == Some(self.captured)
+    }
+
+    /// Judge the log `path` a row names, without following a link.
+    pub(crate) fn inspect(&self, path: &Path) -> LogState {
+        let metadata = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return LogState::Missing,
+            Err(_) => return LogState::Unsafe("cannot inspect"),
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return LogState::Unsafe("not a regular file");
+        }
+        let inside = path
+            .parent()
+            .and_then(|parent| std::fs::canonicalize(parent).ok())
+            .is_some_and(|parent| parent == self.resolved);
+        if !inside {
+            return LogState::Unsafe("outside the gate log directory");
+        }
+        LogState::Safe(metadata.len())
+    }
+
+    /// Unlink the regular file `name` directly inside the directory. The
+    /// caller has asked the pacer; the directory is re-checked first.
+    pub(crate) fn unlink(&self, name: &std::ffi::OsStr) -> Result<(), std::io::Error> {
+        if !self.unchanged() {
+            return Err(std::io::Error::other("gate log directory changed"));
+        }
+        std::fs::remove_file(self.resolved.join(name))
+    }
+}
+
 /// Remove the gate logs under `main_root` older than `max_age` at `now` that
 /// no row in `referenced` names. Never follows a symbolic link and never
 /// leaves the directory it resolved at the start.
@@ -114,25 +188,11 @@ pub(crate) fn prune(
 ) -> GateLogPass {
     let mut pass = GateLogPass::default();
     let deadline = Instant::now() + limits.budget;
-    // The directory itself must be a real directory inside the repository:
-    // a link anywhere on the way would let an unlink leave it.
-    let resolved = {
-        let _span = crate::phase_telemetry::span("gate_log_retention_resolve");
-        match (
-            std::fs::canonicalize(main_root.join(GATE_LOG_DIR)),
-            std::fs::canonicalize(main_root),
-        ) {
-            (Ok(resolved), Ok(root)) if resolved == root.join(GATE_LOG_DIR) => resolved,
-            _ => {
-                pass.dir_unresolved += 1;
-                return pass;
-            }
-        }
-    };
-    let Some(captured) = identity(&resolved) else {
+    let Some(dir) = GateDir::resolve(main_root) else {
         pass.dir_unresolved += 1;
         return pass;
     };
+    let resolved = dir.resolved.clone();
     let entries = {
         let _span = crate::phase_telemetry::span("gate_log_retention_open_dir");
         std::fs::read_dir(&resolved)
@@ -178,7 +238,7 @@ pub(crate) fn prune(
         }
         // Still the directory the pass resolved: a swap since then (a link
         // put in place of an ancestor, the directory replaced) ends the pass.
-        if identity(&resolved) != Some(captured) {
+        if !dir.unchanged() {
             pass.dir_changed += 1;
             pass.capped = true;
             break;
@@ -303,4 +363,4 @@ impl crate::Broker {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
