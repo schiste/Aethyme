@@ -16408,7 +16408,7 @@ mod tests {
             .totals()
             .1
             .iter()
-            .map(|(name, count)| (name.to_string(), *count as u64))
+            .map(|(name, count)| (name.to_string(), *count))
             .collect()
     }
 
