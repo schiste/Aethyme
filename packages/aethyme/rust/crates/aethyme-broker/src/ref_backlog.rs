@@ -28,7 +28,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Seek, Write};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use crate::bounded_output::LimitedOutput;

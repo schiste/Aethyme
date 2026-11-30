@@ -3,6 +3,7 @@ use super::*;
 use std::collections::BTreeSet;
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 fn git(root: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
