@@ -18759,7 +18759,10 @@ mod tests {
     #[test]
     fn exhausted_lap_without_progress_stops_the_worker_after_one_pass() {
         let (passes, deferred) = count_artifact_loop_passes(true);
-        assert_eq!(passes, 1, "an exhausted lap that unlinked nothing is not repeated");
+        assert_eq!(
+            passes, 1,
+            "an exhausted lap that unlinked nothing is not repeated"
+        );
         assert!(deferred, "the request waits for its retry time");
         // Control: the same outcome from a pass stopped by its budget keeps
         // the three-pass no-progress allowance.
@@ -18796,7 +18799,10 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(passes, 2, "unlinking entries earns one more pass, then the lap stops");
+        assert_eq!(
+            passes, 2,
+            "unlinking entries earns one more pass, then the lap stops"
+        );
     }
 
     #[test]
