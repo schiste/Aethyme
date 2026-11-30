@@ -20885,6 +20885,7 @@ stale_pushed_close_after_hours = 24
 stale_unpushed_close_after_hours = 24
 stale_closing_notice_hours = 4
 stale_session_auto_close = true
+rescue_unpushed_after_days = 3
 "#;
         let parsed: toml::Value = toml::from_str(sample).unwrap();
         let mut keys = parsed["cleanup"]

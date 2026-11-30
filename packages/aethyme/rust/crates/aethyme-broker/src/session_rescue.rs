@@ -272,14 +272,12 @@ impl Broker {
             .ok()
             .flatten()
             .is_some()
-        {
-            if self
+            && self
                 .store()
                 .meta_set(&backoff_key(session_id), "{}")
                 .is_err()
-            {
-                crate::phase_telemetry::add("session_rescue_backoff_unrecorded", Duration::ZERO);
-            }
+        {
+            crate::phase_telemetry::add("session_rescue_backoff_unrecorded", Duration::ZERO);
         }
     }
 

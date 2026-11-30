@@ -396,7 +396,7 @@ impl crate::Broker {
             && !neutered(SafetyCheck::BranchContained)
             && !contained(branch_tip)?
         {
-            match tips.as_deref_mut() {
+            match tips {
                 Some(findings) => findings.branch = Some(branch_tip.clone()),
                 None => return Err(UnsafeReason::BranchNotContained),
             }
