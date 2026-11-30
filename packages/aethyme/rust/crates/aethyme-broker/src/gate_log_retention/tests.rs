@@ -1,15 +1,15 @@
 use super::*;
 use std::time::{Duration, Instant, SystemTime};
 
-const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+pub(crate) const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
-fn gate_dir(root: &Path) -> std::path::PathBuf {
+pub(crate) fn gate_dir(root: &Path) -> std::path::PathBuf {
     let dir = root.join(GATE_LOG_DIR);
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
 
-fn log(dir: &Path, name: &str, age: Duration, body: &str) -> std::path::PathBuf {
+pub(crate) fn log(dir: &Path, name: &str, age: Duration, body: &str) -> std::path::PathBuf {
     let path = dir.join(name);
     std::fs::write(&path, body).unwrap();
     let file = std::fs::File::options().write(true).open(&path).unwrap();
@@ -244,7 +244,7 @@ fn a_pass_is_not_due_within_the_hour() {
     assert!(!not_due(None, now));
 }
 
-fn open_broker() -> (
+pub(crate) fn open_broker() -> (
     tempfile::TempDir,
     crate::test_storage::TestStorage,
     std::path::PathBuf,
@@ -273,7 +273,7 @@ fn open_broker() -> (
     (owner, storage, root, broker)
 }
 
-fn register(broker: &mut crate::Broker, root: &Path, branch: &str) -> i64 {
+pub(crate) fn register(broker: &mut crate::Broker, root: &Path, branch: &str) -> i64 {
     broker
         .store()
         .register_session(&crate::NewSession {
