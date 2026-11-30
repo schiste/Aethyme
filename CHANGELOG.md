@@ -4,6 +4,34 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.205] - 2026-11-30
+
+### Changed
+
+- **Claims of moved-on holders stop keeping stale sessions.** A stale session whose holder process is alive but has moved on no longer keeps its explicit claims forever. "Moved on" means the same pid and start time was bound to another session after this session's last activity.
+  - The claims stop keeping the session `[leases] stale_grace_minutes` (default 15) after that binding. This applies in the landed pre-check, the post-judgement lease test and the abandonment assessment.
+  - Why: on the busiest repository, about 253 of roughly 400 stale sessions were kept as `lease_held` only this way. Long-lived agent processes bind many sessions in turn (one pid held 82 sessions), and their claims, usually taken without `--ttl`, held forever.
+  - These still hold: a bind-back, newer activity, an unrecorded holder, a shared service and an unavailable process table. The claim-time recheck still applies.
+  - Every other safety check still runs: process use, gates, operations, merge queue, landed proof, cleanliness and unpushed work.
+  - `leases explain`, status and conflict checks for live sessions are unchanged (#2137).
+- **Orphaned running writes stop keeping sessions.** A coordinated write still marked `running`, quiet past the stale grace, no longer keeps a session or its checkout. This requires its owner process to be proven gone (ESRCH), and its recorded provider process, if any, to be proven gone too.
+  - The operation row is left unchanged and nothing is retried.
+  - Closing the session records `operation.orphaned_running` once per operation.
+  - The same exclusion applies wherever unresolved operations gate a lane: session close, checkout retirement, the dependency strip and the idle strip (#2137).
+
+### Added
+
+- Counters `lease_claim_ignored_holder_moved_on` and `operation_orphaned_keep_skipped` (both counted per assessment), span `session_orphaned_operations`, and event `operation.orphaned_running`. All documented in `cross-process-consumers.md` (#2137).
+
+### Build and release
+
+- No CI change in this release. The per-release CI-improvement rule is waived for the cleanup-focused work.
+- 0.8.204 on the busiest repository: worker cache passes ran once per retry window, as intended (`artifact_worker_cache_pass_reclaimed_nothing` 5.7/h). Its effect on gc CPU and wall time is not yet readable. The window was dominated by I/O stalls at a load average near 107 (one `for-each-ref` took 601 s).
+
+### Upgrade notes
+
+- Expect a burst of stale-session closes on busy repositories right after the upgrade, as sessions held by moved-on holders become closable. Their checkouts then go through the archive and paced retirement. Watch `session_abandonment_kept_lease_held` fall, and the retirement and archive counters rise.
+
 ## [0.8.204] - 2026-11-30
 
 ### Changed
