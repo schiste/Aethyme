@@ -513,9 +513,13 @@ impl Broker {
             let Some(table) = table.as_ref() else {
                 return Err(ParkRefusal::HolderUnknown);
             };
-            let (observation, pid) =
-                crate::lease_liveness::observe_holder(self.store_ref(), session.id, Some(table), now_ms)
-                    .map_err(|_| ParkRefusal::HolderUnknown)?;
+            let (observation, pid) = crate::lease_liveness::observe_holder(
+                self.store_ref(),
+                session.id,
+                Some(table),
+                now_ms,
+            )
+            .map_err(|_| ParkRefusal::HolderUnknown)?;
             let (liveness, evidence) = crate::lease_liveness::classify(
                 false,
                 &observation,
@@ -569,8 +573,11 @@ impl Broker {
                 return Err(ParkRefusal::ProcessUsingCheckout);
             }
         }
-        let checkout = crate::git::GitRepo::discover(&worktree).map_err(|_| ParkRefusal::NotExamined)?;
-        let head = checkout.head_commit().map_err(|_| ParkRefusal::NotExamined)?;
+        let checkout =
+            crate::git::GitRepo::discover(&worktree).map_err(|_| ParkRefusal::NotExamined)?;
+        let head = checkout
+            .head_commit()
+            .map_err(|_| ParkRefusal::NotExamined)?;
         if !neutered(ParkCheck::Pushed) {
             match self.pushed_proof(session, &head)? {
                 PushedProof::Pushed => {}
@@ -641,7 +648,11 @@ impl Broker {
 
     /// The closed checkout's whole proof 3 once more, under the claim:
     /// nothing was written since the judgement.
-    fn unchanged_since_judgement(&self, session: &Session, worktree: &Path) -> Result<(), ParkRefusal> {
+    fn unchanged_since_judgement(
+        &self,
+        session: &Session,
+        worktree: &Path,
+    ) -> Result<(), ParkRefusal> {
         let policy = crate::auto_cleanup::AutoCleanupPolicy::load(self.main_root())
             .map_err(|_| ParkRefusal::NotExamined)?;
         match crate::auto_cleanup::unclean_reason(
@@ -872,11 +883,15 @@ impl Broker {
         let path_text = path.to_string_lossy().into_owned();
         let local = format!("refs/heads/{}", parked.branch);
         let tracking = format!("refs/remotes/origin/{}", parked.branch);
-        let (source, command): (&'static str, Vec<String>) = if repo.resolve_ref(&local).is_some()
-        {
+        let (source, command): (&'static str, Vec<String>) = if repo.resolve_ref(&local).is_some() {
             (
                 "the local branch",
-                vec!["worktree".into(), "add".into(), path_text, parked.branch.clone()],
+                vec![
+                    "worktree".into(),
+                    "add".into(),
+                    path_text,
+                    parked.branch.clone(),
+                ],
             )
         } else if repo.resolve_ref(&tracking).is_some() {
             (
@@ -988,7 +1003,11 @@ mod tests {
         git(&root, &["init", "-q", "-b", "main"]);
         git(&root, &["config", "user.name", "Park test"]);
         git(&root, &["config", "user.email", "park@example.invalid"]);
-        std::fs::write(root.join(".gitignore"), "/.aethyme/\nsecrets.local\n.DS_Store\n.aeptus-cache/\n").unwrap();
+        std::fs::write(
+            root.join(".gitignore"),
+            "/.aethyme/\nsecrets.local\n.DS_Store\n.aeptus-cache/\n",
+        )
+        .unwrap();
         std::fs::write(root.join("base.txt"), "base\n").unwrap();
         git(&root, &["add", ".gitignore", "base.txt"]);
         git(&root, &["commit", "-qm", "fixture"]);
@@ -1079,7 +1098,13 @@ mod tests {
             .unwrap()
             .expect("open paths resolve");
         let mut table = None;
-        broker.park_verdict(&session, &mut run, &mut table, far, crate::clock::epoch_ms())
+        broker.park_verdict(
+            &session,
+            &mut run,
+            &mut table,
+            far,
+            crate::clock::epoch_ms(),
+        )
     }
 
     fn pass(broker: &mut crate::Broker) -> ParkReport {
@@ -1092,12 +1117,18 @@ mod tests {
     }
 
     fn is_open(broker: &crate::Broker, session_id: i64) -> bool {
-        broker.store_ref().session(session_id).unwrap().cleanup_state
+        broker
+            .store_ref()
+            .session(session_id)
+            .unwrap()
+            .cleanup_state
             == crate::SessionCleanupState::Open
     }
 
     fn branch_tip(broker: &crate::Broker, branch: &str) -> Option<String> {
-        broker.repo_handle().resolve_ref(&format!("refs/heads/{branch}"))
+        broker
+            .repo_handle()
+            .resolve_ref(&format!("refs/heads/{branch}"))
     }
 
     /// One stale pushed session per precondition, each breaking only it.
@@ -1130,7 +1161,12 @@ mod tests {
 
         let (untracked, tree) = pushed(broker, "untracked");
         std::fs::write(tree.join("notes.txt"), "notes\n").unwrap();
-        add(ParkRefusal::Untracked, &untracked, vec![], vec![SafetyCheck::Untracked]);
+        add(
+            ParkRefusal::Untracked,
+            &untracked,
+            vec![],
+            vec![SafetyCheck::Untracked],
+        );
 
         let (stash, tree) = pushed(broker, "stash");
         std::fs::write(tree.join("base.txt"), "stashed\n").unwrap();
@@ -1228,7 +1264,12 @@ mod tests {
                 [fresh.id],
             )
             .unwrap();
-        add(ParkRefusal::NotStale, &fresh, vec![ParkCheck::Stale], vec![]);
+        add(
+            ParkRefusal::NotStale,
+            &fresh,
+            vec![ParkCheck::Stale],
+            vec![],
+        );
         let mut stale_ids: Vec<crate::Session> = cases
             .iter()
             .filter(|case| case.session != fresh.id)
@@ -1300,7 +1341,10 @@ mod tests {
         let counters = recorder.totals().1;
         assert_eq!(counters.get("checkout_park_parked"), Some(&1));
         // A session not recorded stale is never a candidate of the pass.
-        for case in cases.iter().filter(|case| case.refusal != ParkRefusal::NotStale) {
+        for case in cases
+            .iter()
+            .filter(|case| case.refusal != ParkRefusal::NotStale)
+        {
             assert_eq!(
                 counters.get(case.refusal.counter()),
                 Some(&1),
@@ -1328,15 +1372,28 @@ mod tests {
         assert_eq!(report.parked, 1, "{report:#?}");
         assert!(!worktree.exists());
         assert!(is_open(&broker, session.id));
-        assert_eq!(branch_tip(&broker, &session.branch).as_deref(), Some(head.as_str()));
+        assert_eq!(
+            branch_tip(&broker, &session.branch).as_deref(),
+            Some(head.as_str())
+        );
         let parked = broker.parked_checkout(session.id).unwrap();
         assert_eq!(
-            (parked.branch.as_str(), parked.head.as_str(), parked.path.as_str()),
-            (session.branch.as_str(), head.as_str(), session.worktree_path.as_str())
+            (
+                parked.branch.as_str(),
+                parked.head.as_str(),
+                parked.path.as_str()
+            ),
+            (
+                session.branch.as_str(),
+                head.as_str(),
+                session.worktree_path.as_str()
+            )
         );
         // No registration is left for the folder.
-        assert!(!git(broker.main_root(), &["worktree", "list", "--porcelain"])
-            .contains(&session.worktree_path));
+        assert!(
+            !git(broker.main_root(), &["worktree", "list", "--porcelain"])
+                .contains(&session.worktree_path)
+        );
 
         let recorder = crate::phase_telemetry::Recorder::default();
         let installed = crate::phase_telemetry::install(recorder.clone());
@@ -1352,7 +1409,12 @@ mod tests {
         assert_eq!(counters.get("checkout_park_restored"), Some(&1));
         assert_eq!(counters.get("checkout_park_restore_failed"), None);
         // Not parked any more: nothing to do.
-        assert!(broker.restore_parked_checkout(session.id).unwrap().is_none());
+        assert!(
+            broker
+                .restore_parked_checkout(session.id)
+                .unwrap()
+                .is_none()
+        );
         crate::session_holder::set_process_use_snapshot_for_tests(None);
     }
 
@@ -1370,7 +1432,10 @@ mod tests {
         let restored = broker.restore_parked_checkout(session.id).unwrap().unwrap();
         assert_eq!(restored.source, "the remote branch");
         assert_eq!(git(&worktree, &["rev-parse", "HEAD"]).trim(), head);
-        assert_eq!(branch_tip(&broker, &session.branch).as_deref(), Some(head.as_str()));
+        assert_eq!(
+            branch_tip(&broker, &session.branch).as_deref(),
+            Some(head.as_str())
+        );
         assert!(broker.parked_checkout(session.id).is_none());
         crate::session_holder::set_process_use_snapshot_for_tests(None);
     }
@@ -1411,7 +1476,10 @@ mod tests {
         let (_owner, _storage, mut broker) = fixture();
         let (session, worktree) = stale_pushed(&mut broker, "claimed");
         assert_eq!(pass(&mut broker).parked, 1);
-        let held = broker.try_claim_worktree_lifecycle("retire").unwrap().unwrap();
+        let held = broker
+            .try_claim_worktree_lifecycle("retire")
+            .unwrap()
+            .unwrap();
         let error = broker
             .restore_parked_checkout(session.id)
             .unwrap_err()
@@ -1419,7 +1487,12 @@ mod tests {
         assert!(error.contains("lifecycle"), "{error}");
         assert!(!worktree.exists());
         drop(held);
-        assert!(broker.restore_parked_checkout(session.id).unwrap().is_some());
+        assert!(
+            broker
+                .restore_parked_checkout(session.id)
+                .unwrap()
+                .is_some()
+        );
         assert!(worktree.exists());
         crate::session_holder::set_process_use_snapshot_for_tests(None);
     }
@@ -1458,12 +1531,19 @@ mod tests {
         let far = Instant::now() + Duration::from_secs(600);
         let report = broker.run_checkout_retirement(far).unwrap();
         assert!(
-            broker.store_ref().session(session.id).unwrap().cleanup_state
+            broker
+                .store_ref()
+                .session(session.id)
+                .unwrap()
+                .cleanup_state
                 == crate::SessionCleanupState::Cleaned,
             "{report:#?}"
         );
         assert!(broker.parked_checkout(session.id).is_none());
-        assert_eq!(branch_tip(&broker, &session.branch).as_deref(), Some(head.as_str()));
+        assert_eq!(
+            branch_tip(&broker, &session.branch).as_deref(),
+            Some(head.as_str())
+        );
         crate::session_holder::set_process_use_snapshot_for_tests(None);
     }
 
@@ -1486,7 +1566,11 @@ mod tests {
             "[cleanup]\nregenerable = [\".aeptus-cache\"]\n",
         )
         .unwrap();
-        assert!(judge(&broker, session.id).is_ok(), "{:?}", judge(&broker, session.id));
+        assert!(
+            judge(&broker, session.id).is_ok(),
+            "{:?}",
+            judge(&broker, session.id)
+        );
         assert_eq!(pass(&mut broker).parked, 1);
         assert!(!worktree.exists());
         crate::session_holder::set_process_use_snapshot_for_tests(None);

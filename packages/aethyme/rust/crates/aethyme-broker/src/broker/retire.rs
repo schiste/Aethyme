@@ -1393,7 +1393,11 @@ impl Broker {
     /// outputs its preparation declares (none of them is archived) and leave
     /// the same notice as an idle strip. Returns the prepare command, or
     /// `None` when the repository declares no preparation.
-    pub(super) fn flag_restored_dependencies(&self, path: &Path, session_id: i64) -> Option<String> {
+    pub(super) fn flag_restored_dependencies(
+        &self,
+        path: &Path,
+        session_id: i64,
+    ) -> Option<String> {
         let declared: Vec<String> = crate::preparation::load_config(path)
             .ok()
             .flatten()?
@@ -3952,11 +3956,8 @@ impl Broker {
                     // the rest of a checkout is rebuilt from its pushed branch.
                     let park_deadline = share(1, 6, RETIRE_PARK_MIN_SHARE);
                     run.deadline = park_deadline;
-                    report.park = this.park_stale_checkouts(
-                        run,
-                        park_deadline,
-                        super::park::PARKS_PER_PASS,
-                    );
+                    report.park =
+                        this.park_stale_checkouts(run, park_deadline, super::park::PARKS_PER_PASS);
                 };
             if !report.closed_lap_first {
                 strip_passes(self, &mut run, &mut report);
