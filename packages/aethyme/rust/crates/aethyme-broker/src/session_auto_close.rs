@@ -56,6 +56,25 @@ pub(crate) fn with_work_class(payload: &str, work_class: &str) -> String {
     value.to_string()
 }
 
+/// `payload` with `rescue` set: the remote ref that holds the session's
+/// unpushed head, pushed and read back before the close.
+pub(crate) fn with_rescue_ref(payload: &str, remote: &str, reference: &str, commit: &str) -> String {
+    let mut value: Value =
+        serde_json::from_str(payload).unwrap_or_else(|_| Value::Object(Default::default()));
+    if let Value::Object(fields) = &mut value {
+        fields.insert(
+            "rescue".into(),
+            json!({
+                "remote": remote,
+                "ref": reference,
+                "commit": commit,
+                "restore": format!("git fetch {remote} {reference}"),
+            }),
+        );
+    }
+    value.to_string()
+}
+
 /// The checks of the early-close rule a close before the class window
 /// passed, in the order they ran, as recorded on its `session.abandoned`
 /// event (`early_close`).
@@ -210,6 +229,16 @@ pub(crate) fn abandonment_close_payload(
 /// Why the payload says the session was closed, in words.
 fn close_reason_text(payload: &Value) -> String {
     let reason = close_reason_basis(payload);
+    let rescue = payload.get("rescue").and_then(|rescue| {
+        Some(format!(
+            "; its head {} was pushed to {} on {} before the close (restore it with `{}`)",
+            rescue.get("commit")?.as_str()?.chars().take(12).collect::<String>(),
+            rescue.get("ref")?.as_str()?,
+            rescue.get("remote")?.as_str()?,
+            rescue.get("restore")?.as_str()?,
+        ))
+    });
+    let reason = format!("{reason}{}", rescue.unwrap_or_default());
     match (
         payload.get("holder_evidence").and_then(Value::as_str),
         payload
@@ -553,7 +582,7 @@ mod lane_tests {
     /// `[cleanup]` per-class windows no longer than the abandonment window.
     const CLASS_WINDOWS_OFF: &str = "[cleanup]\nstale_landed_close_after_hours = 1\n\
         stale_pushed_close_after_hours = 1\nstale_unpushed_close_after_hours = 1\n\
-        stale_closing_notice_hours = 0\n";
+        stale_closing_notice_hours = 0\nrescue_unpushed_after_days = 0\n";
 
     fn git(root: &Path, args: &[&str]) {
         let mut command = Command::new("git");
@@ -6627,5 +6656,287 @@ mod lane_tests {
             )
         );
         assert!(is_open(&broker, merged.id));
+    }
+
+    // ---- rescue then close (`session_rescue`) ----
+
+    fn git_out(root: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    /// A fixture whose rescue age is `days`, and its bare `origin`.
+    fn rescue_fixture(
+        days: u32,
+    ) -> (
+        tempfile::TempDir,
+        crate::test_storage::TestStorage,
+        crate::Broker,
+        PathBuf,
+    ) {
+        let (owner, storage, broker) = fixture("");
+        let root = broker.main_root().to_path_buf();
+        std::fs::write(
+            root.join(".aethyme/config.toml"),
+            CLASS_WINDOWS_OFF.replace(
+                "rescue_unpushed_after_days = 0",
+                &format!("rescue_unpushed_after_days = {days}"),
+            ),
+        )
+        .unwrap();
+        let origin = aethyme_testkit::ensure_origin(&root);
+        (owner, storage, broker, origin)
+    }
+
+    fn remote_ref(origin: &Path, name: &str) -> Option<String> {
+        let value = git_out(origin, &["rev-parse", "--verify", "-q", name]);
+        (!value.is_empty()).then_some(value)
+    }
+
+    fn remote_refs(origin: &Path, prefix: &str) -> Vec<String> {
+        git_out(origin, &["for-each-ref", "--format=%(refname)", prefix])
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn install_hook(origin: &Path, name: &str, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let hooks = origin.join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let path = hooks.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Committed work, a gone holder, idle past the rescue age: the head is
+    /// pushed to `refs/aethyme/rescue/<id>`, read back, and only then does
+    /// the session close. The close names the ref and how to restore it, no
+    /// branch is written on the remote, and the local branch is kept.
+    #[test]
+    fn a_dead_sessions_head_is_rescued_to_a_remote_ref_then_closed() {
+        let (_owner, _storage, mut broker, origin) = rescue_fixture(3);
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+        let (session, worktree) = session(&mut broker, "dead for days", false);
+        let head = git_out(&worktree, &["rev-parse", "HEAD"]);
+        let heads_before = remote_refs(&origin, "refs/heads");
+        quiet(&mut broker, &session, 80);
+
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        assert_eq!(
+            close_abandoned_directly(&mut broker, &session, &mut table),
+            crate::broker::AbandonedSessionCloseOutcome::Closed
+        );
+        let reference = format!("refs/aethyme/rescue/{}", session.id);
+        assert_eq!(remote_ref(&origin, &reference), Some(head.clone()));
+        assert_eq!(remote_refs(&origin, "refs/heads"), heads_before);
+        assert!(remote_refs(&origin, "refs/tags").is_empty());
+        assert!(!is_open(&broker, session.id));
+        let payload = close_payload(&broker, session.id);
+        assert_eq!(payload["rescue"]["ref"], reference);
+        assert_eq!(payload["rescue"]["commit"], head);
+        assert_eq!(
+            payload["rescue"]["restore"],
+            format!("git fetch origin {reference}")
+        );
+        let explanation = super::explain_automatic_close(broker.store_ref(), session.id).unwrap();
+        assert!(
+            explanation.contains(&format!("git fetch origin {reference}")),
+            "{explanation}"
+        );
+        assert_eq!(phase_count(&recorder, "session_rescue_pushed"), 1);
+        assert_eq!(phase_count(&recorder, "session_rescue_verified"), 1);
+        assert_eq!(phase_count(&recorder, "session_closed_after_rescue"), 1);
+        // The session branch itself is still local-only.
+        assert_eq!(remote_ref(&origin, &format!("refs/heads/{}", session.branch)), None);
+        assert!(
+            broker
+                .repo_handle()
+                .resolve_ref(&format!("refs/heads/{}", session.branch))
+                .is_some()
+        );
+    }
+
+    /// An untracked file (like any staged, unstaged or stashed change) is
+    /// never committed for the agent: nothing is pushed, and the session
+    /// takes today's path, counted.
+    #[test]
+    fn uncommitted_work_is_never_pushed_by_the_rescue() {
+        let (_owner, _storage, mut broker, origin) = rescue_fixture(3);
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+        let (session, worktree) = session(&mut broker, "dead with a dirty tree", false);
+        std::fs::write(worktree.join("scratch-notes.txt"), "not committed\n").unwrap();
+        quiet(&mut broker, &session, 80);
+
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        close_abandoned_directly(&mut broker, &session, &mut table);
+        assert!(remote_refs(&origin, "refs/aethyme").is_empty());
+        assert_eq!(phase_count(&recorder, "session_rescue_skipped_uncommitted"), 1);
+        assert_eq!(phase_count(&recorder, "session_rescue_pushed"), 0);
+        assert_eq!(phase_count(&recorder, "session_closed_after_rescue"), 0);
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("scratch-notes.txt")).unwrap(),
+            "not committed\n"
+        );
+        assert_eq!(
+            git_out(&worktree, &["rev-list", "--count", "main..HEAD"]),
+            "1",
+            "no commit was made on the agent's behalf"
+        );
+    }
+
+    /// Idle for less than the rescue age: nothing is pushed.
+    #[test]
+    fn a_session_younger_than_the_rescue_age_is_not_rescued() {
+        let (_owner, _storage, mut broker, origin) = rescue_fixture(4);
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+        let (session, _) = session(&mut broker, "dead for a few days", false);
+        quiet(&mut broker, &session, 80);
+
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        close_abandoned_directly(&mut broker, &session, &mut table);
+        assert!(remote_refs(&origin, "refs/aethyme").is_empty());
+        assert_eq!(phase_count(&recorder, "session_rescue_skipped_young"), 1);
+        assert_eq!(phase_count(&recorder, "session_rescue_pushed"), 0);
+    }
+
+    /// `rescue_unpushed_after_days = 0` turns the rescue off entirely.
+    #[test]
+    fn a_zero_rescue_age_disables_the_rescue() {
+        let (_owner, _storage, mut broker, origin) = rescue_fixture(0);
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+        let (session, _) = session(&mut broker, "dead, rescue off", false);
+        quiet(&mut broker, &session, 80);
+
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        assert_eq!(
+            close_abandoned_directly(&mut broker, &session, &mut table),
+            crate::broker::AbandonedSessionCloseOutcome::Closed
+        );
+        assert!(remote_refs(&origin, "refs/aethyme").is_empty());
+        assert_eq!(phase_count(&recorder, "session_rescue_skipped_young"), 0);
+        assert_eq!(phase_count(&recorder, "session_rescue_pushed"), 0);
+        assert_eq!(phase_count(&recorder, "session_closed_after_rescue"), 0);
+        assert!(close_payload(&broker, session.id).get("rescue").is_none());
+    }
+
+    /// A push the remote refuses keeps the session open, records the reason
+    /// in meta, and backs off: the next pass does not push again.
+    #[test]
+    fn a_failed_rescue_push_keeps_the_session_and_backs_off() {
+        let (_owner, _storage, mut broker, origin) = rescue_fixture(3);
+        install_hook(&origin, "pre-receive", "exit 1");
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+        let (session, _) = session(&mut broker, "remote refuses", false);
+        quiet(&mut broker, &session, 80);
+
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        assert_eq!(
+            close_abandoned_directly(&mut broker, &session, &mut table),
+            crate::broker::AbandonedSessionCloseOutcome::NotDue
+        );
+        assert!(is_open(&broker, session.id));
+        assert_eq!(phase_count(&recorder, "session_rescue_failed_push_failed"), 1);
+        assert_eq!(phase_count(&recorder, "session_closed_after_rescue"), 0);
+        let record: Value = serde_json::from_str(
+            &broker
+                .store_ref()
+                .meta_get(&format!("session_rescue.backoff.{}", session.id))
+                .unwrap()
+                .expect("the failure is recorded"),
+        )
+        .unwrap();
+        assert_eq!(record["reason"], "push_failed");
+        assert!(record["until_ms"].as_i64().unwrap() > now_ms());
+        assert!(table.not_due_before().is_some());
+
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        assert_eq!(
+            close_abandoned_directly(&mut broker, &session, &mut table),
+            crate::broker::AbandonedSessionCloseOutcome::NotDue
+        );
+        assert_eq!(phase_count(&recorder, "session_rescue_backoff_held"), 1);
+        assert_eq!(phase_count(&recorder, "session_rescue_failed_push_failed"), 1);
+        assert!(is_open(&broker, session.id));
+    }
+
+    /// A push the remote reports as done but that does not read back keeps
+    /// the session: the close waits for the verified ref.
+    #[test]
+    fn a_rescue_ref_that_does_not_read_back_keeps_the_session() {
+        let (_owner, _storage, mut broker, origin) = rescue_fixture(3);
+        install_hook(
+            &origin,
+            "post-update",
+            "for ref in \"$@\"; do case \"$ref\" in refs/aethyme/rescue/*) git update-ref -d \"$ref\";; esac; done",
+        );
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+        let (session, _) = session(&mut broker, "remote loses the ref", false);
+        quiet(&mut broker, &session, 80);
+
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        assert_eq!(
+            close_abandoned_directly(&mut broker, &session, &mut table),
+            crate::broker::AbandonedSessionCloseOutcome::NotDue
+        );
+        assert!(is_open(&broker, session.id));
+        assert_eq!(phase_count(&recorder, "session_rescue_pushed"), 1);
+        assert_eq!(phase_count(&recorder, "session_rescue_failed_not_verified"), 1);
+        assert_eq!(phase_count(&recorder, "session_rescue_verified"), 0);
+        assert_eq!(phase_count(&recorder, "session_closed_after_rescue"), 0);
+    }
+
+    /// The rescue ref already at the head counts as success without a push;
+    /// at another commit, the head goes to the suffixed name and the other
+    /// ref is left alone.
+    #[test]
+    fn an_existing_rescue_ref_is_reused_or_the_head_gets_a_suffixed_name() {
+        let (_owner, _storage, mut broker, origin) = rescue_fixture(3);
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+        let root = broker.main_root().to_path_buf();
+
+        let (same, same_worktree) = session(&mut broker, "ref already at head", false);
+        let same_head = git_out(&same_worktree, &["rev-parse", "HEAD"]);
+        let same_ref = format!("refs/aethyme/rescue/{}", same.id);
+        git(&root, &["push", "-q", "origin", &format!("{same_head}:{same_ref}")]);
+        quiet(&mut broker, &same, 80);
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        assert_eq!(
+            close_abandoned_directly(&mut broker, &same, &mut table),
+            crate::broker::AbandonedSessionCloseOutcome::Closed
+        );
+        assert_eq!(remote_ref(&origin, &same_ref), Some(same_head));
+        assert_eq!(phase_count(&recorder, "session_rescue_pushed"), 0);
+        assert_eq!(phase_count(&recorder, "session_rescue_verified"), 1);
+        assert!(!is_open(&broker, same.id));
+
+        let (other, other_worktree) = session(&mut broker, "ref at another commit", false);
+        let other_head = git_out(&other_worktree, &["rev-parse", "HEAD"]);
+        let base = git_out(&root, &["rev-parse", "main"]);
+        let other_ref = format!("refs/aethyme/rescue/{}", other.id);
+        git(&root, &["push", "-q", "origin", &format!("{base}:{other_ref}")]);
+        quiet(&mut broker, &other, 80);
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        assert_eq!(
+            close_abandoned_directly(&mut broker, &other, &mut table),
+            crate::broker::AbandonedSessionCloseOutcome::Closed
+        );
+        let suffixed = format!("{other_ref}-{}", &other_head[..12]);
+        assert_eq!(remote_ref(&origin, &other_ref), Some(base));
+        assert_eq!(remote_ref(&origin, &suffixed), Some(other_head));
+        assert_eq!(close_payload(&broker, other.id)["rescue"]["ref"], suffixed);
+        assert_eq!(phase_count(&recorder, "session_rescue_pushed"), 1);
+        assert_eq!(phase_count(&recorder, "session_closed_after_rescue"), 2);
     }
 }

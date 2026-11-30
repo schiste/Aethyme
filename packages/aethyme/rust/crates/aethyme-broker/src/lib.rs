@@ -286,6 +286,7 @@ mod session_stack;
 mod session_sync;
 mod shared_edit_advice;
 mod ship;
+mod session_rescue;
 mod stale_session_policy;
 mod start_reservation;
 mod status_reads;

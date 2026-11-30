@@ -465,7 +465,26 @@ stale_unpushed_close_after_hours = 24
 # How long a closing-soon note must stand before a session holding work
 # closes. 0 turns the note off (work then closes at its window).
 stale_closing_notice_hours = 4
+# Whole days a session with committed, unpushed work must have been idle
+# before its head is pushed to refs/aethyme/rescue/<session-id> on origin,
+# verified, and the session closed. 0 turns the rescue off.
+rescue_unpushed_after_days = 3
 ```
+
+Rescue then close: a session of the `unpushed` class that has been idle for
+`rescue_unpushed_after_days`, whose only unsafe fact is committed work no
+remote holds, has its HEAD pushed to `refs/aethyme/rescue/<session-id>` on
+`origin` (a coordinated, non-force Git write; at most five per pass) and read
+back with `ls-remote` before the ordinary abandonment close. The close event
+and the note name the ref; restore with `git fetch origin
+refs/aethyme/rescue/<session-id>`. An existing ref at the same commit counts as
+done, and at another commit the head goes to
+`refs/aethyme/rescue/<session-id>-<first 12 of the commit>`. Uncommitted
+changes and stashes are never committed for the agent: those sessions are
+counted (`session_rescue_skipped_uncommitted`) and take the unchanged path. A
+failed, unknown or unverified push keeps the session and backs off one hour,
+doubling per failure up to a day (meta `session_rescue.backoff.<id>`). A
+repository with no remote has nothing to rescue to and is unchanged.
 
 A session waits for both windows: the abandonment window first, then its
 class window, both counted from its newest activity. The class is read with

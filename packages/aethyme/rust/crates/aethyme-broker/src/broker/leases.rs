@@ -1976,6 +1976,12 @@ impl Broker {
             SessionCloseLane::Abandonment,
         )?;
         if outcome == AbandonedSessionCloseOutcome::Closed {
+            if process_table.rescued_close() {
+                crate::phase_telemetry::add(
+                    "session_closed_after_rescue",
+                    std::time::Duration::ZERO,
+                );
+            }
             if process_table.early_safe_close() {
                 crate::phase_telemetry::add(
                     "session_abandonment_safe_closed",
@@ -5519,6 +5525,36 @@ impl Broker {
         } else {
             None
         };
+        // Committed work no remote holds, on a session idle past the rescue
+        // age, is pushed to a rescue ref and read back before the close. A
+        // rescue that does not complete keeps the session and backs off; a
+        // session that is not a rescue case closes as it always did.
+        let mut rescued_ref = None;
+        if lane == SessionCloseLane::Abandonment
+            && stale_class == Some(crate::stale_session_policy::StaleWorkClass::Unpushed)
+            && !process_table.early_safe_close()
+        {
+            let rescue_ms = crate::stale_session_policy::StaleSessionPolicy::load(self.main_root())
+                .map(|policy| policy.rescue_ms)
+                .unwrap_or(0);
+            match self.rescue_before_close(&current, idle_ms, rescue_ms, process_table, deadline) {
+                crate::session_rescue::RescueDecision::NotApplicable => {}
+                crate::session_rescue::RescueDecision::Rescued(rescued) => {
+                    process_table.note_rescued_close();
+                    rescued_ref = Some(rescued);
+                }
+                crate::session_rescue::RescueDecision::Keep { revisit_at_ms } => {
+                    if let Some(at_ms) = revisit_at_ms {
+                        process_table.note_not_due_before(at_ms);
+                    }
+                    return Ok(keep_with(
+                        process_table,
+                        AbandonmentKeepReason::WorkClassNotDue,
+                        AbandonedSessionCloseOutcome::NotDue,
+                    ));
+                }
+            }
+        }
         let pid_alive = current.pid.map(crate::broker::session_pid_alive);
         let holder_evidence = if live_task_holder.is_some() {
             "lease_expired"
@@ -5592,6 +5628,15 @@ impl Broker {
                 } else if let Some(class) = stale_class {
                     let payload =
                         crate::session_auto_close::with_work_class(&payload, class.code());
+                    let payload = match rescued_ref.as_ref() {
+                        Some(rescued) => crate::session_auto_close::with_rescue_ref(
+                            &payload,
+                            &rescued.remote,
+                            &rescued.reference,
+                            &rescued.commit,
+                        ),
+                        None => payload,
+                    };
                     if process_table.early_safe_close() {
                         crate::session_auto_close::with_early_close(&payload)
                     } else {

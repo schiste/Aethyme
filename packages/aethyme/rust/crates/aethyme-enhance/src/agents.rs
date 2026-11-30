@@ -599,6 +599,25 @@ receipt, inspect launchd state and a short process sample, then confirm any
 OS permission request through the human operator. Do not bypass macOS privacy
 controls or start duplicate sweep jobs while delivery is unresolved.
 
+A session whose holder is gone, with committed work no remote holds, is not
+left to pile up. Once it has been idle for `[cleanup] rescue_unpushed_after_days`
+(whole days in `.aethyme/config.toml`, default 3, `0` turns it off) and has
+passed every other close check, the retirement and abandonment lane pushes its
+HEAD to `refs/aethyme/rescue/<session-id>` on `origin` as a coordinated,
+non-force Git write, reads the ref back with `ls-remote`, and only then closes
+the session; the local recovery archive is still written when its checkout is
+retired. An existing rescue ref at the same commit counts as done; at another
+commit the head goes to `refs/aethyme/rescue/<session-id>-<first 12 of the
+commit>`. Nothing under `refs/heads/` or `refs/tags/` is ever written. The
+session's `session.abandoned` event and its close note name the ref. To
+restore the work, run `git fetch origin refs/aethyme/rescue/<session-id>`, then
+`git branch <name> FETCH_HEAD`. Uncommitted changes (staged, unstaged,
+untracked) and stashes are never committed for the agent: such a session takes
+the unchanged path and is counted as `session_rescue_skipped_uncommitted`. A
+push that fails, whose outcome is unknown, or that does not read back keeps the
+session open and backs off (one hour, doubling to a day); at most five rescue
+pushes run per pass.
+
 Checkout capacity is configured with `[worktrees] max_checkouts = <count>` in
 `.aethyme/config.toml` on the fetched default branch. A working-copy edit alone
 may not change the effective cap: land the configuration and refresh upstream

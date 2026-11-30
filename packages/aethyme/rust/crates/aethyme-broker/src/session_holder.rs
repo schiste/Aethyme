@@ -1414,6 +1414,12 @@ pub(crate) struct RecordedHolderProcessTable {
     /// The session being judged passed the early-close safety rule
     /// (`abandonment_safety`) before its class window.
     early_safe_close: std::cell::Cell<bool>,
+    /// Rescue pushes this pass has started (`session_rescue`), which bounds
+    /// how many a pass may make.
+    rescues_started: std::cell::Cell<u32>,
+    /// The session being judged was rescued (its head verified on the
+    /// remote) and is going to close.
+    rescued_close: std::cell::Cell<bool>,
     /// The first activity look of the session being judged timed out.
     first_look_timed_out: std::cell::Cell<bool>,
     /// The session being judged has a checkout whose first activity probe is
@@ -1598,11 +1604,32 @@ impl RecordedHolderProcessTable {
         self.keep_reason.set(Some(reason));
     }
 
+    /// Rescue pushes this pass has started.
+    pub(crate) fn rescues_started(&self) -> u32 {
+        self.rescues_started.get()
+    }
+
+    /// Count one more rescue push started in this pass.
+    pub(crate) fn note_rescue_started(&self) {
+        self.rescues_started.set(self.rescues_started.get().saturating_add(1));
+    }
+
     /// Forget the last keep reason, before judging another session.
     pub(crate) fn clear_keep_reason(&self) {
         self.keep_reason.set(None);
         self.not_due_before_ms.set(None);
         self.early_safe_close.set(false);
+        self.rescued_close.set(false);
+    }
+
+    /// Record that the session being judged was rescued before its close.
+    pub(crate) fn note_rescued_close(&self) {
+        self.rescued_close.set(true);
+    }
+
+    /// Whether the session being judged was rescued before its close.
+    pub(crate) fn rescued_close(&self) -> bool {
+        self.rescued_close.get()
     }
 
     /// Record whether the session being judged passed the early-close safety
