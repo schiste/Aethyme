@@ -20,6 +20,17 @@
 //! therefore only turns a future cache hit on that exact tree into a miss that
 //! re-runs the gate, which is what the 30 day policy already accepts.
 //!
+//! Expiring a newer conclusive row can make an older uncleared row on a
+//! long-open session the newest cache hit for its tree; `gc plan` shares this
+//! and it is rare.
+//!
+//! A log is also unlinked only if its modification time is older than the row
+//! cutoff and at least 24 h old: log names are deterministic, so a session-less
+//! re-run may be writing the very file an expired row names, and its new row is
+//! inserted only when the run ends. A younger file is left for the orphan lane.
+//! A cursor in broker meta (`gate_rows.cursor_id`) moves each pass past the rows
+//! it read, so rows kept for an unsafe log cannot fill the window forever.
+//!
 //! Order: rows first, then logs. A log is unlinked only after the transaction
 //! that deleted its rows committed, and only if no remaining row names it, so
 //! no row ever points at a deleted log for a cache hit to return. A crash or
@@ -42,6 +53,13 @@ use crate::gate_log_retention::{GateDir, LogState};
 
 /// Broker meta key: when the last complete pass finished (epoch ms).
 pub(crate) const LAST_PASS_KEY: &str = "gate_rows.last_pass_ms";
+/// Broker meta key: the last row id a pass got past. The next pass reads the
+/// rows after it, so rows kept for an unsafe log cannot fill the window for
+/// good; a pass that reaches the end of the rows wraps it to 0.
+pub(crate) const CURSOR_KEY: &str = "gate_rows.cursor_id";
+/// A log is also kept while it was modified within this long, whatever the
+/// row cutoff says.
+pub(crate) const LOG_QUIET: Duration = Duration::from_secs(24 * 60 * 60);
 /// A complete pass is not repeated sooner than this.
 pub(crate) const PASS_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// Rows one pass expires at most.
@@ -87,6 +105,14 @@ pub(crate) struct GateRowPass {
     /// Candidates kept because their log is a link, not a regular file or
     /// outside the gate log directory.
     pub(crate) kept_unsafe_log: u64,
+    /// Logs left because they were modified after the row cutoff or within
+    /// the last 24 h: a re-run of the same gate and tree may be writing the
+    /// file (log names are deterministic and its row is inserted only when
+    /// the run ends). The orphan lane takes them once they are old.
+    pub(crate) kept_log_recently_modified: u64,
+    /// The row id the pass started after, and the one it left for the next.
+    pub(crate) cursor_from: i64,
+    pub(crate) cursor_to: i64,
     /// Logs left because another row still names them.
     pub(crate) log_still_named: u64,
     /// Expired rows whose log was already gone.
@@ -147,6 +173,10 @@ impl crate::Broker {
             ("gate_row_expiry_dir_changed", pass.dir_changed),
             ("gate_row_expiry_paced_stop", pass.paced_stop),
             ("gate_row_expiry_kept_unsafe_log", pass.kept_unsafe_log),
+            (
+                "gate_row_expiry_kept_log_recently_modified",
+                pass.kept_log_recently_modified,
+            ),
         ] {
             for _ in 0..count.min(1_000) {
                 crate::phase_telemetry::add(name, Duration::ZERO);
@@ -156,6 +186,14 @@ impl crate::Broker {
             "gate_row_expiry",
             serde_json::to_value(&pass).unwrap_or_default(),
         );
+        if pass.cursor_to != pass.cursor_from {
+            crate::warn_unrecorded(
+                "record the gate row expiry cursor",
+                self.store_ref()
+                    .meta_set(CURSOR_KEY, &pass.cursor_to.to_string())
+                    .map_err(|error| error.to_string()),
+            );
+        }
         let unreadable = pass.policy_unreadable + pass.rows_unreadable + pass.dir_unresolved > 0;
         if !pass.capped && !unreadable {
             crate::warn_unrecorded(
@@ -194,10 +232,20 @@ impl crate::Broker {
         );
         let candidates = {
             let _span = crate::phase_telemetry::span("gate_row_expiry_select");
-            let kept = self.store_ref().gate_expiry_kept_counts(cutoff);
-            let candidates = self
+            let cursor = self
                 .store_ref()
-                .gate_expiry_candidates(cutoff, limits.examine);
+                .meta_get(CURSOR_KEY)
+                .ok()
+                .flatten()
+                .and_then(|text| text.parse::<i64>().ok())
+                .unwrap_or(0)
+                .max(0);
+            pass.cursor_from = cursor;
+            pass.cursor_to = cursor;
+            let kept = self.store_ref().gate_expiry_kept_counts(cutoff);
+            let candidates =
+                self.store_ref()
+                    .gate_expiry_candidates(cutoff, limits.examine, cursor);
             match (kept, candidates) {
                 (Ok(kept), Ok(candidates)) => {
                     (pass.rows_total, pass.rows_aged) = (kept.0, kept.1);
@@ -219,6 +267,8 @@ impl crate::Broker {
         pass.examined = candidates.len() as u64;
         pass.capped = candidates.len() >= limits.examine;
         if candidates.is_empty() {
+            // Nothing after the cursor: wrap to the start.
+            pass.cursor_to = 0;
             return;
         }
         let Some(dir) = GateDir::resolve(self.main_root()) else {
@@ -228,11 +278,13 @@ impl crate::Broker {
 
         let mut batch: Vec<(crate::GcRowCandidate, Option<PathBuf>)> = Vec::new();
         let mut remaining = limits.expire;
+        let mut last_seen = pass.cursor_from;
         for candidate in candidates {
             if remaining == 0 {
                 pass.capped = true;
                 break;
             }
+            last_seen = candidate.id;
             let log = candidate.gate_log_path.as_deref().map(PathBuf::from);
             match log.as_deref().map(|path| dir.inspect(path)) {
                 Some(LogState::Unsafe(_)) => {
@@ -244,15 +296,19 @@ impl crate::Broker {
             }
             remaining -= 1;
             batch.push((candidate, log));
-            if batch.len() == crate::error::GC_ROW_DELETE_BATCH_SIZE
-                && !self.expire_batch(pass, &dir, &mut batch, cutoff, deadline)
-            {
-                return;
+            if batch.len() == crate::error::GC_ROW_DELETE_BATCH_SIZE {
+                if !self.expire_batch(pass, &dir, &mut batch, cutoff, deadline) {
+                    return;
+                }
+                pass.cursor_to = last_seen;
             }
         }
-        if !batch.is_empty() {
-            self.expire_batch(pass, &dir, &mut batch, cutoff, deadline);
+        if !batch.is_empty() && !self.expire_batch(pass, &dir, &mut batch, cutoff, deadline) {
+            return;
         }
+        // Everything read has been handled: continue after it, or wrap when
+        // the pass reached the end of the rows.
+        pass.cursor_to = if pass.capped { last_seen } else { 0 };
     }
 
     /// Delete one batch of rows, then unlink the logs no row names any more.
@@ -332,6 +388,10 @@ impl crate::Broker {
                     continue;
                 }
             };
+            if log_recently_modified(&path, cutoff) {
+                pass.kept_log_recently_modified += 1;
+                continue;
+            }
             if !crate::gc::unattended_pacing::before_unattended_unlink(Some(deadline)) {
                 pass.paced_stop += 1;
                 pass.capped = true;
@@ -353,6 +413,20 @@ impl crate::Broker {
         }
         true
     }
+}
+
+/// Whether the file was modified after the row cutoff or within 24 h (or its
+/// time cannot be read): a log that young may belong to a run still writing it.
+fn log_recently_modified(path: &std::path::Path, cutoff_ms: i64) -> bool {
+    let Ok(modified) = std::fs::symlink_metadata(path).and_then(|metadata| metadata.modified())
+    else {
+        return true;
+    };
+    let cutoff = std::time::UNIX_EPOCH + Duration::from_millis(cutoff_ms.max(0) as u64);
+    let quiet_since = std::time::SystemTime::now()
+        .checked_sub(LOG_QUIET)
+        .unwrap_or(std::time::UNIX_EPOCH);
+    modified >= cutoff || modified >= quiet_since
 }
 
 #[cfg(test)]

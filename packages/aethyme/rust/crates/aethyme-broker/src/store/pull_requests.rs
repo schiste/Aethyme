@@ -113,12 +113,15 @@ pub(crate) struct GateSelection {
     /// tree remains: the marker is what stops that older row from satisfying
     /// the gate cache, so it must outlive the row it overrides.
     pub(crate) keep_clear_markers_over_older_rows: bool,
+    /// Only rows with an id above this.
+    pub(crate) after_id: Option<i64>,
 }
 
 impl GateSelection {
     pub(crate) const REVIEWED: GateSelection = GateSelection {
         limit: None,
         keep_clear_markers_over_older_rows: false,
+        after_id: None,
     };
 }
 
@@ -1640,6 +1643,7 @@ impl BrokerStore {
         &self,
         gate_cutoff: i64,
         limit: usize,
+        after_id: i64,
     ) -> Result<Vec<crate::GcRowCandidate>, BrokerError> {
         let mut rows = Self::gc_gate_candidates_on(
             &self.conn,
@@ -1648,6 +1652,7 @@ impl BrokerStore {
             GateSelection {
                 limit: Some(limit),
                 keep_clear_markers_over_older_rows: true,
+                after_id: Some(after_id),
             },
         )?;
         attach_gc_row_content_fingerprints(&self.conn, &mut rows)?;
@@ -1734,6 +1739,9 @@ impl BrokerStore {
             &mut next_parameter,
             &mut gate_parameters,
         );
+        if let Some(after_id) = selection.after_id {
+            gate_sql.push_str(&format!(" AND r.id > {after_id}"));
+        }
         if selection.keep_clear_markers_over_older_rows {
             gate_sql.push_str(GATE_CLEAR_MARKER_GUARD_SQL);
         }

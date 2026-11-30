@@ -1,6 +1,7 @@
 use super::*;
 use crate::gate_log_retention::tests::{DAY, gate_dir, log, open_broker, register};
 use std::path::Path;
+use std::time::Duration;
 
 fn close(broker: &crate::Broker, session: i64) {
     broker
@@ -259,4 +260,60 @@ fn a_clearing_marker_stays_while_an_older_row_of_its_tree_remains() {
         "the marker that keeps the older row out of the cache stays"
     );
     assert_eq!((pass.expired, pass.kept_clear_marker), (0, 1), "{pass:?}");
+}
+
+#[test]
+fn a_log_modified_recently_stays_when_its_expired_row_goes() {
+    let (_owner, _storage, root, mut broker) = open_broker();
+    let dir = gate_dir(&root);
+    // A re-run of the same gate and tree is writing this file right now.
+    let fresh = log(&dir, "rerun.log", Duration::from_secs(5), "writing");
+    let id = row(&broker, "g", "t1", Some(&fresh), None, 40);
+
+    let pass = run(&mut broker);
+
+    assert!(!exists(&broker, id), "the expired row goes");
+    assert!(fresh.exists(), "a log modified just now stays");
+    assert_eq!(
+        (
+            pass.expired,
+            pass.logs_removed,
+            pass.kept_log_recently_modified
+        ),
+        (1, 0, 1),
+        "{pass:?}"
+    );
+}
+
+#[test]
+fn rows_kept_for_an_unsafe_log_do_not_fill_the_window_for_good() {
+    let (_owner, _storage, root, mut broker) = open_broker();
+    let outside = tempfile::tempdir().unwrap();
+    let dir = gate_dir(&root);
+    for index in 0..3 {
+        let target = log(outside.path(), &format!("t{index}.log"), 40 * DAY, "t");
+        let link = dir.join(format!("link{index}.log"));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        row(&broker, "g", &format!("u{index}"), Some(&link), None, 40);
+    }
+    let good_log = log(&dir, "good.log", 40 * DAY, "g");
+    let good = row(&broker, "g", "tgood", Some(&good_log), None, 40);
+    let limits = Limits {
+        examine: 2,
+        ..Limits::DEFAULT
+    };
+
+    let first = broker.run_gate_row_expiry_lane_with(limits, None).unwrap();
+    assert!(first.capped && exists(&broker, good), "{first:?}");
+    let second = broker.run_gate_row_expiry_lane_with(limits, None).unwrap();
+
+    assert!(
+        !exists(&broker, good),
+        "the pass moved on past the unsafe rows: {first:?} {second:?}"
+    );
+    assert!(!good_log.exists());
+    // Reaching the end wraps the cursor to the start.
+    let third = broker.run_gate_row_expiry_lane_with(limits, None).unwrap();
+    assert_eq!(third.cursor_to, 0, "{third:?}");
 }
