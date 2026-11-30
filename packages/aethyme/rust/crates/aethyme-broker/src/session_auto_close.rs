@@ -3720,6 +3720,158 @@ mod lane_tests {
         assert!(is_open(&broker, claimed.id));
     }
 
+    /// Push the holder's binding to `newer` back `minutes`, as if the agent
+    /// had moved on to it that long ago.
+    fn age_binding(broker: &mut crate::Broker, newer: &crate::Session, minutes: i64) {
+        broker
+            .store()
+            .connection()
+            .execute(
+                "UPDATE events SET ts = ts - ?1 WHERE session_id = ?2 AND kind = ?3",
+                rusqlite::params![
+                    minutes * 60_000,
+                    newer.id,
+                    crate::events::SESSION_HOLDER_BOUND
+                ],
+            )
+            .unwrap();
+    }
+
+    fn unreleased_claims(broker: &crate::Broker, session_id: i64) -> i64 {
+        broker
+            .store_ref()
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM leases WHERE session_id = ?1 AND released_at IS NULL",
+                [session_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    /// A live holder that moved on holds the session's explicit claim only
+    /// through the stale grace counted from its binding elsewhere. Before it
+    /// the claim keeps the session; past it the session closes, through the
+    /// abandonment window and through the landed lane, and its claim is
+    /// released. Binding back to the session makes the holder its own again.
+    #[test]
+    fn a_moved_on_live_holders_claim_stops_holding_after_the_stale_grace() {
+        let grace_minutes = 16;
+        let counter = "lease_claim_ignored_holder_moved_on";
+
+        // Abandonment window, inside the grace: kept by the claim.
+        let (_owner, _storage, mut broker) = fixture("");
+        let holder = live_holder();
+        let (claimed, _) = session(&mut broker, "claim, moved on just now", false);
+        broker
+            .store()
+            .claim_lease(claimed.id, "base.txt", None)
+            .unwrap();
+        let mut table = held_by_live_holder(&mut broker, &claimed, &holder, 80);
+        let (newer, _) = session(&mut broker, "the agent's next task", false);
+        bind_holder(&mut broker, &newer, &holder);
+        age_binding(&mut broker, &newer, grace_minutes - 10);
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let installed = crate::phase_telemetry::install(recorder.clone());
+        assert_eq!(
+            close_abandoned_directly(&mut broker, &claimed, &mut table),
+            crate::broker::AbandonedSessionCloseOutcome::LeaseHeld
+        );
+        drop(installed);
+        assert_eq!(phase_count(&recorder, counter), 0);
+        assert_eq!(unreleased_claims(&broker, claimed.id), 1);
+
+        // Abandonment window, past the grace: closes, claim released.
+        let (_owner, _storage, mut broker) = fixture("");
+        let (claimed, worktree) = session(&mut broker, "claim, moved on long ago", false);
+        broker
+            .store()
+            .claim_lease(claimed.id, "base.txt", None)
+            .unwrap();
+        let mut table = held_by_live_holder(&mut broker, &claimed, &holder, 80);
+        let (newer, _) = session(&mut broker, "the agent's next task", false);
+        bind_holder(&mut broker, &newer, &holder);
+        age_binding(&mut broker, &newer, grace_minutes);
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let installed = crate::phase_telemetry::install(recorder.clone());
+        assert_eq!(
+            close_abandoned_directly(&mut broker, &claimed, &mut table),
+            crate::broker::AbandonedSessionCloseOutcome::Closed
+        );
+        drop(installed);
+        assert!(phase_count(&recorder, counter) >= 1);
+        let payload = close_payload(&broker, claimed.id);
+        assert_eq!(payload["holder_evidence"], "moved_on");
+        assert_eq!(payload["holder_moved_on_to_session"], newer.id);
+        assert_eq!(unreleased_claims(&broker, claimed.id), 0);
+        assert!(worktree.exists(), "closing deletes nothing");
+
+        // Abandonment window, past the grace but bound back: kept.
+        let (_owner, _storage, mut broker) = fixture("");
+        let (claimed, _) = session(&mut broker, "claim, moved on then back", false);
+        broker
+            .store()
+            .claim_lease(claimed.id, "base.txt", None)
+            .unwrap();
+        let _ = held_by_live_holder(&mut broker, &claimed, &holder, 80);
+        let (newer, _) = session(&mut broker, "the agent's next task", false);
+        bind_holder(&mut broker, &newer, &holder);
+        age_binding(&mut broker, &newer, grace_minutes);
+        let rebound = bind_holder(&mut broker, &claimed, &holder);
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        table.install_holder_process_table_for_test(
+            claimed.id,
+            rebound,
+            crate::session_holder::ProcessTable::parse(&format!(
+                "{} 1 {} {}\n",
+                holder.pid, holder.started, holder.command
+            )),
+        );
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let installed = crate::phase_telemetry::install(recorder.clone());
+        assert_ne!(
+            close_abandoned_directly(&mut broker, &claimed, &mut table),
+            crate::broker::AbandonedSessionCloseOutcome::Closed
+        );
+        drop(installed);
+        assert_eq!(phase_count(&recorder, counter), 0);
+        assert!(is_open(&broker, claimed.id));
+        assert_eq!(unreleased_claims(&broker, claimed.id), 1);
+
+        // Landed lane (merged pull request): inside the grace the claim
+        // declines it; past the grace it closes.
+        for aged in [false, true] {
+            let (_owner, _storage, mut broker) = fixture("");
+            let (old, _) = merged_candidate(&mut broker, "landed, claim kept");
+            broker
+                .store()
+                .claim_lease(old.id, "base.txt", None)
+                .unwrap();
+            let mut table = held_by_live_holder(&mut broker, &old, &holder, 3);
+            let (newer, _) = session(&mut broker, "the agent's next task", false);
+            bind_holder(&mut broker, &newer, &holder);
+            if aged {
+                age_binding(&mut broker, &newer, grace_minutes);
+            }
+            let recorder = crate::phase_telemetry::Recorder::default();
+            let installed = crate::phase_telemetry::install(recorder.clone());
+            let outcome = close_directly(&mut broker, &old, &mut table);
+            drop(installed);
+            if aged {
+                assert_eq!(outcome, crate::broker::AbandonedSessionCloseOutcome::Closed);
+                assert!(phase_count(&recorder, counter) >= 1);
+                assert_eq!(unreleased_claims(&broker, old.id), 0);
+            } else {
+                assert_eq!(
+                    outcome,
+                    crate::broker::AbandonedSessionCloseOutcome::LeaseHeld
+                );
+                assert_eq!(phase_count(&recorder, counter), 0);
+                assert!(is_open(&broker, old.id));
+            }
+        }
+    }
+
     /// Each abandonment-window keep is counted under its own reason, and the
     /// live-process keep is told apart by cause.
     #[test]

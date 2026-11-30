@@ -35,6 +35,11 @@ pub const SESSION_HOLDER_GONE: &str = "session.holder_gone";
 pub const GUARDED_EXEC_RECEIPT_ABANDONED: &str = "guarded_exec.receipt_abandoned";
 /// A settled-as-abandoned receipt's command reported its outcome late.
 pub const GUARDED_EXEC_RECEIPT_LATE_OUTCOME: &str = "guarded_exec.receipt_late_outcome";
+/// A coordinated operation still marked `running` was found left behind: its
+/// owner process (and any recorded provider process) is proven gone and it
+/// went quiet past the stale grace. Recorded when the session closes; the
+/// operation's own status and outcome are never changed by it.
+pub const OPERATION_ORPHANED_RUNNING: &str = "operation.orphaned_running";
 pub const SESSION_INSTALL_RECORDED: &str = "session.install_recorded";
 pub const SESSION_FINISH_CLEANUP_STARTED: &str = "session.finish_cleanup_started";
 pub const SESSION_CHECKPOINT_REANCHORED: &str = "session.checkpoint_reanchored";
@@ -214,6 +219,21 @@ pub fn session_holder_gone_payload(holder: &crate::session_holder::AgentProcess)
 /// its last write, and the boot evidence that proves its command gone:
 /// `reason` is `boot_id_changed` (the receipt names another boot) or
 /// `written_before_boot` (no boot id recorded, last write well before boot).
+pub(crate) fn operation_orphaned_running_payload(
+    operation: &crate::CoordinatedOperation,
+    grace_ms: i64,
+) -> String {
+    json!({
+        "operation_id": operation.id,
+        "status": operation.status.as_str(),
+        "owner_pid": operation.pid,
+        "last_update_at": operation.updated_at,
+        "stale_grace_ms": grace_ms,
+        "reason": "owner_process_gone",
+    })
+    .to_string()
+}
+
 pub(crate) fn guarded_exec_receipt_abandoned_payload(
     receipt_id: &str,
     previous_phase: &str,

@@ -4154,7 +4154,9 @@ mod push_and_coordinated;
 mod redaction;
 pub(crate) use git_scopes::{canonical_fetch_args, strict_push_args};
 pub use outcome_journal::{OutcomeConflict, PendingOutcomeRecord};
-pub(crate) use push_and_coordinated::{github_command, is_within, worktree_relative_push_sources};
+pub(crate) use push_and_coordinated::{
+    github_command, is_within, running_operation_orphaned, worktree_relative_push_sources,
+};
 use push_and_coordinated::{is_github_pull_request_merge, provider_command};
 
 #[cfg(test)]

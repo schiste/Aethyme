@@ -116,7 +116,8 @@ impl LeaseLiveness {
 /// What the liveness verdict rests on.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct LeaseLivenessEvidence {
-    /// One of `holder_running`, `holder_gone`, `released`, `no_recorded_holder`,
+    /// One of `holder_running`, `holder_gone`, `holder_moved_on`,
+    /// `task_lease_expired`, `released`, `no_recorded_holder`,
     /// `process_table_unavailable`.
     pub basis: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -152,6 +153,13 @@ pub enum HolderObservation {
     /// distinct basis from process death: the holder process remains alive,
     /// but the persisted task lease and its stale grace have elapsed.
     TaskLeaseExpired {
+        since: i64,
+    },
+    /// The exact live holder was bound to a different session after this
+    /// session's last activity, at `since` (epoch ms): it has moved on, so its
+    /// explicit claims here stop holding once the stale grace has run from
+    /// that binding. Distinct from process death: the holder process lives.
+    MovedOn {
         since: i64,
     },
     /// Gone; `since` is when the broker first saw it gone (epoch ms).
@@ -201,6 +209,18 @@ pub fn classify(
                 LeaseLiveness::Stale,
                 evidence(
                     "task_lease_expired",
+                    Some(*since),
+                    Some(grace_ends_at),
+                    now_ms < grace_ends_at,
+                ),
+            )
+        }
+        HolderObservation::MovedOn { since } => {
+            let grace_ends_at = since.saturating_add(policy.stale_grace_ms);
+            (
+                LeaseLiveness::Stale,
+                evidence(
+                    "holder_moved_on",
                     Some(*since),
                     Some(grace_ends_at),
                     now_ms < grace_ends_at,
@@ -455,6 +475,34 @@ pub(crate) fn assess_for_abandonment_with_task_lease_expiry(
         policy,
         true,
         Some((session_id, expired_at)),
+        None,
+    )
+}
+
+/// As for ordinary abandonment, but classify an exact still-running holder
+/// that moved on to another session at `moved_on_since` as a typed
+/// `holder_moved_on`: its claims hold only until the stale grace has run from
+/// that binding. The caller supplies only evidence it derived from the
+/// current holder event and the session's activity; an unrecorded holder or an
+/// unavailable process table is never converted.
+pub(crate) fn assess_for_abandonment_moved_on(
+    store: &crate::BrokerStore,
+    leases: &[crate::Lease],
+    table: Option<&crate::session_holder::ProcessTable>,
+    now_ms: i64,
+    policy: LeaseLivenessPolicy,
+    session_id: i64,
+    moved_on_since: i64,
+) -> Result<Vec<LeaseLivenessView>, crate::BrokerOpError> {
+    assess_for_cleanup_with_task_lease_expiry(
+        store,
+        leases,
+        table,
+        now_ms,
+        policy,
+        true,
+        None,
+        Some((session_id, moved_on_since)),
     )
 }
 
@@ -474,6 +522,7 @@ fn assess_for_cleanup(
         policy,
         abandoned_session,
         None,
+        None,
     )
 }
 
@@ -485,6 +534,7 @@ fn assess_for_cleanup_with_task_lease_expiry(
     policy: LeaseLivenessPolicy,
     abandoned_session: bool,
     task_lease_expiry: Option<(i64, i64)>,
+    moved_on: Option<(i64, i64)>,
 ) -> Result<Vec<LeaseLivenessView>, crate::BrokerOpError> {
     let mut holders = std::collections::HashMap::new();
     let mut views = Vec::with_capacity(leases.len());
@@ -504,6 +554,11 @@ fn assess_for_cleanup_with_task_lease_expiry(
                     && expired_session_id == lease.session_id
                 {
                     observation = HolderObservation::TaskLeaseExpired { since };
+                } else if matches!(observation, HolderObservation::Running)
+                    && let Some((moved_session_id, since)) = moved_on
+                    && moved_session_id == lease.session_id
+                {
+                    observation = HolderObservation::MovedOn { since };
                 }
                 entry.insert((
                     (observation, pid),
@@ -519,6 +574,12 @@ fn assess_for_cleanup_with_task_lease_expiry(
             now_ms,
             policy,
         );
+        if liveness_evidence.basis == "holder_moved_on" && !liveness_evidence.holds {
+            crate::phase_telemetry::add(
+                "lease_claim_ignored_holder_moved_on",
+                std::time::Duration::ZERO,
+            );
+        }
         views.push(LeaseLivenessView {
             lease_id: lease.id,
             session_id: lease.session_id,
@@ -932,6 +993,108 @@ mod tests {
                 .0,
             HolderObservation::NoRecordedHolder
         );
+    }
+
+    /// A running holder that moved on holds only until the stale grace has
+    /// run from its binding elsewhere. An unavailable process table and an
+    /// unrecorded holder are never converted, and still hold.
+    #[test]
+    fn a_moved_on_running_holders_claim_holds_only_through_the_stale_grace() {
+        let (_dir, mut store, id, holder) = shared_holder_fixture();
+        // The shared-service fixture holder is not a task holder.
+        let holder = crate::session_holder::AgentProcess {
+            command: "orchestrating-agent".into(),
+            ..holder
+        };
+        bind_holder(&mut store, id, &holder);
+        let live = crate::session_holder::ProcessTable::parse(&format!(
+            "{} 1 {} {}\n",
+            holder.pid, holder.started, holder.command
+        ));
+        let lease = store.claim_lease(id, "source.rs", None).unwrap();
+        let since = 1_000_000;
+        let assess_at = |table: Option<&crate::session_holder::ProcessTable>, now: i64| {
+            assess_for_abandonment_moved_on(
+                &store,
+                std::slice::from_ref(&lease),
+                table,
+                now,
+                policy(),
+                id,
+                since,
+            )
+            .unwrap()
+            .remove(0)
+        };
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let installed = crate::phase_telemetry::install(recorder.clone());
+        let inside = assess_at(Some(&live), since + policy().stale_grace_ms - 1);
+        assert_eq!(inside.liveness_evidence.basis, "holder_moved_on");
+        assert_eq!(inside.liveness_evidence.stale_since, Some(since));
+        assert!(inside.liveness_evidence.holds);
+        let past = assess_at(Some(&live), since + policy().stale_grace_ms);
+        assert_eq!(past.liveness_evidence.basis, "holder_moved_on");
+        assert!(!past.liveness_evidence.holds);
+        drop(installed);
+        assert_eq!(
+            recorder
+                .totals()
+                .1
+                .get("lease_claim_ignored_holder_moved_on")
+                .copied(),
+            Some(1),
+            "only the claim that stopped holding is counted"
+        );
+
+        // An unknown process table keeps the claim, whatever the evidence.
+        let unknown = assess_at(None, since + policy().stale_grace_ms * 10);
+        assert_eq!(unknown.liveness_evidence.basis, "process_table_unavailable");
+        assert!(unknown.liveness_evidence.holds);
+        // Ordinary (status, conflict) assessment never reads moved-on.
+        let ordinary = assess(
+            &store,
+            std::slice::from_ref(&lease),
+            Some(&live),
+            since + policy().stale_grace_ms * 10,
+            policy(),
+        )
+        .unwrap()
+        .remove(0);
+        assert_eq!(ordinary.liveness_evidence.basis, "holder_running");
+        assert!(ordinary.liveness_evidence.holds);
+
+        // A session with no recorded holder keeps its claim.
+        let mut other = crate::BrokerStore::open(&_dir.path().join("other.db")).unwrap();
+        let session = other
+            .register_session(&crate::NewSession {
+                worktree_path: "/tmp/unbound-moved-on".into(),
+                branch: "agent/unbound-moved-on".into(),
+                origin: crate::SessionOrigin::Adopted,
+                task: None,
+                diff_base: None,
+                adoption_base: None,
+                adopted_head: None,
+                repository_contract: None,
+                pid: None,
+                command: None,
+                log_path: None,
+                agent_identity: None,
+            })
+            .unwrap();
+        let unbound_lease = other.claim_lease(session.id, "source.rs", None).unwrap();
+        let unbound = assess_for_abandonment_moved_on(
+            &other,
+            &[unbound_lease],
+            Some(&live),
+            since + policy().stale_grace_ms * 10,
+            policy(),
+            session.id,
+            since,
+        )
+        .unwrap()
+        .remove(0);
+        assert_eq!(unbound.liveness_evidence.basis, "no_recorded_holder");
+        assert!(unbound.liveness_evidence.holds);
     }
 
     #[test]
