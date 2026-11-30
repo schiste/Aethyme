@@ -909,6 +909,7 @@ pub(crate) const CLEANUP_CONFIG_KEYS: &[&str] = &[
     crate::stale_session_policy::UNPUSHED_KEY,
     crate::stale_session_policy::NOTICE_KEY,
     crate::stale_session_policy::AUTO_CLOSE_KEY,
+    crate::stale_session_policy::RESCUE_KEY,
 ];
 
 /// `[cleanup]` in `.aethyme/config.toml`.
