@@ -3925,6 +3925,11 @@ pub struct Broker {
     /// stops at it instead of finishing one expensive worktree long past the
     /// pass's budget (#460).
     landing_deadline: std::cell::Cell<Option<std::time::Instant>>,
+    /// Complete landing verdicts of exact commit pairs, kept for this
+    /// broker's life so the repeated laps of one long-lived pass (gc) do not
+    /// search the same (head, target) pair again; see
+    /// [`Broker::landing_on_delivery_targets`].
+    landing_verdicts: std::cell::RefCell<crate::representation::LandingVerdictCache>,
     /// The ownership re-proof the last resumed interrupted finish cleanup
     /// needed, set by that removal and read once by `finish` for its report.
     cleanup_ownership_reproof: std::cell::Cell<Option<&'static str>>,
@@ -3969,7 +3974,7 @@ pub(crate) use leases::{
 };
 #[cfg(test)]
 pub(crate) use leases::{
-    BEFORE_ACTIVITY_PROBE, DEADLINE_AT_LATE_PROBE, EARLY_LOOK_UNREADABLE,
+    BEFORE_ACTIVITY_PROBE, BEFORE_LANDED_RECHECK, DEADLINE_AT_LATE_PROBE, EARLY_LOOK_UNREADABLE,
     LANDED_PROOF_TIMEOUTS_KEY, doubled_proof_budget, landed_proof_session_budget_for_test,
 };
 pub use owners::{CommitOwner, MAX_OWNER_COMMITS, OwnedCommit, OwnersReport};

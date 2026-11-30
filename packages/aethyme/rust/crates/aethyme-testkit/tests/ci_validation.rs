@@ -122,8 +122,15 @@ fn main_has_one_automatic_full_workspace_owner() {
     assert!(rust.contains(&"    if: ${{ !cancelled() && github.event_name != 'push' }}"));
     assert!(rust.contains(&"    needs: [classify_changes, rust-tests-build, rust-tests-shard, broker-performance-controls]"));
     let build = block(&oss, "  rust-tests-build:");
-    assert!(build.contains(&"    needs: classify_changes"));
-    assert!(build.contains(&"    if: ${{ !cancelled() && github.event_name != 'push' && (needs.classify_changes.result != 'success' || (needs.classify_changes.outputs.docs_fast != 'true' && needs.classify_changes.outputs.performance_fast != 'true')) }}"));
+    // The build starts with the run: it must not wait for the classifier.
+    // Everything that consumes it (shards, verdict, telemetry) stays gated.
+    assert!(
+        !build
+            .iter()
+            .any(|line| line.trim_start().starts_with("needs:")),
+        "the test build must not wait for classify_changes"
+    );
+    assert!(build.contains(&"    if: ${{ !cancelled() && github.event_name != 'push' }}"));
     // The workspace suite runs under nextest. `cargo test --workspace
     // --examples` once stood in for it, but a target flag narrows cargo's
     // selection to examples only, so it ran three binaries.
@@ -138,10 +145,7 @@ fn main_has_one_automatic_full_workspace_owner() {
     );
     let shard = block(&oss, "  rust-tests-shard:");
     assert!(shard.contains(&"    needs: [classify_changes, rust-tests-build]"));
-    assert!(
-        shard
-            .contains(&"    if: ${{ !cancelled() && needs.rust-tests-build.result == 'success' }}")
-    );
+    assert!(shard.contains(&"    if: ${{ !cancelled() && needs.rust-tests-build.result == 'success' && (needs.classify_changes.result != 'success' || (needs.classify_changes.outputs.docs_fast != 'true' && needs.classify_changes.outputs.performance_fast != 'true')) }}"));
     assert!(shard.contains(&"      fail-fast: false"));
     assert!(shard.contains(&"        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]"));
     assert!(shard.contains(&"        run: ../scripts/test-like-ci.sh --from-archive \"$RUNNER_TEMP/rust-tests-archive/rust-tests.tar.zst\" --partition \"hash:${{ matrix.shard }}/10\""));
@@ -171,10 +175,10 @@ fn main_has_one_automatic_full_workspace_owner() {
             "if: ${{ needs.classify_changes.result == 'success' && (needs.classify_changes.outputs.docs_fast == 'true' || needs.classify_changes.outputs.performance_fast == 'true') }}",
             "if: ${{ needs.classify_changes.result == 'success' && needs.classify_changes.outputs.performance_fast == 'true' }}",
             "if: ${{ needs.classify_changes.result != 'success' || (needs.classify_changes.outputs.docs_fast != 'true' && needs.classify_changes.outputs.performance_fast != 'true') }}",
-            "if: ${{ always() && needs.rust-tests-build.result == 'success' }}",
-            "if: ${{ always() && needs.rust-tests-build.result == 'success' }}",
-            "if: ${{ always() && needs.rust-tests-build.result == 'success' }}",
-            "if: ${{ always() && needs.rust-tests-build.result == 'success' }}",
+            "if: ${{ always() && needs.rust-tests-build.result == 'success' && (needs.classify_changes.result != 'success' || (needs.classify_changes.outputs.docs_fast != 'true' && needs.classify_changes.outputs.performance_fast != 'true')) }}",
+            "if: ${{ always() && needs.rust-tests-build.result == 'success' && (needs.classify_changes.result != 'success' || (needs.classify_changes.outputs.docs_fast != 'true' && needs.classify_changes.outputs.performance_fast != 'true')) }}",
+            "if: ${{ always() && needs.rust-tests-build.result == 'success' && (needs.classify_changes.result != 'success' || (needs.classify_changes.outputs.docs_fast != 'true' && needs.classify_changes.outputs.performance_fast != 'true')) }}",
+            "if: ${{ always() && needs.rust-tests-build.result == 'success' && (needs.classify_changes.result != 'success' || (needs.classify_changes.outputs.docs_fast != 'true' && needs.classify_changes.outputs.performance_fast != 'true')) }}",
         ],
         "Not on push; parity toolchain and parity on either fast path; performance validation; the full-suite verdict; four telemetry steps"
     );
@@ -938,6 +942,78 @@ fn macos_nightly_warms_the_release_test_cache() {
     assert!(!warm.contains("needs:"));
 }
 
+/// The release builds start beside the gate wait, so publication is gated by
+/// what the publishing jobs need, not by what the builds wait for.
+#[test]
+fn release_builds_overlap_the_gate_wait_and_publication_requires_it() {
+    let release = workflow("release.yml");
+    for job in ["  build:", "  build-windows:"] {
+        let body = block(&release, job);
+        assert!(
+            !body
+                .iter()
+                .any(|line| line.trim_start().starts_with("needs:")),
+            "{job} must not wait for verify-green-main"
+        );
+        // Builds publish nothing: no secrets, no OIDC, no write scope, no
+        // release upload; artifacts go to the workflow run only.
+        for banned in [
+            "secrets.",
+            "id-token",
+            "contents: write",
+            "gh-release",
+            "gh release",
+            "cosign",
+            "homebrew-tap",
+        ] {
+            assert!(
+                !body.iter().any(|line| line.contains(banned)),
+                "{job} must not use {banned}"
+            );
+        }
+    }
+    assert_eq!(
+        block(&release, "permissions:"),
+        ["  actions: read", "  contents: read"]
+    );
+
+    let attach = block(&release, "  release:");
+    assert!(attach.contains(&"    needs: [verify-green-main, build, build-windows]"));
+    assert!(
+        attach.contains(&"    if: ${{ success() && needs.verify-green-main.result == 'success' }}")
+    );
+
+    let tap = block(&release, "  homebrew-tap:");
+    assert!(tap.contains(&"    needs: [verify-green-main, release]"));
+    assert!(tap.iter().any(|line| {
+        line.trim_start().starts_with("if:")
+            && line.contains("needs.verify-green-main.result == 'success'")
+    }));
+
+    // Only `release` and `homebrew-tap` write; any other job with write scope,
+    // secrets or OIDC would publish without the gate.
+    let mut job = String::new();
+    for line in release.lines() {
+        if line.starts_with("  ")
+            && !line.starts_with("   ")
+            && !line.trim_start().starts_with('#')
+            && line.trim_end().ends_with(':')
+        {
+            job = line.trim().to_owned();
+        }
+        if !line.trim_start().starts_with('#')
+            && (line.contains("contents: write")
+                || line.contains("id-token")
+                || line.contains("secrets."))
+        {
+            assert!(
+                job == "release:" || job == "homebrew-tap:",
+                "{job} must not publish"
+            );
+        }
+    }
+}
+
 /// Every release tag runs the workspace suite on macOS, with the commands of
 /// the Linux shards. It stays off pull requests and off merges to main (each
 /// merge queued a ~55 minute run nobody read) and is no required check.
@@ -1214,6 +1290,43 @@ fn changed_workflows_have_read_only_permissions() {
             "  pull-requests: read"
         ]
     );
+}
+
+#[test]
+fn only_the_cache_saving_jobs_prune_superseded_cache_entries() {
+    let oss = workflow("oss-ci.yml");
+    // Exactly two jobs may write to Actions, and only to delete cache entries
+    // of the keys they save on main.
+    assert_eq!(
+        oss.lines()
+            .filter(|line| line.trim() == "actions: write")
+            .count(),
+        2
+    );
+    for (job, step) in [
+        (
+            "  warm-rust-cache:",
+            "Delete superseded test-build incremental entries",
+        ),
+        ("  lint:", "Delete superseded clippy incremental entries"),
+    ] {
+        let job = block(&oss, job);
+        assert!(job.contains(&"      actions: write"), "{step}: permission");
+        let at = job
+            .iter()
+            .position(|line| line.contains(step))
+            .unwrap_or_else(|| panic!("missing step {step}"));
+        let body = &job[at..job.len().min(at + 10)];
+        assert!(
+            body.iter()
+                .any(|l| l.contains("github.ref == 'refs/heads/main'"))
+        );
+        assert!(body.iter().any(|l| l.trim() == "continue-on-error: true"));
+        assert!(
+            body.iter()
+                .any(|l| l.contains("prune-superseded-caches.sh"))
+        );
+    }
 }
 
 #[test]

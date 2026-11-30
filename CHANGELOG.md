@@ -4,6 +4,220 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.203] - 2026-11-30
+
+### Changed
+
+- Unattended gc worker passes are paced when they have nothing new. On the busiest repository, broker commands started a `gc __continue-artifacts` worker whenever any lane was due, with no minimum interval. On 0.8.202, heavy passes ran with a median gap of 22 s and lasted a median of 16 s. 57 of 71 did no cache, capacity, retirement or sync work, mostly started by the always-due compaction lane and the retirement timer. As passes got cheaper they ran more often: about 72 → 143 gc rows/h, with gc self-CPU at 86 → 250 s/h user and 230 → 432 s/h system.
+  - An admission is now paced only if every due lane is soft (compaction, the retirement timer, steady removal). It is not paced if the trigger list is empty, or if the fingerprint changed since the last pass: cleanup authority and witness revisions, a work signal bumped on session close and trash entry, or the default tip.
+  - A paced pass waits 30 s after a pass that acted and 180 s after one that changed nothing. "Acted" includes removals, a deleter slot, deferrals, pressure yields, a fingerprint change, and explicit requests still held. The separate trash catch-up and retirement lanes bump the work signal when they removed entries or ended on their cap.
+  - Hard triggers are never paced: cache backlog, requested checkout cleanup, session retirement, capacity pressure, measurement, the main-checkout sync and pressure recovery. Neither are foreground commands or the trash catch-up lane. Pacing only withholds the spawn, and every read failure runs the pass (#2131).
+- The landed memo key's head comes from one `git worktree list` per pass, not per-session reads of each worktree's `.git` files. Those reads cost 4–113 ms each (55 s/h on the busiest repository), most likely because the gc worker's own reads run at throttled I/O priority on a busy volume, while its Git children run at ordinary priority. A worktree not listed exactly, or a failed listing, falls back to the previous file read, then to Git (#2130).
+
+### Added
+
+- Counters `gc_pass_pacing_{skipped_idle_window,skipped_acted_window,ran_new_work,ran_window_elapsed,ran_no_prior_pass,ran_clock_went_back,bypassed_hard_trigger}`, span `worker_admission_pacing`, and on the worker's row `gc_pass_trigger_<lane>` (#2131). Span `landed_memo_worktree_heads` and counter `landed_memo_head_from_listing` (#2130). Documented in `cross-process-consumers.md`.
+
+### Build and release
+
+- First measured release with the release builds overlapping the gate wait (0.8.202, #2128): the tag was pushed 7 s after the release PR merged, instead of about 3.7 minutes, and the release was attached 18.6 minutes after the merge, against 20.3 minutes for 0.8.201. The gate wait (3.5 minutes) overlapped the builds completely. This time the macOS build ran about 90 s slower than the previous release.
+- Measured from 0.8.202 on the busiest repository, per wall-clock hour against 0.8.201: likely-landed queue 515 → 357 s (−31%); `lease_held` declines 195 → 34 s; `operation_active` 87 → 55 s; Git children 9,350 → 8,293; 1,120 sessions declined by the pre-check with no Git (#2127). gc self-CPU rose for the pass-frequency reason fixed above.
+
+### Upgrade notes
+
+- Soft cleanup work, meaning compaction, retirement-timer passes and steady removal, can start up to 180 s later than before when nothing changed (#2131).
+
+## [0.8.202] - 2026-11-29
+
+### Changed
+
+- The landed and merged-PR close lanes decline a session that holds an unexpired explicit claim (`lease_held`) or has running work (`operation_active` / `operation_unknown`) before the first-look `git status` and the landing proof, instead of after them. On the busiest repository, 0.8.201's likely-landed queue spent 382 s/h judging sessions. Of that, 159 s/h went to 81 `lease_held` declines (1.65 s each) and 56 s/h to 65 `operation_active` declines, each decided by a broker-DB fact only after the Git work. The pre-check reuses the same lease query, the same `assess_for_abandonment` policy and the same running-work checks, now one function (`running_work_keep`) shared with the judgement under the claims. It can only keep a session. It decides a holder state only when no write is needed: a gone holder that is already recorded, or a live holder that has moved on whose task lease has not expired. A gone holder that is not yet recorded falls through to the full judgement, which records it and starts the stale grace. A session can now be kept as `lease_held` or `operation_*` where an earlier keep (`not_landed`, `holder_alive`, `holder_unbound`) used to label it (#2127).
+
+### Added
+
+- Counters `landed_precheck_declined_{lease_held,operation_active,operation_unknown}`; spans `landed_precheck`, `landed_memo_key_head`, `landed_memo_key_store`. The last two attribute the roughly 190 ms per likely-landed memo key, which is neither Git nor file reads (#2127). Documented in `cross-process-consumers.md`.
+
+### Build and release
+
+- Release builds start beside the "tagged commit passed Aethyme Gates" wait instead of after it, and the release script tags right after the merge. Only the jobs that publish (attach to the GitHub release, signing, the Homebrew tap) need `verify-green-main` and require its success. The builds hold a read-only token with no secrets and no `id-token`, and their artifacts stay in the workflow run. The gate wait was about 2.5 minutes of the release critical path (#2128).
+- Measured from 0.8.201: the likely-landed queue's per-outcome timing (above) and the attach job at 1,004 s after the release workflow started. OSS CI's test build started at 3–4 s instead of 23–25 s (#2125).
+
+### Upgrade notes
+
+- The pre-check's running-work call also counts under `session_close_gates`, `session_close_operations` and `session_close_merge_queue`, and can run twice per queued session (#2127).
+
+## [0.8.201] - 2026-11-29
+
+### Changed
+
+- The landing proof no longer counts unsubmitted commits, a number it never reads. `Broker::head_delivery_for_landing` leaves `unsubmitted_commits` at 0. It computes `head_is_delivered`, `on_remote_default` and `default_landing` exactly as before. `head_delivery` still counts for finish, blockers and unblock (#2124).
+- The landing verdict cache is capped at 4,096 entries, and is cleared when a new key arrives at the cap. Its patch-id cache, which now lives as long as the broker, is documented with its bound: 65,536 entries per map, about 10–15 MB worst case (#2122).
+
+### Added
+
+- Attribution for the likely-landed queue, the largest gc cost on the busiest repository that is not deletion: 518 s/h, 82% of `landed_session_retirement`, with about 115 s/h unattributed. It covers the spans `landed_likely_candidate_reads`, `landed_likely_selection`, `landed_likely_process_table_prime` and `landed_likely_memo_key`. Also added: counter `landed_likely_session`, keyed `landed_likely_session_by_outcome` (count, total and max ms per decline code or `closed`), span `head_delivery_unsubmitted_count` and counter `head_delivery_unsubmitted_count_skipped` (#2124).
+- Counter `landing_search_verdict_cache_evicted` (#2122).
+- All documented in `cross-process-consumers.md`.
+
+### Fixed
+
+- A clippy `collapsible_if` in the agent supervisor's readiness check, from #2070, had failed every OSS CI lint job since it merged. Behaviour is unchanged (#2124).
+
+### Build and release
+
+- OSS CI's test build no longer waits for the change classifier. On every run the build started 23–25 s after the run began, behind the ~20 s classify job. On three runs it started at 3–4 s. The last shard ended at 436–473 s before and 374–439 s after, though run-to-run build variance accounts for most of that difference. The shards and the required `rust-tests` check still gate on the classifier, so a fast-path change skips its shards as before and the required check passes or fails exactly as before. None of the last 100 runs took a fast path, so the build that a docs-only change now runs needlessly costs nothing today (#2125).
+- Measured from 0.8.200 on the busiest repository, per wall-clock hour against 0.8.199: landing content search 211 s → 168 s; reproof before the claims 150 s → 86 s; verdict cache 20 hits against 94 misses. This is a real but smaller gain than the roughly 80 s per run estimated, because sessions repeat across laps less than the counters suggested. CPU 989 s/h → 1,052 s/h and Git children 8,054/h → 7,858/h are flat. Trash drain rose 1,177 s/h → 3,541 s/h as the directories of sessions closed by 0.8.199 are removed (#2120).
+
+## [0.8.200] - 2026-11-29
+
+### Changed
+
+- A landing search verdict is reused for the life of the broker process, not one call. A gc on the busiest repository examines 58–68 distinct sessions about 374–432 times over about 27 laps. The reproof before the claims (`landed_reproof_before_claims`, which searches without the persisted landed memo) re-ran the content search for the same exact commit pair every lap, about 30 searches of roughly 2.7 s per run, because every call built a throwaway verdict cache. The cache key is the full head id, the merge base (recomputed live before each lookup), the full target id and the search profile, so a moved head or tip searches again in full. Only complete verdicts are stored: a deadline, a query or byte budget, or a truncated window is never stored. Ancestry is still checked live, and the claim-time recheck `landed_proof_still_holds` does no search. The persisted landed memo is still never trusted for a close. Counters `landing_search_verdict_cache_{hit,miss}` (#2120).
+- A session-close pass that the OS refuses the process listing (a sandboxed caller, where `sysctl(KERN_PROC_ALL)` and spawning `ps` both fail with EPERM) no longer runs the early-close Git safety check, whose result it could not use. On the busiest repository one such gc run took 296 s and ran 1,342 `git status` children. The session is still kept as `holder_process_table_denied`, with no not-due memory, for a pass that can list processes to judge (#2117).
+
+### Added
+
+- Counters that attribute each refused process-listing step (`holder_process_table_native_denied_{size_query,fetch,process_read}`, `holder_process_table_ps_denied_{spawn,stderr}`), each cause of an early-close check that could not complete (`abandonment_safety_not_examined_*`) and `abandonment_safety_skipped_process_table_denied` (#2117).
+- Keyed counter `landed_decline_memo_unrecorded`, which counts landed declines the memo deliberately does not remember (for example `pull_request_unmerged`, `holder_unknown`, `operation_active`, `worktree_unclean`, `budget_exhausted`), by decline code. On the busiest repository these, together with first sightings, account for the roughly 14 `landed_decline_memo_miss_no_record` per run (#2118).
+- All documented in `cross-process-consumers.md`.
+
+### Build and release
+
+- First measured release on the attach-gated install (0.8.199): 22.5 minutes from the release workflow's start to the installed binaries, against 47–59 minutes for 0.8.196–0.8.198, which waited for the non-gating macOS suite. The macOS suite then passed, and was reported 39 minutes later.
+- Not shipped: 14 test shards instead of 10. Over five runs the slowest shard's median went from 216 s to 191 s, but only 3 of 5 runs were under 210 s (two took 221 s and 224 s, inside the 10-shard range), and total shard compute rose about 13%. Closed unmerged (#2119).
+- Release builds were inspected: the macOS build spends about 10 of its 16.5 minutes compiling the workspace's own crates at opt-level 3 on a 3-core runner, and dependencies take about 1.5 minutes. A dependency cache cannot help, because a tag run restores only `main`'s caches and `main` does not build macOS.
+- Measured from 0.8.199 on the busiest repository (146 heavy gc rows against 187 of 0.8.198): CPU per run 22.1 s → 16.9 s; Git children 16.1 s → 13.5 s; `git status` per run 40 → 25; worktree status checks 5.1 s → 2.8 s; abandonment checks 5.2 s → 1.6 s; `artifact_producer_active` keeps 774 → 58 blocked; 86 markers of exited producers passed; stale open sessions 417 → 379. Average wall per run rose 42.5 s → 49.1 s, all of it in reclamation work: strip passes, the strip backlog, the trash drain and deleter-slot time, as closed sessions' directories are now removed. This was measured at a load average of 21–25 (#2114).
+
+### Upgrade notes
+
+- `landing_search_verdict_cache_hit` can answer a reproof from a verdict computed earlier in the same process for the identical commit pair. Replace refs, grafts and lazy partial-clone fetches are not pinned for the landing search, so a verdict affected by one now lasts for the process (#2120).
+
+## [0.8.199] - 2026-11-29
+
+### Fixed
+
+- The abandoned-session close no longer keeps a session as `artifact_producer_active` for a producer marker whose process is provably gone. Producers (gates, guarded exec, prepare) write a durable marker before dispatch, and a killed command leaks it. On the busiest repository, 88 of 414 stale open sessions held 123 leaked markers, and every one of their 119 `running` markers named a process that no longer exists. The close now uses the same exited-producer pass as the idle strip. A `running` marker is passed only when its PID and start token are absent or reused and its process group is absent, checked twice. A live producer, a marker without a process identity, a pre-dispatch marker, a live process group whose leader exited, and a held lock still keep the session. The marker stays in place, and the open-file check still runs twice (#2114).
+
+### Added
+
+- Unattended cleanup reconciles leaked artifact-use markers of closed sessions. Where the strict reclaimer finds an unknown producer, auto-cleanup runs the existing `gc artifact-use reconcile` plan and apply, with the same closed-cohort, registry-witness and producer-exited proof, under the layout and checkout locks and checked against the plan digest. It then retries the strict reclaimer once, and the checkout is removed only through the usual cleanliness, containment, open-file and deletion-gate checks. It handles at most 16 checkouts per pass and skips once the pass deadline has passed. Before this, leaked markers kept closed checkouts indefinitely until an operator ran the reconcile command (#2115).
+- Counters `session_close_artifact_use_blocked_{contended,unknown_producer}` and `session_close_artifact_use_stale_recovered` (#2114); span `artifact_use_auto_reconcile` and counters `artifact_use_auto_reconcile_{removed,kept_live,kept_unproven,failed}` (#2115). Documented in `cross-process-consumers.md`.
+
+### Build and release
+
+- The release pipeline installs as soon as the gating "Attach to GitHub release" job succeeds. Before, it waited for the whole release workflow, including the macOS test suite, which `release.yml` declares as no release gate. On the last three releases the assets were attached 16–19 minutes in, and the run completed 30–41 minutes later (46225825026: 04:56 → 05:27; 46238033313: 07:45 → 08:18; 46253135770: 10:54 → 11:35, with one macOS shard re-run). The macOS result is still awaited, reported, and its failed jobs re-run once after the install.
+- Measured from 0.8.198 on the busiest repository (136 heavy gc rows against 181 of 0.8.197): average heavy gc run 54.2 s → 42.5 s; CPU 26.9 s → 22.7 s; `preparation_status_invalid_runtime_probe_failure` 276 per 70 rows → 0; `session_close_preparation_activity_idle` 1,210. Actions cache usage after the first prune on `main` was 12.18 GB → 4.07 GB (#2111, #2112).
+
+### Upgrade notes
+
+- Expect more abandoned sessions to close, and more closed checkouts to be removed, on the first passes after upgrade on repositories with leaked producer markers. The single host deleter slot, the memory-pressure check and the pass deadline pace the removals (#2114, #2115).
+- `artifact_use_auto_reconcile_kept_live` counts every marker the plan retains (pre-dispatch, outside the cohort, no registry witness, identity mismatch), not only live producers. A plan whose digest changed under a race counts as `_failed` (#2115).
+
+## [0.8.198] - 2026-11-29
+
+### Fixed
+
+- The session-close lanes that close abandoned, no-work and moved-on sessions, and the legacy unbound-claims release, now decide from the preparation record and its host lease instead of the full preparation status. The full status recomputed the source digest, which resolves each declared runtime (`node`, `pnpm`) on `PATH`. The gc sweep runs from a LaunchAgent whose environment is `/usr/bin:/bin:/usr/sbin:/sbin`, so on the busiest repository every one of 276 status reads in 70 gc rows of 0.8.197 failed as `preparation_status_invalid_runtime_probe_failure` (42 s, 39 s of it in the digest). Each failure kept the session as preparation-invalid, on a false reading. A running preparation (an `in_progress` record whose host lease is held, or one with no lease), a declaration that does not load, and an unreadable or mismatched record still keep the session. A missing or ended record counts as idle, since a session that was never prepared has nothing running. Interactive `submit prepare status` is unchanged (#2112).
+
+### Added
+
+- Counters `session_close_preparation_activity_{in_progress,idle,invalid,unreadable}`, documented in `cross-process-consumers.md` (#2112).
+
+### Build and release
+
+- OSS CI deletes superseded incremental cache entries on `main` after saving the current one. The keys embed a `Cargo.lock` hash that every release changes, and restore keys include it, so older entries could never be restored. They held about 8.3 GB of the repository's 12.18 GB of Actions cache, which is over the 10 GB limit, so GitHub was evicting the dependency caches the build and test jobs use. Measured value of a resident current entry: the test-archive build took 57–71 s on branch runs that restored it, against 159–258 s when it was stale or missing (#2111).
+- Measured from 0.8.197 on the busiest repository (45 heavy gc rows against 162 of 0.8.196): average heavy gc run 56.3 s → 41.7 s; Git children per run 208 / 16.8 s → 150 / 10.3 s; `git status` per run 41 / 7.3 s → 26 / 4.4 s; landed decline memo 797 skips against 375 first-time misses (#2106).
+- Not shipped: balancing the 10 test shards by measured test duration cut the slowest shard's test step by about 13 s at the median. The slowest shard's job time stayed within runner noise (216 s on hash partitioning over 6 runs, 214 s balanced over 5) and total shard time rose, so the PR was closed unmerged (#2110).
+
+### Upgrade notes
+
+- On repositories whose gc sweep runs without the declared runtimes on `PATH`, sessions that were kept as preparation-invalid now go on to the remaining close checks. Expect a burst of abandonment closes on the first passes after upgrade, bounded by the pass deadline (#2112).
+
+## [0.8.197] - 2026-11-29
+
+### Changed
+
+- A landed-lane decline for `no_session_commits` (the session's head is its diff base and no pull request merged) is remembered across default-branch moves when the session has no representation record. Before, the decline memo key carried the default-branch tip, so every merge to the default branch re-proved every such session. With a representation record the key keeps the tip, because a later tip can make the representing commit an ancestor. A remembered decline keeps the session; no close path changes (#2106).
+- `worktree_status_activity` is counted once per probe. A second `phase_telemetry::add` of the same name on success counted a completed probe twice, so its count and time read about double; readers comparing across this release will see them drop (#2106).
+
+### Added
+
+- Attribution for the largest unattributed gc costs on the busiest repository, where 51 gc rows of 0.8.195 spent 338 s in `preparation_status` (173 sessions kept as preparation-invalid, cause unknown), 250 s in `landed_landing_search` and 365 s in `checkout_strip_discover` with no reason or outcome recorded (#2106):
+  - `preparation_status` sub-spans `preparation_source_digest`, `preparation_missing_outputs`, `preparation_record_read`, `preparation_runtime_identities`, `preparation_stripped_since_prepared`; counters `preparation_status_invalid_{config_error,invalid_input,unreadable_input,runtime_probe_failure,other}`.
+  - Memo-miss reasons `landed_decline_memo_miss_{no_record,head_changed,tip_changed,other}` and `landed_search_memo_miss_{no_record,head_changed,tip_changed,other}`.
+  - Discovery outcomes `checkout_strip_discover_{closed,idle,idle_kept_sample}_{found,nothing,failed}`.
+  - Documented in `cross-process-consumers.md`.
+
+### Build and release
+
+- OSS CI's clippy incremental cache is saved once per UTC day on `main`, not once per commit, after pruning superseded incremental sessions. On 2026-11-29 `main` saved five entries of 0.66–1.31 GB (4.6 GB) under the per-commit key while the repository's Actions cache stood at 11.96 GB against its 10 GB limit, evicting the dependency caches the build and test jobs restore. Clippy step on a warm restore unchanged at 77 s (#2108).
+- Measured from 0.8.196 on the busiest repository (35 gc rows against 56 of 0.8.195): average gc run 105.5 s → 88.3 s; `git status` per run 38.0 calls / 7.37 s → 15.7 / 3.22 s; `git stash list` per run 12.2 / 1.72 s → 2.0 / 0.14 s (memo 78 hits, 17 misses); landed worktree-clean proof 4.15 s → 1.12 s per run (74 reproof listings skipped); free space on the repositories volume 452 → 490 GiB (#2103).
+- Not shipped: compiling `serde_json`, `sha2` and `aethyme-contracts` at opt-level 3 in the dev profile cut one 55.7 s test to 20.2 s, but over three runs per arm the slowest-shard median went 165 s → 189 s and total shard time 1,250 s → 1,380 s, so it was closed unmerged (#2107).
+
+### Upgrade notes
+
+- `worktree_status_activity` counts and time halve against earlier releases; this is the double count removed, not a speed-up (#2106).
+- Landed decline-memo miss counters can count the same session twice in one pass, once from the likely-landed queue and once from the main lap (#2106).
+
+## [0.8.196] - 2026-11-29
+
+### Changed
+
+- A landed or merged session whose landing proof was remembered no longer lists its worktree for unsaved work in the reproof before the claims, when `ignored_directory_sweep` is off. The same check (`uncommitted_reason`, with the same arguments: dirty and untracked files, in-progress operations, a stash made on the branch) still runs twice under the claims, in `landed_proof_still_holds` and in the last look before the close, and an error in either keeps the session. A memoized landed close now lists the worktree three times instead of four. On the busiest repository `git status` was the largest Git cost in gc: 4,721 calls / 869 s over 776 rows of 0.8.194 (#2103).
+- `git stash list` in the unsaved-work proof is reused within a worker process while the stash set provably has not changed: keyed on the stat of `logs/refs/stash`, `refs/stash` and `packed-refs` for the files ref backend, and of `reftable/tables.list` for reftable (which has none of those files). An unknown backend, a stat error, a `.git` that is not a directory, or an answer older than 60 s lists again. On 0.8.194 the proof listed stashes 1,059 times (148 s) (#2103).
+- The idle-strip activity look runs `git status` with `-c core.fsmonitor=false`, as the unsaved-work proofs already did, so a configured fsmonitor hook or daemon is never started per checkout (#2103).
+
+### Added
+
+- Counters `landed_reproof_clean_step_skipped`, `proof_stash_list_memo_hit`, `proof_stash_list_memo_miss`; span `proof_stash_list`. `landed_proof_still_holds` now also emits the `worktree_unclean_*` counter when it keeps a session as unclean. Documented in `cross-process-consumers.md` (#2103).
+
+### Build and release
+
+- OSS CI's test-archive build keeps its incremental state: a main-only job writes `target/debug/incremental` to a cache once per UTC day (about 1.5 GB) and the build restores it, with `CARGO_INCREMENTAL=1` on the archive step only. Before, rust-cache dropped that directory and every workspace crate compiled from scratch (`aethyme-broker` and its unit tests were ~150 s of a ~190 s build). Build job 197–252 s → 126–128 s on warm runs; the first runs after a toolchain or lockfile change build cold, about 70 s slower than before (#2104).
+- Measured from 0.8.195 on the busiest repository (first 35 minutes): strip `move_failed` refusals 64 (0.8.194, first 33 minutes) → 0, so no cause counter fired; idle checkouts stripped 53 of 83 examined, 306 directories (204 `node_modules` members, 52 `node_modules`, 50 venvs); idle backlog 349 → 163; free space on the repositories volume 367 → 452 GiB.
+
+### Upgrade notes
+
+- The `worktree_unclean_*` counters can now also count declines from the landed recheck under the claims (#2103).
+
+## [0.8.195] - 2026-11-29
+
+### Added
+
+- A strip move that fails is now counted by the step that failed and why, as `<step>.<cause>`: `pool`, `trash_open`, `stat`, `record_pending` (`cas_exhausted` or `store_error`) or `rename`, with the same counter-safe errno cause names used elsewhere. On the busiest repository, 0.8.194's idle strip moved 73 dependency directories into the trash in its first 33 minutes and refused 64 as `move_failed`, and the cause was discarded. The refusal code, its counter `checkout_strip_refused_move_failed` and its backoff are unchanged. New counters `checkout_strip_move_failed_<step>_<cause>` (an unlisted pair counts as `checkout_strip_move_failed_other`), attachment `checkout_strip_move_failures`, and field `move_failed_causes` in the `checkout_strip` and `checkout_idle_strip` attachments. Documented in `cross-process-consumers.md` (#2101).
+
+### Build and release
+
+- OSS CI's lint job keeps clippy's incremental state between runs: it restores `target/debug/incremental` from a cache keyed on the toolchain and lockfile, and only pushes to `main` save it. Before, the dependency cache was warm but every workspace crate was re-checked from scratch. Lint job median 204.5 s over the last 10 main runs → 151 s and 156 s on two warm runs; clippy step 109–149 s → 67–78 s (#2100).
+- Measured from 0.8.194 on the busiest repository (first 33 minutes against 126 minutes of 0.8.193): idle sessions stripped 0 of 1,766 examined → 73 of 160; `recent_file_activity` refusals 1,748 → 0; free space on the repositories volume 321 → 367 GiB. Git children by subcommand in that window: `status` 1,528 calls / 257 s, `cat-file` 232 / 58 s, `log` 33 / 51 s, `stash list` 277 / 39 s, `merge-base` 1,819 / 33 s.
+
+### Upgrade notes
+
+- `checkout_strip_move_failures` and `move_failed_causes` are new; older readers ignore them (#2101).
+
+## [0.8.194] - 2026-11-29
+
+### Changed
+
+- The idle strip no longer mistakes a rewritten reflog for a commit. On the busiest repository, 0.8.193 examined 568 idle sessions in 9 passes and stripped none: 552 were refused `recent_file_activity` on `git_reflog` evidence, because a bulk `git gc` (reflog expire) at 23:19 had rewritten 705 of 711 worktree reflogs without adding an entry; their newest entries were weeks old. A recent `logs/HEAD` mtime now counts only when the newest entry's time is inside the activity window. The tail is read with a 4 KiB bound and without following links; an unreadable, empty, oversized or malformed last line, or an entry dated in the future, still counts as activity (#2098).
+- After a clean `git status`, the unsaved-work proof reads the checkout's `.git` entry directly instead of running `git rev-parse --absolute-git-dir`, one fewer Git child per clean candidate. A missing, malformed or dangling entry keeps the checkout, as a failed `rev-parse` did (#2093).
+
+### Added
+
+- Attachment `git_child_by_subcommand` (`{count, total_ms, max_ms}` per Git subcommand, from a fixed list of operation names; anything else is `other`), recorded with `subprocess_git` in the same recorder. On the busiest repository gc rows logged about 122,000 Git children in 301 runs with no way to attribute them (#2093).
+- Counters `proof_git_dir_read_directly` (#2093), `checkout_idle_strip_activity_reflog_rewritten_uncorroborated` and `checkout_idle_strip_activity_reflog_unparsable` (#2098). Documented in `cross-process-consumers.md`.
+
+### Build and release
+
+- OSS CI's "Product path (no Python on PATH)" job installs the router and its siblings in the dev profile (`cargo install --debug --locked`) on the shared test dependency cache. It was the workflow's longest job, 434 s median with a 403 s release-mode install; two runs took 171 s and 130 s (#2095).
+- Measured from 0.8.193 on the busiest repository: `unexpected_content` refusals 92 (8 passes) → 0; `checkout_strip_venv_markers_from_integration` 9, `tip_read_failed` 0; free space on the repositories volume 256 → 321 GiB.
+
+### Upgrade notes
+
+- Expect the first passes after upgrade to strip many idle sessions on repositories whose reflogs a recent `git gc` rewrote (#2098).
+- A commit made with a pinned committer date (`GIT_COMMITTER_DATE`) writes that date into the reflog, so it is no longer reflog evidence; `HEAD`, file and status evidence still apply, and the strip only removes regenerable dependency directories (#2098).
+- `git_child_by_subcommand` is new in gc and command rows; older readers ignore it (#2093).
+
 ## [0.8.193] - 2026-11-28
 
 ### Changed
