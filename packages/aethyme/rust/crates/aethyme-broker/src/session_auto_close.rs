@@ -7015,4 +7015,87 @@ mod lane_tests {
                 .is_some()
         );
     }
+
+    /// HEAD and the branch each hold a commit the other lacks: one rescue ref
+    /// names one commit, so nothing is pushed and the session takes today's
+    /// path, counted.
+    #[test]
+    fn a_session_with_two_unrelated_tips_is_not_rescued() {
+        let (_owner, _storage, mut broker, origin) = rescue_fixture(3);
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+        let (session, worktree) = session(&mut broker, "two tips", false);
+        git(&worktree, &["checkout", "-q", "--detach", "main"]);
+        git(
+            &worktree,
+            &["commit", "-q", "--allow-empty", "-m", "other tip"],
+        );
+        quiet(&mut broker, &session, 80);
+
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        close_abandoned_directly(&mut broker, &session, &mut table);
+        assert!(remote_refs(&origin, "refs/aethyme").is_empty());
+        assert_eq!(
+            phase_count(&recorder, "session_rescue_skipped_multiple_tips"),
+            1
+        );
+        assert_eq!(phase_count(&recorder, "session_rescue_pushed"), 0);
+    }
+
+    /// One pass starts at most five rescue pushes: the sixth session waits for
+    /// a later pass, kept and counted.
+    #[test]
+    fn a_pass_starts_at_most_five_rescue_pushes() {
+        let (_owner, _storage, mut broker, origin) = rescue_fixture(3);
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        let mut sessions = Vec::new();
+        for index in 0..6 {
+            let (session, _) = session(&mut broker, &format!("rescue {index}"), false);
+            quiet(&mut broker, &session, 80);
+            sessions.push(session);
+        }
+        for session in &sessions {
+            close_abandoned_directly(&mut broker, session, &mut table);
+        }
+        assert_eq!(remote_refs(&origin, "refs/aethyme/rescue").len(), 5);
+        assert_eq!(phase_count(&recorder, "session_rescue_pushed"), 5);
+        assert_eq!(
+            phase_count(&recorder, "session_rescue_deferred_pass_limit"),
+            1
+        );
+        assert_eq!(phase_count(&recorder, "session_closed_after_rescue"), 5);
+        assert!(is_open(&broker, sessions[5].id));
+    }
+
+    /// With less than five seconds left in the pass, the rescue is put off
+    /// rather than started: no push, the session kept.
+    #[test]
+    fn a_rescue_is_put_off_when_the_pass_deadline_is_near() {
+        let (_owner, _storage, mut broker, origin) = rescue_fixture(3);
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+        let (session, _) = session(&mut broker, "late in the pass", false);
+        quiet(&mut broker, &session, 80);
+
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        let outcome = broker
+            .try_close_abandoned_session(
+                session.id,
+                now_ms(),
+                72 * HOUR_MS,
+                &mut table,
+                true,
+                Some(std::time::Instant::now() + Duration::from_millis(4_500)),
+            )
+            .unwrap();
+        assert_eq!(outcome, crate::broker::AbandonedSessionCloseOutcome::NotDue);
+        assert!(remote_refs(&origin, "refs/aethyme").is_empty());
+        assert_eq!(
+            phase_count(&recorder, "session_rescue_deferred_deadline"),
+            1
+        );
+        assert!(is_open(&broker, session.id));
+    }
 }
