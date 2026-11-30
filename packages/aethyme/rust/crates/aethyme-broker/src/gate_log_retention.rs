@@ -1,24 +1,29 @@
-//! Prune old gate logs from `<repo>/.aethyme/logs/gates/`.
+//! Prune orphan gate logs older than 24 h from `<repo>/.aethyme/logs/gates/`.
 //!
-//! Every gate run writes a log there. The reviewed `gc plan` removes the log
-//! of a gate result row once the row ages out, but a log whose row is gone,
-//! never existed (a cache hit, a failed start) or was renamed by the failed-run
-//! preservation never had a row to age out, and nothing else listed the
-//! directory. On the busiest repository 2,303 files older than 24 h (1.3 GB,
-//! the oldest from September) had piled up.
+//! Every gate run writes a log there; a failed run renames it to
+//! `<name>.fail-<ms>.log` and the row records that renamed path. The reviewed
+//! `gc plan` removes the log of a `gate_results` row once the row ages out
+//! (`gate_results_days`), so a log some row names is `gc plan`'s to remove.
+//! A log no row names never had a row to age out (a run that never recorded
+//! one, an interrupted run, or a row removed by an earlier plan whose file
+//! removal was interrupted), and nothing else listed the directory. On the
+//! busiest repository 2,331 files older than 24 h (1.4 GB) sat there, 147 of
+//! them (116 MB) named by no row.
 //!
 //! The detached worker runs this lane once an hour at most: a regular file in
 //! the gate log directory whose modification time is more than 24 h old is
-//! unlinked unless a gate result row still names it. A row names it when its
-//! session is open, or when the row is itself less than 24 h old (a cache hit
-//! reuses an older log in a fresh row). Symbolic links, directories and other
-//! entry types are never touched, the directory is never left, and a pass
-//! examines and removes a bounded number of files.
+//! unlinked unless ANY `gate_results` row names its file name. A cache hit
+//! returns the old row's `log_path` and writes no new row, so a cached
+//! failure's log must stay as long as its row does. Symbolic links,
+//! directories and other entry types are never touched, and the directory is
+//! re-checked (device and inode) before every unlink. Unlinks go through the
+//! unattended deletion pacer and a deadline, and a pass examines and removes a
+//! bounded number of files.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Broker meta key: when the last complete pass finished (epoch ms).
 pub(crate) const LAST_PASS_KEY: &str = "gate_logs.last_pass_ms";
@@ -30,8 +35,26 @@ pub(crate) const PASS_INTERVAL: Duration = Duration::from_secs(60 * 60);
 pub(crate) const EXAMINE_CAP: usize = 5_000;
 /// Files one pass removes at most.
 pub(crate) const REMOVE_CAP: usize = 500;
+/// One pass stops starting unlinks after this long.
+pub(crate) const PASS_BUDGET: Duration = Duration::from_secs(10);
 
 const GATE_LOG_DIR: &str = ".aethyme/logs/gates";
+
+/// What bounds one pass.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Limits {
+    pub(crate) examine: usize,
+    pub(crate) remove: usize,
+    pub(crate) budget: Duration,
+}
+
+impl Limits {
+    pub(crate) const DEFAULT: Limits = Limits {
+        examine: EXAMINE_CAP,
+        remove: REMOVE_CAP,
+        budget: PASS_BUDGET,
+    };
+}
 
 /// What one pass did.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
@@ -40,39 +63,91 @@ pub(crate) struct GateLogPass {
     pub(crate) removed: u64,
     pub(crate) kept_referenced: u64,
     pub(crate) bytes_removed: u64,
-    /// The pass hit a cap before the listing ended; the next run continues.
+    /// The directory did not resolve to a real directory inside the repository.
+    pub(crate) dir_unresolved: u64,
+    /// The directory could not be listed.
+    pub(crate) read_dir_failed: u64,
+    /// An unlink failed.
+    pub(crate) remove_failed: u64,
+    /// The directory was no longer the one the pass started in.
+    pub(crate) dir_changed: u64,
+    /// The pacer refused an unlink (memory pressure, busy deleter slot).
+    pub(crate) paced_stop: u64,
+    /// A cap, the deadline, the pacer or a changed directory ended the pass
+    /// before the listing did; the next run continues.
     pub(crate) capped: bool,
 }
 
-/// The file names (never paths) that live gate result rows name.
+/// The file names (never paths) that gate result rows name.
 pub(crate) type ReferencedLogs = HashSet<OsString>;
 
-/// Remove the unreferenced gate logs under `main_root` older than `max_age`
-/// at `now`. Never follows a symbolic link and never leaves the directory.
+/// The unlink gate of one pass: `before` asks permission (false stops the
+/// pass), `after` reports one removal and its bytes.
+pub(crate) struct Pacing<'a> {
+    pub(crate) before: &'a mut dyn FnMut(Option<Instant>) -> bool,
+    pub(crate) after: &'a mut dyn FnMut(u64),
+}
+
+#[cfg(unix)]
+fn identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path)
+        .ok()
+        .map(|metadata| (metadata.dev(), metadata.ino()))
+}
+
+#[cfg(not(unix))]
+fn identity(path: &Path) -> Option<(u64, u64)> {
+    std::fs::metadata(path).ok().map(|_| (0, 0))
+}
+
+/// Remove the gate logs under `main_root` older than `max_age` at `now` that
+/// no row in `referenced` names. Never follows a symbolic link and never
+/// leaves the directory it resolved at the start.
 pub(crate) fn prune(
     main_root: &Path,
     referenced: &ReferencedLogs,
     now: SystemTime,
     max_age: Duration,
-    examine_cap: usize,
-    remove_cap: usize,
+    limits: Limits,
+    pacing: Pacing<'_>,
 ) -> GateLogPass {
     let mut pass = GateLogPass::default();
-    let dir = main_root.join(GATE_LOG_DIR);
+    let deadline = Instant::now() + limits.budget;
     // The directory itself must be a real directory inside the repository:
     // a link anywhere on the way would let an unlink leave it.
-    match (
-        std::fs::canonicalize(&dir),
-        std::fs::canonicalize(main_root),
-    ) {
-        (Ok(resolved), Ok(root)) if resolved == root.join(GATE_LOG_DIR) => {}
-        _ => return pass,
-    }
-    let Ok(entries) = std::fs::read_dir(&dir) else {
+    let resolved = {
+        let _span = crate::phase_telemetry::span("gate_log_retention_resolve");
+        match (
+            std::fs::canonicalize(main_root.join(GATE_LOG_DIR)),
+            std::fs::canonicalize(main_root),
+        ) {
+            (Ok(resolved), Ok(root)) if resolved == root.join(GATE_LOG_DIR) => resolved,
+            _ => {
+                pass.dir_unresolved += 1;
+                return pass;
+            }
+        }
+    };
+    let Some(captured) = identity(&resolved) else {
+        pass.dir_unresolved += 1;
         return pass;
     };
+    let entries = {
+        let _span = crate::phase_telemetry::span("gate_log_retention_open_dir");
+        std::fs::read_dir(&resolved)
+    };
+    let Ok(entries) = entries else {
+        pass.read_dir_failed += 1;
+        return pass;
+    };
+    let Pacing { before, after } = pacing;
+    let mut unlink_time = Duration::ZERO;
     for entry in entries {
-        if pass.examined as usize >= examine_cap || pass.removed as usize >= remove_cap {
+        if pass.examined as usize >= limits.examine
+            || pass.removed as usize >= limits.remove
+            || Instant::now() >= deadline
+        {
             pass.capped = true;
             break;
         }
@@ -89,17 +164,38 @@ pub(crate) fn prune(
             continue;
         };
         // A modification time in the future is not old.
-        if now.duration_since(modified).is_ok_and(|age| age > max_age) {
-            if referenced.contains(&entry.file_name()) {
-                pass.kept_referenced += 1;
-                continue;
-            }
-            if std::fs::remove_file(entry.path()).is_ok() {
+        if !now.duration_since(modified).is_ok_and(|age| age > max_age) {
+            continue;
+        }
+        if referenced.contains(&entry.file_name()) {
+            pass.kept_referenced += 1;
+            continue;
+        }
+        if !before(Some(deadline)) {
+            pass.paced_stop += 1;
+            pass.capped = true;
+            break;
+        }
+        // Still the directory the pass resolved: a swap since then (a link
+        // put in place of an ancestor, the directory replaced) ends the pass.
+        if identity(&resolved) != Some(captured) {
+            pass.dir_changed += 1;
+            pass.capped = true;
+            break;
+        }
+        let started = Instant::now();
+        let removed = std::fs::remove_file(entry.path());
+        unlink_time += started.elapsed();
+        match removed {
+            Ok(()) => {
                 pass.removed += 1;
                 pass.bytes_removed += metadata.len();
+                after(metadata.len());
             }
+            Err(_) => pass.remove_failed += 1,
         }
     }
+    crate::phase_telemetry::add("gate_log_retention_unlink", unlink_time);
     pass
 }
 
@@ -114,6 +210,10 @@ impl crate::Broker {
     /// One bounded pass of the gate log lane. Cheap when not due: one meta
     /// read and no directory listing.
     pub(crate) fn run_gate_log_retention_lane(&self) -> Option<GateLogPass> {
+        self.run_gate_log_retention_lane_with(Limits::DEFAULT)
+    }
+
+    pub(crate) fn run_gate_log_retention_lane_with(&self, limits: Limits) -> Option<GateLogPass> {
         let now_ms = crate::clock::epoch_ms();
         let last = self
             .store_ref()
@@ -128,7 +228,7 @@ impl crate::Broker {
         let _span = crate::phase_telemetry::span("gate_log_retention");
         let referenced = {
             let _span = crate::phase_telemetry::span("gate_log_retention_referenced");
-            match self.referenced_gate_logs(now_ms) {
+            match self.referenced_gate_logs() {
                 Ok(referenced) => referenced,
                 Err(error) => {
                     // Unknown references keep every log.
@@ -148,10 +248,24 @@ impl crate::Broker {
                 &referenced,
                 SystemTime::now(),
                 MAX_AGE,
-                EXAMINE_CAP,
-                REMOVE_CAP,
+                limits,
+                Pacing {
+                    before: &mut crate::gc::unattended_pacing::before_unattended_unlink,
+                    after: &mut crate::gc::unattended_pacing::after_unattended_unlink,
+                },
             )
         };
+        for (name, count) in [
+            ("gate_log_retention_dir_unresolved", pass.dir_unresolved),
+            ("gate_log_retention_read_dir_failed", pass.read_dir_failed),
+            ("gate_log_retention_remove_failed", pass.remove_failed),
+            ("gate_log_retention_dir_changed", pass.dir_changed),
+            ("gate_log_retention_paced_stop", pass.paced_stop),
+        ] {
+            for _ in 0..count.min(1_000) {
+                crate::phase_telemetry::add(name, Duration::ZERO);
+            }
+        }
         crate::phase_telemetry::attach(
             "gate_log_retention",
             serde_json::to_value(&pass).unwrap_or_default(),
@@ -167,21 +281,15 @@ impl crate::Broker {
         Some(pass)
     }
 
-    fn referenced_gate_logs(&self, now_ms: i64) -> Result<ReferencedLogs, String> {
-        let cutoff = now_ms.saturating_sub(MAX_AGE.as_millis() as i64);
+    /// The file names every `gate_results` row names, whatever its age or
+    /// session: those logs are `gc plan`'s to remove with their rows.
+    fn referenced_gate_logs(&self) -> Result<ReferencedLogs, String> {
         let conn = self.store_ref().connection();
         let mut statement = conn
-            .prepare(
-                "SELECT r.log_path FROM gate_results r
-                 WHERE r.log_path IS NOT NULL
-                   AND (r.created_at >= ?1
-                        OR EXISTS (SELECT 1 FROM sessions s
-                                   WHERE s.id = r.session_id
-                                     AND s.cleanup_state = 'open'))",
-            )
+            .prepare("SELECT log_path FROM gate_results WHERE log_path IS NOT NULL")
             .map_err(|error| error.to_string())?;
         let rows = statement
-            .query_map([cutoff], |row| row.get::<_, String>(0))
+            .query_map([], |row| row.get::<_, String>(0))
             .map_err(|error| error.to_string())?;
         let mut names = ReferencedLogs::new();
         for path in rows {
