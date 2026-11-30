@@ -4,6 +4,44 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.208] - 2026-11-30
+
+### Changed
+
+- **The checkouts of stale sessions are parked.** The retirement run now parks the checkout of an open session that meets all of these:
+  - The session is stale, and its holder has been gone past `[leases] stale_grace_minutes`.
+  - It has no running operation, gate or start reservation, and no process is using the checkout.
+  - HEAD, the local branch and the remote branch are one commit, verified with `ls-remote`.
+  - The worktree is clean: nothing staged, unstaged or untracked, no stash, no operation in progress, and no per-worktree Git state.
+  - Its ignored files are only regenerable output.
+  - Parking moves the checkout to the pool trash through the paced deleter, keeps the branch ref, and records `checkout_park.parked`. Each pass parks at most 10 and examines at most 40.
+  - Write commands restore the checkout before they run: `push`, `submit`, `exec`, `prepare`, `advance`, `sync`, `commit`, `git`, `gh` and `gates`. So does `start --reuse`. The restore takes the local branch, the remote branch or the recorded commit, in that order, and verifies HEAD.
+  - `status`, `readiness`, `doctor`, `finish`, `close` and `cleanup` never restore. `status` shows the parked state and the restore command.
+  - A parked session closes through the automatic lanes, using its recorded commit as its head while the kept branch still holds that commit.
+  - A failed restore leaves no checkout and no branch it created, and never overrides a branch checked out elsewhere (#2140).
+- **Unpushed work of long-dead sessions is rescued to the remote, then the session closes.** Once a stale session has been idle past `[cleanup] rescue_unpushed_after_days` (default 3, `0` turns it off), and its only keep is committed work not contained on the remote:
+  - Its head is pushed to `refs/aethyme/rescue/<id>` on `origin`, as a coordinated, non-force write. The repository's pre-push hook runs, so secret scans apply.
+  - The ref is read back with `ls-remote` before the ordinary abandonment close, which still writes the recovery archive. The close note names the ref; restore it with `git fetch origin refs/aethyme/rescue/<id>`.
+  - Uncommitted changes or a stash are never committed or pushed.
+  - Any failure, including a hook refusal, keeps the session with a back-off. Nothing under `refs/heads` or `refs/tags` is written.
+  - An ambiguous rescue push no longer blocks other sessions' writes. The broker derives its scope from the exact command and refuses a caller that declares that scope. The rescue is then settled by `ls-remote`, also when the session is dead.
+  - Rescue refs can be read by anyone with fetch access to the remote, and are not deleted (#2143).
+
+### Added
+
+- Spans, counters and attachments `checkout_park_*` and `session_rescue_*`, the status advice `checkout_parked`, and meta keys `checkout_park.parked` and `session_rescue.backoff.*`. All documented in `cross-process-consumers.md` (#2140, #2143).
+- Configuration key `[cleanup] rescue_unpushed_after_days` (#2143).
+
+### Build and release
+
+- No CI change in this release. The per-release CI-improvement rule is waived for the cleanup-focused work.
+- The release script now reruns failed and runner-cancelled jobs by id. `gh run rerun --failed` skips jobs that GitHub cancelled after no hosted macOS runner picked them up, which happened on 0.8.205 and 0.8.207. The annotation on those jobs reads "The job was not acquired by Runner of type hosted even after multiple attempts".
+- On the busiest repository, stale open sessions were 344 and worktrees 599 at the 0.8.207 install, against 416 and 613 at the start of this cleanup work.
+
+### Upgrade notes
+
+- On busy repositories, expect parked checkouts and, after three days of idleness, rescue refs under `refs/aethyme/rescue/` on the remote. Set `[cleanup] rescue_unpushed_after_days = 0` to turn rescue off.
+
 ## [0.8.207] - 2026-11-30
 
 ### Changed
