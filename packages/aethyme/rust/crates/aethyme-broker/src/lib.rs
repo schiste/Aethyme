@@ -211,6 +211,7 @@ pub use pr_monitoring::{
 mod gc_sweep_service;
 mod outcome_issues;
 mod outcome_report;
+mod pack_temp_files;
 mod pr_projection;
 mod pr_watch;
 #[cfg(unix)]
@@ -223,6 +224,7 @@ mod quick_test;
 mod readiness;
 mod recommendations;
 mod reconciliation;
+mod ref_backlog;
 mod release_compatibility;
 pub mod release_manifest;
 mod remote_branch_cleanup;
