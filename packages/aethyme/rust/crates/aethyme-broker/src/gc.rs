@@ -10217,6 +10217,9 @@ impl Broker {
         // Local branches of cleaned sessions whose work is merged: one
         // bounded slice per run.
         self.run_merged_branch_lane();
+        // Git litter that slows every ref listing: remote-tracking refs of
+        // branches deleted on the remote. Gated per rule, bounded per pass.
+        self.run_ref_backlog_lane();
         let artifact_pending = self.artifact_sweep_backlog_pending()?
             && crate::AutoCleanupPolicy::artifact_sweep_allowed(self.main_root());
         let checkout_cleanup_pending = self.auto_checkout_cleanup_recovery_requested()?;
