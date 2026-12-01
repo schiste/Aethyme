@@ -1751,7 +1751,7 @@ mod tests {
         let (recent, _) = pushed(&mut broker, "recent receipt");
         make_stale(&mut broker, &quiet);
         make_stale(&mut broker, &recent);
-        for (session, age_ms) in [(&quiet, 24 * 3_600_000), (&recent, 60_000)] {
+        for (session, age_ms) in [(&quiet, 48 * 3_600_000), (&recent, 23 * 3_600_000)] {
             let receipt = broker
                 .store()
                 .begin_guarded_exec_receipt(session.id)
@@ -1773,6 +1773,46 @@ mod tests {
             judge(&broker, recent.id),
             Err(ParkRefusal::OperationRunning)
         );
+    }
+
+    /// A live guarded command holds the checkout's artifact-use lock: its
+    /// receipt, aged past the threshold and so ignored as an operation, does
+    /// not let the checkout park (`checkout_busy`).
+    #[test]
+    fn a_live_guarded_command_with_an_aged_receipt_still_refuses_parking_as_busy() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (live, worktree) = pushed(&mut broker, "aged receipt, live command");
+        make_stale(&mut broker, &live);
+        let receipt = broker.store().begin_guarded_exec_receipt(live.id).unwrap();
+        broker
+            .store()
+            .connection()
+            .execute(
+                "UPDATE guarded_exec_receipts SET phase = 'running', updated_at_ms = ?1, \
+                 created_at_ms = ?1 WHERE receipt_id = ?2",
+                rusqlite::params![crate::clock::epoch_ms() - 72 * 3_600_000, receipt],
+            )
+            .unwrap();
+        assert!(judge(&broker, live.id).is_ok());
+        let crate::file_lock::artifact_use::ArtifactUseScopeAdmission::Admitted(_running) =
+            crate::file_lock::artifact_use::begin_artifact_use_scope(broker.main_root(), &worktree)
+                .unwrap()
+        else {
+            panic!("artifact-use scope admitted");
+        };
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let installed = crate::phase_telemetry::install(recorder.clone());
+        let report = pass(&mut broker);
+        drop(installed);
+        assert_eq!(report.parked, 0, "{report:#?}");
+        assert_eq!(
+            recorder
+                .totals()
+                .1
+                .get("checkout_park_refused_checkout_busy"),
+            Some(&1)
+        );
+        assert!(broker.parked_checkout(live.id).is_none());
     }
 
     /// Each refusal is counted under its own name, and the pass parks

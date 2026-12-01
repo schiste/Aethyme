@@ -2681,6 +2681,46 @@ mod lane_tests {
             .unwrap()
     }
 
+    /// A live guarded command holds the checkout's artifact-use lock: its
+    /// receipt, aged past the threshold and so ignored as an operation, does
+    /// not let the abandonment lane close the session.
+    #[cfg(unix)]
+    #[test]
+    fn a_live_guarded_command_with_an_aged_receipt_still_keeps_an_abandoned_session() {
+        use crate::broker::{AbandonedSessionCloseOutcome as Outcome, AbandonmentKeepReason};
+        use crate::file_lock::artifact_use as au;
+        let (_owner, _storage, mut broker) = fixture("");
+        let (session, tree) = session(&mut broker, "aged receipt, live command", false);
+        quiet_with_task_lease(&mut broker, &session, 80);
+        let receipt = broker
+            .store()
+            .begin_guarded_exec_receipt(session.id)
+            .unwrap();
+        broker
+            .store()
+            .connection()
+            .execute(
+                "UPDATE guarded_exec_receipts SET phase = 'running', updated_at_ms = ?1, \
+                 created_at_ms = ?1 WHERE receipt_id = ?2",
+                rusqlite::params![now_ms() - 72 * HOUR_MS, receipt],
+            )
+            .unwrap();
+        let root = broker.main_root().to_path_buf();
+        let au::ArtifactUseScopeAdmission::Admitted(_running) =
+            au::begin_artifact_use_scope(&root, &tree).unwrap()
+        else {
+            panic!("scope admitted");
+        };
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        let outcome = close_abandoned_directly(&mut broker, &session, &mut table);
+        assert_eq!(outcome, Outcome::OperationActive);
+        assert_eq!(
+            table.keep_reason(),
+            Some(AbandonmentKeepReason::ArtifactProducerActive)
+        );
+        assert!(is_open(&broker, session.id));
+    }
+
     /// A `running` artifact-use marker left by a producer proved gone does
     /// not keep an abandoned session; a live producer's marker, a marker
     /// without a process identity, and a held lock still do, each counted

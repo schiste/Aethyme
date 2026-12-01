@@ -768,8 +768,22 @@ pub(crate) fn long_proof_grant(session_id: i64) -> LongProofGrant {
     LongProofGrant(LONG_PROOF_GRANT.with(|cell| cell.replace(Some(session_id))))
 }
 
-/// Whether a session's quiet `starting`/`running` receipts may be left out of
-/// its keep decision: only when no recorded session pid is alive.
+/// How long a `starting`/`running` receipt must have been quiet before a
+/// keep decision may ignore it: at least 24 h (the idle strip's artifact max
+/// age), and never less than the guarded-exec timeout.
+fn stale_receipt_quiet_ms(artifact_max_age_ms: Option<i64>) -> i64 {
+    const DAY_MS: i64 = 24 * 3_600_000;
+    let timeout_ms =
+        i64::try_from(crate::inline_exec_supervisor::DEFAULT_GUARDED_EXEC_TIMEOUT.as_millis())
+            .unwrap_or(i64::MAX);
+    DAY_MS.max(artifact_max_age_ms.unwrap_or(0)).max(timeout_ms)
+}
+
+/// Whether a session's quiet receipts may be left out of its keep decision
+/// at all: not when a recorded session pid is alive. That pid is usually NULL
+/// for agent-held sessions, so this is a narrow extra guard, not the proof;
+/// the quiet period and each lane's artifact-use and process-use checks are
+/// (see [`Broker::session_operations_unresolved_ignoring_dead_receipts`]).
 fn stale_receipt_keep_ignorable(session_pid: Option<i64>) -> bool {
     !session_pid.is_some_and(crate::broker::session_pid_alive)
 }
@@ -1905,12 +1919,16 @@ impl Broker {
     /// already proven gone or stale (checkout parking and retirement, and
     /// the session-close lanes): as
     /// [`Self::session_operations_unresolved_since_boot`], except that a
-    /// guarded command's receipt left `starting` or `running` and quiet for
-    /// the stale grace is not counted. A receipt records no process, so the
-    /// proof is the session's: a recorded session pid that is still alive
-    /// keeps every receipt, and each lane still refuses a checkout a process
-    /// uses. `outcome_unknown` receipts and coordinated operations count as
-    /// before, and no row is rewritten.
+    /// guarded command's receipt left `starting` or `running` and not
+    /// written for [`stale_receipt_quiet_ms`] (at least 24 h) is not counted.
+    /// Receipts are not heartbeated and record no process, so nothing here
+    /// proves the command dead. The guards are the long quiet period (well
+    /// past any guarded-exec timeout), a recorded session pid still alive
+    /// (usually NULL for agent-held sessions, so not relied on), and, in
+    /// each lane, the checkout's artifact-use producer lock and its
+    /// process-use or open-file checks, which keep a command that is in fact
+    /// running. `outcome_unknown` receipts and coordinated operations count
+    /// as before, and no row is rewritten.
     pub(crate) fn session_operations_unresolved_ignoring_dead_receipts(
         &self,
         session_id: i64,
@@ -1922,9 +1940,10 @@ impl Broker {
         if !stale_receipt_keep_ignorable(self.store_ref().session(session_id)?.pid) {
             return Ok(true);
         }
-        let grace_ms =
-            crate::lease_liveness::LeaseLivenessPolicy::load(self.main_root()).stale_grace_ms;
-        let stale_before = crate::clock::epoch_ms().saturating_sub(grace_ms);
+        let quiet_ms = stale_receipt_quiet_ms(super::strip_idle::artifact_max_age_ms(
+            self.storage_context().host_state_dir.as_deref(),
+        ));
+        let stale_before = crate::clock::epoch_ms().saturating_sub(quiet_ms);
         let unresolved =
             self.session_operations_unresolved_excluding_orphans(session_id, Some(stale_before))?;
         if !unresolved {
@@ -10753,7 +10772,7 @@ mod generic_guarded_exec_tests {
         let (_repository, _storage, mut broker) = fixture();
         let recorder = crate::phase_telemetry::Recorder::default();
         let _installed = crate::phase_telemetry::install(recorder.clone());
-        let day = 24 * 3_600_000;
+        let day = 48 * 3_600_000;
         let quiet = broker.start_worktree("quiet receipt", None).unwrap();
         receipt_in(&mut broker, quiet.id, "running", day);
         let starting = broker
@@ -10761,7 +10780,7 @@ mod generic_guarded_exec_tests {
             .unwrap();
         receipt_in(&mut broker, starting.id, "starting", day);
         let recent = broker.start_worktree("recent receipt", None).unwrap();
-        receipt_in(&mut broker, recent.id, "running", 60_000);
+        receipt_in(&mut broker, recent.id, "running", 23 * 3_600_000);
         let unknown = broker.start_worktree("unknown receipt", None).unwrap();
         receipt_in(&mut broker, unknown.id, "outcome_unknown", day);
         let alive = broker.start_worktree("live session pid", None).unwrap();
