@@ -125,6 +125,8 @@ fn closed_lap_floor(closed_folders: usize) -> std::time::Duration {
 const RETIRE_STRIP_MIN_SHARE: std::time::Duration = std::time::Duration::from_secs(20);
 const RETIRE_LAP_MIN_SHARE: std::time::Duration = std::time::Duration::from_secs(20);
 const RETIRE_CLEANED_LAP_MIN_SHARE: std::time::Duration = std::time::Duration::from_secs(10);
+/// The least time a retirement run gives the park step.
+const RETIRE_PARK_MIN_SHARE: std::time::Duration = std::time::Duration::from_secs(10);
 const RETIRE_IDLE_STRIP_MIN_SHARE: std::time::Duration = std::time::Duration::from_secs(15);
 /// The idle strip's floor while at least [`RETIRE_IDLE_STRIP_BACKLOG_AT`]
 /// idle open sessions wait: the pass drains them within a day instead of
@@ -526,6 +528,10 @@ thread_local! {
     /// move into the trash does not refuse for that state.
     static OPERATION_STATE_ARCHIVED: std::cell::Cell<Option<i64>> =
         const { std::cell::Cell::new(None) };
+    /// The session whose checkout identity the caller proved under its own
+    /// claim: the reuse guard may pass a creation time it cannot read.
+    static IDENTITY_PROVEN_BY_CALLER: std::cell::Cell<Option<i64>> =
+        const { std::cell::Cell::new(None) };
     /// Live sessions' resolved checkout paths, by session id and recorded
     /// path, while the lane runs on this thread: each live-checkout check of
     /// the lane resolves only sessions it has not seen (a new session, or one
@@ -541,7 +547,7 @@ pub(super) fn in_retirement_lane() -> bool {
 }
 
 /// Marks this thread as the retirement lane until dropped.
-struct RetirementLaneScope {
+pub(super) struct RetirementLaneScope {
     previous: bool,
     installed_live_paths: bool,
     /// The lane archives unknown ignored directories file by file.
@@ -549,7 +555,7 @@ struct RetirementLaneScope {
 }
 
 impl RetirementLaneScope {
-    fn enter() -> Self {
+    pub(super) fn enter() -> Self {
         let previous = RETIREMENT_LANE.with(|cell| cell.replace(true));
         let installed_live_paths = LANE_LIVE_PATHS.with(|cache| {
             let mut cache = cache.borrow_mut();
@@ -659,6 +665,24 @@ impl Drop for RunProcessUseScope {
     fn drop(&mut self) {
         let previous = self.0.take();
         RUN_PROCESS_USE.with(|cell| *cell.borrow_mut() = previous);
+    }
+}
+
+/// Tells the move into the trash that the caller proved `session_id`'s
+/// checkout identity itself (parking, under its lifecycle claim), until
+/// dropped. It answers only the reuse guard's "creation time unknown"; every
+/// other reuse refusal still applies.
+pub(super) struct CheckoutIdentityProvenScope(Option<i64>);
+
+impl CheckoutIdentityProvenScope {
+    pub(super) fn enter(session_id: i64) -> Self {
+        Self(IDENTITY_PROVEN_BY_CALLER.with(|cell| cell.replace(Some(session_id))))
+    }
+}
+
+impl Drop for CheckoutIdentityProvenScope {
+    fn drop(&mut self) {
+        IDENTITY_PROVEN_BY_CALLER.with(|cell| cell.set(self.0));
     }
 }
 
@@ -1391,7 +1415,11 @@ impl Broker {
     /// outputs its preparation declares (none of them is archived) and leave
     /// the same notice as an idle strip. Returns the prepare command, or
     /// `None` when the repository declares no preparation.
-    fn flag_restored_dependencies(&self, path: &Path, session_id: i64) -> Option<String> {
+    pub(super) fn flag_restored_dependencies(
+        &self,
+        path: &Path,
+        session_id: i64,
+    ) -> Option<String> {
         let declared: Vec<String> = crate::preparation::load_config(path)
             .ok()
             .flatten()?
@@ -1593,6 +1621,8 @@ pub(crate) struct CheckoutRetirementReport {
     pub strip: super::strip::CheckoutStripReport,
     /// The idle strip of open sessions that ran after it.
     pub idle_strip: super::strip_idle::IdleStripReport,
+    /// What the park step did (see [`super::park`]).
+    pub park: super::park::ParkReport,
     /// Session scratch directories retired (moved into the trash) or kept.
     pub scratch: super::scratch::ScratchRetireReport,
 }
@@ -1667,7 +1697,7 @@ fn inspection_failed(error: &BrokerOpError) -> bool {
 }
 
 /// Run Git in `dir`, bounded by the general Git limit, and return stdout.
-fn run_git_text(dir: &Path, args: &[&str]) -> Result<String, String> {
+pub(super) fn run_git_text(dir: &Path, args: &[&str]) -> Result<String, String> {
     let mut command = crate::git::git_command();
     command.args(args).current_dir(dir);
     match crate::bounded_output::output_limited(
@@ -2250,7 +2280,7 @@ impl Broker {
         self.meta_json(CHECKOUT_RETIREMENT_IN_PROGRESS_KEY)
     }
 
-    fn mark_session_in_set(&self, key: &str, session_id: i64, member: bool) {
+    pub(super) fn mark_session_in_set(&self, key: &str, session_id: i64, member: bool) {
         let current: std::collections::BTreeSet<i64> = self.meta_json(key);
         if current.contains(&session_id) == member {
             return;
@@ -2339,7 +2369,7 @@ impl Broker {
                 Ok(leases) if leases.is_empty()
             ),
             "operation_unresolved" => self
-                .session_operations_unresolved_since_boot(session_id)
+                .session_operations_unresolved_ignoring_dead_receipts(session_id)
                 .unwrap_or(true),
             // A dropped stash lifts the keep at once; the key (HEAD and
             // index) does not see it. An unreadable answer keeps it.
@@ -2461,7 +2491,11 @@ impl Broker {
         if in_retirement_lane() {
             let check_holder =
                 operation_archived || session.cleanup_state == crate::SessionCleanupState::Cleaned;
-            if let Some(code) = self.reused_path_keep(session, worktree, check_holder) {
+            let identity_proven =
+                IDENTITY_PROVEN_BY_CALLER.with(std::cell::Cell::get) == Some(session.id);
+            if let Some(code) =
+                self.reused_path_keep_proven(session, worktree, check_holder, identity_proven)
+            {
                 crate::phase_telemetry::add(
                     "checkout_retirement_reused_path_kept",
                     std::time::Duration::ZERO,
@@ -3327,7 +3361,7 @@ impl Broker {
             Some(_) => return Ok(Kept("gate_running")),
             None => return Ok(Kept("gates_unknown")),
         }
-        match self.session_operations_unresolved_since_boot(session_id) {
+        match self.session_operations_unresolved_ignoring_dead_receipts(session_id) {
             Ok(false) => {}
             Ok(true) => return Ok(Kept("operation_unresolved")),
             Err(_) => return Ok(Kept("operations_unknown")),
@@ -3943,6 +3977,13 @@ impl Broker {
                         idle_deadline,
                         super::strip_idle::IDLE_STRIP_CHECKOUTS_PER_RUN,
                     );
+                    // Then park the checkouts of stale sessions whose work is
+                    // on the remote: the idle strip already took what it may,
+                    // the rest of a checkout is rebuilt from its pushed branch.
+                    let park_deadline = share(1, 6, RETIRE_PARK_MIN_SHARE);
+                    run.deadline = park_deadline;
+                    report.park =
+                        this.park_stale_checkouts(run, park_deadline, super::park::PARKS_PER_PASS);
                 };
             if !report.closed_lap_first {
                 strip_passes(self, &mut run, &mut report);
@@ -4179,6 +4220,7 @@ impl Broker {
         let shrinking = report.retired_clean + report.retired_archived + report.retired_operation_archived > 0
                 || report.strip.directories_stripped > 0
                 || report.idle_strip.strip.directories_stripped > 0
+                || report.park.parked > 0
                 || report.scratch.retired > 0
                 || report.trash.entries_removed > 0
                 // A live catch-up lane drains the trash meanwhile.
@@ -4256,6 +4298,7 @@ impl Broker {
             || report.trash.entries_pending > 0
             || report.strip.more_remaining
             || report.idle_strip.strip.more_remaining
+            || report.park.more_remaining
             || report.scratch.more_remaining;
         let next = crate::clock::epoch_ms().saturating_add(if busy {
             RETIRE_BUSY_RECHECK_MS
@@ -5283,6 +5326,15 @@ impl Broker {
         else {
             return Ok(false);
         };
+        // A parked session is open: its checkout comes back from its pushed
+        // branch (see `park`), not from a retirement archive.
+        if session.cleanup_state == crate::SessionCleanupState::Open
+            && self.parked_checkout(session.id).is_some()
+        {
+            return self
+                .restore_parked_checkout(session.id)
+                .map(|restored| restored.is_some());
+        }
         let refuse = |reason: String| BrokerOpError::DirtyWorktree {
             id: session.id,
             reason,

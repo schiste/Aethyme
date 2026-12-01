@@ -599,6 +599,29 @@ receipt, inspect launchd state and a short process sample, then confirm any
 OS permission request through the human operator. Do not bypass macOS privacy
 controls or start duplicate sweep jobs while delivery is unresolved.
 
+A session whose holder is gone, with committed work no remote holds, is not
+left to pile up. Once it has been idle for `[cleanup] rescue_unpushed_after_days`
+(whole days in `.aethyme/config.toml`, default 3, `0` turns it off) and has
+passed every other close check, the retirement and abandonment lane pushes its
+HEAD to `refs/aethyme/rescue/<session-id>` on `origin` as a coordinated,
+non-force Git write, reads the ref back with `ls-remote`, and only then closes
+the session; the local recovery archive is still written when its checkout is
+retired. An existing rescue ref at the same commit counts as done; at another
+commit the head goes to `refs/aethyme/rescue/<session-id>-<first 12 of the
+commit>`. Nothing under `refs/heads/` or `refs/tags/` is ever written. The
+session's `session.abandoned` event and its close note name the ref. To
+restore the work, run `git fetch origin refs/aethyme/rescue/<session-id>`, then
+`git branch <name> FETCH_HEAD`. Uncommitted changes (staged, unstaged,
+untracked) and stashes are never committed for the agent: such a session takes
+the unchanged path and is counted as `session_rescue_skipped_uncommitted`. A
+push that fails, whose outcome is unknown, or that does not read back keeps the
+session open and backs off (one hour, doubling to a day); at most five rescue
+pushes run per pass. The push runs the repository's pre-push hook (never
+`--no-verify`): a hook refusal keeps the session and backs off
+(`session_rescue_failed_hook_refused`). Rescue refs are readable by anyone with
+fetch access to the remote, so unreviewed commits become visible to them.
+Rescue refs are never deleted from the remote (a follow-up). An ambiguous rescue push settles from `ls-remote` of its ref and never blocks other sessions' writes.
+
 Checkout capacity is configured with `[worktrees] max_checkouts = <count>` in
 `.aethyme/config.toml` on the fetched default branch. A working-copy edit alone
 may not change the effective cap: land the configuration and refresh upstream
@@ -1031,6 +1054,23 @@ blocked.
    references too. Confirm PR state and independently prove local delivery,
    cleanliness, and current ownership before retiring a session or removing
    its checkout.
+
+   A stale open session whose branch is pushed (checkout, local branch and
+   the remote branch are one commit; nothing staged, unstaged, untracked or
+   stashed; no merge or rebase in progress; ignored files only regenerable
+   output; no process, gate or operation using it) has its checkout parked:
+   the folder is freed through the trash, the session stays open and keeps its
+   branch, and the broker notes the commit. `status` shows the parked state and
+   the restoring command; commands that write in the checkout (`push`,
+   `submit`, `exec`, `prepare`, `advance`, `sync`, `commit`, `git`, `gh`,
+   `gates`, and `start --reuse` on the path) recreate it first at the same
+   path from the local branch, else the remote branch, verify the commit, and
+   mark preparation stale: run the printed `submit prepare` before building.
+   A failed restore leaves nothing behind and prints `next_action`: rerun the
+   printed restoring command (`submit prepare --session <id>`, or
+   `advanced exec --session <id> -- true` when no preparation is declared).
+   `finish` and the automatic close lanes close a parked session without a
+   checkout.
 
    A repository cleanup report must account for the primary checkout as well
    as session worktrees. Resolve the shared Git directory and report objects,
