@@ -528,6 +528,10 @@ thread_local! {
     /// move into the trash does not refuse for that state.
     static OPERATION_STATE_ARCHIVED: std::cell::Cell<Option<i64>> =
         const { std::cell::Cell::new(None) };
+    /// The session whose checkout identity the caller proved under its own
+    /// claim: the reuse guard may pass a creation time it cannot read.
+    static IDENTITY_PROVEN_BY_CALLER: std::cell::Cell<Option<i64>> =
+        const { std::cell::Cell::new(None) };
     /// Live sessions' resolved checkout paths, by session id and recorded
     /// path, while the lane runs on this thread: each live-checkout check of
     /// the lane resolves only sessions it has not seen (a new session, or one
@@ -543,7 +547,7 @@ pub(super) fn in_retirement_lane() -> bool {
 }
 
 /// Marks this thread as the retirement lane until dropped.
-struct RetirementLaneScope {
+pub(super) struct RetirementLaneScope {
     previous: bool,
     installed_live_paths: bool,
     /// The lane archives unknown ignored directories file by file.
@@ -551,7 +555,7 @@ struct RetirementLaneScope {
 }
 
 impl RetirementLaneScope {
-    fn enter() -> Self {
+    pub(super) fn enter() -> Self {
         let previous = RETIREMENT_LANE.with(|cell| cell.replace(true));
         let installed_live_paths = LANE_LIVE_PATHS.with(|cache| {
             let mut cache = cache.borrow_mut();
@@ -661,6 +665,24 @@ impl Drop for RunProcessUseScope {
     fn drop(&mut self) {
         let previous = self.0.take();
         RUN_PROCESS_USE.with(|cell| *cell.borrow_mut() = previous);
+    }
+}
+
+/// Tells the move into the trash that the caller proved `session_id`'s
+/// checkout identity itself (parking, under its lifecycle claim), until
+/// dropped. It answers only the reuse guard's "creation time unknown"; every
+/// other reuse refusal still applies.
+pub(super) struct CheckoutIdentityProvenScope(Option<i64>);
+
+impl CheckoutIdentityProvenScope {
+    pub(super) fn enter(session_id: i64) -> Self {
+        Self(IDENTITY_PROVEN_BY_CALLER.with(|cell| cell.replace(Some(session_id))))
+    }
+}
+
+impl Drop for CheckoutIdentityProvenScope {
+    fn drop(&mut self) {
+        IDENTITY_PROVEN_BY_CALLER.with(|cell| cell.set(self.0));
     }
 }
 
@@ -2469,7 +2491,11 @@ impl Broker {
         if in_retirement_lane() {
             let check_holder =
                 operation_archived || session.cleanup_state == crate::SessionCleanupState::Cleaned;
-            if let Some(code) = self.reused_path_keep(session, worktree, check_holder) {
+            let identity_proven =
+                IDENTITY_PROVEN_BY_CALLER.with(std::cell::Cell::get) == Some(session.id);
+            if let Some(code) =
+                self.reused_path_keep_proven(session, worktree, check_holder, identity_proven)
+            {
                 crate::phase_telemetry::add(
                     "checkout_retirement_reused_path_kept",
                     std::time::Duration::ZERO,
