@@ -897,6 +897,8 @@ description: Use after repo-onboarding or Explore when moving from orientation i
   that exact body and base. Use its literal checkbox syntax (for example,
   `- [x] **none**`), not prose such as `Contract: none`, and verify the checker
   accepts the prepared body.
+- When adding a Rust workspace crate, declare its license in the crate manifest
+  and check it against the repository’s cargo-deny policy before CI.
 - After merging a workspace release into a branch that adds a workspace crate,
   run `cargo metadata --locked` against the merged manifest. A clean textual
   lockfile merge can retain the new crate’s old workspace version; reconcile
