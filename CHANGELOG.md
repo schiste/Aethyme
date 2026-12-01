@@ -4,6 +4,26 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.212] - 2026-12-01
+
+### Fixed
+
+- **Receipts of long-dead guarded commands no longer keep stale sessions.** A guarded `exec` writes its receipt at start and again at the end. A command killed in between leaves the receipt in `running` for good. Receipts from the current boot are never treated as dead, and receipts store no pid.
+  - On the busiest repository, 20 stale sessions were held this way by receipts quiet for 6–328 hours. Parking was refused 64 times as `operation_running` across 0.8.210 and 0.8.211, with no unfinished coordinated operation behind any of them.
+  - A `starting` or `running` receipt quiet for at least 24 hours (or the host artifact max age, or the guarded exec timeout, if longer) no longer counts in the keep decision of checkout parking, checkout retirement and the abandonment, landed, no-work and moved-on close lanes.
+  - Still counted: `outcome_unknown` receipts, recent receipts, coordinated operations and a live session pid.
+  - A live command is still protected by each lane's own checks: the guarded exec's artifact-use producer lock and the process-use and open-file checks.
+  - Rows are not rewritten (#2154).
+
+### Added
+
+- Counter `receipt_stale_keep_skipped` and span `session_stale_receipts`, documented in `cross-process-consumers.md` (#2154).
+
+### Build and release
+
+- No CI change in this release. The per-release CI-improvement rule is waived for the cleanup-focused work.
+- 0.8.210 and 0.8.211 on the busiest repository: checkout parking parked 10 checkouts. The batched remote listing removed every `not_examined` refusal, and the external repository volume went from 395 GiB used (00:53) to 344 GiB (05:23). At 06:27 there were 281 stale open sessions and 506 worktrees, against 416 and 613 at the start of this cleanup work.
+
 ## [0.8.211] - 2026-12-01
 
 ### Changed
