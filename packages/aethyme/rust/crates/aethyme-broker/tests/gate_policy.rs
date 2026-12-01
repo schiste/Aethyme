@@ -63,24 +63,19 @@ fn installer_and_pilot_scripts_select_their_narrow_contract_gate() {
         "scripts/pilot-compare.jq",
     ] {
         let selected = select_gates(&gates, &[path.to_string()]);
-        let contract = selected
+        assert_eq!(selected.len(), 1, "{path}: {selected:?}");
+        assert_eq!(selected[0].gate.name, "local-preflight");
+        let contract = gates
             .iter()
-            .find(|selection| selection.gate.name == "script-contract")
-            .unwrap_or_else(|| panic!("{path} has no script contract coverage"));
-        assert_eq!(contract.gate.cost, 1);
+            .find(|gate| gate.name == "script-contract")
+            .expect("GitHub build retains the script contract gate");
+        assert!(contract.explicit_only);
         assert!(
             contract
-                .gate
                 .command
                 .contains("--test release_contract installer_")
         );
-        assert!(contract.gate.command.contains("--test pilot_report"));
-        assert!(
-            !selected
-                .iter()
-                .any(|selection| selection.gate.name == "cargo-test"),
-            "script-only changes should not need the full workspace suite"
-        );
+        assert!(contract.command.contains("--test pilot_report"));
     }
 }
 
@@ -162,14 +157,25 @@ fn cross_process_contract_uses_load_admission_despite_its_low_cost() {
 fn routine_rust_changes_select_fast_guards_and_main_runs_workspace_tests() {
     let root = repo_root();
     let gates = load_gates(&root).unwrap();
-    let selected = select_gates(
-        &gates,
-        &["packages/aethyme/rust/crates/aethyme-broker/src/git.rs".to_string()],
-    );
-    assert!(selected.iter().any(|s| s.gate.name == "fast-guards"));
-    assert!(!selected.iter().any(|s| s.gate.name == "cargo-test"));
-    let policy = select_gates(&gates, &[".aethyme/gates.toml".to_string()]);
-    assert!(policy.iter().any(|s| s.gate.name == "cargo-test"));
+    for path in [
+        "packages/aethyme/rust/crates/aethyme-broker/src/git.rs",
+        ".aethyme/gates.toml",
+    ] {
+        let selected = select_gates(&gates, &[path.to_string()]);
+        assert_eq!(selected.len(), 1, "{path}: {selected:?}");
+        assert_eq!(selected[0].gate.name, "local-preflight");
+        assert!(!selected[0].gate.command.contains("cargo build"));
+        assert!(!selected[0].gate.command.contains("cargo test"));
+        assert!(selected[0].gate.resources.is_empty());
+        assert!(selected[0].gate.managed_cache.is_none());
+    }
+    for gate in gates.iter().filter(|gate| gate.name != "local-preflight") {
+        assert!(
+            gate.explicit_only,
+            "{} must run in GitHub build CI",
+            gate.name
+        );
+    }
     let workflow = fs::read_to_string(root.join(".github/workflows/aethyme-gates.yml")).unwrap();
     assert!(workflow.contains("branches: [\"main\", \"master\"]"));
     assert!(workflow.contains("cargo-test-shard:"));
