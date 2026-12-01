@@ -6830,7 +6830,8 @@ Measured on Mockup 2026-12-01: `checkout_park_refused_operation_running` 49 on 0
 ### Explicit-only gates
 
 A gate may set `explicit_only = true` to exclude it from automatic affected-gate
-selection. It remains available by name and in `gates run --all`, so a build CI
+selection and from the pre-push adapter. It remains available by name and in
+`gates run --all`, so a build CI
 workflow can run it without placing that workload on local submissions. The
 portable gate-scope manifest includes `explicit_only` when true and its digest
 covers that field. Consumers must honor it when reproducing affected selection;
