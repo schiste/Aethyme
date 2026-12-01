@@ -39,6 +39,16 @@
 # skill-template and playground-hygiene suites read those files, and
 # `cargo-test` runs the whole workspace on every entry that touches Rust.
 
+# Automatic local submit runs only inexpensive checks. GitHub build CI runs
+# every gate, including explicit-only gates, via `gates run --all`.
+[[gate]]
+name = "local-preflight"
+triggers = ["**"]
+command = 'set -eu; base="${AETHYME_GATE_BASE_COMMIT:-HEAD^}"; git diff --check "$base" HEAD; cargo fmt --all --check --manifest-path packages/aethyme/rust/Cargo.toml'
+cost = 1
+cache = false
+timeout_seconds = 120
+
 [[gate]]
 # Dogfood catch 2026-07-14: a NEW top-level package matched no trigger, so
 # its submit verified with gates:[] and auto-promoted unchecked. Every
@@ -56,6 +66,8 @@
 # Pin pytest because its version affects evaluation behavior. The command is
 # part of this gate's definition hash, so changing the pin invalidates verdicts.
 name = "pytest-aethyme-eval"
+# Heavy verification runs explicitly in GitHub build CI.
+explicit_only = true
 command = 'export CHAU7_CTO_OPTIM_ACTIVE=1 && cd packages/aethyme-eval && { [ -x .venv/bin/python ] || python3 -m venv .venv; } && { .venv/bin/python -c "import importlib.metadata as m; assert m.version(\"pytest\") == \"9.1.1\"" || .venv/bin/python -m pip install --quiet --disable-pip-version-check pytest==9.1.1; } && PYTHONPATH=src .venv/bin/python -m pytest -q tests'
 cost = 1
 timeout_seconds = 300
@@ -112,6 +124,8 @@ triggers = ["packages/aethyme-eval/**"]
 # ten guard suites below are in its always-run set; without nextest the gate
 # falls back to running just them.
 name = "fast-guards"
+# Heavy verification runs explicitly in GitHub build CI.
+explicit_only = true
 command = 'gi="${AETHYME_GATE_IDLE_CPUS:-0}"; case "$gi" in *[!0-9]*|"") gi=0 ;; ?????*) gi=16 ;; esac; gt=$gi; [ "$gt" -ge 2 ] || gt=2; [ "$gt" -le 8 ] || gt=8; gj=$((gi / 2)); [ "$gj" -ge 1 ] || gj=1; [ "$gj" -le 4 ] || gj=4; export CHAU7_CTO_OPTIM_ACTIVE=1 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS="${AETHYME_GATE_BUILD_JOBS:-$gj}" RUST_TEST_THREADS="${AETHYME_GATE_TEST_THREADS:-$gt}" NEXTEST_TEST_THREADS="${AETHYME_GATE_TEST_THREADS:-$gt}" CARGO_PROFILE_DEV_DEBUG=1 CARGO_PROFILE_TEST_DEBUG=1 CARGO_TARGET_DIR="$AETHYME_GATE_CACHE_DIR" && m=packages/aethyme/rust/Cargo.toml && if packages/aethyme/scripts/gate-docs-only.sh; then unset AETHYME_TESTKIT_PREBUILT_BINS && cargo test --locked --quiet --manifest-path "$m" -p aethyme-testkit --test docs_hygiene --test deprecated_spelling_callers --test no_eval_tuning && cargo test --locked --quiet --manifest-path "$m" -p aethyme-testkit --test it skill_surface_parity && cargo test --locked --quiet --manifest-path "$m" -p aethyme-testkit --test ci_validation docs_gate_classifier && cargo test --locked --quiet --manifest-path "$m" -p aethyme-enhance --test deploy_repository && cargo test --locked --quiet --manifest-path "$m" -p aethyme-broker --test it cli_reference_consistency && for suite in skill_templates skills_cli enhance_cli doc_command_drift playground_hygiene canonical_upgrade_is_read_only_then_digest_bound_and_verifiable managed_policy_blocks_update_without_replacing_surrounding_text; do cargo test --locked --quiet --manifest-path "$m" -p aethyme-cli --test it "$suite" || exit $?; done && cargo test --locked --quiet --manifest-path "$m" -p aethyme-cli --test repository_deploy_cli; else cargo fmt --all --check --manifest-path "$m" && if cargo nextest --version >/dev/null 2>&1; then sel="$(packages/aethyme/scripts/prepush-selection.sh)" && cargo build --locked --workspace --bins --quiet --manifest-path "$m" && AETHYME_TESTKIT_PREBUILT_BINS=1 cargo nextest run --locked --workspace --profile local --build-jobs "$CARGO_BUILD_JOBS" --no-fail-fast --no-tests warn --cargo-quiet --manifest-path "$m" -E "$sel"; else cargo test --locked --workspace --examples --quiet --manifest-path packages/aethyme/rust/Cargo.toml --test help_snapshots --test help_surface --test help_everywhere --test broker_discarded_results --test deprecated_spelling_callers --test docs_hygiene --test no_eval_tuning --test pr_template --test grammar_provenance --test gate_policy; fi; fi'
 # The filter also depends on the comparison commit, outside the tree cache key.
 cache = false
@@ -170,6 +184,8 @@ limit = 6
 
 [[gate]]
 name = "cargo-test"
+# Heavy verification runs explicitly in GitHub build CI.
+explicit_only = true
 # 2026-11-05: Aethyme Gates no longer runs this command on main. It takes 20
 # minutes on one saturated runner, so the workflow runs the same suites as jobs:
 # one compile, then partitions on separate runners, as pull requests do
@@ -257,6 +273,8 @@ limit = 6
 # Shell/jq-only changes must exercise the trust/privacy contracts they change,
 # without selecting the full workspace suite. This does not remove any gate.
 name = "script-contract"
+# Heavy verification runs explicitly in GitHub build CI.
+explicit_only = true
 command = 'gi="${AETHYME_GATE_IDLE_CPUS:-0}"; case "$gi" in *[!0-9]*|"") gi=0 ;; ?????*) gi=16 ;; esac; gt=$gi; [ "$gt" -ge 2 ] || gt=2; [ "$gt" -le 8 ] || gt=8; gj=$((gi / 2)); [ "$gj" -ge 1 ] || gj=1; [ "$gj" -le 4 ] || gj=4; export CHAU7_CTO_OPTIM_ACTIVE=1 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS="${AETHYME_GATE_BUILD_JOBS:-$gj}" RUST_TEST_THREADS="${AETHYME_GATE_TEST_THREADS:-$gt}" NEXTEST_TEST_THREADS="${AETHYME_GATE_TEST_THREADS:-$gt}" CARGO_PROFILE_TEST_DEBUG=1 CARGO_TARGET_DIR="$AETHYME_GATE_CACHE_DIR" && cargo test --locked --quiet --manifest-path packages/aethyme/rust/Cargo.toml -p aethyme-testkit --test release_contract installer_ && cargo test --locked --quiet --manifest-path packages/aethyme/rust/Cargo.toml -p aethyme-testkit --test pilot_report'
 cost = 1
 timeout_seconds = 300
@@ -295,6 +313,8 @@ limit = 6
 # or it is unguarded on the workflow-only path. These suites also run under
 # `cargo-test`, so nothing here is lost when Rust changes.
 name = "workflow-contract"
+# Heavy verification runs explicitly in GitHub build CI.
+explicit_only = true
 command = 'gi="${AETHYME_GATE_IDLE_CPUS:-0}"; case "$gi" in *[!0-9]*|"") gi=0 ;; ?????*) gi=16 ;; esac; gt=$gi; [ "$gt" -ge 2 ] || gt=2; [ "$gt" -le 8 ] || gt=8; gj=$((gi / 2)); [ "$gj" -ge 1 ] || gj=1; [ "$gj" -le 4 ] || gj=4; export CHAU7_CTO_OPTIM_ACTIVE=1 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS="${AETHYME_GATE_BUILD_JOBS:-$gj}" RUST_TEST_THREADS="${AETHYME_GATE_TEST_THREADS:-$gt}" NEXTEST_TEST_THREADS="${AETHYME_GATE_TEST_THREADS:-$gt}" CARGO_PROFILE_TEST_DEBUG=1 CARGO_TARGET_DIR="$AETHYME_GATE_CACHE_DIR" && cargo test --locked --quiet --manifest-path packages/aethyme/rust/Cargo.toml -p aethyme-testkit --test release_contract --test ci_validation && cargo test --locked --quiet --manifest-path packages/aethyme/rust/Cargo.toml -p aethyme-cli --test repository_deploy_cli'
 cost = 1
 timeout_seconds = 600
@@ -334,6 +354,8 @@ limit = 6
 # COUPLING: the suite also runs under `cargo-test`, so nothing here is lost
 # when Rust changes; this gate only adds the config-only path.
 name = "gate-policy"
+# Heavy verification runs explicitly in GitHub build CI.
+explicit_only = true
 command = 'gi="${AETHYME_GATE_IDLE_CPUS:-0}"; case "$gi" in *[!0-9]*|"") gi=0 ;; ?????*) gi=16 ;; esac; gt=$gi; [ "$gt" -ge 2 ] || gt=2; [ "$gt" -le 8 ] || gt=8; gj=$((gi / 2)); [ "$gj" -ge 1 ] || gj=1; [ "$gj" -le 4 ] || gj=4; export CHAU7_CTO_OPTIM_ACTIVE=1 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS="${AETHYME_GATE_BUILD_JOBS:-$gj}" RUST_TEST_THREADS="${AETHYME_GATE_TEST_THREADS:-$gt}" NEXTEST_TEST_THREADS="${AETHYME_GATE_TEST_THREADS:-$gt}" CARGO_PROFILE_TEST_DEBUG=1 CARGO_TARGET_DIR="$AETHYME_GATE_CACHE_DIR" && cargo test --locked --quiet --manifest-path packages/aethyme/rust/Cargo.toml -p aethyme-broker --test gate_policy'
 cost = 1
 timeout_seconds = 600
@@ -392,6 +414,8 @@ limit = 6
 # executable (Aethyme Gates sets it to the router it just built from this same
 # tree), the gate runs it; everywhere else it still builds from the worktree.
 name = "cross-process-contract"
+# Heavy verification runs explicitly in GitHub build CI.
+explicit_only = true
 command = 'gi="${AETHYME_GATE_IDLE_CPUS:-0}"; case "$gi" in *[!0-9]*|"") gi=0 ;; ?????*) gi=16 ;; esac; gt=$gi; [ "$gt" -ge 2 ] || gt=2; [ "$gt" -le 8 ] || gt=8; gj=$((gi / 2)); [ "$gj" -ge 1 ] || gj=1; [ "$gj" -le 4 ] || gj=4; export CHAU7_CTO_OPTIM_ACTIVE=1 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS="${AETHYME_GATE_BUILD_JOBS:-$gj}" RUST_TEST_THREADS="${AETHYME_GATE_TEST_THREADS:-$gt}" NEXTEST_TEST_THREADS="${AETHYME_GATE_TEST_THREADS:-$gt}" CARGO_PROFILE_DEV_DEBUG=1 CARGO_TARGET_DIR="$AETHYME_GATE_CACHE_DIR" && BASE="${AETHYME_GATE_BASE_COMMIT:-$(git merge-base HEAD aethyme/integration 2>/dev/null || git rev-parse HEAD~1)}" && if [ -x "${AETHYME_CONTRACT_BIN:-}" ]; then "$AETHYME_CONTRACT_BIN" broker check-contract --base "$BASE" --committed --commit-messages --merged-pr; else cargo run --locked --quiet --manifest-path packages/aethyme/rust/Cargo.toml -p aethyme-contract-check -- --base "$BASE" --committed --commit-messages --merged-pr; fi'
 cost = 1
 cache = false

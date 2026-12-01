@@ -6826,3 +6826,16 @@ Measured on Mockup 2026-12-01: `checkout_park_refused_operation_running` 49 on 0
 - Lanes using it: checkout parking (`checkout_park_refused_operation_running`), checkout retirement (`operation_unresolved`, and its remembered keep), and the session-close lanes (`running_work_keep` for abandonment and landed, the no-work and moved-on judgements). Each of those still refuses on the checkout's artifact-use producer lock (`ArtifactProducerActive` in the close lanes, `checkout_busy` in parking), a checkout a process uses (open-file or working-directory check), a running gate and, where it applies, a live holder, so a live command still keeps it. Not changed: checkout strip at `finish`, the idle strip (which has its own 24 h cutoff), the rescue-push settle and the legacy-claim release.
 - New counter: `receipt_stale_keep_skipped` (one per keep decision that ignored quiet receipts and so found no unresolved operation). New span: `session_stale_receipts`, around the pid and grace read and the second query, opened only when the first answer was "unresolved".
 - Expected effect: parking refusals `operation_running` end for sessions whose receipts are all `running`/`starting` and older than the grace; sessions with an `outcome_unknown` receipt (11 on Mockup) are still kept, by design. To be checked against `checkout_park_refused_operation_running` and `receipt_stale_keep_skipped` after release.
+
+### Explicit-only gates
+
+A gate may set `explicit_only = true` to exclude it from automatic affected-gate
+selection and from the pre-push adapter. It remains available by name and in
+`gates run --all`, so a build CI
+workflow can run it without placing that workload on local submissions. The
+portable gate-scope manifest includes `explicit_only` when true and its digest
+covers that field. Consumers must honor it when reproducing affected selection;
+older strict manifest consumers reject the new field. Older broker binaries
+ignore the config key and therefore still run the gate automatically, so update
+the broker before relying on a light local tier. A content gate cannot be
+explicit-only. Trusting a gate-policy change remains a separate decision.

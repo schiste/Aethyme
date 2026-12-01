@@ -1437,6 +1437,8 @@ fn contract_check_reads_the_same_sources_on_prs_and_on_main() {
         .nth(1)
         .unwrap();
     let run_script = block(pr_check_step, "        run: |").join("\n");
+    assert!(run_script.contains("-p aethyme-contract-check --"));
+    assert!(!run_script.contains("-p aethyme-cli"));
     assert!(
         !run_script.contains("${{"),
         "GitHub context values must enter the shell through env:"
