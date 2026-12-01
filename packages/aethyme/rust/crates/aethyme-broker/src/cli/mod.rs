@@ -2963,6 +2963,8 @@ fn run_inner(args: &[String], mode: &CompatibilityMode) -> Result<(), UsageError
         None
     };
 
+    restore_parked_checkout_for_command(subcommand, &parsed, session_operation.as_ref())?;
+
     match subcommand.as_str() {
         "readiness" => run_readiness(parsed)?,
         "worktree-root" => run_worktree_root(parsed)?,
@@ -3051,6 +3053,40 @@ fn run_inner(args: &[String], mode: &CompatibilityMode) -> Result<(), UsageError
             return Err(UsageError::Message(format!(
                 "unknown broker subcommand {other:?} — see `aethyme broker --help`"
             )));
+        }
+    }
+    Ok(())
+}
+
+/// A session command that needs the checkout of an open session whose
+/// checkout was parked recreates it first (see `broker::park`); the restored
+/// checkout is reported on stderr. A restore that cannot complete refuses
+/// the command with the one command that retries it.
+fn restore_parked_checkout_for_command(
+    subcommand: &str,
+    parsed: &Parsed,
+    context: Option<&SessionOperationContext>,
+) -> Result<(), UsageError> {
+    let Some(context) = context else {
+        return Ok(());
+    };
+    if !context.session_open
+        || parsed.read_only_snapshot
+        || !crate::broker::command_restores_parked_checkout(subcommand)
+    {
+        return Ok(());
+    }
+    let parked = {
+        let store = crate::BrokerStore::open_snapshot_in_repo(&context.main_root)?;
+        crate::broker::parked_checkout_in(&store, context.session_id).is_some()
+    };
+    if !parked {
+        return Ok(());
+    }
+    let broker = open_broker(false)?;
+    if let Some(restored) = broker.restore_parked_checkout(context.session_id)? {
+        for line in restored.lines(context.session_id) {
+            eprintln!("{line}");
         }
     }
     Ok(())

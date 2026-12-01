@@ -2866,14 +2866,14 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn cutoff(now: i64, days: u32) -> i64 {
+pub(crate) fn cutoff(now: i64, days: u32) -> i64 {
     now.saturating_sub(i64::from(days).saturating_mul(MILLIS_PER_DAY))
 }
 
 /// Floor an exact timestamp to midnight UTC, so every age-based decision in a
 /// new plan remains stable for the rest of that UTC day. This is deliberately
 /// separate from `evaluated_at`, which remains the actual observation time.
-fn utc_day_floor_ms(timestamp_ms: i64) -> i64 {
+pub(crate) fn utc_day_floor_ms(timestamp_ms: i64) -> i64 {
     timestamp_ms
         .div_euclid(MILLIS_PER_DAY)
         .saturating_mul(MILLIS_PER_DAY)
@@ -10217,6 +10217,13 @@ impl Broker {
         // Local branches of cleaned sessions whose work is merged: one
         // bounded slice per run.
         self.run_merged_branch_lane();
+        // Git litter that slows every ref listing: remote-tracking refs of
+        // branches deleted on the remote. Gated per rule, bounded per pass.
+        self.run_ref_backlog_lane();
+        // Gate logs older than 24 h that no gate result row names: once an hour.
+        self.run_gate_log_retention_lane();
+        // Aged gate result rows of closed sessions and their logs: once an hour.
+        self.run_gate_row_expiry_lane();
         let artifact_pending = self.artifact_sweep_backlog_pending()?
             && crate::AutoCleanupPolicy::artifact_sweep_allowed(self.main_root());
         let checkout_cleanup_pending = self.auto_checkout_cleanup_recovery_requested()?;

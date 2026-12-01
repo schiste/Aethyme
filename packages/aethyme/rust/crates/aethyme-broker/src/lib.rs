@@ -97,7 +97,9 @@ mod git_porcelain_probe;
 mod outbox;
 pub use gate_database::GateBrokerDatabase;
 mod gate_debris;
+mod gate_log_retention;
 mod gate_profile;
+mod gate_row_expiry;
 pub use gate_debris::{
     CONTAINER_RUNTIME_ENV, CliContainerRuntime, ContainerRuntime, DOCTOR_PLAN_SCHEMA_VERSION,
     DOCTOR_REMOVED, DebrisAction, DebrisApplyOutcome, DebrisApplyReport, DebrisItem, DebrisOwner,
@@ -210,6 +212,7 @@ pub use pr_monitoring::{
 mod gc_sweep_service;
 mod outcome_issues;
 mod outcome_report;
+mod pack_temp_files;
 mod pr_projection;
 mod pr_watch;
 #[cfg(unix)]
@@ -222,6 +225,7 @@ mod quick_test;
 mod readiness;
 mod recommendations;
 mod reconciliation;
+mod ref_backlog;
 mod release_compatibility;
 pub mod release_manifest;
 mod remote_branch_cleanup;
@@ -282,6 +286,7 @@ mod schema;
 mod session_abandonment;
 mod session_auto_close;
 mod session_push;
+mod session_rescue;
 mod session_scratch;
 mod session_stack;
 mod session_sync;

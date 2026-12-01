@@ -4,6 +4,182 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.212] - 2026-12-01
+
+### Fixed
+
+- **Receipts of long-dead guarded commands no longer keep stale sessions.** A guarded `exec` writes its receipt at start and again at the end. A command killed in between leaves the receipt in `running` for good. Receipts from the current boot are never treated as dead, and receipts store no pid.
+  - On the busiest repository, 20 stale sessions were held this way by receipts quiet for 6–328 hours. Parking was refused 64 times as `operation_running` across 0.8.210 and 0.8.211, with no unfinished coordinated operation behind any of them.
+  - A `starting` or `running` receipt quiet for at least 24 hours (or the host artifact max age, or the guarded exec timeout, if longer) no longer counts in the keep decision of checkout parking, checkout retirement and the abandonment, landed, no-work and moved-on close lanes.
+  - Still counted: `outcome_unknown` receipts, recent receipts, coordinated operations and a live session pid.
+  - A live command is still protected by each lane's own checks: the guarded exec's artifact-use producer lock and the process-use and open-file checks.
+  - Rows are not rewritten (#2154).
+
+### Added
+
+- Counter `receipt_stale_keep_skipped` and span `session_stale_receipts`, documented in `cross-process-consumers.md` (#2154).
+
+### Build and release
+
+- No CI change in this release. The per-release CI-improvement rule is waived for the cleanup-focused work.
+- 0.8.210 and 0.8.211 on the busiest repository: checkout parking parked 10 checkouts. The batched remote listing removed every `not_examined` refusal, and the external repository volume went from 395 GiB used (00:53) to 344 GiB (05:23). At 06:27 there were 281 stale open sessions and 506 worktrees, against 416 and 613 at the start of this cleanup work.
+
+## [0.8.211] - 2026-12-01
+
+### Changed
+
+- **The park pass judges the pushed proof from one remote listing.** On the busiest repository, 0.8.210 parked its first checkout. Two candidates were refused as `not_examined` with the cause `git ls-remote timed out after 0.3 s (limit 0.0 s, outer command deadline)`, because each candidate ran its own `ls-remote` under the pass's leftover deadline.
+  - A pass now makes one `git ls-remote --heads origin` with its own 20 s budget, before examining candidates, and judges every candidate from that map.
+  - A failed listing refuses every candidate as `not_examined` (cause `ls_remote_batch`). Nothing falls back to per-candidate calls.
+  - Under the lifecycle claim, inside the move's own budget, a single-ref check on the push endpoint still requires the branch to be exactly the judged HEAD before the move. A moved branch is refused as `changed`.
+  - The abandonment safety check's own containment call is unchanged (#2152).
+
+### Added
+
+- Span `checkout_park_remote_batch` and counters `checkout_park_remote_batch_ok` and `checkout_park_remote_batch_failed`, documented in `cross-process-consumers.md` (#2152).
+
+### Build and release
+
+- No CI change in this release. The per-release CI-improvement rule is waived for the cleanup-focused work.
+- 0.8.210 on the busiest repository: checkout parking parked its first checkout (1 of 20 examined; the rest were held for unpushed work, running operations or a diverged head). At 03:50 there were 280 stale open sessions and 531 worktrees, against 416 and 613 at the start of this cleanup work.
+
+## [0.8.210] - 2026-12-01
+
+### Fixed
+
+- **Checkout parking is no longer refused by a spent pass deadline.** On the busiest repository, 0.8.209 removed the `creation_time_unknown` refusal. Parking then failed one step later, when pinning the reflog-only commits before the trash move: `reflog commits could not be pinned: git for-each-ref ... refs/bisect/ refs/worktree/ refs/rewritten/: stopped at its limit`.
+  - Why: the listing takes 21 ms. But the park pass's run deadline (about 10 s) had already been spent by the verdict (including `ls-remote`, 3.6–4.8 s) and the identity proof (0.8–2.2 s), so every Git call in the move got a 1 ms floor.
+  - Fix: the claimed half of a park, meaning the identity proof, the re-checks, the reflog pins and the move, now runs under its own 30 s Git deadline and open-file budget.
+  - A pin that fails or overruns its own budget, or a listing with too many candidates, still refuses the move.
+  - Once one move overruns the pass deadline, the pass starts no further park (#2150).
+
+### Added
+
+- Span `checkout_park_move_budget`, documented in `cross-process-consumers.md` (#2150).
+
+### Build and release
+
+- No CI change in this release. The per-release CI-improvement rule is waived for the cleanup-focused work.
+- On the busiest repository at 02:22, there were 311 stale open sessions and 566 worktrees. At the start of this cleanup work there were 416 and 613.
+
+## [0.8.209] - 2026-12-01
+
+### Fixed
+
+- **Checkout parking now parks.** On the busiest repository, 0.8.208 examined 24 checkouts and parked none. Every checkout that passed the park checks was then refused by the trash move's reused-path guard with `creation_time_unknown`.
+  - Why: that guard compares the folder's creation time with the session's recorded close. An open session being parked has none, so the guard could never decide.
+  - Fix: under the lifecycle claim, parking now proves identity from a fresh `git worktree list`. The entry must be at this path, not prunable, on `refs/heads/<session branch>`, with HEAD equal to the judged commit. The guard accepts that proof only where it cannot decide: no recorded close, or an unreadable creation time.
+  - Every other refusal stands: another open or superseding session at the path, a known creation time after the close, a live holder and a start reservation.
+  - The proof is keyed to the one session and entered only by the park move (#2148).
+
+### Added
+
+- Attachment `checkout_park_not_examined_cause` (per step: count and a bounded sample) and span `checkout_park_identity_proof`. Both are documented in `cross-process-consumers.md`. On the busiest repository, 8 of 24 checkouts were refused as `not_examined` with no recorded cause (#2148).
+
+### Build and release
+
+- No CI change in this release. The per-release CI-improvement rule is waived for the cleanup-focused work.
+- 0.8.207 measured on the busiest repository in its first hour: gate result rows went from 2,291 to 1,436, gate logs from 2,221 to 1,643, all refs from 21,113 to 19,246 (remote-tracking refs −1,843 in the first capped pass), and pack temp files from 226 to 76.
+- By 01:25, refs were 16,085, stale open sessions 306 and worktrees 569. At the start of this cleanup work they were 416 stale sessions and 613 worktrees.
+
+## [0.8.208] - 2026-11-30
+
+### Changed
+
+- **The checkouts of stale sessions are parked.** The retirement run now parks the checkout of an open session that meets all of these:
+  - The session is stale, and its holder has been gone past `[leases] stale_grace_minutes`.
+  - It has no running operation, gate or start reservation, and no process is using the checkout.
+  - HEAD, the local branch and the remote branch are one commit, verified with `ls-remote`.
+  - The worktree is clean: nothing staged, unstaged or untracked, no stash, no operation in progress, and no per-worktree Git state.
+  - Its ignored files are only regenerable output.
+  - Parking moves the checkout to the pool trash through the paced deleter, keeps the branch ref, and records `checkout_park.parked`. Each pass parks at most 10 and examines at most 40.
+  - Write commands restore the checkout before they run: `push`, `submit`, `exec`, `prepare`, `advance`, `sync`, `commit`, `git`, `gh` and `gates`. So does `start --reuse`. The restore takes the local branch, the remote branch or the recorded commit, in that order, and verifies HEAD.
+  - `status`, `readiness`, `doctor`, `finish`, `close` and `cleanup` never restore. `status` shows the parked state and the restore command.
+  - A parked session closes through the automatic lanes, using its recorded commit as its head while the kept branch still holds that commit.
+  - A failed restore leaves no checkout and no branch it created, and never overrides a branch checked out elsewhere (#2140).
+- **Unpushed work of long-dead sessions is rescued to the remote, then the session closes.** Once a stale session has been idle past `[cleanup] rescue_unpushed_after_days` (default 3, `0` turns it off), and its only keep is committed work not contained on the remote:
+  - Its head is pushed to `refs/aethyme/rescue/<id>` on `origin`, as a coordinated, non-force write. The repository's pre-push hook runs, so secret scans apply.
+  - The ref is read back with `ls-remote` before the ordinary abandonment close, which still writes the recovery archive. The close note names the ref; restore it with `git fetch origin refs/aethyme/rescue/<id>`.
+  - Uncommitted changes or a stash are never committed or pushed.
+  - Any failure, including a hook refusal, keeps the session with a back-off. Nothing under `refs/heads` or `refs/tags` is written.
+  - An ambiguous rescue push no longer blocks other sessions' writes. The broker derives its scope from the exact command and refuses a caller that declares that scope. The rescue is then settled by `ls-remote`, also when the session is dead.
+  - Rescue refs can be read by anyone with fetch access to the remote, and are not deleted (#2143).
+
+### Added
+
+- Spans, counters and attachments `checkout_park_*` and `session_rescue_*`, the status advice `checkout_parked`, and meta keys `checkout_park.parked` and `session_rescue.backoff.*`. All documented in `cross-process-consumers.md` (#2140, #2143).
+- Configuration key `[cleanup] rescue_unpushed_after_days` (#2143).
+
+### Build and release
+
+- No CI change in this release. The per-release CI-improvement rule is waived for the cleanup-focused work.
+- The release script now reruns failed and runner-cancelled jobs by id. `gh run rerun --failed` skips jobs that GitHub cancelled after no hosted macOS runner picked them up, which happened on 0.8.205 and 0.8.207. The annotation on those jobs reads "The job was not acquired by Runner of type hosted even after multiple attempts".
+- On the busiest repository, stale open sessions were 344 and worktrees 599 at the 0.8.207 install, against 416 and 613 at the start of this cleanup work.
+
+### Upgrade notes
+
+- On busy repositories, expect parked checkouts and, after three days of idleness, rescue refs under `refs/aethyme/rescue/` on the remote. Set `[cleanup] rescue_unpushed_after_days = 0` to turn rescue off.
+
+## [0.8.207] - 2026-11-30
+
+### Changed
+
+- **Aged gate result rows are expired unattended, together with their logs.** Gate result rows older than `[retention] gate_results_days` (30) that are not on an open session are expired by an hourly worker lane: at most 200 rows per pass, with a 10 s budget. Before this, they were removed only by a reviewed `gc plan` and `gc apply --confirm`. On the busiest repository, 904 of 2,290 rows were past retention, and rows still named about 1.29 GB of gate logs.
+  - The lane uses the same selection as `gc plan`, factored out and shared. Manual `gc plan` and `gc apply` are unchanged.
+  - A clearing marker is kept while an older uncleared row of the same gate and tree remains.
+  - Rows are deleted first, in batches that are refused if any row changed. A log is then unlinked only if no remaining row names it and it has not been modified for 24 hours. A run in progress can be writing a log with the same name.
+  - Unlinks go through the same directory, inode and symlink guards as the orphan lane, and through the unattended deletion pacer.
+  - A cursor moves past rows kept for an unsafe log path, so they cannot stall the lane.
+  - An unreadable database removes nothing.
+  - A cache hit that would have returned an expired row becomes a miss, and the gate runs again (#2145).
+- **Remote-tracking refs of branches deleted on the remote are pruned unattended.** On the busiest repository, 5,258 of 6,818 `refs/remotes/origin/*` were already deleted on GitHub, because Aethyme never fetched with `--prune`.
+  - The lane makes one bounded `ls-remote`, then deletes gone branches' tracking refs: at most 2,000 per pass, in an `update-ref --stdin` transaction with old-value checks.
+  - It only acts on the remote of the tracked default branch, and only with the standard fetch refspec.
+  - It never touches the default branch's ref or `HEAD`.
+  - It prunes nothing unless the listing contains the default branch at a commit that exists locally. That guards against a remote URL pointing at the wrong repository.
+  - It keeps any ref whose tip is not reachable from a local branch, a tag, `refs/aethyme/*` or the default branch's tracking ref.
+  - A failed listing or containment check prunes nothing (#2144).
+- **Abandoned pack temp files are removed.** `tmp_*` regular files of 24 hours or more directly in `<git common dir>/objects/pack/` are removed, at most 2,000 per pass, hourly. On the busiest repository, 226 such files (46 MB) were reported by `git count-objects` as garbage. `[cleanup] prune_stale_git_litter = false` turns off both this lane and the remote-tracking lane (#2144).
+
+### Added
+
+- Spans, counters and attachments `gate_row_expiry` and `ref_backlog`, and meta keys `gate_rows.last_pass_ms`, `gate_rows.cursor_id` and `ref_backlog.*`. All documented in `cross-process-consumers.md` (#2144, #2145).
+- Configuration key `[cleanup] prune_stale_git_litter`, default `true` (#2144).
+
+### Build and release
+
+- No CI change in this release. The per-release CI-improvement rule is waived for the cleanup-focused work.
+- 0.8.206 measured on the busiest repository: gate logs went from 2,368 to 2,221 in its first passes. That is the 147 orphaned logs (116 MB); logs a row names were left alone.
+- 0.8.205 continued to close moved-on sessions: stale open sessions went from 443 before that upgrade to 366 by 21:09.
+
+### Upgrade notes
+
+- On busy repositories, the first passes after the upgrade remove many remote-tracking refs, about 2,000 per hour. A deleted remote branch you still want locally can be fetched again by name.
+
+## [0.8.206] - 2026-11-30
+
+### Changed
+
+- The unattended gc worker removes orphaned gate logs older than 24 hours from `<repo>/.aethyme/logs/gates/`. An orphaned log is one no `gate_results` row names. Typical sources are cache-miss starts that never recorded a row, and interrupted runs.
+  - Before this, gate logs were removed only together with their row, through a reviewed `gc plan`, so logs without a row were never removed. On the busiest repository, 2,331 logs older than 24 hours (1.4 GB) had piled up since September. 147 of them (116 MB) are orphans.
+  - Any log a row still names is kept, at any age and for any session. Cached results return their row's log, and `gc plan` ages those out with their rows.
+  - A pass runs at most once an hour after a complete listing. It examines at most 5,000 entries, removes at most 500, and is bounded by a 10 s budget.
+  - Unlinks go through the unattended deletion pacer and count as work done for worker pacing.
+  - The pass never follows a symlink and never leaves the gates directory. It stops if the directory's device or inode changes during the pass. An unreadable database removes nothing (#2136).
+
+### Added
+
+- Spans `gate_log_retention`, `gate_log_retention_referenced`, `gate_log_retention_prune`, `gate_log_retention_resolve`, `gate_log_retention_open_dir` and the timing `gate_log_retention_unlink`. Counters `gate_log_retention_skipped_not_due`, `gate_log_retention_references_unreadable`, `_dir_unresolved`, `_read_dir_failed`, `_remove_failed`, `_dir_changed` and `_paced_stop`, and the attachment `gate_log_retention`. All documented in `cross-process-consumers.md` (#2136).
+
+### Build and release
+
+- No CI change in this release. The per-release CI-improvement rule is waived for the cleanup-focused work.
+- 0.8.205 measured on the busiest repository: stale open sessions went from 443 (14:01, before the upgrade) to 394–399 over the following three hours, where they had been growing by about 4 an hour.
+  - In 18 gc rows, the worker closed 55 sessions whose holder was gone and 2 whose holder had moved on, and set aside 73 moved-on claims.
+  - `lease_held` keeps fell from about 11–13 per pass to about 3.
+  - Worktrees went from 640 to 609–622.
+- The 0.8.205 release workflow's non-gating macOS suite was cancelled twice by the runner: the build job at 15 minutes, then three shards at about 20 minutes. The macOS nightly passed on the same commit.
+
 ## [0.8.205] - 2026-11-30
 
 ### Changed

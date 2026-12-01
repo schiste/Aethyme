@@ -4043,6 +4043,279 @@ fn record_unknown_session_push(
     id
 }
 
+/// Journal an unknown-outcome rescue push of session `index`'s head `sha`, as
+/// the broker journals one: the exact command line and the reserved scope.
+/// `ended_ms_ago` ages the row, `provider` names the process it recorded.
+#[cfg(unix)]
+fn record_unknown_rescue_push(
+    fx: &mut LaneFixture,
+    index: usize,
+    sha: &str,
+    ended_ms_ago: i64,
+    provider: Option<serde_json::Value>,
+) -> (i64, String) {
+    let rescue_ref = format!("refs/aethyme/rescue/{}", fx.sessions[index]);
+    let repository = GitRepo::discover(&fx.worktrees[index])
+        .unwrap()
+        .resolve_remote_target("origin", None)
+        .unwrap()
+        .coordination_key;
+    let refspec = format!("{sha}:{rescue_ref}");
+    let command = ["git", "push", "origin", refspec.as_str()];
+    let id = fx
+        .broker
+        .store()
+        .create_coordinated_operation(&NewCoordinatedOperation {
+            session_id: fx.sessions[index],
+            provider: OperationProvider::Git,
+            repository,
+            scope: format!("session-rescue:{rescue_ref}"),
+            effect: OperationEffect::Write,
+            authorization_reason: Some("simulated rescue push".into()),
+            command_json: serde_json::to_string(&command).unwrap(),
+            pid: exited_child_pid(),
+            host_operation_id: None,
+            identity_provenance: OperationIdentityProvenance::VerifiedCanonical,
+        })
+        .unwrap()
+        .id;
+    let mut details = serde_json::json!({
+        "failure_class": "coordinated_operation_timeout",
+        "remote_outcome": "unknown",
+        "push_reconciliation": {
+            "planning": "planned",
+            "plan": {
+                "remote": "origin",
+                "destinations": [{
+                    "destination_ref": rescue_ref,
+                    "pre_push_sha": null,
+                    "proposed_sha": sha,
+                }],
+            },
+        },
+    });
+    if let Some(provider) = provider {
+        details["provider_process"] = provider;
+    }
+    fx.broker
+        .store()
+        .transition_coordinated_operation(id, OperationStatus::Running, None, None)
+        .unwrap();
+    fx.broker
+        .store()
+        .transition_coordinated_operation(
+            id,
+            OperationStatus::OutcomeUnknown,
+            None,
+            Some(&details.to_string()),
+        )
+        .unwrap();
+    let ended = unix_ms().saturating_sub(ended_ms_ago);
+    age_operation(fx, id, ended);
+    (id, rescue_ref)
+}
+
+/// Set when journaled operation `id` ended.
+#[cfg(unix)]
+fn age_operation(fx: &mut LaneFixture, id: i64, ended_ms: i64) {
+    rusqlite::Connection::open(fx.broker.store().db_path())
+        .unwrap()
+        .execute(
+            "UPDATE coordinated_operations SET finished_at = ?1, updated_at = ?1 WHERE id = ?2",
+            rusqlite::params![ended_ms, id],
+        )
+        .unwrap();
+}
+
+#[cfg(unix)]
+fn unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+/// An ambiguous rescue push blocks its own session and any write naming its
+/// ref, never another session: the remote ref it may have written is nobody
+/// else's business.
+#[cfg(unix)]
+#[test]
+fn an_unknown_rescue_push_does_not_block_other_sessions() {
+    let mut fx = LaneFixture::new(&["rescued", "bystander"]);
+    let proposed = fx.commit_plain(0, "maybe rescued\n");
+    let (unknown, rescue_ref) = record_unknown_rescue_push(&mut fx, 0, &proposed, 0, None);
+
+    let other_branch = fx.branch(1);
+    let other_sha = fx.commit_plain(1, "bystander\n");
+    assert!(
+        fx.try_now(fx.strict_push(1, &other_sha, &other_branch))
+            .expect("another session's push proceeds")
+            .ok()
+    );
+    assert!(
+        fx.try_now(request(fx.sessions[1], &["branch", "other-session-wide"]))
+            .expect("another session's repository-wide write proceeds")
+            .ok()
+    );
+    let blocked_by_unknown = |result: Result<_, BrokerOpError>, what: &str| match result {
+        Err(BrokerOpError::CoordinatedOperationBlocked { operation_id, .. }) => {
+            assert_eq!(operation_id, unknown, "{what}")
+        }
+        other => panic!("{what} must be blocked by {unknown}: {other:?}"),
+    };
+    blocked_by_unknown(
+        fx.try_now(request(fx.sessions[0], &["branch", "same-session-wide"])),
+        "the rescuing session's own write",
+    );
+    blocked_by_unknown(
+        fx.try_now(request(fx.sessions[1], &["tag", "probe-tag", &rescue_ref])),
+        "a write naming the rescue ref",
+    );
+    let still = fx
+        .broker
+        .store()
+        .coordinated_operation(unknown)
+        .unwrap()
+        .unwrap();
+    assert_eq!(still.status, OperationStatus::OutcomeUnknown);
+}
+
+/// A write that addresses refs wholesale (a glob refspec, the matching
+/// refspec `:`) may write the rescue ref, so it stays blocked by an ambiguous
+/// rescue like one that names the ref.
+#[cfg(unix)]
+#[test]
+fn glob_and_matching_refspecs_stay_blocked_by_an_unknown_rescue_push() {
+    let mut fx = LaneFixture::new(&["rescued", "wholesale"]);
+    let proposed = fx.commit_plain(0, "maybe rescued\n");
+    let (unknown, _) = record_unknown_rescue_push(&mut fx, 0, &proposed, 0, None);
+    for wholesale in ["refs/aethyme/*:refs/aethyme/*", "refs/*", ":", "+:"] {
+        match fx.try_now(request(fx.sessions[1], &["tag", "probe-tag", wholesale])) {
+            Err(BrokerOpError::CoordinatedOperationBlocked { operation_id, .. }) => {
+                assert_eq!(operation_id, unknown, "{wholesale}")
+            }
+            other => panic!("{wholesale} must stay blocked by {unknown}: {other:?}"),
+        }
+    }
+}
+
+/// A caller cannot declare the reserved rescue scope to make an ambiguous
+/// write of its own non-blocking.
+#[cfg(unix)]
+#[test]
+fn the_rescue_scope_prefix_cannot_be_declared() {
+    let mut fx = LaneFixture::new(&["declarer"]);
+    let mut declared = request(fx.sessions[0], &["branch", "declared"]);
+    declared.scope = Some("session-rescue:refs/aethyme/rescue/1".into());
+    let error = fx.try_now(declared).expect_err("the prefix is reserved");
+    assert!(error.to_string().contains("reserved"), "{error}");
+}
+
+/// A rescue push whose ref now holds exactly the commit it proposed
+/// succeeded: the same session's next write settles it from `ls-remote` of
+/// that ref.
+#[cfg(unix)]
+#[test]
+fn an_unknown_rescue_push_that_landed_reconciles_itself() {
+    let mut fx = LaneFixture::new(&["landed-rescue"]);
+    let landed = fx.commit_plain(0, "rescued\n");
+    let rescue_ref = format!("refs/aethyme/rescue/{}", fx.sessions[0]);
+    git(
+        &fx.worktrees[0],
+        &["push", "-q", "origin", &format!("{landed}:{rescue_ref}")],
+    );
+    let (unknown, _) = record_unknown_rescue_push(&mut fx, 0, &landed, 0, None);
+    assert!(
+        fx.try_now(request(fx.sessions[0], &["branch", "after-rescue"]))
+            .expect("a rescue proven by the remote blocks nothing")
+            .ok()
+    );
+    let settled = fx
+        .broker
+        .store()
+        .coordinated_operation(unknown)
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled.status, OperationStatus::ReconciledSucceeded);
+}
+
+/// A rescue push whose ref is absent stays unknown while it is young or has
+/// no provider proven gone.
+#[cfg(unix)]
+#[test]
+fn an_unknown_rescue_push_stays_unknown_until_it_is_proven_not_to_have_happened() {
+    let mut fx = LaneFixture::new(&["absent-rescue"]);
+    let proposed = fx.commit_plain(0, "never landed\n");
+    let (unknown, _) = record_unknown_rescue_push(&mut fx, 0, &proposed, 0, None);
+    assert!(
+        fx.try_now(request(fx.sessions[0], &["branch", "young"]))
+            .is_err()
+    );
+    age_operation(&mut fx, unknown, unix_ms() - 11 * 60 * 1000);
+    assert!(
+        fx.try_now(request(fx.sessions[0], &["branch", "no-provider"]))
+            .is_err()
+    );
+    assert_eq!(
+        fx.broker
+            .store()
+            .coordinated_operation(unknown)
+            .unwrap()
+            .unwrap()
+            .status,
+        OperationStatus::OutcomeUnknown
+    );
+}
+
+/// Absent long after it ended, with its provider (own process group) proven
+/// gone, a rescue push did not happen: failed, and it blocks nothing.
+#[cfg(unix)]
+#[test]
+fn an_unknown_rescue_push_that_never_landed_reconciles_as_failed() {
+    use std::os::unix::process::CommandExt;
+    let mut fx = LaneFixture::new(&["gone-provider"]);
+    let proposed = fx.commit_plain(0, "never landed\n");
+    let mut child = Command::new("git")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pid = i64::from(child.id());
+    child.wait().unwrap();
+    let clock = if cfg!(target_os = "macos") {
+        "macos_epoch_microseconds"
+    } else {
+        "linux_clock_ticks"
+    };
+    let (gone, _) = record_unknown_rescue_push(
+        &mut fx,
+        0,
+        &proposed,
+        11 * 60 * 1000,
+        Some(serde_json::json!({
+            "pid": pid,
+            "process_group": pid,
+            "start_time": 1,
+            "start_time_clock": clock,
+        })),
+    );
+    assert!(
+        fx.try_now(request(fx.sessions[0], &["branch", "after-gone"]))
+            .expect("a rescue proven not to have happened blocks nothing")
+            .ok()
+    );
+    assert_eq!(
+        fx.broker
+            .store()
+            .coordinated_operation(gone)
+            .unwrap()
+            .unwrap()
+            .status,
+        OperationStatus::ReconciledFailed
+    );
+}
+
 /// A timed-out push whose branch now holds exactly the commit it proposed
 /// succeeded. The next write on that branch settles it from the remote
 /// without an operator, and is not blocked by it.
