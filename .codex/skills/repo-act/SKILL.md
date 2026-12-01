@@ -432,6 +432,12 @@ description: Use after repo-onboarding or Explore when moving from orientation i
   profile/target output directory and fail closed if either artifact is missing.
   Preserve the version/source assertions and downstream packaging/signature
   gates; leave generic testkit fallback behavior unchanged.
+- With user authorization, the existing `oss-ci.yml` workflow can be dispatched
+  through `aethyme broker advanced gh` against the exact session branch to run
+  its workspace suite. Check the run's head SHA, job conclusions and targeted
+  test coverage; the PR cross-process contract check alone only builds its
+  checker. Remote CI does not replace required local preparation or `broker
+  submit`, and a changed gate policy still requires its prescribed trust review.
 - Treat full-repository static audits as validation work during a local build
   pause; route them to remote checks instead of running them locally. A prebuilt
   executable can still consume substantial CPU across bulk imports and scans.
