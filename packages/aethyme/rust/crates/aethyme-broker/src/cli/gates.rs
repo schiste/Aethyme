@@ -561,6 +561,7 @@ pub(super) fn run_gates(parsed: Parsed) -> Result<(), UsageError> {
                         serde_json::json!({
                             "name": g.name, "command": g.command,
                             "cost": g.cost, "triggers": g.triggers,
+                            "explicit_only": g.explicit_only,
                             "cache": g.cache,
                             "timeout_seconds": g.timeout_seconds,
                             "resources": g.resources,
@@ -576,7 +577,7 @@ pub(super) fn run_gates(parsed: Parsed) -> Result<(), UsageError> {
                 out!("gates.toml OK — {} gate(s), cheap-first:", gates.len());
                 for gate in gates {
                     out!(
-                        "  [{}] {} — {} (triggers: {}{}; timeout: {}; resources: {}; definition: {})",
+                        "  [{}] {} — {} (triggers: {}{}{}; timeout: {}; resources: {}; definition: {})",
                         gate.cost,
                         gate.name,
                         gate.command,
@@ -584,6 +585,11 @@ pub(super) fn run_gates(parsed: Parsed) -> Result<(), UsageError> {
                             "always".to_string()
                         } else {
                             gate.triggers.join(", ")
+                        },
+                        if gate.explicit_only {
+                            "; explicit only"
+                        } else {
+                            ""
                         },
                         if gate.cache { "" } else { "; cache: off" },
                         gate.timeout_seconds
