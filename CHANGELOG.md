@@ -4,6 +4,26 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.209] - 2026-12-01
+
+### Fixed
+
+- **Checkout parking now parks.** On the busiest repository, 0.8.208 examined 24 checkouts and parked none. Every checkout that passed the park checks was then refused by the trash move's reused-path guard with `creation_time_unknown`.
+  - Why: that guard compares the folder's creation time with the session's recorded close. An open session being parked has none, so the guard could never decide.
+  - Fix: under the lifecycle claim, parking now proves identity from a fresh `git worktree list`. The entry must be at this path, not prunable, on `refs/heads/<session branch>`, with HEAD equal to the judged commit. The guard accepts that proof only where it cannot decide: no recorded close, or an unreadable creation time.
+  - Every other refusal stands: another open or superseding session at the path, a known creation time after the close, a live holder and a start reservation.
+  - The proof is keyed to the one session and entered only by the park move (#2148).
+
+### Added
+
+- Attachment `checkout_park_not_examined_cause` (per step: count and a bounded sample) and span `checkout_park_identity_proof`. Both are documented in `cross-process-consumers.md`. On the busiest repository, 8 of 24 checkouts were refused as `not_examined` with no recorded cause (#2148).
+
+### Build and release
+
+- No CI change in this release. The per-release CI-improvement rule is waived for the cleanup-focused work.
+- 0.8.207 measured on the busiest repository in its first hour: gate result rows went from 2,291 to 1,436, gate logs from 2,221 to 1,643, all refs from 21,113 to 19,246 (remote-tracking refs −1,843 in the first capped pass), and pack temp files from 226 to 76.
+- By 01:25, refs were 16,085, stale open sessions 306 and worktrees 569. At the start of this cleanup work they were 416 stale sessions and 613 worktrees.
+
 ## [0.8.208] - 2026-11-30
 
 ### Changed
