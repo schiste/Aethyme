@@ -223,6 +223,7 @@ pub(crate) enum ParkCheck {
     WorktreeState,
     AcceptExisting,
     BranchCleanup,
+    IdentityProof,
 }
 
 #[cfg(test)]
@@ -253,6 +254,7 @@ enum ParkCheck {
     WorktreeState,
     AcceptExisting,
     BranchCleanup,
+    IdentityProof,
 }
 
 #[cfg(not(test))]
@@ -431,6 +433,8 @@ impl Broker {
     ) -> ParkReport {
         let _span = crate::phase_telemetry::span("checkout_park_pass");
         let mut report = ParkReport::default();
+        // Per failed step: how many checkouts, and the first bounded cause.
+        let mut not_examined_causes: BTreeMap<&'static str, (u64, String)> = BTreeMap::new();
         let deadline = deadline.min(run.deadline());
         let now_ms = crate::clock::epoch_ms();
         let live = match self.store_ref().live_sessions() {
@@ -512,6 +516,7 @@ impl Broker {
             report.examined += 1;
             crate::phase_telemetry::add("checkout_park_examined", Duration::ZERO);
             let checkout_deadline = deadline.min(Instant::now() + PARK_CHECKOUT_BUDGET);
+            NOT_EXAMINED_CAUSE.with(|cause| cause.borrow_mut().take());
             match self.park_checkout(session, run, &mut table, checkout_deadline, now_ms) {
                 Ok(()) => {
                     report.parked += 1;
@@ -521,6 +526,16 @@ impl Broker {
                 Err(refusal) => {
                     *report.refused.entry(refusal.code()).or_default() += 1;
                     crate::phase_telemetry::add(refusal.counter(), Duration::ZERO);
+                    if refusal == ParkRefusal::NotExamined {
+                        let (step, detail) = NOT_EXAMINED_CAUSE
+                            .with(|cause| cause.borrow_mut().take())
+                            .unwrap_or(("unrecorded", String::new()));
+                        let entry = not_examined_causes.entry(step).or_default();
+                        entry.0 += 1;
+                        if entry.1.is_empty() {
+                            entry.1 = detail;
+                        }
+                    }
                     if refusal.lasting() {
                         newly_refused.insert(session.id, (session.last_activity_at, now_ms));
                     } else {
@@ -550,6 +565,20 @@ impl Broker {
                             stored.pop_first();
                         }
                     },
+                ),
+            );
+        }
+        if !not_examined_causes.is_empty() {
+            crate::phase_telemetry::attach(
+                "checkout_park_not_examined_cause",
+                serde_json::json!(
+                    not_examined_causes
+                        .iter()
+                        .map(|(step, (count, sample))| (
+                            (*step).to_string(),
+                            serde_json::json!({"count": count, "sample": sample}),
+                        ))
+                        .collect::<serde_json::Map<_, _>>()
                 ),
             );
         }
@@ -664,11 +693,11 @@ impl Broker {
                 return Err(ParkRefusal::ProcessUsingCheckout);
             }
         }
-        let checkout =
-            crate::git::GitRepo::discover(&worktree).map_err(|_| ParkRefusal::NotExamined)?;
+        let checkout = crate::git::GitRepo::discover(&worktree)
+            .map_err(|error| not_examined("discover", &error))?;
         let head = checkout
             .head_commit()
-            .map_err(|_| ParkRefusal::NotExamined)?;
+            .map_err(|error| not_examined("head_commit", &error))?;
         if !neutered(ParkCheck::Pushed) {
             match self.pushed_proof(session, &head)? {
                 PushedProof::Pushed => {}
@@ -688,7 +717,8 @@ impl Broker {
                 UnsafeReason::HeadNotContained | UnsafeReason::BranchNotContained => {
                     ParkRefusal::HeadUnpushed
                 }
-                UnsafeReason::Unreadable | UnsafeReason::NotExamined => ParkRefusal::NotExamined,
+                UnsafeReason::Unreadable => not_examined("safety_check_unreadable", &""),
+                UnsafeReason::NotExamined => not_examined("safety_check_not_examined", &""),
             }
         })?;
         self.ignored_content_proof(&worktree)?;
@@ -707,7 +737,7 @@ impl Broker {
         let remote_tip = {
             let _span = crate::phase_telemetry::span("checkout_park_remote");
             repo.remote_ref_oids("origin", std::slice::from_ref(&destination))
-                .map_err(|_| ParkRefusal::NotExamined)?
+                .map_err(|error| not_examined("ls_remote", &error))?
                 .remove(&destination)
                 .flatten()
         };
@@ -729,11 +759,11 @@ impl Broker {
             return Ok(());
         }
         let policy = crate::auto_cleanup::AutoCleanupPolicy::load(self.main_root())
-            .map_err(|_| ParkRefusal::NotExamined)?;
+            .map_err(|error| not_examined("ignored_policy", &error))?;
         match crate::auto_cleanup::ignored_content_reason(worktree, &policy) {
             Ok(None) => Ok(()),
             Ok(Some(_)) => Err(ParkRefusal::IgnoredNotRegenerable),
-            Err(_) => Err(ParkRefusal::NotExamined),
+            Err(error) => Err(not_examined("ignored_scan", &error)),
         }
     }
 
@@ -745,7 +775,7 @@ impl Broker {
         worktree: &Path,
     ) -> Result<(), ParkRefusal> {
         let policy = crate::auto_cleanup::AutoCleanupPolicy::load(self.main_root())
-            .map_err(|_| ParkRefusal::NotExamined)?;
+            .map_err(|error| not_examined("claim_policy", &error))?;
         match crate::auto_cleanup::unclean_reason(
             worktree,
             Some(session.branch.as_str()),
@@ -754,7 +784,7 @@ impl Broker {
         ) {
             Ok(None) => Ok(()),
             Ok(Some(_)) => Err(ParkRefusal::Changed),
-            Err(_) => Err(ParkRefusal::NotExamined),
+            Err(error) => Err(not_examined("claim_recheck", &error)),
         }
     }
 
@@ -846,14 +876,20 @@ impl Broker {
         );
         if self.parked_checkout(id).as_ref() != Some(&record) {
             // Without its record a parked checkout could not be restored.
-            return Err(ParkRefusal::NotExamined);
+            return Err(not_examined("record", &"the parked record was not stored"));
         }
         let current = self
             .store_ref()
             .session(id)
             .map_err(|_| ParkRefusal::Changed)?;
+        // The reuse guard of the move decides from a recorded close time,
+        // which an open session never has; the park proves the identity
+        // itself, under the claim, and tells the guard so.
+        let proven = neutered(ParkCheck::IdentityProof)
+            || self.checkout_identity_proven(session, worktree, &plan.head);
         let moved = {
             let _span = crate::phase_telemetry::span("checkout_park_move");
+            let _proven = proven.then(|| super::retire::CheckoutIdentityProvenScope::enter(id));
             self.remove_checkout_through_trash(&current, worktree, true)
         };
         // Decided by where the checkout is, not by the move's result: a
@@ -888,6 +924,30 @@ impl Broker {
             crate::warn_unrecorded::<(), _>("leave the parked checkout note", Err(error));
         }
         Ok(())
+    }
+
+    /// Whether `worktree` is, right now, the checkout the session was
+    /// judged on: a registered worktree (a fresh listing, not the run's
+    /// cache) at this path, on the session branch, whose HEAD is the commit
+    /// the judgement proved pushed.
+    fn checkout_identity_proven(&self, session: &Session, worktree: &Path, head: &str) -> bool {
+        let _span = crate::phase_telemetry::span("checkout_park_identity_proof");
+        let Ok(inventory) = self.repo_handle().worktree_inventory() else {
+            return false;
+        };
+        let branch = format!("refs/heads/{}", session.branch);
+        let Ok(path) = worktree.canonicalize() else {
+            return false;
+        };
+        inventory.iter().any(|entry| {
+            !entry.prunable
+                && entry
+                    .path
+                    .canonicalize()
+                    .is_ok_and(|entry_path| entry_path == path)
+                && entry.branch.as_deref() == Some(branch.as_str())
+                && entry.head.as_deref() == Some(head)
+        })
     }
 
     fn forget_parked(&self, session_id: i64) {
@@ -1163,6 +1223,22 @@ fn has_per_worktree_state(worktree: &Path) -> bool {
     git_dir.join("config.worktree").exists() || non_empty("refs/worktree") || non_empty("modules")
 }
 
+thread_local! {
+    /// The step that last made a judgement end in `not_examined` on this
+    /// thread, with a bounded cause: read by the pass, which counts it by step.
+    static NOT_EXAMINED_CAUSE: std::cell::RefCell<Option<(&'static str, String)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// `NotExamined`, remembering which `step` failed and why. The steps are
+/// fixed names (never a path or an id) so the attachment stays bounded.
+fn not_examined<E: std::fmt::Display + ?Sized>(step: &'static str, error: &E) -> ParkRefusal {
+    NOT_EXAMINED_CAUSE.with(|cause| {
+        *cause.borrow_mut() = Some((step, bounded_cause(&error.to_string())));
+    });
+    ParkRefusal::NotExamined
+}
+
 /// A cause bounded for an attachment.
 fn bounded_cause(text: &str) -> String {
     text.chars().take(240).collect()
@@ -1311,6 +1387,9 @@ mod tests {
     }
 
     fn pass(broker: &mut crate::Broker) -> ParkReport {
+        // The pass runs inside the retirement lane, whose reuse guard
+        // judges the folder of every move.
+        let _lane = super::super::retire::RetirementLaneScope::enter();
         let far = Instant::now() + Duration::from_secs(600);
         let mut run = broker
             .begin_checkout_retirement_run(far)
@@ -2099,5 +2178,123 @@ mod tests {
                 "aethyme broker submit prepare --session 7"
             );
         }
+    }
+    /// An open session has no recorded close, so the lane's reuse guard
+    /// cannot decide from a creation time: the park proves the identity
+    /// itself and parks. Without the proof the move is refused, and a
+    /// checkout that is not the registered one on the session branch at the
+    /// judged commit is never proven.
+    #[test]
+    fn an_open_checkout_with_no_recorded_close_parks_on_its_proven_identity() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (session, worktree) = stale_pushed(&mut broker, "identity");
+        assert!(session.closed_at.is_none() && session.cleanup_completed_at.is_none());
+        let report = pass(&mut broker);
+        assert_eq!(report.parked, 1, "{report:#?}");
+        assert!(!worktree.exists());
+
+        // The same checkout, with the proof neutered away from the park (the
+        // guard never gets it): refused for the unknown creation time.
+        let (other, other_tree) = stale_pushed(&mut broker, "unproven");
+        {
+            let _lane = super::super::retire::RetirementLaneScope::enter();
+            let current = broker.store_ref().session(other.id).unwrap();
+            assert_eq!(
+                broker.reused_path_keep(&current, &other_tree, false),
+                Some("creation_time_unknown")
+            );
+            assert_eq!(
+                broker.reused_path_keep_proven(&current, &other_tree, false, true),
+                None
+            );
+        }
+        // Without the proof in force the move itself is refused.
+        let _lane = super::super::retire::RetirementLaneScope::enter();
+        let current = broker.store_ref().session(other.id).unwrap();
+        let refused = broker.prepare_checkout_for_trash(&current, &other_tree);
+        assert!(refused.is_err(), "{refused:?}");
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// A creation time that is known and later than the session's close is
+    /// still a recreated folder, proof or not.
+    #[test]
+    fn a_known_creation_time_after_the_close_is_refused_even_when_proven() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (session, worktree) = stale_pushed(&mut broker, "recreated");
+        broker
+            .store()
+            .connection()
+            .execute(
+                "UPDATE sessions SET created_at = ?1, closed_at = ?2 WHERE id = ?3",
+                rusqlite::params![
+                    session.created_at - 7_200_000,
+                    session.created_at - 3_600_000,
+                    session.id
+                ],
+            )
+            .unwrap();
+        let current = broker.store_ref().session(session.id).unwrap();
+        assert!(current.closed_at.is_some());
+        let _lane = super::super::retire::RetirementLaneScope::enter();
+        for proven in [false, true] {
+            assert_eq!(
+                broker.reused_path_keep_proven(&current, &worktree, false, proven),
+                Some("created_after_close"),
+                "proven: {proven}"
+            );
+        }
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// A parked checkout that is not the registered worktree on its session
+    /// branch at the judged commit gets no proof, and with the identity
+    /// proof skipped in the code it would park.
+    #[test]
+    fn identity_is_not_proven_for_a_checkout_on_another_branch() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (session, worktree) = stale_pushed(&mut broker, "branch moved");
+        let head = git(&worktree, &["rev-parse", "HEAD"]).trim().to_string();
+        assert!(broker.checkout_identity_proven(&session, &worktree, &head));
+        assert!(!broker.checkout_identity_proven(&session, &worktree, "0000000"));
+        git(&worktree, &["checkout", "-q", "--detach"]);
+        assert!(!broker.checkout_identity_proven(&session, &worktree, &head));
+        let report = pass(&mut broker);
+        assert_eq!(report.parked, 0, "{report:#?}");
+        assert!(worktree.exists());
+        neuter_for_test(&[ParkCheck::IdentityProof]);
+        let report = pass(&mut broker);
+        neuter_for_test(&[]);
+        assert_eq!(
+            report.parked, 1,
+            "without the proof check it parks: {report:#?}"
+        );
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// A failing step is attached to the pass as the cause of its
+    /// `not_examined` refusals, by step.
+    #[test]
+    fn the_not_examined_cause_is_attached_by_step() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (session, _worktree) = stale_pushed(&mut broker, "no remote");
+        git(
+            broker.main_root(),
+            &["remote", "set-url", "origin", "/nonexistent/remote.git"],
+        );
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let installed = crate::phase_telemetry::install(recorder.clone());
+        let report = pass(&mut broker);
+        drop(installed);
+        assert_eq!(report.parked, 0, "{report:#?}");
+        assert_eq!(report.refused.get("not_examined"), Some(&1), "{report:#?}");
+        let attached = recorder.attachments();
+        let cause = attached
+            .get("checkout_park_not_examined_cause")
+            .unwrap_or_else(|| panic!("no cause attached: {attached:?}"));
+        assert_eq!(cause["ls_remote"]["count"], 1, "{cause}");
+        assert!(cause["ls_remote"]["sample"].as_str().is_some());
+        assert!(broker.parked_checkout(session.id).is_none());
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
     }
 }
