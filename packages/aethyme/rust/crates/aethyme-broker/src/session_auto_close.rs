@@ -2143,7 +2143,8 @@ mod lane_tests {
     }
 
     /// Running work the merged lane checks for every holder: a submission
-    /// in flight, an unresolved guarded command, a process working in the
+    /// in flight, an unresolved guarded command (a receipt written just now:
+    /// a live command, not one quiet for 24 h), a process working in the
     /// checkout (with a legacy holder binding, which has no task lease).
     #[test]
     fn the_merged_lane_keeps_sessions_with_running_work() {
@@ -2173,8 +2174,8 @@ mod lane_tests {
             .store()
             .connection()
             .execute(
-                "INSERT INTO guarded_exec_receipts (receipt_id, session_id, phase, command_outcome, ownership_audit, process_group_cleanup, created_at_ms, updated_at_ms) VALUES (?1, ?2, 'running', 'unknown', 'not_run', 'unknown', 1, 1)",
-                rusqlite::params!["0123456789abcdef0123456789abcdef", guarded.id],
+                "INSERT INTO guarded_exec_receipts (receipt_id, session_id, phase, command_outcome, ownership_audit, process_group_cleanup, created_at_ms, updated_at_ms) VALUES (?1, ?2, 'running', 'unknown', 'not_run', 'unknown', ?3, ?3)",
+                rusqlite::params!["0123456789abcdef0123456789abcdef", guarded.id, now_ms()],
             )
             .unwrap();
         quiet(&mut broker, &guarded, 3);
