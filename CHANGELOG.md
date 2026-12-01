@@ -4,6 +4,25 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.210] - 2026-12-01
+
+### Fixed
+
+- **Checkout parking is no longer refused by a spent pass deadline.** On the busiest repository, 0.8.209 removed the `creation_time_unknown` refusal. Parking then failed one step later, when pinning the reflog-only commits before the trash move: `reflog commits could not be pinned: git for-each-ref ... refs/bisect/ refs/worktree/ refs/rewritten/: stopped at its limit`.
+  - Why: the listing takes 21 ms. But the park pass's run deadline (about 10 s) had already been spent by the verdict (including `ls-remote`, 3.6–4.8 s) and the identity proof (0.8–2.2 s), so every Git call in the move got a 1 ms floor.
+  - Fix: the claimed half of a park, meaning the identity proof, the re-checks, the reflog pins and the move, now runs under its own 30 s Git deadline and open-file budget.
+  - A pin that fails or overruns its own budget, or a listing with too many candidates, still refuses the move.
+  - Once one move overruns the pass deadline, the pass starts no further park (#2150).
+
+### Added
+
+- Span `checkout_park_move_budget`, documented in `cross-process-consumers.md` (#2150).
+
+### Build and release
+
+- No CI change in this release. The per-release CI-improvement rule is waived for the cleanup-focused work.
+- On the busiest repository at 02:22, there were 311 stale open sessions and 566 worktrees. At the start of this cleanup work there were 416 and 613.
+
 ## [0.8.209] - 2026-12-01
 
 ### Fixed
