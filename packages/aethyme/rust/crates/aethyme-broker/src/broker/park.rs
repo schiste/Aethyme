@@ -70,6 +70,13 @@ const PARK_REFUSAL_BACKOFF_MS: i64 = 2 * 3_600_000;
 const PARK_MEMO_MAX: usize = 16_384;
 /// The longest one checkout may take to judge and move.
 const PARK_CHECKOUT_BUDGET: Duration = Duration::from_secs(20);
+/// The budget of the claimed half of a park (the identity proof, the
+/// re-checks, the reflog pins and the move into the trash), given afresh
+/// after the verdict: the verdict, the remote listing and the pass's own
+/// share can leave nothing of the run's deadline, and Git calls under a
+/// spent deadline stop at once ("stopped at its limit"), so the pins refused
+/// the move on every checkout that passed its verdict.
+const PARK_MOVE_BUDGET: Duration = Duration::from_secs(30);
 /// The fingerprint of the note left for a parked session.
 pub(crate) const PARK_NOTE_FINGERPRINT: &str = "checkout-parked";
 
@@ -224,6 +231,7 @@ pub(crate) enum ParkCheck {
     AcceptExisting,
     BranchCleanup,
     IdentityProof,
+    MoveBudget,
 }
 
 #[cfg(test)]
@@ -255,6 +263,7 @@ enum ParkCheck {
     AcceptExisting,
     BranchCleanup,
     IdentityProof,
+    MoveBudget,
 }
 
 #[cfg(not(test))]
@@ -607,7 +616,30 @@ impl Broker {
     ) -> Result<(), ParkRefusal> {
         let _git_deadline = crate::git::limit_git_until(deadline);
         let plan = self.park_verdict(session, run, table, deadline, now_ms)?;
-        self.park_under_claim(session, &plan, run, deadline)
+        self.park_move(session, &plan, run, deadline)
+    }
+
+    /// The claimed half of a park, with its own Git and open-file budget
+    /// ([`PARK_MOVE_BUDGET`]) instead of what the run's deadline has left. A
+    /// call that still runs out of time (a Git child stopped at its limit)
+    /// still refuses the move: only the budget is fresh, no check is skipped.
+    pub(crate) fn park_move(
+        &mut self,
+        session: &Session,
+        plan: &ParkPlan,
+        run: &mut super::retire::RetireRun,
+        deadline: Instant,
+    ) -> Result<(), ParkRefusal> {
+        if neutered(ParkCheck::MoveBudget) {
+            return self.park_under_claim(session, plan, run, deadline);
+        }
+        let _span = crate::phase_telemetry::span("checkout_park_move_budget");
+        let move_deadline = Instant::now() + PARK_MOVE_BUDGET;
+        crate::git::without_git_deadline(|| {
+            crate::git::with_git_deadline(PARK_MOVE_BUDGET, || {
+                self.park_under_claim(session, plan, run, move_deadline)
+            })
+        })
     }
 
     /// Whether `session`'s checkout may be parked now, without changing
@@ -2295,6 +2327,50 @@ mod tests {
         assert_eq!(cause["ls_remote"]["count"], 1, "{cause}");
         assert!(cause["ls_remote"]["sample"].as_str().is_some());
         assert!(broker.parked_checkout(session.id).is_none());
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// A park whose run deadline is spent when the claimed half starts still
+    /// moves the checkout: the pins and the move get their own budget. With
+    /// that budget skipped (the old behaviour) the pins stop at their limit
+    /// and the move is refused, which is what an incomplete pin must do.
+    #[test]
+    fn a_spent_run_deadline_does_not_refuse_the_pins() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (session, worktree) = stale_pushed(&mut broker, "spent deadline");
+        let session = broker.store_ref().session(session.id).unwrap();
+        let _lane = super::super::retire::RetirementLaneScope::enter();
+        let far = Instant::now() + Duration::from_secs(600);
+        let mut run = broker
+            .begin_checkout_retirement_run(far)
+            .unwrap()
+            .expect("open paths resolve");
+        let mut table = None;
+        let plan = broker
+            .park_verdict(
+                &session,
+                &mut run,
+                &mut table,
+                far,
+                crate::clock::epoch_ms(),
+            )
+            .expect("parkable");
+        let spent = Instant::now();
+        let _expired = crate::git::limit_git_until(spent);
+
+        // The old behaviour: the move runs under the spent deadline.
+        neuter_for_test(&[ParkCheck::MoveBudget]);
+        let refused = broker.park_move(&session, &plan, &mut run, spent);
+        neuter_for_test(&[]);
+        assert!(refused.is_err(), "{refused:?}");
+        assert!(worktree.exists());
+        assert!(broker.parked_checkout(session.id).is_none());
+
+        broker
+            .park_move(&session, &plan, &mut run, spent)
+            .expect("the claimed half has its own budget");
+        assert!(!worktree.exists());
+        assert!(broker.parked_checkout(session.id).is_some());
         crate::session_holder::set_process_use_snapshot_for_tests(None);
     }
 }
