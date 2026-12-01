@@ -374,8 +374,8 @@ description: Use after repo-onboarding or Explore when moving from orientation i
   resolutions instead. Check the complete proposed diff and active-session and
   lease blockers before applying its exact digest; do not force past them.
 - Keep matching `.claude/skills` and `.codex/skills` files byte-identical when
-  editing a mirrored skill; run `cargo test -p aethyme-testkit --test it
-  skill_surface_parity::claude_and_codex_skill_trees_stay_byte_identical -- --exact`.
+  editing a mirrored skill; compare the files locally and run the skill parity
+  test in GitHub build CI.
 - Before adding broker-owned persistent sidecars, verify each generated path
   matches `runtime_paths.rs` and the standard runtime `.gitignore` prefix. Add
   a regression from the path producer to the runtime-path classifier; keep
@@ -384,6 +384,10 @@ description: Use after repo-onboarding or Explore when moving from orientation i
   checks locally, and run Rust compilation and the full test suite in GitHub build
   CI. Do not start a local compiler to work around an old broker gate; verify the
   exact GitHub commit and report pending remote build results honestly.
+- Choose focused GitHub Cargo checks by compilation target as well as test name.
+  A name filter selects cases at runtime; for a unit test, add `--lib` to avoid
+  launching unrelated integration-test binaries. `--lib` still compiles the full
+  unit-test target. Retain the remaining coverage as pending qualification.
   A resource-stopped compile provides no test result.
 - If CI cancels older runs on push, retain useful in-progress workspace test
   results before pushing a formatting or diagnostic follow-up. Commit the
