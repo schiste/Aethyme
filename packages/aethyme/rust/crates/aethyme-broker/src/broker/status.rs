@@ -195,6 +195,24 @@ impl Broker {
                 commands: vec![crate::preparation::prepare_command(session_id)],
             });
         }
+        if let Some(parked) = self.parked_checkout(session_id) {
+            crate::phase_telemetry::add("status_checkout_parked_advice", std::time::Duration::ZERO);
+            advice.push(StatusAdvice {
+                id: "checkout_parked",
+                severity: StatusAdviceSeverity::Notice,
+                reason: "checkout_parked",
+                summary: format!(
+                    "session {session_id}'s checkout was parked: its work is on the remote branch {} \
+                     at {}; a command that writes in it recreates it, and `finish` closes the \
+                     session without it",
+                    parked.branch, parked.head
+                ),
+                session_id: Some(session_id),
+                queue_entry_id: None,
+                evidence: Vec::new(),
+                commands: vec![self.parked_restore_command(session_id)],
+            });
+        }
         advice.extend(stalled_submit_advice(
             &crate::submit_progress::in_flight_for_sessions(
                 &self.main_root,
@@ -2697,6 +2715,8 @@ impl Broker {
         let live_sessions = self.store.live_sessions()?;
         let mut missing_worktrees = Vec::new();
         let mut missing_worktrees_cut = false;
+        // A parked session's checkout is absent on purpose.
+        let parked = self.parked_checkouts();
         for session in &live_sessions {
             if std::time::Instant::now() >= deadline {
                 missing_worktrees_cut = true;
@@ -2705,7 +2725,8 @@ impl Broker {
             if matches!(
                 session.status,
                 SessionStatus::Active | SessionStatus::Idle | SessionStatus::Stale
-            ) && !Path::new(&session.worktree_path).exists()
+            ) && !parked.contains_key(&session.id)
+                && !Path::new(&session.worktree_path).exists()
             {
                 missing_worktrees.push(session.id);
             }

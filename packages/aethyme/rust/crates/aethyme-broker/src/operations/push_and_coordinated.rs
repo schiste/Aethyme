@@ -459,6 +459,19 @@ fn settle_timed_out_push(
     }
 }
 
+/// The rescue ref an operation wrote when it is a session rescue push: a
+/// push the broker proved confined to `refs/aethyme/rescue/<its session id>`
+/// (recomputed from the record, never trusted from a declared scope). Only
+/// that session's rescue writes the ref, so an ambiguous rescue leaves only
+/// that ref in doubt.
+fn own_rescue_ref(operation: &CoordinatedOperation) -> Option<String> {
+    if operation.provider != OperationProvider::Git {
+        return None;
+    }
+    let command: Vec<String> = serde_json::from_str(&operation.command_json).ok()?;
+    git_scopes::recorded_rescue_ref(command.get(1..)?, &operation.scope, operation.session_id)
+}
+
 /// The branch an unknown-outcome operation wrote when that branch is its own
 /// session's branch: the lane a session push or session commit holds.
 /// `None` for every other scope, which keeps blocking as before.
@@ -500,6 +513,22 @@ fn request_names_branch(
                 || matches!(arg.as_str(), "--all" | "--mirror" | "--prune" | "--tags")
         }),
     }
+}
+
+/// Whether `request` may write `rescue_ref`: it names it, or addresses refs
+/// wholesale, which also covers a glob refspec (`refs/*`,
+/// `refs/aethyme/*:refs/aethyme/*`) and the matching refspec `:`.
+fn request_may_touch_rescue_ref(
+    provider: OperationProvider,
+    args: &[String],
+    gh_named: &[String],
+    rescue_ref: &str,
+) -> bool {
+    request_names_branch(provider, args, gh_named, rescue_ref)
+        || (provider == OperationProvider::Git
+            && args
+                .iter()
+                .any(|arg| arg.contains('*') || arg.trim_start_matches('+') == ":"))
 }
 
 /// Settle an unknown push of a session's own branch from the remote, without
@@ -608,8 +637,14 @@ fn try_reconcile_session_push_inner(
     {
         return Ok(false);
     }
-    let Some(scope) = own_session_branch_scope(broker, operation) else {
-        return Ok(false);
+    // The destination the push wrote: its session's own branch, or its
+    // session's own rescue ref.
+    let branch_ref = match own_session_branch_scope(broker, operation) {
+        Some(scope) => scope.trim_start_matches("git-ref/").to_string(),
+        None => match own_rescue_ref(operation) {
+            Some(rescue_ref) => rescue_ref,
+            None => return Ok(false),
+        },
     };
     let mut details = operation
         .details_json
@@ -623,7 +658,6 @@ fn try_reconcile_session_push_inner(
     else {
         return Ok(false);
     };
-    let branch_ref = scope.trim_start_matches("git-ref/");
     let [destination] = plan.destinations.as_slice() else {
         return Ok(false);
     };
@@ -2641,6 +2675,58 @@ impl Broker {
         Ok(report)
     }
 
+    /// Settle the session's own `outcome_unknown` rescue pushes from
+    /// `ls-remote` of their exact ref, before the close path asks whether an
+    /// operation of the session is unresolved. Without it a dead session's
+    /// ambiguous rescue would keep it open forever: other sessions skip the
+    /// row and nothing else retries it. Returns how many rows settled. The
+    /// read is the one admission performs; a remote that does not answer
+    /// leaves the row unknown.
+    pub(crate) fn settle_own_rescue_rows(
+        &mut self,
+        session_id: i64,
+        deadline: Option<std::time::Instant>,
+    ) -> usize {
+        let Ok(target) = self.repo_handle().resolve_remote_target("origin", None) else {
+            return 0;
+        };
+        let Ok(rows) = self
+            .store_ref()
+            .unresolved_coordinated_operations(&target.coordination_key)
+        else {
+            return 0;
+        };
+        let rows = rows
+            .into_iter()
+            .filter(|operation| {
+                operation.session_id == session_id
+                    && operation.status == OperationStatus::OutcomeUnknown
+                    && own_rescue_ref(operation).is_some()
+            })
+            .collect::<Vec<_>>();
+        if rows.is_empty() {
+            return 0;
+        }
+        let _span = crate::phase_telemetry::span("session_rescue_settle");
+        let mut settled = 0;
+        for operation in rows {
+            let left = deadline
+                .map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()));
+            if left.is_some_and(|left| left < Duration::from_secs(1)) {
+                break;
+            }
+            let budget = left.map_or(Duration::from_secs(15), |left| {
+                left.min(Duration::from_secs(15))
+            });
+            let admission = AdmissionDeadline::start_with_budget(Some(budget));
+            if try_reconcile_session_push(self, &operation, admission).unwrap_or(false) {
+                settled += 1;
+                crate::phase_telemetry::add("session_rescue_row_settled", Duration::ZERO);
+            }
+        }
+        settled
+    }
+
     pub fn run_coordinated_operation(
         &mut self,
         request: CoordinatedCommand,
@@ -3619,6 +3705,24 @@ impl Broker {
                 ),
             });
         }
+        if request
+            .scope
+            .as_deref()
+            .is_some_and(|scope| scope.starts_with(git_scopes::SESSION_RESCUE_SCOPE_PREFIX))
+        {
+            return Err(BrokerOpError::InvalidCoordinatedOperation {
+                reason: format!(
+                    "scope prefix {:?} is reserved for rescue pushes the broker proves are confined to their session's rescue ref",
+                    git_scopes::SESSION_RESCUE_SCOPE_PREFIX
+                ),
+            });
+        }
+        // A push proven by its command line to write only this session's
+        // rescue ref is recorded under the reserved scope derived here.
+        let rescue_ref = (request.provider == OperationProvider::Git
+            && effect == OperationEffect::Write)
+            .then(|| git_scopes::rescue_push_ref(&request.args, request.session_id))
+            .flatten();
         let main_root = self.main_root().to_path_buf();
         let session_hooks_hold_lock = request.provider == OperationProvider::Git
             && effect != OperationEffect::Read
@@ -3754,6 +3858,11 @@ impl Broker {
                     session_commit_ref
                         .as_deref()
                         .map(git_scopes::session_commit_record_scope)
+                })
+                .or_else(|| {
+                    rescue_ref
+                        .as_deref()
+                        .map(git_scopes::session_rescue_record_scope)
                 })
                 .or_else(|| resource_scope.clone())
                 .unwrap_or_else(|| "repository".into())
@@ -4419,6 +4528,29 @@ impl Broker {
                     recorded_scope.as_deref(),
                     resource_scope.as_deref(),
                 ) {
+                    continue;
+                }
+                // A session's rescue ref is written only by that session's
+                // rescue push, so an ambiguous rescue leaves only that ref in
+                // doubt: it blocks that session's writes and any write naming
+                // the ref, never another session's.
+                if operation.session_id != request.session_id
+                    && matches!(
+                        operation.status,
+                        OperationStatus::Running | OperationStatus::OutcomeUnknown
+                    )
+                    && let Some(rescue_ref) = own_rescue_ref(&operation)
+                    && !request_may_touch_rescue_ref(
+                        request.provider,
+                        &request.args,
+                        &gh_named,
+                        &rescue_ref,
+                    )
+                {
+                    crate::phase_telemetry::add(
+                        "unknown_session_rescue_write_not_blocking",
+                        Duration::ZERO,
+                    );
                     continue;
                 }
                 // A session's own branch is written only by that session's

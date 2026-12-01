@@ -768,6 +768,26 @@ pub(crate) fn long_proof_grant(session_id: i64) -> LongProofGrant {
     LongProofGrant(LONG_PROOF_GRANT.with(|cell| cell.replace(Some(session_id))))
 }
 
+/// How long a `starting`/`running` receipt must have been quiet before a
+/// keep decision may ignore it: at least 24 h (the idle strip's artifact max
+/// age), and never less than the guarded-exec timeout.
+fn stale_receipt_quiet_ms(artifact_max_age_ms: Option<i64>) -> i64 {
+    const DAY_MS: i64 = 24 * 3_600_000;
+    let timeout_ms =
+        i64::try_from(crate::inline_exec_supervisor::DEFAULT_GUARDED_EXEC_TIMEOUT.as_millis())
+            .unwrap_or(i64::MAX);
+    DAY_MS.max(artifact_max_age_ms.unwrap_or(0)).max(timeout_ms)
+}
+
+/// Whether a session's quiet receipts may be left out of its keep decision
+/// at all: not when a recorded session pid is alive. That pid is usually NULL
+/// for agent-held sessions, so this is a narrow extra guard, not the proof;
+/// the quiet period and each lane's artifact-use and process-use checks are
+/// (see [`Broker::session_operations_unresolved_ignoring_dead_receipts`]).
+fn stale_receipt_keep_ignorable(session_pid: Option<i64>) -> bool {
+    !session_pid.is_some_and(crate::broker::session_pid_alive)
+}
+
 #[cfg(test)]
 thread_local! {
     /// Test seam: the base per-session budget, for one session id or (with
@@ -1895,6 +1915,43 @@ impl Broker {
         self.session_operations_unresolved_excluding_orphans(session_id, Some(stale_before_ms))
     }
 
+    /// The keep decision of the lanes that judge a session whose holder is
+    /// already proven gone or stale (checkout parking and retirement, and
+    /// the session-close lanes): as
+    /// [`Self::session_operations_unresolved_since_boot`], except that a
+    /// guarded command's receipt left `starting` or `running` and not
+    /// written for [`stale_receipt_quiet_ms`] (at least 24 h) is not counted.
+    /// Receipts are not heartbeated and record no process, so nothing here
+    /// proves the command dead. The guards are the long quiet period (well
+    /// past any guarded-exec timeout), a recorded session pid still alive
+    /// (usually NULL for agent-held sessions, so not relied on), and, in
+    /// each lane, the checkout's artifact-use producer lock and its
+    /// process-use or open-file checks, which keep a command that is in fact
+    /// running. `outcome_unknown` receipts and coordinated operations count
+    /// as before, and no row is rewritten.
+    pub(crate) fn session_operations_unresolved_ignoring_dead_receipts(
+        &self,
+        session_id: i64,
+    ) -> Result<bool, crate::BrokerError> {
+        if !self.session_operations_unresolved_since_boot(session_id)? {
+            return Ok(false);
+        }
+        let _span = crate::phase_telemetry::span("session_stale_receipts");
+        if !stale_receipt_keep_ignorable(self.store_ref().session(session_id)?.pid) {
+            return Ok(true);
+        }
+        let quiet_ms = stale_receipt_quiet_ms(super::strip_idle::artifact_max_age_ms(
+            self.storage_context().host_state_dir.as_deref(),
+        ));
+        let stale_before = crate::clock::epoch_ms().saturating_sub(quiet_ms);
+        let unresolved =
+            self.session_operations_unresolved_excluding_orphans(session_id, Some(stale_before))?;
+        if !unresolved {
+            crate::phase_telemetry::add("receipt_stale_keep_skipped", std::time::Duration::ZERO);
+        }
+        Ok(unresolved)
+    }
+
     /// After a close, record once per operation that the session's keep
     /// ignored a `running` write whose owner is proven gone. The operation's
     /// status and outcome are not touched: only this fact is written.
@@ -1976,6 +2033,12 @@ impl Broker {
             SessionCloseLane::Abandonment,
         )?;
         if outcome == AbandonedSessionCloseOutcome::Closed {
+            if process_table.rescued_close() {
+                crate::phase_telemetry::add(
+                    "session_closed_after_rescue",
+                    std::time::Duration::ZERO,
+                );
+            }
             if process_table.early_safe_close() {
                 crate::phase_telemetry::add(
                     "session_abandonment_safe_closed",
@@ -2287,11 +2350,16 @@ impl Broker {
         // HEAD must be the session branch itself, and that branch must still
         // be its diff base: a detached HEAD or another branch at the base
         // can hide commits on the session branch.
-        let Ok(checkout) = crate::git::GitRepo::discover(worktree) else {
+        // A parked session has no checkout: the branch ref, which its
+        // parked record says is where its checkout was, is all there is.
+        let parked = self.parked_head(session).is_some();
+        let Ok(checkout) =
+            crate::git::GitRepo::discover(if parked { self.main_root() } else { worktree })
+        else {
             return Some(AbandonmentKeepReason::NoWorkSessionCommits);
         };
         let branch_ref = format!("refs/heads/{}", session.branch);
-        if checkout.symbolic_ref("HEAD").as_deref() != Some(branch_ref.as_str()) {
+        if !parked && checkout.symbolic_ref("HEAD").as_deref() != Some(branch_ref.as_str()) {
             return Some(AbandonmentKeepReason::NoWorkSessionCommits);
         }
         match (
@@ -2304,12 +2372,16 @@ impl Broker {
         let Ok(policy) = crate::auto_cleanup::AutoCleanupPolicy::load(self.main_root()) else {
             return Some(AbandonmentKeepReason::NoWorkWorktreeDirty);
         };
-        match crate::auto_cleanup::uncommitted_reason(
-            worktree,
-            Some(session.branch.as_str()),
-            self.main_root(),
-            &policy,
-        ) {
+        match if parked {
+            Ok(None)
+        } else {
+            crate::auto_cleanup::uncommitted_reason(
+                worktree,
+                Some(session.branch.as_str()),
+                self.main_root(),
+                &policy,
+            )
+        } {
             Ok(None) => {}
             Ok(Some(_)) | Err(_) => return Some(AbandonmentKeepReason::NoWorkWorktreeDirty),
         }
@@ -2754,14 +2826,23 @@ impl Broker {
             return Err(exhausted());
         }
         let worktree = std::path::Path::new(&session.worktree_path);
+        // A parked session has no checkout: its recorded head, which the
+        // kept branch still holds, stands in for the checkout's HEAD.
+        let parked_head = self.parked_head(session);
         let (checkout, head) = {
             let _span = crate::phase_telemetry::span("landed_proof_checkout_read");
-            let checkout = crate::git::GitRepo::discover(worktree)
-                .map_err(|_| unknown(LandedSessionDecline::WorktreeUnavailable))?;
-            let head = checkout
-                .head_commit()
-                .map_err(|_| unknown(LandedSessionDecline::WorktreeUnavailable))?;
-            (checkout, head)
+            if let Some(head) = parked_head.clone() {
+                let checkout = crate::git::GitRepo::discover(self.main_root())
+                    .map_err(|_| unknown(LandedSessionDecline::WorktreeUnavailable))?;
+                (checkout, head)
+            } else {
+                let checkout = crate::git::GitRepo::discover(worktree)
+                    .map_err(|_| unknown(LandedSessionDecline::WorktreeUnavailable))?;
+                let head = checkout
+                    .head_commit()
+                    .map_err(|_| unknown(LandedSessionDecline::WorktreeUnavailable))?;
+                (checkout, head)
+            }
         };
         let Some((upstream_ref, upstream)) = self.repo_handle().upstream_default() else {
             return Err(LandedSessionDecline::NoLandingEvidence);
@@ -2914,7 +2995,11 @@ impl Broker {
         if out_of_budget() {
             return Err(exhausted());
         }
-        let clean = if clean_rechecked_under_claims && !policy.ignored_directory_sweep {
+        let clean = if parked_head.is_some() {
+            // Nothing uncommitted can exist: the park proved it and kept
+            // nothing but regenerable output.
+            Ok(None)
+        } else if clean_rechecked_under_claims && !policy.ignored_directory_sweep {
             crate::phase_telemetry::add(
                 "landed_reproof_clean_step_skipped",
                 std::time::Duration::ZERO,
@@ -3043,7 +3128,8 @@ impl Broker {
             return Some(reason);
         }
         let worktree = std::path::Path::new(&session.worktree_path);
-        match current_checkout_head(worktree) {
+        let parked_head = self.parked_head(session);
+        match current_checkout_head(worktree).or_else(|| parked_head.clone()) {
             Some(head) if head == proof.head => {}
             Some(_) => return Some(LandedSessionDecline::MovedBeforeClose),
             None => return Some(LandedSessionDecline::WorktreeUnavailable),
@@ -3062,12 +3148,16 @@ impl Broker {
         let Ok(policy) = crate::auto_cleanup::AutoCleanupPolicy::load(self.main_root()) else {
             return Some(LandedSessionDecline::PolicyUnavailable);
         };
-        match crate::auto_cleanup::uncommitted_reason(
-            worktree,
-            Some(session.branch.as_str()),
-            self.main_root(),
-            &policy,
-        ) {
+        match if parked_head.is_some() {
+            Ok(None)
+        } else {
+            crate::auto_cleanup::uncommitted_reason(
+                worktree,
+                Some(session.branch.as_str()),
+                self.main_root(),
+                &policy,
+            )
+        } {
             Ok(None) => None,
             Ok(Some(reason)) => {
                 // The reproof may have skipped this listing, so this is
@@ -3189,7 +3279,7 @@ impl Broker {
             _ => {}
         }
         if matches!(
-            self.session_operations_unresolved_since_boot(candidate.id),
+            self.session_operations_unresolved_ignoring_dead_receipts(candidate.id),
             Ok(true)
         ) {
             return Some((
@@ -3337,7 +3427,7 @@ impl Broker {
                 Some(_) => {}
                 None => *unreadable = true,
             }
-            match self.session_operations_unresolved_since_boot(session_id) {
+            match self.session_operations_unresolved_ignoring_dead_receipts(session_id) {
                 Ok(true) => {
                     return Some((
                         AbandonmentKeepReason::OperationUnresolved,
@@ -3653,7 +3743,7 @@ impl Broker {
         }
         let unresolved_operations = {
             let _span = crate::phase_telemetry::span("session_close_operations");
-            self.session_operations_unresolved_since_boot(session_id)
+            self.session_operations_unresolved_ignoring_dead_receipts(session_id)
         };
         match unresolved_operations {
             Ok(true) => {
@@ -3989,6 +4079,17 @@ impl Broker {
                 AbandonmentKeepReason::SessionPidAlive,
                 AbandonedSessionCloseOutcome::ActiveProcess,
             ));
+        }
+        // A rescue push of this session left ambiguous would keep it open as
+        // an unresolved operation, and nothing else retries it: settle it
+        // from the remote first. Only a session with an unresolved operation
+        // pays for the remote read.
+        if lane == SessionCloseLane::Abandonment
+            && self
+                .session_operations_unresolved_since_boot(session_id)
+                .unwrap_or(false)
+        {
+            self.settle_own_rescue_rows(session_id, deadline);
         }
         // An adopted session keeps the full window: its diff base is the
         // adopted HEAD, which can carry work done before the adoption.
@@ -4849,39 +4950,45 @@ impl Broker {
                 }
             }
             let worktree = std::path::Path::new(&current.worktree_path);
-            match std::fs::symlink_metadata(worktree) {
-                Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
-                _ => {
-                    return Ok(keep_with(
-                        process_table,
-                        AbandonmentKeepReason::CheckoutNotDirectory,
-                        AbandonedSessionCloseOutcome::OperationEvidenceUnavailable,
-                    ));
+            // A parked session has no checkout and so no artifact-use
+            // lock or producers there: its branch ref is the safety.
+            let parked_absent = std::fs::symlink_metadata(worktree)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                && self.parked_head(&current).is_some();
+            if !parked_absent {
+                match std::fs::symlink_metadata(worktree) {
+                    Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+                    _ => {
+                        return Ok(keep_with(
+                            process_table,
+                            AbandonmentKeepReason::CheckoutNotDirectory,
+                            AbandonedSessionCloseOutcome::OperationEvidenceUnavailable,
+                        ));
+                    }
                 }
-            }
-            // A `running` marker whose producer is proved gone (PID and
-            // start token absent or reused, process group absent, checked
-            // twice) leaks when a guarded command or gate is killed. It does
-            // not keep an abandoned session: measured on one busy repository,
-            // 165 keeps in 38 gc passes were all such markers. Markers
-            // without that proof, and a held lock, still keep it.
-            let reclaimer = {
-                let _span = crate::phase_telemetry::span("session_close_artifact_use");
-                crate::file_lock::artifact_use::try_artifact_use_reclaimer_past_exited_producers(
-                    self.main_root(),
-                    worktree,
-                )
-            };
-            if let Ok((_, passed)) = &reclaimer {
-                for _ in 0..*passed {
-                    crate::phase_telemetry::add(
-                        "session_close_artifact_use_stale_recovered",
-                        std::time::Duration::ZERO,
-                    );
+                // A `running` marker whose producer is proved gone (PID and
+                // start token absent or reused, process group absent, checked
+                // twice) leaks when a guarded command or gate is killed. It does
+                // not keep an abandoned session: measured on one busy repository,
+                // 165 keeps in 38 gc passes were all such markers. Markers
+                // without that proof, and a held lock, still keep it.
+                let reclaimer = {
+                    let _span = crate::phase_telemetry::span("session_close_artifact_use");
+                    crate::file_lock::artifact_use::try_artifact_use_reclaimer_past_exited_producers(
+                        self.main_root(),
+                        worktree,
+                    )
+                };
+                if let Ok((_, passed)) = &reclaimer {
+                    for _ in 0..*passed {
+                        crate::phase_telemetry::add(
+                            "session_close_artifact_use_stale_recovered",
+                            std::time::Duration::ZERO,
+                        );
+                    }
                 }
-            }
-            let reclaimer = reclaimer.map(|(attempt, _)| attempt);
-            match reclaimer {
+                let reclaimer = reclaimer.map(|(attempt, _)| attempt);
+                match reclaimer {
                 Ok(crate::file_lock::artifact_use::ArtifactUseReclaimTry::Acquired(reclaimer)) => {
                     _artifact_use_reclaimer = Some(reclaimer);
                 }
@@ -4932,6 +5039,7 @@ impl Broker {
                         AbandonedSessionCloseOutcome::OperationEvidenceUnavailable,
                     ));
                 }
+            }
             }
             if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
                 return Ok(keep_with(
@@ -5389,7 +5497,7 @@ impl Broker {
             let (head_now, activity_now) = {
                 let _span = crate::phase_telemetry::span("landed_close_head_and_activity");
                 (
-                    current_checkout_head(worktree),
+                    current_checkout_head(worktree).or_else(|| self.parked_head(&current)),
                     self.look_at_activity(&current, &close_look)
                         .ok()
                         .map(Option::unwrap_or_default),
@@ -5455,12 +5563,16 @@ impl Broker {
             let last_look = {
                 let _span = crate::phase_telemetry::span("landed_close_last_look");
                 let _git_deadline = session_deadline.map(crate::git::limit_git_until);
-                crate::auto_cleanup::uncommitted_reason(
-                    worktree,
-                    Some(current.branch.as_str()),
-                    self.main_root(),
-                    &policy,
-                )
+                if self.parked_head(&current).is_some() {
+                    Ok(None)
+                } else {
+                    crate::auto_cleanup::uncommitted_reason(
+                        worktree,
+                        Some(current.branch.as_str()),
+                        self.main_root(),
+                        &policy,
+                    )
+                }
             };
             let changed = match last_look {
                 Ok(None) => None,
@@ -5519,6 +5631,36 @@ impl Broker {
         } else {
             None
         };
+        // Committed work no remote holds, on a session idle past the rescue
+        // age, is pushed to a rescue ref and read back before the close. A
+        // rescue that does not complete keeps the session and backs off; a
+        // session that is not a rescue case closes as it always did.
+        let mut rescued_ref = None;
+        if lane == SessionCloseLane::Abandonment
+            && stale_class == Some(crate::stale_session_policy::StaleWorkClass::Unpushed)
+            && !process_table.early_safe_close()
+        {
+            let rescue_ms = crate::stale_session_policy::StaleSessionPolicy::load(self.main_root())
+                .map(|policy| policy.rescue_ms)
+                .unwrap_or(0);
+            match self.rescue_before_close(&current, idle_ms, rescue_ms, process_table, deadline) {
+                crate::session_rescue::RescueDecision::NotApplicable => {}
+                crate::session_rescue::RescueDecision::Rescued(rescued) => {
+                    process_table.note_rescued_close();
+                    rescued_ref = Some(rescued);
+                }
+                crate::session_rescue::RescueDecision::Keep { revisit_at_ms } => {
+                    if let Some(at_ms) = revisit_at_ms {
+                        process_table.note_not_due_before(at_ms);
+                    }
+                    return Ok(keep_with(
+                        process_table,
+                        AbandonmentKeepReason::WorkClassNotDue,
+                        AbandonedSessionCloseOutcome::NotDue,
+                    ));
+                }
+            }
+        }
         let pid_alive = current.pid.map(crate::broker::session_pid_alive);
         let holder_evidence = if live_task_holder.is_some() {
             "lease_expired"
@@ -5592,6 +5734,15 @@ impl Broker {
                 } else if let Some(class) = stale_class {
                     let payload =
                         crate::session_auto_close::with_work_class(&payload, class.code());
+                    let payload = match rescued_ref.as_ref() {
+                        Some(rescued) => crate::session_auto_close::with_rescue_ref(
+                            &payload,
+                            &rescued.remote,
+                            &rescued.reference,
+                            &rescued.commit,
+                        ),
+                        None => payload,
+                    };
                     if process_table.early_safe_close() {
                         crate::session_auto_close::with_early_close(&payload)
                     } else {
@@ -10590,6 +10741,107 @@ mod generic_guarded_exec_tests {
         let pid = i64::from(child.id());
         child.wait().unwrap();
         pid
+    }
+
+    /// A guarded command's receipt in `phase`, last written `age_ms` ago.
+    #[cfg(unix)]
+    fn receipt_in(broker: &mut Broker, session_id: i64, phase: &str, age_ms: i64) {
+        let receipt = broker
+            .store()
+            .begin_guarded_exec_receipt(session_id)
+            .unwrap();
+        broker
+            .store()
+            .connection()
+            .execute(
+                "UPDATE guarded_exec_receipts SET phase = ?1, updated_at_ms = ?2, \
+                 created_at_ms = min(created_at_ms, ?2) \
+                 WHERE receipt_id = ?3",
+                rusqlite::params![phase, crate::clock::epoch_ms() - age_ms, receipt],
+            )
+            .unwrap();
+    }
+
+    /// A receipt left `running` and quiet past the stale grace by a command
+    /// that died no longer keeps its session (the keep decision only: the
+    /// row is untouched). A recent receipt, an `outcome_unknown` one and a
+    /// session whose recorded pid is alive still keep it.
+    #[cfg(unix)]
+    #[test]
+    fn a_quiet_receipt_of_a_dead_command_stops_keeping_the_session() {
+        let (_repository, _storage, mut broker) = fixture();
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+        let day = 48 * 3_600_000;
+        let quiet = broker.start_worktree("quiet receipt", None).unwrap();
+        receipt_in(&mut broker, quiet.id, "running", day);
+        let starting = broker
+            .start_worktree("quiet starting receipt", None)
+            .unwrap();
+        receipt_in(&mut broker, starting.id, "starting", day);
+        let recent = broker.start_worktree("recent receipt", None).unwrap();
+        receipt_in(&mut broker, recent.id, "running", 23 * 3_600_000);
+        let unknown = broker.start_worktree("unknown receipt", None).unwrap();
+        receipt_in(&mut broker, unknown.id, "outcome_unknown", day);
+        let alive = broker.start_worktree("live session pid", None).unwrap();
+        receipt_in(&mut broker, alive.id, "running", day);
+        broker
+            .store()
+            .connection()
+            .execute(
+                "UPDATE sessions SET pid = ?1 WHERE id = ?2",
+                rusqlite::params![i64::from(std::process::id()), alive.id],
+            )
+            .unwrap();
+        for session in [&quiet, &starting, &recent, &unknown, &alive] {
+            assert!(
+                broker
+                    .session_operations_unresolved_since_boot(session.id)
+                    .unwrap(),
+                "{}",
+                session.id
+            );
+        }
+        assert!(
+            !broker
+                .session_operations_unresolved_ignoring_dead_receipts(quiet.id)
+                .unwrap()
+        );
+        assert!(
+            !broker
+                .session_operations_unresolved_ignoring_dead_receipts(starting.id)
+                .unwrap()
+        );
+        for session in [&recent, &unknown, &alive] {
+            assert!(
+                broker
+                    .session_operations_unresolved_ignoring_dead_receipts(session.id)
+                    .unwrap(),
+                "{}",
+                session.id
+            );
+        }
+        assert_eq!(
+            recorder
+                .totals()
+                .1
+                .get("receipt_stale_keep_skipped")
+                .copied(),
+            Some(2)
+        );
+        let phase: String = broker
+            .store()
+            .connection()
+            .query_row(
+                "SELECT phase FROM guarded_exec_receipts WHERE session_id = ?1",
+                [quiet.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(phase, "running");
+        // The close lanes judge it the same way.
+        assert!(broker.running_work_keep(quiet.id, None, false).is_none());
+        assert!(broker.running_work_keep(recent.id, None, false).is_some());
     }
 
     /// A coordinated write still `running` whose owner process is proven

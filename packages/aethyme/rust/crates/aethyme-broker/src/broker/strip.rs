@@ -1432,6 +1432,24 @@ impl Broker {
         worktree: &Path,
         check_holder: bool,
     ) -> Option<&'static str> {
+        self.reused_path_keep_proven(session, worktree, check_holder, false)
+    }
+
+    /// [`Self::reused_path_keep`], where `identity_proven` says the caller
+    /// proved under its own claim that the folder is the session's checkout
+    /// (a registered worktree on the session branch at the judged commit).
+    /// That answers only a creation time the guard cannot decide: an open
+    /// session has no recorded close to compare with, and a filesystem may
+    /// report no creation time. A creation time that is known and later
+    /// than the reference, another open or superseding row, a live holder
+    /// and a start's reservation still keep the folder.
+    pub(crate) fn reused_path_keep_proven(
+        &self,
+        session: &Session,
+        worktree: &Path,
+        check_holder: bool,
+        identity_proven: bool,
+    ) -> Option<&'static str> {
         let _span = crate::phase_telemetry::span("checkout_reused_path_check");
         match self
             .store_ref()
@@ -1458,6 +1476,10 @@ impl Broker {
             }
         }
         let Some(closed_at) = session.closed_at.or(session.cleanup_completed_at) else {
+            if identity_proven {
+                return crate::start_reservation::path_is_reserved(self.main_root(), worktree)
+                    .then_some("start_reserved");
+            }
             return Some("creation_time_unknown");
         };
         // Every row at the path is closed or cleaned (an open one kept the
@@ -1477,6 +1499,7 @@ impl Broker {
         match checkout_created_ms(worktree) {
             Some(created) if created > reference => return Some("created_after_close"),
             Some(_) => {}
+            None if identity_proven => {}
             None => return Some("creation_time_unknown"),
         }
         // The one definition of a start's reservation, shared with start and

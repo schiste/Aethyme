@@ -42,6 +42,14 @@ pub(crate) const NOTICE_KEY: &str = "stale_closing_notice_hours";
 /// `[cleanup]` key: `false` keeps every session the abandonment and no-work
 /// windows would close.
 pub(crate) const AUTO_CLOSE_KEY: &str = "stale_session_auto_close";
+/// `[cleanup]` key: whole days a session with committed, unpushed work must
+/// have been idle before its head is pushed to a rescue ref and the session
+/// closed (`0` disables the rescue).
+pub(crate) const RESCUE_KEY: &str = "rescue_unpushed_after_days";
+/// Default for [`RESCUE_KEY`].
+pub(crate) const DEFAULT_RESCUE_DAYS: i64 = 3;
+/// Longest [`RESCUE_KEY`] accepts: ten years of days is no policy, a year is.
+const MAX_RESCUE_DAYS: i64 = 365;
 
 // Safety comes from saving the work, not from waiting: landed, merged and
 // no-commit sessions close after 4 h idle, pushed-unmerged after a day
@@ -153,6 +161,8 @@ pub(crate) struct StaleSessionPolicy {
     pub notice_ms: i64,
     /// `stale_session_auto_close`.
     pub auto_close: bool,
+    /// `rescue_unpushed_after_days`, in milliseconds; `0` is off.
+    pub rescue_ms: i64,
 }
 
 impl Default for StaleSessionPolicy {
@@ -163,6 +173,7 @@ impl Default for StaleSessionPolicy {
             unpushed_ms: DEFAULT_UNPUSHED_HOURS * HOUR_MS,
             notice_ms: DEFAULT_NOTICE_HOURS * HOUR_MS,
             auto_close: true,
+            rescue_ms: DEFAULT_RESCUE_DAYS * 24 * HOUR_MS,
         }
     }
 }
@@ -171,7 +182,7 @@ impl Default for StaleSessionPolicy {
 pub(crate) fn is_policy_key(key: &str) -> bool {
     matches!(
         key,
-        LANDED_KEY | PUSHED_KEY | UNPUSHED_KEY | NOTICE_KEY | AUTO_CLOSE_KEY
+        LANDED_KEY | PUSHED_KEY | UNPUSHED_KEY | NOTICE_KEY | AUTO_CLOSE_KEY | RESCUE_KEY
     )
 }
 
@@ -183,7 +194,20 @@ pub(crate) fn validate_key(key: &str, value: &toml::Value) -> Result<(), String>
             .map(|_| ())
             .ok_or_else(|| format!("[cleanup] {key} must be true or false"));
     }
+    if key == RESCUE_KEY {
+        return parse_rescue_days(value).map(|_| ());
+    }
     parse_hours(key, value).map(|_| ())
+}
+
+/// The days [`RESCUE_KEY`] names: a whole number from 0 (off) to a year.
+pub(crate) fn parse_rescue_days(value: &toml::Value) -> Result<i64, String> {
+    match value.as_integer() {
+        Some(days) if (0..=MAX_RESCUE_DAYS).contains(&days) => Ok(days),
+        _ => Err(format!(
+            "[cleanup] {RESCUE_KEY} must be a whole number of days from 0 (off) to {MAX_RESCUE_DAYS}"
+        )),
+    }
 }
 
 /// The hours one key names, validated: a whole number of hours, at least one
@@ -250,6 +274,10 @@ impl StaleSessionPolicy {
             validate_key(key, value)?;
             if key == AUTO_CLOSE_KEY {
                 policy.auto_close = value.as_bool().unwrap_or(true);
+                continue;
+            }
+            if key == RESCUE_KEY {
+                policy.rescue_ms = parse_rescue_days(value)?.saturating_mul(24 * HOUR_MS);
                 continue;
             }
             let ms = parse_hours(key, value)?.saturating_mul(HOUR_MS);
@@ -1019,6 +1047,7 @@ mod tests {
             unpushed_ms: 168 * HOUR_MS,
             notice_ms: 24 * HOUR_MS,
             auto_close: true,
+            rescue_ms: 0,
         }
     }
 
