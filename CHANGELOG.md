@@ -4,6 +4,25 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.211] - 2026-12-01
+
+### Changed
+
+- **The park pass judges the pushed proof from one remote listing.** On the busiest repository, 0.8.210 parked its first checkout. Two candidates were refused as `not_examined` with the cause `git ls-remote timed out after 0.3 s (limit 0.0 s, outer command deadline)`, because each candidate ran its own `ls-remote` under the pass's leftover deadline.
+  - A pass now makes one `git ls-remote --heads origin` with its own 20 s budget, before examining candidates, and judges every candidate from that map.
+  - A failed listing refuses every candidate as `not_examined` (cause `ls_remote_batch`). Nothing falls back to per-candidate calls.
+  - Under the lifecycle claim, inside the move's own budget, a single-ref check on the push endpoint still requires the branch to be exactly the judged HEAD before the move. A moved branch is refused as `changed`.
+  - The abandonment safety check's own containment call is unchanged (#2152).
+
+### Added
+
+- Span `checkout_park_remote_batch` and counters `checkout_park_remote_batch_ok` and `checkout_park_remote_batch_failed`, documented in `cross-process-consumers.md` (#2152).
+
+### Build and release
+
+- No CI change in this release. The per-release CI-improvement rule is waived for the cleanup-focused work.
+- 0.8.210 on the busiest repository: checkout parking parked its first checkout (1 of 20 examined; the rest were held for unpushed work, running operations or a diverged head). At 03:50 there were 280 stale open sessions and 531 worktrees, against 416 and 613 at the start of this cleanup work.
+
 ## [0.8.210] - 2026-12-01
 
 ### Fixed
