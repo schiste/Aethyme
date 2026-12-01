@@ -46,7 +46,7 @@ exit: 0
   aethyme broker advanced gates pre-push <remote-name> [<remote-url>] [--no-cache] [--json]
       Opt-in adapter for a repository-owned Git pre-push hook. Reads Git's
       ref-update protocol from stdin, requires one clean current-HEAD tip,
-      then runs every gate with the same cache and host-resource lifecycle.
+      then runs automatic gates with the same cache and host-resource lifecycle.
       Deletion-only pushes need no content gates. Wire this adapter manually
       when a repository wants full pre-push gates in addition to the managed
       publication guard.

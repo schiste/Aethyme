@@ -78,6 +78,8 @@ pub struct Gate {
     pub name: String,
     pub command: String,
     pub content_gate_v1: bool,
+    /// Run only when explicitly requested or when all gates are run.
+    pub explicit_only: bool,
     pub cost: i64,
     pub triggers: Vec<String>,
     pub cache: bool,
@@ -104,6 +106,8 @@ pub struct Gate {
 #[serde(deny_unknown_fields)]
 pub struct GateScopeDefinition {
     pub name: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub explicit_only: bool,
     pub cost: i64,
     pub triggers: Vec<String>,
     pub cache: bool,
@@ -187,6 +191,10 @@ pub enum GateScopeError {
     Config(#[from] GateConfigError),
     #[error(transparent)]
     Git(#[from] crate::GitError),
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 /// A broker-owned, repository-scoped artifact cache used by one gate.
@@ -357,6 +365,17 @@ pub fn parse_gates(text: &str) -> Result<Vec<Gate>, GateConfigError> {
                 "gate {name:?}: content gate requires timeout_seconds"
             )));
         }
+        let explicit_only = match entry.get("explicit_only") {
+            None => false,
+            Some(value) => value.as_bool().ok_or_else(|| {
+                GateConfigError::Parse(format!("gate {name:?}: explicit_only must be a boolean"))
+            })?,
+        };
+        if content_gate_v1 && explicit_only {
+            return Err(GateConfigError::Parse(format!(
+                "gate {name:?}: content gate cannot be explicit-only"
+            )));
+        }
         let triggers: Vec<String> = entry
             .get("triggers")
             .and_then(|v| v.as_array())
@@ -478,6 +497,7 @@ pub fn parse_gates(text: &str) -> Result<Vec<Gate>, GateConfigError> {
             name,
             command,
             content_gate_v1,
+            explicit_only,
             cost,
             triggers,
             cache,
@@ -529,6 +549,7 @@ pub fn gate_scope_manifest_with_graph(
         .iter()
         .map(|gate| GateScopeDefinition {
             name: gate.name.clone(),
+            explicit_only: gate.explicit_only,
             cost: gate.cost,
             triggers: gate.triggers.clone(),
             cache: gate.cache,
@@ -742,6 +763,9 @@ fn gate_name<S: serde::Serializer>(gate: &&Gate, s: S) -> Result<S::Ok, S::Error
 pub fn select_gates<'g>(gates: &'g [Gate], changed: &[String]) -> Vec<Selection<'g>> {
     let mut selections = Vec::new();
     for gate in gates {
+        if gate.explicit_only {
+            continue;
+        }
         if gate.matcher.is_none() {
             selections.push(Selection {
                 gate,
@@ -7409,6 +7433,7 @@ mod tests {
             name: "cargo".into(),
             command: "cargo test".into(),
             content_gate_v1: false,
+            explicit_only: false,
             cost: 1,
             triggers: Vec::new(),
             cache: false,
@@ -7989,6 +8014,7 @@ mod tests {
             name: name.to_string(),
             command: command.to_string(),
             content_gate_v1: false,
+            explicit_only: false,
             cost: 1,
             triggers: Vec::new(),
             cache,
@@ -11601,6 +11627,40 @@ end = 55999
                 .unwrap()
                 .count(),
             1
+        );
+    }
+
+    #[test]
+    fn explicit_only_gates_are_available_but_never_automatically_selected() {
+        let gates = parse_gates(
+            r#"
+            [[gate]]
+            name = "light"
+            command = "true"
+            triggers = ["**"]
+            [[gate]]
+            name = "build"
+            command = "true"
+            explicit_only = true
+        "#,
+        )
+        .unwrap();
+        let selected = select_gates(&gates, &["src/main.rs".into()]);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].gate.name, "light");
+        let manifest = gate_scope_manifest(&gates);
+        assert!(
+            manifest
+                .gates
+                .iter()
+                .find(|gate| gate.name == "build")
+                .unwrap()
+                .explicit_only
+        );
+        verify_gate_scope_manifest(&manifest).unwrap();
+        assert!(
+            parse_gates("[[gate]]\nname = 'bad'\ncommand = 'true'\nexplicit_only = 'yes'\n")
+                .is_err()
         );
     }
 

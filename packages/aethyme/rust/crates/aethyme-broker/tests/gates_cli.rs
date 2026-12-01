@@ -966,6 +966,36 @@ fn pre_push_adapter_proves_the_clean_outgoing_head_and_refuses_drift() {
 }
 
 #[test]
+fn pre_push_skips_explicit_only_gates_but_all_runs_them() {
+    let tmp = fixture();
+    std::fs::write(
+        tmp.path().join(".aethyme/gates.toml"),
+        "[[gate]]\nname='light'\ncommand='true'\n[[gate]]\nname='build'\ncommand='exit 23'\nexplicit_only=true\n",
+    ).unwrap();
+    git(tmp.path(), &["add", ".aethyme/gates.toml"]);
+    git(tmp.path(), &["commit", "-qm", "configure gate tiers"]);
+    let head = git_output(tmp.path(), &["rev-parse", "HEAD"]);
+    let update = format!(
+        "refs/heads/main {head} refs/heads/main {}\n",
+        "0".repeat(40)
+    );
+    let output = stdout(run_with_stdin(
+        tmp.path(),
+        &["advanced", "gates", "pre-push", "origin", "--json"],
+        &update,
+    ));
+    let report: serde_json::Value = serde_json::from_str(&output).unwrap();
+    let outcomes = report["gate_outcomes"].as_array().unwrap();
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0]["gate"], "light");
+    let all = run(tmp.path(), &["advanced", "gates", "run", "--all"]);
+    assert!(
+        !all.status.success(),
+        "full gate run must include failing build gate"
+    );
+}
+
+#[test]
 fn pre_push_failure_names_the_gate_and_prints_its_bounded_output() {
     let tmp = fixture();
     std::fs::write(

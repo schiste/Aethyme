@@ -10,7 +10,8 @@ name: Cross-Process Contract Check
 # check didn't exist; now it does.
 #
 # The checker is native since python-retirement Phase 6 (2026-08-01):
-# `aethyme broker check-contract`, built from this checkout. It had to
+# `aethyme-contract-check`, built from this checkout. It shares the broker
+# checker without compiling the full CLI. The checker had to
 # be ported BEFORE `src/` was deleted, or the migration's biggest
 # deletion would have landed with its own guard switched off.
 
@@ -105,8 +106,7 @@ jobs:
           printf 'PR comparison base: %s\n' "$CONTRACT_BASE"
           cargo run --locked --quiet \
             --manifest-path packages/aethyme/rust/Cargo.toml \
-            -p aethyme-cli --bin aethyme -- \
-            broker check-contract \
+            -p aethyme-contract-check -- \
             --base "$CONTRACT_BASE" \
             --pr-body /tmp/pr-body.md \
             --commit-messages
