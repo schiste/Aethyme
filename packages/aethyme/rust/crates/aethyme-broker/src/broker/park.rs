@@ -77,6 +77,20 @@ const PARK_CHECKOUT_BUDGET: Duration = Duration::from_secs(20);
 /// spent deadline stop at once ("stopped at its limit"), so the pins refused
 /// the move on every checkout that passed its verdict.
 const PARK_MOVE_BUDGET: Duration = Duration::from_secs(30);
+/// The bound of the one `ls-remote --heads` a pass makes before it examines
+/// any candidate, apart from the pass's deadline (which the verdicts of the
+/// pass spend).
+const PARK_REMOTE_BATCH_BUDGET: Duration = Duration::from_secs(20);
+
+/// The remote's branches, as the pass's one listing read them.
+pub(crate) enum RemoteHeads {
+    /// Branch name to the commit the remote holds.
+    Listed(BTreeMap<String, String>),
+    /// The listing failed or timed out: every candidate that reaches its
+    /// pushed proof is `not_examined` (cause `ls_remote_batch`), never asked
+    /// one by one.
+    Failed,
+}
 /// The fingerprint of the note left for a parked session.
 pub(crate) const PARK_NOTE_FINGERPRINT: &str = "checkout-parked";
 
@@ -232,6 +246,7 @@ pub(crate) enum ParkCheck {
     BranchCleanup,
     IdentityProof,
     MoveBudget,
+    ClaimRemoteRecheck,
 }
 
 #[cfg(test)]
@@ -264,6 +279,7 @@ enum ParkCheck {
     BranchCleanup,
     IdentityProof,
     MoveBudget,
+    ClaimRemoteRecheck,
 }
 
 #[cfg(not(test))]
@@ -503,6 +519,21 @@ impl Broker {
         let mut newly_refused: BTreeMap<i64, (i64, i64)> = BTreeMap::new();
         let mut cleared: Vec<i64> = Vec::new();
         let mut table: Option<Option<crate::session_holder::ProcessTable>> = None;
+        let any_to_examine = candidates.iter().any(|session| {
+            !refused_before
+                .get(&session.id)
+                .is_some_and(|(activity, at)| {
+                    *activity == session.last_activity_at
+                        && now_ms.saturating_sub(*at) < PARK_REFUSAL_BACKOFF_MS
+                })
+        });
+        // One listing for the pass, before any candidate is examined; none
+        // when every candidate is skipped by its backoff.
+        let remote = if any_to_examine {
+            self.park_remote_listing()
+        } else {
+            RemoteHeads::Failed
+        };
         for session in &candidates {
             if refused_before
                 .get(&session.id)
@@ -526,7 +557,7 @@ impl Broker {
             crate::phase_telemetry::add("checkout_park_examined", Duration::ZERO);
             let checkout_deadline = deadline.min(Instant::now() + PARK_CHECKOUT_BUDGET);
             NOT_EXAMINED_CAUSE.with(|cause| cause.borrow_mut().take());
-            match self.park_checkout(session, run, &mut table, checkout_deadline, now_ms) {
+            match self.park_checkout(session, run, &mut table, &remote, checkout_deadline, now_ms) {
                 Ok(()) => {
                     report.parked += 1;
                     cleared.push(session.id);
@@ -611,11 +642,12 @@ impl Broker {
         session: &Session,
         run: &mut super::retire::RetireRun,
         table: &mut Option<Option<crate::session_holder::ProcessTable>>,
+        remote: &RemoteHeads,
         deadline: Instant,
         now_ms: i64,
     ) -> Result<(), ParkRefusal> {
         let _git_deadline = crate::git::limit_git_until(deadline);
-        let plan = self.park_verdict(session, run, table, deadline, now_ms)?;
+        let plan = self.park_verdict(session, run, table, remote, deadline, now_ms)?;
         self.park_move(session, &plan, run, deadline)
     }
 
@@ -649,6 +681,7 @@ impl Broker {
         session: &Session,
         run: &mut super::retire::RetireRun,
         table: &mut Option<Option<crate::session_holder::ProcessTable>>,
+        remote: &RemoteHeads,
         deadline: Instant,
         now_ms: i64,
     ) -> Result<ParkPlan, ParkRefusal> {
@@ -731,7 +764,7 @@ impl Broker {
             .head_commit()
             .map_err(|error| not_examined("head_commit", &error))?;
         if !neutered(ParkCheck::Pushed) {
-            match self.pushed_proof(session, &head)? {
+            match self.pushed_proof(session, &head, remote)? {
                 PushedProof::Pushed => {}
                 PushedProof::Unpushed => return Err(ParkRefusal::HeadUnpushed),
                 PushedProof::Diverged => return Err(ParkRefusal::HeadDiverged),
@@ -757,21 +790,73 @@ impl Broker {
         Ok(ParkPlan { head, worktree })
     }
 
+    /// The pass's one remote listing: `ls-remote --heads origin`, bounded by
+    /// [`PARK_REMOTE_BATCH_BUDGET`] and not by the pass's deadline.
+    pub(crate) fn park_remote_listing(&self) -> RemoteHeads {
+        let _span = crate::phase_telemetry::span("checkout_park_remote_batch");
+        match self
+            .repo_handle()
+            .remote_branch_heads("origin", PARK_REMOTE_BATCH_BUDGET)
+        {
+            Some(heads) => {
+                crate::phase_telemetry::add("checkout_park_remote_batch_ok", Duration::ZERO);
+                RemoteHeads::Listed(heads)
+            }
+            None => {
+                crate::phase_telemetry::add("checkout_park_remote_batch_failed", Duration::ZERO);
+                RemoteHeads::Failed
+            }
+        }
+    }
+
+    /// Under the claim: the remote holds the session branch at the judged
+    /// commit right now (one single-ref `ls-remote`: the batch listing's
+    /// proof made fresh at the moment of the move).
+    fn remote_unchanged_since_listing(
+        &self,
+        session: &Session,
+        head: &str,
+    ) -> Result<(), ParkRefusal> {
+        if neutered(ParkCheck::ClaimRemoteRecheck) {
+            return Ok(());
+        }
+        let destination = format!("refs/heads/{}", session.branch);
+        let tip = {
+            let _span = crate::phase_telemetry::span("checkout_park_remote");
+            self.repo_handle()
+                .remote_ref_oids("origin", std::slice::from_ref(&destination))
+                .map_err(|error| not_examined("claim_ls_remote", &error))?
+                .remove(&destination)
+                .flatten()
+        };
+        if tip.as_deref() == Some(head) {
+            Ok(())
+        } else {
+            Err(ParkRefusal::Changed)
+        }
+    }
+
     /// The checkout's HEAD, the session branch and the branch as the remote
-    /// holds it now are one commit.
-    fn pushed_proof(&self, session: &Session, head: &str) -> Result<PushedProof, ParkRefusal> {
+    /// holds it (from the pass's listing) are one commit.
+    fn pushed_proof(
+        &self,
+        session: &Session,
+        head: &str,
+        remote: &RemoteHeads,
+    ) -> Result<PushedProof, ParkRefusal> {
         let repo = self.repo_handle();
         let branch_tip = repo.resolve_ref(&format!("refs/heads/{}", session.branch));
         if branch_tip.as_deref() != Some(head) {
             return Ok(PushedProof::Unpushed);
         }
-        let destination = format!("refs/heads/{}", session.branch);
-        let remote_tip = {
-            let _span = crate::phase_telemetry::span("checkout_park_remote");
-            repo.remote_ref_oids("origin", std::slice::from_ref(&destination))
-                .map_err(|error| not_examined("ls_remote", &error))?
-                .remove(&destination)
-                .flatten()
+        let remote_tip = match remote {
+            RemoteHeads::Listed(heads) => heads.get(&session.branch).cloned(),
+            RemoteHeads::Failed => {
+                return Err(not_examined(
+                    "ls_remote_batch",
+                    &"the pass's remote listing failed",
+                ));
+            }
         };
         Ok(match remote_tip {
             None => PushedProof::Unpushed,
@@ -886,6 +971,7 @@ impl Broker {
         if head_now.as_deref() != Some(plan.head.as_str()) {
             return Err(ParkRefusal::Changed);
         }
+        self.remote_unchanged_since_listing(session, &plan.head)?;
         self.unchanged_since_judgement(session, worktree)?;
         let record = ParkedCheckout {
             branch: session.branch.clone(),
@@ -1409,10 +1495,12 @@ mod tests {
             .unwrap()
             .expect("open paths resolve");
         let mut table = None;
+        let remote = broker.park_remote_listing();
         broker.park_verdict(
             &session,
             &mut run,
             &mut table,
+            &remote,
             far,
             crate::clock::epoch_ms(),
         )
@@ -2324,8 +2412,8 @@ mod tests {
         let cause = attached
             .get("checkout_park_not_examined_cause")
             .unwrap_or_else(|| panic!("no cause attached: {attached:?}"));
-        assert_eq!(cause["ls_remote"]["count"], 1, "{cause}");
-        assert!(cause["ls_remote"]["sample"].as_str().is_some());
+        assert_eq!(cause["ls_remote_batch"]["count"], 1, "{cause}");
+        assert!(cause["ls_remote_batch"]["sample"].as_str().is_some());
         assert!(broker.parked_checkout(session.id).is_none());
         crate::session_holder::set_process_use_snapshot_for_tests(None);
     }
@@ -2351,6 +2439,7 @@ mod tests {
                 &session,
                 &mut run,
                 &mut table,
+                &broker.park_remote_listing(),
                 far,
                 crate::clock::epoch_ms(),
             )
@@ -2369,6 +2458,160 @@ mod tests {
         broker
             .park_move(&session, &plan, &mut run, spent)
             .expect("the claimed half has its own budget");
+        assert!(!worktree.exists());
+        assert!(broker.parked_checkout(session.id).is_some());
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// One listing judges every candidate: two parkable sessions park from a
+    /// single `ls-remote --heads`.
+    #[test]
+    fn candidates_are_judged_from_one_listing() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (first, first_tree) = stale_pushed(&mut broker, "batch one");
+        let (second, second_tree) = stale_pushed(&mut broker, "batch two");
+        for id in [first.id, second.id] {
+            let session = broker.store_ref().session(id).unwrap();
+            make_stale(&mut broker, &session);
+        }
+        let before = crate::git::test_remote_queries();
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let installed = crate::phase_telemetry::install(recorder.clone());
+        let report = pass(&mut broker);
+        drop(installed);
+        assert_eq!(report.parked, 2, "{report:#?}");
+        assert_eq!(
+            crate::git::test_remote_queries() - before,
+            1,
+            "one branch listing for the whole pass"
+        );
+        assert!(!first_tree.exists() && !second_tree.exists());
+        let counters = recorder.totals().1;
+        assert_eq!(counters.get("checkout_park_remote_batch_ok"), Some(&1));
+        assert_eq!(counters.get("checkout_park_remote_batch_failed"), None);
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// A failed listing refuses every candidate that reaches its pushed
+    /// proof as `not_examined` (cause `ls_remote_batch`) and makes no
+    /// per-candidate remote call.
+    #[test]
+    fn a_failed_listing_refuses_every_candidate_without_per_candidate_calls() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (a, a_tree) = stale_pushed(&mut broker, "failed one");
+        let (b, b_tree) = stale_pushed(&mut broker, "failed two");
+        for id in [a.id, b.id] {
+            let session = broker.store_ref().session(id).unwrap();
+            make_stale(&mut broker, &session);
+        }
+        git(
+            broker.main_root(),
+            &["remote", "set-url", "origin", "/nonexistent/remote.git"],
+        );
+        let before = crate::git::test_remote_queries();
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let installed = crate::phase_telemetry::install(recorder.clone());
+        let report = pass(&mut broker);
+        drop(installed);
+        assert_eq!(report.parked, 0, "{report:#?}");
+        assert_eq!(report.refused.get("not_examined"), Some(&2), "{report:#?}");
+        assert_eq!(crate::git::test_remote_queries() - before, 1);
+        let counters = recorder.totals().1;
+        assert_eq!(counters.get("checkout_park_remote_batch_failed"), Some(&1));
+        assert!(a_tree.exists() && b_tree.exists());
+        let attached = recorder.attachments();
+        assert_eq!(
+            attached["checkout_park_not_examined_cause"]["ls_remote_batch"]["count"],
+            2
+        );
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// The batch listing is old by the time of the move. A judged session
+    /// whose remote branch then moves on: returns the session, its
+    /// checkout and a plan made from a listing taken before the move.
+    fn judged_then_remote_moved(
+        broker: &mut crate::Broker,
+        label: &str,
+    ) -> (
+        crate::Session,
+        PathBuf,
+        ParkPlan,
+        super::super::retire::RetireRun,
+    ) {
+        let (session, worktree) = stale_pushed(broker, label);
+        let session = broker.store_ref().session(session.id).unwrap();
+        let far = Instant::now() + Duration::from_secs(600);
+        let mut run = broker
+            .begin_checkout_retirement_run(far)
+            .unwrap()
+            .expect("open paths resolve");
+        let mut table = None;
+        let plan = broker
+            .park_verdict(
+                &session,
+                &mut run,
+                &mut table,
+                &broker.park_remote_listing(),
+                far,
+                crate::clock::epoch_ms(),
+            )
+            .expect("parkable from the listing");
+        let remote_dir = git(
+            broker.main_root(),
+            &["config", "--get", "remote.origin.url"],
+        )
+        .trim()
+        .to_string();
+        let moved = git(
+            &worktree,
+            &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "moved"],
+        )
+        .trim()
+        .to_string();
+        git(
+            Path::new(&remote_dir),
+            &["fetch", "-q", worktree.to_str().unwrap(), &moved],
+        );
+        git(
+            Path::new(&remote_dir),
+            &[
+                "update-ref",
+                &format!("refs/heads/{}", session.branch),
+                &moved,
+            ],
+        );
+        (session, worktree, plan, run)
+    }
+
+    /// The single-ref re-check under the claim catches a branch that moved
+    /// on the remote after the batch listing.
+    #[test]
+    fn the_claim_recheck_catches_a_branch_that_moved_after_the_listing() {
+        let (_owner, _storage, mut broker) = fixture();
+        let _lane = super::super::retire::RetirementLaneScope::enter();
+        let (session, worktree, plan, mut run) = judged_then_remote_moved(&mut broker, "moved");
+        let far = Instant::now() + Duration::from_secs(600);
+        let refused = broker.park_move(&session, &plan, &mut run, far);
+        assert_eq!(refused, Err(ParkRefusal::Changed));
+        assert!(worktree.exists());
+        assert!(broker.parked_checkout(session.id).is_none());
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// Without the re-check (the old batch-only proof) the same checkout
+    /// parks against a remote branch that no longer holds its commit.
+    #[test]
+    fn without_the_claim_recheck_a_moved_branch_would_park() {
+        let (_owner, _storage, mut broker) = fixture();
+        let _lane = super::super::retire::RetirementLaneScope::enter();
+        let (session, worktree, plan, mut run) =
+            judged_then_remote_moved(&mut broker, "moved neutered");
+        let far = Instant::now() + Duration::from_secs(600);
+        neuter_for_test(&[ParkCheck::ClaimRemoteRecheck]);
+        let outcome = broker.park_move(&session, &plan, &mut run, far);
+        neuter_for_test(&[]);
+        assert_eq!(outcome, Ok(()));
         assert!(!worktree.exists());
         assert!(broker.parked_checkout(session.id).is_some());
         crate::session_holder::set_process_use_snapshot_for_tests(None);
