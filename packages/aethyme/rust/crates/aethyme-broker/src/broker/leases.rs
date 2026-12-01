@@ -768,6 +768,26 @@ pub(crate) fn long_proof_grant(session_id: i64) -> LongProofGrant {
     LongProofGrant(LONG_PROOF_GRANT.with(|cell| cell.replace(Some(session_id))))
 }
 
+/// How long a `starting`/`running` receipt must have been quiet before a
+/// keep decision may ignore it: at least 24 h (the idle strip's artifact max
+/// age), and never less than the guarded-exec timeout.
+fn stale_receipt_quiet_ms(artifact_max_age_ms: Option<i64>) -> i64 {
+    const DAY_MS: i64 = 24 * 3_600_000;
+    let timeout_ms =
+        i64::try_from(crate::inline_exec_supervisor::DEFAULT_GUARDED_EXEC_TIMEOUT.as_millis())
+            .unwrap_or(i64::MAX);
+    DAY_MS.max(artifact_max_age_ms.unwrap_or(0)).max(timeout_ms)
+}
+
+/// Whether a session's quiet receipts may be left out of its keep decision
+/// at all: not when a recorded session pid is alive. That pid is usually NULL
+/// for agent-held sessions, so this is a narrow extra guard, not the proof;
+/// the quiet period and each lane's artifact-use and process-use checks are
+/// (see [`Broker::session_operations_unresolved_ignoring_dead_receipts`]).
+fn stale_receipt_keep_ignorable(session_pid: Option<i64>) -> bool {
+    !session_pid.is_some_and(crate::broker::session_pid_alive)
+}
+
 #[cfg(test)]
 thread_local! {
     /// Test seam: the base per-session budget, for one session id or (with
@@ -1893,6 +1913,43 @@ impl Broker {
         stale_before_ms: i64,
     ) -> Result<bool, crate::BrokerError> {
         self.session_operations_unresolved_excluding_orphans(session_id, Some(stale_before_ms))
+    }
+
+    /// The keep decision of the lanes that judge a session whose holder is
+    /// already proven gone or stale (checkout parking and retirement, and
+    /// the session-close lanes): as
+    /// [`Self::session_operations_unresolved_since_boot`], except that a
+    /// guarded command's receipt left `starting` or `running` and not
+    /// written for [`stale_receipt_quiet_ms`] (at least 24 h) is not counted.
+    /// Receipts are not heartbeated and record no process, so nothing here
+    /// proves the command dead. The guards are the long quiet period (well
+    /// past any guarded-exec timeout), a recorded session pid still alive
+    /// (usually NULL for agent-held sessions, so not relied on), and, in
+    /// each lane, the checkout's artifact-use producer lock and its
+    /// process-use or open-file checks, which keep a command that is in fact
+    /// running. `outcome_unknown` receipts and coordinated operations count
+    /// as before, and no row is rewritten.
+    pub(crate) fn session_operations_unresolved_ignoring_dead_receipts(
+        &self,
+        session_id: i64,
+    ) -> Result<bool, crate::BrokerError> {
+        if !self.session_operations_unresolved_since_boot(session_id)? {
+            return Ok(false);
+        }
+        let _span = crate::phase_telemetry::span("session_stale_receipts");
+        if !stale_receipt_keep_ignorable(self.store_ref().session(session_id)?.pid) {
+            return Ok(true);
+        }
+        let quiet_ms = stale_receipt_quiet_ms(super::strip_idle::artifact_max_age_ms(
+            self.storage_context().host_state_dir.as_deref(),
+        ));
+        let stale_before = crate::clock::epoch_ms().saturating_sub(quiet_ms);
+        let unresolved =
+            self.session_operations_unresolved_excluding_orphans(session_id, Some(stale_before))?;
+        if !unresolved {
+            crate::phase_telemetry::add("receipt_stale_keep_skipped", std::time::Duration::ZERO);
+        }
+        Ok(unresolved)
     }
 
     /// After a close, record once per operation that the session's keep
@@ -3222,7 +3279,7 @@ impl Broker {
             _ => {}
         }
         if matches!(
-            self.session_operations_unresolved_since_boot(candidate.id),
+            self.session_operations_unresolved_ignoring_dead_receipts(candidate.id),
             Ok(true)
         ) {
             return Some((
@@ -3370,7 +3427,7 @@ impl Broker {
                 Some(_) => {}
                 None => *unreadable = true,
             }
-            match self.session_operations_unresolved_since_boot(session_id) {
+            match self.session_operations_unresolved_ignoring_dead_receipts(session_id) {
                 Ok(true) => {
                     return Some((
                         AbandonmentKeepReason::OperationUnresolved,
@@ -3686,7 +3743,7 @@ impl Broker {
         }
         let unresolved_operations = {
             let _span = crate::phase_telemetry::span("session_close_operations");
-            self.session_operations_unresolved_since_boot(session_id)
+            self.session_operations_unresolved_ignoring_dead_receipts(session_id)
         };
         match unresolved_operations {
             Ok(true) => {
@@ -10684,6 +10741,107 @@ mod generic_guarded_exec_tests {
         let pid = i64::from(child.id());
         child.wait().unwrap();
         pid
+    }
+
+    /// A guarded command's receipt in `phase`, last written `age_ms` ago.
+    #[cfg(unix)]
+    fn receipt_in(broker: &mut Broker, session_id: i64, phase: &str, age_ms: i64) {
+        let receipt = broker
+            .store()
+            .begin_guarded_exec_receipt(session_id)
+            .unwrap();
+        broker
+            .store()
+            .connection()
+            .execute(
+                "UPDATE guarded_exec_receipts SET phase = ?1, updated_at_ms = ?2, \
+                 created_at_ms = min(created_at_ms, ?2) \
+                 WHERE receipt_id = ?3",
+                rusqlite::params![phase, crate::clock::epoch_ms() - age_ms, receipt],
+            )
+            .unwrap();
+    }
+
+    /// A receipt left `running` and quiet past the stale grace by a command
+    /// that died no longer keeps its session (the keep decision only: the
+    /// row is untouched). A recent receipt, an `outcome_unknown` one and a
+    /// session whose recorded pid is alive still keep it.
+    #[cfg(unix)]
+    #[test]
+    fn a_quiet_receipt_of_a_dead_command_stops_keeping_the_session() {
+        let (_repository, _storage, mut broker) = fixture();
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+        let day = 48 * 3_600_000;
+        let quiet = broker.start_worktree("quiet receipt", None).unwrap();
+        receipt_in(&mut broker, quiet.id, "running", day);
+        let starting = broker
+            .start_worktree("quiet starting receipt", None)
+            .unwrap();
+        receipt_in(&mut broker, starting.id, "starting", day);
+        let recent = broker.start_worktree("recent receipt", None).unwrap();
+        receipt_in(&mut broker, recent.id, "running", 23 * 3_600_000);
+        let unknown = broker.start_worktree("unknown receipt", None).unwrap();
+        receipt_in(&mut broker, unknown.id, "outcome_unknown", day);
+        let alive = broker.start_worktree("live session pid", None).unwrap();
+        receipt_in(&mut broker, alive.id, "running", day);
+        broker
+            .store()
+            .connection()
+            .execute(
+                "UPDATE sessions SET pid = ?1 WHERE id = ?2",
+                rusqlite::params![i64::from(std::process::id()), alive.id],
+            )
+            .unwrap();
+        for session in [&quiet, &starting, &recent, &unknown, &alive] {
+            assert!(
+                broker
+                    .session_operations_unresolved_since_boot(session.id)
+                    .unwrap(),
+                "{}",
+                session.id
+            );
+        }
+        assert!(
+            !broker
+                .session_operations_unresolved_ignoring_dead_receipts(quiet.id)
+                .unwrap()
+        );
+        assert!(
+            !broker
+                .session_operations_unresolved_ignoring_dead_receipts(starting.id)
+                .unwrap()
+        );
+        for session in [&recent, &unknown, &alive] {
+            assert!(
+                broker
+                    .session_operations_unresolved_ignoring_dead_receipts(session.id)
+                    .unwrap(),
+                "{}",
+                session.id
+            );
+        }
+        assert_eq!(
+            recorder
+                .totals()
+                .1
+                .get("receipt_stale_keep_skipped")
+                .copied(),
+            Some(2)
+        );
+        let phase: String = broker
+            .store()
+            .connection()
+            .query_row(
+                "SELECT phase FROM guarded_exec_receipts WHERE session_id = ?1",
+                [quiet.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(phase, "running");
+        // The close lanes judge it the same way.
+        assert!(broker.running_work_keep(quiet.id, None, false).is_none());
+        assert!(broker.running_work_keep(recent.id, None, false).is_some());
     }
 
     /// A coordinated write still `running` whose owner process is proven

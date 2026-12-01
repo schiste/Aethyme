@@ -2143,7 +2143,8 @@ mod lane_tests {
     }
 
     /// Running work the merged lane checks for every holder: a submission
-    /// in flight, an unresolved guarded command, a process working in the
+    /// in flight, an unresolved guarded command (a receipt written just now:
+    /// a live command, not one quiet for 24 h), a process working in the
     /// checkout (with a legacy holder binding, which has no task lease).
     #[test]
     fn the_merged_lane_keeps_sessions_with_running_work() {
@@ -2173,8 +2174,8 @@ mod lane_tests {
             .store()
             .connection()
             .execute(
-                "INSERT INTO guarded_exec_receipts (receipt_id, session_id, phase, command_outcome, ownership_audit, process_group_cleanup, created_at_ms, updated_at_ms) VALUES (?1, ?2, 'running', 'unknown', 'not_run', 'unknown', 1, 1)",
-                rusqlite::params!["0123456789abcdef0123456789abcdef", guarded.id],
+                "INSERT INTO guarded_exec_receipts (receipt_id, session_id, phase, command_outcome, ownership_audit, process_group_cleanup, created_at_ms, updated_at_ms) VALUES (?1, ?2, 'running', 'unknown', 'not_run', 'unknown', ?3, ?3)",
+                rusqlite::params!["0123456789abcdef0123456789abcdef", guarded.id, now_ms()],
             )
             .unwrap();
         quiet(&mut broker, &guarded, 3);
@@ -2679,6 +2680,46 @@ mod lane_tests {
         broker
             .try_close_abandoned_session(session.id, now_ms(), 72 * HOUR_MS, table, true, None)
             .unwrap()
+    }
+
+    /// A live guarded command holds the checkout's artifact-use lock: its
+    /// receipt, aged past the threshold and so ignored as an operation, does
+    /// not let the abandonment lane close the session.
+    #[cfg(unix)]
+    #[test]
+    fn a_live_guarded_command_with_an_aged_receipt_still_keeps_an_abandoned_session() {
+        use crate::broker::{AbandonedSessionCloseOutcome as Outcome, AbandonmentKeepReason};
+        use crate::file_lock::artifact_use as au;
+        let (_owner, _storage, mut broker) = fixture("");
+        let (session, tree) = session(&mut broker, "aged receipt, live command", false);
+        quiet_with_task_lease(&mut broker, &session, 80);
+        let receipt = broker
+            .store()
+            .begin_guarded_exec_receipt(session.id)
+            .unwrap();
+        broker
+            .store()
+            .connection()
+            .execute(
+                "UPDATE guarded_exec_receipts SET phase = 'running', updated_at_ms = ?1, \
+                 created_at_ms = ?1 WHERE receipt_id = ?2",
+                rusqlite::params![now_ms() - 72 * HOUR_MS, receipt],
+            )
+            .unwrap();
+        let root = broker.main_root().to_path_buf();
+        let au::ArtifactUseScopeAdmission::Admitted(_running) =
+            au::begin_artifact_use_scope(&root, &tree).unwrap()
+        else {
+            panic!("scope admitted");
+        };
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        let outcome = close_abandoned_directly(&mut broker, &session, &mut table);
+        assert_eq!(outcome, Outcome::OperationActive);
+        assert_eq!(
+            table.keep_reason(),
+            Some(AbandonmentKeepReason::ArtifactProducerActive)
+        );
+        assert!(is_open(&broker, session.id));
     }
 
     /// A `running` artifact-use marker left by a producer proved gone does

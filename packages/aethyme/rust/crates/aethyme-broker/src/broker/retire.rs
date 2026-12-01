@@ -2369,7 +2369,7 @@ impl Broker {
                 Ok(leases) if leases.is_empty()
             ),
             "operation_unresolved" => self
-                .session_operations_unresolved_since_boot(session_id)
+                .session_operations_unresolved_ignoring_dead_receipts(session_id)
                 .unwrap_or(true),
             // A dropped stash lifts the keep at once; the key (HEAD and
             // index) does not see it. An unreadable answer keeps it.
@@ -3361,7 +3361,7 @@ impl Broker {
             Some(_) => return Ok(Kept("gate_running")),
             None => return Ok(Kept("gates_unknown")),
         }
-        match self.session_operations_unresolved_since_boot(session_id) {
+        match self.session_operations_unresolved_ignoring_dead_receipts(session_id) {
             Ok(false) => {}
             Ok(true) => return Ok(Kept("operation_unresolved")),
             Err(_) => return Ok(Kept("operations_unknown")),
