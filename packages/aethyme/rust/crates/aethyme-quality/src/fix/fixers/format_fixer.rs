@@ -909,7 +909,7 @@ mod tests {
 
         assert_eq!(
             fs::canonicalize(&path_with_symlink_and_parent).unwrap(),
-            outside_file
+            fs::canonicalize(&outside_file).unwrap()
         );
         assert_eq!(fixer.fix(&path_with_symlink_and_parent, "input\n"), None);
         assert!(fake.format_calls().is_empty());
