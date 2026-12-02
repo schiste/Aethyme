@@ -887,12 +887,14 @@ fn set_train_revision(
 }
 
 fn conflict_change_ids(workspace: &Path) -> Result<Vec<String>, String> {
+    // Resolved conflicts can remain in ancestors; only the assembled `@`
+    // tree determines whether this train still needs conflict ejection.
     let output = jj_output(
         workspace,
         &[
             "log",
             "-r",
-            "conflict() & ancestors(@)",
+            "conflict() & @",
             "--no-graph",
             "-T",
             "change_id ++ \"\\n\"",

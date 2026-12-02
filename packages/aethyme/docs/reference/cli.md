@@ -516,9 +516,9 @@ lease planning, and durable finish handoffs, see the
 work progresses is as ordinary as submitting it. Every other broker command
 is spelled `aethyme broker advanced <verb>` (`aethyme broker advanced --help`
 lists them).
-Each public form resolves to the implementation that already existed, so
-behaviour, flags and `--json` output are unchanged; only the spelling moved.
-This reference uses the current spellings throughout.
+Public forms that replaced older spellings keep the existing implementation,
+flags and `--json` behavior. New public verbs use their documented command
+paths. This reference uses the current spellings throughout.
 
 Deprecated spellings were removed in **v0.8.8**. They exit with status 2 and
 print the replacement command. The migration table names old forms explicitly:

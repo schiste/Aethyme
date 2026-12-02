@@ -530,27 +530,47 @@ impl crate::Broker {
 
         let _conflict_span = crate::phase_telemetry::span("jj_conflict_attribution");
         let conflict_check_started = std::time::Instant::now();
-        let conflicted_revisions = crate::vcs::run_jj(
+        // A conflicted ancestor can remain in history after the working-copy
+        // revision was resolved. First inspect `@` itself; only attribute
+        // ancestor revisions while its current tree still has conflicts.
+        let current_conflicts = crate::vcs::run_jj(
             path,
             &[
                 "log",
                 "-r",
-                "conflict() & ancestors(@)",
+                "@",
                 "--no-graph",
                 "-T",
-                "change_id ++ \"\\n\"",
+                "json(conflicted_files().map(|file| file.path()))",
             ],
         )
         .map_err(sync_refused)?;
-        let mut conflict_ids = conflicted_revisions
-            .lines()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
+        let conflict_files = crate::vcs::parse_conflicted_file_paths_json(&current_conflicts)
+            .map_err(sync_refused)?;
+        let mut conflict_ids = if conflict_files.is_empty() {
+            Vec::new()
+        } else {
+            let conflicted_revisions = crate::vcs::run_jj(
+                path,
+                &[
+                    "log",
+                    "-r",
+                    "conflict() & ancestors(@)",
+                    "--no-graph",
+                    "-T",
+                    "change_id ++ \"\\n\"",
+                ],
+            )
+            .map_err(sync_refused)?;
+            conflicted_revisions
+                .lines()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
         conflict_ids.sort();
         conflict_ids.dedup();
-        let mut conflict_files = Vec::new();
         let mut conflicts_by_change = Vec::new();
         for conflict_id in &conflict_ids {
             let listed = crate::vcs::run_jj(
@@ -567,11 +587,23 @@ impl crate::Broker {
             .map_err(sync_refused)?;
             let files =
                 crate::vcs::parse_conflicted_file_paths_json(&listed).map_err(sync_refused)?;
-            conflict_files.extend(files.iter().cloned());
             conflicts_by_change.push((conflict_id.clone(), files));
         }
-        conflict_files.sort();
-        conflict_files.dedup();
+        conflicts_by_change = retain_current_tree_conflicts(conflicts_by_change, &conflict_files);
+        conflict_ids = conflicts_by_change
+            .iter()
+            .map(|(change_id, _)| change_id.clone())
+            .collect();
+        if !conflict_files.is_empty() && conflict_ids.is_empty() {
+            let current_change_id =
+                crate::vcs::run_jj(path, &["log", "-r", "@", "--no-graph", "-T", "change_id"])
+                    .map_err(sync_refused)?;
+            let current_change_id = current_change_id.trim().to_owned();
+            if !current_change_id.is_empty() {
+                conflict_ids.push(current_change_id.clone());
+                conflicts_by_change.push((current_change_id, conflict_files.clone()));
+            }
+        }
         let after = worktree.head_commit()?;
         self.store()
             .set_session_diff_base(session_id, &default_commit)?;
@@ -747,6 +779,19 @@ fn write_jj_action_required(
     })
 }
 
+fn retain_current_tree_conflicts(
+    conflicts_by_change: Vec<(String, Vec<String>)>,
+    current_files: &[String],
+) -> Vec<(String, Vec<String>)> {
+    conflicts_by_change
+        .into_iter()
+        .filter_map(|(change_id, mut files)| {
+            files.retain(|file| current_files.contains(file));
+            (!files.is_empty()).then_some((change_id, files))
+        })
+        .collect()
+}
+
 fn shell_quote(value: &str) -> String {
     if value
         .chars()
@@ -771,6 +816,32 @@ mod tests {
         assert_eq!(
             start_refresh_budget(std::time::Duration::from_secs(5)),
             std::time::Duration::from_secs(5)
+        );
+    }
+
+    #[test]
+    fn sync_conflict_attribution_ignores_resolved_ancestor_files() {
+        let conflicts = retain_current_tree_conflicts(
+            vec![
+                ("resolved-change".into(), vec!["src/old.rs".into()]),
+                (
+                    "active-change".into(),
+                    vec!["src/current.rs".into(), "src/old.rs".into()],
+                ),
+            ],
+            &["src/current.rs".into()],
+        );
+
+        assert_eq!(
+            conflicts,
+            vec![("active-change".into(), vec!["src/current.rs".into()])]
+        );
+        assert!(
+            retain_current_tree_conflicts(
+                vec![("resolved-change".into(), vec!["src/old.rs".into()])],
+                &[],
+            )
+            .is_empty()
         );
     }
 }
