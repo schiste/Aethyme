@@ -31,6 +31,10 @@ const MAX_ENTRIES: usize = 100_000;
 const MAX_DEPTH: usize = 64;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const MAX_DURATION: Duration = Duration::from_secs(3);
+/// The longest a caller that names its own deadline may be given. A caller
+/// without a deadline keeps `MAX_DURATION`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const MAX_EXPLICIT_DURATION: Duration = Duration::from_secs(15 * 60);
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const MAX_KEY_BYTES: usize = 4096;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -322,9 +326,11 @@ struct Budget {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 impl Budget {
     fn new(deadline: Option<Instant>) -> Self {
-        let ceiling = Instant::now() + MAX_DURATION;
+        let now = Instant::now();
         Self {
-            deadline: deadline.map_or(ceiling, |deadline| deadline.min(ceiling)),
+            deadline: deadline.map_or(now + MAX_DURATION, |deadline| {
+                deadline.min(now + MAX_EXPLICIT_DURATION)
+            }),
             entries: 0,
         }
     }
@@ -994,6 +1000,31 @@ fn list_entries(
     Ok(entries)
 }
 
+/// Finder and other OS metadata files that appear beside cache entries.
+/// They are never cache content: the inventory ignores them (a directory
+/// with such a name is still treated as an unexpected entry).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn is_os_metadata_file(entry: &Entry) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let name = entry.name.as_bytes();
+    (name == b".DS_Store" || name == b"Icon\r" || name.starts_with(b"._"))
+        && fs::file_type(&entry.stat) == libc::S_IFREG
+}
+
+/// `list_entries` without OS metadata files, for the levels of the cache
+/// hierarchy that must hold only directories (or template markers).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn list_cache_entries(
+    fd: libc::c_int,
+    path: &Path,
+    device: u64,
+    budget: &mut Budget,
+) -> Result<Vec<Entry>, CacheGcFsError> {
+    let mut entries = list_entries(fd, path, device, budget)?;
+    entries.retain(|entry| !is_os_metadata_file(entry));
+    Ok(entries)
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn open_child_directory(
     parent: libc::c_int,
@@ -1439,11 +1470,12 @@ fn list_builds(
 ) -> Result<(Vec<BuildEntry>, u64), CacheGcFsError> {
     let mut result = Vec::new();
     let mut total_bytes = 0_u64;
-    for repository in list_entries(builds_fd, builds_path, device, budget)? {
+    for repository in list_cache_entries(builds_fd, builds_path, device, budget)? {
         let repository_name = utf8_name(&repository, builds_path)?;
         let repository_fd = open_child_directory(builds_fd, &repository, builds_path, device)?;
         let repository_path = builds_path.join(&repository_name);
-        for component in list_entries(repository_fd.as_raw_fd(), &repository_path, device, budget)?
+        for component in
+            list_cache_entries(repository_fd.as_raw_fd(), &repository_path, device, budget)?
         {
             let component_name = utf8_name(&component, &repository_path)?;
             let component_fd = open_child_directory(
@@ -1453,7 +1485,9 @@ fn list_builds(
                 device,
             )?;
             let component_path = repository_path.join(&component_name);
-            for build in list_entries(component_fd.as_raw_fd(), &component_path, device, budget)? {
+            for build in
+                list_cache_entries(component_fd.as_raw_fd(), &component_path, device, budget)?
+            {
                 if is_staging(&build.name) {
                     continue;
                 }
@@ -1503,13 +1537,14 @@ fn count_templates(
     budget: &mut Budget,
 ) -> Result<std::collections::BTreeMap<String, usize>, CacheGcFsError> {
     let mut counts = std::collections::BTreeMap::new();
-    for repository in list_entries(templates_fd, templates_path, device, budget)? {
+    for repository in list_cache_entries(templates_fd, templates_path, device, budget)? {
         let repository_name = utf8_name(&repository, templates_path)?;
         let repository_fd =
             open_child_directory(templates_fd, &repository, templates_path, device)?;
         let repository_path = templates_path.join(&repository_name);
         let mut count = 0_usize;
-        for component in list_entries(repository_fd.as_raw_fd(), &repository_path, device, budget)?
+        for component in
+            list_cache_entries(repository_fd.as_raw_fd(), &repository_path, device, budget)?
         {
             let component_fd = open_child_directory(
                 repository_fd.as_raw_fd(),
@@ -1518,7 +1553,9 @@ fn count_templates(
                 device,
             )?;
             let component_path = repository_path.join(&component.name);
-            for marker in list_entries(component_fd.as_raw_fd(), &component_path, device, budget)? {
+            for marker in
+                list_cache_entries(component_fd.as_raw_fd(), &component_path, device, budget)?
+            {
                 let marker_path = component_path.join(&marker.name);
                 let after = fs::stat_at(
                     component_fd.as_raw_fd(),
@@ -1555,13 +1592,14 @@ fn list_templates(
     let mut entries = Vec::new();
     let mut counts = std::collections::BTreeMap::new();
     let mut total_marker_bytes = 0_usize;
-    for repository in list_entries(templates_fd, templates_path, device, budget)? {
+    for repository in list_cache_entries(templates_fd, templates_path, device, budget)? {
         let repository_name = utf8_name(&repository, templates_path)?;
         let repository_fd =
             open_child_directory(templates_fd, &repository, templates_path, device)?;
         let repository_path = templates_path.join(&repository_name);
         let mut count = 0_usize;
-        for component in list_entries(repository_fd.as_raw_fd(), &repository_path, device, budget)?
+        for component in
+            list_cache_entries(repository_fd.as_raw_fd(), &repository_path, device, budget)?
         {
             let component_name = utf8_name(&component, &repository_path)?;
             let component_fd = open_child_directory(
@@ -1573,7 +1611,9 @@ fn list_templates(
             let component_path = repository_path.join(&component_name);
             let component_stat = fs::fstat(component_fd.as_raw_fd(), &component_path)
                 .map_err(|error| io_error("entry_unreadable", &component_path, error))?;
-            for marker in list_entries(component_fd.as_raw_fd(), &component_path, device, budget)? {
+            for marker in
+                list_cache_entries(component_fd.as_raw_fd(), &component_path, device, budget)?
+            {
                 let marker_name = utf8_name(&marker, &component_path)?;
                 let marker_path = component_path.join(&marker_name);
                 if fs::file_type(&marker.stat) != libc::S_IFREG
