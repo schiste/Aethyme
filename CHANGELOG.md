@@ -4,6 +4,40 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.213] - 2026-12-02
+
+### Fixed
+
+- **The environment cache prune no longer stops at Finder metadata or a spent deadline.** On this Mac, `prune_cache` refused a build folder that held only a `.DS_Store`, and once past that, it ran out of time on a 3 s budget before evicting anything.
+  - `.DS_Store`, `._*` and `Icon\r` no longer count as content.
+  - The inventory has 120 s and each eviction 60 s (callers' deadlines are kept up to a 15 min ceiling; callers with none still get 3 s).
+  - A new hourly idle prune removes cached builds unused for more than 24 h. The hour is claimed with a lock and a renamed stamp, so concurrent processes do not repeat it.
+  - Each eviction runs the unattended pressure check, takes the host deleter slot and charges the deletion pacer (#2159).
+- **Leaked checkout lane lock files are reaped.** `checkout-retirement-lane-<id>.lock` and `checkout-trash-catchup-<id>.lock` were never removed. The busiest repository held 2,894 of them.
+  - An hourly pass removes up to 500 such files that are older than 24 h.
+  - A lane lock taker or prober now verifies after locking that the lock still names the path (device and inode), and retries up to 8 times. A concurrent reap therefore cannot split a lane between two holders (#2161).
+
+### Added
+
+- **The rerere cache is pruned.** On the busiest repository, `.git/rr-cache` held 1,311 entries (5.2 GB): rerere was disabled, with `rerere.autoupdate` left on, and nothing ever cleaned the cache.
+  - An hourly pass runs behind `[cleanup] prune_stale_git_litter`.
+  - Disabled rerere: it removes entries at least 24 h old, paced, at most 200 entries and 20 s per pass.
+  - Enabled rerere: it runs `git rerere gc`. A `config.worktree` enabling rerere counts as enabled.
+  - The pass is skipped while any worktree has a merge, rebase, cherry-pick, revert or sequencer in progress (#2160).
+- **Symbol-index files and release verification copies expire.**
+  - The storage ledger now looks inside `symbol-index/v<N>/` and expires each `.bin` after 24 h unmodified. The engine refreshes a file's mtime on a cache hit at most once an hour, so an index in use is kept.
+  - `release-verification/*` expires after 7 days (#2160).
+- Spans `env_cache_prune_*`, `env_cache_idle_prune_*` and `rerere_cache_*`.
+- Counters `env_cache_idle_prune_*`, `checkout_lane_lock_take_path_retry` and `checkout_lane_lock_take_retries_exhausted`.
+- All are documented in `cross-process-consumers.md` (#2159, #2160, #2161).
+
+### Build and release
+
+- **Release preparation renders `act-starter.json` with the other generated release files.** The first 0.8.213 preparation run stopped with `deploy changed paths outside the generated release files: .aethyme/generated/act-starter.json`: the deploy renders that file, but the packaging step's allow-list omitted it, so any change in its derived entrypoint list blocked a release. It is now listed, and the local release script accepts any subset of the listed files (#2162).
+- On the main Mac, removing by hand the same classes these fixes now clean, plus unrelated caches, took free space from 9.5 GiB to 44.8 GiB:
+  - rr-cache: 5.2 GB.
+  - Symbol-index files: about 1.4 GB.
+
 ## [0.8.212] - 2026-12-01
 
 ### Fixed
