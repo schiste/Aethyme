@@ -40,6 +40,17 @@
       "relevance": "primary"
     },
     {
+      "path": "packages/aethyme/rust/crates/aethyme-contract-check/src/main.rs",
+      "kind": "file",
+      "role": "cli",
+      "reason": "tracked Rust binary entrypoint in `packages/aethyme/rust`",
+      "confidence": "high",
+      "workspace_root": "packages/aethyme/rust",
+      "provenance": "derived from tracked workspace source",
+      "executable_name": "aethyme-contract-check",
+      "relevance": "product"
+    },
+    {
       "path": "packages/aethyme/rust/crates/aethyme-engine/src/bin/aethyme-engine-cli.rs",
       "kind": "file",
       "role": "cli",
@@ -48,17 +59,6 @@
       "workspace_root": "packages/aethyme/rust",
       "provenance": "derived from tracked workspace source",
       "executable_name": "aethyme-engine-cli",
-      "relevance": "product"
-    },
-    {
-      "path": "packages/aethyme/rust/crates/aethyme-graph-indexer/src/bin/aethyme-graph-index.rs",
-      "kind": "file",
-      "role": "cli",
-      "reason": "tracked Rust binary entrypoint in `packages/aethyme/rust`",
-      "confidence": "high",
-      "workspace_root": "packages/aethyme/rust",
-      "provenance": "derived from tracked workspace source",
-      "executable_name": "aethyme-graph-index",
       "relevance": "product"
     }
   ],
