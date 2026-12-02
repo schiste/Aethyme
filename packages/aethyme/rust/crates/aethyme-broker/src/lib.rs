@@ -235,6 +235,7 @@ pub mod renamed_targets;
 mod repo_watch;
 mod report;
 mod report_filing;
+mod rerere_cache;
 #[cfg(unix)]
 mod scheduled_service;
 mod watch_tick_budget;

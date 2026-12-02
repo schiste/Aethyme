@@ -3082,3 +3082,99 @@ fn foreign_entries_are_not_archives_and_damaged_archives_are() {
     assert!(foreign["bytes"].as_u64().unwrap() > 0, "{value}");
     assert_eq!(foreign["paths"].as_array().unwrap().len(), 4);
 }
+
+/// Backdate `path` by `age`.
+fn backdate(path: &Path, age: Duration) {
+    fs::File::open(path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - age)
+        .unwrap();
+}
+
+/// Measure `name` of the host cache or host state `root` and plan its eviction.
+fn plan_for(root: &Path, kind: RootKind, name: &str) -> Vec<evict::Candidate> {
+    let mut item = super::Item {
+        root: root.to_path_buf(),
+        root_kind: kind,
+        name: name.into(),
+        class: super::classify(kind, name),
+        device: 0,
+        bytes: 0,
+        measured: false,
+        entries: 0,
+        oldest_ms: 0,
+        newest_ms: 0,
+        measured_at_ms: 0,
+        children: Vec::new(),
+        foreign_bytes: 0,
+        walk: None,
+    };
+    assert!(super::measure_item(
+        &mut item,
+        Instant::now() + Duration::from_secs(30),
+        &mut || {}
+    ));
+    let ledger = super::Ledger {
+        items: vec![item],
+        ..super::Ledger::default()
+    };
+    evict::plan(
+        &ledger,
+        &super::Budgets::default(),
+        super::now_ms(),
+        &std::collections::BTreeSet::new(),
+    )
+}
+
+#[test]
+fn symbol_index_files_in_the_versioned_layout_expire_one_by_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path();
+    let old = cache.join("symbol-index/v1/00d03c7cee15af909d8c1034168e5894.bin");
+    let recent = cache.join("symbol-index/v1/02287256422632fa878c6dbcf0854408.bin");
+    file(&old, 64);
+    file(&recent, 64);
+    backdate(&old, Duration::from_secs(30 * 3600));
+    backdate(&recent, Duration::from_secs(3 * 3600));
+
+    let plan = plan_for(cache, RootKind::HostCache, "symbol-index");
+
+    let planned: Vec<&str> = plan.iter().map(|c| c.relative.as_str()).collect();
+    assert_eq!(
+        planned,
+        ["symbol-index/v1/00d03c7cee15af909d8c1034168e5894.bin"]
+    );
+    assert_eq!(plan[0].reason, evict::Reason::Expired);
+    assert!(evict::refuse(&plan[0], None, super::now_ms()).is_none());
+    // A file written since the measurement is refused at removal time.
+    backdate(&old, Duration::ZERO);
+    assert!(evict::refuse(&plan[0], None, super::now_ms()).is_some());
+}
+
+#[test]
+fn release_verification_directories_expire_after_seven_days() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let old = state.join("release-verification/v0.8.29-20261022/checkout/file");
+    let recent = state.join("release-verification/v0.8.211-20261128/checkout/file");
+    file(&old, 64);
+    file(&recent, 64);
+    for path in [
+        old.parent().unwrap().parent().unwrap().to_path_buf(),
+        old.parent().unwrap().to_path_buf(),
+        old.clone(),
+    ] {
+        backdate(&path, Duration::from_secs(40 * 24 * 3600));
+    }
+    backdate(&recent, Duration::from_secs(6 * 24 * 3600));
+    backdate(recent.parent().unwrap(), Duration::from_secs(6 * 24 * 3600));
+    backdate(
+        recent.parent().unwrap().parent().unwrap(),
+        Duration::from_secs(6 * 24 * 3600),
+    );
+
+    let plan = plan_for(state, RootKind::HostState, "release-verification");
+
+    let planned: Vec<&str> = plan.iter().map(|c| c.relative.as_str()).collect();
+    assert_eq!(planned, ["release-verification/v0.8.29-20261022"]);
+}

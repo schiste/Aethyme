@@ -146,7 +146,7 @@ fn unsafe_remote_name(name: &str) -> bool {
 
 /// Run Git in `root` within `budget`, in its own process group so a timeout
 /// also stops any remote helper. `input` is fed on standard input.
-fn run_git(
+pub(crate) fn run_git(
     root: &std::path::Path,
     args: &[&str],
     input: Option<&[u8]>,
