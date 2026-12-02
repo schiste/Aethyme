@@ -1740,3 +1740,9 @@ configured window, gate and rebase latency percentiles, compression, conflict
 hotspots, bisections and active-session starvation. See
 `docs/architecture/cross-process-consumers.md` for the event fields and JSON
 contract.
+
+The train and telemetry interfaces are additive contracts: session columns and
+`broker_events` arrive through additive SQLite migrations, and the PR lineage
+comment is versioned as `aethyme-audit:v1`. Repositories that require the
+legacy Git-only workspace path can set `[vcs].backend = "git"`; no host
+promotion or deployment behavior is inferred from the audit payload.
