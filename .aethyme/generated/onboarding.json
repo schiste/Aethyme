@@ -27,6 +27,7 @@
       "packages/aethyme/rust/crates/aethyme-broker/Cargo.toml",
       "packages/aethyme/rust/crates/aethyme-cli/Cargo.toml",
       "packages/aethyme/rust/crates/aethyme-config/Cargo.toml",
+      "packages/aethyme/rust/crates/aethyme-contract-check/Cargo.toml",
       "packages/aethyme/rust/crates/aethyme-contracts/Cargo.toml",
       "packages/aethyme/rust/crates/aethyme-engine/Cargo.toml",
       "packages/aethyme/rust/crates/aethyme-enhance/Cargo.toml",
@@ -54,6 +55,7 @@
         "packages/aethyme/rust/crates/aethyme-broker",
         "packages/aethyme/rust/crates/aethyme-cli",
         "packages/aethyme/rust/crates/aethyme-config",
+        "packages/aethyme/rust/crates/aethyme-contract-check",
         "packages/aethyme/rust/crates/aethyme-contracts",
         "packages/aethyme/rust/crates/aethyme-engine",
         "packages/aethyme/rust/crates/aethyme-enhance",
@@ -89,7 +91,7 @@
         },
         {
           "kind": "workspace_members",
-          "detail": "12 tracked member roots",
+          "detail": "13 tracked member roots",
           "confidence": "high"
         },
         {
@@ -103,10 +105,10 @@
       "ranking": {
         "root_manifest": false,
         "declares_workspace": true,
-        "member_count": 12,
+        "member_count": 13,
         "ci_mentions": 94,
-        "executable_entrypoints": 1,
-        "source_files": 1157
+        "executable_entrypoints": 2,
+        "source_files": 1161
       }
     },
     {
@@ -488,6 +490,7 @@
       "packages/aethyme/rust/crates/aethyme-broker",
       "packages/aethyme/rust/crates/aethyme-cli",
       "packages/aethyme/rust/crates/aethyme-config",
+      "packages/aethyme/rust/crates/aethyme-contract-check",
       "packages/aethyme/rust/crates/aethyme-contracts",
       "packages/aethyme/rust/crates/aethyme-engine",
       "packages/aethyme/rust/crates/aethyme-enhance",
@@ -523,7 +526,7 @@
       },
       {
         "kind": "workspace_members",
-        "detail": "12 tracked member roots",
+        "detail": "13 tracked member roots",
         "confidence": "high"
       },
       {
@@ -537,10 +540,10 @@
     "ranking": {
       "root_manifest": false,
       "declares_workspace": true,
-      "member_count": 12,
+      "member_count": 13,
       "ci_mentions": 94,
-      "executable_entrypoints": 1,
-      "source_files": 1157
+      "executable_entrypoints": 2,
+      "source_files": 1161
     }
   },
   "commands": [
@@ -631,6 +634,17 @@
       "relevance": "primary"
     },
     {
+      "path": "packages/aethyme/rust/crates/aethyme-contract-check/src/main.rs",
+      "kind": "file",
+      "role": "cli",
+      "reason": "tracked Rust binary entrypoint in `packages/aethyme/rust`",
+      "confidence": "high",
+      "workspace_root": "packages/aethyme/rust",
+      "provenance": "derived from tracked workspace source",
+      "executable_name": "aethyme-contract-check",
+      "relevance": "product"
+    },
+    {
       "path": "packages/aethyme/rust/crates/aethyme-engine/src/bin/aethyme-engine-cli.rs",
       "kind": "file",
       "role": "cli",
@@ -693,17 +707,6 @@
       "workspace_root": "packages/aethyme/rust",
       "provenance": "derived from tracked workspace source",
       "executable_name": "broker-cli-shim",
-      "relevance": "supporting"
-    },
-    {
-      "path": "packages/aethyme/rust/crates/aethyme-broker/src/bin/broker-stress-worker.rs",
-      "kind": "file",
-      "role": "cli",
-      "reason": "tracked Rust binary entrypoint in `packages/aethyme/rust`",
-      "confidence": "high",
-      "workspace_root": "packages/aethyme/rust",
-      "provenance": "derived from tracked workspace source",
-      "executable_name": "broker-stress-worker",
       "relevance": "supporting"
     }
   ],
@@ -792,9 +795,9 @@
     ]
   },
   "freshness": {
-    "source_digest": "a6820f9013c0dec4fa16ce9275296208038f5ec546cefb909846ae04f86d3200",
+    "source_digest": "10895dc15c4fd62921ffad6e49c3efa750f622e7106fc7d618323b1ed3f900fe",
     "source_commit": null,
-    "source_file_count": 4090,
+    "source_file_count": 4097,
     "generator": "deterministic"
   },
   "notes": [
