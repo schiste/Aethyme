@@ -192,3 +192,29 @@ fn enabled_rerere_honours_the_gc_settings() {
     assert_eq!(rule.removed, 2, "{rule:?}");
     assert!(!resolved.exists() && !unresolved.exists() && kept.exists());
 }
+
+#[test]
+fn a_worktree_config_enabling_rerere_makes_the_repository_enabled() {
+    let (_dir, root) = repository();
+    let common = root.join(".git");
+    git(&root, &["config", "rerere.enabled", "false"]);
+    let linked = common.join("worktrees/feature");
+    std::fs::create_dir_all(&linked).unwrap();
+    std::fs::write(
+        linked.join("config.worktree"),
+        "[rerere]\n\tenabled = true\n",
+    )
+    .unwrap();
+
+    // Without the extension the file is not read by Git: still disabled.
+    assert!(!worktree_enables_rerere(&root, &common, BUDGET));
+    git(&root, &["config", "extensions.worktreeConfig", "true"]);
+    assert!(worktree_enables_rerere(&root, &common, BUDGET));
+
+    std::fs::write(
+        linked.join("config.worktree"),
+        "[rerere]\n\tenabled = false\n",
+    )
+    .unwrap();
+    assert!(!worktree_enables_rerere(&root, &common, BUDGET));
+}

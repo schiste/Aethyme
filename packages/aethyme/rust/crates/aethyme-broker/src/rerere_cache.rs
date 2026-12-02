@@ -167,6 +167,49 @@ pub(crate) fn remove_stale_entries(
     (rule, bytes_removed)
 }
 
+/// Whether a linked worktree's own `config.worktree` sets `rerere.enabled`
+/// true while `extensions.worktreeConfig` is on: that worktree records
+/// resolutions in the shared cache, so the repository counts as enabled.
+pub(crate) fn worktree_enables_rerere(root: &Path, common: &Path, budget: Duration) -> bool {
+    let Ok(entries) = std::fs::read_dir(common.join("worktrees")) else {
+        return false;
+    };
+    let mut command = crate::git::git_command();
+    command
+        .args([
+            "config",
+            "--type=bool",
+            "--get",
+            "extensions.worktreeConfig",
+        ])
+        .current_dir(root)
+        .env("GIT_OPTIONAL_LOCKS", "0");
+    let on = matches!(
+        crate::bounded_output::output_limited_in_owned_group(&mut command, budget, 4_096),
+        Ok(LimitedOutput::Completed(output))
+            if output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "true"
+    );
+    if !on {
+        return false;
+    }
+    entries.flatten().any(|entry| {
+        let file = entry.path().join("config.worktree");
+        let mut command = crate::git::git_command();
+        command
+            .args(["config", "--file"])
+            .arg(&file)
+            .args(["--type=bool", "--get", "rerere.enabled"])
+            .env("GIT_OPTIONAL_LOCKS", "0");
+        file.is_file()
+            && matches!(
+                crate::bounded_output::output_limited_in_owned_group(&mut command, budget, 4_096),
+                Ok(LimitedOutput::Completed(output))
+                    if output.status.success()
+                        && String::from_utf8_lossy(&output.stdout).trim() == "true"
+            )
+    })
+}
+
 /// What `rerere.enabled` resolves to in `root`; `None` when Git cannot say
 /// (an unreadable value), so nothing is pruned.
 pub(crate) fn rerere_setting(root: &Path, budget: Duration) -> Option<Rerere> {
@@ -288,6 +331,19 @@ impl crate::Broker {
         let setting = {
             let _span = crate::phase_telemetry::span("rerere_cache_config");
             rerere_setting(self.main_root(), budget().max(Duration::from_secs(1)))
+        };
+        // A worktree that enables rerere for itself shares this cache.
+        let setting = match setting {
+            Some(Rerere::Disabled)
+                if worktree_enables_rerere(
+                    self.main_root(),
+                    cache.parent().unwrap_or(cache),
+                    budget().max(Duration::from_secs(1)),
+                ) =>
+            {
+                Some(Rerere::Enabled)
+            }
+            other => other,
         };
         match setting {
             Some(Rerere::Disabled) => remove_stale_entries(
