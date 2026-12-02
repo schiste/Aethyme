@@ -4164,6 +4164,15 @@ impl Broker {
         // (about 500 MB on the busiest repository): trim it to retention, at
         // most daily, within this run's deadline.
         self.trim_command_metrics_log_if_due(deadline);
+        // The standing rule: no build cache older than a day. The host-wide
+        // environment cache has no other unattended eviction.
+        if let Some(host_state) = self.storage_context().host_state_dir.as_deref() {
+            crate::environments::cache::prune_idle_builds_if_due(
+                host_state,
+                crate::clock::epoch_ms(),
+                deadline,
+            );
+        }
         // Expiring pins is not urgent (a pin only keeps a commit longer)
         // and used its whole budget on every run: it runs at most every
         // `RETIRE_PIN_PRUNE_INTERVAL_MS`, so the runs in between end sooner
