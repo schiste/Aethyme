@@ -1737,14 +1737,22 @@ builds (about 0.76 GiB, last used 12 to 18 days earlier).
   it evicts builds no live environment uses whose last use is more than 24
   hours old, least recently used first, pausing 250 ms after each eviction,
   within the worker's deadline and at most 5 minutes (nothing starts with less
-  than 5 seconds left). Entries with no recorded last use are kept. When live
+  than 5 seconds left). The claim (due check plus stamp write by rename) is
+  taken under an exclusive lock file `cache-idle-prune.lock`, so two workers
+  cannot both run within the hour. Each eviction goes through the worker's
+  unattended pacer: memory-pressure check first, the host deleter slot held
+  for the removal, then the entries charged with `charge_bulk_unattended_removal`
+  (span `env_cache_idle_prune_paced_wait`); a busy slot or memory back-off
+  stops the run, retried next hour. The prune covers the whole host
+  environment cache, every repository's builds, from whichever repository's
+  worker runs it. Entries with no recorded last use are kept. When live
   use cannot be known nothing is evicted.
 - **Telemetry.** Spans: `env_cache_prune_inventory`, `env_cache_prune_in_use`,
   `env_cache_prune_evict_build` (manual and `gc apply` style evictions),
   `env_cache_idle_prune` (the whole unattended run),
   `env_cache_idle_prune_inventory`, `env_cache_idle_prune_in_use`. Counters
   (zero-duration): `env_cache_idle_prune_not_due`,
-  `env_cache_idle_prune_no_cache`, `env_cache_idle_prune_no_time_this_run`,
+  `env_cache_idle_prune_no_cache`, `env_cache_idle_prune_no_time_this_run`, `env_cache_idle_prune_claimed_elsewhere`,
   `env_cache_idle_prune_refused`. Attachments `env_cache_prune` and
   `env_cache_idle_prune`: `{evicted, kept, kept_deadline, refused,
   bytes_evicted}`. No public contract changes: the `env cache prune` JSON

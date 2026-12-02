@@ -1169,3 +1169,100 @@ fn idle_prune_runs_at_most_hourly() {
         "clock went back"
     );
 }
+
+/// Unattended evictions go through the worker's pacer: the host deleter
+/// slot is taken for the removal and its entries are charged to the bucket.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn idle_prune_evictions_go_through_the_unattended_pacer() {
+    use crate::gc::unattended_pacing::{
+        FakeClock, PressureSample, Scripted, UnattendedPacer, UnlinkRate, current_summary, install,
+    };
+    let host = tempfile::tempdir().unwrap();
+    let text = site(&host.path().join("builds.log"));
+    let mut lifecycle = lifecycle(host.path());
+    let (old, _) = new_build(&mut lifecycle, &text, "old", true);
+    age_build(&old, 48);
+    let clock = FakeClock::new();
+    let _scope = install(
+        UnattendedPacer::new(
+            UnlinkRate::Limited(1),
+            Box::new(clock),
+            Box::new(Scripted {
+                samples: vec![PressureSample::default()],
+                reads: std::rc::Rc::new(std::cell::Cell::new(0)),
+            }),
+        )
+        .with_host_directory(Some(host.path().join("deleter"))),
+    );
+    let report = lifecycle.prune_idle_builds(
+        super::cache::IDLE_BUILD_MAX_AGE_MS,
+        crate::clock::epoch_ms(),
+        Instant::now() + Duration::from_secs(60),
+        Duration::ZERO,
+    );
+    assert_eq!(report.evicted, vec![old.clone()], "{report:?}");
+    let summary = current_summary(0).expect("the pacer is installed");
+    assert!(summary.host_slot_acquisitions >= 1, "{summary:?}");
+    assert!(summary.entries_removed >= 1, "{summary:?}");
+}
+
+/// A holder of the entry's key arriving after selection keeps the entry.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn idle_prune_keeps_an_entry_whose_key_is_taken_after_selection() {
+    let host = tempfile::tempdir().unwrap();
+    let text = site(&host.path().join("builds.log"));
+    let make_lifecycle = lifecycle;
+    let mut lifecycle = lifecycle(host.path());
+    let (old, _) = new_build(&mut lifecycle, &text, "old", true);
+    age_build(&old, 48);
+    let key = std::fs::read_to_string(old.join(super::cache::KEY_FILE)).unwrap();
+    let encoded = key.strip_prefix("aethyme-env-build:").unwrap();
+    let (prefix, _) = encoded.rsplit_once(':').unwrap();
+    let (repository, _) = prefix.rsplit_once(':').unwrap();
+    let repository = repository.to_string();
+    let (held, release) = std::sync::mpsc::channel::<()>();
+    let (ready, started) = std::sync::mpsc::channel::<()>();
+    let holder_host = host.path().to_path_buf();
+    let holder_key = key.clone();
+    let holder = std::thread::spawn(move || {
+        let mut other = make_lifecycle(&holder_host);
+        other.exclusive(&repository, &holder_key, Duration::from_secs(5), |_| {
+            ready.send(()).unwrap();
+            let _ = release.recv_timeout(Duration::from_secs(20));
+        })
+    });
+    started.recv_timeout(Duration::from_secs(10)).unwrap();
+    let report = lifecycle.prune_idle_builds(
+        super::cache::IDLE_BUILD_MAX_AGE_MS,
+        crate::clock::epoch_ms(),
+        Instant::now() + Duration::from_secs(60),
+        Duration::ZERO,
+    );
+    held.send(()).unwrap();
+    holder.join().unwrap();
+    assert!(report.evicted.is_empty(), "{report:?}");
+    assert_eq!(report.kept.len(), 1, "{report:?}");
+    assert!(old.exists());
+}
+
+/// The claim is taken once an hour: a second run right after finds it not
+/// due even though a build is old enough.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn unattended_idle_prune_claims_the_hour_before_it_runs() {
+    let host = tempfile::tempdir().unwrap();
+    let text = site(&host.path().join("builds.log"));
+    let mut lifecycle = lifecycle(host.path());
+    let (first, _) = new_build(&mut lifecycle, &text, "first", true);
+    age_build(&first, 48);
+    let now = crate::clock::epoch_ms();
+    let deadline = || Instant::now() + Duration::from_secs(60);
+    super::cache::prune_idle_builds_if_due(host.path(), now, deadline());
+    assert!(!first.exists(), "due: the old build went");
+    let (second, _) = new_build(&mut lifecycle, &text, "second", true);
+    age_build(&second, 48);
+    super::cache::prune_idle_builds_if_due(host.path(), now + 1_000, deadline());
+    assert!(second.exists(), "claimed within the hour: not run again");
+}

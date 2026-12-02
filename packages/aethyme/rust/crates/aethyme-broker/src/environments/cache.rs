@@ -1105,11 +1105,44 @@ impl Lifecycle {
                     .push((entry.path, "not reached before the run's deadline".into()));
                 continue;
             }
-            match self.evict_build_entry(&entry, &cache_root, cache_identity) {
+            // The worker's pacer (a no-op in any foreground caller): wait
+            // out memory pressure before starting, hold the machine's single
+            // deleter slot for the removal, then charge the removal's
+            // entries to the bucket with no lock held.
+            use crate::gc::unattended_pacing as pacing;
+            if pacing::unattended_pressure_check(Some(deadline))
+                == pacing::PressureVerdict::MemoryBackoff
+            {
+                report
+                    .kept
+                    .push((entry.path, "memory pressure; retried next run".into()));
+                break;
+            }
+            if !pacing::ensure_host_deleter_slot(Some(deadline)) {
+                report.kept.push((
+                    entry.path,
+                    "another worker is deleting; retried next run".into(),
+                ));
+                break;
+            }
+            let started = Instant::now();
+            let outcome = self.evict_build_entry(&entry, &cache_root, cache_identity);
+            let removal_spent = started.elapsed();
+            pacing::release_host_deleter_slot();
+            match outcome {
                 Ok(()) => {
                     bytes_evicted = bytes_evicted.saturating_add(entry.bytes);
+                    let _span = crate::phase_telemetry::span("env_cache_idle_prune_paced_wait");
+                    let charge = pacing::charge_bulk_unattended_removal(
+                        entry.inodes,
+                        removal_spent,
+                        Some(deadline),
+                    );
                     report.evicted.push(entry.path);
-                    // Paced: unattended deletion never saturates the disk.
+                    if charge.memory_backoff {
+                        break;
+                    }
+                    // Beyond the pacer: a short pause keeps the disk idle.
                     std::thread::sleep(pace);
                 }
                 Err(reason) => report.kept.push((entry.path, reason)),
@@ -1345,6 +1378,22 @@ pub(crate) fn prune_idle_builds_if_due(host_state: &Path, now_ms: i64, deadline:
         return;
     }
     let stamp = root.join(IDLE_PRUNE_STAMP);
+    // The due check and the stamp write happen under one exclusive lock, so
+    // two workers cannot both find the prune due within the same hour. The
+    // stamp is replaced by rename, so a reader never sees a partial one.
+    let claim_lock = match crate::file_lock::open_lock_file(&root.join("cache-idle-prune.lock"))
+        .and_then(crate::file_lock::ExclusiveFileLock::try_acquire)
+    {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            crate::phase_telemetry::add("env_cache_idle_prune_claimed_elsewhere", Duration::ZERO);
+            return;
+        }
+        Err(error) => {
+            crate::warn_unrecorded::<(), _>("lock the environment cache idle prune", Err(error));
+            return;
+        }
+    };
     let last = std::fs::read_to_string(&stamp)
         .ok()
         .and_then(|text| text.trim().parse::<i64>().ok());
@@ -1359,10 +1408,14 @@ pub(crate) fn prune_idle_builds_if_due(host_state: &Path, now_ms: i64, deadline:
         crate::phase_telemetry::add("env_cache_idle_prune_no_time_this_run", Duration::ZERO);
         return;
     }
-    if let Err(error) = std::fs::write(&stamp, now_ms.to_string()) {
+    let staged = root.join(format!("{IDLE_PRUNE_STAMP}.{}", std::process::id()));
+    if let Err(error) =
+        std::fs::write(&staged, now_ms.to_string()).and_then(|()| std::fs::rename(&staged, &stamp))
+    {
         crate::warn_unrecorded::<(), _>("claim the environment cache idle prune", Err(error));
         return;
     }
+    drop(claim_lock);
     let _span = crate::phase_telemetry::span("env_cache_idle_prune");
     let store = match EnvironmentStore::open(&host_state.join(super::store::ENVIRONMENTS_DB)) {
         Ok(store) => store,

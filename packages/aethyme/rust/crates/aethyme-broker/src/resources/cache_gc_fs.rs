@@ -325,6 +325,9 @@ struct Budget {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 impl Budget {
+    /// A caller's deadline is honoured up to `MAX_EXPLICIT_DURATION` (15
+    /// minutes): an explicit far deadline gets that long, not the 3 s that
+    /// applies when none is named.
     fn new(deadline: Option<Instant>) -> Self {
         let now = Instant::now();
         Self {
