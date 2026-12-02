@@ -354,10 +354,12 @@ impl SymbolIndex {
             parsed,
             persisted: false,
         };
-        if let Some(location) = self.location
-            && (parsed > 0 || pruned)
-        {
-            stats.persisted = store(&location, files).is_ok();
+        if let Some(location) = self.location {
+            if parsed > 0 || pruned {
+                stats.persisted = store(&location, files).is_ok();
+            } else if hits > 0 {
+                refresh_use(&location);
+            }
         }
         stats
     }
@@ -404,6 +406,29 @@ fn load(location: &Path) -> HashMap<String, CachedFile> {
             cache.files
         }
         _ => HashMap::new(),
+    }
+}
+
+/// A cache hit rewrites nothing, so the file's modification time would stop
+/// at the last parse and the host cache sweep (which removes an index
+/// unmodified for 24 hours) would delete an index in daily use. Mark it used,
+/// at most once an hour. Best effort.
+const USE_REFRESH_AFTER: std::time::Duration = std::time::Duration::from_secs(3600);
+
+pub(super) fn refresh_use(location: &Path) {
+    refresh_use_after(location, USE_REFRESH_AFTER);
+}
+
+fn refresh_use_after(location: &Path, after: std::time::Duration) {
+    let Ok(file) = std::fs::File::open(location) else {
+        return;
+    };
+    let stale = file
+        .metadata()
+        .and_then(|metadata| metadata.modified())
+        .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age >= after));
+    if stale {
+        let _ = file.set_modified(std::time::SystemTime::now());
     }
 }
 
@@ -545,6 +570,30 @@ mod tests {
         ] {
             assert_eq!(line_definition(line), expected, "{line}");
         }
+    }
+
+    #[test]
+    fn a_cache_hit_refreshes_an_hour_old_file_and_not_a_young_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.bin");
+        std::fs::write(&path, b"x").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 3600);
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        refresh_use(&path);
+        let refreshed = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(refreshed.elapsed().unwrap() < std::time::Duration::from_secs(600));
+        // Young: left alone.
+        let young = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_modified(young)
+            .unwrap();
+        refresh_use(&path);
+        let after = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(after.elapsed().unwrap() >= std::time::Duration::from_secs(590));
     }
 
     #[test]
