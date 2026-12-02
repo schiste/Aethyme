@@ -1905,6 +1905,25 @@ impl Drop for CatchupLaneLock {
 /// under us before the take reports the lane busy.
 const LANE_LOCK_REOPEN_ATTEMPTS: usize = 8;
 
+/// Runs the test hook (nothing outside tests).
+fn run_after_lane_lock_hook() {
+    #[cfg(test)]
+    {
+        // Taken out while it runs, so a hook that itself takes a lane lock
+        // does not re-enter it.
+        let taken = AFTER_LANE_LOCK_HOOK.with(|hook| hook.borrow_mut().take());
+        if let Some(mut run) = taken {
+            run();
+            AFTER_LANE_LOCK_HOOK.with(|hook| {
+                let mut slot = hook.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(run);
+                }
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// Test hook run between taking the lock and checking the path, where
@@ -1940,13 +1959,9 @@ pub(crate) fn try_catchup_lane_lock(
         let Some(lock) = crate::file_lock::ExclusiveFileLock::try_acquire(file)? else {
             return Ok(None);
         };
-        #[cfg(test)]
-        AFTER_LANE_LOCK_HOOK.with(|hook| {
-            if let Some(hook) = hook.borrow_mut().as_mut() {
-                hook();
-            }
-        });
+        run_after_lane_lock_hook();
         if !lock.names_path(path) {
+            crate::phase_telemetry::add("checkout_lane_lock_take_path_retry", Duration::ZERO);
             continue;
         }
         crate::warn_unrecorded(
@@ -1961,6 +1976,7 @@ pub(crate) fn try_catchup_lane_lock(
         return Ok(Some(CatchupLaneLock { lock }));
     }
     // The file kept being replaced under us: report busy, the callers poll.
+    crate::phase_telemetry::add("checkout_lane_lock_take_retries_exhausted", Duration::ZERO);
     Ok(None)
 }
 
@@ -2106,19 +2122,39 @@ pub(crate) enum CatchupLaneProbe {
 /// line. A missing directory reads as free; any other failure to open or
 /// lock reads as held by an unknown holder, so a probe never mistakes
 /// trouble for a free lane.
+///
+/// Like [`try_catchup_lane_lock`], a lock taken on a file the idle-lock
+/// reaper has since unlinked proves nothing: the probe checks that `path`
+/// still names the locked file and probes again otherwise (counter
+/// `checkout_lane_lock_take_path_retry`). One that keeps losing the race
+/// reads as held (counter `checkout_lane_lock_take_retries_exhausted`).
 pub(crate) fn probe_catchup_lane_lock(path: &Path) -> CatchupLaneProbe {
-    let opened = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path);
-    match opened.map(crate::file_lock::ExclusiveFileLock::try_acquire) {
-        Ok(Ok(Some(_free))) => CatchupLaneProbe::Free,
-        // No directory for it: nobody can hold it.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => CatchupLaneProbe::Free,
-        Ok(Ok(None)) | Ok(Err(_)) | Err(_) => CatchupLaneProbe::Held(catchup_lane_holder(path)),
+    for _ in 0..LANE_LOCK_REOPEN_ATTEMPTS {
+        let opened = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path);
+        match opened.map(crate::file_lock::ExclusiveFileLock::try_acquire) {
+            Ok(Ok(Some(free))) => {
+                run_after_lane_lock_hook();
+                if free.names_path(path) {
+                    return CatchupLaneProbe::Free;
+                }
+                crate::phase_telemetry::add("checkout_lane_lock_take_path_retry", Duration::ZERO);
+            }
+            // No directory for it: nobody can hold it.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return CatchupLaneProbe::Free;
+            }
+            Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
+                return CatchupLaneProbe::Held(catchup_lane_holder(path));
+            }
+        }
     }
+    crate::phase_telemetry::add("checkout_lane_lock_take_retries_exhausted", Duration::ZERO);
+    CatchupLaneProbe::Held(catchup_lane_holder(path))
 }
 
 /// The holder line of the lane lock at `path`, read without taking the
@@ -5122,6 +5158,37 @@ mod tests {
                 .expect("free again");
             assert!(try_catchup_lane_lock(&path, &repo).unwrap().is_none());
             drop(again);
+        }
+
+        /// A probe that locked the old file, then lost it to the reaper's
+        /// unlink and a taker's fresh file, must not report the lane free.
+        #[test]
+        fn probe_after_concurrent_reap_sees_the_new_holder() {
+            let host = tempfile::tempdir().unwrap();
+            let path = lock_path(host.path(), "checkout-retirement-lane", KEY);
+            let repo = host.path().join("repo");
+            drop(try_catchup_lane_lock(&path, &repo).unwrap().unwrap());
+            let taker: std::rc::Rc<std::cell::RefCell<Option<CatchupLaneLock>>> =
+                Default::default();
+            let (slot, taker_path, taker_repo) = (taker.clone(), path.clone(), repo.clone());
+            let mut fired = false;
+            AFTER_LANE_LOCK_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    if fired {
+                        return;
+                    }
+                    fired = true;
+                    std::fs::remove_file(&taker_path).unwrap();
+                    *slot.borrow_mut() = try_catchup_lane_lock(&taker_path, &taker_repo).unwrap();
+                }));
+            });
+            let probed = probe_catchup_lane_lock(&path);
+            AFTER_LANE_LOCK_HOOK.with(|hook| *hook.borrow_mut() = None);
+            assert!(taker.borrow().is_some(), "taker holds the fresh file");
+            assert!(
+                matches!(probed, CatchupLaneProbe::Held(_)),
+                "probe reported {probed:?} while a taker holds the lane"
+            );
         }
 
         /// Reaper and takers race on one path with no minimum age: at no
