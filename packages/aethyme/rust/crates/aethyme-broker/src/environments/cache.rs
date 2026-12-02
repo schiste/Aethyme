@@ -71,6 +71,25 @@ const COALESCE_WAIT: Duration = Duration::from_secs(1800);
 /// Prune never waits long for an entry someone is using right now.
 const PRUNE_WAIT: Duration = Duration::from_secs(2);
 const CACHE_GC_MAX_DURATION: Duration = Duration::from_secs(3);
+/// Prune walks every build's tree once, so its inventory gets a budget far
+/// beyond the 3 s that suits a plan's single repository: measured on
+/// 2026-12-02, seven ordinary builds (about 110 MB each) overran 3 s and the
+/// whole prune was refused with `deadline_exceeded`.
+const PRUNE_INVENTORY_BUDGET: Duration = Duration::from_secs(120);
+/// Each eviction gets its own budget, so one slow entry cannot starve the
+/// ones after it.
+const PRUNE_ENTRY_BUDGET: Duration = Duration::from_secs(60);
+/// The user's standing rule: no build artifact older than a day.
+pub const IDLE_BUILD_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1_000;
+/// Pause after each unattended eviction.
+const IDLE_PRUNE_PACE: Duration = Duration::from_millis(250);
+/// Unattended idle pruning runs at most this often.
+pub const IDLE_PRUNE_INTERVAL_MS: i64 = 60 * 60 * 1_000;
+/// The most one unattended run spends.
+const IDLE_PRUNE_MAX_BUDGET: Duration = Duration::from_secs(300);
+/// Less than this left in the calling run: wait for a later one.
+const IDLE_PRUNE_MIN_BUDGET: Duration = Duration::from_secs(5);
+const IDLE_PRUNE_STAMP: &str = "cache-idle-prune.at";
 const CACHE_GC_MAX_USE_BYTES: usize = 16 * 1024 * 1024;
 const CACHE_GC_MAX_USE_PATHS: usize = 100_000;
 
@@ -864,7 +883,9 @@ impl Lifecycle {
         deadline: Option<Instant>,
         before_delete: impl FnOnce() -> Result<(), String>,
     ) -> Result<bool, String> {
-        let deadline = cache_gc_deadline(deadline);
+        // A caller's own deadline (prune gives each entry a budget) is kept;
+        // without one the plan-sized ceiling applies.
+        let deadline = deadline.or_else(|| cache_gc_deadline(None));
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err("environment cache eviction exceeded its bounded deadline".into());
         }
@@ -985,14 +1006,70 @@ impl Lifecycle {
         )
     }
 
-    fn prune_cache_inner(&mut self, all: bool, keep: Option<TemplateKeep>) -> PruneReport {
+    /// Evict one unused build under its own budget, as `gc apply` would:
+    /// under its key, never while in use. `Err` is the reason it was kept,
+    /// a deadline among them: the caller carries on with the next entry.
+    fn evict_build_entry(
+        &mut self,
+        entry: &crate::resources::cache_gc_fs::BuildEntry,
+        cache_root: &Path,
+        cache_identity: crate::resources::cache_gc_fs::CacheFsIdentity,
+    ) -> Result<(), String> {
+        let candidate = crate::GcEnvironmentCacheCandidate {
+            path: entry.path.to_string_lossy().into_owned(),
+            repository: entry.repository.clone(),
+            component: entry.component.clone(),
+            digest: entry.digest.clone(),
+            cache_root: cache_root.to_string_lossy().into_owned(),
+            cache_root_device: cache_identity.device,
+            cache_root_inode: cache_identity.inode,
+            entry_device: entry.identity.device,
+            entry_inode: entry.identity.inode,
+            cache_key: entry.key.clone(),
+            deletion_started: false,
+            estimated_bytes: entry.bytes,
+            estimated_inodes: Some(entry.inodes),
+            last_used_at_ms: entry.last_used_at_ms,
+            reason: "unused build selected by environment cache prune".into(),
+        };
+        if candidate.coordinated_build_lock().is_none() {
+            return Err(if candidate.cache_key.is_none() {
+                "build has no recorded shared cache lock; retained"
+            } else {
+                "build's recorded cache lock does not match its path; retained"
+            }
+            .into());
+        }
+        let _span = crate::phase_telemetry::span("env_cache_prune_evict_build");
+        self.evict_planned_build_with(
+            &candidate,
+            Some(Instant::now() + PRUNE_ENTRY_BUDGET),
+            || Ok(()),
+        )
+        .map(|_| ())
+    }
+
+    /// Unattended prune (the unused-for-a-day rule): evict builds no live
+    /// environment uses and nobody used for `min_idle_ms`, least recently
+    /// used first, stopping at `deadline`. Entries whose last use is unknown
+    /// are kept. When live use cannot be known nothing is evicted.
+    pub fn prune_idle_builds(
+        &mut self,
+        min_idle_ms: i64,
+        now_ms: i64,
+        deadline: Instant,
+        pace: Duration,
+    ) -> PruneReport {
         let mut report = PruneReport::default();
-        let inventory_deadline = cache_gc_deadline(None);
-        let inventory = match crate::resources::cache_gc_fs::inventory_for_prune(
+        let inventory_deadline = deadline.min(Instant::now() + PRUNE_INVENTORY_BUDGET);
+        let inventory_span = crate::phase_telemetry::span("env_cache_idle_prune_inventory");
+        let inventory = crate::resources::cache_gc_fs::inventory_for_prune(
             &self.root,
-            inventory_deadline,
-            all || keep.is_some(),
-        ) {
+            Some(inventory_deadline),
+            false,
+        );
+        drop(inventory_span);
+        let inventory = match inventory {
             Ok(Some(inventory)) => inventory,
             Ok(None) => return report,
             Err(error) => {
@@ -1000,7 +1077,107 @@ impl Lifecycle {
                 return report;
             }
         };
-        let in_use = match entries_in_use_until(&self.store, &self.root, cache_gc_deadline(None)) {
+        let in_use_span = crate::phase_telemetry::span("env_cache_idle_prune_in_use");
+        let in_use = entries_in_use_until(&self.store, &self.root, Some(inventory_deadline));
+        drop(in_use_span);
+        let in_use = match in_use {
+            Ok(entries) => entries,
+            Err(reason) => {
+                report.refused = Some(reason);
+                return report;
+            }
+        };
+        let cache_root = inventory.cache_root.clone();
+        let cache_identity = inventory.cache_identity;
+        let mut builds = inventory.builds;
+        builds.sort_by_key(|entry| entry.last_used_at_ms.unwrap_or(0));
+        let mut bytes_evicted = 0_u64;
+        for entry in builds {
+            let idle = entry
+                .last_used_at_ms
+                .is_some_and(|used| now_ms.saturating_sub(used) > min_idle_ms);
+            if !idle || in_use.contains(&entry.path) {
+                continue;
+            }
+            if Instant::now() >= deadline {
+                report
+                    .kept
+                    .push((entry.path, "not reached before the run's deadline".into()));
+                continue;
+            }
+            // The worker's pacer (a no-op in any foreground caller): wait
+            // out memory pressure before starting, hold the machine's single
+            // deleter slot for the removal, then charge the removal's
+            // entries to the bucket with no lock held.
+            use crate::gc::unattended_pacing as pacing;
+            if pacing::unattended_pressure_check(Some(deadline))
+                == pacing::PressureVerdict::MemoryBackoff
+            {
+                report
+                    .kept
+                    .push((entry.path, "memory pressure; retried next run".into()));
+                break;
+            }
+            if !pacing::ensure_host_deleter_slot(Some(deadline)) {
+                report.kept.push((
+                    entry.path,
+                    "another worker is deleting; retried next run".into(),
+                ));
+                break;
+            }
+            let started = Instant::now();
+            let outcome = self.evict_build_entry(&entry, &cache_root, cache_identity);
+            let removal_spent = started.elapsed();
+            pacing::release_host_deleter_slot();
+            match outcome {
+                Ok(()) => {
+                    bytes_evicted = bytes_evicted.saturating_add(entry.bytes);
+                    let _span = crate::phase_telemetry::span("env_cache_idle_prune_paced_wait");
+                    let charge = pacing::charge_bulk_unattended_removal(
+                        entry.inodes,
+                        removal_spent,
+                        Some(deadline),
+                    );
+                    report.evicted.push(entry.path);
+                    if charge.memory_backoff {
+                        break;
+                    }
+                    // Beyond the pacer: a short pause keeps the disk idle.
+                    std::thread::sleep(pace);
+                }
+                Err(reason) => report.kept.push((entry.path, reason)),
+            }
+        }
+        attach_prune_counters("env_cache_idle_prune", &report, bytes_evicted);
+        report
+    }
+
+    fn prune_cache_inner(&mut self, all: bool, keep: Option<TemplateKeep>) -> PruneReport {
+        let mut report = PruneReport::default();
+        let inventory_deadline = Some(Instant::now() + PRUNE_INVENTORY_BUDGET);
+        let inventory_span = crate::phase_telemetry::span("env_cache_prune_inventory");
+        let inventory = crate::resources::cache_gc_fs::inventory_for_prune(
+            &self.root,
+            inventory_deadline,
+            all || keep.is_some(),
+        );
+        drop(inventory_span);
+        let inventory = match inventory {
+            Ok(Some(inventory)) => inventory,
+            Ok(None) => return report,
+            Err(error) => {
+                report.refused = Some(error.to_string());
+                return report;
+            }
+        };
+        let in_use_span = crate::phase_telemetry::span("env_cache_prune_in_use");
+        let in_use = entries_in_use_until(
+            &self.store,
+            &self.root,
+            Some(Instant::now() + PRUNE_INVENTORY_BUDGET),
+        );
+        drop(in_use_span);
+        let in_use = match in_use {
             Ok(entries) => entries,
             Err(reason) => {
                 report.refused = Some(reason);
@@ -1161,6 +1338,7 @@ impl Lifecycle {
             return report;
         }
         let budget = budget_bytes();
+        let mut bytes_evicted = 0_u64;
         for entry in build_entries {
             if !all && total <= budget {
                 break;
@@ -1168,42 +1346,130 @@ impl Lifecycle {
             if in_use.contains(&entry.path) {
                 continue;
             }
-            let candidate = crate::GcEnvironmentCacheCandidate {
-                path: entry.path.to_string_lossy().into_owned(),
-                repository: entry.repository.clone(),
-                component: entry.component.clone(),
-                digest: entry.digest.clone(),
-                cache_root: cache_root.to_string_lossy().into_owned(),
-                cache_root_device: cache_identity.device,
-                cache_root_inode: cache_identity.inode,
-                entry_device: entry.identity.device,
-                entry_inode: entry.identity.inode,
-                cache_key: entry.key.clone(),
-                deletion_started: false,
-                estimated_bytes: entry.bytes,
-                estimated_inodes: Some(entry.inodes),
-                last_used_at_ms: entry.last_used_at_ms,
-                reason: "unused build selected by environment cache prune".into(),
-            };
-            if candidate.coordinated_build_lock().is_none() {
-                let reason = if candidate.cache_key.is_none() {
-                    "build has no recorded shared cache lock; retained"
-                } else {
-                    "build's recorded cache lock does not match its path; retained"
-                };
-                report.kept.push((entry.path, reason.into()));
-                continue;
-            }
-            match self.evict_planned_build_with(&candidate, None, || Ok(())) {
-                Ok(_) => {
+            match self.evict_build_entry(&entry, &cache_root, cache_identity) {
+                Ok(()) => {
                     total = total.saturating_sub(entry.bytes);
+                    bytes_evicted = bytes_evicted.saturating_add(entry.bytes);
                     report.evicted.push(entry.path);
                 }
                 Err(reason) => report.kept.push((entry.path, reason)),
             }
         }
+        attach_prune_counters("env_cache_prune", &report, bytes_evicted);
         report
     }
+}
+
+/// Whether an unattended idle prune is due, given when the last one started.
+pub(crate) fn idle_prune_due(last_started_ms: Option<i64>, now_ms: i64) -> bool {
+    last_started_ms
+        .is_none_or(|last| now_ms.saturating_sub(last) >= IDLE_PRUNE_INTERVAL_MS || last > now_ms)
+}
+
+/// The unattended half of the no-build-older-than-a-day rule: at most once
+/// an hour (host-wide, claimed by a stamp written before the run), prune
+/// builds no live environment uses and nobody used for a day, LRU first and
+/// paced, within `deadline`. Best effort: a refusal is recorded in
+/// telemetry and retried next hour.
+pub(crate) fn prune_idle_builds_if_due(host_state: &Path, now_ms: i64, deadline: Instant) {
+    let root = host_state.join(super::logs::ENVIRONMENTS_DIRECTORY);
+    if !root.join(CACHE_DIRECTORY).join(BUILDS).is_dir() {
+        crate::phase_telemetry::add("env_cache_idle_prune_no_cache", Duration::ZERO);
+        return;
+    }
+    let stamp = root.join(IDLE_PRUNE_STAMP);
+    // The due check and the stamp write happen under one exclusive lock, so
+    // two workers cannot both find the prune due within the same hour. The
+    // stamp is replaced by rename, so a reader never sees a partial one.
+    let claim_lock = match crate::file_lock::open_lock_file(&root.join("cache-idle-prune.lock"))
+        .and_then(crate::file_lock::ExclusiveFileLock::try_acquire)
+    {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            crate::phase_telemetry::add("env_cache_idle_prune_claimed_elsewhere", Duration::ZERO);
+            return;
+        }
+        Err(error) => {
+            crate::warn_unrecorded::<(), _>("lock the environment cache idle prune", Err(error));
+            return;
+        }
+    };
+    let last = std::fs::read_to_string(&stamp)
+        .ok()
+        .and_then(|text| text.trim().parse::<i64>().ok());
+    if !idle_prune_due(last, now_ms) {
+        crate::phase_telemetry::add("env_cache_idle_prune_not_due", Duration::ZERO);
+        return;
+    }
+    let budget = deadline
+        .saturating_duration_since(Instant::now())
+        .min(IDLE_PRUNE_MAX_BUDGET);
+    if budget < IDLE_PRUNE_MIN_BUDGET {
+        crate::phase_telemetry::add("env_cache_idle_prune_no_time_this_run", Duration::ZERO);
+        return;
+    }
+    let staged = root.join(format!("{IDLE_PRUNE_STAMP}.{}", std::process::id()));
+    if let Err(error) =
+        std::fs::write(&staged, now_ms.to_string()).and_then(|()| std::fs::rename(&staged, &stamp))
+    {
+        crate::warn_unrecorded::<(), _>("claim the environment cache idle prune", Err(error));
+        return;
+    }
+    drop(claim_lock);
+    let _span = crate::phase_telemetry::span("env_cache_idle_prune");
+    let store = match EnvironmentStore::open(&host_state.join(super::store::ENVIRONMENTS_DB)) {
+        Ok(store) => store,
+        Err(error) => {
+            crate::warn_unrecorded::<(), _>("open the environment store to prune", Err(error));
+            return;
+        }
+    };
+    let coordinator = match crate::resources::HostResourceCoordinator::open(
+        &host_state.join("host-resources.db"),
+    ) {
+        Ok(coordinator) => coordinator,
+        Err(error) => {
+            crate::warn_unrecorded::<(), _>("open host resources to prune", Err(error));
+            return;
+        }
+    };
+    let mut lifecycle = Lifecycle {
+        store,
+        coordinator,
+        root,
+        holder_pid: None,
+        hook_timeout: super::exec::DEFAULT_HOOK_TIMEOUT,
+        actor: "unattended cache prune".into(),
+    };
+    let report = lifecycle.prune_idle_builds(
+        IDLE_BUILD_MAX_AGE_MS,
+        now_ms,
+        Instant::now() + budget,
+        IDLE_PRUNE_PACE,
+    );
+    if let Some(reason) = report.refused {
+        crate::phase_telemetry::add("env_cache_idle_prune_refused", Duration::ZERO);
+        eprintln!("warning: unattended environment cache prune refused: {reason}");
+    }
+}
+
+/// Counters for the telemetry rule: what a prune evicted, kept and refused.
+fn attach_prune_counters(name: &'static str, report: &PruneReport, bytes_evicted: u64) {
+    let deadline_kept = report
+        .kept
+        .iter()
+        .filter(|(_, reason)| reason.contains("bounded deadline") || reason.contains("deadline"))
+        .count();
+    crate::phase_telemetry::attach(
+        name,
+        serde_json::json!({
+            "evicted": report.evicted.len(),
+            "kept": report.kept.len(),
+            "kept_deadline": deadline_kept,
+            "refused": report.refused.is_some(),
+            "bytes_evicted": bytes_evicted,
+        }),
+    );
 }
 
 /// Beside the cache (never inside it: cache GC refuses unknown entries
