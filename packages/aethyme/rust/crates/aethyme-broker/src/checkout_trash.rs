@@ -1901,8 +1901,28 @@ impl Drop for CatchupLaneLock {
     }
 }
 
+/// Attempts to lock a lane lock file that the idle-lock reaper unlinked
+/// under us before the take reports the lane busy.
+const LANE_LOCK_REOPEN_ATTEMPTS: usize = 8;
+
+#[cfg(test)]
+thread_local! {
+    /// Test hook run between taking the lock and checking the path, where
+    /// the reaper's unlink can land.
+    static AFTER_LANE_LOCK_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Take the catch-up lane lock at `path` if nobody holds it, naming this
 /// process and `repository` in its holder line ([`catchup_lane_holder`]).
+///
+/// The idle-lock reaper ([`reap_idle_lane_locks`]) unlinks lock files, so
+/// holding a lock on an open file is not enough: the lock counts only while
+/// `path` still names that file. After locking, the path is checked against
+/// the open file (device and inode) and the take starts again, on the path's
+/// current file, when it does not. Without that, a holder of an unlinked
+/// file and a later creator of a fresh file at the same path would both
+/// believe they hold the lane.
 pub(crate) fn try_catchup_lane_lock(
     path: &Path,
     repository: &Path,
@@ -1910,25 +1930,145 @@ pub(crate) fn try_catchup_lane_lock(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)?;
-    let Some(lock) = crate::file_lock::ExclusiveFileLock::try_acquire(file)? else {
-        return Ok(None);
+    for _ in 0..LANE_LOCK_REOPEN_ATTEMPTS {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        let Some(lock) = crate::file_lock::ExclusiveFileLock::try_acquire(file)? else {
+            return Ok(None);
+        };
+        #[cfg(test)]
+        AFTER_LANE_LOCK_HOOK.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() {
+                hook();
+            }
+        });
+        if !lock.names_path(path) {
+            continue;
+        }
+        crate::warn_unrecorded(
+            "name the checkout trash catch-up lane",
+            lock.record_holder(&format!(
+                "pid {} since {}\n{CATCHUP_LANE_REPOSITORY_PREFIX}{}\n",
+                std::process::id(),
+                crate::clock::epoch_ms(),
+                repository.display()
+            )),
+        );
+        return Ok(Some(CatchupLaneLock { lock }));
+    }
+    // The file kept being replaced under us: report busy, the callers poll.
+    Ok(None)
+}
+
+/// A repository's host-wide lock file name: `<prefix>-<16 hex>.lock`.
+/// Excludes the fixed-name host files (`checkout-trash-catchup.lock`, the
+/// deleter and volume-turn locks): there is one of each, not one per
+/// repository checkout key.
+fn is_per_repository_lane_lock_name(name: &str) -> bool {
+    ["checkout-retirement-lane-", "checkout-trash-catchup-"]
+        .iter()
+        .any(|prefix| {
+            name.strip_prefix(prefix)
+                .and_then(|rest| rest.strip_suffix(".lock"))
+                .is_some_and(|key| {
+                    key.len() == 16 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                })
+        })
+}
+
+/// What one [`reap_idle_lane_locks`] pass did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct LaneLockReap {
+    pub removed: usize,
+    /// Old files whose lock was held, or that were replaced or vanished
+    /// before the reaper could unlink them: kept.
+    pub held: usize,
+    /// Files modified within the minimum age: kept without being opened.
+    pub young: usize,
+    /// Old files the pass did not reach because of the per-pass bound.
+    pub deferred: usize,
+}
+
+/// Remove per-repository lane lock files in `host_dir` that nobody holds and
+/// that were last modified at least `min_age` before `now`; they otherwise
+/// accumulate without bound (2,894 in a month on one host).
+///
+/// A file is removed only under its own lock: the reaper takes the lock
+/// without blocking (a held lock means a live lane, and keeps the file),
+/// confirms the path still names the locked file, and unlinks while still
+/// holding it. The path cannot change between that check and the unlink,
+/// because creators open an existing path instead of creating one, and the
+/// only other way to unlink it needs the lock held here. A holder that had
+/// the file open but not yet locked finds it locked, or locks it after the
+/// unlink and then fails [`try_catchup_lane_lock`]'s path check and starts
+/// again on a fresh file, so two holders never share one lane.
+///
+/// At most `max_attempts` old files are opened per pass; files within the
+/// minimum age cost one `stat` and do not count against it.
+pub(crate) fn reap_idle_lane_locks(
+    host_dir: &Path,
+    now: std::time::SystemTime,
+    min_age: Duration,
+    max_attempts: usize,
+) -> LaneLockReap {
+    let mut reap = LaneLockReap::default();
+    let Ok(entries) = std::fs::read_dir(host_dir) else {
+        return reap;
     };
-    crate::warn_unrecorded(
-        "name the checkout trash catch-up lane",
-        lock.record_holder(&format!(
-            "pid {} since {}\n{CATCHUP_LANE_REPOSITORY_PREFIX}{}\n",
-            std::process::id(),
-            crate::clock::epoch_ms(),
-            repository.display()
-        )),
-    );
-    Ok(Some(CatchupLaneLock { lock }))
+    let mut attempts = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(is_per_repository_lane_lock_name) {
+            continue;
+        }
+        let path = entry.path();
+        let old_enough = |modified: std::io::Result<std::time::SystemTime>| {
+            modified
+                .ok()
+                .and_then(|at| now.duration_since(at).ok())
+                .is_some_and(|age| age >= min_age)
+        };
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_file() && old_enough(meta.modified()) => {}
+            Ok(meta) if meta.file_type().is_file() => {
+                reap.young += 1;
+                continue;
+            }
+            _ => continue,
+        }
+        if attempts >= max_attempts {
+            reap.deferred += 1;
+            continue;
+        }
+        attempts += 1;
+        // Never creates: a file removed since the listing stays removed.
+        let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+        else {
+            continue;
+        };
+        let Ok(Some(lock)) = crate::file_lock::ExclusiveFileLock::try_acquire(file) else {
+            reap.held += 1;
+            continue;
+        };
+        // Judged again under the lock: a lane that took, used and released
+        // the lock since the listing wrote its holder line and made it young.
+        if !old_enough(lock.modified()) || !lock.names_path(&path) {
+            reap.held += 1;
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            reap.removed += 1;
+        }
+        drop(lock);
+    }
+    reap
 }
 
 /// Holder-line prefix naming the repository whose catch-up lane holds the
@@ -4825,5 +4965,212 @@ mod tests {
             message: String::new(),
         };
         assert_eq!(unlisted.counter(), "checkout_strip_move_failed_other");
+    }
+
+    mod lane_lock_reap {
+        use super::*;
+
+        const KEY: &str = "0123456789abcdef";
+
+        fn lock_path(host: &Path, prefix: &str, key: &str) -> PathBuf {
+            host.join(format!("{prefix}-{key}.lock"))
+        }
+
+        fn aged(path: &Path, age: Duration) {
+            let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_modified(std::time::SystemTime::now() - age)
+                .unwrap();
+        }
+
+        fn reap(host: &Path) -> LaneLockReap {
+            reap_idle_lane_locks(
+                host,
+                std::time::SystemTime::now(),
+                Duration::from_secs(24 * 3600),
+                500,
+            )
+        }
+
+        #[test]
+        fn old_unheld_lock_is_removed_for_both_prefixes() {
+            let host = tempfile::tempdir().unwrap();
+            let a = lock_path(host.path(), "checkout-retirement-lane", KEY);
+            let b = lock_path(host.path(), "checkout-trash-catchup", KEY);
+            for path in [&a, &b] {
+                std::fs::write(path, "").unwrap();
+                aged(path, Duration::from_secs(48 * 3600));
+            }
+            let report = reap(host.path());
+            assert_eq!(report.removed, 2);
+            assert!(!a.exists() && !b.exists());
+        }
+
+        #[test]
+        fn held_lock_is_kept() {
+            let host = tempfile::tempdir().unwrap();
+            let path = lock_path(host.path(), "checkout-retirement-lane", KEY);
+            std::fs::write(&path, "").unwrap();
+            aged(&path, Duration::from_secs(48 * 3600));
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            let held = crate::file_lock::ExclusiveFileLock::try_acquire(file)
+                .unwrap()
+                .unwrap();
+            let report = reap(host.path());
+            assert_eq!((report.removed, report.held), (0, 1));
+            assert!(path.exists());
+            drop(held);
+        }
+
+        #[test]
+        fn young_lock_and_fixed_name_files_are_kept() {
+            let host = tempfile::tempdir().unwrap();
+            let young = lock_path(host.path(), "checkout-retirement-lane", KEY);
+            std::fs::write(&young, "").unwrap();
+            let fixed = host.path().join("checkout-trash-catchup.lock");
+            std::fs::write(&fixed, "").unwrap();
+            aged(&fixed, Duration::from_secs(48 * 3600));
+            let report = reap(host.path());
+            assert_eq!((report.removed, report.young), (0, 1));
+            assert!(young.exists() && fixed.exists());
+        }
+
+        #[test]
+        fn pass_is_bounded_and_defers_the_rest() {
+            let host = tempfile::tempdir().unwrap();
+            for n in 0..5 {
+                let path = lock_path(
+                    host.path(),
+                    "checkout-retirement-lane",
+                    &format!("{n:016x}"),
+                );
+                std::fs::write(&path, "").unwrap();
+                aged(&path, Duration::from_secs(48 * 3600));
+            }
+            let report = reap_idle_lane_locks(
+                host.path(),
+                std::time::SystemTime::now(),
+                Duration::from_secs(24 * 3600),
+                2,
+            );
+            assert_eq!((report.removed, report.deferred), (2, 3));
+        }
+
+        #[test]
+        fn take_after_reap_creates_a_fresh_lane_lock() {
+            let host = tempfile::tempdir().unwrap();
+            let path = lock_path(host.path(), "checkout-retirement-lane", KEY);
+            let repo = host.path().join("repo");
+            drop(try_catchup_lane_lock(&path, &repo).unwrap().unwrap());
+            aged(&path, Duration::from_secs(48 * 3600));
+            assert_eq!(reap(host.path()).removed, 1);
+            let lock = try_catchup_lane_lock(&path, &repo)
+                .unwrap()
+                .expect("free after reap");
+            assert!(matches!(
+                probe_catchup_lane_lock(&path),
+                CatchupLaneProbe::Held(_)
+            ));
+            drop(lock);
+        }
+
+        /// The take opened and locked the old file, then the reaper's unlink
+        /// and a rival's creation of a fresh file landed before the path
+        /// check: the take must end up holding the path's current file, and
+        /// a second take must then find it held (never two holders).
+        #[test]
+        fn acquisition_after_concurrent_reap_never_shares_a_lane() {
+            let host = tempfile::tempdir().unwrap();
+            let path = lock_path(host.path(), "checkout-retirement-lane", KEY);
+            let repo = host.path().join("repo");
+            drop(try_catchup_lane_lock(&path, &repo).unwrap().unwrap());
+            let rival_path = path.clone();
+            let rival: std::rc::Rc<
+                std::cell::RefCell<Option<crate::file_lock::ExclusiveFileLock>>,
+            > = Default::default();
+            let rival_slot = rival.clone();
+            let mut fired = false;
+            AFTER_LANE_LOCK_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    if fired {
+                        return;
+                    }
+                    fired = true;
+                    std::fs::remove_file(&rival_path).unwrap();
+                    let file = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create(true)
+                        .truncate(false)
+                        .open(&rival_path)
+                        .unwrap();
+                    *rival_slot.borrow_mut() =
+                        crate::file_lock::ExclusiveFileLock::try_acquire(file).unwrap();
+                }));
+            });
+            let taken = try_catchup_lane_lock(&path, &repo).unwrap();
+            AFTER_LANE_LOCK_HOOK.with(|hook| *hook.borrow_mut() = None);
+            // The rival holds the fresh file, so the retry must report busy.
+            assert!(rival.borrow().is_some());
+            assert!(taken.is_none(), "taker shared the rival's lane");
+            drop(rival.borrow_mut().take());
+            let again = try_catchup_lane_lock(&path, &repo)
+                .unwrap()
+                .expect("free again");
+            assert!(try_catchup_lane_lock(&path, &repo).unwrap().is_none());
+            drop(again);
+        }
+
+        /// Reaper and takers race on one path with no minimum age: at no
+        /// instant do two takers hold the lane.
+        #[test]
+        fn racing_reaper_and_takers_keep_the_lane_exclusive() {
+            use std::sync::atomic::{AtomicBool, AtomicUsize};
+            let host = tempfile::tempdir().unwrap();
+            let path = lock_path(host.path(), "checkout-retirement-lane", KEY);
+            let holders = std::sync::Arc::new(AtomicUsize::new(0));
+            let violations = std::sync::Arc::new(AtomicUsize::new(0));
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let takers: Vec<_> = (0..4)
+                .map(|_| {
+                    let (path, holders, violations, stop) = (
+                        path.clone(),
+                        holders.clone(),
+                        violations.clone(),
+                        stop.clone(),
+                    );
+                    std::thread::spawn(move || {
+                        while !stop.load(Ordering::Relaxed) {
+                            if let Ok(Some(lock)) = try_catchup_lane_lock(&path, Path::new("/repo"))
+                            {
+                                if holders.fetch_add(1, Ordering::SeqCst) != 0 {
+                                    violations.fetch_add(1, Ordering::SeqCst);
+                                }
+                                std::thread::yield_now();
+                                holders.fetch_sub(1, Ordering::SeqCst);
+                                drop(lock);
+                            }
+                        }
+                    })
+                })
+                .collect();
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            while Instant::now() < deadline {
+                reap_idle_lane_locks(
+                    host.path(),
+                    std::time::SystemTime::now(),
+                    Duration::ZERO,
+                    500,
+                );
+            }
+            stop.store(true, Ordering::Relaxed);
+            for taker in takers {
+                taker.join().unwrap();
+            }
+            assert_eq!(violations.load(Ordering::SeqCst), 0);
+        }
     }
 }
