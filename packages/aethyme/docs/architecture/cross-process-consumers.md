@@ -1707,6 +1707,57 @@ once per Git binary (and environment) instead of once per process.
 - **`ps`.** Spawned as `/bin/ps` on macOS; PATH order on Linux, where busybox
   and procps can both be installed and the broker parses procps columns.
 
+## Environment cache prune: Finder metadata, per-entry budgets, unattended idle prune (2026-12-02)
+
+Measured on 2026-12-02 with the disk at 98%: `aethyme env cache prune` evicted
+nothing for two stacked reasons, and nothing else ever evicted the seven idle
+builds (about 0.76 GiB, last used 12 to 18 days earlier).
+
+- **Finder and OS metadata are ignored.** A `.DS_Store`, an AppleDouble `._*`
+  or an `Icon\r` regular file at any level of the cache hierarchy
+  (`builds/`, `<lock>/`, `<component>/`, and the template equivalents) is
+  skipped by the inventory instead of refusing the prune with
+  `unsafe_path: ... is not a directory`. Any other unexpected non-directory
+  still refuses, and so does a directory with such a name. Metadata inside an
+  entry is deleted with the entry as before.
+- **Deadline root cause.** The prune inventory walks every build tree (one
+  open and four stats per file) under one filesystem budget, and that budget
+  was hard-capped at 3 seconds for every caller; deletion and the live-use
+  check used the same 3 second cap. Seven builds of about 110 MB overran it
+  and the whole prune returned `deadline_exceeded`. A caller that names its
+  own deadline now keeps it (hard ceiling 15 minutes); callers that name none
+  keep 3 seconds. Prune's inventory and live-use check get 120 seconds, and
+  each eviction gets its own 60 seconds. An entry that hits its deadline is
+  reported under `kept` with the reason and the prune carries on with the
+  next entry.
+- **Unattended idle prune.** The checkout-retirement worker calls
+  `environments::cache::prune_idle_builds_if_due` after the metrics trim: at
+  most once an hour (host-wide stamp file
+  `<host state>/environments/cache-idle-prune.at`, written before the run),
+  it evicts builds no live environment uses whose last use is more than 24
+  hours old, least recently used first, pausing 250 ms after each eviction,
+  within the worker's deadline and at most 5 minutes (nothing starts with less
+  than 5 seconds left). The claim (due check plus stamp write by rename) is
+  taken under an exclusive lock file `cache-idle-prune.lock`, so two workers
+  cannot both run within the hour. Each eviction goes through the worker's
+  unattended pacer: memory-pressure check first, the host deleter slot held
+  for the removal, then the entries charged with `charge_bulk_unattended_removal`
+  (span `env_cache_idle_prune_paced_wait`); a busy slot or memory back-off
+  stops the run, retried next hour. The prune covers the whole host
+  environment cache, every repository's builds, from whichever repository's
+  worker runs it. Entries with no recorded last use are kept. When live
+  use cannot be known nothing is evicted.
+- **Telemetry.** Spans: `env_cache_prune_inventory`, `env_cache_prune_in_use`,
+  `env_cache_prune_evict_build` (manual and `gc apply` style evictions),
+  `env_cache_idle_prune` (the whole unattended run),
+  `env_cache_idle_prune_inventory`, `env_cache_idle_prune_in_use`. Counters
+  (zero-duration): `env_cache_idle_prune_not_due`,
+  `env_cache_idle_prune_no_cache`, `env_cache_idle_prune_no_time_this_run`, `env_cache_idle_prune_claimed_elsewhere`,
+  `env_cache_idle_prune_refused`. Attachments `env_cache_prune` and
+  `env_cache_idle_prune`: `{evicted, kept, kept_deadline, refused,
+  bytes_evicted}`. No public contract changes: the `env cache prune` JSON
+  shape is unchanged.
+
 ## Unattended deletion is paced (2026-11-13)
 
 The detached worker (`aethyme broker gc __continue-artifacts <repo>`) is now a

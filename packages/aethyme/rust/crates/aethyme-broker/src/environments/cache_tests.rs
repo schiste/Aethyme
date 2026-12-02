@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::compile::{CompileContext, CompiledEnvironment, EnvironmentOwner, compile};
 use super::lifecycle::{Lifecycle, UpOptions};
@@ -984,4 +984,285 @@ template_inputs = ["db/**"]
     ensure_for(&mut lifecycle, &text, "v1");
     assert_eq!(std::fs::read_to_string(&seen).unwrap().trim(), "1");
     assert_eq!(std::fs::read_dir(&holders).unwrap().count(), 0);
+}
+
+/// Make a build look last used `hours` ago (the `.complete` marker's mtime).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn age_build(entry: &Path, hours: u64) {
+    let marker = std::fs::OpenOptions::new()
+        .write(true)
+        .open(entry.join(super::cache::COMPLETE))
+        .unwrap();
+    marker
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(hours * 3600))
+        .unwrap();
+}
+
+/// Builds the lifecycle holds now, as paths.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn build_paths(lifecycle: &Lifecycle) -> Vec<PathBuf> {
+    lifecycle
+        .cache_entries()
+        .into_iter()
+        .filter(|entry| entry.kind == "build")
+        .map(|entry| std::fs::canonicalize(&entry.path).unwrap_or(entry.path))
+        .collect()
+}
+
+/// A build `up` made new since `before`, then released.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn new_build(
+    lifecycle: &mut Lifecycle,
+    text: &str,
+    content: &str,
+    release: bool,
+) -> (PathBuf, String) {
+    let before = build_paths(lifecycle);
+    let tree = worktree(&[("web/app.txt", content)]);
+    let id = up(lifecycle, text, tree.path());
+    // The worktree must outlive the environment only until `down`.
+    std::mem::forget(tree);
+    let path = build_paths(lifecycle)
+        .into_iter()
+        .find(|path| !before.contains(path))
+        .expect("a new build");
+    if release {
+        lifecycle.down(&id, None).unwrap();
+    }
+    (path, id)
+}
+
+/// A stray Finder file beside the entries must not refuse the prune.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn prune_ignores_finder_metadata_beside_entries() {
+    let host = tempfile::tempdir().unwrap();
+    let text = site(&host.path().join("builds.log"));
+    let mut lifecycle = lifecycle(host.path());
+    let (entry, _) = new_build(&mut lifecycle, &text, "v1", true);
+    let component = entry.parent().unwrap();
+    let repository = component.parent().unwrap();
+    let builds = repository.parent().unwrap();
+    for directory in [component, repository, builds] {
+        std::fs::write(directory.join(".DS_Store"), b"finder").unwrap();
+        std::fs::write(directory.join("._app"), b"appledouble").unwrap();
+        std::fs::write(directory.join("Icon\r"), b"").unwrap();
+    }
+    let report = lifecycle.prune_cache(true);
+    assert!(report.refused.is_none(), "{report:?}");
+    assert_eq!(report.evicted, vec![entry.clone()], "{report:?}");
+    assert!(!entry.exists());
+
+    // A stray non-metadata file still refuses.
+    let (again, _) = new_build(&mut lifecycle, &text, "v2", true);
+    std::fs::write(again.parent().unwrap().join("stray.txt"), b"x").unwrap();
+    let report = lifecycle.prune_cache(true);
+    assert!(
+        report
+            .refused
+            .as_deref()
+            .is_some_and(|reason| reason.contains("not a directory")),
+        "{report:?}"
+    );
+    assert!(again.exists());
+}
+
+/// The unattended rule: an idle build older than a day goes; a recent one,
+/// and one a live environment uses, stay.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn idle_prune_evicts_only_old_unused_builds() {
+    let host = tempfile::tempdir().unwrap();
+    let text = site(&host.path().join("builds.log"));
+    let mut lifecycle = lifecycle(host.path());
+    let (old, _) = new_build(&mut lifecycle, &text, "old", true);
+    let (recent, _) = new_build(&mut lifecycle, &text, "recent", true);
+    let (live, live_id) = new_build(&mut lifecycle, &text, "live", false);
+    age_build(&old, 48);
+    age_build(&live, 48);
+    age_build(&recent, 2);
+    let now_ms = crate::clock::epoch_ms();
+    let report = lifecycle.prune_idle_builds(
+        super::cache::IDLE_BUILD_MAX_AGE_MS,
+        now_ms,
+        Instant::now() + Duration::from_secs(60),
+        Duration::ZERO,
+    );
+    assert!(report.refused.is_none(), "{report:?}");
+    assert_eq!(report.evicted, vec![old.clone()], "{report:?}");
+    assert!(!old.exists());
+    assert!(recent.exists(), "used within a day");
+    assert!(live.exists(), "a live environment uses it");
+    lifecycle.down(&live_id, None).unwrap();
+}
+
+/// Idle pruning keeps the guarantee that unknown live use evicts nothing.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn idle_prune_evicts_nothing_when_live_use_is_unknown() {
+    let host = tempfile::tempdir().unwrap();
+    let text = site(&host.path().join("builds.log"));
+    let mut lifecycle = lifecycle(host.path());
+    let (old, _) = new_build(&mut lifecycle, &text, "old", true);
+    let (_, live_id) = new_build(&mut lifecycle, &text, "live", false);
+    age_build(&old, 48);
+    std::fs::remove_file(
+        host.path()
+            .join("environments")
+            .join(&live_id)
+            .join(super::cache::USES_FILE),
+    )
+    .unwrap();
+    let report = lifecycle.prune_idle_builds(
+        super::cache::IDLE_BUILD_MAX_AGE_MS,
+        crate::clock::epoch_ms(),
+        Instant::now() + Duration::from_secs(60),
+        Duration::ZERO,
+    );
+    assert!(report.refused.is_some(), "{report:?}");
+    assert!(old.exists());
+    lifecycle.down(&live_id, None).unwrap();
+}
+
+/// A deadline reached part-way keeps what finished and reports the rest
+/// instead of refusing the whole prune.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn idle_prune_deadline_keeps_finished_evictions_and_reports_the_rest() {
+    let host = tempfile::tempdir().unwrap();
+    let text = site(&host.path().join("builds.log"));
+    let mut lifecycle = lifecycle(host.path());
+    let (first, _) = new_build(&mut lifecycle, &text, "first", true);
+    let (second, _) = new_build(&mut lifecycle, &text, "second", true);
+    age_build(&first, 72);
+    age_build(&second, 48);
+    // The pause after the first eviction outlasts the deadline.
+    let report = lifecycle.prune_idle_builds(
+        super::cache::IDLE_BUILD_MAX_AGE_MS,
+        crate::clock::epoch_ms(),
+        Instant::now() + Duration::from_secs(5),
+        Duration::from_secs(6),
+    );
+    assert!(report.refused.is_none(), "{report:?}");
+    assert_eq!(
+        report.evicted,
+        vec![first.clone()],
+        "least recently used first"
+    );
+    assert_eq!(report.kept.len(), 1, "{report:?}");
+    assert_eq!(report.kept[0].0, second);
+    assert!(report.kept[0].1.contains("deadline"), "{report:?}");
+    assert!(!first.exists() && second.exists());
+}
+
+#[test]
+fn idle_prune_runs_at_most_hourly() {
+    use super::cache::{IDLE_PRUNE_INTERVAL_MS, idle_prune_due};
+    assert!(idle_prune_due(None, 1_000));
+    assert!(!idle_prune_due(
+        Some(1_000),
+        1_000 + IDLE_PRUNE_INTERVAL_MS - 1
+    ));
+    assert!(idle_prune_due(Some(1_000), 1_000 + IDLE_PRUNE_INTERVAL_MS));
+    assert!(
+        idle_prune_due(Some(9_000_000_000), 1_000),
+        "clock went back"
+    );
+}
+
+/// Unattended evictions go through the worker's pacer: the host deleter
+/// slot is taken for the removal and its entries are charged to the bucket.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn idle_prune_evictions_go_through_the_unattended_pacer() {
+    use crate::gc::unattended_pacing::{
+        FakeClock, PressureSample, Scripted, UnattendedPacer, UnlinkRate, current_summary, install,
+    };
+    let host = tempfile::tempdir().unwrap();
+    let text = site(&host.path().join("builds.log"));
+    let mut lifecycle = lifecycle(host.path());
+    let (old, _) = new_build(&mut lifecycle, &text, "old", true);
+    age_build(&old, 48);
+    let clock = FakeClock::new();
+    let _scope = install(
+        UnattendedPacer::new(
+            UnlinkRate::Limited(1),
+            Box::new(clock),
+            Box::new(Scripted {
+                samples: vec![PressureSample::default()],
+                reads: std::rc::Rc::new(std::cell::Cell::new(0)),
+            }),
+        )
+        .with_host_directory(Some(host.path().join("deleter"))),
+    );
+    let report = lifecycle.prune_idle_builds(
+        super::cache::IDLE_BUILD_MAX_AGE_MS,
+        crate::clock::epoch_ms(),
+        Instant::now() + Duration::from_secs(60),
+        Duration::ZERO,
+    );
+    assert_eq!(report.evicted, vec![old.clone()], "{report:?}");
+    let summary = current_summary(0).expect("the pacer is installed");
+    assert!(summary.host_slot_acquisitions >= 1, "{summary:?}");
+    assert!(summary.entries_removed >= 1, "{summary:?}");
+}
+
+/// A holder of the entry's key arriving after selection keeps the entry.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn idle_prune_keeps_an_entry_whose_key_is_taken_after_selection() {
+    let host = tempfile::tempdir().unwrap();
+    let text = site(&host.path().join("builds.log"));
+    let make_lifecycle = lifecycle;
+    let mut lifecycle = lifecycle(host.path());
+    let (old, _) = new_build(&mut lifecycle, &text, "old", true);
+    age_build(&old, 48);
+    let key = std::fs::read_to_string(old.join(super::cache::KEY_FILE)).unwrap();
+    let encoded = key.strip_prefix("aethyme-env-build:").unwrap();
+    let (prefix, _) = encoded.rsplit_once(':').unwrap();
+    let (repository, _) = prefix.rsplit_once(':').unwrap();
+    let repository = repository.to_string();
+    let (held, release) = std::sync::mpsc::channel::<()>();
+    let (ready, started) = std::sync::mpsc::channel::<()>();
+    let holder_host = host.path().to_path_buf();
+    let holder_key = key.clone();
+    let holder = std::thread::spawn(move || {
+        let mut other = make_lifecycle(&holder_host);
+        other.exclusive(&repository, &holder_key, Duration::from_secs(5), |_| {
+            ready.send(()).unwrap();
+            let _ = release.recv_timeout(Duration::from_secs(20));
+        })
+    });
+    started.recv_timeout(Duration::from_secs(10)).unwrap();
+    let report = lifecycle.prune_idle_builds(
+        super::cache::IDLE_BUILD_MAX_AGE_MS,
+        crate::clock::epoch_ms(),
+        Instant::now() + Duration::from_secs(60),
+        Duration::ZERO,
+    );
+    held.send(()).unwrap();
+    holder.join().unwrap();
+    assert!(report.evicted.is_empty(), "{report:?}");
+    assert_eq!(report.kept.len(), 1, "{report:?}");
+    assert!(old.exists());
+}
+
+/// The claim is taken once an hour: a second run right after finds it not
+/// due even though a build is old enough.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn unattended_idle_prune_claims_the_hour_before_it_runs() {
+    let host = tempfile::tempdir().unwrap();
+    let text = site(&host.path().join("builds.log"));
+    let mut lifecycle = lifecycle(host.path());
+    let (first, _) = new_build(&mut lifecycle, &text, "first", true);
+    age_build(&first, 48);
+    let now = crate::clock::epoch_ms();
+    let deadline = || Instant::now() + Duration::from_secs(60);
+    super::cache::prune_idle_builds_if_due(host.path(), now, deadline());
+    assert!(!first.exists(), "due: the old build went");
+    let (second, _) = new_build(&mut lifecycle, &text, "second", true);
+    age_build(&second, 48);
+    super::cache::prune_idle_builds_if_due(host.path(), now + 1_000, deadline());
+    assert!(second.exists(), "claimed within the hour: not run again");
 }
