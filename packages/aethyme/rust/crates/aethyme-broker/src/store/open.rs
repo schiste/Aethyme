@@ -205,6 +205,12 @@ impl BrokerStore {
             store.binding_scope = Some(binding_scope);
         }
         store.ensure_repository_binding_scope()?;
+        if let Err(error) = store.flush_broker_event_sink(&repository_root) {
+            crate::warn_unrecorded(
+                "retry pending broker event JSONL mirror",
+                Err::<(), _>(error),
+            );
+        }
         Ok(store)
     }
 

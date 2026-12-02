@@ -27,7 +27,15 @@ pub const PUBLIC_VERBS: &[(&str, &str)] = &[
         "status",
         "sessions, overlaps, queue and integration; readiness and doctor views",
     ),
+    (
+        "metrics",
+        "optimization metrics for session, train, rebase and conflict telemetry",
+    ),
     ("submit", "simulate and gate a session; preparation"),
+    (
+        "train",
+        "assemble verified JJ sessions into one auditable pull request",
+    ),
     (
         "advance",
         "prepare and validate the session, then publish its committed head",
@@ -264,7 +272,8 @@ pub fn resolve(args: &[String]) -> Resolution {
     if first == "advanced" {
         let internal = args[1..].to_vec();
         if let Some(verb) = internal.first().map(String::as_str)
-            && (verb == "advanced" || PUBLIC_VERBS.iter().any(|(public, _)| *public == verb))
+            && (verb == "advanced"
+                || (verb != "metrics" && PUBLIC_VERBS.iter().any(|(public, _)| *public == verb)))
         {
             return Resolution {
                 args: internal.clone(),
@@ -684,6 +693,8 @@ mod tests {
             "gc plan",
             "unblock op:1",
             "advanced leases",
+            "metrics --window 24h --format json",
+            "advanced metrics --json",
             "advanced hooks pre-commit",
             "advanced hooks post-commit",
             "advanced hooks pre-push",

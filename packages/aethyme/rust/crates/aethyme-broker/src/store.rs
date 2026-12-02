@@ -2875,6 +2875,8 @@ pub(crate) enum OperationSettlement {
 }
 
 mod base_incidents;
+mod broker_events;
+pub(crate) use broker_events::VerifiedTrainSession;
 pub(crate) mod cleanup_cohort;
 mod coordination;
 #[path = "store/fresh_database.rs"]

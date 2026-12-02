@@ -9495,6 +9495,12 @@ impl GitRepo {
         self.worktree_add_full(dest, branch, base)
     }
 
+    /// Attach the conventional broker branch to a JJ-created colocated Git
+    /// worktree. This remains a local write in the fresh, reserved checkout.
+    pub(crate) fn create_branch_at(&self, branch: &str, revision: &str) -> Result<(), GitError> {
+        run_git(&self.root, &["switch", "-c", branch, revision]).map(|_| ())
+    }
+
     // Respect an operator's effective Git setting. Only supply a bounded
     // command-local default when configuration is absent and the host has
     // enough CPUs; never write repository or global configuration.
@@ -10325,6 +10331,37 @@ impl GitRepo {
         worktree: &Path,
         force: bool,
     ) -> Result<(), GitError> {
+        self.worktree_remove_registered_internal(worktree, force, None, true)
+    }
+
+    /// Remove a colocated JJ checkout whose workspace name is not its
+    /// directory basename (integration trains use a stable prefixed name).
+    pub(crate) fn worktree_remove_registered_with_jj_name(
+        &self,
+        worktree: &Path,
+        force: bool,
+        jj_workspace_name: Option<&str>,
+    ) -> Result<(), GitError> {
+        self.worktree_remove_registered_internal(worktree, force, jj_workspace_name, true)
+    }
+
+    /// Remove an adopted checkout without claiming ownership of its JJ
+    /// workspace metadata. Broker-created workspaces use the forget path.
+    pub(crate) fn worktree_remove_registered_without_jj_forget(
+        &self,
+        worktree: &Path,
+        force: bool,
+    ) -> Result<(), GitError> {
+        self.worktree_remove_registered_internal(worktree, force, None, false)
+    }
+
+    fn worktree_remove_registered_internal(
+        &self,
+        worktree: &Path,
+        force: bool,
+        jj_workspace_name: Option<&str>,
+        forget_jj_workspace: bool,
+    ) -> Result<(), GitError> {
         // Whatever judged this checkout removable ran on this process's Git;
         // a deletion never rests on a cached verdict about that Git.
         ensure_fresh_git_verdict()?;
@@ -10340,6 +10377,104 @@ impl GitRepo {
             });
         }
         drop(environments);
+        let vcs_backend =
+            crate::vcs::VcsBackend::detect(&self.root).map_err(|stderr| GitError::Git {
+                args: "resolve VCS backend before worktree removal".into(),
+                stderr,
+            })?;
+        if vcs_backend == crate::vcs::VcsBackend::JjColocated && worktree.join(".jj").exists() {
+            if !force {
+                let checkout = GitRepo::discover(worktree)?;
+                let git_head = checkout.head_commit()?;
+                let jj_diff = crate::vcs::run_jj(
+                    worktree,
+                    &[
+                        "diff",
+                        "--from",
+                        git_head.as_str(),
+                        "--to",
+                        "@",
+                        "--summary",
+                    ],
+                )
+                .map_err(|stderr| GitError::Git {
+                    args: "check JJ working-copy changes before removal".into(),
+                    stderr,
+                })?;
+                let dirty = checkout.dirty_paths()?;
+                if !jj_diff.trim().is_empty() || !dirty.is_empty() {
+                    return Err(GitError::Git {
+                        args: format!("worktree remove {}", worktree.display()),
+                        stderr: format!(
+                            "worktree has uncommitted Git or JJ changes; preserve or explicitly discard them before removal{}",
+                            if dirty.is_empty() {
+                                String::new()
+                            } else {
+                                format!(
+                                    " ({})",
+                                    dirty.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+                                )
+                            }
+                        ),
+                    });
+                }
+            }
+            let lock_reason =
+                self.registration_lock_reason(worktree)
+                    .map_err(|()| GitError::Git {
+                        args: format!("inspect worktree lock {}", worktree.display()),
+                        stderr: "could not verify the exact Git worktree registration and lock"
+                            .into(),
+                    })?;
+            if let Some(reason) = lock_reason.as_deref()
+                && reason != BROKER_WORKTREE_LOCK_REASON
+            {
+                return Err(GitError::Git {
+                    args: format!("worktree remove {}", worktree.display()),
+                    stderr: format!("worktree is locked: {reason}"),
+                });
+            }
+            if lock_reason.as_deref() == Some(BROKER_WORKTREE_LOCK_REASON) {
+                run_git(
+                    &self.root,
+                    &["worktree", "unlock", worktree.to_str().unwrap_or_default()],
+                )?;
+            }
+            if forget_jj_workspace {
+                let name = jj_workspace_name
+                    .map(str::to_owned)
+                    .or_else(|| crate::vcs::workspace_name(worktree))
+                    .ok_or_else(|| GitError::Git {
+                        args: format!("jj workspace forget {}", worktree.display()),
+                        stderr: "workspace path has no UTF-8 name".into(),
+                    })?;
+                crate::vcs::VcsBackend::JjColocated
+                    .forget_workspace(&self.root, &name)
+                    .map_err(|stderr| GitError::Git {
+                        args: format!("jj workspace forget {name}"),
+                        stderr,
+                    })?;
+            }
+            // Let Git remove this exact linked worktree so its admin
+            // registration cannot become stale. Broker-owned JJ workspaces
+            // were forgotten above; adopted ones keep their JJ metadata.
+            // The JJ and Git dirty checks above have already decided whether
+            // removal is allowed.
+            let path = worktree.to_str().unwrap_or_default();
+            let args: Vec<&str> = if force {
+                vec!["worktree", "remove", "--force", path]
+            } else {
+                vec!["worktree", "remove", path]
+            };
+            run_git(&self.root, &args)?;
+            if worktree.exists() {
+                return Err(GitError::Git {
+                    args: format!("remove JJ worktree {}", worktree.display()),
+                    stderr: "Git reported success but the worktree directory remains".into(),
+                });
+            }
+            return Ok(());
+        }
         // A locked worktree refuses removal. Release only the lock the broker
         // itself placed on a removable root; a lock someone else set is their
         // protection, and the removal must keep failing on it.

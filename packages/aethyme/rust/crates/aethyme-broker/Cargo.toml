@@ -164,6 +164,10 @@ name = "candidate_boundary_trust"
 path = "tests/candidate_boundary_trust.rs"
 
 [[test]]
+name = "telemetry_metrics_cli"
+path = "tests/telemetry_metrics_cli.rs"
+
+[[test]]
 name = "gates_e2e"
 path = "tests/gates_e2e.rs"
 

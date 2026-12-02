@@ -6839,3 +6839,50 @@ older strict manifest consumers reject the new field. Older broker binaries
 ignore the config key and therefore still run the gate automatically, so update
 the broker before relying on a light local tier. A content gate cannot be
 explicit-only. Trusting a gate-policy change remains a separate decision.
+
+## Broker VCS audit events and local trains
+
+The additive `broker_events` table is an immutable, monotonically numbered
+ledger for workspace creation, agent execution, JJ synchronization and
+conflicts, gate runs, train assembly and bisection, and PR publication. The
+same event object is mirrored through a transactional SQLite outbox to
+`.aethyme/telemetry/events.jsonl`; consumers can tail JSONL without opening or
+locking the broker database. Rotation is configured by
+`[telemetry].events_rotation_bytes` (default 16 MiB) and rotates by size or
+UTC day. The active file is append-only; rotated files are retained.
+
+Each event carries `event_id`, millisecond RFC3339 `ts_utc`, `trace_id`,
+optional `session_id`, `train_id`, `jj_change_id`, stage and outcome, duration,
+the exact `base_target_sha`, head commit, touched-file count, a JSON array of
+conflicted paths, and structured metadata. Session trace IDs are stable across
+events. A train's versioned PR body comment is
+`<!-- aethyme-audit:v1 {json} -->`; its payload includes train and session
+IDs, base SHA, gate run ID and session trace IDs. The train commit message also
+has `Aethyme-Train-Id` and `Aethyme-Session-Ids` trailers. Host pipelines can
+consume that contract without Aethyme naming a branch topology, CI provider,
+or deployment platform.
+
+Train publication materializes its `agent/<train-id>` Git ref through the
+coordinated Git provider, imports and verifies that ref as the colocated JJ
+bookmark, then publishes through the same brokered Git lane. This keeps remote
+ref writes inside the existing operation journal while preserving JJ bookmark
+lineage and pure-Git interoperability.
+
+`aethyme broker metrics [--window 24h] [--format json|table]` derives session
+throughput and PR compression, lead-time and gate/rebase/conflict percentiles,
+conflict rate and file hotspots, bisection counts, and active-session
+starvation thresholds from the ledger. Configure those thresholds under
+`[metrics]`. The command's JSON contains the additive
+`aethyme.broker.optimization-metrics/v1` object.
+
+New phase spans are `jj_capability_check` (the bounded JJ availability probe),
+`jj_command` (each bounded JJ subprocess), `jj_conflict_attribution` (conflict
+revision and path lookup), and `jj_colocated_initialize` (serialized root
+initialization). Also recorded are `agent_execution_start` (spawn through
+release of a gated agent),
+`broker_event_sink_flush` (pending JSONL outbox writes),
+`broker_optimization_metrics` (SQLite audit-event aggregation), and
+`integration_train` (train assembly, candidate gates and publication). These
+are operation names only; IDs, paths and task text stay in event fields, not
+metric names. The existing per-child command timing records the JJ and gate
+process duration.

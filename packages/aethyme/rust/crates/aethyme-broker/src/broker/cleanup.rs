@@ -4610,7 +4610,7 @@ impl Broker {
         // only status were rechecked immediately above. Preserve Git's
         // refusal if its registration or the directory changed after the
         // proof; the generic orphan fallback is not authorized here.
-        self.repo.worktree_remove_registered(&worktree_path, true)?;
+        self.remove_registered_checkout(session, &worktree_path, true)?;
         match std::fs::symlink_metadata(&worktree_path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Ok(_) => {
@@ -4752,6 +4752,7 @@ impl Broker {
                 .push(prefix.clone());
         }
 
+        self.forget_jj_workspace_before_cleanup(session, &worktree_path)?;
         if let Err(reason) =
             remove_authorized_orphan_tree(&self.repo, &worktree_path, &current_proof)
         {
@@ -4911,6 +4912,7 @@ impl Broker {
         }
         // A recursive removal never rests on a cached Git probe verdict.
         crate::git::ensure_fresh_git_verdict()?;
+        self.forget_jj_workspace_before_cleanup(session, worktree_path)?;
         let outcome = crate::removal::remove_tree(worktree_path);
         if !outcome.removed {
             return Err(BrokerOpError::DirtyWorktree {
@@ -5065,6 +5067,8 @@ impl Broker {
         // gets a fallback here.
         let no_fallback =
             super::retire::in_retirement_lane() || super::retire::in_finish_retirement(session.id);
+        let jj_workspace =
+            session.origin == SessionOrigin::Spawned && worktree.join(".jj").exists();
         let refuse = |reason: String| BrokerOpError::DirtyWorktree {
             id: session.id,
             reason,
@@ -5087,10 +5091,15 @@ impl Broker {
                     "checkout_trash_declined_unclean",
                     std::time::Duration::ZERO,
                 );
+                if jj_workspace {
+                    return Err(refuse(
+                        "the JJ checkout has uncommitted content; preserved the workspace and its metadata".into(),
+                    ));
+                }
                 if no_fallback {
                     return Err(refuse("the checkout changed since it was judged".into()));
                 }
-                self.repo.worktree_remove_registered(worktree, false)?;
+                self.remove_registered_checkout(session, worktree, false)?;
                 return Ok(());
             }
         }
@@ -5101,7 +5110,7 @@ impl Broker {
                     "the checkout is not inside a broker-owned pool".into(),
                 ));
             }
-            self.repo.worktree_remove_registered(worktree, force)?;
+            self.remove_registered_checkout(session, worktree, force)?;
             return Ok(());
         };
         // An operation in progress, a process in the checkout, or reflog
@@ -5124,6 +5133,17 @@ impl Broker {
             });
         match moved {
             Ok(trashed) => {
+                if jj_workspace {
+                    crate::vcs::VcsBackend::JjColocated
+                        .forget_session_workspace_by_branch(self.main_root(), &session.branch)
+                        .map_err(|reason| BrokerOpError::DirtyWorktree {
+                            id: session.id,
+                            reason: format!(
+                                "checkout moved to {} but JJ workspace metadata could not be forgotten before trash removal: {reason}",
+                                trashed.trash_dir.join(&trashed.entry).display()
+                            ),
+                        })?;
+                }
                 self.note_checkout_trashed(&trashed);
                 if super::retire::in_finish_retirement(session.id) {
                     crate::phase_telemetry::add("finish_retire_trashed", std::time::Duration::ZERO);
@@ -5139,10 +5159,43 @@ impl Broker {
                     "checkout_trash_fell_back_to_git",
                     std::time::Duration::ZERO,
                 );
-                self.repo.worktree_remove_registered(worktree, force)?;
+                self.remove_registered_checkout(session, worktree, force)?;
                 Ok(())
             }
         }
+    }
+
+    fn forget_jj_workspace_before_cleanup(
+        &self,
+        session: &Session,
+        worktree: &Path,
+    ) -> Result<(), BrokerOpError> {
+        if session.origin != SessionOrigin::Spawned || !worktree.join(".jj").exists() {
+            return Ok(());
+        }
+        crate::vcs::VcsBackend::JjColocated
+            .forget_session_workspace(self.main_root(), &session.branch, worktree)
+            .map_err(|reason| BrokerOpError::DirtyWorktree {
+                id: session.id,
+                reason: format!(
+                    "could not forget the JJ workspace before removing its checkout; preserved the checkout: {reason}"
+                ),
+            })
+    }
+
+    fn remove_registered_checkout(
+        &self,
+        session: &Session,
+        worktree: &Path,
+        force: bool,
+    ) -> Result<(), BrokerOpError> {
+        if session.origin == SessionOrigin::Spawned {
+            self.repo.worktree_remove_registered(worktree, force)?;
+        } else {
+            self.repo
+                .worktree_remove_registered_without_jj_forget(worktree, force)?;
+        }
+        Ok(())
     }
 
     /// Remove a worktree only after an archive was written and verified.
@@ -5416,8 +5469,7 @@ impl Broker {
                     }
                 }
                 self.refuse_live_checkout(session_id, &worktree_path)?;
-                self.repo
-                    .worktree_remove_registered(&worktree_path, force)?;
+                self.remove_registered_checkout(session, &worktree_path, force)?;
             }
             require_worktree_path_absent(&worktree_path, session_id)?;
             self.mark_removed_checkout_sessions_cleaned(&[session_id], session_id)?;
@@ -5678,12 +5730,10 @@ impl Broker {
                             "move a finished checkout into the trash",
                             Err(error),
                         );
-                        self.repo
-                            .worktree_remove_registered(&worktree_path, force)?;
+                        self.remove_registered_checkout(session, &worktree_path, force)?;
                     }
                 } else {
-                    self.repo
-                        .worktree_remove_registered(&worktree_path, force)?;
+                    self.remove_registered_checkout(session, &worktree_path, force)?;
                 }
             }
         }

@@ -2354,6 +2354,8 @@ impl Broker {
             progress,
         )
         .with_trash(&trash);
+        let gate_run_id = format!("submit:{}:{}", entry.id, simulation.tree);
+        let gates_started = std::time::Instant::now();
         let gate_outcomes = crate::gates::run_affected_for_submit_in(
             self.store(),
             &main_root,
@@ -2385,7 +2387,58 @@ impl Broker {
         if let Some(progress) = progress {
             progress.phase("recording the verdict");
         }
-        let gate_outcomes = gate_outcomes?;
+        let gate_outcomes = match gate_outcomes {
+            Ok(outcomes) => outcomes,
+            Err(error) => {
+                let mut event = crate::audit::NewBrokerEvent::new(
+                    crate::audit::BrokerStage::GateRun,
+                    crate::audit::BrokerOutcome::Error,
+                    i64::try_from(gates_started.elapsed().as_millis()).unwrap_or(i64::MAX),
+                );
+                event.session_id = Some(entry.session_id);
+                event.base_target_sha = Some(base.clone());
+                event.head_commit_sha = Some(candidate.commit.clone());
+                event.files_touched_count = i64::try_from(changed.len()).unwrap_or(i64::MAX);
+                event.metadata = serde_json::json!({
+                    "gate_run_id": gate_run_id,
+                    "queue_entry_id": entry.id,
+                    "status": "error",
+                    "failure_class": "gate_execution_error",
+                });
+                crate::warn_unrecorded(
+                    "record failed submit gate telemetry",
+                    self.store().record_broker_event(&main_root, event),
+                );
+                return Err(error);
+            }
+        };
+        for outcome in &gate_outcomes {
+            let mut event = crate::audit::NewBrokerEvent::new(
+                crate::audit::BrokerStage::GateRun,
+                if outcome.status.as_str() == "pass" {
+                    crate::audit::BrokerOutcome::Ok
+                } else {
+                    crate::audit::BrokerOutcome::GateFailed
+                },
+                outcome.duration_ms.unwrap_or_default(),
+            );
+            event.session_id = Some(entry.session_id);
+            event.base_target_sha = Some(base.clone());
+            event.head_commit_sha = Some(candidate.commit.clone());
+            event.files_touched_count = i64::try_from(changed.len()).unwrap_or(i64::MAX);
+            event.metadata = serde_json::json!({
+                "gate_run_id": gate_run_id,
+                "queue_entry_id": entry.id,
+                "gate": outcome.gate,
+                "status": outcome.status.as_str(),
+                "cached": outcome.cached,
+                "candidate_tree": simulation.tree,
+            });
+            crate::warn_unrecorded(
+                "record submit gate telemetry",
+                self.store().record_broker_event(&main_root, event),
+            );
+        }
 
         // A gate the host stopped from judging the change is not a verdict on
         // the change. Collapsing it into `Rejected` tells the agent its correct
@@ -2470,6 +2523,7 @@ impl Broker {
                 Some(&details.to_string()),
                 &candidate,
             )?;
+            clear_action_required(Path::new(&session.worktree_path));
             let verified_entry = self.queue_entry(entry.id)?;
             self.record_review_submission(&verified_entry)?;
         } else {

@@ -1,4 +1,18 @@
 use std::process::Command;
+use std::{fs, path::Path};
+
+fn git(cwd: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
 
 #[test]
 fn top_level_help_names_the_normal_broker_lifecycle() {
@@ -66,5 +80,48 @@ fn version_banner_exposes_build_revision_commit_and_date() {
     assert!(
         version.contains("build_date=") && version.ends_with('Z'),
         "version must expose an ISO-8601 UTC build date: {version}"
+    );
+}
+
+#[test]
+fn broker_metrics_routes_through_the_public_aethyme_entrypoint() {
+    let repository = tempfile::tempdir().expect("temporary repository");
+    git(repository.path(), &["init", "-q", "-b", "main"]);
+    git(repository.path(), &["config", "user.name", "Aethyme Test"]);
+    git(
+        repository.path(),
+        &["config", "user.email", "aethyme@example.test"],
+    );
+    fs::write(repository.path().join("README.md"), "fixture\n").expect("write fixture");
+    git(repository.path(), &["add", "README.md"]);
+    git(repository.path(), &["commit", "-qm", "initial"]);
+    fs::create_dir_all(repository.path().join(".aethyme")).expect("create Aethyme config");
+    fs::write(
+        repository.path().join(".aethyme/config.toml"),
+        "[vcs]\nbackend = 'git'\n",
+    )
+    .expect("write Aethyme config");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_aethyme"))
+        .args(["broker", "metrics", "--window", "24h", "--format", "json"])
+        .current_dir(repository.path())
+        .env("AETHYME_UPDATE_CHECK", "off")
+        .output()
+        .expect("run public broker metrics command");
+    assert!(
+        output.status.success(),
+        "public metrics route failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("metrics output is JSON");
+    assert_eq!(
+        report["optimization"]["schema"],
+        "aethyme.broker.optimization-metrics/v1"
+    );
+    assert_eq!(
+        report["optimization"]["throughput"]["sessions_completed"],
+        0
     );
 }
