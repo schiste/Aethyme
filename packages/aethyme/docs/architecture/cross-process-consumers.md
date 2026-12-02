@@ -1707,6 +1707,57 @@ once per Git binary (and environment) instead of once per process.
 - **`ps`.** Spawned as `/bin/ps` on macOS; PATH order on Linux, where busybox
   and procps can both be installed and the broker parses procps columns.
 
+## Environment cache prune: Finder metadata, per-entry budgets, unattended idle prune (2026-12-02)
+
+Measured on 2026-12-02 with the disk at 98%: `aethyme env cache prune` evicted
+nothing for two stacked reasons, and nothing else ever evicted the seven idle
+builds (about 0.76 GiB, last used 12 to 18 days earlier).
+
+- **Finder and OS metadata are ignored.** A `.DS_Store`, an AppleDouble `._*`
+  or an `Icon\r` regular file at any level of the cache hierarchy
+  (`builds/`, `<lock>/`, `<component>/`, and the template equivalents) is
+  skipped by the inventory instead of refusing the prune with
+  `unsafe_path: ... is not a directory`. Any other unexpected non-directory
+  still refuses, and so does a directory with such a name. Metadata inside an
+  entry is deleted with the entry as before.
+- **Deadline root cause.** The prune inventory walks every build tree (one
+  open and four stats per file) under one filesystem budget, and that budget
+  was hard-capped at 3 seconds for every caller; deletion and the live-use
+  check used the same 3 second cap. Seven builds of about 110 MB overran it
+  and the whole prune returned `deadline_exceeded`. A caller that names its
+  own deadline now keeps it (hard ceiling 15 minutes); callers that name none
+  keep 3 seconds. Prune's inventory and live-use check get 120 seconds, and
+  each eviction gets its own 60 seconds. An entry that hits its deadline is
+  reported under `kept` with the reason and the prune carries on with the
+  next entry.
+- **Unattended idle prune.** The checkout-retirement worker calls
+  `environments::cache::prune_idle_builds_if_due` after the metrics trim: at
+  most once an hour (host-wide stamp file
+  `<host state>/environments/cache-idle-prune.at`, written before the run),
+  it evicts builds no live environment uses whose last use is more than 24
+  hours old, least recently used first, pausing 250 ms after each eviction,
+  within the worker's deadline and at most 5 minutes (nothing starts with less
+  than 5 seconds left). The claim (due check plus stamp write by rename) is
+  taken under an exclusive lock file `cache-idle-prune.lock`, so two workers
+  cannot both run within the hour. Each eviction goes through the worker's
+  unattended pacer: memory-pressure check first, the host deleter slot held
+  for the removal, then the entries charged with `charge_bulk_unattended_removal`
+  (span `env_cache_idle_prune_paced_wait`); a busy slot or memory back-off
+  stops the run, retried next hour. The prune covers the whole host
+  environment cache, every repository's builds, from whichever repository's
+  worker runs it. Entries with no recorded last use are kept. When live
+  use cannot be known nothing is evicted.
+- **Telemetry.** Spans: `env_cache_prune_inventory`, `env_cache_prune_in_use`,
+  `env_cache_prune_evict_build` (manual and `gc apply` style evictions),
+  `env_cache_idle_prune` (the whole unattended run),
+  `env_cache_idle_prune_inventory`, `env_cache_idle_prune_in_use`. Counters
+  (zero-duration): `env_cache_idle_prune_not_due`,
+  `env_cache_idle_prune_no_cache`, `env_cache_idle_prune_no_time_this_run`, `env_cache_idle_prune_claimed_elsewhere`,
+  `env_cache_idle_prune_refused`. Attachments `env_cache_prune` and
+  `env_cache_idle_prune`: `{evicted, kept, kept_deadline, refused,
+  bytes_evicted}`. No public contract changes: the `env cache prune` JSON
+  shape is unchanged.
+
 ## Unattended deletion is paced (2026-11-13)
 
 The detached worker (`aethyme broker gc __continue-artifacts <repo>`) is now a
@@ -4976,6 +5027,7 @@ Covered by `broker/retire.rs` tests.
     - Turns are shared fairly between repositories' lanes. A waiter keeps a note beside the lock (`checkout-retirement-volume-<device>.waiting`: `pid <n> at <ms>`, rewritten every 250 ms poll), and a process about to take the turn while another process's note is under 1 s old first lets 500 ms go by (counter `checkout_retirement_volume_turn_yielded`).
     - Pacing: before each 5-minute slice it reads host pressure. It waits 5 s while the host is loaded or memory is at warning (`paced_slices`), and ends at critical memory pressure (`pressure`). Each process runs at most 60 minutes (`cap`); the next worker starts another while closed checkouts wait.
   - Work. Each slice takes the open sessions' paths and the open-file observation once, then runs the closed lap, then (when that lap reached its end) the cleaned lap. These are the worker's laps (`retirement_lap`) with the same judgement, keeps, remembered-keep back-off and 60 s inspection allowance, and the cursors are shared with the worker. The process ends `backlog_done` once both laps reached their end in one slice: every checkout not remembered as kept was judged. Other endings are `process_use_unknown`, `open_paths_unresolved`, `no_pool` and `error`; counters `checkout_retirement_lane_end_<reason>`.
+  - Lock file reaping. The per-repository lane lock files `checkout-retirement-lane-<16 hex>.lock` and `checkout-trash-catchup-<16 hex>.lock` in the host state directory are removed once nobody holds them and they are 24 h old (2,894 had piled up). The worker's retirement run does it at most hourly (meta `checkout_retirement.lane_locks_reaped_at_ms`), opening at most 500 old files per pass. The reaper takes the lock without blocking, re-checks age and that the path still names the locked file (device and inode), and unlinks while holding it. Every taker (`try_catchup_lane_lock`) checks after locking that the path still names its file and starts again otherwise, so a lock on an unlinked file never counts and two holders never share a lane. Span `checkout_lane_lock_reap`; attachment `checkout_lane_lock_reap` with `removed`, `held`, `young` and `deferred`; counters `checkout_lane_lock_reap_removed`, `_held`, `_young`, `_deferred` (one per pass that saw any) and `_not_due`. Takers and probes count `checkout_lane_lock_take_path_retry` for each retry after the path check failed (the file was unlinked or replaced between open and lock) and `checkout_lane_lock_take_retries_exhausted` for a take or probe that gave up after 8 attempts (a take reports the lane busy, a probe reports it held). `probe_catchup_lane_lock` does the same path check as a take, so it cannot report a lane free while a taker holds the replacement file. The fixed-name host files (`checkout-trash-catchup.lock`, the deleter and volume-turn locks) are never reaped. Rollout note: an older binary that does not check the path after locking can, during a rollout, lock an inode the reaper has just unlinked, if its open-to-flock window coincides with an hourly reap of a lane idle for more than 24 h. The effect is duplicate retirement laps; data is safe, because the lifecycle claim re-proves each move. It ends once every binary on the host is upgraded.
   - Telemetry. Each process writes its own command-metric row (`gc.__retire-lane`, no outcome event) with spans `checkout_retirement_lane`, `checkout_retirement_lane_pressure` and `checkout_retirement_lane_paced`. The attachment `checkout_retirement_lane` has `examined`, `retired`, `kept` (by reason), `inspections_started`, `inspections_succeeded`, `inspections_failed`, `inspections_cut_by_deadline`, `median_inspection_ms`, `slices`, `paced_slices`, `end_reason` and `elapsed_ms`.
 Covered by `broker/retire.rs`, `gc/background_priority.rs` and `cli/telemetry.rs` tests.
 
@@ -5308,6 +5360,14 @@ Pack temp file rule (`pack_temp_files::remove_stale`, meta key `ref_backlog.pack
 Not removed, on purpose: `refs/aethyme/recovery-prerequisites/v1/*`. A schema v6 retirement archive proves itself only while those refs are installed exactly (`verify_recovery_prerequisite_refs_installed`, called by the full archive proof that eviction and `gc plan --full-scan` use), so releasing them early, even when their commits are reachable from the default branch, would make the archive unprovable and never removable. Releasing them safely needs that proof to accept reachability from the default branch instead; that is a separate, reviewed change to the recovery path. Local session branches are already deleted by the merged-branch lane, which keeps a retired spawned session's branch for `recovery_archive_days` (90) as a recovery path.
 
 Telemetry: spans `ref_backlog_pass`, `ref_backlog_remote_tracking`, `ref_backlog_remote_list_local`, `ref_backlog_remote_ls_remote`, `ref_backlog_remote_delete`; the `ref_backlog` command-metrics attachment carries per rule `examined`, `removed`, `kept_by_reason` and `skipped`; meta key `ref_backlog.summary` records the last pass.
+
+### Rerere cache pruning and stale host caches
+
+Added 2026-12-02. Measured that day on the busiest repository: `.git/rr-cache` held 5.3 GiB in 1,311 entries (some 56 MB each, 1,303 older than a day) although `rerere.enabled=false` meant Git never read it (Git prunes it only in `git gc`, which Aethyme's maintenance never runs); `~/Library/Caches/Aethyme/symbol-index/v1/` held 332 `<hash>.bin` files (1.5 GiB, about 1.4 GiB untouched for over 24 h); and a six-week-old `release-verification/v0.8.29-...` checkout (150 MB) sat in host state.
+
+Rerere rule (`Broker::run_rerere_cache_lane`, `rerere_cache.rs`, meta key `rerere_cache.next_due_ms`, due hourly, run by the detached worker right after the ref-backlog lane, off with `[cleanup] prune_stale_git_litter = false`, no new key). `git config --type=bool --get rerere.enabled` decides the mode. Disabled: each `rr-cache/<40- or 64-hex id>/` whose newest file (and directory) is at least 24 h old is removed whole, each removal asking the unattended pacer first, at most 200 per pass and 20 s. Enabled, or unset (Git treats an existing cache as on): `git rerere gc` under the Git deadline, so Git's own windows apply (`gc.rerereResolved` 60 d, `gc.rerereUnresolved` 15 d, honouring both settings). A pass is skipped whole, counted as `operation_in_progress`, while any of `MERGE_RR`, `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `rebase-merge`, `rebase-apply` or `sequencer` exists in the common git directory or in any `worktrees/<name>/` git directory. Kept with a reason: `too_young` (including a future mtime), `foreign_entry` (a name that is not an object id), `not_a_directory` (a link is never followed), `age_unknown`, `entry_unreadable`, `pass_cap`, `paced`, `remove_failed`. A setting Git cannot read (`skipped: rerere_setting_unreadable`) prunes nothing. When `rerere.enabled` is false in the main configuration but `extensions.worktreeConfig` is on and any `worktrees/*/config.worktree` sets it true, the repository counts as enabled and the `git rerere gc` path runs. Spans `rerere_cache_pass`, `rerere_cache_in_progress_check`, `rerere_cache_config`, `rerere_cache_remove`, `rerere_cache_git_gc`; the command-metrics attachment `rerere_cache` carries `examined`, `entries_removed`, `bytes_removed`, `skipped_in_progress`, `kept_by_reason` and `skipped`.
+
+Host cache sweep (storage ledger, `storage_ledger.rs`). Root cause of the symbol-index miss: the class was judged child by child with the top-level entry's children as the units, and the real layout is `symbol-index/v1/<hash>.bin`, so the only child was `v1`, whose newest-file time is always recent and which holds every file; no file could ever be idle on its own (the tests used an `index-N/data` layout that does not occur). Now a schema directory (`v<digits>`) under `symbol-index` is descended: each `v1/<hash>.bin` is a child (`symbol-index/v1/<hash>.bin`), and a child unchanged for 24 h is removed whatever the budget (`Policy::LruChildren { idle: 1 h, expire: 24 h }`; over budget, an hour-idle child still goes least recently used first). Removal re-reads the file's modification time just before renaming it aside, so a file written since the measurement stays. The engine rewrites a file only when it parses something new, so "used" means written; a cache hit therefore refreshes the file's modification time (`symbol_index::refresh_use`, at most once an hour per file), so an index in daily use is never aged out; the index is written to a temporary file and renamed into place. A deleted index is rebuilt on the next explore. `release-verification/<name>/` (host state, classified `release_artifacts`, entry policy overridden by name in `entry_policy`) is evicted per directory once nothing inside changed for 7 days. Existing telemetry of the ledger pass (`storage_ledger_*` spans, per-class `evictions` and `bytes_reclaimed`) covers both.
 
 ### Orphan gate logs older than 24 hours are pruned
 

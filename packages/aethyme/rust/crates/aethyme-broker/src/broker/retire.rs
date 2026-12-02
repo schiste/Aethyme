@@ -95,6 +95,14 @@ const RETIRE_PIN_PRUNE_BUDGET: std::time::Duration = std::time::Duration::from_s
 const RETIRE_PIN_PRUNE_INTERVAL_MS: i64 = 30 * 60 * 1_000;
 /// When pins were last expired (epoch ms).
 const CHECKOUT_RETIREMENT_PINS_PRUNED_AT_KEY: &str = "checkout_retirement.pins_pruned_at_ms";
+/// Reaping idle per-repository lane lock files runs at most this often (ms).
+const LANE_LOCK_REAP_INTERVAL_MS: i64 = 60 * 60 * 1_000;
+/// When idle lane lock files were last reaped (epoch ms).
+const CHECKOUT_LANE_LOCK_REAPED_AT_KEY: &str = "checkout_retirement.lane_locks_reaped_at_ms";
+/// A lane lock file is reaped once unused this long (the 24 h litter rule).
+const LANE_LOCK_REAP_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+/// Old lane lock files one reap pass opens at most.
+const LANE_LOCK_REAP_MAX_ATTEMPTS: usize = 500;
 /// Closed checkouts on disk at or above which the closed lap gets
 /// [`RETIRE_LAP_BACKLOG_MIN_SHARE`] instead of [`RETIRE_LAP_MIN_SHARE`].
 const RETIRE_LAP_BACKLOG_AT: usize = 50;
@@ -102,6 +110,12 @@ const RETIRE_LAP_BACKLOG_AT: usize = 50;
 /// (45 s before the 60 s allowance: 0.8.143's three cut inspections each had
 /// the whole lap and still ran out).
 const RETIRE_LAP_BACKLOG_MIN_SHARE: std::time::Duration = std::time::Duration::from_secs(75);
+
+/// Whether reaping idle lane lock files is due: never done, or done at least
+/// [`LANE_LOCK_REAP_INTERVAL_MS`] ago (a clock that went back counts as due).
+fn lane_lock_reap_due(last_ms: Option<i64>, now_ms: i64) -> bool {
+    last_ms.is_none_or(|last| now_ms < last || now_ms - last >= LANE_LOCK_REAP_INTERVAL_MS)
+}
 
 /// Whether expiring retired-commit pins is due: never done, or done at least
 /// [`RETIRE_PIN_PRUNE_INTERVAL_MS`] ago (a clock that went back counts as
@@ -4145,10 +4159,20 @@ impl Broker {
                 super::retire_operation::sweep_stale_partials(&root);
             }
         }
+        self.reap_idle_lane_locks_if_due(host_dir);
         // The command metrics log otherwise grows until a reviewed GC runs
         // (about 500 MB on the busiest repository): trim it to retention, at
         // most daily, within this run's deadline.
         self.trim_command_metrics_log_if_due(deadline);
+        // The standing rule: no build cache older than a day. The host-wide
+        // environment cache has no other unattended eviction.
+        if let Some(host_state) = self.storage_context().host_state_dir.as_deref() {
+            crate::environments::cache::prune_idle_builds_if_due(
+                host_state,
+                crate::clock::epoch_ms(),
+                deadline,
+            );
+        }
         // Expiring pins is not urgent (a pin only keeps a commit longer)
         // and used its whole budget on every run: it runs at most every
         // `RETIRE_PIN_PRUNE_INTERVAL_MS`, so the runs in between end sooner
@@ -5108,6 +5132,58 @@ impl Broker {
             }),
         );
         laps
+    }
+
+    /// Remove idle, old per-repository lane lock files from `host_dir`, at
+    /// most hourly (see [`crate::checkout_trash::reap_idle_lane_locks`]).
+    /// Span `checkout_lane_lock_reap`; attachment `checkout_lane_lock_reap`
+    /// (`removed`, `held`, `young`, `deferred`); counters
+    /// `checkout_lane_lock_reap_removed`, `_held`, `_young`, `_deferred` (one
+    /// occurrence per pass that saw any) and `_not_due`.
+    fn reap_idle_lane_locks_if_due(&self, host_dir: Option<&Path>) {
+        let Some(host_dir) = host_dir else {
+            return;
+        };
+        let now_ms = crate::clock::epoch_ms();
+        let last_ms: Option<i64> = self
+            .store_ref()
+            .meta_get(CHECKOUT_LANE_LOCK_REAPED_AT_KEY)
+            .ok()
+            .flatten()
+            .and_then(|value| value.parse().ok());
+        if !lane_lock_reap_due(last_ms, now_ms) {
+            crate::phase_telemetry::add(
+                "checkout_lane_lock_reap_not_due",
+                std::time::Duration::ZERO,
+            );
+            return;
+        }
+        let _span = crate::phase_telemetry::span("checkout_lane_lock_reap");
+        crate::warn_unrecorded(
+            "record when idle lane lock files were reaped",
+            self.store_ref()
+                .meta_set(CHECKOUT_LANE_LOCK_REAPED_AT_KEY, &now_ms.to_string()),
+        );
+        let reap = crate::checkout_trash::reap_idle_lane_locks(
+            host_dir,
+            std::time::SystemTime::now(),
+            LANE_LOCK_REAP_MIN_AGE,
+            LANE_LOCK_REAP_MAX_ATTEMPTS,
+        );
+        for (name, count) in [
+            ("checkout_lane_lock_reap_removed", reap.removed),
+            ("checkout_lane_lock_reap_held", reap.held),
+            ("checkout_lane_lock_reap_young", reap.young),
+            ("checkout_lane_lock_reap_deferred", reap.deferred),
+        ] {
+            if count > 0 {
+                crate::phase_telemetry::add(name, std::time::Duration::ZERO);
+            }
+        }
+        crate::phase_telemetry::attach(
+            "checkout_lane_lock_reap",
+            serde_json::to_value(reap).unwrap_or_default(),
+        );
     }
 
     /// This repository's lane-process lock in `host_dir`: held for the whole

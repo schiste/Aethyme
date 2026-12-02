@@ -211,6 +211,7 @@ pub fn classify(kind: RootKind, name: &str) -> Class {
                 return Class::Worktrees;
             }
             match name {
+                RELEASE_VERIFICATION_DIRECTORY => Class::ReleaseArtifacts,
                 "recovery-archives" => Class::RecoveryArchives,
                 "qualification-retained" => Class::QualificationRetained,
                 "preparation-cache" => Class::PreparationCache,
@@ -298,7 +299,14 @@ pub fn policy(class: Class) -> Policy {
     match class {
         Class::RecoveryArchives => Policy::RecoveryArchives,
         Class::GateCache => Policy::GateCache,
-        Class::SymbolIndex | Class::GraphStores => Policy::LruChildren {
+        // A symbol-index file is a regenerable cache the engine rewrites
+        // whenever it parses; one untouched for a day belongs to a checkout
+        // nobody explores any more, so it goes whatever the budget.
+        Class::SymbolIndex => Policy::LruChildren {
+            idle: HOUR,
+            expire: Some(DAY),
+        },
+        Class::GraphStores => Policy::LruChildren {
             idle: HOUR,
             expire: None,
         },
@@ -321,6 +329,13 @@ pub fn policy(class: Class) -> Policy {
     }
 }
 
+/// The host-state directory holding a release's throwaway verification
+/// checkouts, one directory each.
+pub const RELEASE_VERIFICATION_DIRECTORY: &str = "release-verification";
+
+/// How long a verification checkout must be untouched before it goes.
+pub const RELEASE_VERIFICATION_EXPIRY: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
 /// How long a daily directory of the Node.js compile cache is kept, used or
 /// not: Node.js never prunes it, and a day's directory stops being written
 /// once the day is over.
@@ -338,6 +353,16 @@ pub const NODE_COMPILE_CACHE_PAST_DAY_IDLE: Duration = HOUR;
 /// budget, and today's directory never goes.
 pub fn entry_policy(class: Class, name: &str) -> Policy {
     match policy(class) {
+        // Throwaway verification checkouts of a release: each directory goes
+        // once untouched for a week (the entry itself is only their parent).
+        Policy::ExpireEntry { .. }
+            if class == Class::ReleaseArtifacts && name == RELEASE_VERIFICATION_DIRECTORY =>
+        {
+            Policy::LruChildren {
+                idle: RELEASE_VERIFICATION_EXPIRY,
+                expire: Some(RELEASE_VERIFICATION_EXPIRY),
+            }
+        }
         Policy::LruChildren { idle, .. }
             if class == Class::ToolCaches && name == crate::node_compile_cache::CACHE_DIRECTORY =>
         {
@@ -1428,24 +1453,32 @@ fn child_names(class: Class, path: &Path) -> Vec<String> {
         );
         return names;
     }
-    let two_level = class == Class::GateCache;
     let mut names = Vec::new();
     for group in read_names(path) {
         let group_path = path.join(&group);
-        if two_level {
-            if fs::symlink_metadata(&group_path).is_ok_and(|metadata| metadata.is_dir()) {
-                names.extend(
-                    read_names(&group_path)
-                        .into_iter()
-                        .filter(|name| !is_archive_marker_name(name))
-                        .map(|name| format!("{group}/{name}")),
-                );
-            }
-        } else {
+        // Gate caches are `<repository>/<key>`; the symbol index keeps
+        // `v<schema>/<hash>.bin`, and each of those files is a child, or the
+        // one versioned directory would always look in use.
+        let grouped = class == Class::GateCache
+            || (class == Class::SymbolIndex && is_schema_directory(&group));
+        if !grouped {
             names.push(group);
+        } else if fs::symlink_metadata(&group_path).is_ok_and(|metadata| metadata.is_dir()) {
+            names.extend(
+                read_names(&group_path)
+                    .into_iter()
+                    .filter(|name| !is_archive_marker_name(name))
+                    .map(|name| format!("{group}/{name}")),
+            );
         }
     }
     names
+}
+
+/// Whether `name` is the symbol index's schema directory (`v1`, `v2`, ...).
+fn is_schema_directory(name: &str) -> bool {
+    name.strip_prefix('v')
+        .is_some_and(|digits| !digits.is_empty() && all(digits, |c| c.is_ascii_digit()))
 }
 
 /// Whether `name` is a keep or dismissal marker written beside an archive.
@@ -1732,7 +1765,7 @@ pub fn measure_item(item: &mut Item, deadline: Instant, beat: &mut dyn FnMut()) 
         item.measured_at_ms = now_ms();
         return true;
     }
-    if let Policy::ReportOnly(_) = policy(item.class) {
+    if let Policy::ReportOnly(_) = entry_policy(item.class, &item.name) {
         // Counted from its directory entries only, never walked.
         item.entries = fs::read_dir(&path)
             .map(|entries| {
@@ -1746,7 +1779,10 @@ pub fn measure_item(item: &mut Item, deadline: Instant, beat: &mut dyn FnMut()) 
         return true;
     }
     let root_device = device(&top);
-    let child_level = !matches!(policy(item.class), Policy::ExpireEntry { .. });
+    let child_level = !matches!(
+        entry_policy(item.class, &item.name),
+        Policy::ExpireEntry { .. }
+    );
     let mut walk = item.walk.take().unwrap_or_else(|| {
         if child_level {
             Walk {
