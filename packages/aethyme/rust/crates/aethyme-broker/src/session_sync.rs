@@ -734,7 +734,17 @@ impl crate::Broker {
             let notice = notice_dir.join("broker-action-required.md");
             match std::fs::remove_file(&notice) {
                 Ok(()) => {
-                    let _ = std::fs::remove_dir(&notice_dir);
+                    if let Err(error) = std::fs::remove_dir(&notice_dir)
+                        && !matches!(
+                            error.kind(),
+                            std::io::ErrorKind::DirectoryNotEmpty | std::io::ErrorKind::NotFound
+                        )
+                    {
+                        crate::warn_unrecorded(
+                            "remove empty JJ action notice directory",
+                            Err::<(), _>(error),
+                        );
+                    }
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
