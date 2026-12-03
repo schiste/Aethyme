@@ -59,7 +59,8 @@ impl VcsBackend {
             .map_err(|error| error.to_string())?;
         lock.lock().map_err(|error| error.to_string())?;
         if repository_root.join(".jj").exists() {
-            let status = run_jj(repository_root, &["git", "colocation", "status"])?;
+            let status =
+                run_jj_in_canonical_checkout(repository_root, &["git", "colocation", "status"])?;
             if colocation_status_is_enabled(&status) {
                 return Ok(());
             }
@@ -68,17 +69,19 @@ impl VcsBackend {
                     "could not determine JJ colocation status: {status}"
                 ));
             }
-            run_jj(repository_root, &["git", "colocation", "enable"])?;
-            let status = run_jj(repository_root, &["git", "colocation", "status"])?;
+            run_jj_in_canonical_checkout(repository_root, &["git", "colocation", "enable"])?;
+            let status =
+                run_jj_in_canonical_checkout(repository_root, &["git", "colocation", "status"])?;
             return colocation_status_is_enabled(&status)
                 .then_some(())
                 .ok_or_else(|| format!("JJ colocation enable did not take effect: {status}"));
         }
-        run_jj(repository_root, &["git", "init", "--colocate"])?;
+        run_jj_in_canonical_checkout(repository_root, &["git", "init", "--colocate"])?;
         if !repository_root.join(".jj").exists() {
             return Err("`jj git init --colocate` succeeded without creating .jj".into());
         }
-        let status = run_jj(repository_root, &["git", "colocation", "status"])?;
+        let status =
+            run_jj_in_canonical_checkout(repository_root, &["git", "colocation", "status"])?;
         colocation_status_is_enabled(&status)
             .then_some(())
             .ok_or_else(|| format!("JJ initialization did not produce colocation: {status}"))
@@ -99,7 +102,7 @@ impl VcsBackend {
         let destination = destination
             .to_str()
             .ok_or_else(|| "JJ workspace destination is not valid UTF-8".to_string())?;
-        run_jj(
+        run_jj_in_canonical_checkout(
             repository_root,
             &[
                 "workspace",
@@ -120,7 +123,7 @@ impl VcsBackend {
             return Ok(());
         }
         let _lock = jj_workspace_lock(repository_root)?;
-        run_jj(repository_root, &["workspace", "forget", name]).map(|_| ())
+        run_jj_in_canonical_checkout(repository_root, &["workspace", "forget", name]).map(|_| ())
     }
 
     /// Forget a broker-created colocated workspace before its Git checkout is
@@ -171,6 +174,18 @@ fn jj_workspace_lock(repository_root: &Path) -> Result<std::fs::File, String> {
         .map_err(|error| error.to_string())?;
     lock.lock().map_err(|error| error.to_string())?;
     Ok(lock)
+}
+
+/// Administrative commands in the canonical checkout must not turn its
+/// untracked files into JJ working-copy changes or Git intent-to-add entries.
+/// Keep normal snapshot behavior when a command runs inside an agent workspace.
+pub(crate) fn run_jj_in_canonical_checkout(
+    repository_root: &Path,
+    args: &[&str],
+) -> Result<String, String> {
+    let mut command_args = vec!["--config", "snapshot.auto-track=none()"];
+    command_args.extend_from_slice(args);
+    run_jj(repository_root, &command_args)
 }
 
 pub(crate) fn run_jj(repository_root: &Path, args: &[&str]) -> Result<String, String> {
