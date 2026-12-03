@@ -1,5 +1,6 @@
 use super::*;
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -52,6 +53,7 @@ fn remove(cache: &Path) -> (RuleSummary, u64) {
         SystemTime::now(),
         DISABLED_MIN_AGE,
         100,
+        &BTreeSet::new(),
         Instant::now() + BUDGET,
         &mut |_| true,
         &mut |_| {},
@@ -87,6 +89,7 @@ fn a_pass_stops_at_its_cap_and_a_refusing_pacer_removes_nothing() {
         SystemTime::now(),
         DISABLED_MIN_AGE,
         2,
+        &BTreeSet::new(),
         deadline,
         &mut |_| true,
         &mut |_| {},
@@ -99,6 +102,7 @@ fn a_pass_stops_at_its_cap_and_a_refusing_pacer_removes_nothing() {
         SystemTime::now(),
         DISABLED_MIN_AGE,
         10,
+        &BTreeSet::new(),
         deadline,
         &mut |_| false,
         &mut |_| {},
@@ -124,23 +128,106 @@ fn foreign_entries_and_links_are_never_removed() {
     assert_eq!(rule.kept_by_reason.get("not_a_directory"), Some(&1));
 }
 
+fn later() -> Instant {
+    Instant::now() + BUDGET
+}
+
+fn merge_rr(dir: &Path, text: &[u8]) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("MERGE_RR"), text).unwrap();
+}
+
 #[test]
-fn an_operation_in_progress_in_any_worktree_is_found() {
+fn merge_rr_ids_are_collected_from_every_worktree_including_variants() {
     let (_dir, root) = repository();
     let common = root.join(".git");
-    assert_eq!(operation_in_progress(&common), None);
+    assert_eq!(merge_rr_ids(&common, later()), Ok(BTreeSet::new()));
 
-    std::fs::write(common.join("MERGE_RR"), b"").unwrap();
-    assert_eq!(operation_in_progress(&common), Some("MERGE_RR"));
-    std::fs::remove_file(common.join("MERGE_RR")).unwrap();
+    let a = "a".repeat(40);
+    let b = "b".repeat(64);
+    let c = "c".repeat(40);
+    merge_rr(
+        &common,
+        format!("{a}\tfile one.txt\0{b}.2\tdir/two.txt\0").as_bytes(),
+    );
+    merge_rr(
+        &common.join("worktrees/feature"),
+        format!("{c}\tx\0").as_bytes(),
+    );
+    // An empty file, and one marker without a MERGE_RR, add nothing.
+    merge_rr(&common.join("worktrees/empty"), b"");
+    std::fs::create_dir_all(common.join("worktrees/rebasing/rebase-merge")).unwrap();
 
+    let ids = merge_rr_ids(&common, later()).unwrap();
+    assert_eq!(ids, BTreeSet::from([a, b, c]));
+}
+
+#[test]
+fn an_unparsable_or_unreadable_merge_rr_is_an_error() {
+    let (_dir, root) = repository();
+    let common = root.join(".git");
+    for bad in [
+        &b"not-an-id\tpath\0"[..],
+        b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa path\0",
+        b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tpath",
+    ] {
+        merge_rr(&common.join("worktrees/feature"), bad);
+        assert_eq!(
+            merge_rr_ids(&common, later()),
+            Err(MergeRrError::Unreadable),
+            "{bad:?}"
+        );
+    }
+    // A directory where the file should be cannot be read.
     let linked = common.join("worktrees/feature");
-    std::fs::create_dir_all(linked.join("rebase-merge")).unwrap();
-    assert_eq!(operation_in_progress(&common), Some("rebase-merge"));
-    std::fs::remove_dir_all(&linked).unwrap();
-    std::fs::create_dir_all(&linked).unwrap();
-    std::fs::write(linked.join("CHERRY_PICK_HEAD"), b"").unwrap();
-    assert_eq!(operation_in_progress(&common), Some("CHERRY_PICK_HEAD"));
+    std::fs::remove_file(linked.join("MERGE_RR")).unwrap();
+    std::fs::create_dir(linked.join("MERGE_RR")).unwrap();
+    assert_eq!(
+        merge_rr_ids(&common, later()),
+        Err(MergeRrError::Unreadable)
+    );
+    assert_eq!(MergeRrError::Unreadable.reason(), "merge_rr_unreadable");
+}
+
+#[test]
+fn an_expired_scan_budget_is_incomplete() {
+    let (_dir, root) = repository();
+    assert_eq!(
+        merge_rr_ids(&root.join(".git"), Instant::now()),
+        Err(MergeRrError::Incomplete)
+    );
+}
+
+#[test]
+fn an_entry_a_worktree_merge_rr_references_is_kept_beside_a_removed_one() {
+    let (_dir, root) = repository();
+    let common = root.join(".git");
+    let cache = common.join("rr-cache");
+    let used = entry(&cache, 'a', &["preimage"], DAY * 40);
+    let unused = entry(&cache, 'b', &["preimage"], DAY * 40);
+    let linked = common.join("worktrees/feature");
+    merge_rr(
+        &linked,
+        format!("{}\tconflicted.txt\0", "a".repeat(40)).as_bytes(),
+    );
+    // An abandoned merge in progress does not stop the pass.
+    std::fs::write(linked.join("MERGE_HEAD"), "0".repeat(40)).unwrap();
+
+    let protected = merge_rr_ids(&common, later()).unwrap();
+    let (rule, _) = remove_stale_entries(
+        &cache,
+        SystemTime::now(),
+        DISABLED_MIN_AGE,
+        100,
+        &protected,
+        later(),
+        &mut |_| true,
+        &mut |_| {},
+    );
+
+    assert_eq!(rule.removed, 1, "{rule:?}");
+    assert_eq!(rule.kept_by_reason.get("protected_by_merge_rr"), Some(&1));
+    assert!(used.exists() && !unused.exists());
 }
 
 #[test]
@@ -216,5 +303,39 @@ fn a_worktree_config_enabling_rerere_makes_the_repository_enabled() {
         "[rerere]\n\tenabled = false\n",
     )
     .unwrap();
+    assert!(!worktree_enables_rerere(&root, &common, BUDGET));
+}
+
+#[test]
+fn a_worktree_config_include_is_followed() {
+    let (_dir, root) = repository();
+    let common = root.join(".git");
+    git(&root, &["config", "rerere.enabled", "false"]);
+    git(&root, &["config", "extensions.worktreeConfig", "true"]);
+    let linked = common.join("worktrees/feature");
+    std::fs::create_dir_all(&linked).unwrap();
+    std::fs::write(linked.join("extra.cfg"), "[rerere]\n\tenabled = true\n").unwrap();
+    std::fs::write(
+        linked.join("config.worktree"),
+        "[include]\n\tpath = extra.cfg\n",
+    )
+    .unwrap();
+
+    assert!(worktree_enables_rerere(&root, &common, BUDGET));
+}
+
+#[test]
+fn an_unreadable_worktree_config_counts_as_enabled() {
+    let (_dir, root) = repository();
+    let common = root.join(".git");
+    git(&root, &["config", "rerere.enabled", "false"]);
+    git(&root, &["config", "extensions.worktreeConfig", "true"]);
+    let linked = common.join("worktrees/feature");
+    std::fs::create_dir_all(&linked).unwrap();
+    std::fs::write(linked.join("config.worktree"), "[rerere\n\tbroken").unwrap();
+    assert!(worktree_enables_rerere(&root, &common, BUDGET));
+
+    // A readable file that does not set the key stays disabled.
+    std::fs::write(linked.join("config.worktree"), "[user]\n\tname = x\n").unwrap();
     assert!(!worktree_enables_rerere(&root, &common, BUDGET));
 }
