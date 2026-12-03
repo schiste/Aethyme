@@ -9506,8 +9506,10 @@ impl GitRepo {
         run_git(&self.root, &["switch", "-c", branch, revision]).map(|_| ())
     }
 
-    /// Restore the session ref after JJ detaches Git HEAD during a rebase.
-    /// The compare-and-swap prevents overwriting a concurrent branch edit.
+    /// Reattach Git HEAD after JJ detaches it during a rebase. JJ may have
+    /// already exported the rewritten bookmark to the session branch. For
+    /// a ref still at the old head, compare-and-swap prevents overwriting a
+    /// concurrent branch edit.
     pub(crate) fn reattach_rebased_session_branch(
         &self,
         branch: &str,
@@ -9515,7 +9517,11 @@ impl GitRepo {
         new_head: &str,
     ) -> Result<(), GitError> {
         let branch_ref = format!("refs/heads/{branch}");
-        run_git(&self.root, &["update-ref", &branch_ref, new_head, old_head])?;
+        if let Err(error) = run_git(&self.root, &["update-ref", &branch_ref, new_head, old_head])
+            && self.resolve_ref(&branch_ref).as_deref() != Some(new_head)
+        {
+            return Err(error);
+        }
         run_git(&self.root, &["switch", "--no-guess", branch])?;
         Ok(())
     }
