@@ -280,28 +280,19 @@ pub(super) fn byte_cap_cutoff(path: &Path, target_bytes: u64) -> io::Result<Opti
     }
 }
 
-/// What the byte-cap pass did, for the command's telemetry.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ByteCapTrim {
-    pub(super) cutoff: i64,
-    pub(super) trim: UnattendedTrim,
-}
-
-/// After the age rule has run: when the log is over `max_bytes`, drop its
-/// oldest rows until about `target_bytes` remain, by the same staged,
-/// locked, version-checked rewrite the age rule uses (a cutoff chosen from
-/// the byte target is just a later cutoff). `None` when the log is within
-/// the cap. A pass that runs out of its budget discards its staged
-/// temporary rather than recording a resume point: a resume record is for
-/// the age rule's cutoff, which is earlier than this one, so it would never
-/// be resumed.
-pub(super) fn trim_to_byte_cap(
-    main_root: &Path,
+/// The cutoff the byte cap adds to the age rule: when the log is over
+/// `max_bytes`, [`byte_cap_cutoff`] for `target_bytes`, else `None`. The
+/// trim stages once at the later of this and the age cutoff, so one rewrite
+/// does both jobs and a budget that runs out resumes like the age rule's
+/// (the log only grows between runs, so a later run's cutoff is never
+/// earlier than a recorded one and its staged rows stay valid). When the age
+/// rule alone would already bring the log under the cap, this can drop a
+/// little more than the cap needs, down to the target.
+pub(super) fn byte_cap_cutoff_if_over(
     path: &Path,
     max_bytes: u64,
     target_bytes: u64,
-    deadline: Instant,
-) -> io::Result<Option<ByteCapTrim>> {
+) -> io::Result<Option<i64>> {
     let len = match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() => metadata.len(),
         Ok(_) => return Ok(None),
@@ -311,80 +302,57 @@ pub(super) fn trim_to_byte_cap(
     if len <= max_bytes {
         return Ok(None);
     }
-    let Some(cutoff) = ({
-        let _span = crate::phase_telemetry::span("command_metrics_trim_cap_locate");
-        byte_cap_cutoff(path, target_bytes)?
-    }) else {
-        return Ok(None);
-    };
-    let (trim, _) = {
-        let _span = crate::phase_telemetry::span("command_metrics_trim_cap_rewrite");
-        trim_expired_rows_resuming(main_root, path, cutoff, deadline, None)?
-    };
-    if let UnattendedTrim::BudgetExhausted {
-        resume: Some(resume),
-        ..
-    } = &trim
-        && let Some(temporary) = resume.temporary_path(path)
-    {
-        remove_recorded_temporary(&temporary);
-    }
-    Ok(Some(ByteCapTrim { cutoff, trim }))
+    let _span = crate::phase_telemetry::span("command_metrics_trim_cap_locate");
+    byte_cap_cutoff(path, target_bytes)
 }
 
-/// Record the byte-cap pass in the command's telemetry: counters by outcome
-/// and a `command_metrics_trim_cap` attachment with the bytes and rows the
-/// cap dropped.
-fn record_byte_cap_trim(result: &io::Result<Option<ByteCapTrim>>) {
+/// Record the byte cap's part of an unattended trim in the command's
+/// telemetry: counters by outcome and a `command_metrics_trim_cap`
+/// attachment. `cap_cutoff` is what [`byte_cap_cutoff_if_over`] found;
+/// `None` means the log was within the cap. The pass drops the age rule's
+/// rows too, so the dropped counts are the whole pass's.
+fn record_byte_cap_trim(cap_cutoff: Option<i64>, result: &io::Result<UnattendedTrim>) {
     let add = |name| crate::phase_telemetry::add(name, Duration::ZERO);
+    let Some(cap_cutoff) = cap_cutoff else {
+        add("command_metrics_trim_cap_not_needed");
+        return;
+    };
     let mut fields = serde_json::Map::new();
     fields.insert("max_bytes".into(), COMMAND_METRICS_MAX_BYTES.into());
     fields.insert("target_bytes".into(), COMMAND_METRICS_TARGET_BYTES.into());
+    fields.insert("cap_cutoff_ms".into(), cap_cutoff.into());
     let outcome = match result {
         Err(_) => {
             add("command_metrics_trim_cap_failed");
             "failed"
         }
-        Ok(None) => {
-            add("command_metrics_trim_cap_not_needed");
-            return;
+        Ok(UnattendedTrim::Finished {
+            outcome:
+                MetricsTrim::Trimmed {
+                    bytes_before,
+                    bytes_after,
+                    ..
+                },
+            rows,
+        }) => {
+            add("command_metrics_trim_cap_trimmed");
+            fields.insert("bytes_before".into(), (*bytes_before).into());
+            fields.insert("bytes_after".into(), (*bytes_after).into());
+            fields.insert(
+                "cap_pass_bytes_dropped".into(),
+                bytes_before.saturating_sub(*bytes_after).into(),
+            );
+            fields.insert("cap_pass_rows_dropped".into(), rows.removed.into());
+            "trimmed"
         }
-        Ok(Some(ByteCapTrim { cutoff, trim })) => {
-            fields.insert("cutoff_ms".into(), (*cutoff).into());
-            match trim {
-                UnattendedTrim::Finished {
-                    outcome:
-                        MetricsTrim::Trimmed {
-                            bytes_before,
-                            bytes_after,
-                            ..
-                        },
-                    rows,
-                } => {
-                    add("command_metrics_trim_cap_trimmed");
-                    fields.insert("bytes_before".into(), (*bytes_before).into());
-                    fields.insert("bytes_after".into(), (*bytes_after).into());
-                    fields.insert(
-                        "cap_bytes_dropped".into(),
-                        bytes_before.saturating_sub(*bytes_after).into(),
-                    );
-                    fields.insert("cap_rows_dropped".into(), rows.removed.into());
-                    "trimmed"
-                }
-                UnattendedTrim::BudgetExhausted { .. } => {
-                    add("command_metrics_trim_cap_budget_exhausted");
-                    "budget_exhausted"
-                }
-                UnattendedTrim::ClockSuspect { .. } => {
-                    add("command_metrics_trim_cap_clock_suspect");
-                    "clock_suspect"
-                }
-                UnattendedTrim::Unsupported => "unsupported",
-                UnattendedTrim::Finished { .. } => {
-                    add("command_metrics_trim_cap_not_applied");
-                    "not_applied"
-                }
-            }
+        Ok(UnattendedTrim::BudgetExhausted { bytes_scanned, .. }) => {
+            add("command_metrics_trim_cap_budget_exhausted");
+            fields.insert("bytes_scanned".into(), (*bytes_scanned).into());
+            "budget_exhausted"
+        }
+        Ok(_) => {
+            add("command_metrics_trim_cap_not_applied");
+            "not_applied"
         }
     };
     fields.insert("outcome".into(), outcome.into());
@@ -1367,7 +1335,22 @@ impl crate::Broker {
         let _span = crate::phase_telemetry::span("command_metrics_trim");
         let main_root = self.main_root();
         let path = main_root.join(crate::retention::COMMAND_METRICS_LOG);
-        let cutoff = super::cutoff(super::utc_day_floor_ms(now_ms), policy.command_metrics_days);
+        let age_cutoff =
+            super::cutoff(super::utc_day_floor_ms(now_ms), policy.command_metrics_days);
+        // A log over the byte cap is staged once, at the later of the age
+        // cutoff and the cutoff that keeps about the target's worth of rows.
+        let cap_cutoff = match byte_cap_cutoff_if_over(
+            &path,
+            COMMAND_METRICS_MAX_BYTES,
+            COMMAND_METRICS_TARGET_BYTES,
+        ) {
+            Ok(cap_cutoff) => cap_cutoff,
+            Err(error) => {
+                crate::warn_unrecorded::<(), _>("locate the command metrics byte cap", Err(error));
+                None
+            }
+        };
+        let cutoff = cap_cutoff.map_or(age_cutoff, |cap| cap.max(age_cutoff));
         let recorded_resume = store
             .meta_get(UNATTENDED_TRIM_RESUME_KEY)
             .ok()
@@ -1391,6 +1374,7 @@ impl crate::Broker {
             Err(error) => (Err(error), 0),
         };
         record_unattended_trim(&result, resumed_from_bytes, started.elapsed());
+        record_byte_cap_trim(cap_cutoff, &result);
         // A new resume record replaces the old one; any other outcome
         // clears it (its temporary was resumed, published or removed).
         match &result {
@@ -1410,38 +1394,6 @@ impl crate::Broker {
             Ok(trim) => record_next_due(trim.next_due_in_ms()),
             Err(error) => {
                 crate::warn_unrecorded::<(), _>("trim the command metrics log", Err(error));
-            }
-        }
-        // Only after the age rule finished: a log still being staged under
-        // it is not yet at its post-age size.
-        if matches!(
-            result,
-            Ok(UnattendedTrim::Finished {
-                outcome: MetricsTrim::Trimmed { .. } | MetricsTrim::NothingExpired { .. },
-                ..
-            })
-        ) {
-            let capped = trim_to_byte_cap(
-                main_root,
-                &path,
-                COMMAND_METRICS_MAX_BYTES,
-                COMMAND_METRICS_TARGET_BYTES,
-                started + budget,
-            );
-            record_byte_cap_trim(&capped);
-            // Not capped yet: try again soon rather than in a day.
-            if matches!(
-                capped,
-                Err(_)
-                    | Ok(Some(ByteCapTrim {
-                        trim: UnattendedTrim::BudgetExhausted { .. },
-                        ..
-                    }))
-            ) {
-                record_next_due(UNATTENDED_TRIM_RETRY_MS);
-            }
-            if let Err(error) = capped {
-                crate::warn_unrecorded::<(), _>("cap the command metrics log by size", Err(error));
             }
         }
     }
@@ -2850,18 +2802,20 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn byte_cap_trims_an_oversized_log_to_the_target_keeping_the_newest_rows() {
+    fn byte_cap_cutoff_trims_an_oversized_log_to_the_target_keeping_the_newest_rows() {
         let root = tempfile::tempdir().unwrap();
         let content = timed_rows(1_000);
         let path = log(root.path(), &content);
         let max = content.len() as u64 - 1;
         let target = content.len() as u64 / 4;
 
-        let capped = trim_to_byte_cap(root.path(), &path, max, target, far_deadline())
+        let cutoff = byte_cap_cutoff_if_over(&path, max, target)
             .unwrap()
             .expect("over the cap");
+        let outcome =
+            trim_expired_rows_unattended(root.path(), &path, cutoff, far_deadline()).unwrap();
 
-        let rows = trimmed_rows(&capped.trim);
+        let rows = trimmed_rows(&outcome);
         let after = std::fs::read_to_string(&path).unwrap();
         assert!(
             content.ends_with(&after),
@@ -2871,40 +2825,77 @@ mod tests {
         assert!(after.len() as u64 > target - 64, "about the target is kept");
         assert_eq!(rows.removed + rows.kept, 1_000);
         assert_eq!(rows.kept as usize, after.lines().count());
-        assert_eq!(
-            after.lines().last().unwrap(),
-            content.lines().last().unwrap()
-        );
-        let directory = path.parent().unwrap();
-        assert_eq!(std::fs::read_dir(directory).unwrap().count(), 1);
+        assert_eq!(temporaries(&path), Vec::<String>::new());
     }
 
     #[cfg(unix)]
     #[test]
-    fn byte_cap_leaves_a_log_within_the_cap_untouched() {
+    fn a_log_within_the_cap_adds_no_cutoff_and_is_untouched() {
         let root = tempfile::tempdir().unwrap();
         let content = timed_rows(100);
         let path = log(root.path(), &content);
-        let inode = {
-            use std::os::unix::fs::MetadataExt;
-            std::fs::metadata(&path).unwrap().ino()
-        };
 
-        let capped = trim_to_byte_cap(
+        let cutoff =
+            byte_cap_cutoff_if_over(&path, content.len() as u64, content.len() as u64 / 2).unwrap();
+
+        assert_eq!(cutoff, None);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_byte_cap_pass_interrupted_by_the_budget_resumes_and_finishes() {
+        let root = tempfile::tempdir().unwrap();
+        let content = timed_rows(1_000);
+        let path = log(root.path(), &content);
+        let max = content.len() as u64 - 1;
+        let target = content.len() as u64 / 4;
+        let cutoff = byte_cap_cutoff_if_over(&path, max, target)
+            .unwrap()
+            .expect("over the cap");
+
+        // The first pass runs out of budget partway through the old rows and
+        // keeps its staged temporary and a resume point.
+        let resume = exhausted(stage_rows(&path, cutoff, None, Some(100)));
+        assert!(resume.source_offset > 0);
+        assert_eq!(temporaries(&path), vec![resume.temporary.clone()]);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            content,
+            "unchanged"
+        );
+
+        // Writers append meanwhile; the next pass, with the log's new cap
+        // cutoff, continues from the resume point and publishes.
+        append(&path, "{\"ts\":5000,\"command\":\"status\"}\n");
+        let later = byte_cap_cutoff_if_over(&path, max, target)
+            .unwrap()
+            .expect("still over the cap")
+            .max(cutoff);
+        let second = stage_rows(&path, later, Some(&resume), None);
+        assert_eq!(second.resumed_from_bytes, resume.source_offset);
+        let staged = second.result.unwrap_or_else(|done| panic!("{done:?}"));
+        let outcome = publish_staged_rows(
             root.path(),
             &path,
-            content.len() as u64,
-            content.len() as u64 / 2,
-            far_deadline(),
+            later,
+            staged,
+            3,
+            Duration::ZERO,
+            &mut |_| {},
         )
         .unwrap();
 
-        assert_eq!(capped, None);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
-        {
-            use std::os::unix::fs::MetadataExt;
-            assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
-        }
+        trimmed_rows(&outcome);
+        let after = std::fs::read_to_string(&path).unwrap();
+        let all = format!("{content}{{\"ts\":5000,\"command\":\"status\"}}\n");
+        assert!(all.ends_with(&after), "the newest rows are kept in order");
+        assert!(
+            after.len() as u64 <= target + 40,
+            "about the target remains"
+        );
+        assert!(after.ends_with("{\"ts\":5000,\"command\":\"status\"}\n"));
+        assert!(temporaries(&path).is_empty());
     }
 
     #[cfg(unix)]

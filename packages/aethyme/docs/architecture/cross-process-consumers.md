@@ -2878,28 +2878,31 @@ whole file. Now:
   `command_metrics_trim_unsupported`, `command_metrics_trim_failed` and
   `command_metrics_trim_tail_recovered`.
 - **Byte cap (changed 2026-12-03).** Age alone left the busiest repository's
-  log at 835 MB (538,000 rows) inside the window. After an age pass that
-  finished (`trimmed` or `nothing_expired`), a log still larger than 256 MiB
-  (`COMMAND_METRICS_MAX_BYTES`) is cut to about 192 MiB
+  log at 835 MB (538,000 rows) inside the window. A log larger than 256 MiB
+  (`COMMAND_METRICS_MAX_BYTES`) when a trim starts is cut to about 192 MiB
   (`COMMAND_METRICS_TARGET_BYTES`) by dropping its oldest rows. The target
   becomes a cutoff: a seek to `len - target` finds the first timestamped
-  row after it, and its `ts` is the cutoff of a second pass of the same
-  staged, locked, version-checked rewrite as the age rule, so every safety
-  rule above applies unchanged (malformed lines and rows sharing the
-  cutoff's `ts` are kept, so the result can slightly exceed the target). A
-  cap pass that runs out of budget discards its temporary (no resume
-  record) and schedules the next trim 30 minutes ahead. The two sizes are
-  constants, not `[retention]` fields, because the policy's bytes are part
-  of each plan's authorization digest; the reviewed `gc apply` stays
-  age-only. Telemetry: spans `command_metrics_trim_cap_locate` and
-  `command_metrics_trim_cap_rewrite`; the attachment
-  `command_metrics_trim_cap` with `outcome` (`trimmed`, `budget_exhausted`,
-  `clock_suspect`, `not_applied`, `unsupported`, `failed`), `max_bytes`,
-  `target_bytes`, `cutoff_ms` and, when `trimmed`, `bytes_before`,
-  `bytes_after`, `cap_bytes_dropped` and `cap_rows_dropped`; counters
+  row after it, and its `ts` is the cap cutoff. The trim then stages once at
+  the later of the age cutoff and the cap cutoff, so a single staged,
+  locked, version-checked rewrite does both jobs and every safety rule above
+  applies unchanged; a budget that runs out records a resume point like the
+  age rule's and the next run continues from it (the log only grows between
+  runs, so a later run's cutoff is never earlier than a recorded one).
+  Malformed lines and rows sharing the cutoff's `ts` are kept, so the result
+  can slightly exceed the target, and when the age rule alone would already
+  bring the log under the cap the pass can drop a little more than needed,
+  down to the target. The two sizes are constants, not `[retention]`
+  fields, because the policy's bytes are part of each plan's authorization
+  digest; the reviewed `gc apply` stays age-only. Telemetry: span
+  `command_metrics_trim_cap_locate` (inside `command_metrics_trim`, with the
+  usual stage and publish spans); the attachment `command_metrics_trim_cap`,
+  present only when the log was over the cap, with `outcome` (`trimmed`,
+  `budget_exhausted`, `not_applied`, `failed`), `max_bytes`, `target_bytes`,
+  `cap_cutoff_ms` and, when `trimmed`, `bytes_before`, `bytes_after`,
+  `cap_pass_bytes_dropped` and `cap_pass_rows_dropped` (the whole pass's, age
+  rows included) or, when `budget_exhausted`, `bytes_scanned`; counters
   `command_metrics_trim_cap_trimmed`, `command_metrics_trim_cap_not_needed`,
   `command_metrics_trim_cap_budget_exhausted`,
-  `command_metrics_trim_cap_clock_suspect`,
   `command_metrics_trim_cap_not_applied` and
   `command_metrics_trim_cap_failed`.
 
