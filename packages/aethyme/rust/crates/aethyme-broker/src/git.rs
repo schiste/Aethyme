@@ -10469,6 +10469,12 @@ impl GitRepo {
                 )?;
             }
             if forget_jj_workspace {
+                let remove_error = |stderr| GitError::Git {
+                    args: format!("remove forgotten JJ worktree {}", worktree.display()),
+                    stderr,
+                };
+                let pinned = crate::gc::PinnedTreeRemoval::open(worktree)
+                    .map_err(|error| remove_error(error.to_string()))?;
                 let worktree_pointer = worktree.join(".git");
                 let registered_pointer =
                     fs::read(&worktree_pointer).map_err(|error| GitError::Git {
@@ -10489,32 +10495,30 @@ impl GitRepo {
                         stderr,
                     })?;
                 // Modern JJ also unregisters the Git worktree when it
-                // forgets a colocated workspace. The exact registration
-                // proved above must have disappeared and the checkout must
-                // still carry its original pointer before removing it.
+                // forgets a colocated workspace. It may delete the checkout's
+                // .git file too. Never remove a checkout re-registered since
+                // the forget, or a replacement for the directory we pinned.
                 if fs::symlink_metadata(&admin)
                     .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
                 {
-                    if !fs::symlink_metadata(worktree).is_ok_and(|metadata| metadata.is_dir())
-                        || !fs::read(&worktree_pointer)
-                            .is_ok_and(|pointer| pointer == registered_pointer)
-                    {
-                        return Err(GitError::Git {
-                            args: format!("remove forgotten JJ worktree {}", worktree.display()),
-                            stderr: "the checkout changed after JJ unregistered it; preserved it"
-                                .into(),
-                        });
+                    let pointer_preserved = match fs::symlink_metadata(&worktree_pointer) {
+                        Ok(metadata) if metadata.is_file() => fs::read(&worktree_pointer)
+                            .is_ok_and(|pointer| pointer == registered_pointer),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                        _ => false,
+                    };
+                    if !pointer_preserved {
+                        return Err(remove_error(
+                            "the checkout changed after JJ unregistered it; preserved it".into(),
+                        ));
                     }
-                    let outcome = crate::removal::remove_tree(worktree);
-                    return if outcome.removed {
-                        Ok(())
-                    } else {
-                        Err(GitError::Git {
-                            args: format!("remove forgotten JJ worktree {}", worktree.display()),
-                            stderr: outcome
-                                .error
-                                .unwrap_or_else(|| "the checkout remains".into()),
-                        })
+                    let _span = crate::phase_telemetry::span("jj_workspace_remove");
+                    return match pinned.remove_with_observed_file_bytes(None, None) {
+                        Ok((crate::gc::TreeRemoval::Complete, _)) => Ok(()),
+                        Ok((crate::gc::TreeRemoval::Interrupted, _)) => {
+                            Err(remove_error("the checkout remains".into()))
+                        }
+                        Err(error) => Err(remove_error(error.source.to_string())),
                     };
                 }
             }

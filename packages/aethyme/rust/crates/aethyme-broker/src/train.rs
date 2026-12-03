@@ -232,8 +232,16 @@ impl Broker {
                 // Moving to a subset can abandon the original conflicted
                 // revision. Read its paths before changing the workspace.
                 let files = conflict_files(workspace, &conflicts).map_err(train_refused)?;
-                let culprit = isolate_conflicted_session(workspace, base_sha, &candidates)
-                    .map_err(train_refused)?;
+                let (culprit, files) = isolate_train_failure(&candidates, files, |subset| {
+                    set_train_revision(workspace, base_sha, subset).map_err(train_refused)?;
+                    let conflicts = conflict_change_ids(workspace).map_err(train_refused)?;
+                    if conflicts.is_empty() {
+                        return Ok(None);
+                    }
+                    conflict_files(workspace, &conflicts)
+                        .map(Some)
+                        .map_err(train_refused)
+                })?;
                 self.record_train_bisection(
                     root,
                     train_id,
@@ -709,74 +717,57 @@ impl Broker {
         base_sha: &str,
         candidates: &[crate::store::VerifiedTrainSession],
     ) -> Result<usize, BrokerOpError> {
-        let mut subset = candidates.to_vec();
-        while subset.len() > 1 {
-            let midpoint = subset.len().div_ceil(2);
-            let halves = [&subset[..midpoint], &subset[midpoint..]];
-            let mut failing_half = None;
-            for half in halves {
-                set_train_revision(workspace, base_sha, half).map_err(train_refused)?;
-                if !conflict_change_ids(workspace)
-                    .map_err(train_refused)?
-                    .is_empty()
-                {
-                    continue;
-                }
-                let gate_head = materialize_gate_head(workspace)?;
-                let gate_started = Instant::now();
-                let outcomes = match self.run_train_gates(workspace) {
-                    Ok(outcomes) => outcomes,
-                    Err(error) => {
-                        self.record_train_gate_error(
-                            root,
-                            train_id,
-                            gate_run_id,
-                            base_sha,
-                            gate_head.trim(),
-                            half,
-                            true,
-                            elapsed_ms(gate_started),
-                            &error,
-                        );
-                        return Err(error);
-                    }
-                };
-                self.record_train_gate_events(
-                    root,
-                    train_id,
-                    gate_run_id,
-                    base_sha,
-                    gate_head.trim(),
-                    half,
-                    &outcomes,
-                    true,
-                );
-                match train_gate_decision(&outcomes) {
-                    TrainGateDecision::Incomplete => {
-                        let gates = incomplete_gate_names(&outcomes);
-                        return Err(train_refused(format!(
-                            "train bisection gates did not produce a verdict ({gates}); no session was ejected"
-                        )));
-                    }
-                    TrainGateDecision::Fail => {
-                        failing_half = Some(half.to_vec());
-                        break;
-                    }
-                    TrainGateDecision::Pass => {}
-                }
+        let (culprit, ()) = isolate_train_failure(candidates, (), |subset| {
+            set_train_revision(workspace, base_sha, subset).map_err(train_refused)?;
+            if !conflict_change_ids(workspace)
+                .map_err(train_refused)?
+                .is_empty()
+            {
+                return Err(train_refused(
+                    "train gate bisection encountered an unresolved conflict",
+                ));
             }
-            let Some(next) = failing_half else {
-                // Each half passes by itself: the failure is an interaction.
-                // Ejecting the last entry in merge-queue order is stable.
-                return deterministic_subset_culprit(candidates, &subset).map_err(train_refused);
+            let gate_head = materialize_gate_head(workspace)?;
+            let gate_started = Instant::now();
+            let outcomes = match self.run_train_gates(workspace) {
+                Ok(outcomes) => outcomes,
+                Err(error) => {
+                    self.record_train_gate_error(
+                        root,
+                        train_id,
+                        gate_run_id,
+                        base_sha,
+                        gate_head.trim(),
+                        subset,
+                        true,
+                        elapsed_ms(gate_started),
+                        &error,
+                    );
+                    return Err(error);
+                }
             };
-            subset = next;
-        }
-        let culprit_id = subset[0].session_id;
-        candidates
-            .iter()
-            .position(|candidate| candidate.session_id == culprit_id)
-            .ok_or_else(|| train_refused("gate bisection lost its candidate session"))
+            self.record_train_gate_events(
+                root,
+                train_id,
+                gate_run_id,
+                base_sha,
+                gate_head.trim(),
+                subset,
+                &outcomes,
+                true,
+            );
+            match train_gate_decision(&outcomes) {
+                TrainGateDecision::Incomplete => {
+                    let gates = incomplete_gate_names(&outcomes);
+                    Err(train_refused(format!(
+                        "train bisection gates did not produce a verdict ({gates}); no session was ejected"
+                    )))
+                }
+                TrainGateDecision::Fail => Ok(Some(())),
+                TrainGateDecision::Pass => Ok(None),
+            }
+        })?;
+        Ok(culprit)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -905,36 +896,6 @@ fn conflict_change_ids(workspace: &Path) -> Result<Vec<String>, String> {
     ids.sort();
     ids.dedup();
     Ok(ids)
-}
-
-fn isolate_conflicted_session(
-    workspace: &Path,
-    base_sha: &str,
-    candidates: &[crate::store::VerifiedTrainSession],
-) -> Result<usize, String> {
-    let mut subset = candidates.to_vec();
-    while subset.len() > 1 {
-        let midpoint = subset.len().div_ceil(2);
-        let halves = [&subset[..midpoint], &subset[midpoint..]];
-        let mut conflicting_half = None;
-        for half in halves {
-            set_train_revision(workspace, base_sha, half)?;
-            if !conflict_change_ids(workspace)?.is_empty() {
-                conflicting_half = Some(half.to_vec());
-                break;
-            }
-        }
-        let Some(next) = conflicting_half else {
-            // The conflict requires an interaction between otherwise clean
-            // subsets. Eject the last candidate in queue order deterministically.
-            return deterministic_subset_culprit(candidates, &subset);
-        };
-        subset = next;
-    }
-    candidates
-        .iter()
-        .position(|candidate| candidate.session_id == subset[0].session_id)
-        .ok_or_else(|| "conflict bisection lost its candidate session".into())
 }
 
 fn conflict_files(workspace: &Path, change_ids: &[String]) -> Result<Vec<String>, String> {
@@ -1078,17 +1039,52 @@ fn incomplete_gate_names(outcomes: &[crate::gates::GateRunOutcome]) -> String {
         .join(", ")
 }
 
-fn deterministic_subset_culprit(
+/// Narrow a known failure to a subset where removing any individual
+/// session makes the observed failure disappear. A cross-half interaction
+/// requires probing deletions, since neither half alone reproduces it.
+fn isolate_train_failure<T>(
     candidates: &[crate::store::VerifiedTrainSession],
-    subset: &[crate::store::VerifiedTrainSession],
-) -> Result<usize, String> {
-    let Some(last) = subset.last() else {
-        return Err("train bisection reached an empty candidate subset".into());
-    };
-    candidates
-        .iter()
-        .position(|candidate| candidate.session_id == last.session_id)
-        .ok_or_else(|| "train bisection lost its candidate session".into())
+    mut failure: T,
+    mut probe: impl FnMut(&[crate::store::VerifiedTrainSession]) -> Result<Option<T>, BrokerOpError>,
+) -> Result<(usize, T), BrokerOpError> {
+    let _span = crate::phase_telemetry::span("train_bisect");
+    let mut subset = candidates.to_vec();
+    'minimize: while subset.len() > 1 {
+        let midpoint = subset.len().div_ceil(2);
+        if let Some(result) = probe(&subset[..midpoint])? {
+            subset.truncate(midpoint);
+            failure = result;
+            continue;
+        }
+        if let Some(result) = probe(&subset[midpoint..])? {
+            subset = subset.split_off(midpoint);
+            failure = result;
+            continue;
+        }
+        // At size two the two halves already cover every single deletion.
+        if subset.len() > 2 {
+            for index in (0..subset.len()).rev() {
+                let mut reduced = subset.clone();
+                reduced.remove(index);
+                if let Some(result) = probe(&reduced)? {
+                    subset = reduced;
+                    failure = result;
+                    continue 'minimize;
+                }
+            }
+        }
+        break;
+    }
+
+    let culprit = subset
+        .last()
+        .and_then(|last| {
+            candidates
+                .iter()
+                .position(|item| item.session_id == last.session_id)
+        })
+        .ok_or_else(|| train_refused("train bisection lost its candidate session"))?;
+    Ok((culprit, failure))
 }
 
 fn train_refused(reason: impl Into<String>) -> BrokerOpError {
@@ -1157,10 +1153,19 @@ mod tests {
     }
 
     #[test]
-    fn interaction_bisection_ejects_the_last_candidate_in_the_failing_subset() {
+    fn interaction_bisection_preserves_unrelated_sessions_on_both_halves() {
         let candidates = (1..=8).map(candidate).collect::<Vec<_>>();
-        let subset = candidates[2..4].to_vec();
-        assert_eq!(deterministic_subset_culprit(&candidates, &subset), Ok(3));
+        let reproduces = |subset: &[crate::store::VerifiedTrainSession]| {
+            let ids = subset
+                .iter()
+                .map(|item| item.session_id)
+                .collect::<Vec<_>>();
+            Ok((ids.contains(&2) && ids.contains(&5)).then_some(ids))
+        };
+        let (index, minimal) =
+            isolate_train_failure(&candidates, (1..=8).collect(), reproduces).unwrap();
+        assert_eq!(candidates[index].session_id, 5);
+        assert_eq!(minimal, [2, 5]);
     }
 
     #[test]

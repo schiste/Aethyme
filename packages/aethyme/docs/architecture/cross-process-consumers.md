@@ -6942,7 +6942,10 @@ initialization). Also recorded are `agent_execution_start` (spawn through
 release of a gated agent),
 `broker_event_sink_flush` (pending JSONL outbox writes),
 `broker_optimization_metrics` (SQLite audit-event aggregation), and
-`integration_train` (train assembly, candidate gates and publication). These
-are operation names only; IDs, paths and task text stay in event fields, not
+`integration_train` (train assembly, candidate gates and publication),
+`train_bisect` (isolating the sessions needed to reproduce a conflict or gate
+failure), and `jj_workspace_remove` (deleting the pinned checkout after JJ
+unregisters it). These are operation names only; IDs, paths and task text stay
+in event fields, not
 metric names. The existing per-child command timing records the JJ and gate
 process duration.
