@@ -2244,33 +2244,45 @@ fn reading_the_default_branch_leaves_the_recovery_plan_unchanged() {
 
 // Set AETHYME_TEST_REAL_JJ to an absolute executable path to exercise the
 // optional backend without enabling JJ in the surrounding pure-Git fixtures.
-#[test]
-fn colocated_train_runs_git_pre_push_before_native_bookmark_transfer() {
-    let Some(jj) = std::env::var_os("AETHYME_TEST_REAL_JJ") else {
-        return;
-    };
+fn real_jj_fixture() -> Option<Fixture> {
+    let jj = std::env::var_os("AETHYME_TEST_REAL_JJ")?;
     let fixture = Fixture::new();
     std::os::unix::fs::symlink(std::fs::canonicalize(jj).unwrap(), fixture.bin.join("jj")).unwrap();
-    let config = fixture.storage.owner_path().join("jj-config");
-    let environment = [
-        ("XDG_CONFIG_HOME", config.to_str().unwrap()),
-        ("JJ_USER", "Fixture"),
-        ("JJ_EMAIL", "fixture@example.invalid"),
-    ];
-    let run = |args: &[&str]| fixture.run_with_env(args, &environment);
-    let successful = |args: &[&str]| {
-        let output = run(args);
-        assert!(
-            output.status.success(),
-            "{args:?}: {}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
-    };
-
     fixture.set_config_raw("[vcs]\nbackend = 'jj'\n[delivery]\npush_session_branches = true\n");
     fixture.git_env(&["remote", "set-head", "origin", "main"]);
+    Some(fixture)
+}
+
+fn run_real_jj_broker(fixture: &Fixture, args: &[&str]) -> Output {
+    let config = fixture.storage.owner_path().join("jj-config");
+    fixture.run_with_env(
+        args,
+        &[
+            ("XDG_CONFIG_HOME", config.to_str().unwrap()),
+            ("JJ_USER", "Fixture"),
+            ("JJ_EMAIL", "fixture@example.invalid"),
+        ],
+    )
+}
+
+fn successful_jj_broker(fixture: &Fixture, args: &[&str]) -> serde_json::Value {
+    let output = run_real_jj_broker(fixture, args);
+    assert!(
+        output.status.success(),
+        "{args:?}: {}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn colocated_train_runs_git_pre_push_before_native_bookmark_transfer() {
+    let Some(fixture) = real_jj_fixture() else {
+        return;
+    };
+    let run = |args: &[&str]| run_real_jj_broker(&fixture, args);
+    let successful = |args: &[&str]| successful_jj_broker(&fixture, args);
     let mut sessions = Vec::new();
     for file in ["first.txt", "second.txt"] {
         let started = successful(&["start", "--task", file, "--json"]);
@@ -2373,4 +2385,151 @@ fn colocated_train_runs_git_pre_push_before_native_bookmark_transfer() {
         }),
         "expected the exact native fetch in the operation journal: {operations:#?}"
     );
+}
+
+#[test]
+fn colocated_train_and_sync_write_runtime_audit_events() {
+    let Some(fixture) = real_jj_fixture() else {
+        return;
+    };
+    let started_at = std::time::Instant::now();
+    let run = |args: &[&str]| successful_jj_broker(&fixture, args);
+    let start = |name| {
+        let report = run(&["start", "--task", name, "--json"]);
+        (
+            report["id"].as_i64().unwrap(),
+            PathBuf::from(report["worktree_path"].as_str().unwrap()),
+        )
+    };
+    let (conflicted_id, conflicted_path) = start("sync audit");
+    fixture.commit(
+        &conflicted_path,
+        "tracked.txt",
+        "agent\n",
+        "change tracked file",
+    );
+    fixture.commit(
+        &fixture.repo,
+        "tracked.txt",
+        "upstream\n",
+        "advance tracked file",
+    );
+    git(
+        &fixture.repo,
+        &["push", "-q", fixture.remote.to_str().unwrap(), "main"],
+    );
+    let base = git_output(&fixture.remote, &["rev-parse", "refs/heads/main"]);
+    let conflict = run(&["sync", "--all", "--json"]);
+    assert_eq!(conflict["failures"], serde_json::json!([]));
+    assert_eq!(
+        conflict["reports"][0]["conflicts"],
+        serde_json::json!(["tracked.txt"])
+    );
+    let notice = conflicted_path.join(".aethyme/broker-action-required.md");
+    assert!(notice.is_file());
+    std::fs::write(conflicted_path.join("tracked.txt"), "resolved\n").unwrap();
+    let resolved = run(&["sync", "--all", "--json"]);
+    assert_eq!(resolved["reports"][0]["conflicts"], serde_json::json!([]));
+    assert!(!notice.exists());
+
+    let (first_id, first_path) = start("train audit first");
+    let (second_id, second_path) = start("train audit second");
+    let train_file = "train conflict.txt";
+    for (id, path, text) in [
+        (first_id, first_path, "first\n"),
+        (second_id, second_path, "second\n"),
+    ] {
+        fixture.commit(&path, train_file, text, "add shared path");
+        let submitted = run(&["submit", "--session", &id.to_string(), "--json"]);
+        assert_eq!(submitted["entry"]["status"], "verified");
+    }
+    let train = run(&["train", "--json"]);
+    assert_eq!(train["session_ids"], serde_json::json!([first_id]));
+    let train_id = train["train_id"].as_str().unwrap();
+
+    let mirror =
+        std::fs::read_to_string(fixture.repo.join(".aethyme/telemetry/events.jsonl")).unwrap();
+    let events = mirror
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    let session_event = |id, stage| {
+        events
+            .iter()
+            .find(|event| event["session_id"] == id && event["stage"] == stage)
+            .unwrap_or_else(|| panic!("missing runtime {stage} event for session {id}"))
+    };
+    let database = rusqlite::Connection::open(fixture.repo.join(".aethyme/broker.db")).unwrap();
+    for (id, stage, outcome, expected_base, paths) in [
+        (conflicted_id, "workspace_create", "ok", None, &[][..]),
+        (
+            conflicted_id,
+            "rebase_sync",
+            "conflict",
+            Some(base.as_str()),
+            &["tracked.txt"][..],
+        ),
+        (
+            conflicted_id,
+            "conflict_detected",
+            "conflict",
+            Some(base.as_str()),
+            &["tracked.txt"][..],
+        ),
+        (
+            conflicted_id,
+            "conflict_resolved",
+            "ok",
+            Some(base.as_str()),
+            &["tracked.txt"][..],
+        ),
+        (
+            second_id,
+            "train_bisect",
+            "bisected",
+            Some(base.as_str()),
+            &[train_file][..],
+        ),
+        (
+            first_id,
+            "train_assemble",
+            "ok",
+            Some(base.as_str()),
+            &[][..],
+        ),
+        (first_id, "pr_push", "ok", Some(base.as_str()), &[][..]),
+    ] {
+        let event = session_event(id, stage);
+        assert_eq!(event["outcome"], outcome, "{event}");
+        let creation = session_event(id, "workspace_create");
+        assert!(!creation["trace_id"].as_str().unwrap().is_empty());
+        assert_eq!(event["trace_id"], creation["trace_id"]);
+        assert_eq!(event["conflicted_files_json"], serde_json::json!(paths));
+        if let Some(expected_base) = expected_base {
+            assert_eq!(event["base_target_sha"], expected_base);
+        }
+        let duration = event["duration_ms"].as_u64().unwrap();
+        assert!(u128::from(duration) <= started_at.elapsed().as_millis());
+        if stage == "conflict_resolved" {
+            assert!(duration > 0);
+        }
+        if stage.starts_with("train_") || stage == "pr_push" {
+            assert_eq!(event["train_id"], train_id);
+        }
+        let row: (String, String, i64, String) = database
+            .query_row(
+                "SELECT trace_id, stage, duration_ms, conflicted_files_json
+                 FROM broker_events WHERE event_id = ?1",
+                [event["event_id"].as_i64().unwrap()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(event["trace_id"], row.0);
+        assert_eq!(event["stage"], row.1);
+        assert_eq!(event["duration_ms"], row.2);
+        assert_eq!(
+            event["conflicted_files_json"],
+            serde_json::from_str::<serde_json::Value>(&row.3).unwrap()
+        );
+    }
 }
