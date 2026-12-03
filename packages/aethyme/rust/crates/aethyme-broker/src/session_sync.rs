@@ -435,6 +435,9 @@ impl crate::Broker {
                 path.display()
             ))
         })?;
+        if session.origin == crate::SessionOrigin::Spawned {
+            crate::merge::require_session_checkout_identity(&session, &worktree, None)?;
+        }
         let repository_default = tracked_default(self.repo_handle()).ok_or_else(|| {
             sync_refused(
                 "the main checkout tracks no fetched default branch; set origin/HEAD with `git remote set-head origin --auto`",
@@ -605,6 +608,11 @@ impl crate::Broker {
             }
         }
         let after = worktree.head_commit()?;
+        // JJ represents @ as uncommitted changes over the Git-visible parent.
+        // Reattach to that parent, never to the auto-snapshot in @.
+        if session.origin == crate::SessionOrigin::Spawned && worktree.current_branch()? == "HEAD" {
+            worktree.reattach_rebased_session_branch(&session.branch, &before, &after)?;
+        }
         self.store()
             .set_session_diff_base(session_id, &default_commit)?;
 

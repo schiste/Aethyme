@@ -9501,6 +9501,20 @@ impl GitRepo {
         run_git(&self.root, &["switch", "-c", branch, revision]).map(|_| ())
     }
 
+    /// Restore the session ref after JJ detaches Git HEAD during a rebase.
+    /// The compare-and-swap prevents overwriting a concurrent branch edit.
+    pub(crate) fn reattach_rebased_session_branch(
+        &self,
+        branch: &str,
+        old_head: &str,
+        new_head: &str,
+    ) -> Result<(), GitError> {
+        let branch_ref = format!("refs/heads/{branch}");
+        run_git(&self.root, &["update-ref", &branch_ref, new_head, old_head])?;
+        run_git(&self.root, &["switch", "--no-guess", branch])?;
+        Ok(())
+    }
+
     // Respect an operator's effective Git setting. Only supply a bounded
     // command-local default when configuration is absent and the host has
     // enough CPUs; never write repository or global configuration.
