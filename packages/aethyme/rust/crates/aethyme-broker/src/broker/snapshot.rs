@@ -719,7 +719,7 @@ fn pin_parents(ctx: &Ctx<'_>, pins: &[String]) -> Result<Vec<String>, SnapshotEr
 /// The `working_tree_hash` of `folder`. A checkout whose HEAD tree is empty
 /// (the base of an unborn snapshot) cannot take `add -u -- .`, so the same
 /// tree is built without it: with nothing tracked there is nothing to update.
-fn working_tree_hash_of(folder: &Path) -> Result<String, SnapshotError> {
+pub(super) fn working_tree_hash_of(folder: &Path) -> Result<String, SnapshotError> {
     let ctx = Ctx::new(folder, None)?;
     let head_tree = ctx.probe(&["rev-parse", "--verify", "--quiet", "HEAD^{tree}"])?;
     if head_tree.is_some() && head_tree != Some(ctx.empty_tree()?) {
@@ -776,6 +776,47 @@ fn describe_existing(
         },
         message,
     )))
+}
+
+/// Whether the snapshot holds more than its HEAD commit: unmerged entries,
+/// untracked files (U), or an index or working tree that differs from H's
+/// tree. A removal of such a checkout loses its edits from sight unless the
+/// snapshot is restored on reuse.
+pub(super) fn holds_more_than_head(
+    folder: &Path,
+    snapshot: &Snapshot,
+) -> Result<bool, SnapshotError> {
+    if snapshot.unmerged {
+        return Ok(true);
+    }
+    let ctx = Ctx::new(folder, None)?;
+    let tree_of =
+        |commit: &str| ctx.probe(&["rev-parse", "--verify", &format!("{commit}^{{tree}}")]);
+    let head_tree = tree_of(&snapshot.head)?;
+    let work = snapshot.worktree_commit.as_str();
+    if tree_of(work)? != head_tree || tree_of(&format!("{work}^2"))? != head_tree {
+        return Ok(true);
+    }
+    Ok(ctx
+        .probe(&["rev-parse", "--verify", "--quiet", &format!("{work}^3")])?
+        .is_some())
+}
+
+/// The HEAD commit the snapshot of `session_id` records, and whether it is
+/// the empty root of an unborn HEAD, read from the repository `folder`
+/// belongs to.
+pub(super) fn snapshot_head_of(folder: &Path, session_id: i64) -> Option<(String, bool)> {
+    let ctx = Ctx::new(folder, None).ok()?;
+    let envelope = ctx
+        .probe(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{}^{{commit}}", snapshot_ref(session_id)),
+        ])
+        .ok()??;
+    let snapshot = describe_existing(&ctx, &envelope).ok()??.0;
+    Some((snapshot.head, snapshot.unborn))
 }
 
 /// Take (or reuse) the snapshot of `folder`. Writes objects and one ref,
@@ -1096,8 +1137,6 @@ fn add_pathspecs(ctx: &Ctx<'_>, index: &Path, pathspec_file: &Path) -> Result<()
     Ok(())
 }
 
-// Phase 4 wires restore into reuse; until then only tests call it.
-#[cfg_attr(not(test), allow(dead_code))]
 /// What a restore did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RestoreReport {
@@ -1108,8 +1147,6 @@ pub(crate) struct RestoreReport {
     pub(crate) verified: bool,
 }
 
-// Phase 4 wires restore into reuse; until then only tests call it.
-#[cfg_attr(not(test), allow(dead_code))]
 /// Why a restore did not finish. The snapshot ref is kept in every case.
 #[derive(Debug)]
 pub(crate) enum RestoreError {
@@ -1158,8 +1195,6 @@ impl From<GitError> for RestoreError {
     }
 }
 
-// Phase 4 wires restore into reuse; until then only tests call it.
-#[cfg_attr(not(test), allow(dead_code))]
 /// Apply the snapshot of `session_id` to the fresh checkout `folder` with
 /// `git stash apply --index`, then verify the result against the recorded
 /// `working_tree_hash` (only when the checkout is at the snapshot's HEAD: a
@@ -1184,8 +1219,6 @@ pub(crate) fn restore_from_snapshot(
     result
 }
 
-// Phase 4 wires restore into reuse; until then only tests call it.
-#[cfg_attr(not(test), allow(dead_code))]
 fn restore_inner(folder: &Path, session_id: i64) -> Result<RestoreReport, RestoreError> {
     let ctx = Ctx::new(folder, None)?;
     let ref_name = snapshot_ref(session_id);
@@ -1301,27 +1334,35 @@ impl super::Broker {
     }
 
     /// Snapshot before a removal path acts. A failure is recorded and
-    /// otherwise ignored: in this phase a snapshot never blocks a removal.
+    /// otherwise ignored: the paths that call this keep their own proofs.
+    /// The retirement decision uses [`Self::snapshot_for_retirement_within`],
+    /// where a failure is a hard stop.
     pub(crate) fn snapshot_before_removal_within(
         &self,
         session: &crate::Session,
         worktree: &Path,
         budget: Duration,
     ) {
-        // Its own budget, apart from the caller's Git deadline: the removal
-        // that follows keeps all of the time it was granted.
-        let result = crate::git::without_git_deadline(|| {
-            self.snapshot_checkout(session, worktree, Instant::now() + budget)
-        });
-        match result {
-            Ok(_) => {}
-            Err(error) => {
-                crate::phase_telemetry::attach(
-                    "checkout_snapshot_last_failure",
-                    serde_json::json!(error.cause()),
-                );
-            }
+        if let Err(error) = self.snapshot_for_retirement_within(session, worktree, budget) {
+            crate::phase_telemetry::attach(
+                "checkout_snapshot_last_failure",
+                serde_json::json!(error.cause()),
+            );
         }
+    }
+
+    /// [`Self::snapshot_checkout`] under its own budget, apart from the
+    /// caller's Git deadline: the removal that follows keeps all of the time
+    /// it was granted. The failure is returned.
+    pub(crate) fn snapshot_for_retirement_within(
+        &self,
+        session: &crate::Session,
+        worktree: &Path,
+        budget: Duration,
+    ) -> Result<Snapshot, SnapshotError> {
+        crate::git::without_git_deadline(|| {
+            self.snapshot_checkout(session, worktree, Instant::now() + budget)
+        })
     }
 }
 

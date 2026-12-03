@@ -2228,6 +2228,38 @@ impl BrokerStore {
         Ok(ids.len())
     }
 
+    /// Release every unreleased lease of the closed session `session_id`,
+    /// implicit and explicit, recording each release with `reason`. The
+    /// retirement deadline uses it: a closed session edits nothing, so a
+    /// claim it still holds three days after the close only keeps its
+    /// checkout on disk. Returns how many were released.
+    pub(crate) fn release_all_leases_of_closed_session(
+        &mut self,
+        session_id: i64,
+        reason: &str,
+    ) -> Result<usize, BrokerError> {
+        let now = now_ms();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let closed: bool = tx.query_row(
+            "SELECT cleanup_state != 'open' FROM sessions WHERE id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )?;
+        if !closed {
+            return Ok(0);
+        }
+        let ids = record_lease_releases_in_tx(&tx, session_id, None, None, now, reason, true)?;
+        tx.execute(
+            "UPDATE leases SET released_at = ?2
+             WHERE session_id = ?1 AND released_at IS NULL",
+            params![session_id, now],
+        )?;
+        tx.commit()?;
+        Ok(ids.len())
+    }
+
     /// Release only `session_id`'s explicit claim on exactly `path`.
     /// Implicit diff-derived lease rows are left unchanged.
     pub(crate) fn release_explicit_lease(

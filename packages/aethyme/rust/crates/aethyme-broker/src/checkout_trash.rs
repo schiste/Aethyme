@@ -127,6 +127,12 @@ pub(crate) struct TrashRow {
     /// backlog ([`TrashBacklog::deletable`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) identity_mismatch: Option<IdentityMismatch>,
+    /// The checkout was moved in although the environments bound to it
+    /// could not be destroyed (a retirement past its deadline): they are
+    /// reaped later by `Lifecycle::sweep_orphans`, which destroys every
+    /// environment whose `worktree_root` no longer exists.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) environments_pending: bool,
 }
 
 /// Why a trash entry that exists no longer has the identity the broker
@@ -218,6 +224,48 @@ thread_local! {
     /// Test seam: environment destruction fails.
     pub(crate) static FAIL_ENVIRONMENT_DESTROY: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// Set by a retirement past its deadline: a failed environment
+    /// destruction no longer keeps the checkout (see
+    /// [`BestEffortEnvironmentsScope`]).
+    static ENVIRONMENTS_BEST_EFFORT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Until dropped, a move into the trash goes ahead when the environments
+/// bound to the checkout cannot be destroyed, and marks its row
+/// `environments_pending`; the orphan sweep reaps them once the checkout's
+/// path is gone.
+pub(crate) struct BestEffortEnvironmentsScope(bool);
+
+impl BestEffortEnvironmentsScope {
+    pub(crate) fn enter() -> Self {
+        Self(ENVIRONMENTS_BEST_EFFORT.with(|cell| cell.replace(true)))
+    }
+}
+
+impl Drop for BestEffortEnvironmentsScope {
+    fn drop(&mut self) {
+        ENVIRONMENTS_BEST_EFFORT.with(|cell| cell.set(self.0));
+    }
+}
+
+/// The reason a checkout's worktree lock is somebody else's protection
+/// (anything but the broker's own lock), `None` when the lock is the
+/// broker's, absent, or the checkout has no registration to read it from.
+pub(crate) fn foreign_worktree_lock(
+    repo: &crate::git::GitRepo,
+    common_dir: &Path,
+    worktree: &Path,
+) -> Option<String> {
+    let admin = registration_of(repo, common_dir, worktree).ok()?;
+    match std::fs::read_to_string(admin.join("locked")) {
+        Ok(reason) if reason.trim() == crate::git::BROKER_WORKTREE_LOCK_REASON => None,
+        Ok(reason) => Some(reason.trim().to_owned()),
+        Err(_) => None,
+    }
 }
 
 fn destroy_environments(worktree: &Path) -> Result<(), String> {
@@ -1128,9 +1176,16 @@ fn move_worktree_to_trash_as(
     // Environments bound to the checkout are destroyed first (their hooks
     // live in it): a failure keeps everything where it is, and once the
     // rename succeeds nothing ever moves the entry back into the pool.
-    destroy_environments(worktree).map_err(|reason| {
-        format!("environments bound to the checkout could not be destroyed: {reason}")
-    })?;
+    let mut environments_pending = false;
+    if let Err(reason) = destroy_environments(worktree) {
+        if verification || !ENVIRONMENTS_BEST_EFFORT.with(std::cell::Cell::get) {
+            return Err(format!(
+                "environments bound to the checkout could not be destroyed: {reason}"
+            ));
+        }
+        crate::phase_telemetry::add("checkout_trash_environments_pending", Duration::ZERO);
+        environments_pending = true;
+    }
     let entry = new_entry_name(session_id);
     let (creator_pid, creator_started_ms) = this_process_identity();
     #[allow(clippy::unnecessary_cast)]
@@ -1146,6 +1201,7 @@ fn move_worktree_to_trash_as(
         scratch: false,
         verification,
         identity_mismatch: None,
+        environments_pending,
     };
     record_pending(&trash.path, &entry, row)?;
     rename_noreplace(
@@ -1409,6 +1465,7 @@ pub(crate) fn move_directory_to_trash(
         scratch: false,
         verification: false,
         identity_mismatch: None,
+        environments_pending: false,
     };
     record_pending(&trash.path, &entry, row).map_err(|cause| {
         failed(
@@ -3455,6 +3512,7 @@ mod tests {
             scratch: false,
             verification: false,
             identity_mismatch: None,
+            environments_pending: false,
         }
     }
 
@@ -3973,6 +4031,38 @@ mod tests {
         assert_eq!(entries, 0, "nothing entered the trash");
     }
 
+    /// Past a retirement's deadline a failed environment destruction no
+    /// longer keeps the checkout: it moves and its row says the environments
+    /// are still to be reaped.
+    #[test]
+    fn a_best_effort_move_marks_its_row_environments_pending() {
+        let fixture = Fixture::new();
+        let checkout = fixture.checkout("one");
+        FAIL_ENVIRONMENT_DESTROY.with(|flag| flag.set(true));
+        let mut recorded = Vec::new();
+        let result = {
+            let _best_effort = BestEffortEnvironmentsScope::enter();
+            move_worktree_to_trash(
+                &fixture.repo,
+                &fixture.common(),
+                &fixture.pool,
+                &checkout,
+                3,
+                &mut |_, _, row| {
+                    recorded.push(row);
+                    Ok(())
+                },
+            )
+        };
+        FAIL_ENVIRONMENT_DESTROY.with(|flag| flag.set(false));
+        let trashed = result.unwrap();
+        assert!(!checkout.exists(), "the checkout moved");
+        assert!(trashed.path().join("base.txt").exists());
+        assert!(recorded[0].environments_pending, "{recorded:?}");
+        let text = serde_json::to_string(&recorded[0]).unwrap();
+        assert!(text.contains("environments_pending"), "{text}");
+    }
+
     /// Move one checkout, capturing its pending row instead of confirming.
     fn move_unconfirmed(fixture: &Fixture, name: &str) -> (TrashedCheckout, TrashRow) {
         let checkout = fixture.checkout(name);
@@ -4313,6 +4403,7 @@ mod tests {
                 TrashRow {
                     device,
                     identity_mismatch: None,
+                    environments_pending: false,
                     ..was
                 },
                 "only the device changed"
@@ -4757,6 +4848,7 @@ mod tests {
         }
         let marked = TrashRow {
             identity_mismatch: Some(IdentityMismatch::DeviceChanged),
+            environments_pending: false,
             ..row_for_backlog(0, false)
         };
         let text = serde_json::to_string(&marked).unwrap();

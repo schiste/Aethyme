@@ -3290,7 +3290,7 @@ fn refusing_or_stale_advice(
 /// have reclaimed nothing for [`UNRECLAIMED_PASSES_ADVICE_THRESHOLD`] passes
 /// while the last one saw reclaimable work: the cause it recorded and the
 /// command that acts on it. Files only (no launchctl).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[allow(dead_code)] // Phase 5 of the checkout lifecycle redesign deletes this.
 pub(crate) fn reclaim_advice(home: &Path, uuid: &str) -> Option<RepairAdvice> {
     let (plan, _) = load(home, uuid).ok()?;
     reclaim_advice_for_plan(&plan)

@@ -2,7 +2,7 @@
 
 Last Updated: 2026-12-03
 
-Status: phase 1 (the snapshot primitive) is implemented; phases 2 to 6 are the plan below.
+Status: phases 1 (the snapshot primitive) and 2 (the retirement deadline, report-only until enforcement is switched on) are implemented; phases 3 to 6 are the plan below.
 
 ## Why
 
@@ -57,7 +57,11 @@ E's message records `working_tree_hash` (the tree `GitRepo::working_tree_hash` c
   - Deadline expiry.
 - Every snapshot Git child runs with `core.fsmonitor=false`, `core.hooksPath=/dev/null`, `core.untrackedCache=false` and `core.ignoreStat=false`, without inherited `GIT_DIR`-style routing or `GIT_CONFIG_*` injection, so no repository-configured fsmonitor or hook runs unattended. Clean and smudge filters still apply, as in `working_tree_hash`, so content is stored as the repository's own rules normalise it. A restore is byte-exact only for the files the snapshot captured (changed, staged and untracked files). Tracked files the session did not touch are written by the fresh checkout's smudge, under the current attributes and `autocrlf`, and are equal to the original under Git normalization, not necessarily byte for byte.
 - Ignored files are those `--exclude-standard` ignores: `.gitignore`, `info/exclude` and the user's global `core.excludesFile` alike. Globally ignored files are disposable too, like every ignored file.
-- An orphan (its Git registration is gone) is snapshotted with `GIT_DIR=<common>` and `GIT_WORK_TREE=<folder>` against the recorded head (the session branch's tip, else the last accepted or adopted head); with no registration there is no index of its own, so I is H's tree.
+- **Dirty checkouts and reuse.** A checkout whose snapshot holds more than its HEAD (an index or working tree that differs from H's tree, untracked files, unmerged entries) is removed only once enforcement is on; in report-only mode it is kept as `would_remove_dirty` (counter `checkout_retirement_would_remove_dirty`), inline close included. `start --reuse` (`recreate_retired_checkout`) restores a session retired after a snapshot: a recovery archive keeps priority for sessions retired before snapshots; otherwise the branch (or the snapshot's HEAD when the branch is gone) is checked out at the path and `restore_from_snapshot` applies the saved state (`git stash apply --index`), verified against the recorded `working_tree_hash` when the base did not move. The reuse output carries `restore.snapshot` (`status`: `restored`, `base_moved`, `snapshot_restore_conflicted`, `snapshot_restore_verify_failed`; `conflicted`; `next_action`) and the snapshot ref is always kept.
+
+**Fresh process observation.** Before the claimed move the lane takes a new open-file observation when the run's is older than `PROCESS_USE_FRESH_FOR` (5 s), as park and the idle strip do (counter `checkout_retirement_fresh_process_use`); the move judges by it. The closed session's leases are released after a successful move, not before the claim.
+
+An orphan (its Git registration is gone) is snapshotted with `GIT_DIR=<common>` and `GIT_WORK_TREE=<folder>` against the recorded head (the session branch's tip, else the last accepted or adopted head); with no registration there is no index of its own, so I is H's tree.
 
 ### Restore
 
@@ -70,3 +74,24 @@ Phase 2 must re-compute `working_tree_hash_of` (in `broker/snapshot.rs`, not `Gi
 Additive only. `snapshot_before_removal_within` runs before `finish` cleanup removes the checkout, before the retirement lap's (and the inline close retirement's) removal and archive, before the abandoned-operation archive, and before `park_move`. A failure is counted (`checkout_snapshot_failed_<cause>`) and today's behaviour continues.
 
 Budget isolation: the snapshot is always taken before the claimed half of a removal, never under the lifecycle claim, and under its own budget (the caller's Git deadline is lifted for it with `without_git_deadline`, then restored). So the claimed move keeps its whole budget (park's 30 s, the lap's archive slice) and the bug #2150 fixed cannot return. A lap or park gives it half of what the lap has left, at most 120 s. `finish` is on the agent-facing path: it takes the snapshot best effort with a 10 s budget before it claims anything, and a snapshot that does not finish is counted while `finish` goes on; the backfill covers kept checkouts. The cheap check under the claim (comparing the current tree with E's stored hash) is left to the phase that enforces it. The artifact worker also backfills closed sessions whose checkout exists and has no snapshot ref, a few per pass. Telemetry is listed in [`cross-process-consumers.md`](cross-process-consumers.md).
+
+## Phase 2: the retirement decision and its deadline
+
+`Broker::retire_closed_checkout_inner` (`broker/retire.rs`, with the classification and records in `broker/retire_deadline.rs`) decides in this order: scope checks, hard stops, the snapshot, the lifecycle claim, the recheck under the claim, the move into the trash.
+
+**Deadline anchor:** `closed_at`, or `cleanup_completed_at` for the leftover folder of a cleaned session. Within three days a transient keep holds the checkout, as before. Past three days it is overridden: the checkout is removed, a `checkout_retirement.forced` record lists the overridden codes, and `checkout_retirement_forced_<code>` is counted.
+
+| Class | Codes | Rule |
+| --- | --- | --- |
+| Hard stop | `process_using_checkout`, `process_use_unknown`, `artifact_use_contended` (a live producer holds the lock; markers of a dead producer do not stop it), every snapshot failure (`snapshot_nested_repository`, `snapshot_index_flags`, `snapshot_submodule_unsaved`, `snapshot_too_large`, `snapshot_deadline`, `snapshot_failed`), `worktree_locked` (a lock somebody else placed) | never overridden |
+| Scope | `not_closed`, `adopted`, `not_owned`, `ownership_unknown`, `open_session`, `leftover_superseded`, `checkout_missing` | not this lane's to remove |
+| Transient | `operation_in_progress`, `operation_unresolved`, `operations_unknown`, `operation_state_unknown`, `lease_held` and `lease_unknown` (the closed session's leases are released at the deadline), `gate_running`, `gates_unknown`, `holder_alive`, `holder_unknown`, `open_session_unknown`, `lifecycle_busy`, `changed_session`, `changed_head`, `changed_tree`, `trash_refused`, `environments_unavailable`, `artifact_use_unknown`, and the scheduling codes (`deadline`, `out_of_time`, `cut_short`, `volume_turn_*`, `deferred_to_lane`, `force_paced`) | retried until the deadline, then overridden where there is something to override |
+| Obsolete | `plan_refused`, `inspection_failed`, `archive_*`, `operation_archive_failed`, `orphan_cleanup_refused`, `changed_ignored`, `changed_uncommitted`, `changed_unclean_*`, `changed_stash`, reflog-pin `trash_refused` | off the decision path: the snapshot replaced them (its envelope pins the reflog commits, so a pin failure never blocks); phase 5 deletes the code |
+
+**Recheck under the claim (normative):** after the claim the lane recomputes `working_tree_hash_of` and requires it to equal the snapshot's stored `working_tree_hash` (and HEAD to equal its `head`). A mismatch is counted (`checkout_retirement_recheck_mismatch`), the checkout is kept as `changed_head` or `changed_tree`, and the next pass snapshots the new state outside the claim.
+
+**Environments** are best effort. In the window a store that cannot be opened (or an environment that cannot be destroyed) keeps the checkout as `environments_unavailable`. Past the deadline the move goes ahead and marks its trash row `environments_pending`; `Lifecycle::sweep_orphans` destroys every environment whose `worktree_root` no longer exists, so the move itself makes them reapable.
+
+**Enforcement switch.** The forced removal is gated by `FORCE_ENABLED_DEFAULT` (`broker/retire_deadline.rs`, shipped `false`) or the meta key `checkout_retirement.force_enabled`. In report-only mode every decision is computed (snapshot included), `checkout_retirement_would_force_<code>` is counted, the checkout is kept as `would_force`, and `aethyme broker gc plan --json` lists it under `checkout_retirement_would_force` (session id, age, overridden codes). Enforcing is a one-line change of that constant. Forced removals are capped at 20 per worker run and yield to memory pressure.
+
+An orphan (its Git registration is gone) is snapshotted and then resumed through `finish cleanup` as before: the move into the trash needs a registration, so phase 5 revisits it.

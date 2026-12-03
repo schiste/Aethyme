@@ -7707,12 +7707,14 @@ impl Broker {
             deferred_checks: deferred_checks.clone(),
             auto_cleanup: None,
             checkout_retirement_keeps: Vec::new(),
+            checkout_retirement_would_force: Vec::new(),
         };
         // Reporting only and outside the digest: what the last unattended
         // pass removed and why it kept the rest (#588).
         let step = crate::phase_telemetry::span("gc_plan_cleanup_reports");
         plan.auto_cleanup = self.last_auto_cleanup_report();
         plan.checkout_retirement_keeps = self.checkout_retirement_keep_report();
+        plan.checkout_retirement_would_force = self.checkout_retirement_would_force_report();
         drop(step);
         if scan.measures() && plan.deferred_checks.is_empty() {
             plan.finish_digest()?;

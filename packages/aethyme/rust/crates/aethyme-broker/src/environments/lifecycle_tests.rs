@@ -761,6 +761,45 @@ destroy = "exit 1"
     );
 }
 
+/// A checkout moved into the trash (its path is gone, the directory lives on
+/// under another name) leaves its environments to the orphan sweep: this is
+/// what `environments_pending` relies on.
+#[test]
+fn the_sweep_reaps_environments_of_a_checkout_moved_into_the_trash() {
+    let host = Host::new();
+    let (repo, head) = repository(&host.markers, STACK);
+    let worktrees = tempfile::tempdir().unwrap();
+    let linked = worktrees.path().join("wt");
+    git(
+        repo.path(),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            &linked.to_string_lossy(),
+            &head,
+        ],
+    );
+    let text = std::fs::read_to_string(linked.join(".aethyme/environments.toml")).unwrap();
+    let snapshot = snapshot(&text, "backend", &linked, Some(head));
+    let mut lifecycle = host.lifecycle();
+    let record = lifecycle
+        .up(&snapshot, &linked, Some(repo.path()), None, &options())
+        .unwrap();
+    assert!(lifecycle.sweep_orphans().unwrap().is_empty(), "path exists");
+
+    let trash = worktrees.path().join(".trash");
+    std::fs::create_dir_all(&trash).unwrap();
+    std::fs::rename(&linked, trash.join("entry")).unwrap();
+    let acted = lifecycle.sweep_orphans().unwrap();
+    assert_eq!(acted, vec![record.env_id.clone()]);
+    assert_eq!(
+        lifecycle.store.get(&record.env_id).unwrap().unwrap().phase,
+        EnvironmentPhase::Destroyed
+    );
+}
+
 /// #1211 acceptance: the owner dies and the worktree is deleted by hand;
 /// the sweep still runs every destroy, from an export of the recorded
 /// commit, and releases the leases.

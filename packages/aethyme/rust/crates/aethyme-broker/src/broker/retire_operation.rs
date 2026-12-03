@@ -1,5 +1,9 @@
 //! The archive of an abandoned in-progress Git operation.
 //!
+//! Off the retirement decision path since phase 2 of the checkout lifecycle
+//! redesign (the snapshot records and pins the operation state); phase 5
+//! deletes this module.
+//!
 //! A merge, rebase, cherry-pick, revert or bisect left in progress keeps its
 //! state in the checkout's registration (`MERGE_HEAD`, `rebase-merge/`, the
 //! index with its conflict stages), which neither Git history nor a recovery
@@ -26,6 +30,7 @@
 //! included) are returned for the caller to pin. Immediately before the
 //! checkout moves, [`sources_unchanged`] re-checks every archived source.
 //! Copies are private (files 0600, directories 0700) under a 0700 root.
+#![allow(dead_code)]
 
 use super::*;
 use std::io::{Read, Write};
