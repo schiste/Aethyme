@@ -2049,7 +2049,7 @@ fn v028_schema52_snapshot_status_preserves_the_released_session_root_and_cache()
 fn v028_schema52_first_write_requires_reviewed_binding_and_preserves_the_ledger() {
     let owner = common::canonical_tempdir();
     let fixture = v028_schema52_root_fixture(owner.path());
-    let sessions_before = session_rows(&fixture.database);
+    let mut sessions_before = session_rows(&fixture.database);
     let events_before = event_rows(&fixture.database);
     let marker_before = std::fs::read(&fixture.root_marker).unwrap();
     let original_worktree_file = fixture.worktree.join("README.md");
@@ -2076,6 +2076,12 @@ fn v028_schema52_first_write_requires_reviewed_binding_and_preserves_the_ledger(
     assert!(has_table(&fixture.database, "repository_worktree_binding"));
     assert!(!fixture.repository_uuid_marker.exists());
     assert!(!fixture.preparation_cache.exists());
+    for row in &mut sessions_before {
+        use rusqlite::types::Value::{Integer, Null};
+
+        // Migration v67 appends the session trace, JJ change, counters and train.
+        row.extend([Null, Null, Integer(0), Integer(0), Null]);
+    }
     assert_eq!(session_rows(&fixture.database), sessions_before);
     let events_after_refusal = event_rows(&fixture.database);
     assert!(events_after_refusal.starts_with(&events_before));
