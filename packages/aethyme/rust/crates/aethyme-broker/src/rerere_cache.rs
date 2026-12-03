@@ -154,6 +154,7 @@ fn entry_state(path: &Path) -> Option<(SystemTime, u64)> {
 /// `now`, at most `cap`, each after asking the pacer, except the ids in
 /// `protected` (kept as `protected_by_merge_rr`). Returns the counters
 /// and the bytes removed.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn remove_stale_entries(
     cache: &Path,
     now: SystemTime,
