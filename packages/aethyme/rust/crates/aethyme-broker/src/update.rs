@@ -2289,11 +2289,39 @@ fn inspect_broker_schema_at(
         )
         .map_err(|error| format!("read broker schema {}: {error}", database.display()))?;
     let supported = &compatibility.broker_storage;
-    if schema < supported.minimum_readable_schema || schema > supported.current_schema {
+    if schema < supported.minimum_readable_schema {
         return Err(format!(
-            "broker schema {schema} is incompatible with target range {}..={}; run the update outside this repository or choose a compatible release",
-            supported.minimum_readable_schema, supported.current_schema
+            "broker schema {schema} is older than the oldest schema {} the target release reads; run the update outside this repository or choose a compatible release",
+            supported.minimum_readable_schema
         ));
+    }
+    if schema > supported.current_schema {
+        // The store opens a newer database when its recorded
+        // `min_compatible_schema` is within reach of the binary's own schema
+        // (additive migrations); a database without the marker is refused.
+        let minimum: Option<i64> = connection
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'min_compatible_schema'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+            .and_then(|value| value.parse().ok());
+        match minimum {
+            Some(minimum) if supported.current_schema >= minimum => {}
+            Some(minimum) => {
+                return Err(format!(
+                    "broker schema {schema} requires a binary with schema {minimum} or newer, but the target release supports up to {}; run the update outside this repository or choose a newer release",
+                    supported.current_schema
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "broker schema {schema} is incompatible with target range {}..={} and records no min_compatible_schema; run the update outside this repository or choose a compatible release",
+                    supported.minimum_readable_schema, supported.current_schema
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -3586,6 +3614,45 @@ mod tests {
         assert!(error.contains("changed before activation"));
         let current = read_selector_link(&receipt.current_link).unwrap().unwrap();
         assert_eq!(current.target.as_path(), concurrent_target);
+    }
+
+    fn schema_database(rows: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("broker.db");
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        connection
+            .execute_batch(&format!(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);\n{rows}"
+            ))
+            .unwrap();
+        (temp, database)
+    }
+
+    #[test]
+    fn newer_but_compatible_broker_schema_is_accepted() {
+        let manifest = parse_valid_manifest(&manifest("stable", "0.3.0")).unwrap();
+        let current = manifest.compatibility.broker_storage.current_schema;
+        let (_temp, database) = schema_database(&format!(
+            "INSERT INTO meta VALUES ('schema_version', '{}'), ('min_compatible_schema', '{current}');",
+            current + 2
+        ));
+
+        inspect_broker_schema_at(&database, &manifest.compatibility).unwrap();
+    }
+
+    #[test]
+    fn newer_broker_schema_needing_a_newer_binary_is_refused() {
+        let manifest = parse_valid_manifest(&manifest("stable", "0.3.0")).unwrap();
+        let current = manifest.compatibility.broker_storage.current_schema;
+        let (_temp, database) = schema_database(&format!(
+            "INSERT INTO meta VALUES ('schema_version', '{}'), ('min_compatible_schema', '{}');",
+            current + 2,
+            current + 1
+        ));
+
+        let error = inspect_broker_schema_at(&database, &manifest.compatibility).unwrap_err();
+
+        assert!(error.contains("requires a binary with schema"));
     }
 
     #[test]
