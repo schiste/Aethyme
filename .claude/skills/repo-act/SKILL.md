@@ -205,6 +205,11 @@ description: Use after repo-onboarding or Explore when moving from orientation i
   broker help can contain legacy spellings that are rewritten at the public
   boundary. Audit the whole changed batch after a spelling failure; fixing
   the first reported caller does not establish that other scan groups pass.
+- When adding a public broker verb, update its resolver and dispatch, canonical
+  CLI reference, help snapshots, and deprecated-spelling caller coverage
+  together. That scanner also checks documentation, so a valid new verb can be
+  rejected as legacy when its current-spelling allow-list is stale; cover the
+  new spelling and its existing alias in the focused test.
 - Validate a command's complete action, arity, and required confirmation before
   opening broker state or scanning host or worktree inventories. Add a CLI
   regression that checks the structured refusal and confirms no repository or
