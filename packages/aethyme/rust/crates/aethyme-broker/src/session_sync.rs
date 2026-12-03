@@ -617,12 +617,7 @@ impl crate::Broker {
         // JJ represents @ as uncommitted changes over the Git-visible parent.
         // Reattach to that parent, never to the auto-snapshot in @.
         if session.origin == crate::SessionOrigin::Spawned && worktree.current_branch()? == "HEAD" {
-            worktree.reattach_rebased_session_branch(
-                &session.branch,
-                &before,
-                &after,
-                !conflict_files.is_empty(),
-            )?;
+            worktree.reattach_rebased_session_branch(&session.branch, &before, &after)?;
         }
         self.store()
             .set_session_diff_base(session_id, &default_commit)?;

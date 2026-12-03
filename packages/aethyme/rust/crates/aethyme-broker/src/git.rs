@@ -9509,14 +9509,14 @@ impl GitRepo {
     /// Reattach Git HEAD after JJ detaches it during a rebase. JJ may have
     /// already exported the rewritten bookmark to the session branch. For
     /// a ref still at the old head, compare-and-swap prevents overwriting a
-    /// concurrent branch edit. An unresolved JJ conflict leaves Git's
-    /// index unmerged, so delay switching HEAD until that conflict is resolved.
+    /// concurrent branch edit. HEAD and the branch already resolve to the
+    /// same commit, so change only the symbolic ref. A checkout would refuse
+    /// JJ's unmerged index rather than preserving it for conflict resolution.
     pub(crate) fn reattach_rebased_session_branch(
         &self,
         branch: &str,
         old_head: &str,
         new_head: &str,
-        has_conflicts: bool,
     ) -> Result<(), GitError> {
         let branch_ref = format!("refs/heads/{branch}");
         if let Err(error) = run_git(&self.root, &["update-ref", &branch_ref, new_head, old_head])
@@ -9524,9 +9524,7 @@ impl GitRepo {
         {
             return Err(error);
         }
-        if !has_conflicts {
-            run_git(&self.root, &["switch", "--no-guess", branch])?;
-        }
+        run_git(&self.root, &["symbolic-ref", "HEAD", &branch_ref])?;
         Ok(())
     }
 
