@@ -955,7 +955,7 @@ fn conflict_files(workspace: &Path, change_ids: &[String]) -> Result<Vec<String>
                 change_id,
                 "--no-graph",
                 "-T",
-                "json(conflicted_files().map(|file| file.path()))",
+                "json(self.conflicted_files().map(|file| file.path()))",
             ],
         )?;
         let mut revision_files = crate::vcs::parse_conflicted_file_paths_json(&output)?;

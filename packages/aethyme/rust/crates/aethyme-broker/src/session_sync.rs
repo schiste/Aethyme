@@ -500,7 +500,7 @@ impl crate::Broker {
                         "could not compare the session with {default_ref}: {error}"
                     ))
                 })?;
-        let source = format!("all:roots({base_target}..@)");
+        let source = format!("roots({base_target}..@)");
         let rebase_result = crate::vcs::run_jj(
             path,
             &["rebase", "-s", source.as_str(), "-d", base_target.as_str()],
@@ -541,7 +541,7 @@ impl crate::Broker {
                 "@",
                 "--no-graph",
                 "-T",
-                "json(conflicted_files().map(|file| file.path()))",
+                "json(self.conflicted_files().map(|file| file.path()))",
             ],
         )
         .map_err(sync_refused)?;
@@ -581,7 +581,7 @@ impl crate::Broker {
                     conflict_id.as_str(),
                     "--no-graph",
                     "-T",
-                    "json(conflicted_files().map(|file| file.path()))",
+                    "json(self.conflicted_files().map(|file| file.path()))",
                 ],
             )
             .map_err(sync_refused)?;
