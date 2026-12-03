@@ -778,6 +778,45 @@ fn describe_existing(
     )))
 }
 
+/// Whether the snapshot holds more than its HEAD commit: unmerged entries,
+/// untracked files (U), or an index or working tree that differs from H's
+/// tree. A removal of such a checkout loses its edits from sight unless the
+/// snapshot is restored on reuse.
+pub(super) fn holds_more_than_head(
+    folder: &Path,
+    snapshot: &Snapshot,
+) -> Result<bool, SnapshotError> {
+    if snapshot.unmerged {
+        return Ok(true);
+    }
+    let ctx = Ctx::new(folder, None)?;
+    let tree_of =
+        |commit: &str| ctx.probe(&["rev-parse", "--verify", &format!("{commit}^{{tree}}")]);
+    let head_tree = tree_of(&snapshot.head)?;
+    let work = snapshot.worktree_commit.as_str();
+    if tree_of(work)? != head_tree || tree_of(&format!("{work}^2"))? != head_tree {
+        return Ok(true);
+    }
+    Ok(ctx
+        .probe(&["rev-parse", "--verify", "--quiet", &format!("{work}^3")])?
+        .is_some())
+}
+
+/// The HEAD commit the snapshot of `session_id` records, read from the
+/// repository `folder` belongs to.
+pub(super) fn snapshot_head_of(folder: &Path, session_id: i64) -> Option<String> {
+    let ctx = Ctx::new(folder, None).ok()?;
+    let envelope = ctx
+        .probe(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{}^{{commit}}", snapshot_ref(session_id)),
+        ])
+        .ok()??;
+    describe_existing(&ctx, &envelope).ok()??.0.head.into()
+}
+
 /// Take (or reuse) the snapshot of `folder`. Writes objects and one ref,
 /// nothing else; a failure leaves no ref and no private index.
 pub(crate) fn snapshot_checkout_at(
@@ -1096,8 +1135,6 @@ fn add_pathspecs(ctx: &Ctx<'_>, index: &Path, pathspec_file: &Path) -> Result<()
     Ok(())
 }
 
-// Phase 4 wires restore into reuse; until then only tests call it.
-#[cfg_attr(not(test), allow(dead_code))]
 /// What a restore did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RestoreReport {
@@ -1108,8 +1145,6 @@ pub(crate) struct RestoreReport {
     pub(crate) verified: bool,
 }
 
-// Phase 4 wires restore into reuse; until then only tests call it.
-#[cfg_attr(not(test), allow(dead_code))]
 /// Why a restore did not finish. The snapshot ref is kept in every case.
 #[derive(Debug)]
 pub(crate) enum RestoreError {
@@ -1158,8 +1193,6 @@ impl From<GitError> for RestoreError {
     }
 }
 
-// Phase 4 wires restore into reuse; until then only tests call it.
-#[cfg_attr(not(test), allow(dead_code))]
 /// Apply the snapshot of `session_id` to the fresh checkout `folder` with
 /// `git stash apply --index`, then verify the result against the recorded
 /// `working_tree_hash` (only when the checkout is at the snapshot's HEAD: a
@@ -1184,8 +1217,6 @@ pub(crate) fn restore_from_snapshot(
     result
 }
 
-// Phase 4 wires restore into reuse; until then only tests call it.
-#[cfg_attr(not(test), allow(dead_code))]
 fn restore_inner(folder: &Path, session_id: i64) -> Result<RestoreReport, RestoreError> {
     let ctx = Ctx::new(folder, None)?;
     let ref_name = snapshot_ref(session_id);

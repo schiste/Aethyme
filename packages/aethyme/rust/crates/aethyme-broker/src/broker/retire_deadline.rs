@@ -98,6 +98,7 @@ pub(crate) fn classify(code: &str) -> CodeClass {
         | "environments_unavailable"
         | "artifact_use_unknown"
         | "would_force"
+        | "would_remove_dirty"
         | "force_paced"
         | "deadline"
         | "out_of_time"

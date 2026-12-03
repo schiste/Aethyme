@@ -293,21 +293,24 @@ fn a_transient_keep_overrides_only_past_the_deadline() {
 }
 
 /// Dirty, untracked, unpushed and ignored work: no archive, retired at
-/// once, and every byte of it comes back from the snapshot ref.
+/// once once enforcement is on, and `start --reuse` brings every byte back
+/// from the snapshot ref.
 #[test]
-fn a_dirty_checkout_is_snapshotted_retired_and_restorable() {
+fn a_dirty_checkout_is_snapshotted_retired_and_restored_on_reuse() {
     let (_owner, _storage, mut broker) = fixture();
     let root = broker.main_root().to_path_buf();
+    enforce(&broker, true);
     let (session, worktree) = closed(&mut broker, "dirty", |worktree| {
         std::fs::write(worktree.join("committed.txt"), "unpushed commit\n").unwrap();
         git(worktree, &["add", "committed.txt"]);
         git(worktree, &["commit", "-qm", "unpushed"]);
         std::fs::write(worktree.join("base.txt"), "edited, not committed\n").unwrap();
+        std::fs::write(worktree.join("staged.txt"), "staged\n").unwrap();
+        git(worktree, &["add", "staged.txt"]);
         std::fs::write(worktree.join("notes.txt"), "untracked\n").unwrap();
         std::fs::write(worktree.join("secrets.local"), "ignored, disposable\n").unwrap();
         std::fs::create_dir_all(worktree.join("build")).unwrap();
         std::fs::write(worktree.join("build/out.bin"), vec![7_u8; 4096]).unwrap();
-        git(worktree, &["stash", "list"]);
     });
 
     let report = run(&mut broker);
@@ -316,16 +319,56 @@ fn a_dirty_checkout_is_snapshotted_retired_and_restorable() {
     assert!(gone(&worktree), "{report:#?}");
     assert!(is_cleaned(&broker, session.id));
     assert_eq!(kept(&report, "plan_refused"), 0);
-    let envelope = snapshot_head(&root, session.id);
-    assert!(!envelope.is_empty());
-    let unpushed = git(
-        &root,
-        &["rev-parse", &format!("{}^{{commit}}", session.branch)],
-    )
-    .trim()
-    .to_string();
+    assert!(!snapshot_head(&root, session.id).is_empty());
 
-    let fresh = root.parent().unwrap().join("fresh-checkout");
+    drop(crate::broker::take_last_checkout_restore());
+    assert!(broker.recreate_retired_checkout(&worktree).unwrap());
+    let restored = crate::broker::take_last_checkout_restore().expect("a restore report");
+    assert_eq!(restored.snapshot.as_ref().unwrap().status, "restored");
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("base.txt")).unwrap(),
+        "edited, not committed\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("notes.txt")).unwrap(),
+        "untracked\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("committed.txt")).unwrap(),
+        "unpushed commit\n"
+    );
+    assert!(
+        git(&worktree, &["diff", "--cached", "--name-only"]).contains("staged.txt"),
+        "the index came back"
+    );
+    assert!(
+        !worktree.join("secrets.local").exists() && !worktree.join("build").exists(),
+        "ignored content is disposable and never snapshotted"
+    );
+    git(
+        &root,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("refs/aethyme/snapshots/{}", session.id),
+        ],
+    );
+}
+
+/// A branch that moved onto a conflicting change since the removal: the
+/// restore reports it, the checkout stays and the ref is kept.
+#[test]
+fn a_moved_branch_reports_the_conflict_and_keeps_the_snapshot_ref() {
+    let (_owner, _storage, mut broker) = fixture();
+    let root = broker.main_root().to_path_buf();
+    enforce(&broker, true);
+    let (session, worktree) = closed(&mut broker, "moved", |worktree| {
+        std::fs::write(worktree.join("base.txt"), "session edit\n").unwrap();
+    });
+    let report = run(&mut broker);
+    assert_eq!(report.retired_clean, 1, "{report:#?}");
+
+    let scratch = root.parent().unwrap().join("branch-mover");
     git(
         &root,
         &[
@@ -333,31 +376,147 @@ fn a_dirty_checkout_is_snapshotted_retired_and_restorable() {
             "add",
             "-q",
             "--detach",
-            &fresh.to_string_lossy(),
-            &unpushed,
+            &scratch.to_string_lossy(),
+            &session.branch,
         ],
     );
-    super::super::snapshot::restore_from_snapshot(
-        &fresh,
-        session.id,
-        Instant::now() + Duration::from_secs(60),
-    )
-    .unwrap();
-    assert_eq!(
-        std::fs::read_to_string(fresh.join("base.txt")).unwrap(),
-        "edited, not committed\n"
+    std::fs::write(scratch.join("base.txt"), "someone else's edit\n").unwrap();
+    git(&scratch, &["commit", "-qam", "moved"]);
+    let tip = git(&scratch, &["rev-parse", "HEAD"]).trim().to_string();
+    git(
+        &root,
+        &[
+            "update-ref",
+            &format!("refs/heads/{}", session.branch),
+            &tip,
+        ],
     );
-    assert_eq!(
-        std::fs::read_to_string(fresh.join("notes.txt")).unwrap(),
-        "untracked\n"
+    git(
+        &root,
+        &["worktree", "remove", "--force", &scratch.to_string_lossy()],
     );
+
+    drop(crate::broker::take_last_checkout_restore());
+    assert!(broker.recreate_retired_checkout(&worktree).unwrap());
+    let restored = crate::broker::take_last_checkout_restore().expect("a restore report");
+    let snapshot = restored.snapshot.as_ref().unwrap();
     assert_eq!(
-        std::fs::read_to_string(fresh.join("committed.txt")).unwrap(),
-        "unpushed commit\n"
+        snapshot.status, "snapshot_restore_conflicted",
+        "{restored:?}"
     );
+    assert!(snapshot.base_moved, "{restored:?}");
+    assert!(snapshot.next_action.is_some());
     assert!(
-        !fresh.join("secrets.local").exists() && !fresh.join("build").exists(),
-        "ignored content is disposable and never snapshotted"
+        restored
+            .lines()
+            .iter()
+            .any(|line| line.contains("snapshot_restore_conflicted"))
+    );
+    assert!(worktree.join("base.txt").exists(), "the checkout is there");
+    git(
+        &root,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("refs/aethyme/snapshots/{}", session.id),
+        ],
+    );
+}
+
+/// Until enforcement is on, no dirty checkout is removed: it is counted.
+#[test]
+fn report_only_mode_keeps_a_dirty_checkout_and_counts_it() {
+    let (_owner, _storage, mut broker) = fixture();
+    let (session, worktree) = closed(&mut broker, "dirty report", |worktree| {
+        std::fs::write(worktree.join("notes.txt"), "untracked\n").unwrap();
+    });
+    let clean = closed(&mut broker, "clean report", |_| {});
+    assert!(!broker.retirement_force_enabled());
+    let recorder = crate::phase_telemetry::Recorder::default();
+
+    let report = {
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+        run(&mut broker)
+    };
+
+    assert_eq!(kept(&report, "would_remove_dirty"), 1, "{report:#?}");
+    assert!(worktree.join("notes.txt").exists());
+    assert!(!is_cleaned(&broker, session.id));
+    assert_eq!(
+        recorder
+            .totals()
+            .1
+            .get("checkout_retirement_would_remove_dirty")
+            .copied(),
+        Some(1)
+    );
+    assert!(gone(&clean.1), "a clean checkout still goes");
+    enforce(&broker, true);
+    broker.forget_keep(session.id);
+    let enforced = run(&mut broker);
+    assert_eq!(enforced.retired_clean, 1, "{enforced:#?}");
+    assert!(gone(&worktree));
+}
+
+/// The run's open-file observation can be minutes old: the move looks again.
+#[test]
+fn a_stale_process_observation_is_taken_again_before_the_move() {
+    let (_owner, _storage, mut broker) = fixture();
+    let (session, worktree) = closed(&mut broker, "stale observation", |_| {});
+    let mut run = broker
+        .begin_checkout_retirement_run(Instant::now() + Duration::from_secs(600))
+        .unwrap()
+        .unwrap();
+    run.process_use().unwrap();
+    run.age_process_use_for_test(Duration::from_secs(600));
+    let path = std::fs::canonicalize(&worktree).unwrap();
+    super::super::retire::BEFORE_RETIRE_CLAIM.with(|cell| {
+        *cell.borrow_mut() = Some(Box::new(move || {
+            crate::session_holder::set_process_use_snapshot_for_tests(Some(
+                crate::reclaim::OpenFileSnapshot::Complete(vec![crate::reclaim::OpenFileUse {
+                    pid: std::process::id(),
+                    command: "Finder".into(),
+                    descriptor: "cwd".into(),
+                    file_type: Some("DIR".into()),
+                    path: path.clone(),
+                }]),
+            ));
+        }));
+    });
+
+    let outcome = broker.retire_closed_checkout(session.id, &mut run).unwrap();
+    super::super::retire::BEFORE_RETIRE_CLAIM.with(|cell| *cell.borrow_mut() = None);
+
+    assert_eq!(outcome, RetireOutcome::Kept("process_using_checkout"));
+    assert!(worktree.exists());
+}
+
+/// A keep after the claim leaves the closed session's leases as they were.
+#[test]
+fn a_changed_tree_keep_does_not_release_the_leases() {
+    let (_owner, _storage, mut broker) = fixture();
+    let (session, worktree) = closed(&mut broker, "late edit leased", |_| {});
+    hold_lease(&mut broker, session.id);
+    enforce(&broker, true);
+    closed_days_ago(&broker, session.id, 5);
+    let late = worktree.clone();
+    super::super::retire::BEFORE_RETIRE_CLAIM.with(|cell| {
+        *cell.borrow_mut() = Some(Box::new(move || {
+            std::fs::write(late.join("late.txt"), "after the snapshot\n").unwrap();
+        }));
+    });
+
+    let report = run(&mut broker);
+    super::super::retire::BEFORE_RETIRE_CLAIM.with(|cell| *cell.borrow_mut() = None);
+
+    assert_eq!(kept(&report, "changed_tree"), 1, "{report:#?}");
+    assert!(
+        !broker
+            .store_ref()
+            .unreleased_unexpired_leases_for_sessions_at(&[session.id], crate::clock::epoch_ms())
+            .unwrap()
+            .is_empty(),
+        "the lease is still held"
     );
 }
 
@@ -366,6 +525,7 @@ fn a_dirty_checkout_is_snapshotted_retired_and_restorable() {
 #[test]
 fn obsolete_proofs_never_block() {
     let (_owner, _storage, mut broker) = fixture();
+    enforce(&broker, true);
     let (session, worktree) = closed(&mut broker, "obsolete", |worktree| {
         std::fs::write(worktree.join("base.txt"), "stashed work\n").unwrap();
         git(worktree, &["stash", "push", "-q"]);

@@ -1089,6 +1089,7 @@ fn kept_counter(code: &'static str) -> &'static str {
         "changed_tree" => "checkout_retirement_kept_changed_tree",
         "environments_unavailable" => "checkout_retirement_kept_environments_unavailable",
         "would_force" => "checkout_retirement_kept_would_force",
+        "would_remove_dirty" => "checkout_retirement_kept_would_remove_dirty",
         "force_paced" => "checkout_retirement_kept_force_paced",
         _ => "checkout_retirement_kept_other",
     }
@@ -1210,6 +1211,7 @@ fn remembered_keep(code: &str) -> bool {
             // A report-only deadline verdict and a snapshot that cannot be
             // taken cost a whole judgement each; they back off like the rest.
             | "would_force"
+            | "would_remove_dirty"
             | "worktree_locked"
             | "snapshot_nested_repository"
             | "snapshot_index_flags"
@@ -1589,6 +1591,25 @@ pub(crate) struct CheckoutRestored {
     /// The one command that rebuilds the dependencies a restore never
     /// brings back, when the repository declares its preparation.
     pub next_action: Option<String>,
+    /// Set when the checkout came back from its snapshot, not an archive.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<SnapshotRestore>,
+}
+
+/// How restoring a checkout from its snapshot ended.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct SnapshotRestore {
+    /// `restored`, `base_moved`, `snapshot_restore_conflicted`,
+    /// `snapshot_restore_verify_failed` or `snapshot_restore_failed`.
+    pub status: &'static str,
+    /// The checkout was not at the snapshot's HEAD: the state was applied on
+    /// the branch's new tip.
+    pub base_moved: bool,
+    /// Paths the apply could not merge.
+    pub conflicted: Vec<String>,
+    /// What to do when the edits did not come back whole.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_action: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -1629,6 +1650,27 @@ impl CheckoutRestored {
                     ),
                 }),
             next_action: None,
+            snapshot: None,
+        }
+    }
+
+    fn new_from_snapshot(
+        path: &Path,
+        snapshot_ref: &str,
+        branch: &str,
+        branch_recreated: bool,
+        snapshot: SnapshotRestore,
+    ) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            archive: PathBuf::from(snapshot_ref),
+            branch: branch.to_string(),
+            head: String::new(),
+            branch_recreated,
+            bundle_used: false,
+            detached: None,
+            next_action: None,
+            snapshot: Some(snapshot),
         }
     }
 
@@ -1643,6 +1685,29 @@ impl CheckoutRestored {
             ));
             lines.push(format!("  compare:   {}", detached.compare_command));
             lines.push(format!("  reconcile: {}", detached.reconcile_command));
+        }
+        if let Some(snapshot) = &self.snapshot {
+            match snapshot.status {
+                "restored" => {}
+                "base_moved" => lines.push(format!(
+                    "WARNING: branch {} moved since the checkout was removed; its saved edits were applied on the new tip and could not be verified.",
+                    self.branch
+                )),
+                status => {
+                    lines.push(format!(
+                        "WARNING: {status}: the saved edits did not apply cleanly{}; the snapshot ref {} is kept.",
+                        if snapshot.conflicted.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({})", snapshot.conflicted.join(", "))
+                        },
+                        self.archive.display()
+                    ));
+                    if let Some(next) = &snapshot.next_action {
+                        lines.push(format!("  next: {next}"));
+                    }
+                }
+            }
         }
         lines.push(format!(
             "Restored the checkout at {} from {}{}.",
@@ -3713,21 +3778,20 @@ impl Broker {
             }
         } else {
             self.forget_force_record(super::retire_deadline::WOULD_FORCE_KEY, session_id);
-        }
-        if deadline.release_leases {
-            match self
-                .store()
-                .release_all_leases_of_closed_session(session_id, "closed_session_deadline")
-            {
-                Ok(released) => {
-                    for _ in 0..released {
-                        crate::phase_telemetry::add(
-                            "checkout_retirement_released_leases_at_deadline",
-                            std::time::Duration::ZERO,
-                        );
-                    }
+            // A checkout whose snapshot holds more than HEAD (edits,
+            // staged or untracked files) is removed only once enforcement is
+            // on: until then reuse is not proven to bring them back for
+            // every reader, so report-only means no dirty checkout leaves.
+            if !self.retirement_force_enabled() {
+                let dirty =
+                    super::snapshot::holds_more_than_head(&worktree, &snapshot).unwrap_or(true);
+                if dirty {
+                    crate::phase_telemetry::add(
+                        "checkout_retirement_would_remove_dirty",
+                        std::time::Duration::ZERO,
+                    );
+                    return Ok(Kept("would_remove_dirty"));
                 }
-                Err(_) => return Ok(Kept("lease_unknown")),
             }
         }
         run_before_retire_claim();
@@ -3778,6 +3842,36 @@ impl Broker {
             Err(outcome) => return Ok(outcome),
         };
         drop(recheck);
+        // The run's observation may be minutes old, and the snapshot above
+        // alone can take two: look again right before the move unless it is
+        // fresh. The move then judges by this one.
+        let fresh_use = if run
+            .process_use_age()
+            .is_none_or(|age| age > super::strip_idle::PROCESS_USE_FRESH_FOR)
+        {
+            let started = Instant::now();
+            let fresh = crate::session_holder::retirement_run_process_use_snapshot(
+                RETIRE_PROCESS_USE_BUDGET,
+            );
+            crate::phase_telemetry::add("checkout_retirement_fresh_process_use", started.elapsed());
+            match &fresh {
+                crate::reclaim::OpenFileSnapshot::Complete(_) => {
+                    if crate::reclaim::open_file_snapshot_blocker_for_worktree(&fresh, &worktree)
+                        .is_some()
+                    {
+                        return retire_hard_stop("process_using_checkout");
+                    }
+                }
+                crate::reclaim::OpenFileSnapshot::Incomplete { reason, .. } => {
+                    run.keep_detail = Some(reason.clone());
+                    return retire_hard_stop("process_use_unknown");
+                }
+            }
+            Some(std::rc::Rc::new(fresh))
+        } else {
+            None
+        };
+        let _fresh_use_scope = fresh_use.map(RunProcessUseScope::enter);
         let moved = {
             let _phase = crate::phase_telemetry::span("checkout_retirement_phase_move");
             // The snapshot holds the work, the operation state and the
@@ -3810,6 +3904,27 @@ impl Broker {
         // The checkout is in the trash either way; a failed record is
         // reconciled by the next run from the tombstone.
         self.record_trashed_session_cleaned(session_id);
+        // The closed session's leases go only now that the checkout is gone,
+        // so a keep after the claim leaves them as they were.
+        if deadline.release_leases {
+            match self
+                .store()
+                .release_all_leases_of_closed_session(session_id, "closed_session_deadline")
+            {
+                Ok(released) => {
+                    for _ in 0..released {
+                        crate::phase_telemetry::add(
+                            "checkout_retirement_released_leases_at_deadline",
+                            std::time::Duration::ZERO,
+                        );
+                    }
+                }
+                Err(error) => crate::warn_unrecorded::<(), _>(
+                    "release a closed session's leases at the deadline",
+                    Err(error),
+                ),
+            }
+        }
         if self.trashed_environments_pending(session_id) {
             deadline.overridden.push("environments_unavailable");
         }
@@ -5540,7 +5655,12 @@ impl Broker {
                 )));
             }
         };
-        if archive.is_none() && !branch_exists() {
+        let snapshot_exists = archive.is_none()
+            && self
+                .repo_handle()
+                .resolve_ref(&super::snapshot::snapshot_ref(session.id))
+                .is_some();
+        if archive.is_none() && !snapshot_exists && !branch_exists() {
             return Err(refuse(format!(
                 "the checkout was retired and its branch {} no longer exists",
                 session.branch
@@ -5566,6 +5686,7 @@ impl Broker {
         }
         let restored = match archive.as_deref() {
             Some(archive) => self.restore_retired_checkout(&session, archive, path),
+            None if snapshot_exists => self.recreate_checkout_from_snapshot(&session, path),
             None => self.recreate_checkout_from_branch(&session, path),
         };
         // Nothing came back: the tombstone goes back, as it was.
@@ -5636,6 +5757,111 @@ impl Broker {
                 "detached_branch_tip": restored.detached_branch_tip,
             }),
         );
+        Ok(())
+    }
+
+    /// Bring a checkout retired after a snapshot back: the session branch
+    /// (or, when it is gone, the snapshot's HEAD) checked out at `path`,
+    /// then `git stash apply --index` of the snapshot's working-tree commit,
+    /// verified against the recorded `working_tree_hash` when the base did
+    /// not move. A restore that conflicts or does not verify leaves the
+    /// checkout as it is, reports why in the reuse output, and keeps the
+    /// snapshot ref; the archive restore keeps priority for sessions retired
+    /// before snapshots.
+    fn recreate_checkout_from_snapshot(
+        &self,
+        session: &Session,
+        path: &Path,
+    ) -> Result<(), String> {
+        let started = std::time::Instant::now();
+        let snapshot_ref = super::snapshot::snapshot_ref(session.id);
+        let branch_ref = format!("refs/heads/{}", session.branch);
+        let branch_recreated = self.repo_handle().resolve_ref(&branch_ref).is_none();
+        if branch_recreated {
+            let head = super::snapshot::snapshot_head_of(self.main_root(), session.id)
+                .ok_or("the snapshot names no HEAD to recreate the branch at")?;
+            let mut command = crate::git::git_command();
+            command
+                .args(["worktree", "add", "-b", &session.branch])
+                .arg(path)
+                .arg(&head)
+                .current_dir(self.main_root());
+            match crate::bounded_output::output_limited(
+                &mut command,
+                crate::git::git_timeout(),
+                1024 * 1024,
+            ) {
+                Ok(crate::bounded_output::LimitedOutput::Completed(output))
+                    if output.status.success() => {}
+                Ok(crate::bounded_output::LimitedOutput::Completed(output)) => {
+                    return Err(format!(
+                        "cannot recreate the retired checkout: {}",
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    ));
+                }
+                Ok(_) => return Err("cannot recreate the retired checkout in time".into()),
+                Err(error) => return Err(format!("cannot recreate the retired checkout: {error}")),
+            }
+        } else {
+            self.recreate_checkout_from_branch(session, path)?;
+        }
+        let recorded_head = super::snapshot::snapshot_head_of(path, session.id);
+        let restored = super::snapshot::restore_from_snapshot(
+            path,
+            session.id,
+            std::time::Instant::now() + super::snapshot::SNAPSHOT_BUDGET,
+        );
+        let (status, conflicted, base_moved) = match restored {
+            Ok(report) => (
+                if report.base_moved {
+                    "base_moved"
+                } else {
+                    "restored"
+                },
+                Vec::new(),
+                report.base_moved,
+            ),
+            Err(super::snapshot::RestoreError::Conflicted { paths }) => {
+                let head_now = GitRepo::discover(path)
+                    .ok()
+                    .and_then(|checkout| checkout.head_commit().ok());
+                (
+                    "snapshot_restore_conflicted",
+                    paths,
+                    head_now != recorded_head,
+                )
+            }
+            Err(super::snapshot::RestoreError::VerifyFailed { .. }) => {
+                ("snapshot_restore_verify_failed", Vec::new(), false)
+            }
+            Err(_) => ("snapshot_restore_failed", Vec::new(), false),
+        };
+        crate::phase_telemetry::add(
+            "checkout_retirement_restored_from_snapshot",
+            started.elapsed(),
+        );
+        let next_action = self.flag_restored_dependencies(path, session.id);
+        LAST_CHECKOUT_RESTORE.with(|cell| {
+            let mut report = CheckoutRestored::new_from_snapshot(
+                path,
+                &snapshot_ref,
+                &session.branch,
+                branch_recreated,
+                SnapshotRestore {
+                    status,
+                    base_moved,
+                    next_action: (!matches!(status, "restored" | "base_moved")).then(|| {
+                        format!(
+                            "resolve the conflicts in {}, or inspect the saved state with `git log -p {snapshot_ref}`",
+                            path.display()
+                        )
+                    }),
+                    conflicted,
+                },
+            );
+            report.next_action = next_action;
+            *cell.borrow_mut() = Some(report);
+        });
         Ok(())
     }
 
@@ -5980,6 +6206,62 @@ mod tests {
     /// archive) replaced by its tombstone.
     fn retired_away(worktree: &Path) -> bool {
         !worktree.exists() || super::super::tombstone::is_checkout_tombstone(worktree)
+    }
+
+    /// Retire every closed checkout that needs one through the recovery
+    /// archive writer, as the lane did before snapshots, so the tests of
+    /// archive restore, tombstones and the archive bound still have archives
+    /// to work on. The clean ones go through the lane as usual.
+    fn archive_run(broker: &mut crate::Broker) -> CheckoutRetirementReport {
+        let mut report = CheckoutRetirementReport::default();
+        let deadline = Instant::now() + Duration::from_secs(600);
+        let sessions = broker
+            .store_ref()
+            .closed_spawned_sessions_after(0, 1000)
+            .unwrap();
+        for session in sessions {
+            let worktree = PathBuf::from(&session.worktree_path);
+            if !worktree.is_dir() || super::super::tombstone::is_checkout_tombstone(&worktree) {
+                continue;
+            }
+            let mut run = broker
+                .begin_checkout_retirement_run(deadline)
+                .unwrap()
+                .unwrap();
+            run.archive_deadline = deadline;
+            let _lane = RetirementLaneScope::enter();
+            let observation = run.process_use().unwrap();
+            let _use = RunProcessUseScope::enter(observation);
+            let context = broker
+                .cleanup_resolve_retirement_context_until(Some(deadline))
+                .unwrap();
+            let plan = broker
+                .cleanup_resolve_retirement_plan_with_context(session.id, false, &context)
+                .unwrap();
+            let preserves = !plan.unlanded_commits.is_empty()
+                || plan.staged_patch_bytes > 0
+                || plan.unstaged_patch_bytes > 0
+                || !plan.untracked_files.is_empty()
+                || !plan.ignored_files.is_empty();
+            if !preserves {
+                continue;
+            }
+            report.examined += 1;
+            let outcome = broker
+                .cleanup_resolve_retirement_apply(session.id, &plan.digest, false)
+                .unwrap();
+            if outcome.worktree_removed {
+                broker.leave_checkout_tombstone(
+                    session.id,
+                    Some(super::super::tombstone::SavedIn::Recovery(outcome.archive)),
+                );
+                broker.forget_keep(session.id);
+                report.retired_archived += 1;
+            }
+        }
+        let rest = run(broker);
+        report.retired_clean += rest.retired_clean;
+        report
     }
 
     fn is_cleaned(broker: &crate::Broker, session_id: i64) -> bool {
@@ -8297,24 +8579,22 @@ mod tests {
     /// `start --reuse` on a retired checkout recreates it from the session
     /// branch; one with archived leftovers is restored from its archive.
     #[test]
-    #[ignore = "exercises the archive or plan path that retirement no longer takes; phase 5 deletes or rewrites it"]
     fn a_retired_checkout_is_recreated_for_reuse() {
         let (_owner, _storage, mut broker) = fixture();
+        broker
+            .store_ref()
+            .meta_set(super::super::retire_deadline::FORCE_ENABLED_KEY, "true")
+            .unwrap();
         let (clean, clean_path) = closed(&mut broker, "reuse clean", |_| {});
         let (dirty, dirty_path) = closed(&mut broker, "reuse dirty", |worktree| {
             std::fs::write(worktree.join("notes.txt"), "leftover\n").unwrap();
         });
         let report = run(&mut broker);
-        assert_eq!(
-            report.retired_clean + report.retired_archived,
-            2,
-            "{report:#?}"
-        );
+        assert_eq!(report.retired_clean, 2, "{report:#?}");
         assert!(is_cleaned(&broker, clean.id) && is_cleaned(&broker, dirty.id));
 
         assert!(broker.recreate_retired_checkout(&clean_path).unwrap());
         assert!(clean_path.join("base.txt").exists());
-        assert!(super::super::tombstone::is_checkout_tombstone(&dirty_path));
         assert!(broker.recreate_retired_checkout(&dirty_path).unwrap());
         assert_eq!(
             std::fs::read_to_string(dirty_path.join("notes.txt")).unwrap(),
@@ -8348,17 +8628,21 @@ mod tests {
     /// A retired-commit pin expires once another ref holds its commit, is
     /// counted in status meanwhile, and is never pruned otherwise.
     #[test]
-    #[ignore = "exercises the archive or plan path that retirement no longer takes; phase 5 deletes or rewrites it"]
     fn retired_commit_pins_expire_only_when_held_elsewhere_or_old() {
         let (_owner, _storage, mut broker) = fixture();
         let mut lost = String::new();
-        let (session, _) = closed(&mut broker, "pinned", |worktree| {
+        let (session, worktree) = closed(&mut broker, "pinned", |worktree| {
             std::fs::write(worktree.join("work.txt"), "only in the reflog\n").unwrap();
             git(worktree, &["add", "work.txt"]);
             git(worktree, &["commit", "-qm", "soon unreachable"]);
             lost = git(worktree, &["rev-parse", "HEAD"]).trim().to_string();
             git(worktree, &["reset", "-q", "--hard", "HEAD~1"]);
         });
+        // Retirement leaves the pins to the snapshot now; the pins older
+        // releases wrote are what this prunes.
+        broker
+            .pin_reflog_only_commits(session.id, &worktree)
+            .unwrap();
         assert_eq!(run(&mut broker).retired_clean, 1);
         let pin = format!("refs/aethyme/retired/{}/{lost}", session.id);
         let root = broker.main_root().to_path_buf();
@@ -8391,8 +8675,7 @@ mod tests {
     /// Inline retirement at close takes only the clean path: a checkout that
     /// needs an archive is left to the lane.
     #[test]
-    #[ignore = "exercises the archive or plan path that retirement no longer takes; phase 5 deletes or rewrites it"]
-    fn inline_retirement_leaves_archives_to_the_lane() {
+    fn inline_retirement_leaves_a_dirty_checkout_to_the_lane_until_enforcement() {
         let (_owner, _storage, mut broker) = fixture();
         let (session, worktree) = closed(&mut broker, "needs an archive", |worktree| {
             std::fs::write(worktree.join("notes.txt"), "leftover\n").unwrap();
@@ -8402,8 +8685,11 @@ mod tests {
         assert!(worktree.join("notes.txt").exists());
         assert!(!is_cleaned(&broker, session.id));
         assert!(archives(&broker, session.id).is_empty());
-        let report = run(&mut broker);
-        assert_eq!(report.retired_archived, 1, "the lane archives it");
+        assert_eq!(
+            broker.checkout_retirement_keeps()[&session.id].reason,
+            "would_remove_dirty"
+        );
+        assert!(worktree.join("notes.txt").exists());
     }
 
     /// Pins are checked a bounded number per run, from a cursor: every pin
@@ -9227,7 +9513,6 @@ mod tests {
     /// A start holding the folder's reservation keeps it, in the strip pass
     /// too (the reservation is asked only under the claim).
     #[test]
-    #[ignore = "exercises the archive or plan path that retirement no longer takes; phase 5 deletes or rewrites it"]
     fn a_held_start_reservation_keeps_the_folder() {
         let (_owner, _storage, mut broker) = fixture();
         let (session, worktree) = closed_with_dependencies(&mut broker, "reserved");
@@ -10405,29 +10690,6 @@ mod tests {
         assert_eq!((keep.attempts, keep.out_of_time), (1, false));
     }
 
-    /// An extended judgement does not move the checkout on its run's
-    /// open-file observation: a process that arrived meanwhile keeps it.
-    #[test]
-    #[ignore = "exercises the archive or plan path that retirement no longer takes; phase 5 deletes or rewrites it"]
-    fn a_long_judgement_observes_open_files_again_before_the_move() {
-        let (_owner, _storage, mut broker) = fixture();
-        let (session, worktree) = closed_needing_archive(&mut broker, "long observed");
-        ran_out_of_time(&broker, &session);
-        let host = tempfile::tempdir().unwrap();
-        let path = std::fs::canonicalize(&worktree).unwrap();
-        let _hook = BeforeStep::set(move |_, step| {
-            if step == "archive" {
-                a_process_uses(&path);
-            }
-        });
-        let mut run = lane_run(&broker, host.path(), Duration::from_secs(300));
-
-        let outcome = broker.retire_closed_checkout(session.id, &mut run).unwrap();
-
-        assert!(!outcome.retired(), "{outcome:?}");
-        assert!(worktree.join("notes.txt").exists());
-    }
-
     /// A turn lock that cannot be opened is not a held one: the lane ends
     /// `error` after its first slice, counted as a run that retired nothing.
     #[test]
@@ -11264,7 +11526,6 @@ mod tests {
     /// archived and removed, and reusing it brings back the same tree from
     /// the archive; the archive stays.
     #[test]
-    #[ignore = "exercises the archive or plan path that retirement no longer takes; phase 5 deletes or rewrites it"]
     fn a_retired_archived_checkout_is_restored_for_reuse() {
         let (_owner, _storage, mut broker) = fixture();
         let (session, worktree) = closed(&mut broker, "restore me", |worktree| {
@@ -11290,7 +11551,7 @@ mod tests {
         });
         let head = git(&worktree, &["rev-parse", "HEAD"]).trim().to_string();
 
-        let report = run(&mut broker);
+        let report = archive_run(&mut broker);
 
         assert_eq!(report.retired_archived, 1, "{report:#?}");
         // The path does not vanish: a tombstone says what happened and how
@@ -11312,7 +11573,7 @@ mod tests {
             .unwrap();
         let strip = strip_pass(&broker);
         assert_eq!(strip.refused.get("tombstone"), Some(&1), "{strip:#?}");
-        let again = run(&mut broker);
+        let again = archive_run(&mut broker);
         assert_eq!(again.examined, 0, "{again:#?}");
         assert!(again.kept.is_empty(), "{again:#?}");
         assert!(super::super::tombstone::is_checkout_tombstone(&worktree));
@@ -11403,7 +11664,7 @@ mod tests {
             std::fs::write(worktree.join("notes.txt"), "untracked notes\n").unwrap();
         });
         let head = git(&worktree, &["rev-parse", "HEAD"]).trim().to_string();
-        let report = run(broker);
+        let report = archive_run(broker);
         assert_eq!(report.retired_archived, 1, "{report:#?}");
         (session, worktree, head)
     }
@@ -11475,7 +11736,6 @@ mod tests {
     /// archive, ignoring the name in the tombstone, ignoring the record,
     /// offering the branch when it is gone, offering it without `--detach`.
     #[test]
-    #[ignore = "exercises the archive or plan path that retirement no longer takes; phase 5 deletes or rewrites it"]
     fn an_archive_out_of_reach_refuses_the_restore_and_keeps_the_tombstone() {
         let (_owner, _storage, mut broker) = fixture();
         let (session, worktree, head) = retired_with_archive(&mut broker, "out of reach");
@@ -11545,7 +11805,6 @@ mod tests {
     /// unknown, then found by the listing. Mutation caught: skipping a root
     /// that cannot be resolved.
     #[test]
-    #[ignore = "exercises the archive or plan path that retirement no longer takes; phase 5 deletes or rewrites it"]
     fn an_unresolved_archive_directory_refuses_a_branch_tombstone() {
         let (_owner, _storage, mut broker) = fixture();
         let (session, worktree, _) = retired_with_archive(&mut broker, "unresolved root");
@@ -11599,7 +11858,6 @@ mod tests {
     /// gone, named or only listed. Mutation caught: reading a manifest that
     /// is not a file, or not there, as no archive.
     #[test]
-    #[ignore = "exercises the archive or plan path that retirement no longer takes; phase 5 deletes or rewrites it"]
     fn an_archive_without_a_readable_manifest_refuses_the_restore() {
         let (_owner, _storage, mut broker) = fixture();
         let (session, worktree, _) = retired_with_archive(&mut broker, "no manifest");
@@ -11626,7 +11884,6 @@ mod tests {
     /// The tombstone names another session's archive: never restored here,
     /// and never read as none. Mutation caught: dropping the name check.
     #[test]
-    #[ignore = "exercises the archive or plan path that retirement no longer takes; phase 5 deletes or rewrites it"]
     fn a_tombstone_naming_another_sessions_archive_refuses_the_restore() {
         let (_owner, _storage, mut broker) = fixture();
         let (_session, worktree, _) = retired_with_archive(&mut broker, "mine");
@@ -11658,7 +11915,6 @@ mod tests {
     /// Mutations caught: refusing a proven-gone archive, not putting the
     /// tombstone back, asking for the branch after the tombstone is gone.
     #[test]
-    #[ignore = "exercises the archive or plan path that retirement no longer takes; phase 5 deletes or rewrites it"]
     fn a_proven_gone_archive_comes_back_from_the_branch_or_keeps_the_tombstone() {
         let (_owner, _storage, mut broker) = fixture();
         let (session, worktree, head) = retired_with_archive(&mut broker, "archive gone");
@@ -11714,7 +11970,6 @@ mod tests {
     /// caught: removing a tombstone whose archive only it names, ignoring the
     /// age.
     #[test]
-    #[ignore = "exercises the archive or plan path that retirement no longer takes; phase 5 deletes or rewrites it"]
     fn a_tombstone_past_the_max_age_goes_unless_only_it_names_the_archive() {
         let (_owner, _storage, mut broker) = fixture();
         let (session, worktree, _) = retired_with_archive(&mut broker, "max age");
@@ -11741,7 +11996,6 @@ mod tests {
     /// caught: reading a directory that is gone with its volume as a removed
     /// archive.
     #[test]
-    #[ignore = "exercises the archive or plan path that retirement no longer takes; phase 5 deletes or rewrites it"]
     fn a_tombstone_stays_while_its_archive_cannot_be_looked_at() {
         let (_owner, _storage, mut broker) = fixture();
         let (session, worktree, _) = retired_with_archive(&mut broker, "not expired");
@@ -11761,7 +12015,6 @@ mod tests {
     /// afresh. Mutations caught: looking the archive up again, dropping the
     /// unreadable text, never replacing the record.
     #[test]
-    #[ignore = "exercises the archive or plan path that retirement no longer takes; phase 5 deletes or rewrites it"]
     fn the_tombstone_names_the_archive_the_retirement_wrote() {
         let (_owner, _storage, mut broker) = fixture();
         broker
@@ -11784,7 +12037,7 @@ mod tests {
             .unwrap()
             .set_modified(std::time::SystemTime::now() + Duration::from_secs(86_400))
             .unwrap();
-        assert_eq!(run(&mut broker).retired_archived, 1);
+        assert_eq!(archive_run(&mut broker).retired_archived, 1);
         let named = super::super::tombstone::note_archive(&note_at(&worktree)).unwrap();
         assert_ne!(named, decoy);
         assert!(
@@ -11946,7 +12199,6 @@ mod tests {
     /// never touched. Mutations caught: adopting the empty directory,
     /// removing it before the lookup, taking content for a leftover.
     #[test]
-    #[ignore = "exercises the archive or plan path that retirement no longer takes; phase 5 deletes or rewrites it"]
     fn an_empty_directory_where_the_tombstone_was_is_restored() {
         let (_owner, _storage, mut broker) = fixture();
         let (_session, worktree, _) = retired_with_archive(&mut broker, "killed");
@@ -11976,7 +12228,6 @@ mod tests {
     /// directory beside the checkouts; an archive left in host state stays
     /// found; an operation archive is never picked for a restore.
     #[test]
-    #[ignore = "exercises the archive or plan path that retirement no longer takes; phase 5 deletes or rewrites it"]
     fn retirement_archives_on_the_pool_and_still_finds_host_state_ones() {
         let (_owner, _storage, mut broker) = fixture();
         let (session, worktree, _) = retired_with_archive(&mut broker, "pool archive");
@@ -12015,7 +12266,6 @@ mod tests {
     /// The archive bound never removes an archive its owner kept with
     /// `storage keep-archive`.
     #[test]
-    #[ignore = "exercises the archive or plan path that retirement no longer takes; phase 5 deletes or rewrites it"]
     fn the_archive_bound_never_removes_an_archive_its_owner_kept() {
         let (_owner, _storage, mut broker) = fixture();
         let (session, _, _) = retired_with_archive(&mut broker, "kept archive");
@@ -12039,7 +12289,6 @@ mod tests {
     /// alone: archives it does not remove are never fully verified, and the
     /// archive roots are inspected once per pass, not once per archive.
     #[test]
-    #[ignore = "exercises the archive or plan path that retirement no longer takes; phase 5 deletes or rewrites it"]
     fn the_archive_bound_never_fully_verifies_archives_it_does_not_remove() {
         let (_owner, _storage, mut broker) = fixture();
         for label in ["bound one", "bound two", "bound three"] {
@@ -12076,7 +12325,6 @@ mod tests {
     /// sizes measured by an earlier pass are the cursor the next pass
     /// resumes from, so a backlog is measured once, not every run.
     #[test]
-    #[ignore = "exercises the archive or plan path that retirement no longer takes; phase 5 deletes or rewrites it"]
     fn the_archive_bound_respects_its_budget_and_resumes_from_measured_sizes() {
         let (_owner, _storage, mut broker) = fixture();
         for label in ["budget one", "budget two"] {
@@ -12159,7 +12407,7 @@ mod tests {
             );
         });
         let head = git(&worktree, &["rev-parse", "HEAD"]).trim().to_string();
-        let report = run(broker);
+        let report = archive_run(broker);
         assert_eq!(report.retired_archived, 1, "{report:#?}");
         let root = broker.main_root().to_path_buf();
         git(&root, &["merge", "-q", "--no-ff", "-m", "land", &head]);
@@ -12199,7 +12447,6 @@ mod tests {
     /// Over the bound, the pass removes landed archives, fully proving
     /// exactly the archives it removes and no other.
     #[test]
-    #[ignore = "exercises the archive or plan path that retirement no longer takes; phase 5 deletes or rewrites it"]
     fn an_over_bound_pass_fully_proves_exactly_the_archives_it_removes() {
         let (_owner, _storage, mut broker) = fixture();
         let first = retired_then_landed(&mut broker, "evict one");
@@ -12220,7 +12467,6 @@ mod tests {
     /// never removed by the bound: the full proof refuses it, and later
     /// passes rotate past it instead of proving it again every run.
     #[test]
-    #[ignore = "exercises the archive or plan path that retirement no longer takes; phase 5 deletes or rewrites it"]
     fn the_bound_never_removes_an_archive_whose_content_was_altered() {
         let (_owner, _storage, mut broker) = fixture();
         let archive = retired_then_landed(&mut broker, "altered");
@@ -12248,7 +12494,6 @@ mod tests {
     /// does not hold back the archives behind it, is passed over by the
     /// next pass, and is retried first with a fresh budget once due.
     #[test]
-    #[ignore = "exercises the archive or plan path that retirement no longer takes; phase 5 deletes or rewrites it"]
     fn a_proof_out_of_budget_is_rotated_past_and_retried_later() {
         let (_owner, _storage, mut broker) = fixture();
         let older = retired_then_landed(&mut broker, "proof times out");
@@ -12333,7 +12578,6 @@ mod tests {
     /// whole and known. Reached with budget, it is walked afresh. Mutations
     /// caught: not carrying its size, taking it instead of a new walk.
     #[test]
-    #[ignore = "exercises the archive or plan path that retirement no longer takes; phase 5 deletes or rewrites it"]
     fn an_unwalked_unowned_archive_counts_with_its_last_size() {
         let (_owner, _storage, mut broker) = fixture();
         for label in ["carry one", "carry two"] {
@@ -12392,7 +12636,6 @@ mod tests {
     /// An archive no pass measured leaves the total unknown (the next run
     /// is due), whether the listing reached it or not.
     #[test]
-    #[ignore = "exercises the archive or plan path that retirement no longer takes; phase 5 deletes or rewrites it"]
     fn an_unmeasured_new_archive_leaves_the_total_unknown() {
         let (_owner, _storage, mut broker) = fixture();
         retired_with_archive(&mut broker, "measured before");
@@ -12448,7 +12691,6 @@ mod tests {
     /// A new archive far behind the cursor costs one pass: it is listed and
     /// walked first, once, and the cursor moves over the rotation alone.
     #[test]
-    #[ignore = "exercises the archive or plan path that retirement no longer takes; phase 5 deletes or rewrites it"]
     fn a_new_archive_is_listed_first_and_leaves_the_cursor_alone() {
         let (_owner, _storage, mut broker) = fixture();
         for label in ["first one", "first two", "first three"] {
@@ -12524,7 +12766,6 @@ mod tests {
     /// With time for one walk a pass, unowned archives take turns, and an
     /// owned one whose walk ran out of budget before waits behind them.
     #[test]
-    #[ignore = "exercises the archive or plan path that retirement no longer takes; phase 5 deletes or rewrites it"]
     fn walks_take_turns_and_deferred_owned_archives_go_last() {
         let (_owner, _storage, mut broker) = fixture();
         retired_with_archive(&mut broker, "too large");
@@ -12565,7 +12806,6 @@ mod tests {
     /// What a path no longer holds is not counted: an archive's size goes
     /// when another replaced it, an unowned size when the archive is owned.
     #[test]
-    #[ignore = "exercises the archive or plan path that retirement no longer takes; phase 5 deletes or rewrites it"]
     fn sizes_of_what_a_path_held_before_are_dropped() {
         let (_owner, _storage, mut broker) = fixture();
         retired_with_archive(&mut broker, "replaced");
@@ -12598,7 +12838,6 @@ mod tests {
     /// An archive directory that cannot be listed, or a pool that is gone,
     /// makes the total unknown and keeps what was measured in it.
     #[test]
-    #[ignore = "exercises the archive or plan path that retirement no longer takes; phase 5 deletes or rewrites it"]
     fn an_unlistable_root_or_absent_pool_leaves_the_total_unknown() {
         let (_owner, _storage, mut broker) = fixture();
         retired_with_archive(&mut broker, "on the pool");
@@ -12659,7 +12898,6 @@ mod tests {
     /// A size carried for an unowned archive puts the total over the bound
     /// but removes nothing by itself; walked afresh, it counts for removal.
     #[test]
-    #[ignore = "exercises the archive or plan path that retirement no longer takes; phase 5 deletes or rewrites it"]
     fn a_carried_unowned_size_removes_no_archive() {
         let (_owner, _storage, mut broker) = fixture();
         let archive = retired_then_landed(&mut broker, "landed beside unowned");
@@ -12689,7 +12927,6 @@ mod tests {
     /// archive left say so, which keeps the next pass due; a pass that
     /// removed nothing does not (those left may never land).
     #[test]
-    #[ignore = "exercises the archive or plan path that retirement no longer takes; phase 5 deletes or rewrites it"]
     fn an_unfinished_expiry_is_recorded() {
         let (_owner, _storage, mut broker) = fixture();
         let first = retired_then_landed(&mut broker, "aged out first");
@@ -12718,7 +12955,6 @@ mod tests {
 
     /// Over the bound by earlier sizes alone is over the bound, and due.
     #[test]
-    #[ignore = "exercises the archive or plan path that retirement no longer takes; phase 5 deletes or rewrites it"]
     fn a_partial_pass_over_the_bound_by_earlier_sizes_stays_due() {
         let (_owner, _storage, mut broker) = fixture();
         for label in ["over one", "over two"] {
@@ -12747,7 +12983,6 @@ mod tests {
     /// A listing resumes after the archive an interrupted listing reached
     /// last, and wraps, so every archive is reached over several runs.
     #[test]
-    #[ignore = "exercises the archive or plan path that retirement no longer takes; phase 5 deletes or rewrites it"]
     fn an_interrupted_listing_resumes_after_its_cursor() {
         let (_owner, _storage, mut broker) = fixture();
         for label in ["cursor one", "cursor two", "cursor three"] {
@@ -12792,7 +13027,6 @@ mod tests {
     /// (it was built at a sibling staging path) and a marker that refuses
     /// any reuse there until the leftovers are removed.
     #[test]
-    #[ignore = "exercises the archive or plan path that retirement no longer takes; phase 5 deletes or rewrites it"]
     fn a_failed_restore_whose_undo_fails_blocks_reuse_until_resolved() {
         let (_owner, _storage, mut broker) = fixture();
         let (_session, worktree, _) = retired_with_archive(&mut broker, "failed undo");
@@ -12834,7 +13068,6 @@ mod tests {
     /// gets the same session-scoped blocker as an idle strip, and the
     /// command's output names the prepare command.
     #[test]
-    #[ignore = "exercises the archive or plan path that retirement no longer takes; phase 5 deletes or rewrites it"]
     fn a_restore_leaves_the_prepare_signal_and_next_action() {
         let (_owner, _storage, mut broker) = fixture();
         let (session, worktree) = closed(&mut broker, "restore prepares", |worktree| {
@@ -12861,7 +13094,7 @@ mod tests {
             );
             std::fs::write(worktree.join("notes.txt"), "untracked notes\n").unwrap();
         });
-        let report = run(&mut broker);
+        let report = archive_run(&mut broker);
         assert_eq!(report.retired_archived, 1, "{report:#?}");
         crate::broker::take_last_checkout_restore();
         assert!(broker.recreate_retired_checkout(&worktree).unwrap());
@@ -12883,7 +13116,6 @@ mod tests {
     /// checkout is detached at the archived HEAD and the command's output
     /// says so, with the branch tip and the commands to reconcile.
     #[test]
-    #[ignore = "exercises the archive or plan path that retirement no longer takes; phase 5 deletes or rewrites it"]
     fn a_restore_onto_a_moved_branch_reports_the_detached_checkout() {
         let (_owner, _storage, mut broker) = fixture();
         let (session, worktree, head) = retired_with_archive(&mut broker, "moved branch");
