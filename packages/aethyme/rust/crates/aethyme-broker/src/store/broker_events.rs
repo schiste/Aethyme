@@ -15,17 +15,23 @@ impl BrokerStore {
         event: NewBrokerEvent,
     ) -> Result<BrokerEvent, BrokerError> {
         let now = utc_now_ms();
-        let trace_id = match (event.trace_id.as_deref(), event.session_id) {
-            (Some(trace_id), _) => trace_id.to_owned(),
-            (None, Some(session_id)) => self
+        let session_identity = match event.session_id {
+            Some(session_id) => self
                 .conn
                 .query_row(
-                    "SELECT COALESCE(trace_id, 'session-' || id) FROM sessions WHERE id = ?1",
+                    "SELECT COALESCE(trace_id, 'session-' || id), jj_change_id FROM sessions WHERE id = ?1",
                     [session_id],
-                    |row| row.get::<_, String>(0),
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
                 )
-                .optional()?
-                .unwrap_or_else(|| format!("session-{session_id}")),
+                .optional()?,
+            None => None,
+        };
+        let (stored_trace_id, stored_change_id) = session_identity.unzip();
+        let trace_id = match (event.trace_id, event.session_id) {
+            (Some(trace_id), _) => trace_id,
+            (None, Some(session_id)) => {
+                stored_trace_id.unwrap_or_else(|| format!("session-{session_id}"))
+            }
             (None, None) => event
                 .train_id
                 .as_ref()
@@ -72,6 +78,7 @@ impl BrokerStore {
                 )?;
             }
         }
+        let jj_change_id = event.jj_change_id.or(stored_change_id.flatten());
         let conflicted_files_json = serde_json::to_string(&event.conflicted_files)
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
         let metadata_json = event.metadata.to_string();
@@ -86,7 +93,7 @@ impl BrokerStore {
                 trace_id,
                 event.session_id,
                 event.train_id,
-                event.jj_change_id,
+                jj_change_id,
                 event.stage.as_str(),
                 event.outcome.as_str(),
                 event.duration_ms.max(0),
@@ -104,7 +111,7 @@ impl BrokerStore {
             trace_id,
             session_id: event.session_id,
             train_id: event.train_id,
-            jj_change_id: event.jj_change_id,
+            jj_change_id,
             stage: event.stage,
             outcome: event.outcome,
             duration_ms: event.duration_ms.max(0),

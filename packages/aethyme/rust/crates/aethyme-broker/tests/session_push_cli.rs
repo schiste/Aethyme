@@ -1368,6 +1368,32 @@ fn pr_opens_one_draft_and_then_reuses_it_unchanged() {
 }
 
 #[test]
+fn git_pr_audit_never_invokes_jj_in_the_session_checkout() {
+    let fixture = Fixture::new();
+    fixture.set_config_raw("[delivery]\npush_session_branches = true\n[vcs]\nbackend = \"git\"\n");
+    let (session, worktree) = fixture.session_with_commit();
+    std::fs::create_dir(worktree.join(".jj")).unwrap();
+    write_executable(
+        &fixture.bin.join("jj"),
+        "#!/bin/sh\ntouch \"$PWD/.jj/invoked\"\nprintf 'unexpected-change-id\\n'\n",
+    );
+
+    let pushed = json(&fixture.push(session, &["--pr"]));
+
+    assert_eq!(pushed["pr"]["number"], 7);
+    assert!(!worktree.join(".jj/invoked").exists());
+    let events =
+        std::fs::read_to_string(fixture.repo.join(".aethyme/telemetry/events.jsonl")).unwrap();
+    let audit = events
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|event| event["session_id"] == session && event["stage"] == "pr_push")
+        .expect("audit event for the pushed PR");
+    assert_eq!(audit["outcome"], "ok");
+    assert!(audit["jj_change_id"].is_null());
+}
+
+#[test]
 fn pr_opens_ready_when_trusted_default_branch_requests_it() {
     let fixture = Fixture::new();
     fixture.authorize(true);

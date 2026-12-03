@@ -967,17 +967,9 @@ impl Broker {
         event.session_id = session.as_ref().map(|session| session.id);
         event.base_target_sha = default.map(|default| default.commit);
         if let Some(session) = session {
-            let worktree = Path::new(&session.worktree_path);
             event.head_commit_sha = self
                 .repo_handle()
                 .resolve_ref(&format!("refs/heads/{}", session.branch));
-            if worktree.join(".jj").exists() {
-                event.jj_change_id = crate::vcs::run_jj(
-                    worktree,
-                    &["log", "-r", "@", "--no-graph", "-T", "change_id"],
-                )
-                .ok();
-            }
         }
         event.metadata = serde_json::json!({
             "pr_mode": "session",
@@ -1591,13 +1583,6 @@ impl Broker {
                 "pr_url": pr.as_ref().map(|pull_request| pull_request.url.as_str()),
                 "pr_mode": "session",
             });
-            if session_worktree.join(".jj").exists() {
-                event.jj_change_id = crate::vcs::run_jj(
-                    session_worktree,
-                    &["log", "-r", "@", "--no-graph", "-T", "change_id"],
-                )
-                .ok();
-            }
             crate::warn_unrecorded(
                 "record pull request push telemetry",
                 self.store().record_broker_event(&main_root, event),
