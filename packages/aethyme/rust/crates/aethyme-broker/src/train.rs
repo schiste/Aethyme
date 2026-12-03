@@ -59,7 +59,8 @@ impl Broker {
             .map_err(|error| train_refused(error.to_string()))?;
         self.fetch_default_branch(first.session_id, &default, Some(&target), &root)
             .map_err(train_refused)?;
-        crate::vcs::run_jj(&root, &["git", "import"]).map_err(train_refused)?;
+        crate::vcs::run_jj_in_canonical_checkout(&root, &["git", "import"])
+            .map_err(train_refused)?;
         let default = tracked_default(self.repo_handle())
             .ok_or_else(|| train_refused("the repository has no fetched remote default branch"))?;
         if !crate::session_push::push_authorized(self.repo_handle(), &default)

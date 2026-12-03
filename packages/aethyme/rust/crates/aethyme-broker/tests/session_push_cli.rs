@@ -2303,6 +2303,58 @@ fn successful_jj_broker(fixture: &Fixture, args: &[&str]) -> serde_json::Value {
 }
 
 #[test]
+fn colocated_workspace_lifecycle_preserves_canonical_git_files() {
+    let Some(fixture) = real_jj_fixture() else {
+        return;
+    };
+    let tracked = fixture.repo.join("tracked.txt");
+    std::fs::write(&tracked, "staged change\n").unwrap();
+    git(&fixture.repo, &["add", "tracked.txt"]);
+    std::fs::write(&tracked, "staged and unstaged changes\n").unwrap();
+    let local_note = fixture.repo.join("local-note.txt");
+    std::fs::write(&local_note, "untracked canonical file\n").unwrap();
+    let status = || git_output(&fixture.repo, &["status", "--porcelain=v1"]);
+    let staged = || git_output(&fixture.repo, &["diff", "--cached", "--binary"]);
+    let unstaged = || git_output(&fixture.repo, &["diff", "--binary"]);
+    let baseline_status = status();
+    let baseline_staged = staged();
+    let baseline_unstaged = unstaged();
+    assert_eq!(baseline_status, "MM tracked.txt\n?? local-note.txt");
+
+    let verify_checkout = || {
+        assert_eq!(status(), baseline_status);
+        assert_eq!(staged(), baseline_staged);
+        assert_eq!(unstaged(), baseline_unstaged);
+        assert_eq!(
+            std::fs::read_to_string(&local_note).unwrap(),
+            "untracked canonical file\n"
+        );
+    };
+    let started = successful_jj_broker(
+        &fixture,
+        &["start", "--task", "exercise canonical checkout", "--json"],
+    );
+    let worktree = Path::new(started["worktree_path"].as_str().unwrap());
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("tracked.txt")).unwrap(),
+        "base\n"
+    );
+    assert!(!worktree.join("local-note.txt").exists());
+    verify_checkout();
+
+    // Provisioning and forgetting each snapshot the canonical JJ workspace.
+    // A file created after init must stay untracked during cleanup as well.
+    let later_note = fixture.repo.join("later-note.txt");
+    std::fs::write(&later_note, "created after JJ init\n").unwrap();
+    let session_id = started["id"].as_i64().unwrap().to_string();
+    successful_jj_broker(&fixture, &["finish", "--session", &session_id, "--json"]);
+    assert!(!worktree.exists());
+    assert!(status().lines().any(|line| line == "?? later-note.txt"));
+    std::fs::remove_file(later_note).unwrap();
+    verify_checkout();
+}
+
+#[test]
 fn colocated_train_runs_git_pre_push_before_native_bookmark_transfer() {
     let Some(fixture) = real_jj_fixture() else {
         return;
@@ -2380,7 +2432,16 @@ fn colocated_train_runs_git_pre_push_before_native_bookmark_transfer() {
     assert!(git_output(&fixture.remote, &["for-each-ref", "refs/heads/agent/"]).is_empty());
 
     write_executable(&hook, "#!/bin/sh\nexit 0\n");
+    std::fs::write(
+        fixture.repo.join("local-note.txt"),
+        "untracked after init\n",
+    )
+    .unwrap();
     let train = successful(&["train", "--json"]);
+    assert_eq!(
+        git_output(&fixture.repo, &["status", "--porcelain=v1"]),
+        "?? local-note.txt"
+    );
     assert_eq!(train["base_target_sha"], next_base);
     let branch = train["branch"].as_str().unwrap();
     let head = train["head_commit_sha"].as_str().unwrap();
