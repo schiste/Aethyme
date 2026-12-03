@@ -1005,6 +1005,7 @@ impl Broker {
         // itself, under the claim, and tells the guard so.
         let proven = neutered(ParkCheck::IdentityProof)
             || self.checkout_identity_proven(session, worktree, &plan.head);
+        self.snapshot_before_removal(&current, worktree);
         let moved = {
             let _span = crate::phase_telemetry::span("checkout_park_move");
             let _proven = proven.then(|| super::retire::CheckoutIdentityProvenScope::enter(id));

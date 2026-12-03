@@ -376,6 +376,9 @@ impl Broker {
             "aethyme broker finish cleanup {}",
             report.session_id
         ));
+        if worktree_present {
+            self.snapshot_before_removal(session, &worktree_path);
+        }
 
         // The ownership re-proof `finish` itself needed to record its
         // recovery proof (the spawn witness predates a remount). Reported

@@ -1,0 +1,1331 @@
+//! Checkout snapshots: the one safety net before a checkout is removed.
+//!
+//! A snapshot is one ref, `refs/aethyme/snapshots/<session-id>`, pointing at
+//! an envelope commit **E**. Everything a checkout holds that Git does not
+//! already name is reachable from E, in the shape `git stash apply --index`
+//! accepts:
+//!
+//! * **H**, the checkout's HEAD (a detached HEAD works the same way; an
+//!   unborn HEAD gets an empty-tree root commit).
+//! * **I**, the index: a commit of `write-tree` over a copy of the real
+//!   index, parent H. With unmerged entries I carries H's tree and the raw
+//!   index is stored in the envelope's `git-state/` instead.
+//! * **U**, the untracked, non-ignored files: a parentless commit built in an
+//!   empty private index. Skipped when there are none. Ignored files are
+//!   never listed or read.
+//! * **W**, the stash-shaped working-tree commit: the tracked working state,
+//!   parents `[H, I, U?]`.
+//! * **E**, the envelope: parents `[W, pins...]` (the commits only this
+//!   checkout names, chained in octopus commits of at most 64 parents), tree
+//!   `git-state/` (operation markers, rebase todo, the raw index when
+//!   unmerged, `logs/HEAD`), and a message recording `working_tree_hash`,
+//!   branch, close reason, creation time and the detached/unborn flags.
+//!
+//! Every Git child, `commit-tree` included, runs through the deadline-aware
+//! runners of `crate::git`; private indexes live under
+//! `<common>/aethyme-broker/indexes` and are removed on every path.
+//!
+//! Taking a snapshot only writes objects and one ref; it deletes nothing, and
+//! a failure never blocks the caller ([`Broker::snapshot_before_removal`]).
+
+use std::cell::RefCell;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use crate::git::{GitError, GitRepo, SnapshotGitCall, run_snapshot_git};
+
+use super::retire_operation::OPERATION_MARKERS;
+
+/// Namespace of the snapshot refs.
+pub(crate) const SNAPSHOT_REF_PREFIX: &str = "refs/aethyme/snapshots/";
+/// Untracked content above this is refused (`snapshot_too_large`).
+const UNTRACKED_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Parents of one commit in the pin chain, at most.
+const PINS_PER_COMMIT: usize = 64;
+/// One operation-state file larger than this is not stored.
+const STATE_FILE_MAX_BYTES: u64 = 8 * 1024 * 1024;
+/// Operation-state files stored, at most.
+const STATE_FILES_MAX: usize = 400;
+/// Directory depth read inside an operation-state directory.
+const STATE_DEPTH_MAX: usize = 4;
+/// Largest paths named by a `snapshot_too_large` refusal.
+const LARGEST_PATHS_NAMED: usize = 5;
+/// Time one inline snapshot may take.
+pub(crate) const SNAPSHOT_BUDGET: Duration = Duration::from_secs(120);
+/// Files of an operation state kept besides [`OPERATION_MARKERS`].
+const EXTRA_STATE_FILES: [&str; 3] = ["MERGE_MSG", "MERGE_MODE", "ORIG_HEAD"];
+/// Files that name the commits an operation is working on.
+const PIN_FILES: [&str; 8] = [
+    "MERGE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "rebase-merge/onto",
+    "rebase-merge/orig-head",
+    "rebase-apply/onto",
+    "rebase-apply/orig-head",
+    "sequencer/head",
+];
+
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+/// A snapshot that exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Snapshot {
+    /// The envelope commit the ref points at.
+    pub(crate) envelope: String,
+    /// The stash-shaped commit `restore_from_snapshot` applies.
+    pub(crate) worktree_commit: String,
+    pub(crate) head: String,
+    pub(crate) working_tree_hash: String,
+    /// The existing snapshot already described this state.
+    pub(crate) reused: bool,
+    pub(crate) pins: usize,
+    pub(crate) detached: bool,
+    pub(crate) unborn: bool,
+    pub(crate) unmerged: bool,
+}
+
+/// Why no snapshot was taken. Nothing was written.
+#[derive(Debug)]
+pub(crate) enum SnapshotError {
+    /// A dirty submodule, or one whose HEAD is not on its remote.
+    SubmoduleUnsaved {
+        paths: Vec<String>,
+    },
+    /// Untracked content above [`UNTRACKED_MAX_BYTES`]; the largest paths,
+    /// never their contents.
+    TooLarge {
+        bytes: u64,
+        largest: Vec<(String, u64)>,
+    },
+    Deadline,
+    Git(String),
+    Io(String),
+}
+
+impl SnapshotError {
+    /// The cause, for the counter and the record.
+    pub(crate) fn cause(&self) -> &'static str {
+        match self {
+            Self::SubmoduleUnsaved { .. } => "submodule_unsaved",
+            Self::TooLarge { .. } => "too_large",
+            Self::Deadline => "deadline",
+            Self::Git(_) => "git",
+            Self::Io(_) => "io",
+        }
+    }
+
+    fn counter(&self) -> &'static str {
+        match self {
+            Self::SubmoduleUnsaved { .. } => "checkout_snapshot_failed_submodule_unsaved",
+            Self::TooLarge { .. } => "checkout_snapshot_failed_too_large",
+            Self::Deadline => "checkout_snapshot_failed_deadline",
+            Self::Git(_) => "checkout_snapshot_failed_git",
+            Self::Io(_) => "checkout_snapshot_failed_io",
+        }
+    }
+}
+
+impl std::fmt::Display for SnapshotError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SubmoduleUnsaved { paths } => write!(
+                formatter,
+                "snapshot_submodule_unsaved: {} not saved ({})",
+                if paths.len() == 1 {
+                    "a submodule is"
+                } else {
+                    "submodules are"
+                },
+                paths.join(", ")
+            ),
+            Self::TooLarge { bytes, largest } => write!(
+                formatter,
+                "snapshot_too_large: {bytes} bytes of untracked content (largest: {})",
+                largest
+                    .iter()
+                    .map(|(path, size)| format!("{path} {size}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Self::Deadline => write!(formatter, "the snapshot ran out of time"),
+            Self::Git(detail) => write!(formatter, "snapshot git failure: {detail}"),
+            Self::Io(detail) => write!(formatter, "snapshot io failure: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for SnapshotError {}
+
+impl From<GitError> for SnapshotError {
+    fn from(error: GitError) -> Self {
+        match error {
+            GitError::TimedOut { .. } => Self::Deadline,
+            other => Self::Git(other.to_string()),
+        }
+    }
+}
+
+impl From<std::io::Error> for SnapshotError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error.to_string())
+    }
+}
+
+/// A checkout whose Git registration is gone: its recorded head and the
+/// repository's common directory stand in for what the registration held.
+#[derive(Debug, Clone)]
+pub(crate) struct Orphan {
+    pub(crate) common_dir: PathBuf,
+    pub(crate) head: String,
+}
+
+/// What a snapshot is taken of and why.
+#[derive(Debug, Clone)]
+pub(crate) struct SnapshotRequest {
+    pub(crate) session_id: i64,
+    pub(crate) close_reason: String,
+    pub(crate) orphan: Option<Orphan>,
+}
+
+/// The ref of a session's snapshot.
+pub(crate) fn snapshot_ref(session_id: i64) -> String {
+    format!("{SNAPSHOT_REF_PREFIX}{session_id}")
+}
+
+/// Private temp files, removed (with their `.lock` siblings) on every exit.
+#[derive(Default)]
+struct TempFiles(RefCell<Vec<PathBuf>>);
+
+impl TempFiles {
+    fn new_path(&self, dir: &Path, stem: &str) -> PathBuf {
+        let path = dir.join(format!(
+            "{stem}-{}-{}.tmp",
+            std::process::id(),
+            NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        self.0.borrow_mut().push(path.clone());
+        path
+    }
+}
+
+impl Drop for TempFiles {
+    fn drop(&mut self) {
+        for path in self.0.borrow().iter() {
+            // Best effort: a file already gone is the goal, and the sweeper
+            // removes any other leftover after 24 hours.
+            std::fs::remove_file(path).ok();
+            let mut lock = path.as_os_str().to_owned();
+            lock.push(".lock");
+            std::fs::remove_file(PathBuf::from(lock)).ok();
+        }
+    }
+}
+
+/// The Git context of one snapshot or restore.
+struct Ctx<'a> {
+    folder: &'a Path,
+    env: Vec<(&'static str, OsString)>,
+    index_dir: PathBuf,
+    temp: TempFiles,
+}
+
+const IDENTITY: [(&str, &str); 4] = [
+    ("GIT_AUTHOR_NAME", "aethyme"),
+    ("GIT_AUTHOR_EMAIL", "aethyme@localhost"),
+    ("GIT_COMMITTER_NAME", "aethyme"),
+    ("GIT_COMMITTER_EMAIL", "aethyme@localhost"),
+];
+
+impl<'a> Ctx<'a> {
+    fn new(folder: &'a Path, orphan: Option<&Orphan>) -> Result<Self, SnapshotError> {
+        let (env, common) = match orphan {
+            Some(orphan) => (
+                vec![
+                    ("GIT_DIR", orphan.common_dir.clone().into_os_string()),
+                    ("GIT_WORK_TREE", folder.as_os_str().to_owned()),
+                ],
+                orphan.common_dir.clone(),
+            ),
+            None => (Vec::new(), GitRepo::discover(folder)?.git_common_dir()?),
+        };
+        let index_dir = common.join("aethyme-broker/indexes");
+        std::fs::create_dir_all(&index_dir)?;
+        Ok(Self {
+            folder,
+            env,
+            index_dir,
+            temp: TempFiles::default(),
+        })
+    }
+
+    fn call(
+        &self,
+        args: &[&str],
+        index: Option<&Path>,
+        stdin: Option<&[u8]>,
+        owned_group: bool,
+        extra_env: &[(&str, &OsStr)],
+    ) -> Result<std::process::Output, SnapshotError> {
+        let mut env: Vec<(&str, &OsStr)> = self
+            .env
+            .iter()
+            .map(|(key, value)| (*key, value.as_os_str()))
+            .collect();
+        env.extend_from_slice(extra_env);
+        Ok(run_snapshot_git(
+            &SnapshotGitCall {
+                cwd: self.folder,
+                env: &env,
+                index,
+                stdin,
+                owned_group,
+            },
+            args,
+        )?)
+    }
+
+    /// Stdout of a command that must succeed.
+    fn bytes(
+        &self,
+        args: &[&str],
+        index: Option<&Path>,
+        stdin: Option<&[u8]>,
+        owned_group: bool,
+    ) -> Result<Vec<u8>, SnapshotError> {
+        let output = self.call(args, index, stdin, owned_group, &[])?;
+        if !output.status.success() {
+            return Err(SnapshotError::Git(format!(
+                "git {} failed: {}",
+                args.first().copied().unwrap_or(""),
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Ok(output.stdout)
+    }
+
+    fn text(&self, args: &[&str], index: Option<&Path>) -> Result<String, SnapshotError> {
+        Ok(
+            String::from_utf8_lossy(&self.bytes(args, index, None, false)?)
+                .trim()
+                .to_string(),
+        )
+    }
+
+    /// `Some(stdout)` when the command succeeds, `None` when it exits
+    /// non-zero (the expected answer of `rev-parse --verify`).
+    fn probe(&self, args: &[&str]) -> Result<Option<String>, SnapshotError> {
+        let output = self.call(args, None, None, false, &[])?;
+        Ok(output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string()))
+    }
+
+    fn private_index(&self, stem: &str) -> PathBuf {
+        self.temp.new_path(&self.index_dir, stem)
+    }
+
+    fn commit(&self, tree: &str, parents: &[&str], message: &str) -> Result<String, SnapshotError> {
+        let mut args = vec!["commit-tree", tree, "--no-gpg-sign"];
+        for parent in parents {
+            args.push("-p");
+            args.push(parent);
+        }
+        args.extend(["-m", message]);
+        let env: Vec<(&str, &OsStr)> = IDENTITY
+            .iter()
+            .map(|(key, value)| (*key, OsStr::new(*value)))
+            .collect();
+        let output = self.call(&args, None, None, false, &env)?;
+        if !output.status.success() {
+            return Err(SnapshotError::Git(format!(
+                "git commit-tree failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+
+    fn empty_tree(&self) -> Result<String, SnapshotError> {
+        Ok(String::from_utf8_lossy(&self.bytes(
+            &["hash-object", "-t", "tree", "-w", "--stdin"],
+            None,
+            Some(b""),
+            false,
+        )?)
+        .trim()
+        .to_string())
+    }
+}
+
+#[cfg(unix)]
+fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    PathBuf::from(OsStr::from_bytes(bytes))
+}
+
+#[cfg(not(unix))]
+fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+}
+
+fn is_object_id(text: &str) -> bool {
+    matches!(text.len(), 40 | 64)
+        && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && text.bytes().any(|byte| byte != b'0')
+}
+
+/// The envelope message's `key: value` fields.
+fn message_field(message: &str, key: &str) -> Option<String> {
+    let prefix = format!("{key}: ");
+    message
+        .lines()
+        .find_map(|line| line.strip_prefix(prefix.as_str()))
+        .map(|value| value.trim().to_string())
+}
+
+/// A submodule whose work lives only in the checkout.
+fn unsaved_submodules(ctx: &Ctx<'_>, stage_listing: &[u8]) -> Result<Vec<String>, SnapshotError> {
+    let mut unsaved = Vec::new();
+    for entry in stage_listing
+        .split(|byte| *byte == 0)
+        .filter(|e| !e.is_empty())
+    {
+        // `<mode> <oid> <stage>\t<path>`
+        let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
+            continue;
+        };
+        let meta = String::from_utf8_lossy(&entry[..tab]).into_owned();
+        let mut fields = meta.split_whitespace();
+        let (Some("160000"), Some(recorded)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let relative = path_from_bytes(&entry[tab + 1..]);
+        let sub = ctx.folder.join(&relative);
+        if !sub.join(".git").exists() {
+            // Not checked out: nothing of it lives here.
+            continue;
+        }
+        let call = |args: &[&str]| {
+            run_snapshot_git(
+                &SnapshotGitCall {
+                    cwd: &sub,
+                    env: &[],
+                    index: None,
+                    stdin: None,
+                    owned_group: true,
+                },
+                args,
+            )
+        };
+        let status = call(&["status", "--porcelain"])?;
+        if !status.status.success() || !status.stdout.is_empty() {
+            unsaved.push(relative.display().to_string());
+            continue;
+        }
+        let head = call(&["rev-parse", "--verify", "HEAD"])?;
+        let head = String::from_utf8_lossy(&head.stdout).trim().to_string();
+        if head == recorded {
+            // A gitlink at its checked-out commit holds nothing more.
+            continue;
+        }
+        let remotes = call(&["branch", "-r", "--contains", &head])?;
+        if !remotes.status.success() || remotes.stdout.iter().all(u8::is_ascii_whitespace) {
+            unsaved.push(relative.display().to_string());
+        }
+    }
+    Ok(unsaved)
+}
+
+/// The commits only this checkout names, existing and distinct, without H.
+fn collect_pins(ctx: &Ctx<'_>, git_dir: &Path, head: &str) -> Result<Vec<String>, SnapshotError> {
+    let mut candidates = std::collections::BTreeSet::new();
+    if let Ok(reflog) = std::fs::read_to_string(git_dir.join("logs/HEAD")) {
+        for line in reflog.lines() {
+            candidates.extend(line.split_whitespace().take(2).map(str::to_string));
+        }
+    }
+    for name in ["HEAD", "ORIG_HEAD"] {
+        if let Some(commit) = ctx.probe(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{name}^{{commit}}"),
+        ])? {
+            candidates.insert(commit);
+        }
+    }
+    let per_worktree = ctx.text(
+        &[
+            "for-each-ref",
+            "--format=%(objectname)",
+            "refs/bisect/",
+            "refs/worktree/",
+            "refs/rewritten/",
+        ],
+        None,
+    )?;
+    candidates.extend(per_worktree.lines().map(|line| line.trim().to_string()));
+    for name in ["BISECT_LOG", "BISECT_START"] {
+        if let Ok(text) = std::fs::read_to_string(git_dir.join(name)) {
+            candidates.extend(text.split_whitespace().map(str::to_string));
+        }
+    }
+    for name in PIN_FILES {
+        if let Ok(text) = std::fs::read_to_string(git_dir.join(name)) {
+            candidates.extend(text.split_whitespace().take(1).map(str::to_string));
+        }
+    }
+    candidates.retain(|id| is_object_id(id) && id != head);
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let input = candidates.iter().fold(String::new(), |mut text, id| {
+        text.push_str(id);
+        text.push('\n');
+        text
+    });
+    let typed = ctx.bytes(
+        &["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+        None,
+        Some(input.as_bytes()),
+        false,
+    )?;
+    Ok(String::from_utf8_lossy(&typed)
+        .lines()
+        .filter_map(|line| line.strip_suffix(" commit"))
+        .map(str::to_string)
+        .collect())
+}
+
+/// Operation-state files to store: `(path inside git-state/, file)`.
+fn collect_state_files(git_dir: &Path, unmerged: bool) -> Vec<(String, PathBuf)> {
+    fn walk(base: &Path, relative: &str, depth: usize, out: &mut Vec<(String, PathBuf)>) {
+        if out.len() >= STATE_FILES_MAX {
+            return;
+        }
+        let path = base.join(relative);
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            return;
+        };
+        if metadata.is_file() {
+            if metadata.len() <= STATE_FILE_MAX_BYTES {
+                out.push((relative.to_string(), path));
+            }
+        } else if metadata.is_dir() && depth < STATE_DEPTH_MAX {
+            let Ok(entries) = std::fs::read_dir(&path) else {
+                return;
+            };
+            let mut names = entries
+                .filter_map(Result::ok)
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .collect::<Vec<_>>();
+            names.sort();
+            for name in names {
+                walk(base, &format!("{relative}/{name}"), depth + 1, out);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    for name in OPERATION_MARKERS
+        .iter()
+        .chain(EXTRA_STATE_FILES.iter())
+        .copied()
+        .chain(std::iter::once("logs/HEAD"))
+    {
+        walk(git_dir, name, 0, &mut files);
+    }
+    if unmerged {
+        walk(git_dir, "index", 0, &mut files);
+    }
+    files
+}
+
+/// The `git-state/` tree of the envelope.
+fn state_tree(ctx: &Ctx<'_>, files: &[(String, PathBuf)]) -> Result<String, SnapshotError> {
+    if files.is_empty() {
+        return ctx.empty_tree();
+    }
+    let mut paths = Vec::new();
+    for (_, path) in files {
+        let text = path.to_string_lossy();
+        if text.contains('\n') {
+            continue;
+        }
+        paths.extend_from_slice(text.as_bytes());
+        paths.push(b'\n');
+    }
+    let oids = ctx.bytes(
+        &["hash-object", "-w", "--no-filters", "--stdin-paths"],
+        None,
+        Some(&paths),
+        false,
+    )?;
+    let oids = String::from_utf8_lossy(&oids);
+    let mut index_info = String::new();
+    let kept = files
+        .iter()
+        .filter(|(_, path)| !path.to_string_lossy().contains('\n'));
+    for ((relative, _), oid) in kept.zip(oids.lines()) {
+        index_info.push_str(&format!("100644 {oid}\tgit-state/{relative}\n"));
+    }
+    let index = ctx.private_index("snapshot-state");
+    ctx.bytes(
+        &["update-index", "--add", "--index-info"],
+        Some(&index),
+        Some(index_info.as_bytes()),
+        false,
+    )?;
+    ctx.text(&["write-tree"], Some(&index))
+}
+
+/// Chain `pins` into octopus commits of at most [`PINS_PER_COMMIT`] parents
+/// and return the parents E takes besides W.
+fn pin_parents(ctx: &Ctx<'_>, pins: &[String]) -> Result<Vec<String>, SnapshotError> {
+    if pins.len() < PINS_PER_COMMIT {
+        return Ok(pins.to_vec());
+    }
+    let empty = ctx.empty_tree()?;
+    let mut chain: Option<String> = None;
+    for group in pins.chunks(PINS_PER_COMMIT - 1) {
+        let mut parents: Vec<&str> = chain.iter().map(String::as_str).collect();
+        parents.extend(group.iter().map(String::as_str));
+        chain = Some(ctx.commit(&empty, &parents, "aethyme snapshot pins")?);
+    }
+    Ok(chain.into_iter().collect())
+}
+
+/// The `working_tree_hash` of `folder`. A checkout whose HEAD tree is empty
+/// (the base of an unborn snapshot) cannot take `add -u -- .`, so the same
+/// tree is built without it: with nothing tracked there is nothing to update.
+fn working_tree_hash_of(folder: &Path) -> Result<String, SnapshotError> {
+    let ctx = Ctx::new(folder, None)?;
+    let head_tree = ctx.probe(&["rev-parse", "--verify", "--quiet", "HEAD^{tree}"])?;
+    if head_tree.is_some() && head_tree != Some(ctx.empty_tree()?) {
+        return Ok(GitRepo::discover(folder)?.working_tree_hash()?);
+    }
+    let index = ctx.private_index("snapshot-hash");
+    if head_tree.is_some() {
+        ctx.bytes(&["read-tree", "HEAD"], Some(&index), None, true)?;
+    }
+    let listed = ctx.bytes(
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+        Some(&index),
+        None,
+        true,
+    )?;
+    let pathspecs = crate::git::untracked_hash_pathspecs(&listed)?;
+    if !pathspecs.is_empty() {
+        let file = ctx.private_index("snapshot-pathspec");
+        std::fs::write(&file, &pathspecs)?;
+        add_pathspecs(&ctx, &index, &file)?;
+    }
+    ctx.text(&["write-tree"], Some(&index))
+}
+
+fn describe_existing(
+    ctx: &Ctx<'_>,
+    envelope: &str,
+) -> Result<Option<(Snapshot, String)>, SnapshotError> {
+    let Some(message) = ctx.probe(&["log", "-1", "--format=%B", envelope])? else {
+        return Ok(None);
+    };
+    let (Some(head), Some(hash)) = (
+        message_field(&message, "head"),
+        message_field(&message, "working_tree_hash"),
+    ) else {
+        return Ok(None);
+    };
+    let Some(worktree_commit) = ctx.probe(&["rev-parse", "--verify", &format!("{envelope}^1")])?
+    else {
+        return Ok(None);
+    };
+    let flags = message_field(&message, "flags").unwrap_or_default();
+    Ok(Some((
+        Snapshot {
+            envelope: envelope.to_string(),
+            worktree_commit,
+            head,
+            working_tree_hash: hash,
+            reused: true,
+            pins: 0,
+            detached: flags.contains("detached"),
+            unborn: flags.contains("unborn"),
+            unmerged: flags.contains("unmerged"),
+        },
+        message,
+    )))
+}
+
+/// Take (or reuse) the snapshot of `folder`. Writes objects and one ref,
+/// nothing else; a failure leaves no ref and no private index.
+pub(crate) fn snapshot_checkout_at(
+    folder: &Path,
+    request: &SnapshotRequest,
+    deadline: Instant,
+) -> Result<Snapshot, SnapshotError> {
+    let _deadline = crate::git::limit_git_until(deadline);
+    let _span = crate::phase_telemetry::span("checkout_snapshot");
+    let ctx = Ctx::new(folder, request.orphan.as_ref())?;
+    let orphan = request.orphan.is_some();
+    let ref_name = snapshot_ref(request.session_id);
+
+    // HEAD, and whether it is born or detached.
+    let (head, unborn) = match &request.orphan {
+        Some(orphan) => (Some(orphan.head.clone()), false),
+        None => (
+            ctx.probe(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])?,
+            false,
+        ),
+    };
+    let unborn = unborn || head.is_none();
+    let (branch, detached) = if orphan {
+        (None, false)
+    } else {
+        match ctx.probe(&["symbolic-ref", "--quiet", "--short", "HEAD"])? {
+            Some(branch) => (Some(branch), false),
+            None => (None, !unborn),
+        }
+    };
+    let git_dir = if orphan {
+        None
+    } else {
+        crate::git::checked_worktree_git_dir(folder)?
+    };
+
+    // An existing snapshot of the same state is reused.
+    let existing = ctx.probe(&[
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        &format!("{ref_name}^{{commit}}"),
+    ])?;
+    if let (Some(old), Some(head), false, false) = (&existing, &head, unborn, orphan)
+        && let Some((mut snapshot, _)) = describe_existing(&ctx, old)?
+        && snapshot.head == *head
+        && snapshot.working_tree_hash == working_tree_hash_of(folder)?
+    {
+        crate::phase_telemetry::add("checkout_snapshot_reused", Duration::ZERO);
+        snapshot.reused = true;
+        return Ok(snapshot);
+    }
+
+    // The base every commit hangs from.
+    let (head, h_tree) = match head {
+        Some(head) => {
+            let tree = ctx.text(&["rev-parse", &format!("{head}^{{tree}}")], None)?;
+            (head, tree)
+        }
+        None => {
+            let empty = ctx.empty_tree()?;
+            let root = ctx.commit(&empty, &[], "aethyme snapshot: unborn HEAD base")?;
+            (root, empty)
+        }
+    };
+
+    // An orphan has no registration, hence no index of its own: its HEAD
+    // tree stands in for the listing index.
+    let listing_index = if orphan {
+        let index = ctx.private_index("snapshot-base");
+        ctx.bytes(&["read-tree", &head], Some(&index), None, true)?;
+        Some(index)
+    } else {
+        None
+    };
+    let listing = listing_index.as_deref();
+
+    // Submodules first: a refusal must cost nothing.
+    let stage = ctx.bytes(&["ls-files", "--stage", "-z"], listing, None, true)?;
+    let unsaved = unsaved_submodules(&ctx, &stage)?;
+    if !unsaved.is_empty() {
+        return Err(SnapshotError::SubmoduleUnsaved { paths: unsaved });
+    }
+
+    let real_index = git_dir.as_ref().map(|dir| dir.join("index"));
+
+    // I: the index.
+    let (index_commit, unmerged) = {
+        let _span = crate::phase_telemetry::span("checkout_snapshot_index");
+        let unmerged = !orphan
+            && !ctx
+                .bytes(&["ls-files", "-u", "-z"], None, None, true)?
+                .is_empty();
+        let tree = match &real_index {
+            Some(real) if !unmerged && real.is_file() => {
+                let copy = ctx.private_index("snapshot-index");
+                std::fs::copy(real, &copy)?;
+                ctx.text(&["write-tree"], Some(&copy))?
+            }
+            _ => h_tree.clone(),
+        };
+        let commit = ctx.commit(&tree, &[&head], "aethyme snapshot: index")?;
+        (commit, unmerged)
+    };
+
+    // U: the untracked, non-ignored files.
+    let (untracked_commit, pathspecs) = {
+        let _span = crate::phase_telemetry::span("checkout_snapshot_untracked");
+        let listed = ctx.bytes(
+            &["ls-files", "--others", "--exclude-standard", "-z"],
+            listing,
+            None,
+            true,
+        )?;
+        let pathspecs = crate::git::untracked_hash_pathspecs(&listed)?;
+        let mut total = 0_u64;
+        let mut sizes: Vec<(u64, String)> = Vec::new();
+        for path in pathspecs.split(|byte| *byte == 0).filter(|p| !p.is_empty()) {
+            let relative = path_from_bytes(path);
+            if let Ok(metadata) = std::fs::symlink_metadata(folder.join(&relative))
+                && metadata.is_file()
+            {
+                total = total.saturating_add(metadata.len());
+                sizes.push((metadata.len(), relative.display().to_string()));
+            }
+        }
+        if total > UNTRACKED_MAX_BYTES {
+            sizes.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            return Err(SnapshotError::TooLarge {
+                bytes: total,
+                largest: sizes
+                    .into_iter()
+                    .take(LARGEST_PATHS_NAMED)
+                    .map(|(size, path)| (path, size))
+                    .collect(),
+            });
+        }
+        let commit = if pathspecs.is_empty() {
+            None
+        } else {
+            let index = ctx.private_index("snapshot-untracked");
+            let file = ctx.private_index("snapshot-pathspec");
+            std::fs::write(&file, &pathspecs)?;
+            add_pathspecs(&ctx, &index, &file)?;
+            let tree = ctx.text(&["write-tree"], Some(&index))?;
+            Some(ctx.commit(&tree, &[], "aethyme snapshot: untracked files")?)
+        };
+        (commit, pathspecs)
+    };
+
+    // W: the tracked working state, and the full tree the hash names.
+    let (worktree_commit, full_tree) = {
+        let _span = crate::phase_telemetry::span("checkout_snapshot_tree");
+        let index = match listing_index {
+            Some(index) => index,
+            None => {
+                // The tracked set of a stash is the index's (newly staged
+                // files included), refreshed with `add -u`; an unmerged
+                // index is resolved to the working files' content by it.
+                let index = ctx.private_index("snapshot-tree");
+                match &real_index {
+                    Some(real) if real.is_file() => {
+                        std::fs::copy(real, &index)?;
+                    }
+                    _ if !unborn => {
+                        ctx.bytes(&["read-tree", &head], Some(&index), None, true)?;
+                    }
+                    _ => {}
+                }
+                index
+            }
+        };
+        ctx.bytes(&["add", "-u", "--", "."], Some(&index), None, true)?;
+        let tracked_tree = ctx.text(&["write-tree"], Some(&index))?;
+        let mut parents = vec![head.as_str(), index_commit.as_str()];
+        if let Some(untracked) = &untracked_commit {
+            parents.push(untracked);
+        }
+        let branch_text = branch.as_deref().unwrap_or("(no branch)");
+        let commit = ctx.commit(
+            &tracked_tree,
+            &parents,
+            &format!("WIP on {branch_text}: aethyme checkout snapshot"),
+        )?;
+        let full = if pathspecs.is_empty() {
+            tracked_tree
+        } else {
+            let file = ctx.private_index("snapshot-pathspec");
+            std::fs::write(&file, &pathspecs)?;
+            add_pathspecs(&ctx, &index, &file)?;
+            ctx.text(&["write-tree"], Some(&index))?
+        };
+        (commit, full)
+    };
+
+    // E: the envelope.
+    let (envelope, pins) = {
+        let pins = match &git_dir {
+            Some(dir) => collect_pins(&ctx, dir, &head)?,
+            None => Vec::new(),
+        };
+        let files = git_dir
+            .as_ref()
+            .map(|dir| collect_state_files(dir, unmerged))
+            .unwrap_or_default();
+        let tree = state_tree(&ctx, &files)?;
+        let chained = pin_parents(&ctx, &pins)?;
+        let mut parents = vec![worktree_commit.as_str()];
+        parents.extend(chained.iter().map(String::as_str));
+        let mut flags = Vec::new();
+        if detached {
+            flags.push("detached");
+        }
+        if unborn {
+            flags.push("unborn");
+        }
+        if unmerged {
+            flags.push("unmerged");
+        }
+        if orphan {
+            flags.push("orphan");
+        }
+        let message = format!(
+            "aethyme checkout snapshot v1\n\n\
+             session: {}\n\
+             working_tree_hash: {full_tree}\n\
+             head: {head}\n\
+             branch: {}\n\
+             close_reason: {}\n\
+             created_at: {}\n\
+             flags: {}\n\
+             index_commit: {index_commit}\n\
+             untracked_commit: {}\n",
+            request.session_id,
+            branch
+                .as_deref()
+                .unwrap_or(if unborn { "unborn" } else { "detached" }),
+            request.close_reason.replace(['\n', '\r'], " "),
+            crate::clock::epoch_ms(),
+            flags.join(","),
+            untracked_commit.as_deref().unwrap_or("none"),
+        );
+        (ctx.commit(&tree, &parents, &message)?, pins.len())
+    };
+
+    // The ref.
+    {
+        let _span = crate::phase_telemetry::span("checkout_snapshot_ref");
+        let transaction = match &existing {
+            Some(old) => format!("update {ref_name} {envelope} {old}\n"),
+            None => format!("create {ref_name} {envelope}\n"),
+        };
+        ctx.bytes(
+            &["update-ref", "--stdin"],
+            None,
+            Some(transaction.as_bytes()),
+            false,
+        )?;
+    }
+    crate::phase_telemetry::add("checkout_snapshot_created", Duration::ZERO);
+    Ok(Snapshot {
+        envelope,
+        worktree_commit,
+        head,
+        working_tree_hash: full_tree,
+        reused: false,
+        pins,
+        detached,
+        unborn,
+        unmerged,
+    })
+}
+
+fn add_pathspecs(ctx: &Ctx<'_>, index: &Path, pathspec_file: &Path) -> Result<(), SnapshotError> {
+    let argument = format!("--pathspec-from-file={}", pathspec_file.display());
+    ctx.bytes(
+        &[
+            "--literal-pathspecs",
+            "add",
+            "-A",
+            &argument,
+            "--pathspec-file-nul",
+        ],
+        Some(index),
+        None,
+        true,
+    )?;
+    Ok(())
+}
+
+/// What a restore did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RestoreReport {
+    /// The checkout was not at the snapshot's HEAD: the state was applied on
+    /// the new tip and cannot be verified against the recorded hash.
+    pub(crate) base_moved: bool,
+    /// The recomputed `working_tree_hash` equals the recorded one.
+    pub(crate) verified: bool,
+}
+
+/// Why a restore did not finish. The snapshot ref is kept in every case.
+#[derive(Debug)]
+pub(crate) enum RestoreError {
+    NoSnapshot,
+    /// `snapshot_restore_conflicted`: the state did not apply cleanly.
+    Conflicted {
+        paths: Vec<String>,
+    },
+    /// `snapshot_restore_verify_failed`.
+    VerifyFailed {
+        expected: String,
+        actual: String,
+    },
+    Snapshot(SnapshotError),
+}
+
+impl std::fmt::Display for RestoreError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoSnapshot => write!(formatter, "no snapshot to restore"),
+            Self::Conflicted { paths } => write!(
+                formatter,
+                "snapshot_restore_conflicted: {}",
+                paths.join(", ")
+            ),
+            Self::VerifyFailed { expected, actual } => write!(
+                formatter,
+                "snapshot_restore_verify_failed: expected {expected}, found {actual}"
+            ),
+            Self::Snapshot(error) => write!(formatter, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for RestoreError {}
+
+impl From<SnapshotError> for RestoreError {
+    fn from(error: SnapshotError) -> Self {
+        Self::Snapshot(error)
+    }
+}
+
+impl From<GitError> for RestoreError {
+    fn from(error: GitError) -> Self {
+        Self::Snapshot(error.into())
+    }
+}
+
+/// Apply the snapshot of `session_id` to the fresh checkout `folder` with
+/// `git stash apply --index`, then verify the result against the recorded
+/// `working_tree_hash` (only when the checkout is at the snapshot's HEAD: a
+/// moved base is applied on the new tip and reported as such).
+pub(crate) fn restore_from_snapshot(
+    folder: &Path,
+    session_id: i64,
+    deadline: Instant,
+) -> Result<RestoreReport, RestoreError> {
+    let _deadline = crate::git::limit_git_until(deadline);
+    let _span = crate::phase_telemetry::span("checkout_snapshot_restore");
+    let result = restore_inner(folder, session_id);
+    crate::phase_telemetry::add(
+        match &result {
+            Ok(_) => "checkout_snapshot_restore_ok",
+            Err(RestoreError::Conflicted { .. }) => "checkout_snapshot_restore_conflicted",
+            Err(RestoreError::VerifyFailed { .. }) => "checkout_snapshot_restore_verify_failed",
+            Err(_) => "checkout_snapshot_restore_failed",
+        },
+        Duration::ZERO,
+    );
+    result
+}
+
+fn restore_inner(folder: &Path, session_id: i64) -> Result<RestoreReport, RestoreError> {
+    let ctx = Ctx::new(folder, None)?;
+    let ref_name = snapshot_ref(session_id);
+    let envelope = ctx
+        .probe(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{ref_name}^{{commit}}"),
+        ])?
+        .ok_or(RestoreError::NoSnapshot)?;
+    let (snapshot, _) = describe_existing(&ctx, &envelope)?.ok_or(RestoreError::NoSnapshot)?;
+    let current = ctx.probe(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])?;
+    let base_moved = current.as_deref() != Some(snapshot.head.as_str());
+    let applied = ctx.call(
+        &["stash", "apply", "--index", &snapshot.worktree_commit],
+        None,
+        None,
+        true,
+        &[],
+    )?;
+    if !applied.status.success() {
+        let unmerged = ctx.text(&["diff", "--name-only", "--diff-filter=U"], None)?;
+        let mut paths: Vec<String> = unmerged.lines().map(str::to_string).collect();
+        if paths.is_empty() {
+            paths.push(
+                String::from_utf8_lossy(&applied.stderr)
+                    .lines()
+                    .next()
+                    .unwrap_or("stash apply failed")
+                    .to_string(),
+            );
+        }
+        return Err(RestoreError::Conflicted { paths });
+    }
+    if base_moved {
+        return Ok(RestoreReport {
+            base_moved: true,
+            verified: false,
+        });
+    }
+    let actual = working_tree_hash_of(folder)?;
+    if actual != snapshot.working_tree_hash {
+        return Err(RestoreError::VerifyFailed {
+            expected: snapshot.working_tree_hash,
+            actual,
+        });
+    }
+    Ok(RestoreReport {
+        base_moved: false,
+        verified: true,
+    })
+}
+
+impl super::Broker {
+    /// Snapshot the checkout `worktree` of `session`, within `deadline`.
+    pub(crate) fn snapshot_checkout(
+        &self,
+        session: &crate::Session,
+        worktree: &Path,
+        deadline: Instant,
+    ) -> Result<Snapshot, SnapshotError> {
+        let registered = matches!(crate::git::checked_worktree_git_dir(worktree), Ok(Some(_)));
+        let orphan = if registered {
+            None
+        } else {
+            self.orphan_snapshot_target(session)
+        };
+        if !registered && orphan.is_none() {
+            return Err(SnapshotError::Io(
+                "the checkout has no Git registration and no recorded head".into(),
+            ));
+        }
+        let request = SnapshotRequest {
+            session_id: session.id,
+            close_reason: format!("{:?}", session.status).to_lowercase(),
+            orphan,
+        };
+        let result = snapshot_checkout_at(worktree, &request, deadline);
+        if let Err(error) = &result {
+            crate::phase_telemetry::add(error.counter(), Duration::ZERO);
+        }
+        result
+    }
+
+    /// The recorded head of a checkout whose registration is gone: the
+    /// session branch's tip, else the last accepted or adopted head.
+    fn orphan_snapshot_target(&self, session: &crate::Session) -> Option<Orphan> {
+        let common_dir = self.repo_handle().git_common_dir().ok()?;
+        let tip = crate::git::run_snapshot_git(
+            &SnapshotGitCall {
+                cwd: self.main_root(),
+                env: &[],
+                index: None,
+                stdin: None,
+                owned_group: false,
+            },
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{}^{{commit}}", session.branch),
+            ],
+        )
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string());
+        let head = tip
+            .or_else(|| session.accepted_session_head.clone())
+            .or_else(|| session.adopted_head.clone())
+            .filter(|head| is_object_id(head))?;
+        Some(Orphan { common_dir, head })
+    }
+
+    /// Snapshot before a removal path acts. A failure is recorded and
+    /// otherwise ignored: in this phase a snapshot never blocks a removal.
+    pub(crate) fn snapshot_before_removal(&self, session: &crate::Session, worktree: &Path) {
+        let deadline = Instant::now() + SNAPSHOT_BUDGET;
+        match self.snapshot_checkout(session, worktree, deadline) {
+            Ok(_) => {}
+            Err(error) => {
+                crate::phase_telemetry::attach(
+                    "checkout_snapshot_last_failure",
+                    serde_json::json!(error.cause()),
+                );
+            }
+        }
+    }
+}
+
+/// Closed sessions examined by one backfill pass, at most.
+const BACKFILL_PAGE: usize = 64;
+/// Snapshots one backfill pass takes, at most.
+const BACKFILL_SNAPSHOTS_PER_PASS: usize = 3;
+/// Wall-clock budget of one backfill pass.
+const BACKFILL_BUDGET: Duration = Duration::from_secs(90);
+const BACKFILL_CURSOR_KEY: &str = "checkout_snapshot.backfill.cursor";
+const BACKFILL_DUE_KEY: &str = "checkout_snapshot.backfill.next_due_ms";
+/// Gap after a pass that took snapshots (more may remain).
+const BACKFILL_BUSY_GAP_MS: i64 = 60_000;
+/// Gap after a pass that found nothing to take.
+const BACKFILL_IDLE_GAP_MS: i64 = 3_600_000;
+
+impl super::Broker {
+    /// Paced backfill: snapshot closed sessions whose checkout still exists
+    /// and has no snapshot ref, a few per pass. Yields to memory pressure
+    /// like the other unattended lanes.
+    pub(crate) fn run_snapshot_backfill_lane(&self) {
+        let now = crate::clock::epoch_ms();
+        let due = self
+            .store_ref()
+            .meta_get(BACKFILL_DUE_KEY)
+            .ok()
+            .flatten()
+            .and_then(|text| text.parse::<i64>().ok())
+            .is_none_or(|next| next <= now);
+        if !due {
+            return;
+        }
+        let _span = crate::phase_telemetry::span("checkout_snapshot_backfill");
+        let deadline = Instant::now() + BACKFILL_BUDGET;
+        let mut taken = 0_usize;
+        let gap = (|| {
+            if matches!(
+                crate::gc::unattended_pacing::unattended_pressure_check(Some(deadline)),
+                crate::gc::unattended_pacing::PressureVerdict::MemoryBackoff
+            ) {
+                crate::phase_telemetry::add(
+                    "checkout_snapshot_backfill_pressure_yield",
+                    Duration::ZERO,
+                );
+                return BACKFILL_BUSY_GAP_MS * 10;
+            }
+            let existing = self.existing_snapshot_sessions();
+            let cursor = self
+                .store_ref()
+                .meta_get(BACKFILL_CURSOR_KEY)
+                .ok()
+                .flatten()
+                .and_then(|text| text.parse::<i64>().ok())
+                .unwrap_or(0);
+            let Ok(page) = self
+                .store_ref()
+                .closed_spawned_sessions_after(cursor, BACKFILL_PAGE)
+            else {
+                return BACKFILL_BUSY_GAP_MS * 10;
+            };
+            let mut next_cursor = cursor;
+            let wrapped = page.is_empty();
+            for session in page {
+                if Instant::now() >= deadline || taken >= BACKFILL_SNAPSHOTS_PER_PASS {
+                    break;
+                }
+                next_cursor = session.id;
+                crate::phase_telemetry::add("checkout_snapshot_backfill_examined", Duration::ZERO);
+                if existing.contains(&session.id) {
+                    continue;
+                }
+                let worktree = PathBuf::from(&session.worktree_path);
+                if !matches!(std::fs::symlink_metadata(&worktree), Ok(m) if m.is_dir() && !m.file_type().is_symlink())
+                {
+                    continue;
+                }
+                // A later session owns the path: the folder is not this one's.
+                if self
+                    .store_ref()
+                    .sessions_at_worktree_path(&session.worktree_path)
+                    .map(|rows| rows.iter().any(|row| row.id > session.id))
+                    .unwrap_or(true)
+                {
+                    crate::phase_telemetry::add(
+                        "checkout_snapshot_backfill_superseded",
+                        Duration::ZERO,
+                    );
+                    continue;
+                }
+                if !matches!(
+                    self.is_broker_owned_worktree_checked(&session, &worktree),
+                    Ok(true)
+                ) {
+                    crate::phase_telemetry::add(
+                        "checkout_snapshot_backfill_not_owned",
+                        Duration::ZERO,
+                    );
+                    continue;
+                }
+                match self.snapshot_checkout(
+                    &session,
+                    &worktree,
+                    deadline.min(Instant::now() + SNAPSHOT_BUDGET),
+                ) {
+                    Ok(_) => {
+                        taken += 1;
+                        crate::phase_telemetry::add(
+                            "checkout_snapshot_backfill_taken",
+                            Duration::ZERO,
+                        );
+                    }
+                    Err(error) => {
+                        crate::phase_telemetry::add(
+                            "checkout_snapshot_backfill_failed",
+                            Duration::ZERO,
+                        );
+                        crate::phase_telemetry::attach(
+                            "checkout_snapshot_backfill_last_failure",
+                            serde_json::json!(error.cause()),
+                        );
+                    }
+                }
+            }
+            crate::warn_unrecorded(
+                "record the snapshot backfill cursor",
+                self.store_ref().meta_set(
+                    BACKFILL_CURSOR_KEY,
+                    &if wrapped { 0 } else { next_cursor }.to_string(),
+                ),
+            );
+            if taken > 0 || !wrapped {
+                BACKFILL_BUSY_GAP_MS
+            } else {
+                BACKFILL_IDLE_GAP_MS
+            }
+        })();
+        crate::warn_unrecorded(
+            "schedule the snapshot backfill",
+            self.store_ref()
+                .meta_set(BACKFILL_DUE_KEY, &now.saturating_add(gap).to_string()),
+        );
+    }
+
+    /// Session ids that already have a snapshot ref, from one listing.
+    fn existing_snapshot_sessions(&self) -> std::collections::BTreeSet<i64> {
+        crate::git::run_snapshot_git(
+            &SnapshotGitCall {
+                cwd: self.main_root(),
+                env: &[],
+                index: None,
+                stdin: None,
+                owned_group: false,
+            },
+            &["for-each-ref", "--format=%(refname)", SNAPSHOT_REF_PREFIX],
+        )
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| {
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter_map(|line| line.strip_prefix(SNAPSHOT_REF_PREFIX))
+                .filter_map(|id| id.parse::<i64>().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -212,6 +212,7 @@ pub use pr_monitoring::{
 };
 #[cfg(any(target_os = "macos", all(test, unix)))]
 mod gc_sweep_service;
+mod index_temp_files;
 mod outcome_issues;
 mod outcome_report;
 mod pack_temp_files;

@@ -1,0 +1,59 @@
+# Checkout lifecycle: snapshot first, then remove (2026-12-03)
+
+Status: phase 1 (the snapshot primitive) is implemented; phases 2 to 6 are the plan below.
+
+## Why
+
+Measured on Mockup on 2026-12-03: 328 sessions a day; 724 worktree folders against 294 open sessions; 277 closed sessions still holding a full checkout (up to 100 days old); 115 tombstones; 367 checkout retirement keeps (`archive_cleanup_failed` 114, of which 101 are unresolved artifact-use markers; `plan_refused` 111; `operation_in_progress` 47; `trash_refused` 32; `orphan_cleanup_refused` 18; archive EPERM or capacity 25; `operation_unresolved` 12); 12,701 recovery-prerequisite refs and 1,131 retired refs. Today a checkout is removed only when a long chain of proofs and an archive succeed, and a refusal anywhere keeps the folder for good.
+
+The owner's decisions, binding for every phase:
+
+- Ignored files are disposable, with no exceptions.
+- A closed checkout still refused 3 days after close is snapshotted and removed.
+- An open session idle for 3 days or more is parked: snapshot, remove the checkout, restore on reuse.
+- Snapshot, retired and recovery refs and tombstones expire after 30 days.
+- No soak periods. A report-only counter is read on Mockup within the hour, and enforcement follows in the next release.
+
+The snapshot is the only safety net the later phases rely on, so it must be exact and it must be taken before anything is removed.
+
+## Phases (one PR each)
+
+1. **Snapshot primitive** (`broker/snapshot.rs`). Additive: writes refs, deletes nothing. A snapshot is taken at close and before every existing removal path, and a paced backfill covers kept checkouts. This document's object layout is this phase.
+2. **New retirement decision** with the 3-day deadline: a hard stop / scope / transient / obsolete table; environments are best effort (`environments_pending` and `sweep_orphans`); no archives. Report-only counters first.
+3. **Ref and tombstone expiry** (a `ref_backlog` rule, `aethyme_refs`) and migration of the existing refs.
+4. **Dirty idle parking** at 3 days and restore through `git stash apply --index`; `leases.rs` stops assuming "parked means clean".
+5. **Delete the obsolete code**: the archive path, `retire_operation.rs`, orphan cleanup, `ArchiveDenialBackoff`, the regenerable refusals, the marker gate except `Contended`, `pin_reflog_only_commits`.
+6. **Reuse defaults and churn counters.**
+
+Phases 2, 3 and 4 get an Opus review.
+
+## Phase 1 object layout
+
+`refs/aethyme/snapshots/<session-id>` points at an envelope commit **E**. Every object is built in a private index under `<common>/aethyme-broker/indexes` (removed on every exit path; a killed command's leftovers are swept after 24 hours) and shaped for `git stash apply --index`.
+
+| Object | What | Parents |
+| --- | --- | --- |
+| **H** | `rev-parse HEAD`. A detached HEAD is recorded in the message. An unborn HEAD gets an empty-tree root commit. | - |
+| **I** | `write-tree` over a copy of the real index. With unmerged entries I uses H's tree and the raw index goes into `git-state/index`. | H |
+| **U** | The untracked, non-ignored files (`ls-files --others --exclude-standard -z`, broker runtime paths dropped, `add -A --pathspec-from-file` into an empty private index). Skipped when there are none. Ignored files are never listed or read. | none |
+| **W** | The stash-shaped working-tree commit: the real index copy refreshed with `add -u`, so staged new files stay and an unmerged index resolves to the working files. | H, I, U if any |
+| **E** | The envelope. Tree `git-state/`: the operation markers of `OPERATION_MARKERS` (directories walked, the rebase todo included), `MERGE_MSG`, `MERGE_MODE`, `ORIG_HEAD`, `logs/HEAD` and the raw index when unmerged. | W, then the pins |
+
+Pins are the commits only this checkout names, the same set `pin_reflog_only_commits` collects (HEAD and ORIG_HEAD, the commits of the HEAD reflog, `refs/bisect|worktree|rewritten`, `BISECT_LOG` and `BISECT_START`) plus `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `sequencer/head` and the rebase `onto` and `orig-head` commits. Fewer than 64 pins are E's direct parents; more are chained in octopus commits of at most 64 parents (each link's first parent is the previous link), and E takes the last link.
+
+E's message records `working_tree_hash` (the tree `GitRepo::working_tree_hash` computes: tracked state plus untracked files), `head`, the branch (or `detached` / `unborn`), the close reason, `created_at`, the flags (`detached`, `unborn`, `unmerged`, `orphan`) and the ids of I and U.
+
+### Process rules
+
+- Every Git child, `commit-tree` included, runs through the deadline-aware runners of `git.rs` (`run_snapshot_git`), under `limit_git_until(deadline)`. The index builds run in an owned process group, as the working-tree hash does. `commit_tree_with_date` and `working_state_commit` are not used: they have no deadline.
+- Writing the ref uses `update-ref --stdin` with `create`, or `update <old>` when re-snapshotting. If the existing E has the same `working_tree_hash` and HEAD it is returned as `reused` and nothing is written.
+- Hard failures return an error, write no ref and leave no private index: `snapshot_submodule_unsaved` (a dirty submodule, or one whose HEAD is not on a remote; a gitlink at its recorded commit is fine), `snapshot_too_large` (untracked content above 2 GiB; the largest paths are named, never their contents) and deadline expiry.
+- An orphan (its Git registration is gone) is snapshotted with `GIT_DIR=<common>` and `GIT_WORK_TREE=<folder>` against the recorded head (the session branch's tip, else the last accepted or adopted head); with no registration there is no index of its own, so I is H's tree.
+
+### Restore
+
+`restore_from_snapshot(folder, session)` runs `git stash apply --index <W>` in a fresh checkout and then recomputes `working_tree_hash` against the value in E. When the checkout is not at H the state is applied on the new tip and reported as `base_moved` (the hash cannot match). Conflicts are reported as `snapshot_restore_conflicted` and the ref is kept. Phase 4 wires it into reuse; phase 1 implements and tests it.
+
+### Wiring in phase 1
+
+Additive only. `snapshot_before_removal` runs before `finish` cleanup removes the checkout, before the retirement lap's (and the inline close retirement's) removal and archive, before the abandoned-operation move, and before `park_move`. A failure is counted (`checkout_snapshot_failed_<cause>`) and today's behaviour continues. The artifact worker also backfills closed sessions whose checkout exists and has no snapshot ref, a few per pass. Telemetry is listed in [`cross-process-consumers.md`](cross-process-consumers.md).

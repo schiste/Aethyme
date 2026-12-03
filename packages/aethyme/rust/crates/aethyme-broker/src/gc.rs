@@ -10220,6 +10220,8 @@ impl Broker {
         // Git litter that slows every ref listing: remote-tracking refs of
         // branches deleted on the remote. Gated per rule, bounded per pass.
         self.run_ref_backlog_lane();
+        // Closed checkouts that still exist and have no snapshot ref: a few per run.
+        self.run_snapshot_backfill_lane();
         // Git's rerere cache, which Git itself prunes only in `git gc`: once an hour.
         self.run_rerere_cache_lane();
         // Gate logs older than 24 h that no gate result row names: once an hour.

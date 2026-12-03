@@ -3645,6 +3645,7 @@ impl Broker {
                     return Ok(Kept("changed_unclean_unknown"));
                 }
             }
+            self.snapshot_before_removal(&current, &worktree);
             let moved = {
                 let _phase = crate::phase_telemetry::span("checkout_retirement_phase_move");
                 self.remove_checkout_through_trash(&current, &worktree, true)
@@ -3706,6 +3707,7 @@ impl Broker {
             );
             return Ok(Kept("archive_environment_denied"));
         }
+        self.snapshot_before_removal(&session, &worktree);
         let digest = plan.digest.clone();
         run_before_timed_step(run, "archive");
         drop(git_deadline);
@@ -3875,6 +3877,7 @@ impl Broker {
             self.forget_keep(session.id);
             return Ok(Kept("changed_after_archive"));
         }
+        self.snapshot_before_removal(&current, worktree);
         let moved = {
             let _phase = crate::phase_telemetry::span("checkout_retirement_phase_move");
             let _archived_state = OperationStateArchivedScope::enter(session.id);
