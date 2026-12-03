@@ -555,7 +555,7 @@ impl crate::Broker {
                 &[
                     "log",
                     "-r",
-                    "conflict() & ancestors(@)",
+                    "conflicts() & ancestors(@)",
                     "--no-graph",
                     "-T",
                     "change_id ++ \"\\n\"",

@@ -894,7 +894,7 @@ fn conflict_change_ids(workspace: &Path) -> Result<Vec<String>, String> {
         &[
             "log",
             "-r",
-            "conflict() & @",
+            "conflicts() & @",
             "--no-graph",
             "-T",
             "change_id ++ \"\\n\"",
