@@ -7,7 +7,9 @@ Usage: aethyme broker <verb> [args...]
 Verbs:
   start     create an isolated worktree + session, or adopt/reuse an existing one
   status    sessions, overlaps, queue and integration; readiness and doctor views
+  metrics   optimization metrics for session, train, rebase and conflict telemetry
   submit    simulate and gate a session; preparation
+  train     assemble verified JJ sessions into one auditable pull request
   advance   prepare and validate the session, then publish its committed head
   push      publish this session's own branch as you work; --pr opens a draft PR
   commit    commit session-owned changes locally while hooks run outside the repository lock

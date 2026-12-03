@@ -6899,3 +6899,70 @@ older strict manifest consumers reject the new field. Older broker binaries
 ignore the config key and therefore still run the gate automatically, so update
 the broker before relying on a light local tier. A content gate cannot be
 explicit-only. Trusting a gate-policy change remains a separate decision.
+
+## Broker VCS audit events and local trains
+
+The additive `broker_events` table is an immutable, monotonically numbered
+ledger for workspace creation, agent execution, JJ synchronization and
+conflicts, gate runs, train assembly and bisection, and PR publication. The
+same event object is mirrored through a transactional SQLite outbox to
+`.aethyme/telemetry/events.jsonl`; consumers can tail JSONL without opening or
+locking the broker database. Rotation is configured by
+`[telemetry].events_rotation_bytes` (default 16 MiB) and rotates by size or
+UTC day. The active file is append-only; rotated files are retained. When
+a process exits after starting an append but before advancing the mirror
+cursor, the next flush recognizes a complete record or appends the remaining
+bytes of the interrupted record.
+
+Each event carries `event_id`, millisecond RFC3339 `ts_utc`, `trace_id`,
+optional `session_id`, `train_id`, `jj_change_id`, stage and outcome, duration,
+the exact `base_target_sha`, head commit, touched-file count, a JSON array of
+conflicted paths, and structured metadata. Session trace IDs are stable across
+events. A train's versioned PR body comment is
+`<!-- aethyme-audit:v1 {json} -->`; its payload includes train and session
+IDs, base SHA, gate run ID and session trace IDs. The train commit message also
+has `Aethyme-Train-Id` and `Aethyme-Session-Ids` trailers. Host pipelines can
+consume that contract without Aethyme naming a branch topology, CI provider,
+or deployment platform.
+
+Train publication materializes its `agent/<train-id>` Git ref through the
+coordinated Git provider and verifies the imported JJ bookmark at a pinned
+Jujutsu operation. The Git lane checks the exact new destination, gated
+commit, and pre-push hook with a Git dry run. The final under-lock remote
+read checks the configured default branch alongside the train destination.
+If the remote default no longer matches the gate base, publication stops
+before any train ref is sent. The transfer uses `jj git push --bookmark`
+inside that same lane. Train membership is recorded before pushing. If
+publication stops after a successful or ambiguous push, the next train
+consults the operation journal and excludes those sessions. Inspect or
+reconcile the original operation and its exact branch before trying to
+complete PR creation. GitHub's exact-head PR listing confirms a successful
+PR publication in the ledger. Gate bisection checks the base tree before
+attributing any failure to a session. A failing baseline or incomplete gate
+verdict leaves all sessions in place. The Git operation journal
+retains the exact ref plan for reconciliation, with `transport: "jj"` on the
+recorded execution and the train's PR publication events. JJ sync uses the
+same coordinated exact-ref fetch contract with `jj git fetch --branch` as
+its transport.
+
+`aethyme broker metrics [--window 24h] [--format json|table]` derives session
+throughput and PR compression, lead-time and gate/rebase/conflict percentiles,
+conflict rate and file hotspots, bisection counts, and active-session
+starvation thresholds from the ledger. Configure those thresholds under
+`[metrics]`. The command's JSON contains the additive
+`aethyme.broker.optimization-metrics/v1` object.
+
+New phase spans are `jj_capability_check` (the bounded JJ availability probe),
+`jj_command` (each bounded JJ subprocess), `jj_conflict_attribution` (conflict
+revision and path lookup), and `jj_colocated_initialize` (serialized root
+initialization). Also recorded are `agent_execution_start` (spawn through
+release of a gated agent),
+`broker_event_sink_flush` (pending JSONL outbox writes),
+`broker_optimization_metrics` (SQLite audit-event aggregation), and
+`integration_train` (train assembly, candidate gates and publication),
+`train_bisect` (isolating the sessions needed to reproduce a conflict or gate
+failure), and `jj_workspace_remove` (deleting the pinned checkout after JJ
+unregisters it). These are operation names only; IDs, paths and task text stay
+in event fields, not
+metric names. The existing per-child command timing records the JJ and gate
+process duration.

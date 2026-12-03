@@ -587,6 +587,13 @@ pub const CONFIG_SCHEMA_VERSION: i64 = 1;
 const CONFIG_KNOWN_KEYS: &[(&str, &[&str])] = &[
     ("promote", &["mode", "branch"]),
     ("delivery", &["default", "push_session_branches"]),
+    ("telemetry", &["events_rotation_bytes"]),
+    ("vcs", &["backend"]),
+    ("train", &["max_size"]),
+    (
+        "metrics",
+        &["starvation_rebase_count", "starvation_age_hours"],
+    ),
     (
         "authorization",
         &["prepare_session_worktrees", "disposable_test_environments"],
@@ -2065,6 +2072,16 @@ mod config_key_tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn broker_telemetry_and_vcs_settings_are_known_but_typos_warn() {
+        let config = "[telemetry]\nevents_rotation_bytes = 16384\n\
+                      [vcs]\nbackend = \"auto\"\n\
+                      [train]\nmax_size = 8\n\
+                      [metrics]\nstarvation_rebase_count = 5\nstarvation_age_hours = 24\n";
+        assert!(unknown(config).is_empty());
+        assert_eq!(unknown("[vcs]\nbacked = \"git\"\n"), ["vcs.backed"]);
     }
 
     fn unknown(text: &str) -> Vec<String> {

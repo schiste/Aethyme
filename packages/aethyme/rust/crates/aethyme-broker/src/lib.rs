@@ -28,6 +28,7 @@ mod artifact_catalog;
 mod artifact_claim;
 mod atomic_file;
 pub mod attribution;
+pub mod audit;
 pub mod base_incidents;
 mod blockers;
 mod bounded_output;
@@ -44,6 +45,7 @@ mod cleanup_resolve;
 mod clock;
 mod phase_telemetry;
 pub mod service;
+pub mod vcs;
 /// The shared `.aethyme` configuration loader (#1223): `<stem>.toml`,
 /// `<stem>.yaml` or `<stem>.yml`, exactly one, as one `toml::Value`.
 pub mod config_source {
@@ -299,6 +301,7 @@ mod status_reads;
 mod storage;
 pub mod storage_ledger;
 mod store;
+pub mod train;
 mod types;
 mod update;
 mod update_cache;

@@ -299,3 +299,16 @@ project = "proj-yphigqgbnleotk2lkce4rm366y"
 auto_remove = true
 strict = false
 ignored_directory_sweep = true
+
+[telemetry]
+events_rotation_bytes = 16777216
+
+[vcs]
+backend = "auto"
+
+[train]
+max_size = 8
+
+[metrics]
+starvation_rebase_count = 5
+starvation_age_hours = 24

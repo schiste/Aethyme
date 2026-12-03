@@ -76,3 +76,7 @@ packages/aethyme/.claude/
 
 # TypeScript incremental build output
 *.tsbuildinfo
+
+# Runtime broker audit stream (the source tree stores only its schema).
+.aethyme/telemetry/
+.aethyme/trains/

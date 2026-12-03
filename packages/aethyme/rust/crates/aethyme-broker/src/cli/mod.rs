@@ -775,7 +775,7 @@ Usage:
       last knew it and as observed now, and the mode (fast-forward, lease,
       or would refuse, and why). The report of a push names the remote oid
       observed under the push lock and the refs it pushed.
-  aethyme broker sync --session <id> [--unstack] [--json]
+  aethyme broker sync [--session <id> | --all] [--unstack] [--json]
       Bring this session up to the freshly fetched default branch when it
       is safe: the tree must be clean and nothing in progress. An unpushed
       branch is rebased; a published one has the default branch merged in,
@@ -846,11 +846,13 @@ Usage:
   aethyme broker events prune --keep-days <n> [--json]
       Retention: delete events older than <n> days. Event ids stay
       strictly increasing, so existing --since cursors remain valid.
-  aethyme broker metrics [--json]
+  aethyme broker metrics [--window <duration>] [--format json|table] [--json]
       Cost/benefit accounting from safe local telemetry: broker command
-      latency (names + numbers only, never task text or paths), gate
-      executions vs cache hits with time saved, conflicts caught before
-      any gate ran, overlaps warned.
+      latency, gate executions vs cache hits, and VCS train, rebase, conflict,
+      throughput, and starvation metrics from SQLite audit events.
+  aethyme broker train [--json]
+      Assemble the next Verified JJ session batch, run candidate gates, publish
+      one agent/<train-id> branch, and open a draft PR with its audit payload.
   aethyme broker doctor [--fix-version] [--json]
       Health checks: database integrity, sessions whose worktree is
       gone, orphaned gate pidfiles, and stale local product binaries when run
@@ -1433,7 +1435,7 @@ fn maybe_fast_forward_main_checkout(args: &[String], mode: &CompatibilityMode) {
     // caller found it, within its own time budget.
     if !matches!(
         args.first().map(String::as_str),
-        Some("status" | "start" | "sync" | "push" | "submit" | "finish")
+        Some("status" | "start" | "sync" | "push" | "submit" | "train" | "finish")
     ) {
         return;
     }
@@ -1644,6 +1646,10 @@ struct Parsed {
     keep_days: Option<i64>,
     /// `insights --days`: reporting window in days. `0` means all history.
     days: Option<i64>,
+    /// `broker metrics --window`: duration such as `24h` or `7d`.
+    window: Option<String>,
+    /// `broker metrics --format`: `json` or `table`.
+    output_format: Option<String>,
     /// `insights --session-limit`: cap on per-session rows.
     session_limit: Option<i64>,
     /// `insights --pull-request-limit`: cap on per-pull-request rows.
@@ -1834,6 +1840,8 @@ fn parse(args: &[String]) -> Result<Parsed, UsageError> {
         kind: None,
         keep_days: None,
         days: None,
+        window: None,
+        output_format: None,
         session_limit: None,
         pull_request_limit: None,
         seconds: None,
@@ -2218,6 +2226,22 @@ fn parse(args: &[String]) -> Result<Parsed, UsageError> {
                 parsed.days = Some(value.parse().map_err(|_| {
                     UsageError::Message("--days must be a non-negative integer".into())
                 })?);
+            }
+            "--window" => {
+                parsed.window = Some(
+                    iter.next()
+                        .ok_or(UsageError::Message("--window requires a duration".into()))?
+                        .clone(),
+                );
+            }
+            "--format" => {
+                parsed.output_format = Some(
+                    iter.next()
+                        .ok_or(UsageError::Message(
+                            "--format requires json or table".into(),
+                        ))?
+                        .clone(),
+                );
             }
             "--session-limit" => {
                 let value = iter.next().ok_or(UsageError::Message(
@@ -3026,6 +3050,7 @@ fn run_inner(args: &[String], mode: &CompatibilityMode) -> Result<(), UsageError
         "status" => run_status(parsed)?,
         "events" => run_events(parsed)?,
         "metrics" => run_metrics(parsed)?,
+        "train" => run_train(parsed)?,
         "insights" => run_insights(parsed)?,
         "blockers" => run_blockers(parsed)?,
         "unblock" => run_unblock(parsed)?,
@@ -3111,6 +3136,7 @@ const HOLDER_GUARDED: &[&str] = &[
     "submit",
     "push",
     "sync",
+    "train",
     "finish",
     "close",
     "git",
@@ -3358,7 +3384,7 @@ fn task_lease_command_class(subcommand: &str, parsed: &Parsed) -> TaskLeaseComma
         "gc" if action == Some("plan") => TaskLeaseCommandClass::ObservationOnly,
         _ if session_read_command(subcommand, parsed) => TaskLeaseCommandClass::SessionRead,
         "advance" | "heartbeat" | "commit" | "exec" | "gh" | "git" | "prepare" | "push"
-        | "submit" | "sync" => TaskLeaseCommandClass::GuardedWork,
+        | "submit" | "sync" | "train" => TaskLeaseCommandClass::GuardedWork,
         "gates" if matches!(action, Some("run" | "pre-push")) => TaskLeaseCommandClass::GuardedWork,
         "resources" if action == Some("artifact-run") => TaskLeaseCommandClass::GuardedWork,
         "leases"

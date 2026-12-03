@@ -34,7 +34,7 @@ use rusqlite::Connection;
 use crate::error::BrokerError;
 
 /// Current database schema version (== `MIGRATIONS.len()`).
-pub const SCHEMA_VERSION: i64 = 66;
+pub const SCHEMA_VERSION: i64 = 68;
 
 /// The oldest schema version whose binaries can safely use a database at
 /// [`SCHEMA_VERSION`]. Before this existed every newer database locked out
@@ -129,6 +129,11 @@ pub const SCHEMA_VERSION: i64 = 66;
 ///   session-branch deletion lane). An older binary never names them: it
 ///   neither records stacks nor deletes remote branches, and nothing it reads
 ///   or writes changes, so the floor stays v60.
+/// - v67 adds nullable session trace/JJ identity and defaulted synchronization
+///   counters. Older binaries ignore them and continue writing their named
+///   session columns, so the floor stays v60.
+/// - v68 adds immutable broker audit rows and a durable JSONL sink outbox.
+///   Older binaries ignore both tables, so the floor stays v60.
 pub const MIN_COMPATIBLE_SCHEMA: i64 = 60;
 
 /// Migration that introduced profile-bound gate-cache reads and writes.
@@ -2199,6 +2204,91 @@ CREATE INDEX IF NOT EXISTS remote_branch_cleanup_by_decision
     ON remote_branch_cleanup (outcome, decided_at);
 ";
 
+/// v67: nullable Jujutsu identity and per-session synchronization counters.
+const MIGRATION_V67: &str = "
+ALTER TABLE sessions ADD COLUMN trace_id TEXT;
+ALTER TABLE sessions ADD COLUMN jj_change_id TEXT;
+ALTER TABLE sessions ADD COLUMN rebase_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE sessions ADD COLUMN conflict_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE sessions ADD COLUMN train_id TEXT;
+";
+
+/// v68: immutable broker audit rows plus a durable JSONL mirror outbox.
+const MIGRATION_V68: &str = "
+CREATE TABLE IF NOT EXISTS broker_events (
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_utc TEXT NOT NULL,
+    trace_id TEXT NOT NULL,
+    session_id INTEGER REFERENCES sessions(id),
+    train_id TEXT,
+    jj_change_id TEXT,
+    stage TEXT NOT NULL CHECK (stage IN (
+        'workspace_create', 'agent_exec', 'rebase_sync', 'conflict_detected',
+        'conflict_resolved', 'gate_run', 'train_assemble', 'train_bisect', 'pr_push'
+    )),
+    outcome TEXT NOT NULL CHECK (outcome IN (
+        'ok', 'conflict', 'gate_failed', 'bisected', 'timeout', 'error'
+    )),
+    duration_ms INTEGER NOT NULL CHECK (duration_ms >= 0),
+    base_target_sha TEXT,
+    head_commit_sha TEXT,
+    files_touched_count INTEGER NOT NULL DEFAULT 0 CHECK (files_touched_count >= 0),
+    conflicted_files_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(conflicted_files_json)),
+    metadata_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(metadata_json))
+);
+CREATE INDEX IF NOT EXISTS broker_events_by_trace
+    ON broker_events(trace_id, event_id);
+CREATE INDEX IF NOT EXISTS broker_events_by_session_stage
+    ON broker_events(session_id, stage, event_id);
+CREATE INDEX IF NOT EXISTS broker_events_by_stage_time
+    ON broker_events(stage, ts_utc);
+CREATE INDEX IF NOT EXISTS broker_events_by_train
+    ON broker_events(train_id, event_id);
+CREATE TABLE IF NOT EXISTS broker_event_sink_outbox (
+    event_id INTEGER PRIMARY KEY REFERENCES broker_events(event_id) ON DELETE RESTRICT,
+    payload_json TEXT NOT NULL CHECK (json_valid(payload_json))
+);
+CREATE TRIGGER IF NOT EXISTS broker_events_sink_outbox_insert
+AFTER INSERT ON broker_events
+BEGIN
+    INSERT INTO broker_event_sink_outbox (event_id, payload_json) VALUES (
+        NEW.event_id,
+        json_object(
+            'event_id', NEW.event_id,
+            'ts_utc', NEW.ts_utc,
+            'trace_id', NEW.trace_id,
+            'session_id', NEW.session_id,
+            'train_id', NEW.train_id,
+            'jj_change_id', NEW.jj_change_id,
+            'stage', NEW.stage,
+            'outcome', NEW.outcome,
+            'duration_ms', NEW.duration_ms,
+            'base_target_sha', NEW.base_target_sha,
+            'head_commit_sha', NEW.head_commit_sha,
+            'files_touched_count', NEW.files_touched_count,
+            'conflicted_files_json', json(NEW.conflicted_files_json),
+            'metadata_json', json(NEW.metadata_json)
+        )
+    );
+END;
+CREATE TRIGGER IF NOT EXISTS broker_events_immutable_update
+BEFORE UPDATE ON broker_events
+BEGIN
+    SELECT RAISE(ABORT, 'broker_events is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS broker_events_immutable_delete
+BEFORE DELETE ON broker_events
+BEGIN
+    SELECT RAISE(ABORT, 'broker_events is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS sessions_trace_id_insert
+AFTER INSERT ON sessions
+WHEN NEW.trace_id IS NULL
+BEGIN
+    UPDATE sessions SET trace_id = 'session-' || NEW.id WHERE id = NEW.id;
+END;
+";
+
 const MIGRATIONS: &[&str] = &[
     MIGRATION_V1,
     MIGRATION_V2,
@@ -2266,6 +2356,8 @@ const MIGRATIONS: &[&str] = &[
     MIGRATION_V64,
     MIGRATION_V65,
     MIGRATION_V66,
+    MIGRATION_V67,
+    MIGRATION_V68,
 ];
 
 /// Migrations that only add columns. One is skipped when every column it adds
@@ -2276,6 +2368,16 @@ const COLUMN_ONLY_MIGRATIONS: &[(i64, &[(&str, &str)])] = &[
     (52, &[("gate_results", "execution_profile_hash")]),
     (63, &[("guarded_exec_receipts", "boot_id")]),
     (64, &[("coordinated_operations", "run_nonce")]),
+    (
+        67,
+        &[
+            ("sessions", "trace_id"),
+            ("sessions", "jj_change_id"),
+            ("sessions", "rebase_count"),
+            ("sessions", "conflict_count"),
+            ("sessions", "train_id"),
+        ],
+    ),
 ];
 
 /// Migrations whose tables the repair pass re-creates, with `IF NOT EXISTS`,
@@ -2316,20 +2418,37 @@ const TABLE_MIGRATIONS: &[(i64, &str, &[&str])] = &[
         MIGRATION_V66,
         &["session_stacks", "remote_branch_cleanup"],
     ),
+    (
+        68,
+        MIGRATION_V68,
+        &["broker_events", "broker_event_sink_outbox"],
+    ),
 ];
 
-const TRIGGER_MIGRATIONS: &[(i64, &str, &[&str])] = &[(
-    59,
-    MIGRATION_V59,
-    &[
-        "session_cleanup_revision_insert",
-        "session_cleanup_revision_delete",
-        "session_cleanup_revision_update",
-        "session_cleanup_revision_witness_insert",
-        "session_cleanup_revision_witness_update",
-        "session_cleanup_revision_witness_delete",
-    ],
-)];
+const TRIGGER_MIGRATIONS: &[(i64, &str, &[&str])] = &[
+    (
+        68,
+        MIGRATION_V68,
+        &[
+            "broker_events_sink_outbox_insert",
+            "broker_events_immutable_update",
+            "broker_events_immutable_delete",
+            "sessions_trace_id_insert",
+        ],
+    ),
+    (
+        59,
+        MIGRATION_V59,
+        &[
+            "session_cleanup_revision_insert",
+            "session_cleanup_revision_delete",
+            "session_cleanup_revision_update",
+            "session_cleanup_revision_witness_insert",
+            "session_cleanup_revision_witness_update",
+            "session_cleanup_revision_witness_delete",
+        ],
+    ),
+];
 
 const INDEX_REPAIRS: &[(i64, &str, &[&str])] = &[
     (
@@ -2347,6 +2466,16 @@ const INDEX_REPAIRS: &[(i64, &str, &[&str])] = &[
 // these columns to an already-v59 database, so repair the additive fields
 // without changing the schema protocol floor.
 const COLUMN_REPAIRS: &[(i64, &str, &str, &str)] = &[
+    (67, "sessions", "trace_id", "TEXT"),
+    (67, "sessions", "jj_change_id", "TEXT"),
+    (67, "sessions", "rebase_count", "INTEGER NOT NULL DEFAULT 0"),
+    (
+        67,
+        "sessions",
+        "conflict_count",
+        "INTEGER NOT NULL DEFAULT 0",
+    ),
+    (67, "sessions", "train_id", "TEXT"),
     (
         59,
         "cleanup_cohort_scans",
@@ -2481,6 +2610,29 @@ fn repair_recorded_migrations(conn: &Connection) -> Result<(), BrokerError> {
                 conn.execute_batch(&idempotent_creates(sql))?;
             }
         }
+        // Repair tables before their additive columns: an older recorded
+        // migration can have lost a table that a later column migration
+        // extends (for example, v63's guarded_exec_receipts.boot_id).
+        for (v, columns) in COLUMN_ONLY_MIGRATIONS {
+            if version >= *v {
+                for (table, column) in *columns {
+                    if !column_exists(conn, table, column)? {
+                        let definition = COLUMN_REPAIRS
+                            .iter()
+                            .find(|(repair_version, repair_table, repair_column, _)| {
+                                repair_version == v
+                                    && repair_table == table
+                                    && repair_column == column
+                            })
+                            .map(|(_, _, _, definition)| *definition)
+                            .unwrap_or("TEXT");
+                        conn.execute_batch(&format!(
+                            "ALTER TABLE {table} ADD COLUMN {column} {definition}"
+                        ))?;
+                    }
+                }
+            }
+        }
         for (v, sql, _) in TRIGGER_MIGRATIONS {
             if version >= *v {
                 conn.execute_batch(sql)?;
@@ -2489,17 +2641,6 @@ fn repair_recorded_migrations(conn: &Connection) -> Result<(), BrokerError> {
         for (v, sql, _) in INDEX_REPAIRS {
             if version >= *v {
                 conn.execute_batch(sql)?;
-            }
-        }
-        for (v, columns) in COLUMN_ONLY_MIGRATIONS {
-            if version >= *v {
-                for (table, column) in *columns {
-                    if !column_exists(conn, table, column)? {
-                        conn.execute_batch(&format!(
-                            "ALTER TABLE {table} ADD COLUMN {column} TEXT"
-                        ))?;
-                    }
-                }
             }
         }
         for (v, table, column, definition) in COLUMN_REPAIRS {
@@ -3199,7 +3340,7 @@ mod tests {
         set_meta(&conn, "min_compatible_schema", 58);
         let before: i64 = conn
             .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE name NOT LIKE 'automation_notes%' AND name <> 'events_by_session_kind' AND name <> 'sessions_by_worktree_path' AND name NOT LIKE 'session_stacks%' AND name NOT LIKE 'remote_branch_cleanup%'",
+                "SELECT count(*) FROM sqlite_master WHERE name NOT LIKE 'automation_notes%' AND name <> 'events_by_session_kind' AND name <> 'sessions_by_worktree_path' AND name NOT LIKE 'session_stacks%' AND name NOT LIKE 'remote_branch_cleanup%' AND name NOT LIKE 'broker_events%' AND name NOT LIKE 'broker_event_sink_outbox%' AND name <> 'sessions_trace_id_insert'",
                 [],
                 |row| row.get(0),
             )
@@ -3223,7 +3364,7 @@ mod tests {
         assert_eq!(MIGRATIONS[59], MIGRATION_V60);
         let after: i64 = conn
             .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE name NOT LIKE 'automation_notes%' AND name <> 'events_by_session_kind' AND name <> 'sessions_by_worktree_path' AND name NOT LIKE 'session_stacks%' AND name NOT LIKE 'remote_branch_cleanup%'",
+                "SELECT count(*) FROM sqlite_master WHERE name NOT LIKE 'automation_notes%' AND name <> 'events_by_session_kind' AND name <> 'sessions_by_worktree_path' AND name NOT LIKE 'session_stacks%' AND name NOT LIKE 'remote_branch_cleanup%' AND name NOT LIKE 'broker_events%' AND name NOT LIKE 'broker_event_sink_outbox%' AND name <> 'sessions_trace_id_insert'",
                 [],
                 |row| row.get(0),
             )
@@ -5519,6 +5660,40 @@ mod tests {
         migrate(&conn).unwrap();
 
         assert!(repository_watch_tables_present(&conn));
+    }
+
+    #[test]
+    fn a_current_database_repairs_v67_counter_columns_with_integer_defaults() {
+        let conn = migrated();
+        conn.execute_batch(
+            "DROP TRIGGER sessions_trace_id_insert;
+             ALTER TABLE sessions DROP COLUMN trace_id;
+             ALTER TABLE sessions DROP COLUMN jj_change_id;
+             ALTER TABLE sessions DROP COLUMN rebase_count;
+             ALTER TABLE sessions DROP COLUMN conflict_count;
+             ALTER TABLE sessions DROP COLUMN train_id;",
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+
+        for column in ["rebase_count", "conflict_count"] {
+            let (column_type, not_null, default): (String, i64, Option<String>) = conn
+                .query_row(
+                    "SELECT type, \"notnull\", dflt_value
+                     FROM pragma_table_info('sessions') WHERE name = ?1",
+                    [column],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(column_type, "INTEGER");
+            assert_eq!(not_null, 1);
+            assert_eq!(default.as_deref(), Some("0"));
+        }
+        assert!(column_exists(&conn, "sessions", "trace_id").unwrap());
+        assert!(column_exists(&conn, "sessions", "jj_change_id").unwrap());
+        assert!(column_exists(&conn, "sessions", "train_id").unwrap());
+        assert!(trigger_exists(&conn, "sessions_trace_id_insert").unwrap());
     }
 
     #[test]
