@@ -3464,6 +3464,13 @@ impl Broker {
             {
                 return Ok(Kept(run.archive_deferred_keep(session_id)));
             }
+            // Before the claimed archive, under its own budget: the claimed
+            // half keeps all of its time.
+            self.snapshot_before_removal_within(
+                &session,
+                &worktree,
+                super::snapshot::lap_budget(run.archive_deadline),
+            );
             drop(git_deadline);
             // Within the slice: the whole archive is written under the
             // lifecycle claim.
@@ -3596,6 +3603,13 @@ impl Broker {
         }
         run_before_retire_claim();
         if !preserves {
+            // Taken before the claim, under its own budget, so the claimed
+            // move keeps the whole of its time.
+            self.snapshot_before_removal_within(
+                &session,
+                &worktree,
+                super::snapshot::lap_budget(run.deadline),
+            );
             // Everything is in Git: no archive. Re-check under the
             // lifecycle claim that nothing changed (ignored files included),
             // then move it away. The cleanup request's grace hours are
@@ -3645,7 +3659,6 @@ impl Broker {
                     return Ok(Kept("changed_unclean_unknown"));
                 }
             }
-            self.snapshot_before_removal(&current, &worktree);
             let moved = {
                 let _phase = crate::phase_telemetry::span("checkout_retirement_phase_move");
                 self.remove_checkout_through_trash(&current, &worktree, true)
@@ -3707,7 +3720,11 @@ impl Broker {
             );
             return Ok(Kept("archive_environment_denied"));
         }
-        self.snapshot_before_removal(&session, &worktree);
+        self.snapshot_before_removal_within(
+            &session,
+            &worktree,
+            super::snapshot::lap_budget(run.archive_deadline),
+        );
         let digest = plan.digest.clone();
         run_before_timed_step(run, "archive");
         drop(git_deadline);
@@ -3877,7 +3894,6 @@ impl Broker {
             self.forget_keep(session.id);
             return Ok(Kept("changed_after_archive"));
         }
-        self.snapshot_before_removal(&current, worktree);
         let moved = {
             let _phase = crate::phase_telemetry::span("checkout_retirement_phase_move");
             let _archived_state = OperationStateArchivedScope::enter(session.id);

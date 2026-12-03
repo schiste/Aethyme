@@ -78,7 +78,18 @@ fn tree_of(root: &Path) -> BTreeMap<String, Vec<u8>> {
             if path.file_name().is_some_and(|name| name == ".git") {
                 continue;
             }
-            if path.is_dir() {
+            let relative = path.strip_prefix(base).unwrap().display().to_string();
+            if std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+            {
+                out.insert(
+                    relative,
+                    format!("symlink:{}", std::fs::read_link(&path).unwrap().display())
+                        .into_bytes(),
+                );
+            } else if path.is_dir() {
                 walk(base, &path, out);
             } else {
                 out.insert(
@@ -664,4 +675,245 @@ fn an_orphaned_checkout_is_snapshotted_against_its_recorded_head() {
     );
     assert_eq!(edited, "orphan edit");
     no_private_indexes(&fixture.root);
+}
+
+fn assert_refused_cleanly(fixture: &Fixture, id: i64) -> SnapshotError {
+    let error = snapshot_checkout_at(&fixture.root, &request(id), soon()).unwrap_err();
+    assert!(
+        !git_in(
+            &fixture.root,
+            &["rev-parse", "--verify", "--quiet", &snapshot_ref(id)]
+        )
+        .status
+        .success(),
+        "no ref after {error}"
+    );
+    no_private_indexes(&fixture.root);
+    error
+}
+
+#[test]
+fn an_untracked_nested_repository_is_refused_and_never_entered() {
+    let fixture = init(true);
+    let nested = fixture.root.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    git(&nested, &["init", "-q", "-b", "main"]);
+    write(&nested, "work.txt", "only here\n");
+    // A hook-bearing config that would run if Git were started inside it.
+    let marker = fixture.root.parent().unwrap().join("nested-marker");
+    git(
+        &nested,
+        &[
+            "config",
+            "core.fsmonitor",
+            &format!("touch {}; echo", marker.display()),
+        ],
+    );
+    let error = assert_refused_cleanly(&fixture, 1);
+    match &error {
+        SnapshotError::NestedRepository { paths } => {
+            assert!(paths.iter().any(|p| p.starts_with("nested")), "{paths:?}");
+        }
+        other => panic!("{other}"),
+    }
+    assert_eq!(error.cause(), "nested_repository");
+    assert!(
+        !marker.exists(),
+        "Git must not run inside a nested repository"
+    );
+}
+
+#[test]
+fn assume_unchanged_and_skip_worktree_entries_are_refused() {
+    let fixture = init(true);
+    git(
+        &fixture.root,
+        &["update-index", "--assume-unchanged", "tracked.txt"],
+    );
+    write(&fixture.root, "tracked.txt", "edit git would not see\n");
+    let error = assert_refused_cleanly(&fixture, 1);
+    assert!(
+        matches!(&error, SnapshotError::IndexFlags { paths } if paths == &["tracked.txt".to_string()]),
+        "{error}"
+    );
+    git(
+        &fixture.root,
+        &["update-index", "--no-assume-unchanged", "tracked.txt"],
+    );
+    git(
+        &fixture.root,
+        &["update-index", "--skip-worktree", "dir/nested.txt"],
+    );
+    let error = assert_refused_cleanly(&fixture, 2);
+    assert!(
+        matches!(&error, SnapshotError::IndexFlags { paths } if paths == &["dir/nested.txt".to_string()]),
+        "{error}"
+    );
+    assert_eq!(error.cause(), "index_flags");
+}
+
+#[test]
+fn a_sparse_checkout_is_refused() {
+    let fixture = init(true);
+    git(
+        &fixture.root,
+        &["sparse-checkout", "set", "--no-cone", "tracked.txt"],
+    );
+    let error = assert_refused_cleanly(&fixture, 1);
+    assert!(matches!(error, SnapshotError::IndexFlags { .. }), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn round_trip_of_symlinks_and_mode_changes() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = init(true);
+    std::os::unix::fs::symlink("tracked.txt", fixture.root.join("untracked-link")).unwrap();
+    std::os::unix::fs::symlink("missing-target", fixture.root.join("dangling")).unwrap();
+    std::fs::set_permissions(
+        fixture.root.join("tracked.txt"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let (_, fresh) = round_trip(&fixture);
+    assert_eq!(
+        std::fs::read_link(fresh.join("untracked-link")).unwrap(),
+        Path::new("tracked.txt")
+    );
+    assert_eq!(
+        std::fs::read_link(fresh.join("dangling")).unwrap(),
+        Path::new("missing-target")
+    );
+    let mode = std::fs::metadata(fresh.join("tracked.txt"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o111, 0o111, "the executable bit comes back");
+}
+
+#[test]
+fn round_trip_of_a_file_with_normalised_line_endings() {
+    // Documented behaviour: content goes through the repository's own clean
+    // and smudge rules, so with the attributes committed (as the checkout
+    // that is restored into also has them) the files the session edited come
+    // back byte-exact. Files it did not touch are written by the fresh
+    // checkout's own smudge (CRLF here), as any checkout would.
+    let fixture = init(true);
+    write(&fixture.root, ".gitattributes", "*.txt text eol=crlf\n");
+    git(&fixture.root, &["add", ".gitattributes"]);
+    git(&fixture.root, &["commit", "-qm", "attributes"]);
+    write(&fixture.root, "tracked.txt", "a\r\nb\r\n");
+    write(&fixture.root, "loose.txt", "c\r\nd\r\n");
+    let snapshot = take(&fixture.root, 1);
+    assert_eq!(
+        snapshot.working_tree_hash,
+        GitRepo::discover(&fixture.root)
+            .unwrap()
+            .working_tree_hash()
+            .unwrap()
+    );
+    let fresh = fresh_checkout(&fixture, &snapshot.head);
+    let report = restore_from_snapshot(&fresh, 1, soon()).unwrap();
+    assert!(report.verified, "{report:?}");
+    assert_eq!(
+        std::fs::read(fresh.join("tracked.txt")).unwrap(),
+        b"a\r\nb\r\n"
+    );
+    assert_eq!(
+        std::fs::read(fresh.join("loose.txt")).unwrap(),
+        b"c\r\nd\r\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn round_trip_of_a_path_with_a_newline() {
+    let fixture = init(true);
+    write(&fixture.root, "odd\nname.txt", "newline in the name\n");
+    write(&fixture.root, "tab\tname.txt", "tab in the name\n");
+    round_trip(&fixture);
+}
+
+#[cfg(unix)]
+#[test]
+fn repository_fsmonitor_and_hooks_are_not_executed() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = init(true);
+    let outside = fixture.root.parent().unwrap();
+    let fsmonitor_marker = outside.join("fsmonitor-ran");
+    let hook_marker = outside.join("hook-ran");
+    let fsmonitor = outside.join("fsmonitor.sh");
+    std::fs::write(
+        &fsmonitor,
+        format!(
+            "#!/bin/sh\ntouch {}\nprintf '\\0'\n",
+            fsmonitor_marker.display()
+        ),
+    )
+    .unwrap();
+    let hooks = outside.join("hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    for name in ["reference-transaction", "post-index-change"] {
+        let hook = hooks.join(name);
+        std::fs::write(
+            &hook,
+            format!("#!/bin/sh\ntouch {}\n", hook_marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::set_permissions(&fsmonitor, std::fs::Permissions::from_mode(0o755)).unwrap();
+    git(
+        &fixture.root,
+        &["config", "core.fsmonitor", fsmonitor.to_str().unwrap()],
+    );
+    git(
+        &fixture.root,
+        &["config", "core.hooksPath", hooks.to_str().unwrap()],
+    );
+
+    // The configuration is live: ordinary Git runs both.
+    git(&fixture.root, &["status", "--porcelain"]);
+    git(&fixture.root, &["update-ref", "refs/heads/probe", "HEAD"]);
+    assert!(
+        fsmonitor_marker.exists() && hook_marker.exists(),
+        "the probe must be able to fire"
+    );
+    std::fs::remove_file(&fsmonitor_marker).unwrap();
+    std::fs::remove_file(&hook_marker).unwrap();
+
+    write(&fixture.root, "tracked.txt", "edited\n");
+    write(&fixture.root, "loose.txt", "loose\n");
+    take(&fixture.root, 1);
+    assert!(!fsmonitor_marker.exists(), "fsmonitor ran");
+    assert!(!hook_marker.exists(), "a hook ran");
+}
+
+#[test]
+fn a_snapshot_keeps_its_own_budget_under_an_expired_outer_deadline() {
+    // What `snapshot_before_removal_within` does: lift the caller's Git
+    // deadline, so a spent or shared deadline neither starves the snapshot
+    // nor is eaten by it.
+    let fixture = init(true);
+    write(&fixture.root, "loose.txt", "x\n");
+    let _spent = crate::git::limit_git_until(Instant::now());
+    assert!(matches!(
+        snapshot_checkout_at(&fixture.root, &request(1), soon()),
+        Err(SnapshotError::Deadline)
+    ));
+    let snapshot = crate::git::without_git_deadline(|| {
+        snapshot_checkout_at(&fixture.root, &request(1), soon())
+    })
+    .unwrap();
+    assert!(!snapshot.reused);
+}
+
+#[test]
+fn a_lap_gives_a_snapshot_half_of_what_is_left_at_most_the_cap() {
+    assert!(lap_budget(Instant::now() + Duration::from_secs(40)) <= Duration::from_secs(20));
+    assert_eq!(
+        lap_budget(Instant::now() + Duration::from_secs(3600)),
+        SNAPSHOT_BUDGET
+    );
+    assert_eq!(lap_budget(Instant::now()), Duration::ZERO);
 }

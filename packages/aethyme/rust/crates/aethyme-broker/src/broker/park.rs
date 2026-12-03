@@ -648,6 +648,13 @@ impl Broker {
     ) -> Result<(), ParkRefusal> {
         let _git_deadline = crate::git::limit_git_until(deadline);
         let plan = self.park_verdict(session, run, table, remote, deadline, now_ms)?;
+        // Before the claimed half, under its own budget: the move keeps the
+        // whole of its 30 s.
+        self.snapshot_before_removal_within(
+            session,
+            &plan.worktree,
+            super::snapshot::lap_budget(deadline),
+        );
         self.park_move(session, &plan, run, deadline)
     }
 
@@ -1005,7 +1012,6 @@ impl Broker {
         // itself, under the claim, and tells the guard so.
         let proven = neutered(ParkCheck::IdentityProof)
             || self.checkout_identity_proven(session, worktree, &plan.head);
-        self.snapshot_before_removal(&current, worktree);
         let moved = {
             let _span = crate::phase_telemetry::span("checkout_park_move");
             let _proven = proven.then(|| super::retire::CheckoutIdentityProvenScope::enter(id));

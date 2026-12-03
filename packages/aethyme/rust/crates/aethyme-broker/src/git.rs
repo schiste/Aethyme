@@ -2675,11 +2675,49 @@ pub(crate) fn run_snapshot_git(
     call: &SnapshotGitCall<'_>,
     args: &[&str],
 ) -> Result<std::process::Output, GitError> {
+    // Unattended, in an agent's checkout: no fsmonitor or hook the repository
+    // configures runs, and no stat shortcut is trusted.
+    let hooks_off = format!("core.hooksPath={NO_HOOKS_PATH}");
+    let mut isolated: Vec<&str> = vec![
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        &hooks_off,
+        "-c",
+        "core.untrackedCache=false",
+        "-c",
+        "core.ignoreStat=false",
+    ];
+    isolated.extend_from_slice(args);
+    let args = isolated.as_slice();
     let mut command = git_command();
     command
         .args(args)
         .current_dir(call.cwd)
-        .env("GIT_OPTIONAL_LOCKS", "0");
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    // Routing and configuration injected through the environment are not
+    // inherited; the call names what it needs below.
+    for name in [
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+    ] {
+        command.env_remove(name);
+    }
+    for (name, _) in std::env::vars_os() {
+        let name = name.to_string_lossy();
+        if name.starts_with("GIT_CONFIG_KEY_") || name.starts_with("GIT_CONFIG_VALUE_") {
+            command.env_remove(name.as_ref());
+        }
+    }
     for (key, value) in call.env {
         command.env(key, value);
     }

@@ -26,7 +26,7 @@
 //! `<common>/aethyme-broker/indexes` and are removed on every path.
 //!
 //! Taking a snapshot only writes objects and one ref; it deletes nothing, and
-//! a failure never blocks the caller ([`Broker::snapshot_before_removal`]).
+//! a failure never blocks the caller ([`Broker::snapshot_before_removal_within`]).
 
 use std::cell::RefCell;
 use std::ffi::{OsStr, OsString};
@@ -52,6 +52,10 @@ const STATE_FILES_MAX: usize = 400;
 const STATE_DEPTH_MAX: usize = 4;
 /// Largest paths named by a `snapshot_too_large` refusal.
 const LARGEST_PATHS_NAMED: usize = 5;
+/// Time a snapshot taken on the agent-facing `finish` path may take.
+pub(crate) const FINISH_SNAPSHOT_BUDGET: Duration = Duration::from_secs(10);
+/// Paths named in a refusal, at most.
+const PATHS_NAMED: usize = 20;
 /// Time one inline snapshot may take.
 pub(crate) const SNAPSHOT_BUDGET: Duration = Duration::from_secs(120);
 /// Files of an operation state kept besides [`OPERATION_MARKERS`].
@@ -94,6 +98,16 @@ pub(crate) enum SnapshotError {
     SubmoduleUnsaved {
         paths: Vec<String>,
     },
+    /// An untracked directory holds its own Git repository: its files and
+    /// commits would not be captured (a gitlink only names a commit).
+    NestedRepository {
+        paths: Vec<String>,
+    },
+    /// An index entry is assume-unchanged or skip-worktree: `add -u` skips
+    /// it, so edits to it would be dropped silently.
+    IndexFlags {
+        paths: Vec<String>,
+    },
     /// Untracked content above [`UNTRACKED_MAX_BYTES`]; the largest paths,
     /// never their contents.
     TooLarge {
@@ -111,6 +125,8 @@ impl SnapshotError {
         match self {
             Self::SubmoduleUnsaved { .. } => "submodule_unsaved",
             Self::TooLarge { .. } => "too_large",
+            Self::NestedRepository { .. } => "nested_repository",
+            Self::IndexFlags { .. } => "index_flags",
             Self::Deadline => "deadline",
             Self::Git(_) => "git",
             Self::Io(_) => "io",
@@ -121,6 +137,8 @@ impl SnapshotError {
         match self {
             Self::SubmoduleUnsaved { .. } => "checkout_snapshot_failed_submodule_unsaved",
             Self::TooLarge { .. } => "checkout_snapshot_failed_too_large",
+            Self::NestedRepository { .. } => "checkout_snapshot_failed_nested_repository",
+            Self::IndexFlags { .. } => "checkout_snapshot_failed_index_flags",
             Self::Deadline => "checkout_snapshot_failed_deadline",
             Self::Git(_) => "checkout_snapshot_failed_git",
             Self::Io(_) => "checkout_snapshot_failed_io",
@@ -139,6 +157,16 @@ impl std::fmt::Display for SnapshotError {
                 } else {
                     "submodules are"
                 },
+                paths.join(", ")
+            ),
+            Self::NestedRepository { paths } => write!(
+                formatter,
+                "snapshot_nested_repository: untracked nested Git repositories are not captured ({})",
+                paths.join(", ")
+            ),
+            Self::IndexFlags { paths } => write!(
+                formatter,
+                "snapshot_index_flags: assume-unchanged or skip-worktree entries ({})",
                 paths.join(", ")
             ),
             Self::TooLarge { bytes, largest } => write!(
@@ -227,6 +255,7 @@ impl Drop for TempFiles {
 /// The Git context of one snapshot or restore.
 struct Ctx<'a> {
     folder: &'a Path,
+    common: PathBuf,
     env: Vec<(&'static str, OsString)>,
     index_dir: PathBuf,
     temp: TempFiles,
@@ -255,6 +284,7 @@ impl<'a> Ctx<'a> {
         std::fs::create_dir_all(&index_dir)?;
         Ok(Self {
             folder,
+            common,
             env,
             index_dir,
             temp: TempFiles::default(),
@@ -387,9 +417,74 @@ fn message_field(message: &str, key: &str) -> Option<String> {
         .map(|value| value.trim().to_string())
 }
 
-/// A submodule whose work lives only in the checkout.
+/// Submodule name by path, from the checkout's `.gitmodules` (parsed by Git,
+/// run in the superproject).
+fn submodule_names(
+    ctx: &Ctx<'_>,
+) -> Result<std::collections::BTreeMap<String, String>, SnapshotError> {
+    let mut names = std::collections::BTreeMap::new();
+    if !ctx.folder.join(".gitmodules").is_file() {
+        return Ok(names);
+    }
+    let output = ctx.call(
+        &[
+            "config",
+            "--file",
+            ".gitmodules",
+            "--null",
+            "--get-regexp",
+            r"^submodule\..*\.path$",
+        ],
+        None,
+        None,
+        false,
+        &[],
+    )?;
+    for record in output.stdout.split(|byte| *byte == 0) {
+        let text = String::from_utf8_lossy(record);
+        if let Some((key, value)) = text.split_once('\n')
+            && let Some(name) = key
+                .strip_prefix("submodule.")
+                .and_then(|rest| rest.strip_suffix(".path"))
+        {
+            names.insert(value.to_string(), name.to_string());
+        }
+    }
+    Ok(names)
+}
+
+/// The Git directory of a checked-out submodule, only when it is a real
+/// directory under `<common>/modules/` that the submodule's `.git` file names.
+/// Anything else is not trusted: no Git runs inside it.
+fn trusted_submodule_git_dir(ctx: &Ctx<'_>, sub: &Path, name: Option<&String>) -> Option<PathBuf> {
+    let name = name?;
+    if !Path::new(name)
+        .components()
+        .all(|part| matches!(part, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    let git_dir = ctx.common.join("modules").join(name);
+    let metadata = std::fs::symlink_metadata(&git_dir).ok()?;
+    if !metadata.is_dir() {
+        return None;
+    }
+    let pointer = sub.join(".git");
+    if !std::fs::symlink_metadata(&pointer).ok()?.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&pointer).ok()?;
+    let target = text.trim().strip_prefix("gitdir:")?.trim();
+    let target = sub.join(target);
+    (target.canonicalize().ok()? == git_dir.canonicalize().ok()?).then_some(git_dir)
+}
+
+/// A submodule whose work lives only in the checkout. Judged from the
+/// superproject (`--git-dir` under `<common>/modules/`, `--work-tree` the
+/// submodule folder); Git never runs with a nested repository's own `.git`.
 fn unsaved_submodules(ctx: &Ctx<'_>, stage_listing: &[u8]) -> Result<Vec<String>, SnapshotError> {
     let mut unsaved = Vec::new();
+    let mut names = None;
     for entry in stage_listing
         .split(|byte| *byte == 0)
         .filter(|e| !e.is_empty())
@@ -405,21 +500,33 @@ fn unsaved_submodules(ctx: &Ctx<'_>, stage_listing: &[u8]) -> Result<Vec<String>
         };
         let relative = path_from_bytes(&entry[tab + 1..]);
         let sub = ctx.folder.join(&relative);
-        if !sub.join(".git").exists() {
+        if std::fs::symlink_metadata(sub.join(".git")).is_err() {
             // Not checked out: nothing of it lives here.
             continue;
         }
+        if names.is_none() {
+            names = Some(submodule_names(ctx)?);
+        }
+        let name = names
+            .as_ref()
+            .and_then(|names| names.get(&relative.display().to_string()));
+        let Some(git_dir) = trusted_submodule_git_dir(ctx, &sub, name) else {
+            unsaved.push(relative.display().to_string());
+            continue;
+        };
+        let (git_dir_arg, work_tree_arg) = (
+            git_dir.to_string_lossy().into_owned(),
+            sub.to_string_lossy().into_owned(),
+        );
         let call = |args: &[&str]| {
-            run_snapshot_git(
-                &SnapshotGitCall {
-                    cwd: &sub,
-                    env: &[],
-                    index: None,
-                    stdin: None,
-                    owned_group: true,
-                },
-                args,
-            )
+            let mut full = vec![
+                "--git-dir",
+                git_dir_arg.as_str(),
+                "--work-tree",
+                work_tree_arg.as_str(),
+            ];
+            full.extend_from_slice(args);
+            ctx.call(&full, None, None, true, &[])
         };
         let status = call(&["status", "--porcelain"])?;
         if !status.status.success() || !status.stdout.is_empty() {
@@ -438,6 +545,17 @@ fn unsaved_submodules(ctx: &Ctx<'_>, stage_listing: &[u8]) -> Result<Vec<String>
         }
     }
     Ok(unsaved)
+}
+
+/// Index entries Git treats as unchanged without looking (`ls-files -v`:
+/// a lowercase tag is assume-unchanged, `S` is skip-worktree).
+fn flagged_index_entries(listing: &[u8]) -> Vec<String> {
+    listing
+        .split(|byte| *byte == 0)
+        .filter(|entry| entry.len() > 2)
+        .filter(|entry| entry[0].is_ascii_lowercase() || entry[0] == b'S')
+        .map(|entry| path_from_bytes(&entry[2..]).display().to_string())
+        .collect()
 }
 
 /// The commits only this checkout names, existing and distinct, without H.
@@ -737,7 +855,17 @@ pub(crate) fn snapshot_checkout_at(
     };
     let listing = listing_index.as_deref();
 
-    // Submodules first: a refusal must cost nothing.
+    // Index flags first: `add -u` skips these entries, so their edits would
+    // be dropped without a word.
+    let flagged =
+        flagged_index_entries(&ctx.bytes(&["ls-files", "-v", "-z"], listing, None, true)?);
+    if !flagged.is_empty() {
+        return Err(SnapshotError::IndexFlags {
+            paths: flagged.into_iter().take(PATHS_NAMED).collect(),
+        });
+    }
+
+    // Submodules next: a refusal must cost nothing.
     let stage = ctx.bytes(&["ls-files", "--stage", "-z"], listing, None, true)?;
     let unsaved = unsaved_submodules(&ctx, &stage)?;
     if !unsaved.is_empty() {
@@ -775,6 +903,24 @@ pub(crate) fn snapshot_checkout_at(
             true,
         )?;
         let pathspecs = crate::git::untracked_hash_pathspecs(&listed)?;
+        // `ls-files --others` names an untracked nested repository as a
+        // directory, and `add -A` would record only a gitlink: its files and
+        // commits would be lost. Looked at by name only, never entered.
+        let nested = pathspecs
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty())
+            .map(path_from_bytes)
+            .filter(|relative| {
+                let folder = ctx.folder.join(relative);
+                std::fs::symlink_metadata(&folder).is_ok_and(|meta| meta.is_dir())
+                    && std::fs::symlink_metadata(folder.join(".git")).is_ok()
+            })
+            .map(|relative| relative.display().to_string())
+            .take(PATHS_NAMED)
+            .collect::<Vec<_>>();
+        if !nested.is_empty() {
+            return Err(SnapshotError::NestedRepository { paths: nested });
+        }
         let mut total = 0_u64;
         let mut sizes: Vec<(u64, String)> = Vec::new();
         for path in pathspecs.split(|byte| *byte == 0).filter(|p| !p.is_empty()) {
@@ -1148,9 +1294,18 @@ impl super::Broker {
 
     /// Snapshot before a removal path acts. A failure is recorded and
     /// otherwise ignored: in this phase a snapshot never blocks a removal.
-    pub(crate) fn snapshot_before_removal(&self, session: &crate::Session, worktree: &Path) {
-        let deadline = Instant::now() + SNAPSHOT_BUDGET;
-        match self.snapshot_checkout(session, worktree, deadline) {
+    pub(crate) fn snapshot_before_removal_within(
+        &self,
+        session: &crate::Session,
+        worktree: &Path,
+        budget: Duration,
+    ) {
+        // Its own budget, apart from the caller's Git deadline: the removal
+        // that follows keeps all of the time it was granted.
+        let result = crate::git::without_git_deadline(|| {
+            self.snapshot_checkout(session, worktree, Instant::now() + budget)
+        });
+        match result {
             Ok(_) => {}
             Err(error) => {
                 crate::phase_telemetry::attach(
@@ -1160,6 +1315,12 @@ impl super::Broker {
             }
         }
     }
+}
+
+/// The budget of a snapshot taken inside a lap that ends at `lap_end`:
+/// half of what is left, at most [`SNAPSHOT_BUDGET`].
+pub(crate) fn lap_budget(lap_end: Instant) -> Duration {
+    (lap_end.saturating_duration_since(Instant::now()) / 2).min(SNAPSHOT_BUDGET)
 }
 
 /// Closed sessions examined by one backfill pass, at most.
