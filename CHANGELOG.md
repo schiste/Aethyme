@@ -4,6 +4,28 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.214] - 2026-12-03
+
+### Fixed
+
+- **The rerere cache pass now runs on repositories with abandoned merges.** In 0.8.213 the pass skipped itself whenever any worktree had a merge, rebase, cherry-pick, revert or sequencer marker. On the busiest repository, about 70 worktrees hold abandoned `MERGE_HEAD` or `rebase-merge` markers dated 2026-10-23 to 2026-11-30, so its first pass recorded `operation_in_progress` and removed none of the 107 entries older than 24 hours.
+  - The pass now keeps only the entries named in any worktree's `MERGE_RR` (kept as `protected_by_merge_rr`).
+  - An unreadable or malformed `MERGE_RR`, or a scan that runs out of its budget, still skips the pass (`merge_rr_unreadable`, `merge_rr_scan_incomplete`).
+  - With rerere enabled, `git rerere gc` runs even while operations are in progress, as `git gc` does.
+  - A worktree's `config.worktree` is read with `--includes`. A failed read counts as enabling rerere (#2166).
+
+### Changed
+
+- Span `rerere_cache_merge_rr_scan` replaces `rerere_cache_in_progress_check`. The attachment gains `protected_by_merge_rr` and `merge_rr_ids` and drops `skipped_in_progress`. All documented in `cross-process-consumers.md` (#2166).
+
+### Build and release
+
+- **No CI change in this release.** This is a same-day follow-up to 0.8.213, which carried the release-preparation fix (#2162). The next release carries the CI improvement.
+- 0.8.213 on this Mac, within its first hour:
+  - Symbol-index files went from 215 to 44 (1.1 GB to 146 MB, none older than 24 hours).
+  - Leaked checkout lane lock files went from 3,554 to 2,555. Each pass removes at most 500.
+  - The environment cache idle prune ran in 9 s and kept the one build in use.
+
 ## [0.8.213] - 2026-12-02
 
 ### Fixed
