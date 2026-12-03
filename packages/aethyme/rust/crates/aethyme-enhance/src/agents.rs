@@ -370,11 +370,27 @@ fn render_push_aware_protocol(repo: &Path) -> String {
         // delivery, so the agent pushes it as it goes rather than at the end.
         let protocol = PUSHING_PROTOCOL.to_string();
         return match pr_size_thresholds(repo) {
-            Some((files, lines)) => format!(
-                "{protocol}\n\nKeep each pull request within {files} changed files and {lines} \
-                 changed lines (`[review] pr_size`); `aethyme broker push --pr` warns above \
-                 that and suggests splitting it."
-            ),
+            Some((files, lines, level)) => {
+                let guidance = match level.as_str() {
+                    "error" => format!(
+                        "Keep each pull request within {files} changed files and {lines} \
+                         changed lines (`[review] pr_size`); `aethyme broker push --pr` \
+                         refuses before publishing if either limit is exceeded or size cannot \
+                         be measured."
+                    ),
+                    "off" => format!(
+                        "`[review] pr_size` is off (limits are {files} changed files and \
+                         {lines} changed lines); Aethyme still classifies oversized changes as \
+                         `large` for review routing."
+                    ),
+                    _ => format!(
+                        "Keep each pull request within {files} changed files and {lines} \
+                         changed lines (`[review] pr_size`); `aethyme broker push --pr` warns \
+                         after it succeeds when either limit is exceeded and suggests splitting."
+                    ),
+                };
+                format!("{protocol}\n\n{guidance}")
+            }
             None => protocol,
         };
     }
@@ -467,8 +483,8 @@ Leases, gates, advisories and recovery: `references/broker.md`. Maintainers can
 let agents push session branches and open draft PRs by setting
 `[delivery] push_session_branches = true` in `.aethyme/config.toml`."#;
 
-/// The advisory pull-request size a repository chose in `[review] pr_size`
-/// (#239), as `(max_files, max_changed_lines)`.
+/// The pull-request size a repository chose in `[review] pr_size` (#239), as
+/// `(max_files, max_changed_lines, level)`.
 ///
 /// Stated in guidance only when written: an unconfigured repository keeps its
 /// generated files unchanged rather than advertising a default it never chose.
@@ -480,12 +496,19 @@ fn repository_config(repo: &Path) -> Option<toml::Value> {
         .map(|document| document.value)
 }
 
-fn pr_size_thresholds(repo: &Path) -> Option<(u64, u64)> {
+fn pr_size_thresholds(repo: &Path) -> Option<(u64, u64, String)> {
     let config = repository_config(repo)?;
     let size = config.get("review")?.get("pr_size")?;
     let files = u64::try_from(size.get("max_files")?.as_integer()?).ok()?;
     let lines = u64::try_from(size.get("max_changed_lines")?.as_integer()?).ok()?;
-    (files > 0 && lines > 0).then_some((files, lines))
+    let level = match size.get("level") {
+        None => "warning",
+        Some(value) => value.as_str()?,
+    };
+    if !matches!(level, "warning" | "error" | "off") {
+        return None;
+    }
+    (files > 0 && lines > 0).then_some((files, lines, level.to_string()))
 }
 
 /// Whether `.aethyme/config.toml` sets `[delivery] push_session_branches =

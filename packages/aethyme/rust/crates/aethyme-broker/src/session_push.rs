@@ -357,8 +357,8 @@ pub struct SessionPushReport {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub default_branch_fetch_skipped_unmoved: bool,
     /// With `--pr`: the change measured against `[review] pr_size` (#239).
-    /// Advisory only -- a push is never refused for its size. Omitted without
-    /// `--pr`, or when the change could not be measured.
+    /// Error mode refuses an oversized change before publishing it. Omitted
+    /// without `--pr`, or when a warning/off-mode change could not be measured.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_size: Option<crate::PrSizeReport>,
     /// With `[review] run_on_push`: what the review run for `pr` did, or why
@@ -1189,6 +1189,19 @@ impl Broker {
         } else {
             None
         };
+        let review_size_policy = if open_pr {
+            Some(
+                crate::ChangeClassificationPolicy::from_toml_str(
+                    policy
+                        .as_deref()
+                        .expect("authorized policy has committed text"),
+                    ".aethyme/config.toml",
+                )
+                .map_err(|error| refused(error.to_string()))?,
+            )
+        } else {
+            None
+        };
         // A stacked session's pull request targets its parent branch, which
         // must already be published; refuse before anything is pushed.
         let stacked_base = if open_pr {
@@ -1208,7 +1221,37 @@ impl Broker {
             && fetch_and_push_share_endpoint(repo, &default.remote);
         let branch_ref = format!("refs/heads/{}", session.branch);
         let (head, tracking) = self.session_push_tips(&session, Some(&default))?;
-        let new_commits = repo.commits_not_on_remotes(&head)?.len();
+        if let Some(size_policy) = &review_size_policy
+            && size_policy.pr_size_level == crate::PrSizeLevel::Error
+        {
+            self.fetch_default_branch(session_id, &default, Some(&target), &main_root)
+                .map_err(|error| {
+                    refused(format!(
+                        "could not refresh the default branch to enforce [review] pr_size in error mode: \
+                         {error}; nothing was pushed"
+                    ))
+                })?;
+            let size = measure_pr_size(
+                &main_root,
+                &default.tracking_ref,
+                &head,
+                size_policy,
+            )
+            .map_err(|error| {
+                refused(format!(
+                    "could not measure [review] pr_size in error mode: {error}; nothing was pushed"
+                ))
+            })?;
+            if size.over_threshold {
+                return Err(refused(format!(
+                    "pull request size exceeds the [review] pr_size error limit after review-policy exclusions \
+                     ({} files, {} changed lines; limit {} files and {} lines); split the change or \
+                     raise the limits in .aethyme/config.toml. Nothing was pushed",
+                    size.files, size.changed_lines, size.max_files, size.max_changed_lines
+                )));
+            }
+        }
+        let new_commits = self.repo_handle().commits_not_on_remotes(&head)?.len();
         let uncommitted = session_worktree
             .is_dir()
             .then(|| GitRepo::discover(session_worktree).ok())
@@ -1590,7 +1633,9 @@ impl Broker {
         }
 
         let pr_size = if open_pr {
-            measure_pr_size(&main_root, &default.tracking_ref, &head)
+            review_size_policy.as_ref().and_then(|policy| {
+                measure_pr_size(&main_root, &default.tracking_ref, &head, policy).ok()
+            })
         } else {
             None
         };
@@ -2124,19 +2169,20 @@ fn parse_complete_pull_request_list(
     Ok(parse_pull_request_list(stdout, branch))
 }
 
-/// Measure a pushed change against `[review] pr_size` (#239).
-///
-/// Best-effort and advisory: an unreadable policy or diff yields `None`, and a
-/// push that already happened is never failed over its size.
-fn measure_pr_size(main_root: &Path, base_ref: &str, head: &str) -> Option<crate::PrSizeReport> {
-    let policy = crate::ChangeClassificationPolicy::load(main_root).ok()?;
+/// Measure a change against the trusted `[review] pr_size` policy (#239).
+fn measure_pr_size(
+    main_root: &Path,
+    base_ref: &str,
+    head: &str,
+    policy: &crate::ChangeClassificationPolicy,
+) -> Result<crate::PrSizeReport, String> {
     let output = crate::git::git_command()
         .current_dir(main_root)
         .args(["diff", "--numstat", "-z", &format!("{base_ref}...{head}")])
         .output()
-        .ok()?;
+        .map_err(|error| format!("could not run git diff: {error}"))?;
     if !output.status.success() {
-        return None;
+        return Err(format!("git diff exited with {}", output.status));
     }
     let files = crate::parse_numstat_z(&String::from_utf8_lossy(&output.stdout));
     let paths: Vec<String> = files.iter().map(|file| file.path.clone()).collect();
@@ -2145,8 +2191,8 @@ fn measure_pr_size(main_root: &Path, base_ref: &str, head: &str) -> Option<crate
         files,
         ..Default::default()
     };
-    let classification = crate::classify_change(&policy, &inputs);
-    Some(crate::pr_size_report(&policy, &classification).with_diff_totals(&inputs.files))
+    let classification = crate::classify_change(policy, &inputs);
+    Ok(crate::pr_size_report(policy, &classification).with_diff_totals(&inputs.files))
 }
 
 #[cfg(test)]

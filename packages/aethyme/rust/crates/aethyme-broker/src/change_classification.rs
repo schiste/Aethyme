@@ -37,12 +37,35 @@ pub struct SizeBounds {
     pub max_changed_lines: u64,
 }
 
-/// `[review] pr_size` (#239): the advisory size above which a pull request is
-/// `large`, and above which `broker push --pr` warns.
+/// How Aethyme reports a pull request that exceeds its configured size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PrSizeLevel {
+    /// Report the size after `broker push --pr` succeeds.
+    #[default]
+    Warning,
+    /// Refuse `broker push --pr` before it publishes an oversized change.
+    Error,
+    /// Suppress the size finding while retaining the `large` classification.
+    Off,
+}
+
+/// `[review] pr_size` (#239): the size above which a pull request is `large`.
+/// Exceeding it warns by default.
 pub const DEFAULT_PR_SIZE: SizeBounds = SizeBounds {
-    max_files: 30,
-    max_changed_lines: 800,
+    max_files: 14,
+    max_changed_lines: 999,
 };
+
+/// The configurable `[review] pr_size` table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrSizeConfig {
+    max_files: u64,
+    max_changed_lines: u64,
+    #[serde(default)]
+    level: PrSizeLevel,
+}
 
 /// The largest change still called `trivial`.
 pub const DEFAULT_TRIVIAL: SizeBounds = SizeBounds {
@@ -144,14 +167,16 @@ pub struct ChangeClassificationPolicy {
     pub contract_doc_configured: bool,
     /// Filled from `[review] pr_size`, not from this table: the boundary above
     /// which a change is `large`. One definition, shared with the
-    /// `broker push --pr` warning.
+    /// `broker push --pr` size finding.
     #[serde(skip, default = "default_pr_size")]
     pub pr_size: SizeBounds,
     /// Whether `[review] pr_size` was written, as opposed to defaulted.
-    /// Generated guidance and the push warning only state thresholds a
-    /// repository chose.
+    /// Generated guidance only states thresholds a repository chose.
     #[serde(skip)]
     pub pr_size_configured: bool,
+    /// Severity from `[review] pr_size.level`.
+    #[serde(skip, default = "default_pr_size_level")]
+    pub pr_size_level: PrSizeLevel,
 }
 
 fn default_schema_version() -> u32 {
@@ -172,6 +197,9 @@ fn default_contract_doc() -> String {
 fn default_pr_size() -> SizeBounds {
     DEFAULT_PR_SIZE
 }
+fn default_pr_size_level() -> PrSizeLevel {
+    PrSizeLevel::Warning
+}
 
 impl Default for ChangeClassificationPolicy {
     fn default() -> Self {
@@ -186,6 +214,7 @@ impl Default for ChangeClassificationPolicy {
             contract_doc_configured: false,
             pr_size: DEFAULT_PR_SIZE,
             pr_size_configured: false,
+            pr_size_level: PrSizeLevel::Warning,
         }
     }
 }
@@ -262,7 +291,7 @@ impl ChangeClassificationPolicy {
             .and_then(|table| table.get("contract_doc"))
             .is_some();
         if let Some(pr_size) = review.and_then(|review| review.get("pr_size")) {
-            policy.pr_size =
+            let pr_size: PrSizeConfig =
                 pr_size
                     .clone()
                     .try_into()
@@ -270,6 +299,11 @@ impl ChangeClassificationPolicy {
                         path: display.to_string(),
                         source,
                     })?;
+            policy.pr_size = SizeBounds {
+                max_files: pr_size.max_files,
+                max_changed_lines: pr_size.max_changed_lines,
+            };
+            policy.pr_size_level = pr_size.level;
             policy.pr_size_configured = true;
         }
         policy.validate(display)?;
@@ -751,7 +785,7 @@ pub fn summary_line(classification: &ChangeClassification) -> String {
     line
 }
 
-/// The `broker push --pr` view of `[review] pr_size` (#239). Advisory only.
+/// The `broker push --pr` view of `[review] pr_size` (#239).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrSizeReport {
     pub max_files: u64,
@@ -759,6 +793,8 @@ pub struct PrSizeReport {
     pub files: u64,
     pub changed_lines: u64,
     pub over_threshold: bool,
+    /// Effective reporting/enforcement mode: `warning`, `error` or `off`.
+    pub level: PrSizeLevel,
     /// Whether the repository wrote `[review] pr_size` or the default applied.
     pub configured: bool,
     /// `files` and `changed_lines` apply review-policy exclusions.
@@ -808,6 +844,7 @@ pub fn pr_size_report(
         files: classification.size.files_changed,
         changed_lines: classification.size.churn,
         over_threshold: classification.tier == SizeTier::Large,
+        level: policy.pr_size_level,
         configured: policy.pr_size_configured,
         excluded: classification.size.excluded.clone(),
         diff_totals: None,
@@ -1190,7 +1227,7 @@ mod tests {
     fn exceeding_pr_size_is_large_and_low_risk() {
         let c = classify(
             &ChangeClassificationPolicy::default(),
-            &inputs(vec![file("src/a.rs", 900, 0)]),
+            &inputs(vec![file("src/a.rs", 1000, 0)]),
         );
         assert_eq!(c.tier, SizeTier::Large);
         assert_eq!(c.computed_risk, "low");
