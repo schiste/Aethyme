@@ -120,9 +120,13 @@ pub(crate) fn restore_command(path: &Path) -> String {
 pub(crate) enum SavedIn {
     /// Its uncommitted work in a verified recovery archive that `start
     /// --reuse` restores.
+    #[cfg_attr(not(test), allow(dead_code))]
+    // Phase 5 of the checkout lifecycle redesign deletes this.
     Recovery(PathBuf),
     /// An abandoned operation's state, index and changed files in an
     /// operation archive, which restore does not read: manual steps.
+    #[cfg_attr(not(test), allow(dead_code))]
+    // Phase 5 of the checkout lifecycle redesign deletes this.
     Operation(PathBuf),
 }
 

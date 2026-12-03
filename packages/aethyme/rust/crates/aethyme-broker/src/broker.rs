@@ -3963,6 +3963,7 @@ mod park;
 pub(crate) use park::{command_restores_parked_checkout, parked_checkout_in};
 mod remote_heads;
 mod retire;
+mod retire_deadline;
 mod retire_operation;
 mod scratch;
 mod snapshot;

@@ -1,0 +1,688 @@
+//! The retirement deadline against real Git checkouts.
+
+use super::*;
+use crate::broker::retire::CheckoutRetirementReport;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+fn git(root: &Path, args: &[&str]) -> String {
+    let mut command = Command::new("git");
+    let git_keys = std::env::vars_os()
+        .map(|(key, _)| key)
+        .filter(|key| key.to_string_lossy().starts_with("GIT_"))
+        .collect::<Vec<_>>();
+    for key in git_keys {
+        command.env_remove(key);
+    }
+    let output = command.args(args).current_dir(root).output().unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn git_ok(root: &Path, args: &[&str]) -> bool {
+    let mut command = Command::new("git");
+    let git_keys = std::env::vars_os()
+        .map(|(key, _)| key)
+        .filter(|key| key.to_string_lossy().starts_with("GIT_"))
+        .collect::<Vec<_>>();
+    for key in git_keys {
+        command.env_remove(key);
+    }
+    command
+        .args(args)
+        .current_dir(root)
+        .output()
+        .unwrap()
+        .status
+        .success()
+}
+
+/// A repository with a local `origin`, no closed-checkout grace, and no
+/// process using any checkout.
+fn fixture() -> (
+    tempfile::TempDir,
+    crate::test_storage::TestStorage,
+    crate::Broker,
+) {
+    let owner = tempfile::tempdir().unwrap();
+    let root = owner.path().join("repository");
+    std::fs::create_dir_all(&root).unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    git(&root, &["config", "user.name", "Deadline test"]);
+    git(&root, &["config", "user.email", "deadline@example.invalid"]);
+    std::fs::write(
+        root.join(".gitignore"),
+        "/.aethyme/\nsecrets.local\nbuild/\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("base.txt"), "base\n").unwrap();
+    git(&root, &["add", ".gitignore", "base.txt"]);
+    git(&root, &["commit", "-qm", "fixture"]);
+    aethyme_testkit::ensure_origin(&root);
+    git(&root, &["remote", "set-head", "origin", "main"]);
+    std::fs::create_dir_all(root.join(".aethyme")).unwrap();
+    std::fs::write(
+        root.join(".aethyme/broker.toml"),
+        "[retention]\nsession_abandoned_after_hours = 72\nclosed_worktree_grace_hours = 0\n",
+    )
+    .unwrap();
+    let storage = crate::test_storage::TestStorage::new();
+    let broker = storage.open(&root).unwrap();
+    crate::session_holder::set_process_use_snapshot_for_tests(Some(
+        crate::reclaim::OpenFileSnapshot::Complete(Vec::new()),
+    ));
+    (owner, storage, broker)
+}
+
+fn closed(
+    broker: &mut crate::Broker,
+    label: &str,
+    setup: impl FnOnce(&Path),
+) -> (crate::Session, PathBuf) {
+    let session = broker.start_worktree(label, None).unwrap();
+    let worktree = PathBuf::from(&session.worktree_path);
+    setup(&worktree);
+    broker
+        .close_abandoning_unpushed(session.id, "deadline fixture")
+        .unwrap();
+    (session, worktree)
+}
+
+fn run(broker: &mut crate::Broker) -> CheckoutRetirementReport {
+    broker
+        .run_checkout_retirement(Instant::now() + Duration::from_secs(600))
+        .unwrap()
+}
+
+/// The closed session was closed `days` ago.
+fn closed_days_ago(broker: &crate::Broker, session_id: i64, days: i64) {
+    let at = crate::clock::epoch_ms() - days * 24 * 3_600_000;
+    broker
+        .store_ref()
+        .connection()
+        .execute(
+            "UPDATE sessions SET closed_at = ?1 WHERE id = ?2",
+            rusqlite::params![at, session_id],
+        )
+        .unwrap();
+}
+
+fn enforce(broker: &crate::Broker, on: bool) {
+    broker
+        .store_ref()
+        .meta_set(FORCE_ENABLED_KEY, if on { "true" } else { "false" })
+        .unwrap();
+}
+
+fn gone(worktree: &Path) -> bool {
+    !worktree.exists() || super::super::tombstone::is_checkout_tombstone(worktree)
+}
+
+fn is_cleaned(broker: &crate::Broker, session_id: i64) -> bool {
+    broker
+        .store_ref()
+        .session(session_id)
+        .unwrap()
+        .cleanup_state
+        == crate::SessionCleanupState::Cleaned
+}
+
+fn hold_lease(broker: &mut crate::Broker, session_id: i64) {
+    broker
+        .store()
+        .claim_lease(session_id, "src/held.rs", None)
+        .unwrap();
+}
+
+fn snapshot_head(root: &Path, session_id: i64) -> String {
+    git(
+        root,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("refs/aethyme/snapshots/{session_id}"),
+        ],
+    )
+    .trim()
+    .to_string()
+}
+
+fn kept(report: &CheckoutRetirementReport, code: &str) -> usize {
+    report.kept.get(code).copied().unwrap_or(0)
+}
+
+#[test]
+fn every_keep_code_is_in_the_class_the_table_gives_it() {
+    use CodeClass::*;
+    let table: &[(&[&str], CodeClass)] = &[
+        (
+            &[
+                "process_using_checkout",
+                "process_use_unknown",
+                "artifact_use_contended",
+                "worktree_locked",
+                "snapshot_nested_repository",
+                "snapshot_index_flags",
+                "snapshot_submodule_unsaved",
+                "snapshot_too_large",
+                "snapshot_deadline",
+                "snapshot_failed",
+            ],
+            HardStop,
+        ),
+        (
+            &[
+                "not_closed",
+                "adopted",
+                "not_owned",
+                "ownership_unknown",
+                "open_session",
+                "leftover_superseded",
+                "checkout_missing",
+            ],
+            Scope,
+        ),
+        (
+            &[
+                "operation_in_progress",
+                "operation_unresolved",
+                "operations_unknown",
+                "operation_state_unknown",
+                "lease_held",
+                "lease_unknown",
+                "gate_running",
+                "gates_unknown",
+                "holder_alive",
+                "holder_unknown",
+                "open_session_unknown",
+                "lifecycle_busy",
+                "changed_session",
+                "changed_head",
+                "trash_refused",
+                "environments_unavailable",
+                "deadline",
+                "out_of_time",
+                "cut_short",
+                "volume_turn_error",
+                "volume_turn_unavailable",
+                "deferred_to_lane",
+            ],
+            Transient,
+        ),
+        (
+            &[
+                "plan_refused",
+                "plan_context_unavailable",
+                "inspection_failed",
+                "inspection_deferred",
+                "archive_too_large",
+                "archive_failed",
+                "archive_environment_denied",
+                "archive_cleanup_failed",
+                "archive_deferred",
+                "changed_after_archive",
+                "operation_archive_failed",
+                "orphan_cleanup_refused",
+                "changed_ignored",
+                "changed_uncommitted",
+                "changed_unclean_other",
+                "changed_unclean_unknown",
+                "changed_stash",
+                "changed_operation",
+                "changed_policy_unavailable",
+            ],
+            Obsolete,
+        ),
+    ];
+    for (codes, class) in table {
+        for code in *codes {
+            assert_eq!(classify(code), *class, "{code}");
+        }
+    }
+}
+
+#[test]
+fn the_deadline_anchors_on_the_close_or_for_a_leftover_on_the_cleanup() {
+    let (_owner, _storage, mut broker) = fixture();
+    let (session, _) = closed(&mut broker, "anchor", |_| {});
+    let now = crate::clock::epoch_ms();
+    let mut row = broker.store_ref().session(session.id).unwrap();
+    row.closed_at = Some(now - 10 * 24 * 3_600_000);
+    row.cleanup_state = crate::SessionCleanupState::Closed;
+    assert!(Deadline::of(&row, now).past);
+    row.closed_at = Some(now - 2 * 24 * 3_600_000);
+    assert!(!Deadline::of(&row, now).past);
+    // A leftover folder counts from the cleanup, not from the old close.
+    row.closed_at = Some(now - 10 * 24 * 3_600_000);
+    row.cleanup_state = crate::SessionCleanupState::Cleaned;
+    row.cleanup_completed_at = Some(now - 3_600_000);
+    assert!(!Deadline::of(&row, now).past);
+    row.cleanup_completed_at = Some(now - 4 * 24 * 3_600_000);
+    assert!(Deadline::of(&row, now).past);
+    row.closed_at = None;
+    row.cleanup_completed_at = None;
+    assert!(!Deadline::of(&row, now).past, "no anchor, no deadline");
+}
+
+#[test]
+fn a_transient_keep_overrides_only_past_the_deadline() {
+    let mut inside = Deadline {
+        age_ms: 0,
+        past: false,
+        overridden: Vec::new(),
+        release_leases: false,
+    };
+    assert_eq!(
+        inside.transient("lease_held"),
+        Some(RetireOutcome::Kept("lease_held"))
+    );
+    assert!(inside.overridden.is_empty());
+    let mut past = Deadline {
+        age_ms: FORCE_AFTER_MS,
+        past: true,
+        overridden: Vec::new(),
+        release_leases: false,
+    };
+    assert_eq!(past.transient("lease_held"), None);
+    assert_eq!(past.transient("lease_held"), None);
+    assert_eq!(past.overridden, vec!["lease_held"]);
+}
+
+/// Dirty, untracked, unpushed and ignored work: no archive, retired at
+/// once, and every byte of it comes back from the snapshot ref.
+#[test]
+fn a_dirty_checkout_is_snapshotted_retired_and_restorable() {
+    let (_owner, _storage, mut broker) = fixture();
+    let root = broker.main_root().to_path_buf();
+    let (session, worktree) = closed(&mut broker, "dirty", |worktree| {
+        std::fs::write(worktree.join("committed.txt"), "unpushed commit\n").unwrap();
+        git(worktree, &["add", "committed.txt"]);
+        git(worktree, &["commit", "-qm", "unpushed"]);
+        std::fs::write(worktree.join("base.txt"), "edited, not committed\n").unwrap();
+        std::fs::write(worktree.join("notes.txt"), "untracked\n").unwrap();
+        std::fs::write(worktree.join("secrets.local"), "ignored, disposable\n").unwrap();
+        std::fs::create_dir_all(worktree.join("build")).unwrap();
+        std::fs::write(worktree.join("build/out.bin"), vec![7_u8; 4096]).unwrap();
+        git(worktree, &["stash", "list"]);
+    });
+
+    let report = run(&mut broker);
+
+    assert_eq!(report.retired_clean, 1, "{report:#?}");
+    assert!(gone(&worktree), "{report:#?}");
+    assert!(is_cleaned(&broker, session.id));
+    assert_eq!(kept(&report, "plan_refused"), 0);
+    let envelope = snapshot_head(&root, session.id);
+    assert!(!envelope.is_empty());
+    let unpushed = git(
+        &root,
+        &["rev-parse", &format!("{}^{{commit}}", session.branch)],
+    )
+    .trim()
+    .to_string();
+
+    let fresh = root.parent().unwrap().join("fresh-checkout");
+    git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            &fresh.to_string_lossy(),
+            &unpushed,
+        ],
+    );
+    super::super::snapshot::restore_from_snapshot(
+        &fresh,
+        session.id,
+        Instant::now() + Duration::from_secs(60),
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(fresh.join("base.txt")).unwrap(),
+        "edited, not committed\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fresh.join("notes.txt")).unwrap(),
+        "untracked\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fresh.join("committed.txt")).unwrap(),
+        "unpushed commit\n"
+    );
+    assert!(
+        !fresh.join("secrets.local").exists() && !fresh.join("build").exists(),
+        "ignored content is disposable and never snapshotted"
+    );
+}
+
+/// What the old proofs refused (a stash, an operation, ignored files) no
+/// longer blocks a retirement.
+#[test]
+fn obsolete_proofs_never_block() {
+    let (_owner, _storage, mut broker) = fixture();
+    let (session, worktree) = closed(&mut broker, "obsolete", |worktree| {
+        std::fs::write(worktree.join("base.txt"), "stashed work\n").unwrap();
+        git(worktree, &["stash", "push", "-q"]);
+        std::fs::write(worktree.join("secrets.local"), "ignored\n").unwrap();
+        std::fs::write(worktree.join("new.txt"), "untracked\n").unwrap();
+    });
+
+    let report = run(&mut broker);
+
+    assert_eq!(report.retired_clean, 1, "{report:#?}");
+    assert!(gone(&worktree));
+    assert!(is_cleaned(&broker, session.id));
+    for code in ["changed_stash", "changed_ignored", "changed_uncommitted"] {
+        assert_eq!(kept(&report, code), 0, "{code}: {report:#?}");
+    }
+}
+
+#[test]
+fn a_transient_keep_holds_for_three_days_then_is_overridden() {
+    let (_owner, _storage, mut broker) = fixture();
+    let root = broker.main_root().to_path_buf();
+    let (session, worktree) = closed(&mut broker, "leased", |worktree| {
+        std::fs::write(worktree.join("work.txt"), "unsaved\n").unwrap();
+    });
+    hold_lease(&mut broker, session.id);
+    enforce(&broker, true);
+    closed_days_ago(&broker, session.id, 2);
+
+    let inside = run(&mut broker);
+    assert_eq!(kept(&inside, "lease_held"), 1, "{inside:#?}");
+    assert!(worktree.exists());
+    assert!(broker.checkout_retirement_forced_for_test().is_empty());
+
+    closed_days_ago(&broker, session.id, 4);
+    // The remembered keep backs off for an hour; a changed checkout or the
+    // lifted condition judges again, so forget it as time passing would.
+    broker.forget_keep(session.id);
+    let past = run(&mut broker);
+    assert_eq!(past.retired_forced, 1, "{past:#?}");
+    assert!(gone(&worktree));
+    assert!(is_cleaned(&broker, session.id));
+    let forced = broker.checkout_retirement_forced_for_test();
+    assert_eq!(forced[&session.id].codes, vec!["lease_held".to_string()]);
+    assert!(forced[&session.id].age_ms >= FORCE_AFTER_MS);
+    assert!(
+        broker
+            .store_ref()
+            .unreleased_unexpired_leases_for_sessions_at(&[session.id], crate::clock::epoch_ms())
+            .unwrap()
+            .is_empty(),
+        "the closed session's leases were released at the deadline"
+    );
+    git(
+        &root,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("refs/aethyme/snapshots/{}", session.id),
+        ],
+    );
+}
+
+#[test]
+fn report_only_mode_removes_nothing_but_records_what_it_would_do() {
+    let (_owner, _storage, mut broker) = fixture();
+    let (session, worktree) = closed(&mut broker, "report", |_| {});
+    hold_lease(&mut broker, session.id);
+    closed_days_ago(&broker, session.id, 5);
+    assert!(!FORCE_ENABLED_DEFAULT, "the shipped default is report-only");
+    assert!(!broker.retirement_force_enabled());
+
+    let report = run(&mut broker);
+
+    assert_eq!(kept(&report, "would_force"), 1, "{report:#?}");
+    assert_eq!(report.retired_forced, 0);
+    assert!(worktree.exists(), "nothing was removed");
+    let would = broker.checkout_retirement_would_force_report();
+    assert_eq!(would.len(), 1, "{would:?}");
+    assert_eq!(would[0].session_id, session.id);
+    assert_eq!(would[0].overridden_codes, vec!["lease_held".to_string()]);
+    assert!(would[0].age_ms >= FORCE_AFTER_MS);
+    assert!(broker.checkout_retirement_forced_for_test().is_empty());
+
+    // Switching enforcement on retires it and clears the would-force entry.
+    enforce(&broker, true);
+    broker.forget_keep(session.id);
+    let enforced = run(&mut broker);
+    assert_eq!(enforced.retired_forced, 1, "{enforced:#?}");
+    assert!(broker.checkout_retirement_would_force_report().is_empty());
+}
+
+#[test]
+fn a_stopped_operation_is_kept_inside_the_window_and_removed_past_it() {
+    let (_owner, _storage, mut broker) = fixture();
+    let root = broker.main_root().to_path_buf();
+    let (session, worktree) = closed(&mut broker, "mid merge", |worktree| {
+        std::fs::write(worktree.join("base.txt"), "session side\n").unwrap();
+        git(worktree, &["commit", "-qam", "session side"]);
+        std::fs::write(root.join("base.txt"), "main side\n").unwrap();
+        git(&root, &["commit", "-qam", "main side"]);
+        assert!(!git_ok(worktree, &["merge", "main"]), "the merge conflicts");
+    });
+    enforce(&broker, true);
+    closed_days_ago(&broker, session.id, 1);
+
+    let inside = run(&mut broker);
+    assert_eq!(kept(&inside, "operation_in_progress"), 1, "{inside:#?}");
+    assert!(worktree.exists());
+
+    closed_days_ago(&broker, session.id, 4);
+    broker.forget_keep(session.id);
+    let past = run(&mut broker);
+    assert_eq!(past.retired_forced, 1, "{past:#?}");
+    assert!(gone(&worktree));
+    let forced = broker.checkout_retirement_forced_for_test();
+    assert_eq!(
+        forced[&session.id].codes,
+        vec!["operation_in_progress".to_string()]
+    );
+    // The operation state is in the envelope.
+    let state = git(
+        &root,
+        &[
+            "ls-tree",
+            "-r",
+            "--name-only",
+            &format!("refs/aethyme/snapshots/{}", session.id),
+        ],
+    );
+    assert!(state.contains("git-state/MERGE_HEAD"), "{state}");
+}
+
+#[test]
+fn a_live_process_blocks_even_past_the_deadline() {
+    let (_owner, _storage, mut broker) = fixture();
+    let (session, worktree) = closed(&mut broker, "in use", |_| {});
+    enforce(&broker, true);
+    closed_days_ago(&broker, session.id, 30);
+    crate::session_holder::set_process_use_snapshot_for_tests(Some(
+        crate::reclaim::OpenFileSnapshot::Complete(vec![crate::reclaim::OpenFileUse {
+            pid: std::process::id(),
+            command: "Finder".into(),
+            descriptor: "cwd".into(),
+            file_type: Some("DIR".into()),
+            path: std::fs::canonicalize(&worktree).unwrap(),
+        }]),
+    ));
+
+    let report = run(&mut broker);
+
+    assert_eq!(kept(&report, "process_using_checkout"), 1, "{report:#?}");
+    assert_eq!(report.retired_forced + report.retired_clean, 0);
+    assert!(worktree.exists());
+    assert!(broker.checkout_retirement_forced_for_test().is_empty());
+}
+
+#[test]
+fn an_unknown_process_use_blocks_even_past_the_deadline() {
+    let (_owner, _storage, mut broker) = fixture();
+    let (session, worktree) = closed(&mut broker, "unknown use", |_| {});
+    enforce(&broker, true);
+    closed_days_ago(&broker, session.id, 30);
+    crate::session_holder::set_process_use_snapshot_for_tests(Some(
+        crate::reclaim::OpenFileSnapshot::Incomplete {
+            reason: "lsof could not run".into(),
+            observed: Vec::new(),
+        },
+    ));
+
+    let report = run(&mut broker);
+
+    assert_eq!(kept(&report, "process_use_unknown"), 1, "{report:#?}");
+    assert!(worktree.exists());
+}
+
+#[test]
+fn a_snapshot_failure_blocks_even_past_the_deadline() {
+    let (_owner, _storage, mut broker) = fixture();
+    let (session, worktree) = closed(&mut broker, "nested", |worktree| {
+        let nested = worktree.join("vendor-clone");
+        std::fs::create_dir_all(&nested).unwrap();
+        git(&nested, &["init", "-q"]);
+        std::fs::write(nested.join("file.txt"), "its own history\n").unwrap();
+    });
+    enforce(&broker, true);
+    closed_days_ago(&broker, session.id, 30);
+
+    let report = run(&mut broker);
+
+    assert_eq!(
+        kept(&report, "snapshot_nested_repository"),
+        1,
+        "{report:#?}"
+    );
+    assert!(worktree.exists());
+    assert!(broker.checkout_retirement_forced_for_test().is_empty());
+}
+
+#[test]
+fn a_live_artifact_producer_blocks_even_past_the_deadline() {
+    let (_owner, _storage, mut broker) = fixture();
+    let root = broker.main_root().to_path_buf();
+    let (session, worktree) = closed(&mut broker, "producer", |_| {});
+    enforce(&broker, true);
+    closed_days_ago(&broker, session.id, 30);
+    let _producer = match crate::file_lock::artifact_use::begin_artifact_use(
+        &root,
+        &worktree,
+        session.id,
+        "deadline-test",
+    )
+    .unwrap()
+    {
+        crate::file_lock::artifact_use::ArtifactUseAdmission::Admitted(producer) => producer,
+        crate::file_lock::artifact_use::ArtifactUseAdmission::ProtocolUnavailable => return,
+    };
+
+    let report = run(&mut broker);
+
+    assert_eq!(kept(&report, "artifact_use_contended"), 1, "{report:#?}");
+    assert!(worktree.exists());
+}
+
+#[test]
+fn a_worktree_lock_placed_by_someone_else_blocks_even_past_the_deadline() {
+    let (_owner, _storage, mut broker) = fixture();
+    let root = broker.main_root().to_path_buf();
+    let (session, worktree) = closed(&mut broker, "locked", |_| {});
+    git(
+        &root,
+        &[
+            "worktree",
+            "lock",
+            "--reason",
+            "somebody else",
+            &worktree.to_string_lossy(),
+        ],
+    );
+    enforce(&broker, true);
+    closed_days_ago(&broker, session.id, 30);
+
+    let report = run(&mut broker);
+
+    assert_eq!(kept(&report, "worktree_locked"), 1, "{report:#?}");
+    assert!(worktree.exists());
+}
+
+/// A change between the snapshot and the claim refuses the removal; the
+/// next pass snapshots the new state and retires it.
+#[test]
+fn a_tree_changed_after_the_snapshot_refuses_under_the_claim() {
+    let (_owner, _storage, mut broker) = fixture();
+    let (_session, worktree) = closed(&mut broker, "late edit", |_| {});
+    let late = worktree.clone();
+    super::super::retire::BEFORE_RETIRE_CLAIM.with(|cell| {
+        *cell.borrow_mut() = Some(Box::new(move || {
+            std::fs::write(late.join("late.txt"), "written after the snapshot\n").unwrap();
+        }));
+    });
+
+    let report = run(&mut broker);
+    super::super::retire::BEFORE_RETIRE_CLAIM.with(|cell| *cell.borrow_mut() = None);
+
+    assert_eq!(kept(&report, "changed_tree"), 1, "{report:#?}");
+    assert!(worktree.exists());
+    assert!(late_file_survives(&worktree));
+}
+
+fn late_file_survives(worktree: &Path) -> bool {
+    worktree.join("late.txt").is_file()
+}
+
+#[test]
+fn the_pacer_caps_forced_removals_per_run() {
+    let (_owner, _storage, mut broker) = fixture();
+    let (session, worktree) = closed(&mut broker, "paced", |_| {});
+    hold_lease(&mut broker, session.id);
+    enforce(&broker, true);
+    closed_days_ago(&broker, session.id, 9);
+    let mut run = broker
+        .begin_checkout_retirement_run(Instant::now() + Duration::from_secs(600))
+        .unwrap()
+        .unwrap();
+    run.forced = FORCED_PER_RUN;
+
+    let outcome = broker.retire_closed_checkout(session.id, &mut run).unwrap();
+
+    assert_eq!(FORCED_PER_RUN, 20);
+    assert_eq!(outcome, RetireOutcome::Kept("force_paced"));
+    assert!(worktree.exists());
+    run.forced = FORCED_PER_RUN - 1;
+    hold_lease(&mut broker, session.id);
+    let outcome = broker.retire_closed_checkout(session.id, &mut run).unwrap();
+    assert_eq!(outcome, RetireOutcome::RetiredForced);
+    assert_eq!(run.forced, FORCED_PER_RUN);
+}
+
+#[test]
+fn a_refused_trash_move_is_told_apart_by_its_reason() {
+    assert_eq!(
+        trash_refusal_code("a process uses the checkout: Finder"),
+        "process_using_checkout"
+    );
+    assert_eq!(
+        trash_refusal_code("process use of the checkout is unknown"),
+        "process_using_checkout"
+    );
+    assert_eq!(
+        trash_refusal_code("the worktree is locked (x); its lock is somebody else's protection"),
+        "worktree_locked"
+    );
+    assert_eq!(
+        trash_refusal_code("environments bound to the checkout could not be destroyed: no store"),
+        "environments_unavailable"
+    );
+    assert_eq!(
+        trash_refusal_code("cannot move the checkout into the trash: Operation not permitted"),
+        "trash_refused"
+    );
+}

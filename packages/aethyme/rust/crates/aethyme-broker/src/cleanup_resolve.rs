@@ -135,6 +135,7 @@ impl CleanupResolveRetirementContext {
     /// retirement run moves it to each lap's own deadline, so a context
     /// captured in one lap does not hold the next lap's plans to a deadline
     /// already past.
+    #[cfg_attr(not(test), allow(dead_code))] // Phase 5 of the checkout lifecycle redesign deletes this.
     pub(crate) fn set_deadline(&mut self, deadline: Instant) {
         self.deadline = Some(deadline);
         self.ancestry_memo.deadline = Some(deadline);
@@ -1054,6 +1055,7 @@ fn ignored_inventory(
 /// (ignored directories nothing catalogues as regenerable expanded file by
 /// file); catalogued regenerable output is left out. Refuses what an archive
 /// cannot preserve.
+#[cfg_attr(not(test), allow(dead_code))] // Phase 5 of the checkout lifecycle redesign deletes this.
 pub(crate) fn preserved_ignored_files(
     checkout: &GitRepo,
     worktree: &Path,
@@ -5227,9 +5229,11 @@ pub(crate) fn cleanup_listing_allowance() -> std::time::Duration {
 
 /// Sets this thread's cleanup listing allowance until dropped (restoring
 /// the previous one).
+#[cfg_attr(not(test), allow(dead_code))] // Phase 5 of the checkout lifecycle redesign deletes this.
 pub(crate) struct InspectionAllowanceScope(Option<std::time::Duration>);
 
 impl InspectionAllowanceScope {
+    #[cfg_attr(not(test), allow(dead_code))] // Phase 5 of the checkout lifecycle redesign deletes this.
     pub(crate) fn enter(allowance: std::time::Duration) -> Self {
         Self(INSPECTION_ALLOWANCE.with(|cell| cell.replace(Some(allowance))))
     }
@@ -5446,6 +5450,7 @@ fn note_archive_destination_error(error: &std::io::Error) {
 /// archive destination was refused with a permission error (`EPERM`,
 /// `EACCES`); clears it. A permission error reading the checkout's own
 /// files never sets it.
+#[cfg_attr(not(test), allow(dead_code))] // Phase 5 of the checkout lifecycle redesign deletes this.
 pub(crate) fn take_archive_destination_denied() -> bool {
     ARCHIVE_DESTINATION_DENIED.with(|denied| denied.replace(false))
 }

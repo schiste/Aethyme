@@ -719,7 +719,7 @@ fn pin_parents(ctx: &Ctx<'_>, pins: &[String]) -> Result<Vec<String>, SnapshotEr
 /// The `working_tree_hash` of `folder`. A checkout whose HEAD tree is empty
 /// (the base of an unborn snapshot) cannot take `add -u -- .`, so the same
 /// tree is built without it: with nothing tracked there is nothing to update.
-fn working_tree_hash_of(folder: &Path) -> Result<String, SnapshotError> {
+pub(super) fn working_tree_hash_of(folder: &Path) -> Result<String, SnapshotError> {
     let ctx = Ctx::new(folder, None)?;
     let head_tree = ctx.probe(&["rev-parse", "--verify", "--quiet", "HEAD^{tree}"])?;
     if head_tree.is_some() && head_tree != Some(ctx.empty_tree()?) {
@@ -1301,27 +1301,35 @@ impl super::Broker {
     }
 
     /// Snapshot before a removal path acts. A failure is recorded and
-    /// otherwise ignored: in this phase a snapshot never blocks a removal.
+    /// otherwise ignored: the paths that call this keep their own proofs.
+    /// The retirement decision uses [`Self::snapshot_for_retirement_within`],
+    /// where a failure is a hard stop.
     pub(crate) fn snapshot_before_removal_within(
         &self,
         session: &crate::Session,
         worktree: &Path,
         budget: Duration,
     ) {
-        // Its own budget, apart from the caller's Git deadline: the removal
-        // that follows keeps all of the time it was granted.
-        let result = crate::git::without_git_deadline(|| {
-            self.snapshot_checkout(session, worktree, Instant::now() + budget)
-        });
-        match result {
-            Ok(_) => {}
-            Err(error) => {
-                crate::phase_telemetry::attach(
-                    "checkout_snapshot_last_failure",
-                    serde_json::json!(error.cause()),
-                );
-            }
+        if let Err(error) = self.snapshot_for_retirement_within(session, worktree, budget) {
+            crate::phase_telemetry::attach(
+                "checkout_snapshot_last_failure",
+                serde_json::json!(error.cause()),
+            );
         }
+    }
+
+    /// [`Self::snapshot_checkout`] under its own budget, apart from the
+    /// caller's Git deadline: the removal that follows keeps all of the time
+    /// it was granted. The failure is returned.
+    pub(crate) fn snapshot_for_retirement_within(
+        &self,
+        session: &crate::Session,
+        worktree: &Path,
+        budget: Duration,
+    ) -> Result<Snapshot, SnapshotError> {
+        crate::git::without_git_deadline(|| {
+            self.snapshot_checkout(session, worktree, Instant::now() + budget)
+        })
     }
 }
 
