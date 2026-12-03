@@ -2284,9 +2284,18 @@ fn colocated_train_runs_git_pre_push_before_native_bookmark_transfer() {
         "new base\n",
         "default branch advanced",
     );
-    fixture.git_env(&["push", "-q", "origin", "main"]);
+    // Advance the server without using the configured remote alias so this
+    // push cannot refresh the local tracking ref that sync is meant to fetch.
+    git(
+        &fixture.repo,
+        &["push", "-q", fixture.remote.to_str().unwrap(), "main"],
+    );
+    let pushed_base = git_output(&fixture.remote, &["rev-parse", "refs/heads/main"]);
+    assert_ne!(fixture.tracking_main(), pushed_base);
     for id in &sessions {
-        successful(&["sync", "--session", &id.to_string(), "--json"]);
+        let sync = successful(&["sync", "--session", &id.to_string(), "--json"]);
+        assert_eq!(sync["default_commit"], pushed_base, "{sync}");
+        assert_eq!(sync["fetched"], true, "{sync}");
         let report = successful(&["submit", "--session", &id.to_string(), "--json"]);
         assert_eq!(report["entry"]["status"], "verified");
     }
@@ -2353,10 +2362,15 @@ fn colocated_train_runs_git_pre_push_before_native_bookmark_transfer() {
                 serde_json::from_str::<serde_json::Value>(details).unwrap()["transport"] == "jj"
             })
     }));
-    assert!(operations.iter().any(|operation| {
-        operation.scope == "ref:refs/remotes/origin/main"
-            && operation.details_json.as_deref().is_some_and(|details| {
-                serde_json::from_str::<serde_json::Value>(details).unwrap()["transport"] == "jj"
-            })
-    }));
+    assert!(
+        operations.iter().any(|operation| {
+            operation.command_json.contains("\"fetch\"")
+                && operation.command_json.contains("refs/remotes/origin/main")
+                && operation.status.as_str() == "succeeded"
+                && operation.details_json.as_deref().is_some_and(|details| {
+                    serde_json::from_str::<serde_json::Value>(details).unwrap()["transport"] == "jj"
+                })
+        }),
+        "expected the exact native fetch in the operation journal: {operations:#?}"
+    );
 }
