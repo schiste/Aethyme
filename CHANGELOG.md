@@ -10,7 +10,7 @@ artifacts and their exact source revision are recorded in each signed
 
 ### Added
 
-- Colocated Jujutsu workspaces and `broker sync --all`, with file-level conflict routing. The default `auto` backend uses Jujutsu when it is available. Set `[vcs].backend = "git"` to keep Git-only behavior (#2163).
+- Colocated Jujutsu workspaces and `broker sync --all`, with file-level conflict routing. The default `auto` backend uses Jujutsu when it is available. Set `[vcs].backend = "git"` to keep Git-only behavior (#2163). Broker workspace administration leaves untracked files in the canonical checkout untouched (#2174).
 - Local integration trains batch verified sessions, test the combined candidate, and publish one pull request with versioned audit metadata (#2163).
 - The append-only broker event ledger and rotating JSONL mirror track workspace, rebase, conflict, gate, train, and PR activity. `broker metrics` reports throughput, PR compression, lead time, and conflict hotspots (#2163).
 
