@@ -2,7 +2,7 @@
 
 Last Updated: 2026-12-03
 
-Status: phases 1 (the snapshot primitive) and 2 (the retirement deadline, report-only until enforcement is switched on) are implemented; phases 3 to 6 are the plan below.
+Status: phases 1 (the snapshot primitive), 2 (the retirement deadline, report-only until enforcement is switched on) and 3 (ref, archive and tombstone expiry) are implemented; phases 4 to 6 are the plan below.
 
 ## Why
 
@@ -95,3 +95,17 @@ Budget isolation: the snapshot is always taken before the claimed half of a remo
 **Enforcement switch.** The forced removal is gated by `FORCE_ENABLED_DEFAULT` (`broker/retire_deadline.rs`, shipped `false`) or the meta key `checkout_retirement.force_enabled`. In report-only mode every decision is computed (snapshot included), `checkout_retirement_would_force_<code>` is counted, the checkout is kept as `would_force`, and `aethyme broker gc plan --json` lists it under `checkout_retirement_would_force` (session id, age, overridden codes). Enforcing is a one-line change of that constant. Forced removals are capped at 20 per worker run and yield to memory pressure.
 
 An orphan (its Git registration is gone) is snapshotted and then resumed through `finish cleanup` as before: the move into the trash needs a registration, so phase 5 revisits it.
+
+## Phase 3: expiry of refs, archives and tombstones
+
+The ref-backlog lane (`ref_backlog.rs`) has a fourth rule, `aethyme_refs` (`broker/aethyme_refs.rs`), gated by `[cleanup] prune_stale_git_litter` and run hourly while it has work. Thirty days is the one number (`EXPIRY_DAYS`); it replaces `recovery_archive_days` for retired pins (`prune_retired_pins_until`).
+
+| What | Goes when | Never |
+| --- | --- | --- |
+| `refs/aethyme/snapshots/<session>` | 30 days after the session closed and no checkout folder of it exists | while the session is open (parked or not), while its folder exists, for a session the broker has no row for |
+| `refs/aethyme/retired/<session>/<commit>` | 30 days after the session was cleaned | before the session is cleaned |
+| recovery archive | older than 30 days; re-proved in full under the lifecycle claim; the tree remover under the host deleter slot; then its prerequisite refs are released | while its session is open, a tombstone younger than 30 days names it, its owner marked it kept, or its own minimum retention is longer |
+| `refs/aethyme/recovery-prerequisites/v1/...` | with their archive; or, once no archive directory of the session exists at all, 30 days after the session was cleaned or closed (cleaned alone when no time is known) | while an archive directory of the session is listed, or an archive directory cannot be read |
+| tombstone folder | 30 days after the cleaned time, or once the archive it names and the snapshot are both gone | never for a session that is not cleaned |
+
+Deletion is batched (at most 2,000 refs per `update-ref --stdin`, each `delete <ref> <old-oid>`), gated per batch by memory pressure and the host deleter slot, at most 6,000 refs per pass, followed by `git pack-refs --all`. A cursor in the broker meta resumes an unfinished lap, so the existing backlog (12,701 prerequisite, 1,131 retired refs, 115 tombstones on Mockup) drains over a few passes; archives are the slow part (a full proof each, at most 300 and 45 s per pass). Two deliberate departures from the plan: archives are removed with the GC's paced tree remover (archives live in archive roots, not in a checkout pool with a trash), and tombstones are removed in place (two entries; `move_directory_to_trash` moves a directory inside a checkout). `pin_reflog_only_commits` still has callers on the archive and operation paths and is left for phase 5; the snapshot envelope already pins those commits, so no new lifecycle path depends on a retired ref. Telemetry is listed in [`cross-process-consumers.md`](cross-process-consumers.md).
