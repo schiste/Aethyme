@@ -4,6 +4,40 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.217] - 2026-12-03
+
+### Added
+
+- **Checkout snapshots.** Before any checkout removal, park or finish cleanup, the broker records the checkout's state as `refs/aethyme/snapshots/<session-id>`. The snapshot is a stash-shaped commit holding HEAD, the index, tracked changes and untracked non-ignored files. Its envelope also pins unpushed and reflog-only commits and keeps the merge, rebase or cherry-pick state as blobs.
+  - Gitignored files are never read.
+  - These cases are refused: a nested Git repository (`snapshot_nested_repository`), `assume-unchanged`/`skip-worktree` entries (`snapshot_index_flags`), an unsaved submodule, untracked content over 2 GiB, and an expired deadline.
+  - Git runs with hooks and fsmonitor disabled, and the snapshot never runs under a lifecycle claim.
+  - A paced backfill snapshots closed sessions whose checkout is still on disk.
+  - Private index files older than 24 hours are swept (#2175).
+- **`start --reuse` restores from the snapshot** when no recovery archive applies. The command recreates the checkout and applies tracked, staged and untracked files with `stash apply --index`, then verifies the result when the base is unchanged.
+  - When HEAD is not on the session branch, the checkout is restored on `<branch>-restored` (or detached) at HEAD.
+  - A moved base or a conflict is reported with a next action. The snapshot ref is kept (#2178).
+
+### Changed
+
+- **New checkout retirement decision, report-only in this release.** The order is now: scope checks, hard stops, snapshot, then, under the lifecycle claim, a recheck that the tree hash and HEAD still equal the snapshot's, then the move.
+  - **Hard stops:** a live process using the checkout (observed afresh right before the move), unknown process use, a live artifact-use producer, a foreign worktree lock, or any snapshot refusal.
+  - **No longer blocking**, because the snapshot replaces what they guarded: inspection limits, the regenerable-ignored catalogue, recovery archives, reflog pinning, and uncommitted or ignored content.
+  - **Past 3 days after close,** transient keeps (operations marked running, stale leases, unreachable environments) would be overridden and the checkout removed.
+  - **Report-only gating:** this release only counts those removals (`checkout_retirement_would_force_<code>`), and keeps any checkout whose snapshot holds more than HEAD or whose HEAD is not on its branch (`checkout_retirement_would_remove_dirty`). Enforcement follows in the next release.
+  - `aethyme broker gc plan --json` lists `checkout_retirement_would_force` (#2178).
+
+### Added (telemetry)
+
+- **Snapshot telemetry:** spans `checkout_snapshot*` and `checkout_snapshot_restore`, and counters `checkout_snapshot_{created,reused,failed_<cause>}` and `checkout_snapshot_backfill_*`.
+- **Retirement telemetry:** spans `checkout_retirement_decision` and `checkout_retirement_recheck_under_claim`, and counters `checkout_retirement_{forced,would_force,hard_stop}_<code>`, `checkout_retirement_recheck_mismatch` and `checkout_retirement_would_remove_dirty`.
+- All are documented in `cross-process-consumers.md` and the new `checkout-lifecycle.md` (#2175, #2178).
+
+### Build and release
+
+- **No CI change in this release.** It is the first step of the checkout lifecycle redesign the owner approved on 2026-12-03, and the next release carries the CI improvement.
+- 0.8.216's macOS suite never acquired a hosted runner, so this release's macOS suite is its first run since 0.8.215.
+
 ## [0.8.216] - 2026-12-03
 
 ### Fixed
