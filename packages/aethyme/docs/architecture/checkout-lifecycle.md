@@ -1,5 +1,7 @@
 # Checkout lifecycle: snapshot first, then remove (2026-12-03)
 
+Last Updated: 2026-12-03
+
 Status: phase 1 (the snapshot primitive) is implemented; phases 2 to 6 are the plan below.
 
 ## Why
@@ -53,7 +55,7 @@ E's message records `working_tree_hash` (the tree `GitRepo::working_tree_hash` c
   - `snapshot_index_flags`: an index entry is assume-unchanged or skip-worktree (`ls-files -v` lowercase tag or `S`; a sparse checkout sets skip-worktree). `add -u` skips those entries, so their edits would be dropped silently.
   - `snapshot_too_large`: untracked content above 2 GiB; the largest paths are named, never their contents.
   - Deadline expiry.
-- Every snapshot Git child runs with `core.fsmonitor=false`, `core.hooksPath=/dev/null`, `core.untrackedCache=false` and `core.ignoreStat=false`, without inherited `GIT_DIR`-style routing or `GIT_CONFIG_*` injection, so no repository-configured fsmonitor or hook runs unattended. Clean and smudge filters still apply, as in `working_tree_hash`, so content is stored as the repository's own rules normalise it and a restore into a checkout with the same attributes is byte-exact.
+- Every snapshot Git child runs with `core.fsmonitor=false`, `core.hooksPath=/dev/null`, `core.untrackedCache=false` and `core.ignoreStat=false`, without inherited `GIT_DIR`-style routing or `GIT_CONFIG_*` injection, so no repository-configured fsmonitor or hook runs unattended. Clean and smudge filters still apply, as in `working_tree_hash`, so content is stored as the repository's own rules normalise it. A restore is byte-exact only for the files the snapshot captured (changed, staged and untracked files). Tracked files the session did not touch are written by the fresh checkout's smudge, under the current attributes and `autocrlf`, and are equal to the original under Git normalization, not necessarily byte for byte.
 - Ignored files are those `--exclude-standard` ignores: `.gitignore`, `info/exclude` and the user's global `core.excludesFile` alike. Globally ignored files are disposable too, like every ignored file.
 - An orphan (its Git registration is gone) is snapshotted with `GIT_DIR=<common>` and `GIT_WORK_TREE=<folder>` against the recorded head (the session branch's tip, else the last accepted or adopted head); with no registration there is no index of its own, so I is H's tree.
 
@@ -61,7 +63,7 @@ E's message records `working_tree_hash` (the tree `GitRepo::working_tree_hash` c
 
 `restore_from_snapshot(folder, session)` runs `git stash apply --index <W>` in a fresh checkout and then recomputes `working_tree_hash` against the value in E. When the checkout is not at H the state is applied on the new tip and reported as `base_moved` (the hash cannot match). Conflicts are reported as `snapshot_restore_conflicted` and the ref is kept. Phase 4 wires it into reuse; phase 1 implements and tests it.
 
-Phase 2's equality check (does the checkout still match its snapshot) must compare with `working_tree_hash_of` in `broker/snapshot.rs`, not `GitRepo::working_tree_hash` directly: the latter cannot hash a checkout whose HEAD tree is empty (the base of an unborn snapshot), and the former falls back to the same tree built without `add -u`.
+Phase 2 must re-compute `working_tree_hash_of` (in `broker/snapshot.rs`, not `GitRepo::working_tree_hash` directly: the latter cannot hash a checkout whose HEAD tree is empty, the base of an unborn snapshot) under the lifecycle claim and refuse the removal unless it equals E's `working_tree_hash`. A snapshot refusal (`nested_repository`, `index_flags`, `submodule_unsaved`, `too_large`) is a hard keep.
 
 ### Wiring in phase 1
 

@@ -1096,6 +1096,8 @@ fn add_pathspecs(ctx: &Ctx<'_>, index: &Path, pathspec_file: &Path) -> Result<()
     Ok(())
 }
 
+// Phase 4 wires restore into reuse; until then only tests call it.
+#[cfg_attr(not(test), allow(dead_code))]
 /// What a restore did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RestoreReport {
@@ -1106,6 +1108,8 @@ pub(crate) struct RestoreReport {
     pub(crate) verified: bool,
 }
 
+// Phase 4 wires restore into reuse; until then only tests call it.
+#[cfg_attr(not(test), allow(dead_code))]
 /// Why a restore did not finish. The snapshot ref is kept in every case.
 #[derive(Debug)]
 pub(crate) enum RestoreError {
@@ -1154,6 +1158,8 @@ impl From<GitError> for RestoreError {
     }
 }
 
+// Phase 4 wires restore into reuse; until then only tests call it.
+#[cfg_attr(not(test), allow(dead_code))]
 /// Apply the snapshot of `session_id` to the fresh checkout `folder` with
 /// `git stash apply --index`, then verify the result against the recorded
 /// `working_tree_hash` (only when the checkout is at the snapshot's HEAD: a
@@ -1178,6 +1184,8 @@ pub(crate) fn restore_from_snapshot(
     result
 }
 
+// Phase 4 wires restore into reuse; until then only tests call it.
+#[cfg_attr(not(test), allow(dead_code))]
 fn restore_inner(folder: &Path, session_id: i64) -> Result<RestoreReport, RestoreError> {
     let ctx = Ctx::new(folder, None)?;
     let ref_name = snapshot_ref(session_id);
