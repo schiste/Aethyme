@@ -6902,6 +6902,10 @@ explicit-only. Trusting a gate-policy change remains a separate decision.
 
 ## Broker VCS audit events and local trains
 
+Broker-issued Jujutsu commands in the canonical checkout keep local untracked
+files outside the working-copy snapshot. Jujutsu commands inside agent
+workspaces retain normal snapshot behavior.
+
 The additive `broker_events` table is an immutable, monotonically numbered
 ledger for workspace creation, agent execution, JJ synchronization and
 conflicts, gate runs, train assembly and bisection, and PR publication. The
