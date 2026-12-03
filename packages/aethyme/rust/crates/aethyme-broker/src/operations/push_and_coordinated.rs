@@ -83,6 +83,7 @@ enum JjTransport<'a> {
         operation: &'a str,
         bookmark: &'a str,
         head: &'a str,
+        gated_base: &'a str,
     },
 }
 
@@ -3474,19 +3475,22 @@ impl Broker {
         operation: &str,
         bookmark: &str,
         head: &str,
+        default: (&str, &str),
     ) -> Result<CoordinatedOperationReport, BrokerOpError> {
+        let (default_ref, gated_base) = default;
         self.run_coordinated_operation_observing(
             request,
             cwd,
             QueueWait::Seconds(60),
             || Ok(()),
             |_, _| Ok(None),
-            None,
+            Some(default_ref),
             None,
             Some(JjTransport::BookmarkPush {
                 operation,
                 bookmark,
                 head,
+                gated_base,
             }),
         )
     }
@@ -4806,7 +4810,20 @@ impl Broker {
                         operation,
                         bookmark,
                         head,
+                        gated_base,
                     } => {
+                        let Some(observed) = &remote_default_observation else {
+                            return Err(
+                                "cannot verify the train base on the remote default branch".into(),
+                            );
+                        };
+                        if observed.oid.as_deref() != Some(gated_base) {
+                            let tip = observed.oid.as_deref().unwrap_or("a missing ref");
+                            return Err(format!(
+                                "train gates used {gated_base}, but {} now reports {tip}; retry broker train against the current default branch",
+                                observed.remote_ref
+                            ));
+                        }
                         if prechecked_plan.is_none() {
                             return Err("the train push was not verified by a Git dry run".into());
                         }
@@ -5172,6 +5189,9 @@ impl Broker {
                         &push_planning,
                     ),
                 );
+                if native_jj {
+                    details["transport"] = json!("jj");
+                }
                 if let Some(proof) = proven_push {
                     details["push_reconciliation"] = proof;
                 }
@@ -5257,6 +5277,9 @@ impl Broker {
                         &push_planning,
                     ),
                 );
+                if native_jj {
+                    details["transport"] = json!("jj");
+                }
                 if let Some(liveness) = operation_liveness {
                     add_operation_liveness(&mut details, liveness);
                 }

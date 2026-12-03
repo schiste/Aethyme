@@ -2310,8 +2310,30 @@ fn colocated_train_runs_git_pre_push_before_native_bookmark_transfer() {
     );
     assert!(git_output(&fixture.remote, &["for-each-ref", "refs/heads/agent/"]).is_empty());
 
+    fixture.commit(
+        &fixture.repo,
+        "advanced.txt",
+        "arrived during the pre-push check\n",
+        "advance the default branch again",
+    );
+    let next_base = git_output(&fixture.repo, &["rev-parse", "HEAD"]);
+    write_executable(
+        &hook,
+        &format!("#!/bin/sh\ngit push --no-verify origin {next_base}:refs/heads/main\n"),
+    );
+    let stale = run(&["train", "--json"]);
+    assert!(!stale.status.success());
+    assert!(
+        String::from_utf8_lossy(&stale.stderr).contains("retry broker train"),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&stale.stdout),
+        String::from_utf8_lossy(&stale.stderr)
+    );
+    assert!(git_output(&fixture.remote, &["for-each-ref", "refs/heads/agent/"]).is_empty());
+
     write_executable(&hook, "#!/bin/sh\nexit 0\n");
     let train = successful(&["train", "--json"]);
+    assert_eq!(train["base_target_sha"], next_base);
     let branch = train["branch"].as_str().unwrap();
     let head = train["head_commit_sha"].as_str().unwrap();
     assert_eq!(train["session_ids"], serde_json::json!(sessions));
