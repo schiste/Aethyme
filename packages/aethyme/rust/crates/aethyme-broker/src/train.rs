@@ -751,7 +751,7 @@ impl Broker {
         base_sha: &str,
         candidates: &[crate::store::VerifiedTrainSession],
     ) -> Result<usize, BrokerOpError> {
-        let (culprit, ()) = isolate_train_failure(candidates, (), |subset| {
+        let mut probe = |subset: &[crate::store::VerifiedTrainSession]| {
             set_train_revision(workspace, base_sha, subset).map_err(train_refused)?;
             if !conflict_change_ids(workspace)
                 .map_err(train_refused)?
@@ -800,7 +800,15 @@ impl Broker {
                 TrainGateDecision::Fail => Ok(Some(())),
                 TrainGateDecision::Pass => Ok(None),
             }
-        })?;
+        };
+        // A failing baseline is not evidence against any session. An empty
+        // subset has exactly the default branch's tree and gate definitions.
+        if probe(&[])?.is_some() {
+            return Err(train_refused(format!(
+                "candidate gates also failed on the default branch tree at {base_sha}; no session was ejected"
+            )));
+        }
+        let (culprit, ()) = isolate_train_failure(candidates, (), probe)?;
         Ok(culprit)
     }
 
@@ -1048,11 +1056,16 @@ enum TrainGateDecision {
     Incomplete,
 }
 
+fn train_gate_is_incomplete(outcome: &crate::gates::GateRunOutcome) -> bool {
+    outcome.is_host_fault()
+        || !matches!(
+            outcome.status,
+            crate::GateStatus::Pass | crate::GateStatus::Fail
+        )
+}
+
 fn train_gate_decision(outcomes: &[crate::gates::GateRunOutcome]) -> TrainGateDecision {
-    if outcomes
-        .iter()
-        .any(|outcome| !matches!(outcome.status.as_str(), "pass" | "fail"))
-    {
+    if outcomes.iter().any(train_gate_is_incomplete) {
         TrainGateDecision::Incomplete
     } else if outcomes
         .iter()
@@ -1067,7 +1080,7 @@ fn train_gate_decision(outcomes: &[crate::gates::GateRunOutcome]) -> TrainGateDe
 fn incomplete_gate_names(outcomes: &[crate::gates::GateRunOutcome]) -> String {
     outcomes
         .iter()
-        .filter(|outcome| !matches!(outcome.status.as_str(), "pass" | "fail"))
+        .filter(|outcome| train_gate_is_incomplete(outcome))
         .map(|outcome| format!("{} ({})", outcome.gate, outcome.status.as_str()))
         .collect::<Vec<_>>()
         .join(", ")
@@ -1184,6 +1197,9 @@ mod tests {
             train_gate_decision(&[gate(crate::GateStatus::Cancelled)]),
             TrainGateDecision::Incomplete
         );
+        let mut fault = gate(crate::GateStatus::Fail);
+        fault.host_fault = true;
+        assert_eq!(train_gate_decision(&[fault]), TrainGateDecision::Incomplete);
     }
 
     #[test]

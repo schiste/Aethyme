@@ -6934,7 +6934,9 @@ publication stops after a successful or ambiguous push, the next train
 consults the operation journal and excludes those sessions. Inspect or
 reconcile the original operation and its exact branch before trying to
 complete PR creation. GitHub's exact-head PR listing confirms a successful
-PR publication in the ledger. The Git operation journal
+PR publication in the ledger. Gate bisection checks the base tree before
+attributing any failure to a session. A failing baseline or incomplete gate
+verdict leaves all sessions in place. The Git operation journal
 retains the exact ref plan for reconciliation, with `transport: "jj"` on the
 recorded execution and the train's PR publication events. JJ sync uses the
 same coordinated exact-ref fetch contract with `jj git fetch --branch` as
