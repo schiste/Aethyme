@@ -47,7 +47,7 @@ impl Broker {
             .map_err(BrokerOpError::from)?;
         let Some(first) = preliminary.first() else {
             return Err(train_refused(
-                "no live, current JJ sessions have a latest Verified queue entry",
+                "no live, current JJ sessions are eligible for a new train; if a prior publication may have sent a branch, inspect broker advanced operations list before retrying",
             ));
         };
         let default = tracked_default(self.repo_handle()).ok_or_else(|| {
@@ -368,10 +368,10 @@ impl Broker {
                     "session_ids": candidates.iter().map(|item| item.session_id).collect::<Vec<_>>(),
                     "gate_run_id": gate_run_id,
                 });
-                crate::warn_unrecorded(
-                    "record session train assembly",
-                    self.store().record_broker_event(root, event),
-                );
+                // Keep the membership durable before the remote write. A
+                // subsequent train consults it and the exact push journal
+                // if this command cannot record the PR publication.
+                self.store().record_broker_event(root, event)?;
             }
             break (outcomes, gate_head);
         };
@@ -468,7 +468,7 @@ impl Broker {
                 &final_head,
                 (&format!("refs/heads/{}", default.branch), base_sha),
             )?;
-            if !push.command_success {
+            if !push.ok() {
                 return Err(train_refused(format!(
                     "coordinated JJ train push failed: {}",
                     push.stderr.trim()
@@ -495,7 +495,7 @@ impl Broker {
                 CoordinatedCommand {
                     session_id,
                     provider: OperationProvider::Github,
-                    repository: Some(repository),
+                    repository: Some(repository.clone()),
                     resolved_target: None,
                     scope: Some(format!("train:{train_id}:pr-create")),
                     declared_effect: Some(OperationEffect::Write),
@@ -522,23 +522,23 @@ impl Broker {
                 workspace,
                 QueueWait::Seconds(60),
             )?;
-            if !create.command_success {
+            if !create.ok() {
                 return Err(train_refused(format!(
-                    "GitHub rejected train pull request creation: {}",
+                    "train branch {branch} was pushed, but PR operation {} is {}: {}",
+                    create.operation.id,
+                    create.operation.status.as_str(),
                     create.stderr.trim()
                 )));
             }
-            let pr_url = create
-                .stdout
-                .lines()
-                .find(|line| line.contains("/pull/"))
-                .unwrap_or(create.stdout.trim())
-                .to_owned();
-            let pr_number = pr_url
-                .rsplit("/pull/")
-                .next()
-                .and_then(|value| value.trim().parse::<i64>().ok());
-            Ok((pr_url, pr_number))
+            let pr = self
+                .find_session_pull_request(session_id, &repository, branch, workspace)?
+                .ok_or_else(|| {
+                    train_refused(format!(
+                        "train branch {branch} was pushed, but GitHub lists no open PR after operation {}; inspect the operation before retrying",
+                        create.operation.id
+                    ))
+                })?;
+            Ok((pr.url, Some(pr.number)))
         })();
         let push_duration = elapsed_ms(push_started);
         let (pr_url, pr_number) = match publication {
@@ -613,7 +613,7 @@ impl Broker {
             "batch_size": candidates.len(),
             "gate_run_id": gate_run_id,
             "bookmark": branch,
-            "push_transport": "coordinated_git",
+            "push_transport": "jj",
         });
         let mut train_event = crate::audit::NewBrokerEvent::new(
             crate::audit::BrokerStage::PrPush,

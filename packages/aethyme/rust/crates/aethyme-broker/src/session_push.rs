@@ -2035,7 +2035,7 @@ impl Broker {
         Ok(created)
     }
 
-    fn find_session_pull_request(
+    pub(crate) fn find_session_pull_request(
         &mut self,
         session_id: i64,
         repository: &str,

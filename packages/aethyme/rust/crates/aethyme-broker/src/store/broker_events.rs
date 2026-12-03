@@ -161,6 +161,16 @@ impl BrokerStore {
                      AND published.stage = 'pr_push'
                      AND published.outcome = 'ok'
                )
+               AND NOT EXISTS (
+                   SELECT 1 FROM coordinated_operations publication
+                   WHERE publication.provider = 'git'
+                     AND publication.authorization_reason =
+                         ('publish verified integration train ' || s.train_id)
+                     AND publication.status IN (
+                         'prepared', 'running', 'succeeded',
+                         'outcome_unknown', 'reconciled_succeeded'
+                     )
+               )
              ORDER BY q.id
              LIMIT ?1",
         )?;
@@ -604,12 +614,12 @@ mod tests {
     }
 
     #[test]
-    fn verified_train_candidates_excludes_sessions_with_a_successful_pr_push() {
+    fn verified_train_candidates_excludes_published_and_ambiguous_trains() {
         let repository = tempfile::tempdir().unwrap();
         init_repository(repository.path());
         let mut store = BrokerStore::open_in_repo(repository.path()).unwrap();
         let now = utc_now_ms();
-        for session_id in 1..=2 {
+        for session_id in 1..=3 {
             store
                 .conn
                 .execute(
@@ -644,14 +654,64 @@ mod tests {
             .record_broker_event(repository.path(), published)
             .unwrap();
 
-        let candidates = store.verified_train_candidates(8).unwrap();
-        assert_eq!(
-            candidates
-                .iter()
+        let mut assembled = NewBrokerEvent::new(BrokerStage::TrainAssemble, BrokerOutcome::Ok, 10);
+        assembled.session_id = Some(3);
+        assembled.train_id = Some("train-interrupted".into());
+        store
+            .record_broker_event(repository.path(), assembled)
+            .unwrap();
+        let publication = store
+            .create_coordinated_operation(&NewCoordinatedOperation {
+                session_id: 3,
+                provider: OperationProvider::Git,
+                repository: "fixture/project".into(),
+                scope: "repository".into(),
+                effect: OperationEffect::Write,
+                authorization_reason: Some(
+                    "publish verified integration train train-interrupted".into(),
+                ),
+                command_json: r#"["push","origin","head:refs/heads/agent/train-interrupted"]"#
+                    .into(),
+                pid: i64::from(std::process::id()),
+                host_operation_id: None,
+                identity_provenance: OperationIdentityProvenance::LocalRepository,
+            })
+            .unwrap();
+
+        let eligible = |store: &BrokerStore| {
+            store
+                .verified_train_candidates(8)
+                .unwrap()
+                .into_iter()
                 .map(|candidate| candidate.session_id)
-                .collect::<Vec<_>>(),
-            [2]
-        );
+                .collect::<Vec<_>>()
+        };
+        for status in [
+            "prepared",
+            "running",
+            "outcome_unknown",
+            "succeeded",
+            "reconciled_succeeded",
+        ] {
+            store
+                .conn
+                .execute(
+                    "UPDATE coordinated_operations SET status = ?1 WHERE id = ?2",
+                    params![status, publication.id],
+                )
+                .unwrap();
+            assert_eq!(eligible(&store), [2], "{status}");
+        }
+        for status in ["failed", "reconciled_failed"] {
+            store
+                .conn
+                .execute(
+                    "UPDATE coordinated_operations SET status = ?1 WHERE id = ?2",
+                    params![status, publication.id],
+                )
+                .unwrap();
+            assert_eq!(eligible(&store), [2, 3], "{status}");
+        }
     }
 
     #[test]
