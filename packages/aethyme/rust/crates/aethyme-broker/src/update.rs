@@ -2296,31 +2296,16 @@ fn inspect_broker_schema_at(
         ));
     }
     if schema > supported.current_schema {
-        // The store opens a newer database when its recorded
-        // `min_compatible_schema` is within reach of the binary's own schema
-        // (additive migrations); a database without the marker is refused.
-        let minimum: Option<i64> = connection
-            .query_row(
-                "SELECT value FROM meta WHERE key = 'min_compatible_schema'",
-                [],
-                |row| row.get::<_, String>(0),
-            )
-            .ok()
-            .and_then(|value| value.parse().ok());
-        match minimum {
-            Some(minimum) if supported.current_schema >= minimum => {}
-            Some(minimum) => {
-                return Err(format!(
-                    "broker schema {schema} requires a binary with schema {minimum} or newer, but the target release supports up to {}; run the update outside this repository or choose a newer release",
-                    supported.current_schema
-                ));
-            }
-            None => {
-                return Err(format!(
-                    "broker schema {schema} is incompatible with target range {}..={} and records no min_compatible_schema; run the update outside this repository or choose a compatible release",
-                    supported.minimum_readable_schema, supported.current_schema
-                ));
-            }
+        // The store's own rule: a newer database opens when its recorded
+        // `min_compatible_schema` is within reach of the binary's schema.
+        let compatible =
+            crate::schema::schema_is_compatible_with(&connection, schema, supported.current_schema)
+                .map_err(|error| format!("read broker schema {}: {error}", database.display()))?;
+        if !compatible {
+            return Err(format!(
+                "broker schema {schema} is incompatible with target range {}..={}: its min_compatible_schema is missing or above the target's schema; run the update outside this repository or choose a newer release",
+                supported.minimum_readable_schema, supported.current_schema
+            ));
         }
     }
     Ok(())
@@ -3652,7 +3637,21 @@ mod tests {
 
         let error = inspect_broker_schema_at(&database, &manifest.compatibility).unwrap_err();
 
-        assert!(error.contains("requires a binary with schema"));
+        assert!(error.contains("min_compatible_schema is missing or above"));
+    }
+
+    #[test]
+    fn newer_broker_schema_without_a_marker_is_refused() {
+        let manifest = parse_valid_manifest(&manifest("stable", "0.3.0")).unwrap();
+        let current = manifest.compatibility.broker_storage.current_schema;
+        let (_temp, database) = schema_database(&format!(
+            "INSERT INTO meta VALUES ('schema_version', '{}');",
+            current + 1
+        ));
+
+        let error = inspect_broker_schema_at(&database, &manifest.compatibility).unwrap_err();
+
+        assert!(error.contains("is incompatible with target range"));
     }
 
     #[test]
