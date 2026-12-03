@@ -6909,7 +6909,10 @@ same event object is mirrored through a transactional SQLite outbox to
 `.aethyme/telemetry/events.jsonl`; consumers can tail JSONL without opening or
 locking the broker database. Rotation is configured by
 `[telemetry].events_rotation_bytes` (default 16 MiB) and rotates by size or
-UTC day. The active file is append-only; rotated files are retained.
+UTC day. The active file is append-only; rotated files are retained. When
+a process exits after starting an append but before advancing the mirror
+cursor, the next flush recognizes a complete record or appends the remaining
+bytes of the interrupted record.
 
 Each event carries `event_id`, millisecond RFC3339 `ts_utc`, `trace_id`,
 optional `session_id`, `train_id`, `jj_change_id`, stage and outcome, duration,

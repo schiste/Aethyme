@@ -1,7 +1,7 @@
 //! Structured broker audit events and the append-only JSONL mirror.
 
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -219,14 +219,18 @@ pub(crate) fn append_jsonl_event(repository_root: &Path, event: &BrokerEvent) ->
         return Ok(());
     }
 
-    let line = serde_json::to_vec(event).map_err(io::Error::other)?;
+    let mut line = serde_json::to_vec(event).map_err(io::Error::other)?;
+    line.push(b'\n');
+    if finish_interrupted_append(&active, &line)? {
+        return write_cursor(&directory, event.event_id);
+    }
     let append_timestamp = format_utc_ms(utc_now_ms());
     let append_day = parse_utc_ms(&append_timestamp)
         .unwrap_or_default()
         .div_euclid(86_400_000);
     let rotate = fs::metadata(&active)
         .map(|metadata| {
-            let size_limit = metadata.len().saturating_add(line.len() as u64 + 1)
+            let size_limit = metadata.len().saturating_add(line.len() as u64)
                 > EventSinkConfig::load(repository_root).max_bytes;
             let old_day = metadata
                 .modified()
@@ -247,10 +251,54 @@ pub(crate) fn append_jsonl_event(repository_root: &Path, event: &BrokerEvent) ->
     let file = OpenOptions::new().create(true).append(true).open(&active)?;
     let mut writer = BufWriter::new(file);
     writer.write_all(&line)?;
-    writer.write_all(b"\n")?;
     writer.flush()?;
     writer.get_ref().sync_data()?;
     write_cursor(&directory, event.event_id)
+}
+
+/// Recover a write that reached the log before the cursor was advanced.
+/// Inspect at most one event's worth of bytes and preserve all existing bytes.
+fn finish_interrupted_append(active: &Path, line: &[u8]) -> io::Result<bool> {
+    let mut file = match OpenOptions::new().read(true).append(true).open(active) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let file_size = file.metadata()?.len();
+    let start = file_size.saturating_sub(line.len() as u64 + 1);
+    file.seek(SeekFrom::Start(start))?;
+    let mut suffix = vec![0; (file_size - start) as usize];
+    file.read_exact(&mut suffix)?;
+    if suffix.ends_with(line) {
+        let boundary = suffix.len() - line.len();
+        if (boundary == 0 && start == 0) || (boundary > 0 && suffix[boundary - 1] == b'\n') {
+            file.sync_data()?;
+            return Ok(true);
+        }
+    }
+    if suffix.is_empty() || suffix.ends_with(b"\n") {
+        return Ok(false);
+    }
+
+    let fragment = match suffix.iter().rposition(|byte| *byte == b'\n') {
+        Some(index) => &suffix[index + 1..],
+        None if start == 0 => suffix.as_slice(),
+        None => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "incomplete JSONL event exceeds the next outbox record",
+            ));
+        }
+    };
+    let remaining = line.strip_prefix(fragment).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "incomplete JSONL event does not match the next outbox record",
+        )
+    })?;
+    file.write_all(remaining)?;
+    file.sync_data()?;
+    Ok(true)
 }
 
 fn cursor_at_least(directory: &Path, event_id: i64) -> io::Result<bool> {
@@ -308,18 +356,8 @@ mod tests {
         assert_eq!(parse_utc_ms("1969-12-31T23:59:59.999Z"), Some(-1));
     }
 
-    #[test]
-    fn sink_appends_valid_json_and_rotates_when_size_limit_is_crossed() {
-        let repository = tempfile::tempdir().unwrap();
-        let telemetry = repository.path().join(".aethyme");
-        fs::create_dir_all(&telemetry).unwrap();
-        fs::write(
-            telemetry.join("config.toml"),
-            "[telemetry]\nevents_rotation_bytes = 1024\n",
-        )
-        .unwrap();
-
-        let mut event = BrokerEvent {
+    fn sample_event() -> BrokerEvent {
+        BrokerEvent {
             event_id: 1,
             ts_utc: "2026-01-01T00:00:00.000Z".into(),
             trace_id: "trace-test".into(),
@@ -334,7 +372,62 @@ mod tests {
             files_touched_count: 0,
             conflicted_files_json: vec![],
             metadata_json: Value::Object(Default::default()),
-        };
+        }
+    }
+
+    #[test]
+    fn sink_recovers_complete_and_partial_appends_after_cursor_loss() {
+        for missing_bytes in [0, 1, 120] {
+            let repository = tempfile::tempdir().unwrap();
+            let first = sample_event();
+            append_jsonl_event(repository.path(), &first).unwrap();
+
+            let mut second = first.clone();
+            second.event_id = 2;
+            let mut record = serde_json::to_vec(&second).unwrap();
+            record.push(b'\n');
+            let directory = repository.path().join(".aethyme/telemetry");
+            let active = directory.join("events.jsonl");
+            OpenOptions::new()
+                .append(true)
+                .open(&active)
+                .unwrap()
+                .write_all(&record[..record.len() - missing_bytes])
+                .unwrap();
+
+            append_jsonl_event(repository.path(), &second).unwrap();
+
+            let observed: Vec<Value> = fs::read_to_string(&active)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(
+                observed,
+                serde_json::json!([first, second])
+                    .as_array()
+                    .unwrap()
+                    .as_slice()
+            );
+            assert_eq!(
+                fs::read_to_string(directory.join(".events.cursor")).unwrap(),
+                "2"
+            );
+        }
+    }
+
+    #[test]
+    fn sink_appends_valid_json_and_rotates_when_size_limit_is_crossed() {
+        let repository = tempfile::tempdir().unwrap();
+        let telemetry = repository.path().join(".aethyme");
+        fs::create_dir_all(&telemetry).unwrap();
+        fs::write(
+            telemetry.join("config.toml"),
+            "[telemetry]\nevents_rotation_bytes = 1024\n",
+        )
+        .unwrap();
+
+        let mut event = sample_event();
         append_jsonl_event(repository.path(), &event).unwrap();
         event.event_id = 2;
         event.metadata_json = serde_json::json!({"payload": "x".repeat(1_200)});
@@ -362,22 +455,7 @@ mod tests {
     #[test]
     fn delayed_events_do_not_rotate_once_per_event_based_on_old_timestamps() {
         let repository = tempfile::tempdir().unwrap();
-        let event = BrokerEvent {
-            event_id: 1,
-            ts_utc: "2026-01-01T00:00:00.000Z".into(),
-            trace_id: "trace-test".into(),
-            session_id: Some(1),
-            train_id: None,
-            jj_change_id: None,
-            stage: BrokerStage::WorkspaceCreate,
-            outcome: BrokerOutcome::Ok,
-            duration_ms: 2,
-            base_target_sha: Some("abc".into()),
-            head_commit_sha: None,
-            files_touched_count: 0,
-            conflicted_files_json: vec![],
-            metadata_json: Value::Object(Default::default()),
-        };
+        let event = sample_event();
         append_jsonl_event(repository.path(), &event).unwrap();
         let mut next = event.clone();
         next.event_id = 2;
