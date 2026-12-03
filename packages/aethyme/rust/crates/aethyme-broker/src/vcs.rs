@@ -216,6 +216,75 @@ fn jj_is_available() -> bool {
         .is_some_and(|output| output.status.success())
 }
 
+/// Recognize a linked workspace's generated metadata without treating an
+/// independent JJ repository or unknown ignored files as disposable.
+pub(crate) fn is_shared_workspace_metadata(repository_root: &Path, worktree: &Path) -> bool {
+    fn exact_entries(dir: &Path, names: &[&str]) -> Option<()> {
+        if !fs::symlink_metadata(dir).ok()?.is_dir() {
+            return None;
+        }
+        let mut count = 0;
+        for entry in fs::read_dir(dir).ok()? {
+            let name = entry.ok()?.file_name();
+            if !names.iter().any(|expected| name == *expected) {
+                return None;
+            }
+            count += 1;
+        }
+        (count == names.len()).then_some(())
+    }
+
+    fn bounded_text(path: &Path) -> Option<String> {
+        use std::io::Read;
+
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        if !fs::symlink_metadata(path).ok()?.is_file() {
+            return None;
+        }
+        let file = options.open(path).ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut content = String::new();
+        file.take(4097).read_to_string(&mut content).ok()?;
+        (content.len() <= 4096).then_some(content)
+    }
+
+    fn validate(repository_root: &Path, worktree: &Path) -> Option<()> {
+        let metadata = worktree.join(".jj");
+        let working_copy = metadata.join("working_copy");
+        exact_entries(&metadata, &[".gitignore", "repo", "working_copy"])?;
+        exact_entries(&working_copy, &["checkout", "tree_state", "type"])?;
+        if bounded_text(&metadata.join(".gitignore"))? != "/*\n"
+            || bounded_text(&working_copy.join("type"))? != "local"
+            || !fs::symlink_metadata(working_copy.join("checkout"))
+                .ok()?
+                .is_file()
+            || !fs::symlink_metadata(working_copy.join("tree_state"))
+                .ok()?
+                .is_file()
+        {
+            return None;
+        }
+        let pointer = bounded_text(&metadata.join("repo"))?;
+        let source = metadata.join(pointer.trim_end()).canonicalize().ok()?;
+        let expected = repository_root.join(".jj/repo");
+        if !fs::symlink_metadata(&expected).ok()?.is_dir() {
+            return None;
+        }
+        (source == expected.canonicalize().ok()?).then_some(())
+    }
+
+    validate(repository_root, worktree).is_some()
+}
+
 pub(crate) fn workspace_name(worktree: &Path) -> Option<String> {
     worktree
         .file_name()
@@ -256,6 +325,36 @@ mod tests {
             VcsBackend::detect(repository.path()).unwrap(),
             VcsBackend::JjColocated
         );
+    }
+
+    #[test]
+    fn shared_workspace_metadata_requires_exact_layout_and_store() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("repo");
+        let checkout = fixture.path().join("checkout");
+        let metadata = checkout.join(".jj");
+        let working_copy = metadata.join("working_copy");
+        fs::create_dir_all(root.join(".jj/repo")).unwrap();
+        fs::create_dir_all(&working_copy).unwrap();
+        fs::write(metadata.join(".gitignore"), "/*\n").unwrap();
+        fs::write(metadata.join("repo"), "../../repo/.jj/repo/").unwrap();
+        fs::write(working_copy.join("type"), "local").unwrap();
+        fs::write(working_copy.join("checkout"), []).unwrap();
+        fs::write(working_copy.join("tree_state"), []).unwrap();
+        assert!(is_shared_workspace_metadata(&root, &checkout));
+
+        fs::write(working_copy.join("notes"), "preserve me").unwrap();
+        assert!(!is_shared_workspace_metadata(&root, &checkout));
+        fs::remove_file(working_copy.join("notes")).unwrap();
+
+        let other_store = fixture.path().join("other-store");
+        fs::create_dir(&other_store).unwrap();
+        fs::write(metadata.join("repo"), "../../other-store").unwrap();
+        assert!(!is_shared_workspace_metadata(&root, &checkout));
+
+        fs::remove_file(metadata.join("repo")).unwrap();
+        fs::create_dir(metadata.join("repo")).unwrap();
+        assert!(!is_shared_workspace_metadata(&root, &checkout));
     }
 
     #[test]

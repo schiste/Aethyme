@@ -4328,7 +4328,7 @@ impl GitRepo {
         if !git_dir.join("HEAD").is_file() {
             return None;
         }
-        let back = PathBuf::from(pointer(&git_dir.join("gitdir"))?);
+        let back = git_dir.join(pointer(&git_dir.join("gitdir"))?);
         if back.canonicalize().ok()? != git_file.canonicalize().ok()? {
             return None;
         }
@@ -8267,6 +8267,11 @@ impl GitRepo {
         Ok(GitRepo { root })
     }
 
+    /// Switch only this checkout's HEAD to a resolved commit.
+    pub(crate) fn switch_detached(&self, commit: &str) -> Result<(), GitError> {
+        run_git(&self.root, &["switch", "--quiet", "--detach", commit]).map(|_| ())
+    }
+
     /// Create a detached worktree at `dest` checked out at `commit`.
     pub fn worktree_add_detached(&self, dest: &Path, commit: &str) -> Result<GitRepo, GitError> {
         if let Some(parent) = dest.parent() {
@@ -10235,6 +10240,10 @@ impl GitRepo {
     /// names, when that registration is this repository's and names the
     /// checkout back; `Err(())` when that cannot be established.
     pub(crate) fn registration_lock_reason(&self, worktree: &Path) -> Result<Option<String>, ()> {
+        Self::read_registration_lock(&self.registered_worktree_admin(worktree)?)
+    }
+
+    fn registered_worktree_admin(&self, worktree: &Path) -> Result<PathBuf, ()> {
         let worktree = worktree.canonicalize().map_err(|_| ())?;
         let pointer = worktree.join(".git");
         let text = fs::read_to_string(&pointer).map_err(|_| ())?;
@@ -10259,9 +10268,13 @@ impl GitRepo {
             return Err(());
         }
         let named = fs::read_to_string(admin.join("gitdir")).map_err(|_| ())?;
-        if Path::new(named.trim()).canonicalize().map_err(|_| ())? != pointer {
+        if admin.join(named.trim()).canonicalize().map_err(|_| ())? != pointer {
             return Err(());
         }
+        Ok(admin)
+    }
+
+    fn read_registration_lock(admin: &Path) -> Result<Option<String>, ()> {
         match fs::read_to_string(admin.join("locked")) {
             Ok(reason) => Ok(Some(reason.trim_end_matches(['\n', '\r']).to_string())),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -10285,7 +10298,7 @@ impl GitRepo {
             let Ok(named) = fs::read_to_string(admin.join("gitdir")) else {
                 continue;
             };
-            let named = PathBuf::from(named.trim());
+            let named = admin.join(named.trim());
             let same = named == wanted
                 || named
                     .canonicalize()
@@ -10433,13 +10446,14 @@ impl GitRepo {
                     });
                 }
             }
-            let lock_reason =
-                self.registration_lock_reason(worktree)
-                    .map_err(|()| GitError::Git {
-                        args: format!("inspect worktree lock {}", worktree.display()),
-                        stderr: "could not verify the exact Git worktree registration and lock"
-                            .into(),
-                    })?;
+            let registration_error = |()| GitError::Git {
+                args: format!("inspect worktree lock {}", worktree.display()),
+                stderr: "could not verify the exact Git worktree registration and lock".into(),
+            };
+            let admin = self
+                .registered_worktree_admin(worktree)
+                .map_err(registration_error)?;
+            let lock_reason = Self::read_registration_lock(&admin).map_err(registration_error)?;
             if let Some(reason) = lock_reason.as_deref()
                 && reason != BROKER_WORKTREE_LOCK_REASON
             {
@@ -10455,6 +10469,12 @@ impl GitRepo {
                 )?;
             }
             if forget_jj_workspace {
+                let worktree_pointer = worktree.join(".git");
+                let registered_pointer =
+                    fs::read(&worktree_pointer).map_err(|error| GitError::Git {
+                        args: format!("read worktree registration {}", worktree_pointer.display()),
+                        stderr: error.to_string(),
+                    })?;
                 let name = jj_workspace_name
                     .map(str::to_owned)
                     .or_else(|| crate::vcs::workspace_name(worktree))
@@ -10468,6 +10488,35 @@ impl GitRepo {
                         args: format!("jj workspace forget {name}"),
                         stderr,
                     })?;
+                // Modern JJ also unregisters the Git worktree when it
+                // forgets a colocated workspace. The exact registration
+                // proved above must have disappeared and the checkout must
+                // still carry its original pointer before removing it.
+                if fs::symlink_metadata(&admin)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                {
+                    if !fs::symlink_metadata(worktree).is_ok_and(|metadata| metadata.is_dir())
+                        || !fs::read(&worktree_pointer)
+                            .is_ok_and(|pointer| pointer == registered_pointer)
+                    {
+                        return Err(GitError::Git {
+                            args: format!("remove forgotten JJ worktree {}", worktree.display()),
+                            stderr: "the checkout changed after JJ unregistered it; preserved it"
+                                .into(),
+                        });
+                    }
+                    let outcome = crate::removal::remove_tree(worktree);
+                    return if outcome.removed {
+                        Ok(())
+                    } else {
+                        Err(GitError::Git {
+                            args: format!("remove forgotten JJ worktree {}", worktree.display()),
+                            stderr: outcome
+                                .error
+                                .unwrap_or_else(|| "the checkout remains".into()),
+                        })
+                    };
+                }
             }
             // Let Git remove this exact linked worktree so its admin
             // registration cannot become stale. Broker-owned JJ workspaces
@@ -12723,6 +12772,26 @@ mod worktree_common_dir_tests {
         assert_eq!(GitRepo::worktree_common_dir(&linked).unwrap(), expected);
         assert_eq!(count("worktree_common_dir_registered"), 1);
         assert_eq!(count("worktree_common_dir_probe"), 0, "no Git was needed");
+
+        // Jujutsu and newer Git can record both sides as relative pointers.
+        let admin = expected.join("worktrees").join("linked");
+        std::fs::write(
+            linked.join(".git"),
+            "gitdir: ../main/.git/worktrees/linked\n",
+        )
+        .unwrap();
+        std::fs::write(admin.join("gitdir"), "../../../../linked/.git\n").unwrap();
+        assert_eq!(
+            GitRepo::registered_worktree_common_dir(&linked),
+            Some(expected.clone())
+        );
+        let root = GitRepo::discover(&main).unwrap();
+        assert_eq!(root.registration_lock_reason(&linked), Ok(None));
+        std::fs::write(admin.join("locked"), "fixture owner\n").unwrap();
+        assert_eq!(
+            root.registration_lock_reason(&linked),
+            Ok(Some("fixture owner".into()))
+        );
 
         // The main checkout and a path inside the worktree have no
         // registration of their own, so Git answers.

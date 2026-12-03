@@ -932,7 +932,7 @@ pub(crate) fn registration_of(
         let Ok(text) = std::fs::read_to_string(admin.join("gitdir")) else {
             continue;
         };
-        let named = PathBuf::from(text.trim());
+        let named = admin.join(text.trim());
         if named.canonicalize().ok().as_ref() == Some(&expected_dot_git) {
             found.push(admin);
         }

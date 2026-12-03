@@ -119,6 +119,14 @@ impl BrokerStore {
         Ok(recorded)
     }
 
+    pub(crate) fn session_has_jj_workspace(&self, session_id: i64) -> Result<bool, BrokerError> {
+        Ok(self.conn.query_row(
+            "SELECT jj_change_id IS NOT NULL FROM sessions WHERE id = ?1",
+            [session_id],
+            |row| row.get(0),
+        )?)
+    }
+
     pub(crate) fn session_vcs_counts(&self, session_id: i64) -> Result<(i64, i64), BrokerError> {
         self.conn
             .query_row(

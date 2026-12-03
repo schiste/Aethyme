@@ -229,28 +229,11 @@ impl Broker {
             let conflicts = conflict_change_ids(workspace).map_err(train_refused)?;
             if !conflicts.is_empty() {
                 let bisection_started = Instant::now();
-                let direct_match = candidates
-                    .iter()
-                    .position(|candidate| conflicts.contains(&candidate.jj_change_id));
-                let culprit = if let Some(index) = direct_match {
-                    index
-                } else {
-                    isolate_conflicted_session(workspace, base_sha, &candidates)
-                        .map_err(train_refused)?
-                };
-                set_train_revision(workspace, base_sha, &candidates).map_err(train_refused)?;
-                let culprit_conflict_ids = conflicts
-                    .iter()
-                    .filter(|change_id| *change_id == &candidates[culprit].jj_change_id)
-                    .cloned()
-                    .collect::<Vec<_>>();
-                let attributed_conflicts = if culprit_conflict_ids.is_empty() {
-                    &conflicts
-                } else {
-                    &culprit_conflict_ids
-                };
-                let files =
-                    conflict_files(workspace, attributed_conflicts).map_err(train_refused)?;
+                // Moving to a subset can abandon the original conflicted
+                // revision. Read its paths before changing the workspace.
+                let files = conflict_files(workspace, &conflicts).map_err(train_refused)?;
+                let culprit = isolate_conflicted_session(workspace, base_sha, &candidates)
+                    .map_err(train_refused)?;
                 self.record_train_bisection(
                     root,
                     train_id,
@@ -264,13 +247,23 @@ impl Broker {
                 continue;
             }
 
-            let gate_head = jj_output(
-                workspace,
-                &["log", "-r", "@", "--no-graph", "-T", "commit_id"],
-            )
-            .map_err(train_refused)?;
+            let session_ids = candidates
+                .iter()
+                .map(|candidate| candidate.session_id)
+                .collect::<Vec<_>>();
+            let message = format!(
+                "Aethyme integration train {train_id}\n\nAethyme-Train-Id: {train_id}\nAethyme-Session-Ids: {}",
+                session_ids
+                    .iter()
+                    .map(i64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            jj_output(workspace, &["describe", "-r", "@", "-m", message.as_str()])
+                .map_err(train_refused)?;
+            let gate_head = materialize_gate_head(workspace)?;
             let gate_started = Instant::now();
-            let outcomes = match self.run_all_gates(workspace) {
+            let outcomes = match self.run_train_gates(workspace) {
                 Ok(outcomes) => outcomes,
                 Err(error) => {
                     self.record_train_gate_error(
@@ -330,25 +323,6 @@ impl Broker {
                     continue;
                 }
             }
-            let session_ids = candidates
-                .iter()
-                .map(|candidate| candidate.session_id)
-                .collect::<Vec<_>>();
-            let message = format!(
-                "Aethyme integration train {train_id}\n\nAethyme-Train-Id: {train_id}\nAethyme-Session-Ids: {}",
-                session_ids
-                    .iter()
-                    .map(i64::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-            jj_output(workspace, &["describe", "-r", "@", "-m", message.as_str()])
-                .map_err(train_refused)?;
-            let final_head = jj_output(
-                workspace,
-                &["log", "-r", "@", "--no-graph", "-T", "commit_id"],
-            )
-            .map_err(train_refused)?;
             let mut assembled = crate::audit::NewBrokerEvent::new(
                 crate::audit::BrokerStage::TrainAssemble,
                 crate::audit::BrokerOutcome::Ok,
@@ -357,7 +331,7 @@ impl Broker {
             assembled.train_id = Some(train_id.to_owned());
             assembled.trace_id = Some(format!("train:{train_id}"));
             assembled.base_target_sha = Some(base_sha.to_owned());
-            assembled.head_commit_sha = Some(final_head.clone());
+            assembled.head_commit_sha = Some(gate_head.clone());
             assembled.metadata = serde_json::json!({
                 "batch_size": candidates.len(),
                 "session_ids": candidates.iter().map(|candidate| candidate.session_id).collect::<Vec<_>>(),
@@ -380,7 +354,7 @@ impl Broker {
                 event.train_id = Some(train_id.to_owned());
                 event.jj_change_id = Some(candidate.jj_change_id.clone());
                 event.base_target_sha = Some(base_sha.to_owned());
-                event.head_commit_sha = Some(final_head.clone());
+                event.head_commit_sha = Some(gate_head.clone());
                 event.metadata = serde_json::json!({
                     "batch_size": candidates.len(),
                     "session_ids": candidates.iter().map(|item| item.session_id).collect::<Vec<_>>(),
@@ -391,7 +365,7 @@ impl Broker {
                     self.store().record_broker_event(root, event),
                 );
             }
-            break (outcomes, final_head);
+            break (outcomes, gate_head);
         };
 
         let session_ids = candidates
@@ -712,6 +686,20 @@ impl Broker {
         );
     }
 
+    fn run_train_gates(
+        &mut self,
+        workspace: &Path,
+    ) -> Result<Vec<crate::gates::GateRunOutcome>, BrokerOpError> {
+        match self.run_all_gates(workspace) {
+            // Like ordinary submit, an undeclared gate policy selects no
+            // checks. Invalid or untrusted policies must still refuse.
+            Err(BrokerOpError::GateConfig(crate::gates::GateConfigError::Missing(_))) => {
+                Ok(Vec::new())
+            }
+            result => result,
+        }
+    }
+
     fn find_gate_failure_culprit(
         &mut self,
         root: &Path,
@@ -734,13 +722,9 @@ impl Broker {
                 {
                     continue;
                 }
-                let gate_head = jj_output(
-                    workspace,
-                    &["log", "-r", "@", "--no-graph", "-T", "commit_id"],
-                )
-                .map_err(train_refused)?;
+                let gate_head = materialize_gate_head(workspace)?;
                 let gate_started = Instant::now();
-                let outcomes = match self.run_all_gates(workspace) {
+                let outcomes = match self.run_train_gates(workspace) {
                     Ok(outcomes) => outcomes,
                     Err(error) => {
                         self.record_train_gate_error(
@@ -884,6 +868,18 @@ fn set_train_revision(
     );
     let refs = args.iter().map(String::as_str).collect::<Vec<_>>();
     jj_output(workspace, &refs).map(|_| ())
+}
+
+fn materialize_gate_head(workspace: &Path) -> Result<String, BrokerOpError> {
+    let head = jj_output(
+        workspace,
+        &["log", "-r", "@", "--no-graph", "-T", "commit_id"],
+    )
+    .map_err(train_refused)?;
+    // Colocation normally sets Git HEAD to the first parent of @. Gates
+    // use Git commands too, so both HEAD and the files must be the train.
+    GitRepo::discover(workspace)?.switch_detached(&head)?;
+    Ok(head)
 }
 
 fn conflict_change_ids(workspace: &Path) -> Result<Vec<String>, String> {

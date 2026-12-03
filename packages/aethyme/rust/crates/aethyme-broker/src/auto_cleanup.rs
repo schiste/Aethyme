@@ -5032,11 +5032,21 @@ pub(crate) fn ignored_content_reason(
     worktree: &Path,
     policy: &AutoCleanupPolicy,
 ) -> Result<Option<String>, String> {
+    ignored_content_reason_with_workspace_metadata(worktree, policy, false)
+}
+
+pub(crate) fn ignored_content_reason_with_workspace_metadata(
+    worktree: &Path,
+    policy: &AutoCleanupPolicy,
+    shared_jj_metadata: bool,
+) -> Result<Option<String>, String> {
     let _span = crate::phase_telemetry::span("proof_ignored_check");
-    Ok(ignored_content_blockers(worktree, policy, 1)?
-        .into_iter()
-        .next()
-        .map(|(_, reason)| format!("ignored content requires explicit cleanup: {reason}")))
+    Ok(
+        ignored_content_blockers_internal(worktree, policy, 1, shared_jj_metadata)?
+            .into_iter()
+            .next()
+            .map(|(_, reason)| format!("ignored content requires explicit cleanup: {reason}")),
+    )
 }
 
 /// Up to `limit` ignored roots that keep the checkout, as
@@ -5046,6 +5056,15 @@ pub(crate) fn ignored_content_blockers(
     worktree: &Path,
     policy: &AutoCleanupPolicy,
     limit: usize,
+) -> Result<Vec<(String, String)>, String> {
+    ignored_content_blockers_internal(worktree, policy, limit, false)
+}
+
+fn ignored_content_blockers_internal(
+    worktree: &Path,
+    policy: &AutoCleanupPolicy,
+    limit: usize,
+    shared_jj_metadata: bool,
 ) -> Result<Vec<(String, String)>, String> {
     let deadline = Instant::now() + IGNORED_PATH_LISTING_BUDGET;
     crate::git::with_git_deadline(IGNORED_PATH_LISTING_BUDGET, || {
@@ -5076,6 +5095,21 @@ pub(crate) fn ignored_content_blockers(
             } else {
                 entry.relative
             };
+            if shared_jj_metadata
+                && !policy.strict
+                && matches!(
+                    relative.as_str(),
+                    ".jj/"
+                        | ".jj/.gitignore"
+                        | ".jj/repo"
+                        | ".jj/working_copy/"
+                        | ".jj/working_copy/checkout"
+                        | ".jj/working_copy/tree_state"
+                        | ".jj/working_copy/type"
+                )
+            {
+                continue;
+            }
             // A classification error keeps the checkout as a blocker, exactly
             // as `classify_ignored` reports it.
             let verdict = classify_ignored_entry(worktree, &relative, policy).and_then(

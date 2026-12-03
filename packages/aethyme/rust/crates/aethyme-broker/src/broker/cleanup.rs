@@ -2090,18 +2090,23 @@ impl Broker {
         landing_cache: &mut crate::representation::LandingVerdictCache,
         status_limits: CleanupStatusLimits,
     ) -> Result<(CleanupDisposition, String, Option<CleanupProvenance>), BrokerOpError> {
-        self.cleanup_eligibility_with_provenance(worktree_path, status_limits, |session_head| {
-            let session = self.store.session(session_id)?;
-            self.cleanup_provenance_with_cache(
-                &session,
-                session_head,
-                delivery_targets,
-                landing_cache,
-            )
-            .map(|(provenance, reason)| {
-                CleanupProvenanceAssessment::Checked(Box::new(provenance), reason)
-            })
-        })
+        let session = self.store.session(session_id)?;
+        self.cleanup_eligibility_with_provenance(
+            worktree_path,
+            status_limits,
+            Some(&session),
+            |session_head| {
+                self.cleanup_provenance_with_cache(
+                    &session,
+                    session_head,
+                    delivery_targets,
+                    landing_cache,
+                )
+                .map(|(provenance, reason)| {
+                    CleanupProvenanceAssessment::Checked(Box::new(provenance), reason)
+                })
+            },
+        )
     }
 
     /// Run the complete checkout/status preflight before classifying a missing
@@ -2111,6 +2116,7 @@ impl Broker {
         &self,
         worktree_path: &Path,
         status_limits: CleanupStatusLimits,
+        session: Option<&Session>,
         inspect_provenance: F,
     ) -> Result<(CleanupDisposition, String, Option<CleanupProvenance>), BrokerOpError>
     where
@@ -2174,8 +2180,23 @@ impl Broker {
             }
         }
 
+        let shared_jj_metadata = session.is_some_and(|session| {
+            session.origin == SessionOrigin::Spawned
+                && crate::vcs::is_shared_workspace_metadata(self.main_root(), worktree_path)
+                && self
+                    .store
+                    .session_has_jj_workspace(session.id)
+                    .unwrap_or(false)
+                && self.is_broker_owned_worktree(session, worktree_path)
+        });
         let ignored_verdict = crate::auto_cleanup::AutoCleanupPolicy::load(self.main_root())
-            .and_then(|policy| crate::auto_cleanup::ignored_content_reason(worktree_path, &policy));
+            .and_then(|policy| {
+                crate::auto_cleanup::ignored_content_reason_with_workspace_metadata(
+                    worktree_path,
+                    &policy,
+                    shared_jj_metadata,
+                )
+            });
         match ignored_verdict {
             Ok(None) => {}
             Ok(Some(reason)) | Err(reason) => {
@@ -3113,6 +3134,7 @@ impl Broker {
                             } => self.cleanup_eligibility_with_provenance(
                                 &worktree_path,
                                 status_limits,
+                                Some(session),
                                 |head| {
                                     self.archive_preservation_ancestry(
                                         head,
@@ -6560,7 +6582,7 @@ mod registered_removal_failure_tests {
             )
         };
         let (disposition, reason, provenance) = broker
-            .cleanup_eligibility_with_provenance(worktree, limits(), |_| {
+            .cleanup_eligibility_with_provenance(worktree, limits(), None, |_| {
                 Err(crate::BrokerOpError::RepresentationUnavailable {
                     reason: "deterministic exhausted landing budget".into(),
                 })
@@ -6571,7 +6593,7 @@ mod registered_removal_failure_tests {
         assert!(provenance.is_none());
         assert!(worktree.exists());
 
-        let error = broker.cleanup_eligibility_with_provenance(worktree, limits(), |_| {
+        let error = broker.cleanup_eligibility_with_provenance(worktree, limits(), None, |_| {
             Err(crate::BrokerOpError::CleanupResolveRefused {
                 id: session.id,
                 reason: "non-representation failure".into(),
@@ -6584,7 +6606,7 @@ mod registered_removal_failure_tests {
 
         std::fs::write(worktree.join("retained-untracked.txt"), "unique work").unwrap();
         let (disposition, _, _) = broker
-            .cleanup_eligibility_with_provenance(worktree, limits(), |_| {
+            .cleanup_eligibility_with_provenance(worktree, limits(), None, |_| {
                 panic!("dirty preflight must precede landing inspection")
             })
             .unwrap();
@@ -6594,6 +6616,7 @@ mod registered_removal_failure_tests {
             .cleanup_eligibility_with_provenance(
                 worktree,
                 CleanupStatusLimits::new(None, 1, 1),
+                None,
                 |_| panic!("incomplete status must not become unavailable landing proof"),
             )
             .unwrap();

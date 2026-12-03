@@ -724,9 +724,12 @@ impl crate::Broker {
                 "record JJ conflict resolution telemetry",
                 self.store().record_broker_event(&repository_root, event),
             );
-            let notice = path.join(".aethyme/broker-action-required.md");
+            let notice_dir = path.join(".aethyme");
+            let notice = notice_dir.join("broker-action-required.md");
             match std::fs::remove_file(&notice) {
-                Ok(()) => {}
+                Ok(()) => {
+                    let _ = std::fs::remove_dir(&notice_dir);
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
                     crate::warn_unrecorded(
