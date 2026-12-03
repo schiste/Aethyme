@@ -4,6 +4,16 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.215] - 2026-12-03
+
+**Breaking:** The broker upgrades its SQLite schema from 66 to 68. See [Upgrading to v0.8.215](UPGRADING.md#v08215).
+
+### Added
+
+- Colocated Jujutsu workspaces and `broker sync --all`, with file-level conflict routing. The default `auto` backend uses Jujutsu when it is available. Set `[vcs].backend = "git"` to keep Git-only behavior (#2163).
+- Local integration trains batch verified sessions, test the combined candidate, and publish one pull request with versioned audit metadata (#2163).
+- The append-only broker event ledger and rotating JSONL mirror track workspace, rebase, conflict, gate, train, and PR activity. `broker metrics` reports throughput, PR compression, lead time, and conflict hotspots (#2163).
+
 ## [0.8.214] - 2026-12-03
 
 ### Fixed
