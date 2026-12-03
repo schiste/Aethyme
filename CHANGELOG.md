@@ -4,6 +4,30 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.216] - 2026-12-03
+
+### Fixed
+
+- **`self-update` accepts a newer broker schema that the target can open.** Run inside a repository whose broker database an unreleased build had migrated, `self-update` refused every release with `broker schema 68 is incompatible with target range 1..=66`, even though the installed binary used that database daily.
+  - The check now uses the store's own compatibility rule (`schema_is_compatible_with`): a newer database is accepted when its `min_compatible_schema` is at or below the target's schema.
+  - A newer database without that marker, or one that needs a newer binary, is still refused, with a message naming the reason (#2171).
+- **`command-metrics.jsonl` has a byte cap.** Age-only retention (30 days) let the busiest repository's log reach 835 MB (538,000 rows).
+  - The daily unattended trim now applies a 256 MiB cap: when the log is over it, one rewrite stages at whichever cutoff drops more (the age cutoff or one that leaves about 192 MiB), keeping the newest rows.
+  - A pass that runs out of budget records a resume point instead of starting over (#2170).
+
+### Changed
+
+- The rerere attachment field `merge_rr_ids` is now `merge_rr_id_count` (#2170).
+
+### Added
+
+- Spans `command_metrics_trim_cap_locate` and `command_metrics_trim_cap_rewrite`, counters `command_metrics_trim_cap_*`, and the `command_metrics_trim_cap` attachment. All are documented in `cross-process-consumers.md` (#2170).
+
+### Build and release
+
+- The release script now runs `self-update` from the home directory, so a repository-local broker database can no longer block the install step.
+- 0.8.214 on the busiest repository: the rerere pass removed 104 of 106 cache entries (125 MB) in 0.6 s and kept the two named in an abandoned merge's `MERGE_RR`. Leaked lane lock files fell from 3,554 to 1,750.
+
 ## [0.8.215] - 2026-12-03
 
 **Breaking:** The broker upgrades its SQLite schema from 66 to 68. See [Upgrading to v0.8.215](UPGRADING.md#v08215).
