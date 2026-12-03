@@ -1666,8 +1666,26 @@ impl Broker {
         target: Option<&crate::ResolvedRemoteTarget>,
         main_root: &Path,
     ) -> Result<(), String> {
+        self.fetch_default_branch_using(
+            session_id,
+            default,
+            target,
+            main_root,
+            crate::vcs::VcsBackend::GitOnly,
+        )
+    }
+
+    pub(crate) fn fetch_default_branch_using(
+        &mut self,
+        session_id: i64,
+        default: &TrackedDefault,
+        target: Option<&crate::ResolvedRemoteTarget>,
+        main_root: &Path,
+        backend: crate::vcs::VcsBackend,
+    ) -> Result<(), String> {
         let started_at_ms = crate::clock::epoch_ms();
-        let fetched = self.run_default_branch_fetch(session_id, default, target, main_root);
+        let fetched =
+            self.run_default_branch_fetch(session_id, default, target, main_root, backend);
         let record = match &fetched {
             Ok(()) => started_at_ms.to_string(),
             Err(_) => DEFAULT_BRANCH_FETCH_FAILED.to_string(),
@@ -1719,6 +1737,7 @@ impl Broker {
         default: &TrackedDefault,
         target: Option<&crate::ResolvedRemoteTarget>,
         main_root: &Path,
+        backend: crate::vcs::VcsBackend,
     ) -> Result<(), String> {
         let _span = crate::phase_telemetry::span("default_branch_fetch");
         let target = match target {
@@ -1734,25 +1753,30 @@ impl Broker {
                 })?,
         };
         let args = default_branch_fetch_args(default);
-        let fetch = self.run_coordinated_operation_at_with_wait(
-            CoordinatedCommand {
-                session_id,
-                provider: OperationProvider::Git,
-                repository: None,
-                resolved_target: Some(target),
-                scope: Some(format!("ref:{}", default.tracking_ref)),
-                declared_effect: None,
-                destructive_confirmed: false,
-                cross_session: None,
-                ref_write_acknowledged: false,
-                authorization_reason: Some(
-                    "refresh the default branch to compare a session with it".into(),
-                ),
-                args,
-            },
-            main_root,
-            fetch_operation_wait(),
-        );
+        let request = CoordinatedCommand {
+            session_id,
+            provider: OperationProvider::Git,
+            repository: None,
+            resolved_target: Some(target),
+            scope: Some(format!("ref:{}", default.tracking_ref)),
+            declared_effect: None,
+            destructive_confirmed: false,
+            cross_session: None,
+            ref_write_acknowledged: false,
+            authorization_reason: Some(
+                "refresh the default branch to compare a session with it".into(),
+            ),
+            args,
+        };
+        let wait = fetch_operation_wait();
+        let fetch = match backend {
+            crate::vcs::VcsBackend::GitOnly => {
+                self.run_coordinated_operation_at_with_wait(request, main_root, wait)
+            }
+            crate::vcs::VcsBackend::JjColocated => {
+                self.run_coordinated_jj_branch_fetch(request, main_root, wait, &default.branch)
+            }
+        };
         match fetch {
             Ok(fetch) if fetch.ok() => {
                 crate::environments::prebuild::nudge_after_fetch(main_root);

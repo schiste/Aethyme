@@ -2241,3 +2241,99 @@ fn reading_the_default_branch_leaves_the_recovery_plan_unchanged() {
         "the default branch never enters the recovery plan: {plan}"
     );
 }
+
+// Set AETHYME_TEST_REAL_JJ to an absolute executable path to exercise the
+// optional backend without enabling JJ in the surrounding pure-Git fixtures.
+#[test]
+fn colocated_train_runs_git_pre_push_before_native_bookmark_transfer() {
+    let Some(jj) = std::env::var_os("AETHYME_TEST_REAL_JJ") else {
+        return;
+    };
+    let fixture = Fixture::new();
+    std::os::unix::fs::symlink(std::fs::canonicalize(jj).unwrap(), fixture.bin.join("jj")).unwrap();
+    let config = fixture.storage.owner_path().join("jj-config");
+    let environment = [
+        ("XDG_CONFIG_HOME", config.to_str().unwrap()),
+        ("JJ_USER", "Fixture"),
+        ("JJ_EMAIL", "fixture@example.invalid"),
+    ];
+    let run = |args: &[&str]| fixture.run_with_env(args, &environment);
+    let successful = |args: &[&str]| {
+        let output = run(args);
+        assert!(
+            output.status.success(),
+            "{args:?}: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+
+    fixture.set_config_raw("[vcs]\nbackend = 'jj'\n[delivery]\npush_session_branches = true\n");
+    fixture.git_env(&["remote", "set-head", "origin", "main"]);
+    let mut sessions = Vec::new();
+    for file in ["first.txt", "second.txt"] {
+        let started = successful(&["start", "--task", file, "--json"]);
+        let worktree = Path::new(started["worktree_path"].as_str().unwrap());
+        fixture.commit(worktree, file, "session change\n", &format!("add {file}"));
+        sessions.push(started["id"].as_i64().unwrap());
+    }
+    fixture.commit(
+        &fixture.repo,
+        "baseline.txt",
+        "new base\n",
+        "default branch advanced",
+    );
+    fixture.git_env(&["push", "-q", "origin", "main"]);
+    for id in &sessions {
+        successful(&["sync", "--session", &id.to_string(), "--json"]);
+        let report = successful(&["submit", "--session", &id.to_string(), "--json"]);
+        assert_eq!(report["entry"]["status"], "verified");
+    }
+
+    let hooks = fixture.storage.owner_path().join("train-hooks");
+    std::fs::create_dir(&hooks).unwrap();
+    git(
+        &fixture.repo,
+        &["config", "core.hooksPath", hooks.to_str().unwrap()],
+    );
+    let hook = hooks.join("pre-push");
+    write_executable(
+        &hook,
+        "#!/bin/sh\necho 'fixture pre-push refused' >&2\nexit 41\n",
+    );
+    let rejected = run(&["train", "--json"]);
+    assert!(!rejected.status.success());
+    assert!(
+        String::from_utf8_lossy(&rejected.stdout).contains("fixture pre-push refused")
+            || String::from_utf8_lossy(&rejected.stderr).contains("fixture pre-push refused")
+    );
+    assert!(git_output(&fixture.remote, &["for-each-ref", "refs/heads/agent/"]).is_empty());
+
+    write_executable(&hook, "#!/bin/sh\nexit 0\n");
+    let train = successful(&["train", "--json"]);
+    let branch = train["branch"].as_str().unwrap();
+    let head = train["head_commit_sha"].as_str().unwrap();
+    assert_eq!(train["session_ids"], serde_json::json!(sessions));
+    assert_eq!(train["pr_number"], 7);
+    assert_eq!(
+        git_output(
+            &fixture.remote,
+            &["rev-parse", &format!("refs/heads/{branch}")]
+        ),
+        head
+    );
+    let operations = fixture.broker().store().coordinated_operations().unwrap();
+    assert!(operations.iter().any(|operation| {
+        operation.scope.ends_with(":push")
+            && operation.details_json.as_deref().is_some_and(|details| {
+                serde_json::from_str::<serde_json::Value>(details).unwrap()["transport"] == "jj"
+            })
+    }));
+    assert!(operations.iter().any(|operation| {
+        operation.scope == "ref:refs/remotes/origin/main"
+            && operation.details_json.as_deref().is_some_and(|details| {
+                serde_json::from_str::<serde_json::Value>(details).unwrap()["transport"] == "jj"
+            })
+    }));
+}

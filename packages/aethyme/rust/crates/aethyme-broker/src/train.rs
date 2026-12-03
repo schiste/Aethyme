@@ -415,9 +415,23 @@ impl Broker {
             // same-named JJ bookmark in a colocated workspace. Verify that
             // it points at the gated train revision before publishing it.
             crate::vcs::run_jj(workspace, &["git", "import"]).map_err(train_refused)?;
+            let operation = jj_output(
+                workspace,
+                &["op", "log", "--limit", "1", "--no-graph", "-T", "id"],
+            )
+            .map_err(train_refused)?;
             let bookmark_head = jj_output(
                 workspace,
-                &["log", "-r", branch, "--no-graph", "-T", "commit_id"],
+                &[
+                    "--at-operation",
+                    &operation,
+                    "log",
+                    "-r",
+                    branch,
+                    "--no-graph",
+                    "-T",
+                    "commit_id",
+                ],
             )
             .map_err(train_refused)?;
             if bookmark_head.trim() != final_head {
@@ -426,21 +440,39 @@ impl Broker {
                     bookmark_head.trim()
                 )));
             }
-            self.run_train_git_operation(
-                session_id,
+            let push = self.run_coordinated_jj_bookmark_push(
+                CoordinatedCommand {
+                    session_id,
+                    provider: OperationProvider::Git,
+                    repository: None,
+                    resolved_target: Some(target.clone()),
+                    scope: Some(format!("train:{train_id}:push")),
+                    declared_effect: Some(OperationEffect::Write),
+                    destructive_confirmed: false,
+                    cross_session: None,
+                    ref_write_acknowledged: false,
+                    authorization_reason: Some(format!(
+                        "publish verified integration train {train_id}"
+                    )),
+                    args: vec![
+                        "push".into(),
+                        "--porcelain".into(),
+                        "--no-follow-tags".into(),
+                        default.remote.clone(),
+                        format!("{final_head}:refs/heads/{branch}"),
+                    ],
+                },
                 workspace,
-                vec![
-                    "push".into(),
-                    "--porcelain".into(),
-                    "--no-follow-tags".into(),
-                    default.remote.clone(),
-                    format!("refs/heads/{branch}:refs/heads/{branch}"),
-                ],
-                OperationEffect::Write,
-                format!("publish verified integration train {train_id}"),
-                format!("train:{train_id}:push"),
-                Some(target.clone()),
+                &operation,
+                branch,
+                &final_head,
             )?;
+            if !push.command_success {
+                return Err(train_refused(format!(
+                    "coordinated JJ train push failed: {}",
+                    push.stderr.trim()
+                )));
+            }
 
             let trace_ids = candidates
                 .iter()
@@ -573,6 +605,7 @@ impl Broker {
     ) {
         let metadata = serde_json::json!({
             "branch": branch,
+            "transport": "jj",
             "pr_number": pr_number,
             "pr_url": pr_url,
             "session_ids": session_ids,

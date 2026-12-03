@@ -6923,10 +6923,14 @@ consume that contract without Aethyme naming a branch topology, CI provider,
 or deployment platform.
 
 Train publication materializes its `agent/<train-id>` Git ref through the
-coordinated Git provider, imports and verifies that ref as the colocated JJ
-bookmark, then publishes through the same brokered Git lane. This keeps remote
-ref writes inside the existing operation journal while preserving JJ bookmark
-lineage and pure-Git interoperability.
+coordinated Git provider and verifies the imported JJ bookmark at a pinned
+Jujutsu operation. The Git lane checks the exact new destination, gated
+commit, and pre-push hook with a Git dry run. The transfer uses
+`jj git push --bookmark` inside that same lane. The Git operation journal
+retains the exact ref plan for reconciliation, with `transport: "jj"` on the
+recorded execution and the train's PR publication events. JJ sync uses the
+same coordinated exact-ref fetch contract with `jj git fetch --branch` as
+its transport.
 
 `aethyme broker metrics [--window 24h] [--format json|table]` derives session
 throughput and PR compression, lead-time and gate/rebase/conflict percentiles,

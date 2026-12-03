@@ -467,7 +467,13 @@ impl crate::Broker {
         };
         let base_before = self.repo_handle().resolve_ref(&default.tracking_ref);
         let fetch_note = self
-            .fetch_default_branch(session_id, &default, None, &repository_root)
+            .fetch_default_branch_using(
+                session_id,
+                &default,
+                None,
+                &repository_root,
+                crate::vcs::VcsBackend::JjColocated,
+            )
             .err();
         crate::vcs::run_jj(path, &["git", "import"]).map_err(sync_refused)?;
         let default_commit = self
