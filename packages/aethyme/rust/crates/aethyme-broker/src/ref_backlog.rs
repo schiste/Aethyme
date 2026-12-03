@@ -36,6 +36,8 @@ use crate::bounded_output::LimitedOutput;
 const REMOTE_PRUNE_DUE_KEY: &str = "ref_backlog.remote_prune.next_due_ms";
 /// Broker meta key: the earliest epoch-ms the pack temp file rule runs again.
 const PACK_TMP_DUE_KEY: &str = "ref_backlog.pack_tmp.next_due_ms";
+/// Broker meta key: the earliest epoch-ms the private index file rule runs again.
+const INDEX_TMP_DUE_KEY: &str = "ref_backlog.index_tmp.next_due_ms";
 /// Re-run gap of the pack temp file rule.
 const PACK_TMP_INTERVAL_MS: i64 = 3_600_000;
 /// Broker meta key: the last pass's summary ([`RefBacklogSummary`]).
@@ -63,6 +65,8 @@ pub(crate) struct RefBacklogSummary {
     pub(crate) remote_tracking: RuleSummary,
     #[serde(default)]
     pub(crate) pack_tmp: RuleSummary,
+    #[serde(default)]
+    pub(crate) index_tmp: RuleSummary,
 }
 
 /// One rule's counters for one pass.
@@ -409,7 +413,8 @@ impl crate::Broker {
         };
         let remote_due = due(REMOTE_PRUNE_DUE_KEY);
         let pack_tmp_due = due(PACK_TMP_DUE_KEY);
-        if !remote_due && !pack_tmp_due {
+        let index_tmp_due = due(INDEX_TMP_DUE_KEY);
+        if !remote_due && !pack_tmp_due && !index_tmp_due {
             return None;
         }
         let _span = crate::phase_telemetry::span("ref_backlog_pass");
@@ -433,6 +438,16 @@ impl crate::Broker {
                 "schedule the pack temp file rule",
                 self.store_ref().meta_set(
                     PACK_TMP_DUE_KEY,
+                    &now.saturating_add(PACK_TMP_INTERVAL_MS).to_string(),
+                ),
+            );
+        }
+        if index_tmp_due {
+            summary.index_tmp = self.remove_stale_index_files();
+            crate::warn_unrecorded(
+                "schedule the private index file rule",
+                self.store_ref().meta_set(
+                    INDEX_TMP_DUE_KEY,
                     &now.saturating_add(PACK_TMP_INTERVAL_MS).to_string(),
                 ),
             );
@@ -464,6 +479,23 @@ impl crate::Broker {
             std::time::SystemTime::now(),
             crate::pack_temp_files::MIN_AGE,
             crate::pack_temp_files::FILES_PER_PASS,
+        )
+    }
+
+    /// The private index file rule: `<common>/aethyme-broker/indexes/*`
+    /// older than 24 hours.
+    pub(crate) fn remove_stale_index_files(&self) -> RuleSummary {
+        let mut rule = RuleSummary::default();
+        let Ok(common) = self.repo_handle().git_common_dir() else {
+            rule.ran = true;
+            rule.skip("git_directory_unreadable");
+            return rule;
+        };
+        crate::index_temp_files::remove_stale(
+            &common.join("aethyme-broker").join("indexes"),
+            std::time::SystemTime::now(),
+            crate::index_temp_files::MIN_AGE,
+            crate::index_temp_files::FILES_PER_PASS,
         )
     }
 
@@ -619,6 +651,7 @@ fn attach_summary(summary: &RefBacklogSummary) {
         serde_json::json!({
             "remote_tracking": counters(&summary.remote_tracking),
             "pack_tmp": counters(&summary.pack_tmp),
+            "index_tmp": counters(&summary.index_tmp),
         }),
     );
 }

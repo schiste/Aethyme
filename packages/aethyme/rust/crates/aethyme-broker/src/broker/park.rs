@@ -648,6 +648,13 @@ impl Broker {
     ) -> Result<(), ParkRefusal> {
         let _git_deadline = crate::git::limit_git_until(deadline);
         let plan = self.park_verdict(session, run, table, remote, deadline, now_ms)?;
+        // Before the claimed half, under its own budget: the move keeps the
+        // whole of its 30 s.
+        self.snapshot_before_removal_within(
+            session,
+            &plan.worktree,
+            super::snapshot::lap_budget(deadline),
+        );
         self.park_move(session, &plan, run, deadline)
     }
 

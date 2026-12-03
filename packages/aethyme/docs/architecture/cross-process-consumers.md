@@ -6928,6 +6928,16 @@ ignore the config key and therefore still run the gate automatically, so update
 the broker before relying on a light local tier. A content gate cannot be
 explicit-only. Trusting a gate-policy change remains a separate decision.
 
+## Checkout snapshots (2026-12-03)
+
+Phase 1 of the checkout lifecycle redesign ([`checkout-lifecycle.md`](checkout-lifecycle.md)): `Broker::snapshot_checkout` writes `refs/aethyme/snapshots/<session-id>` (an envelope commit holding the checkout's HEAD, index, untracked files, working tree, pinned commits and operation state) and nothing else. It is taken before every removal path acts (`finish` cleanup, the retirement lap and its inline form at close, the abandoned-operation archive, park) and by a paced backfill in the artifact worker. In this phase a failed snapshot never blocks the removal; it is counted.
+
+- Spans: `checkout_snapshot` (the whole snapshot), `checkout_snapshot_index` (the index commit I), `checkout_snapshot_untracked` (the untracked listing, size check and commit U), `checkout_snapshot_tree` (the working-tree commit W and the full-tree hash), `checkout_snapshot_ref` (the `update-ref --stdin` transaction), `checkout_snapshot_restore` (`restore_from_snapshot`), `checkout_snapshot_backfill` (one worker pass), `ref_backlog_index_tmp` (the index file rule).
+- Counters: `checkout_snapshot_created`, `checkout_snapshot_reused` (the existing ref already described this HEAD and `working_tree_hash`), `checkout_snapshot_failed_<cause>` with cause `submodule_unsaved`, `nested_repository`, `index_flags`, `too_large`, `deadline`, `git` or `io`; `checkout_snapshot_restore_ok`, `checkout_snapshot_restore_conflicted`, `checkout_snapshot_restore_verify_failed` (and `checkout_snapshot_restore_failed` for a missing snapshot or a Git failure); `checkout_snapshot_backfill_examined`, `_taken`, `_failed`, `_superseded` (a later session owns the folder), `_not_owned`, `_pressure_yield` (memory pressure stopped the pass).
+- Attachments: `checkout_snapshot_last_failure` and `checkout_snapshot_backfill_last_failure` carry the cause only, never a path.
+- Backfill: broker meta keys `checkout_snapshot.backfill.cursor` (last closed session examined) and `checkout_snapshot.backfill.next_due_ms`; at most 3 snapshots and 64 sessions per pass within 90 s, every 60 s while work remains and hourly when the cursor wraps with nothing taken. It follows the unattended pressure check of the other worker lanes.
+- Private index rule (`index_temp_files::remove_stale`, meta key `ref_backlog.index_tmp.next_due_ms`, due hourly): removes regular files directly in `<git common dir>/aethyme-broker/indexes/` last modified at least 24 hours ago and named like the broker's own (`index-*.tmp`, `snapshot-*.tmp`, their `.lock` siblings and `.tmp*` pathspec files of a killed command), at most 2,000 per pass. The directory and its `aethyme-broker` parent must be real directories; otherwise the rule is skipped (`index_directory_not_real`). Kept, with a reason: `unrecognised_name`, `too_young`, `not_a_regular_file`, `age_unknown`, `metadata_unreadable`, `entry_unreadable`, `pass_cap`, `remove_failed`. The `ref_backlog` attachment carries `index_tmp` beside `pack_tmp`.
+
 ## Broker VCS audit events and local trains
 
 Broker-issued Jujutsu commands in the canonical checkout keep local untracked

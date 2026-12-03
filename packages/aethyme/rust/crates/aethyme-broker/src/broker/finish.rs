@@ -311,6 +311,16 @@ impl Broker {
         // Walk the checkout before taking the lifecycle claim: on a large tree
         // on a slow volume the walk takes tens of seconds, and every other
         // session's start, finish and cleanup waits on this claim meanwhile.
+        // Best effort and short, before the claim: a snapshot that does not
+        // finish within the budget is counted and `finish` goes on; the
+        // backfill covers kept checkouts.
+        if Path::new(&session.worktree_path).exists() {
+            self.snapshot_before_removal_within(
+                session,
+                Path::new(&session.worktree_path),
+                super::snapshot::FINISH_SNAPSHOT_BUDGET,
+            );
+        }
         let mut checkout_size = self.measure_checkout_before_lifecycle_claim(session);
         // Acquire before persisting finish's cleanup intent and keep the claim
         // through physical removal. Cleanup calls the already-claimed helper

@@ -32,7 +32,7 @@ use std::io::{Read, Write};
 use std::time::Instant;
 
 /// The markers whose modification time dates an operation.
-const OPERATION_MARKERS: [&str; 7] = [
+pub(super) const OPERATION_MARKERS: [&str; 7] = [
     "MERGE_HEAD",
     "CHERRY_PICK_HEAD",
     "REVERT_HEAD",

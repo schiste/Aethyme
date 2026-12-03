@@ -3965,6 +3965,7 @@ mod remote_heads;
 mod retire;
 mod retire_operation;
 mod scratch;
+mod snapshot;
 mod strip;
 #[cfg(test)]
 pub(crate) use strip::venv_unexpected_names;
