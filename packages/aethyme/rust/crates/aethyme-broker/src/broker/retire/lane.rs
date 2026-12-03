@@ -50,7 +50,7 @@ const RETIRE_LANE_TURN_POLL: Duration = Duration::from_millis(250);
 
 /// How long the judgement of a checkout earlier attempts ran out of time on
 /// may take from its plan: four slices, a third of [`RETIRE_LANE_MAX`].
-#[cfg_attr(not(test), allow(dead_code))] // Phase 5 of the checkout lifecycle redesign deletes this.
+#[allow(dead_code)] // Phase 5 of the checkout lifecycle redesign deletes this.
 pub(super) const RETIRE_LONG_JUDGEMENT: Duration = Duration::from_secs(20 * 60);
 
 /// What one lane process did, recorded as `checkout_retirement_lane` on

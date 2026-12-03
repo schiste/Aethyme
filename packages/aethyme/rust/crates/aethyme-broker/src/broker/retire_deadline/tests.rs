@@ -594,7 +594,7 @@ fn report_only_mode_removes_nothing_but_records_what_it_would_do() {
     let (session, worktree) = closed(&mut broker, "report", |_| {});
     hold_lease(&mut broker, session.id);
     closed_days_ago(&broker, session.id, 5);
-    assert!(!FORCE_ENABLED_DEFAULT, "the shipped default is report-only");
+    const { assert!(!FORCE_ENABLED_DEFAULT) }; // the shipped default is report-only
     assert!(!broker.retirement_force_enabled());
 
     let report = run(&mut broker);
@@ -844,5 +844,146 @@ fn a_refused_trash_move_is_told_apart_by_its_reason() {
     assert_eq!(
         trash_refusal_code("cannot move the checkout into the trash: Operation not permitted"),
         "trash_refused"
+    );
+}
+
+/// Commits that the session branch does not contain keep the checkout in
+/// report-only mode even when the tree is clean, and come back at H on reuse.
+fn off_branch_round_trip(label: &str, setup: impl FnOnce(&Path, &str)) {
+    let (_owner, _storage, mut broker) = fixture();
+    let root = broker.main_root().to_path_buf();
+    let main = git(&root, &["rev-parse", "main"]).trim().to_string();
+    let (session, worktree) = closed(&mut broker, label, |worktree| {
+        setup(worktree, &main);
+    });
+    let head = git(&worktree, &["rev-parse", "HEAD"]).trim().to_string();
+    assert!(!git_ok(
+        &root,
+        &["merge-base", "--is-ancestor", &head, &session.branch]
+    ));
+
+    let report = run(&mut broker);
+    assert_eq!(kept(&report, "would_remove_dirty"), 1, "{report:#?}");
+    assert!(worktree.exists(), "report-only keeps it");
+
+    enforce(&broker, true);
+    broker.forget_keep(session.id);
+    let report = run(&mut broker);
+    assert_eq!(report.retired_clean, 1, "{report:#?}");
+    assert!(gone(&worktree));
+
+    drop(crate::broker::take_last_checkout_restore());
+    assert!(broker.recreate_retired_checkout(&worktree).unwrap());
+    let restored = crate::broker::take_last_checkout_restore().expect("a restore report");
+    let snapshot = restored.snapshot.as_ref().unwrap();
+    assert!(snapshot.off_branch, "{restored:?}");
+    assert!(snapshot.next_action.is_some());
+    assert_eq!(git(&worktree, &["rev-parse", "HEAD"]).trim(), head);
+    assert!(
+        git(&worktree, &["log", "--format=%s", "-3"]).contains("local only"),
+        "the commits are visible"
+    );
+    assert!(
+        git_ok(
+            &root,
+            &[
+                "rev-parse",
+                "--verify",
+                &format!("refs/heads/{}-restored", session.branch)
+            ]
+        ),
+        "recreated on a -restored branch"
+    );
+}
+
+#[test]
+fn a_detached_checkout_with_local_commits_is_gated_then_restored_at_its_head() {
+    off_branch_round_trip("detached", |worktree, _| {
+        git(worktree, &["checkout", "-q", "--detach"]);
+        std::fs::write(worktree.join("local.txt"), "x\n").unwrap();
+        git(worktree, &["add", "local.txt"]);
+        git(worktree, &["commit", "-qm", "local only"]);
+    });
+}
+
+#[test]
+fn a_force_moved_branch_is_gated_then_restored_at_its_head() {
+    off_branch_round_trip("force moved", |worktree, main| {
+        std::fs::write(worktree.join("local.txt"), "x\n").unwrap();
+        git(worktree, &["add", "local.txt"]);
+        git(worktree, &["commit", "-qm", "local only"]);
+        let branch = git(worktree, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .trim()
+            .to_string();
+        git(worktree, &["checkout", "-q", "--detach"]);
+        git(worktree, &["branch", "-f", &branch, main]);
+    });
+}
+
+#[test]
+fn a_clean_branch_at_head_is_still_removed_in_report_only_mode() {
+    let (_owner, _storage, mut broker) = fixture();
+    let (session, worktree) = closed(&mut broker, "branch at head", |worktree| {
+        std::fs::write(worktree.join("local.txt"), "x\n").unwrap();
+        git(worktree, &["add", "local.txt"]);
+        git(worktree, &["commit", "-qm", "on the branch"]);
+    });
+    assert!(!broker.retirement_force_enabled());
+
+    let report = run(&mut broker);
+
+    assert_eq!(report.retired_clean, 1, "{report:#?}");
+    assert!(gone(&worktree));
+    assert!(is_cleaned(&broker, session.id));
+}
+
+#[test]
+fn a_moved_base_names_the_saved_head_and_suggests_a_branch() {
+    let (_owner, _storage, mut broker) = fixture();
+    let root = broker.main_root().to_path_buf();
+    enforce(&broker, true);
+    let (session, worktree) = closed(&mut broker, "base moved", |worktree| {
+        std::fs::write(worktree.join("base.txt"), "session edit\n").unwrap();
+    });
+    let head = git(&worktree, &["rev-parse", "HEAD"]).trim().to_string();
+    assert_eq!(run(&mut broker).retired_clean, 1);
+    let scratch = root.parent().unwrap().join("branch-mover-2");
+    git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            &scratch.to_string_lossy(),
+            &session.branch,
+        ],
+    );
+    std::fs::write(scratch.join("other.txt"), "someone else\n").unwrap();
+    git(&scratch, &["add", "other.txt"]);
+    git(&scratch, &["commit", "-qm", "moved"]);
+    let tip = git(&scratch, &["rev-parse", "HEAD"]).trim().to_string();
+    git(
+        &root,
+        &[
+            "update-ref",
+            &format!("refs/heads/{}", session.branch),
+            &tip,
+        ],
+    );
+    git(
+        &root,
+        &["worktree", "remove", "--force", &scratch.to_string_lossy()],
+    );
+
+    drop(crate::broker::take_last_checkout_restore());
+    assert!(broker.recreate_retired_checkout(&worktree).unwrap());
+    let restored = crate::broker::take_last_checkout_restore().expect("a restore report");
+    let snapshot = restored.snapshot.as_ref().unwrap();
+    assert_eq!(snapshot.status, "base_moved", "{restored:?}");
+    let next = snapshot.next_action.as_deref().unwrap();
+    assert!(
+        next.contains(&head) && next.contains("git switch -c"),
+        "{next}"
     );
 }

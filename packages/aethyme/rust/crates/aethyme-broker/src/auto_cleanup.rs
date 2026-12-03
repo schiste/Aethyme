@@ -4501,7 +4501,7 @@ pub(crate) fn unclean_reason(
 /// refused every run what the plan had just approved. The directory is
 /// walked again here, under the claim, so a file written into it after the
 /// plan still keeps the checkout.
-#[cfg_attr(not(test), allow(dead_code))] // Phase 5 of the checkout lifecycle redesign deletes this.
+#[allow(dead_code)] // Phase 5 of the checkout lifecycle redesign deletes this.
 pub(crate) fn unclean_reason_for_retirement(
     worktree: &Path,
     branch: Option<&str>,

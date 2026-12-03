@@ -802,9 +802,10 @@ pub(super) fn holds_more_than_head(
         .is_some())
 }
 
-/// The HEAD commit the snapshot of `session_id` records, read from the
-/// repository `folder` belongs to.
-pub(super) fn snapshot_head_of(folder: &Path, session_id: i64) -> Option<String> {
+/// The HEAD commit the snapshot of `session_id` records, and whether it is
+/// the empty root of an unborn HEAD, read from the repository `folder`
+/// belongs to.
+pub(super) fn snapshot_head_of(folder: &Path, session_id: i64) -> Option<(String, bool)> {
     let ctx = Ctx::new(folder, None).ok()?;
     let envelope = ctx
         .probe(&[
@@ -814,7 +815,8 @@ pub(super) fn snapshot_head_of(folder: &Path, session_id: i64) -> Option<String>
             &format!("{}^{{commit}}", snapshot_ref(session_id)),
         ])
         .ok()??;
-    describe_existing(&ctx, &envelope).ok()??.0.head.into()
+    let snapshot = describe_existing(&ctx, &envelope).ok()??.0;
+    Some((snapshot.head, snapshot.unborn))
 }
 
 /// Take (or reuse) the snapshot of `folder`. Writes objects and one ref,

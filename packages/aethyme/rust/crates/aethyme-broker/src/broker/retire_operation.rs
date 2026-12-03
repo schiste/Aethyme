@@ -30,7 +30,7 @@
 //! included) are returned for the caller to pin. Immediately before the
 //! checkout moves, [`sources_unchanged`] re-checks every archived source.
 //! Copies are private (files 0600, directories 0700) under a 0700 root.
-#![cfg_attr(not(test), allow(dead_code))]
+#![allow(dead_code)]
 
 use super::*;
 use std::io::{Read, Write};

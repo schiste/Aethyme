@@ -513,16 +513,16 @@ pub(crate) fn process_use_failure(
 /// An archive (written, read back, re-planned, then the checkout moved) is
 /// started only with at least this much of the lane's deadline left;
 /// otherwise the lap stops at that checkout and the next run starts with it.
-#[cfg_attr(not(test), allow(dead_code))] // Phase 5 of the checkout lifecycle redesign deletes this.
+#[allow(dead_code)] // Phase 5 of the checkout lifecycle redesign deletes this.
 const RETIRE_ARCHIVE_MIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(90);
 
 /// A lane judgement granted at least this much of its 5-minute slice had a
 /// full one: cut short, it would be cut again.
-#[cfg_attr(not(test), allow(dead_code))] // Phase 5 of the checkout lifecycle redesign deletes this.
+#[allow(dead_code)] // Phase 5 of the checkout lifecycle redesign deletes this.
 const RETIRE_FULL_SLICE: std::time::Duration = std::time::Duration::from_secs(4 * 60);
 /// A checkout that ran out of time is left to the lane process while one ran
 /// within this long (ms); otherwise the worker tries it.
-#[cfg_attr(not(test), allow(dead_code))] // Phase 5 of the checkout lifecycle redesign deletes this.
+#[allow(dead_code)] // Phase 5 of the checkout lifecycle redesign deletes this.
 const RETIRE_LANE_RECENT_MS: i64 = 2 * 3_600_000;
 
 /// Keep details are cut to this many bytes.
@@ -737,11 +737,11 @@ fn retire_hard_stop(code: &'static str) -> Result<RetireOutcome, BrokerOpError> 
 
 /// Lets `session_id`'s move into the trash pass its archived operation
 /// state until dropped.
-#[cfg_attr(not(test), allow(dead_code))] // Phase 5 of the checkout lifecycle redesign deletes this.
+#[allow(dead_code)] // Phase 5 of the checkout lifecycle redesign deletes this.
 struct OperationStateArchivedScope(Option<i64>);
 
 impl OperationStateArchivedScope {
-    #[cfg_attr(not(test), allow(dead_code))] // Phase 5 of the checkout lifecycle redesign deletes this.
+    #[allow(dead_code)] // Phase 5 of the checkout lifecycle redesign deletes this.
     fn enter(session_id: i64) -> Self {
         Self(OPERATION_STATE_ARCHIVED.with(|cell| cell.replace(Some(session_id))))
     }
@@ -885,7 +885,7 @@ fn run_before_timed_step(run: &mut RetireRun, step: &'static str) {
 }
 
 #[cfg(not(test))]
-#[cfg_attr(not(test), allow(dead_code))] // Phase 5 of the checkout lifecycle redesign deletes this.
+#[allow(dead_code)] // Phase 5 of the checkout lifecycle redesign deletes this.
 fn run_before_timed_step(_run: &mut RetireRun, _step: &'static str) {}
 
 /// Use `cap` as the archive cap on this test thread until the guard drops.
@@ -905,7 +905,7 @@ impl Drop for RetireArchiveCapRestore {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // Phase 5 of the checkout lifecycle redesign deletes this.
+#[allow(dead_code)] // Phase 5 of the checkout lifecycle redesign deletes this.
 fn retire_archive_max_bytes() -> u64 {
     #[cfg(test)]
     if let Some(cap) = RETIRE_ARCHIVE_MAX_BYTES_FOR_TEST.with(std::cell::Cell::get) {
@@ -932,7 +932,7 @@ fn run_before_operation_move() {
 }
 
 #[cfg(not(test))]
-#[cfg_attr(not(test), allow(dead_code))] // Phase 5 of the checkout lifecycle redesign deletes this.
+#[allow(dead_code)] // Phase 5 of the checkout lifecycle redesign deletes this.
 fn run_before_operation_move() {}
 
 #[cfg(test)]
@@ -953,13 +953,13 @@ pub(crate) enum RetireOutcome {
     /// Its content is in Git: moved into the trash without an archive.
     RetiredClean,
     /// Archived, verified, then moved into the trash.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     // Phase 5 of the checkout lifecycle redesign deletes this.
     RetiredArchived { bytes: u64 },
     /// A closed session's long-abandoned merge, rebase, cherry-pick, revert
     /// or bisect: its operation state, index and changed files archived and
     /// verified, its commits pinned, then moved into the trash.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     // Phase 5 of the checkout lifecycle redesign deletes this.
     RetiredOperationArchived { bytes: u64 },
     /// Removed past its deadline, with the transient keeps it overrode
@@ -989,13 +989,13 @@ impl RetireOutcome {
 }
 
 /// Paths named in an `archive_too_large` keep, at most.
-#[cfg_attr(not(test), allow(dead_code))] // Phase 5 of the checkout lifecycle redesign deletes this.
+#[allow(dead_code)] // Phase 5 of the checkout lifecycle redesign deletes this.
 const LARGEST_PATHS_NAMED: usize = 5;
 
 /// The keep detail of a checkout whose archive would exceed the cap: the
 /// total and its largest untracked or ignored files, by size (paths and
 /// sizes only), plus the patches when they are large.
-#[cfg_attr(not(test), allow(dead_code))] // Phase 5 of the checkout lifecycle redesign deletes this.
+#[allow(dead_code)] // Phase 5 of the checkout lifecycle redesign deletes this.
 fn largest_paths_detail(plan: &crate::cleanup_resolve::CleanupResolvePlan, bytes: u64) -> String {
     let mut files = plan
         .untracked_files
@@ -1099,7 +1099,7 @@ fn kept_counter(code: &'static str) -> &'static str {
 /// checkout unclean, by the reason proof 3 gave
 /// ([`crate::auto_cleanup::kept_reason_code`]): each cause is counted on its
 /// own instead of one `changed`.
-#[cfg_attr(not(test), allow(dead_code))] // Phase 5 of the checkout lifecycle redesign deletes this.
+#[allow(dead_code)] // Phase 5 of the checkout lifecycle redesign deletes this.
 fn recheck_keep_code(reason: &str) -> &'static str {
     // By the reason's own opening words first: a stash entry quotes its
     // commit subject, which may hold any other code's words.
@@ -1143,9 +1143,9 @@ pub(crate) struct ArchiveDenialBackoff {
 const CHECKOUT_RETIREMENT_ARCHIVE_DENIED_KEY: &str = "checkout_retirement.archive_denied";
 /// The first back-off after repeated destination denials, doubling to
 /// [`ARCHIVE_DENIAL_BACKOFF_MAX_MS`].
-#[cfg_attr(not(test), allow(dead_code))] // Phase 5 of the checkout lifecycle redesign deletes this.
+#[allow(dead_code)] // Phase 5 of the checkout lifecycle redesign deletes this.
 const ARCHIVE_DENIAL_BACKOFF_FIRST_MS: i64 = 10 * 60 * 1_000;
-#[cfg_attr(not(test), allow(dead_code))] // Phase 5 of the checkout lifecycle redesign deletes this.
+#[allow(dead_code)] // Phase 5 of the checkout lifecycle redesign deletes this.
 const ARCHIVE_DENIAL_BACKOFF_MAX_MS: i64 = 6 * 3_600_000;
 /// Consecutive denials at or above which `broker status` says so.
 pub(crate) const ARCHIVE_DENIAL_ADVICE_AT: u32 = 3;
@@ -1154,7 +1154,7 @@ impl ArchiveDenialBackoff {
     /// After one more destination denial at `now_ms`: the first is retried
     /// by the next run; from the second on, archives wait 10 minutes,
     /// doubling to 6 hours.
-    #[cfg_attr(not(test), allow(dead_code))] // Phase 5 of the checkout lifecycle redesign deletes this.
+    #[allow(dead_code)] // Phase 5 of the checkout lifecycle redesign deletes this.
     pub(crate) fn after_denial(self, now_ms: i64) -> Self {
         let consecutive = self.consecutive.saturating_add(1);
         let until_ms = if consecutive < 2 {
@@ -1174,7 +1174,7 @@ impl ArchiveDenialBackoff {
     }
 
     /// Archives wait at `now_ms`.
-    #[cfg_attr(not(test), allow(dead_code))] // Phase 5 of the checkout lifecycle redesign deletes this.
+    #[allow(dead_code)] // Phase 5 of the checkout lifecycle redesign deletes this.
     pub(crate) fn waiting(self, now_ms: i64) -> bool {
         now_ms < self.until_ms
     }
@@ -1266,7 +1266,7 @@ pub(crate) struct RetireRun {
     process_use: Option<Result<std::rc::Rc<crate::reclaim::OpenFileSnapshot>, String>>,
     /// When [`Self::process_use`] was observed.
     process_use_taken_at: Option<Instant>,
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     // Phase 5 of the checkout lifecycle redesign deletes this.
     plan_context: Option<crate::cleanup_resolve::CleanupResolveRetirementContext>,
     deadline: Instant,
@@ -1277,7 +1277,7 @@ pub(crate) struct RetireRun {
     inline: bool,
     /// An operation state older than this (ms) in a closed session's
     /// checkout is abandoned: archived, then the checkout is retired.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     // Phase 5 of the checkout lifecycle redesign deletes this.
     abandoned_operation_after_ms: i64,
     /// The refusing step's own words for the last keep, if it had any.
@@ -1290,7 +1290,7 @@ pub(crate) struct RetireRun {
     /// The environment refused an archive write this run (`EPERM` or
     /// `EACCES`: this worker inherited a sandboxed caller's sandbox, or a
     /// volume refused writes): no further archive is attempted this run.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     // Phase 5 of the checkout lifecycle redesign deletes this.
     archive_environment_denied: bool,
     /// The plan inspections this run started and how they ended.
@@ -1365,7 +1365,7 @@ impl InspectionStats {
 
 impl RetireRun {
     /// The keep of a checkout whose plan left too little time for its archive.
-    #[cfg_attr(not(test), allow(dead_code))] // Phase 5 of the checkout lifecycle redesign deletes this.
+    #[allow(dead_code)] // Phase 5 of the checkout lifecycle redesign deletes this.
     fn archive_deferred_keep(&mut self, session_id: i64) -> &'static str {
         if self.lane_end.is_some() {
             self.out_of_time_keep(session_id)
@@ -1379,7 +1379,7 @@ impl RetireRun {
     /// redone from nothing every slice. After less, the lap stops there once
     /// per run (`cut_short`), for the next slice to give it a whole one.
     /// Otherwise `deadline`: no verdict, judged again by the next lap.
-    #[cfg_attr(not(test), allow(dead_code))] // Phase 5 of the checkout lifecycle redesign deletes this.
+    #[allow(dead_code)] // Phase 5 of the checkout lifecycle redesign deletes this.
     fn out_of_time_keep(&mut self, session_id: i64) -> &'static str {
         if self.lane_end.is_none() {
             "deadline"
@@ -1605,6 +1605,9 @@ pub(crate) struct SnapshotRestore {
     /// The checkout was not at the snapshot's HEAD: the state was applied on
     /// the branch's new tip.
     pub base_moved: bool,
+    /// The snapshot's HEAD is not on the session branch: the checkout is at
+    /// H, on a `<branch>-restored` branch or detached, not on the branch tip.
+    pub off_branch: bool,
     /// Paths the apply could not merge.
     pub conflicted: Vec<String>,
     /// What to do when the edits did not come back whole.
@@ -1687,26 +1690,30 @@ impl CheckoutRestored {
             lines.push(format!("  reconcile: {}", detached.reconcile_command));
         }
         if let Some(snapshot) = &self.snapshot {
+            if snapshot.off_branch {
+                lines.push(format!(
+                    "WARNING: the saved commits are not on branch {}; the checkout is at the saved HEAD, not the branch tip.",
+                    self.branch
+                ));
+            }
             match snapshot.status {
                 "restored" => {}
                 "base_moved" => lines.push(format!(
                     "WARNING: branch {} moved since the checkout was removed; its saved edits were applied on the new tip and could not be verified.",
                     self.branch
                 )),
-                status => {
-                    lines.push(format!(
-                        "WARNING: {status}: the saved edits did not apply cleanly{}; the snapshot ref {} is kept.",
-                        if snapshot.conflicted.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" ({})", snapshot.conflicted.join(", "))
-                        },
-                        self.archive.display()
-                    ));
-                    if let Some(next) = &snapshot.next_action {
-                        lines.push(format!("  next: {next}"));
-                    }
-                }
+                status => lines.push(format!(
+                    "WARNING: {status}: the saved edits did not apply cleanly{}; the snapshot ref {} is kept.",
+                    if snapshot.conflicted.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", snapshot.conflicted.join(", "))
+                    },
+                    self.archive.display()
+                )),
+            }
+            if let Some(next) = &snapshot.next_action {
+                lines.push(format!("  next: {next}"));
             }
         }
         lines.push(format!(
@@ -1737,6 +1744,43 @@ thread_local! {
 /// thread performed, if any (taken once).
 pub(crate) fn take_last_checkout_restore() -> Option<CheckoutRestored> {
     LAST_CHECKOUT_RESTORE.with(|cell| cell.borrow_mut().take())
+}
+
+/// The next step after restoring a checkout from its snapshot, `None` when
+/// nothing needs doing.
+#[allow(clippy::too_many_arguments)]
+fn snapshot_next_action(
+    status: &str,
+    path: &Path,
+    snapshot_ref: &str,
+    branch: &str,
+    head: Option<&str>,
+    base_moved: bool,
+    off_branch: bool,
+    restored_branch: Option<&str>,
+) -> Option<String> {
+    let mut steps = Vec::new();
+    if !matches!(status, "restored" | "base_moved") {
+        steps.push(format!(
+            "resolve the conflicts in {}, or inspect the saved state with `git log -p {snapshot_ref}`",
+            path.display()
+        ));
+    }
+    if off_branch {
+        let place = restored_branch.map_or_else(
+            || "detached at the saved HEAD".to_string(),
+            |name| format!("on branch {name}"),
+        );
+        steps.push(format!(
+            "the saved commits are not on {branch}; the checkout is {place}: compare with `git log --oneline {branch}..{}` before choosing",
+            head.unwrap_or("HEAD")
+        ));
+    } else if base_moved && let Some(head) = head {
+        steps.push(format!(
+            "branch {branch} moved past the saved HEAD {head}; to keep the saved state on its own branch run `git switch -c {branch}-restored {head}`"
+        ));
+    }
+    (!steps.is_empty()).then(|| steps.join("; "))
 }
 
 /// What one retirement run did.
@@ -1851,7 +1895,7 @@ pub(crate) struct CheckoutRetirementProgress {
 
 /// Whether a plan refusal is an inspection that could not complete (a Git
 /// listing that failed or timed out), not a verdict about the checkout.
-#[cfg_attr(not(test), allow(dead_code))] // Phase 5 of the checkout lifecycle redesign deletes this.
+#[allow(dead_code)] // Phase 5 of the checkout lifecycle redesign deletes this.
 fn inspection_failed(error: &BrokerOpError) -> bool {
     match error {
         BrokerOpError::CleanupResolveRefused { reason, .. } => {
@@ -2654,7 +2698,7 @@ impl Broker {
 
     /// Whether a remembered attempt ran out of time on `session`'s checkout
     /// as it is now (same HEAD and index).
-    #[cfg_attr(not(test), allow(dead_code))] // Phase 5 of the checkout lifecycle redesign deletes this.
+    #[allow(dead_code)] // Phase 5 of the checkout lifecycle redesign deletes this.
     fn ran_out_of_time(&self, session: &Session) -> bool {
         self.checkout_retirement_keeps()
             .get(&session.id)
@@ -2666,7 +2710,7 @@ impl Broker {
     }
 
     /// Whether a lane process of this repository ran a slice recently.
-    #[cfg_attr(not(test), allow(dead_code))] // Phase 5 of the checkout lifecycle redesign deletes this.
+    #[allow(dead_code)] // Phase 5 of the checkout lifecycle redesign deletes this.
     fn retirement_lane_ran_recently(&self) -> bool {
         let last_at_ms = self.checkout_retirement_lane_record().last_at_ms;
         crate::clock::epoch_ms().saturating_sub(last_at_ms) < RETIRE_LANE_RECENT_MS
@@ -3783,8 +3827,9 @@ impl Broker {
             // on: until then reuse is not proven to bring them back for
             // every reader, so report-only means no dirty checkout leaves.
             if !self.retirement_force_enabled() {
-                let dirty =
-                    super::snapshot::holds_more_than_head(&worktree, &snapshot).unwrap_or(true);
+                let dirty = super::snapshot::holds_more_than_head(&worktree, &snapshot)
+                    .unwrap_or(true)
+                    || self.snapshot_head_off_branch(&session, &snapshot);
                 if dirty {
                     crate::phase_telemetry::add(
                         "checkout_retirement_would_remove_dirty",
@@ -3941,7 +3986,7 @@ impl Broker {
         self.meta_json(CHECKOUT_RETIREMENT_ARCHIVE_DENIED_KEY)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // Phase 5 of the checkout lifecycle redesign deletes this.
+    #[allow(dead_code)] // Phase 5 of the checkout lifecycle redesign deletes this.
     fn record_archive_denial_backoff(&self, backoff: ArchiveDenialBackoff) {
         if backoff == self.archive_denial_backoff() {
             return;
@@ -3961,7 +4006,7 @@ impl Broker {
     /// protected ignored files, verified by reading them back; pin every
     /// commit the state names; then move the checkout into the trash under
     /// the lifecycle claim. Any failure keeps the checkout.
-    #[cfg_attr(not(test), allow(dead_code))] // Phase 5 of the checkout lifecycle redesign deletes this.
+    #[allow(dead_code)] // Phase 5 of the checkout lifecycle redesign deletes this.
     fn retire_abandoned_operation(
         &mut self,
         session: &Session,
@@ -5760,6 +5805,33 @@ impl Broker {
         Ok(())
     }
 
+    /// Whether the snapshot's HEAD commit is missing from the session
+    /// branch (a detached HEAD with local commits, or a branch force-moved
+    /// away from it), or, with the branch gone, from the default branch: the
+    /// work is then in H alone, which only the snapshot keeps in view.
+    pub(super) fn snapshot_head_off_branch(
+        &self,
+        session: &Session,
+        snapshot: &super::snapshot::Snapshot,
+    ) -> bool {
+        if snapshot.unborn {
+            return false;
+        }
+        let repo = self.repo_handle();
+        let branch_ref = format!("refs/heads/{}", session.branch);
+        let contained = |reference: &str| {
+            repo.is_ancestor_checked(&snapshot.head, reference)
+                .unwrap_or(false)
+        };
+        if repo.resolve_ref(&branch_ref).is_some() {
+            return !contained(&branch_ref);
+        }
+        match self.default_branch_tip() {
+            Ok((_, local_ref, _)) => !contained(&local_ref),
+            Err(_) => true,
+        }
+    }
+
     /// Bring a checkout retired after a snapshot back: the session branch
     /// (or, when it is gone, the snapshot's HEAD) checked out at `path`,
     /// then `git stash apply --index` of the snapshot's working-tree commit,
@@ -5776,13 +5848,43 @@ impl Broker {
         let started = std::time::Instant::now();
         let snapshot_ref = super::snapshot::snapshot_ref(session.id);
         let branch_ref = format!("refs/heads/{}", session.branch);
-        let branch_recreated = self.repo_handle().resolve_ref(&branch_ref).is_none();
-        if branch_recreated {
-            let head = super::snapshot::snapshot_head_of(self.main_root(), session.id)
-                .ok_or("the snapshot names no HEAD to recreate the branch at")?;
+        let branch_exists = self.repo_handle().resolve_ref(&branch_ref).is_some();
+        let recorded = super::snapshot::snapshot_head_of(self.main_root(), session.id);
+        let off_branch = branch_exists
+            && recorded.as_ref().is_some_and(|(head, unborn)| {
+                !*unborn
+                    && !self
+                        .repo_handle()
+                        .is_ancestor_checked(head, &branch_ref)
+                        .unwrap_or(false)
+            });
+        let branch_recreated = !branch_exists;
+        // The new branch (or detached HEAD) the saved commits sit on when the
+        // session branch does not contain them.
+        let mut restored_branch = None;
+        if branch_recreated || off_branch {
+            let (head, _) = recorded
+                .clone()
+                .ok_or("the snapshot names no HEAD to recreate the checkout at")?;
+            let mut args = vec!["worktree".to_string(), "add".to_string()];
+            if branch_recreated {
+                args.extend(["-b".into(), session.branch.clone()]);
+            } else {
+                let name = format!("{}-restored", session.branch);
+                if self
+                    .repo_handle()
+                    .resolve_ref(&format!("refs/heads/{name}"))
+                    .is_none()
+                {
+                    args.extend(["-b".into(), name.clone()]);
+                    restored_branch = Some(name);
+                } else {
+                    args.push("--detach".into());
+                }
+            }
             let mut command = crate::git::git_command();
             command
-                .args(["worktree", "add", "-b", &session.branch])
+                .args(&args)
                 .arg(path)
                 .arg(&head)
                 .current_dir(self.main_root());
@@ -5805,7 +5907,7 @@ impl Broker {
         } else {
             self.recreate_checkout_from_branch(session, path)?;
         }
-        let recorded_head = super::snapshot::snapshot_head_of(path, session.id);
+        let recorded_head = recorded.as_ref().map(|(head, _)| head.clone());
         let restored = super::snapshot::restore_from_snapshot(
             path,
             session.id,
@@ -5850,12 +5952,17 @@ impl Broker {
                 SnapshotRestore {
                     status,
                     base_moved,
-                    next_action: (!matches!(status, "restored" | "base_moved")).then(|| {
-                        format!(
-                            "resolve the conflicts in {}, or inspect the saved state with `git log -p {snapshot_ref}`",
-                            path.display()
-                        )
-                    }),
+                    off_branch,
+                    next_action: snapshot_next_action(
+                        status,
+                        path,
+                        &snapshot_ref,
+                        &session.branch,
+                        recorded_head.as_deref(),
+                        base_moved,
+                        off_branch,
+                        restored_branch.as_deref(),
+                    ),
                     conflicted,
                 },
             );
@@ -6258,6 +6365,10 @@ mod tests {
                 broker.forget_keep(session.id);
                 report.retired_archived += 1;
             }
+        }
+        if report.retired_archived > 0 {
+            // What the lane's run does after it archived something.
+            broker.record_recovery_archive_bound(deadline);
         }
         let rest = run(broker);
         report.retired_clean += rest.retired_clean;
