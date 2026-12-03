@@ -53,6 +53,8 @@ use crate::ref_backlog::{RuleSummary, run_git};
 /// Days after which these refs, archives and tombstones expire.
 pub(crate) const EXPIRY_DAYS: u32 = 30;
 const EXPIRY_MS: i64 = EXPIRY_DAYS as i64 * 86_400_000;
+/// How long after the cleaned time a tombstone's "nothing left" counts.
+const SETTLED_MS: i64 = 3 * 86_400_000;
 /// Refs one `update-ref --stdin` transaction deletes at most.
 pub(crate) const BATCH_REFS: usize = 2_000;
 /// Refs one pass removes at most: the migration of ~13,800 refs takes three.
@@ -136,6 +138,7 @@ kept_counters! {
     "snapshot" / "session_unknown",
     "snapshot" / "checkout_exists",
     "snapshot" / "close_time_unknown",
+    "snapshot" / "created_time_unknown",
     "snapshot" / "young",
     "snapshot" / "unparseable_name",
     "snapshot" / "delete_refused",
@@ -261,6 +264,9 @@ struct RefEntry {
     name: String,
     oid: String,
     kind: Kind,
+    /// When the commit the ref names was created (its committer date), when
+    /// readable: a snapshot's own age.
+    created_ms: Option<i64>,
 }
 
 /// A ref's verdict.
@@ -405,7 +411,7 @@ fn list_refs(root: &Path) -> Result<Vec<RefEntry>, String> {
         &[
             "for-each-ref",
             "--sort=refname",
-            "--format=%(objectname) %(refname)",
+            "--format=%(objectname) %(refname) %(creatordate:unix)",
             PREREQUISITE_PREFIX,
             RETIRED_PREFIX,
             SNAPSHOT_PREFIX,
@@ -417,9 +423,14 @@ fn list_refs(root: &Path) -> Result<Vec<RefEntry>, String> {
         std::str::from_utf8(&output.stdout).map_err(|_| "ref listing was not UTF-8".to_string())?;
     let mut entries = Vec::new();
     for line in text.lines() {
-        let Some((oid, name)) = line.split_once(' ') else {
+        let mut fields = line.splitn(3, ' ');
+        let (Some(oid), Some(name)) = (fields.next(), fields.next()) else {
             return Err("ref listing line was malformed".into());
         };
+        let created_ms = fields
+            .next()
+            .and_then(|seconds| seconds.trim().parse::<i64>().ok())
+            .map(|seconds| seconds.saturating_mul(1000));
         let kind = if name.starts_with(PREREQUISITE_PREFIX) {
             Kind::RecoveryPrerequisite
         } else if name.starts_with(RETIRED_PREFIX) {
@@ -433,6 +444,7 @@ fn list_refs(root: &Path) -> Result<Vec<RefEntry>, String> {
             name: name.to_string(),
             oid: oid.to_string(),
             kind,
+            created_ms,
         });
     }
     entries.sort_by(|left, right| left.name.cmp(&right.name));
@@ -733,10 +745,24 @@ impl crate::Broker {
                 if checkout_folder_exists(session) {
                     return Verdict::Keep("checkout_exists");
                 }
-                match session.closed_at.or(session.cleanup_completed_at) {
-                    None => Verdict::Keep("close_time_unknown"),
-                    Some(at) if expired(at, now) => Verdict::Remove,
-                    Some(_) => Verdict::Keep("young"),
+                // Aged from the snapshot's own creation, and from the time
+                // its checkout went (a cleaned session's time), never from
+                // the close alone: a session closed 100 days ago is
+                // snapshotted when it is retired, and that snapshot may be
+                // the only copy of its work. Unreadable: kept.
+                let Some(created) = entry.created_ms else {
+                    return Verdict::Keep("created_time_unknown");
+                };
+                let Some(closed) = session.closed_at.or(session.cleanup_completed_at) else {
+                    return Verdict::Keep("close_time_unknown");
+                };
+                let anchor = created
+                    .max(closed)
+                    .max(session.cleanup_completed_at.unwrap_or(i64::MIN));
+                if expired(anchor, now) {
+                    Verdict::Remove
+                } else {
+                    Verdict::Keep("young")
                 }
             }
             Kind::Retired => {
@@ -767,8 +793,7 @@ impl crate::Broker {
                 match cleaned_or_closed_at(session) {
                     Some(at) if expired(at, now) => Verdict::Remove,
                     Some(_) => Verdict::Keep("young"),
-                    // No time to judge by: only a cleaned session goes.
-                    None if session.cleanup_state == State::Cleaned => Verdict::Remove,
+                    // No time to judge by: never removed.
                     None => Verdict::Keep("age_unknown"),
                 }
             }
@@ -776,22 +801,18 @@ impl crate::Broker {
     }
 
     /// The session ids that have an archive directory (owned or not,
-    /// finished or partial) in any archive directory of this repository, from
-    /// names alone. `None` when a directory cannot be read.
+    /// finished or partial) in any archive root of this repository, from
+    /// names alone. `None` when any root an archive may be in cannot be
+    /// resolved or read: a pool whose volume is away, an unverifiable
+    /// binding, an unreachable storage root. A missing root counts as empty
+    /// only when it is plainly absent (`CheckedArchiveRoot::plainly_absent`).
     pub(crate) fn archive_directory_sessions(&self) -> Option<BTreeSet<i64>> {
         let _span = crate::phase_telemetry::span("ref_backlog_aethyme_archive_names");
-        let mut directories = Vec::new();
-        if let Ok(host) = self.recovery_archive_root() {
-            directories.push(host);
-        }
-        directories.extend(self.pool_recovery_archive_root(false));
-        directories.extend(self.storage_recovery_archive_dirs());
+        let roots = self.checked_recovery_archive_roots()?;
         let mut found = BTreeSet::new();
-        for directory in directories {
-            let entries = match std::fs::read_dir(&directory) {
-                Ok(entries) => entries,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(_) => return None,
+        for root in roots {
+            let Some(entries) = root.read().ok()? else {
+                continue;
             };
             for entry in entries {
                 let entry = entry.ok()?;
@@ -866,7 +887,12 @@ impl crate::Broker {
             let archive_is_gone =
                 tombstone::note_archive(&note).is_none_or(|archive| archive_gone(&archive));
             let snapshot_is_gone = !snapshot_sessions.contains(&session.id);
-            if !(aged || (archive_is_gone && snapshot_is_gone)) {
+            // Nothing left to name is not enough on its own right after the
+            // retirement: a snapshot that failed or is not written yet looks
+            // the same. The retirement deadline's three days must have passed.
+            let settled = cleaned_or_closed_at(session)
+                .is_some_and(|at| now.saturating_sub(at) >= SETTLED_MS);
+            if !(aged || (archive_is_gone && snapshot_is_gone && settled)) {
                 let reason = if !archive_is_gone {
                     "archive_present"
                 } else if !snapshot_is_gone {

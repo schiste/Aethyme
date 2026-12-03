@@ -122,6 +122,35 @@ impl Fixture {
         self.head()
     }
 
+    /// An empty commit whose committer date is `days_ago` days old.
+    fn commit_aged(&self, name: &str, days_ago: i64) -> String {
+        let date = format!(
+            "{} +0000",
+            crate::clock::epoch_ms() / 1000 - days_ago * 86_400
+        );
+        let output = Command::new("git")
+            .args(["commit", "-q", "--allow-empty", "-m", name])
+            .current_dir(&self.root)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .env("GIT_AUTHOR_DATE", &date)
+            .env("GIT_COMMITTER_DATE", &date)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        self.head()
+    }
+
+    /// A pass whose clock reads `days` days later than the wall clock.
+    fn pass_later(&self, days: i64) -> AethymeRefsReport {
+        self.pass(Limits {
+            now_ms: Some(crate::clock::epoch_ms() + days * DAY_MS),
+            ..Limits::PRODUCTION
+        })
+    }
+
     fn set_ref(&self, name: &str, oid: &str) {
         git(&self.root, &["update-ref", name, oid]);
     }
@@ -175,12 +204,13 @@ fn a_closed_sessions_snapshot_keeps_while_its_checkout_exists_and_goes_when_both
     let mut fixture = fixture();
     let session = fixture.session("closed");
     let young = fixture.session("young");
-    let head = fixture.head();
+    let old_commit = fixture.commit_aged("old snapshot", 40);
+    let young_commit = fixture.commit_aged("young snapshot", 5);
     fixture.set_state(session.id, State::Closed { days_ago: Some(40) });
     fixture.set_state(young.id, State::Closed { days_ago: Some(5) });
     fixture.move_checkout_away(young.id);
-    fixture.set_ref(&snapshot_ref(session.id), &head);
-    fixture.set_ref(&snapshot_ref(young.id), &head);
+    fixture.set_ref(&snapshot_ref(session.id), &old_commit);
+    fixture.set_ref(&snapshot_ref(young.id), &young_commit);
 
     // The checkout folder of the old one is still there.
     let report = fixture.pass(Limits::PRODUCTION);
@@ -226,6 +256,7 @@ fn a_ref_that_moved_since_it_was_read_survives_the_batch() {
         name: name.to_string(),
         oid: first.clone(),
         kind: Kind::Retired,
+        created_ms: None,
     };
     let (entry_a, entry_b) = (read(a), read(b));
     // A concurrent writer moves `b` after the listing.
@@ -377,11 +408,7 @@ fn orphan_prerequisite_refs_go_only_when_the_session_is_cleaned_and_old_enough()
     let report = fixture.pass(Limits::PRODUCTION);
 
     assert!(!fixture.exists(&name(old.id)), "{report:?}");
-    assert!(
-        !fixture.exists(&name(undated_cleaned.id)),
-        "no time to judge by, but cleaned: {report:?}"
-    );
-    for id in [young.id, open.id, undated_closed.id] {
+    for id in [young.id, open.id, undated_closed.id, undated_cleaned.id] {
         assert!(fixture.exists(&name(id)), "{id}: {report:?}");
     }
     assert_eq!(
@@ -396,7 +423,7 @@ fn orphan_prerequisite_refs_go_only_when_the_session_is_cleaned_and_old_enough()
     );
     assert_eq!(
         kept(&report, "recovery_prerequisite_age_unknown"),
-        1,
+        2,
         "{report:?}"
     );
 }
@@ -442,7 +469,7 @@ fn a_tombstone_expires_thirty_days_after_the_cleaned_time_or_once_nothing_it_nam
     for (session, days) in [
         (&old, 40),
         (&young_with_snapshot, 3),
-        (&young_bare, 3),
+        (&young_bare, 5),
         (&young_open_archive, 3),
     ] {
         fixture.set_state(
@@ -588,5 +615,85 @@ fn the_rule_is_off_when_stale_git_litter_pruning_is_off_and_runs_in_the_lane_oth
             .unwrap()
             .is_some(),
         "the rule is scheduled"
+    );
+}
+
+#[test]
+fn a_snapshot_taken_at_retirement_of_a_long_closed_session_keeps_it_and_its_tombstone_for_thirty_days()
+ {
+    let mut fixture = fixture();
+    let session = fixture.session("closed long ago");
+    let path = Path::new(&session.worktree_path).to_path_buf();
+    let _ = Command::new("git")
+        .args(["worktree", "remove", "--force", path.to_str().unwrap()])
+        .current_dir(&fixture.root)
+        .output();
+    let _ = std::fs::remove_dir_all(&path);
+    tombstone::write_tombstone_note(&path, &tombstone_note()).unwrap();
+    // Closed 60 days ago, retired (cleaned) and snapshotted now.
+    fixture.set_state(session.id, State::Cleaned { days_ago: Some(60) });
+    fixture
+        .broker
+        .store_ref()
+        .connection()
+        .execute(
+            "UPDATE sessions SET cleanup_completed_at = ?1 WHERE id = ?2",
+            rusqlite::params![crate::clock::epoch_ms(), session.id],
+        )
+        .unwrap();
+    let head = fixture.head();
+    fixture.set_ref(&snapshot_ref(session.id), &head);
+
+    let report = fixture.pass_later(0);
+    assert!(fixture.exists(&snapshot_ref(session.id)), "{report:?}");
+    assert!(path.exists(), "{report:?}");
+    assert_eq!(kept(&report, "snapshot_young"), 1, "{report:?}");
+
+    // Even a day before the snapshot is 30 days old.
+    let report = fixture.pass_later(29);
+    assert!(fixture.exists(&snapshot_ref(session.id)), "{report:?}");
+    assert!(path.exists(), "{report:?}");
+
+    // 31 days after the snapshot both go.
+    let report = fixture.pass_later(31);
+    assert!(!fixture.exists(&snapshot_ref(session.id)), "{report:?}");
+    assert!(!path.exists(), "{report:?}");
+}
+
+#[test]
+fn a_bound_root_that_cannot_be_read_keeps_every_prerequisite_ref() {
+    let mut fixture = fixture();
+    let session = fixture.session("orphan candidate");
+    fixture.set_state(session.id, State::Cleaned { days_ago: Some(90) });
+    let head = fixture.head();
+    let name = format!("{PREREQUISITE_PREFIX}{}/digest/target/0", session.id);
+    fixture.set_ref(&name, &head);
+    // A storage root that received archives and is away (an ejected volume).
+    let host_state = fixture._storage.host_state_dir();
+    std::fs::create_dir_all(&host_state).unwrap();
+    let storage = fixture.root.with_file_name("storage-root");
+    std::fs::create_dir_all(&storage).unwrap();
+    std::fs::write(
+        storage.join(crate::storage_ledger::STORAGE_ROOT_MARKER),
+        "adopted\n",
+    )
+    .unwrap();
+    crate::storage_ledger::check::register_root(
+        &host_state,
+        &storage,
+        crate::storage_ledger::RootKind::Storage,
+        None,
+    );
+    crate::storage_ledger::placement::record_archive_storage_root(&host_state, &storage).unwrap();
+    std::fs::rename(&storage, storage.with_file_name("storage-away")).unwrap();
+    assert!(fixture.broker.archive_directory_sessions().is_none());
+
+    let report = fixture.pass(Limits::PRODUCTION);
+
+    assert!(fixture.exists(&name), "{report:?}");
+    assert_eq!(
+        kept(&report, "recovery_prerequisite_archive_listing_incomplete"),
+        1,
+        "{report:?}"
     );
 }
