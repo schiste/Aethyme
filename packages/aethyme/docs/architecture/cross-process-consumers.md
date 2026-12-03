@@ -2787,8 +2787,8 @@ whole file. Now:
   so the next run resumes; otherwise it stays 30 minutes ahead.
   Read-only stores never trim. The cutoff is the one a plan made the same
   UTC day reviews: rows with `ts` older than the day's midnight UTC less
-  `command_metrics_days`. A size trigger was not added: the policy is by age,
-  so a large log within the window has nothing to remove.
+  `command_metrics_days`. The policy is by age, so a large log within the
+  window has nothing to remove by age; the byte cap below handles it.
 - **Concurrency.** It reuses the reviewed trim's protocol above: the same
   row rule (a malformed or timestamp-free line is kept), the exclusive
   `.aethyme/run/command-metrics.lock`, the `.command-metrics.jsonl-XXXXXX`
@@ -2877,6 +2877,31 @@ whole file. Now:
   `command_metrics_trim_budget_exhausted`, `command_metrics_trim_clock_suspect`,
   `command_metrics_trim_unsupported`, `command_metrics_trim_failed` and
   `command_metrics_trim_tail_recovered`.
+- **Byte cap (changed 2026-12-03).** Age alone left the busiest repository's
+  log at 835 MB (538,000 rows) inside the window. After an age pass that
+  finished (`trimmed` or `nothing_expired`), a log still larger than 256 MiB
+  (`COMMAND_METRICS_MAX_BYTES`) is cut to about 192 MiB
+  (`COMMAND_METRICS_TARGET_BYTES`) by dropping its oldest rows. The target
+  becomes a cutoff: a seek to `len - target` finds the first timestamped
+  row after it, and its `ts` is the cutoff of a second pass of the same
+  staged, locked, version-checked rewrite as the age rule, so every safety
+  rule above applies unchanged (malformed lines and rows sharing the
+  cutoff's `ts` are kept, so the result can slightly exceed the target). A
+  cap pass that runs out of budget discards its temporary (no resume
+  record) and schedules the next trim 30 minutes ahead. The two sizes are
+  constants, not `[retention]` fields, because the policy's bytes are part
+  of each plan's authorization digest; the reviewed `gc apply` stays
+  age-only. Telemetry: spans `command_metrics_trim_cap_locate` and
+  `command_metrics_trim_cap_rewrite`; the attachment
+  `command_metrics_trim_cap` with `outcome` (`trimmed`, `budget_exhausted`,
+  `clock_suspect`, `not_applied`, `unsupported`, `failed`), `max_bytes`,
+  `target_bytes`, `cutoff_ms` and, when `trimmed`, `bytes_before`,
+  `bytes_after`, `cap_bytes_dropped` and `cap_rows_dropped`; counters
+  `command_metrics_trim_cap_trimmed`, `command_metrics_trim_cap_not_needed`,
+  `command_metrics_trim_cap_budget_exhausted`,
+  `command_metrics_trim_cap_clock_suspect`,
+  `command_metrics_trim_cap_not_applied` and
+  `command_metrics_trim_cap_failed`.
 
 Covered by `gc/metrics_trim.rs` tests.
 
@@ -5365,7 +5390,7 @@ Telemetry: spans `ref_backlog_pass`, `ref_backlog_remote_tracking`, `ref_backlog
 
 Added 2026-12-02. Measured that day on the busiest repository: `.git/rr-cache` held 5.3 GiB in 1,311 entries (some 56 MB each, 1,303 older than a day) although `rerere.enabled=false` meant Git never read it (Git prunes it only in `git gc`, which Aethyme's maintenance never runs); `~/Library/Caches/Aethyme/symbol-index/v1/` held 332 `<hash>.bin` files (1.5 GiB, about 1.4 GiB untouched for over 24 h); and a six-week-old `release-verification/v0.8.29-...` checkout (150 MB) sat in host state.
 
-Rerere rule (`Broker::run_rerere_cache_lane`, `rerere_cache.rs`, meta key `rerere_cache.next_due_ms`, due hourly, run by the detached worker right after the ref-backlog lane, off with `[cleanup] prune_stale_git_litter = false`, no new key). `git config --type=bool --get rerere.enabled` decides the mode. Disabled: each `rr-cache/<40- or 64-hex id>/` whose newest file (and directory) is at least 24 h old is removed whole, each removal asking the unattended pacer first, at most 200 per pass and 20 s. Enabled, or unset (Git treats an existing cache as on): `git rerere gc` under the Git deadline, so Git's own windows apply (`gc.rerereResolved` 60 d, `gc.rerereUnresolved` 15 d, honouring both settings), run even while merges, rebases or other operations are in progress, as `git gc` does. Disabled: before removing anything the pass reads the `MERGE_RR` file of the main git directory and of every `worktrees/<name>/` git directory (records `<id>[.<variant>]<TAB><path>`, each NUL-terminated, Git's `read_rr`/`write_rr`) and never removes an `rr-cache/<id>` any of them names; abandoned `MERGE_HEAD`, `rebase-merge` and similar markers no longer block the pass. A `MERGE_RR` that exists but cannot be read or parsed skips the whole pass (`skipped: merge_rr_unreadable`), as does a scan that exhausts the 20 s pass budget (`skipped: merge_rr_scan_incomplete`); neither is counted as `operation_in_progress`, which is no longer emitted. Kept with a reason: `protected_by_merge_rr` (an old entry a worktree's `MERGE_RR` references), `too_young` (including a future mtime), `foreign_entry` (a name that is not an object id), `not_a_directory` (a link is never followed), `age_unknown`, `entry_unreadable`, `pass_cap`, `paced`, `remove_failed`. A setting Git cannot read (`skipped: rerere_setting_unreadable`) prunes nothing. When `rerere.enabled` is false in the main configuration but `extensions.worktreeConfig` is on and any `worktrees/*/config.worktree` sets it true (read with `--includes`; a `config.worktree` Git cannot read also counts as enabling it), the repository counts as enabled and the `git rerere gc` path runs. Spans `rerere_cache_pass`, `rerere_cache_merge_rr_scan`, `rerere_cache_config`, `rerere_cache_remove`, `rerere_cache_git_gc`; the command-metrics attachment `rerere_cache` carries `examined`, `entries_removed`, `bytes_removed`, `protected_by_merge_rr` (entries kept because a `MERGE_RR` names them), `merge_rr_ids` (distinct ids all `MERGE_RR` files name), `kept_by_reason` and `skipped`.
+Rerere rule (`Broker::run_rerere_cache_lane`, `rerere_cache.rs`, meta key `rerere_cache.next_due_ms`, due hourly, run by the detached worker right after the ref-backlog lane, off with `[cleanup] prune_stale_git_litter = false`, no new key). `git config --type=bool --get rerere.enabled` decides the mode. Disabled: each `rr-cache/<40- or 64-hex id>/` whose newest file (and directory) is at least 24 h old is removed whole, each removal asking the unattended pacer first, at most 200 per pass and 20 s. Enabled, or unset (Git treats an existing cache as on): `git rerere gc` under the Git deadline, so Git's own windows apply (`gc.rerereResolved` 60 d, `gc.rerereUnresolved` 15 d, honouring both settings), run even while merges, rebases or other operations are in progress, as `git gc` does. Disabled: before removing anything the pass reads the `MERGE_RR` file of the main git directory and of every `worktrees/<name>/` git directory (records `<id>[.<variant>]<TAB><path>`, each NUL-terminated, Git's `read_rr`/`write_rr`) and never removes an `rr-cache/<id>` any of them names; abandoned `MERGE_HEAD`, `rebase-merge` and similar markers no longer block the pass. A `MERGE_RR` that exists but cannot be read or parsed skips the whole pass (`skipped: merge_rr_unreadable`), as does a scan that exhausts the 20 s pass budget (`skipped: merge_rr_scan_incomplete`); neither is counted as `operation_in_progress`, which is no longer emitted. Kept with a reason: `protected_by_merge_rr` (an old entry a worktree's `MERGE_RR` references), `too_young` (including a future mtime), `foreign_entry` (a name that is not an object id), `not_a_directory` (a link is never followed), `age_unknown`, `entry_unreadable`, `pass_cap`, `paced`, `remove_failed`. A setting Git cannot read (`skipped: rerere_setting_unreadable`) prunes nothing. When `rerere.enabled` is false in the main configuration but `extensions.worktreeConfig` is on and any `worktrees/*/config.worktree` sets it true (read with `--includes`; a `config.worktree` Git cannot read also counts as enabling it), the repository counts as enabled and the `git rerere gc` path runs. Spans `rerere_cache_pass`, `rerere_cache_merge_rr_scan`, `rerere_cache_config`, `rerere_cache_remove`, `rerere_cache_git_gc`; the command-metrics attachment `rerere_cache` carries `examined`, `entries_removed`, `bytes_removed`, `protected_by_merge_rr` (entries kept because a `MERGE_RR` names them), `merge_rr_id_count` (count of distinct ids all `MERGE_RR` files name; named `merge_rr_ids` before this rename), `kept_by_reason` and `skipped`.
 
 Host cache sweep (storage ledger, `storage_ledger.rs`). Root cause of the symbol-index miss: the class was judged child by child with the top-level entry's children as the units, and the real layout is `symbol-index/v1/<hash>.bin`, so the only child was `v1`, whose newest-file time is always recent and which holds every file; no file could ever be idle on its own (the tests used an `index-N/data` layout that does not occur). Now a schema directory (`v<digits>`) under `symbol-index` is descended: each `v1/<hash>.bin` is a child (`symbol-index/v1/<hash>.bin`), and a child unchanged for 24 h is removed whatever the budget (`Policy::LruChildren { idle: 1 h, expire: 24 h }`; over budget, an hour-idle child still goes least recently used first). Removal re-reads the file's modification time just before renaming it aside, so a file written since the measurement stays. The engine rewrites a file only when it parses something new, so "used" means written; a cache hit therefore refreshes the file's modification time (`symbol_index::refresh_use`, at most once an hour per file), so an index in daily use is never aged out; the index is written to a temporary file and renamed into place. A deleted index is rebuilt on the next explore. `release-verification/<name>/` (host state, classified `release_artifacts`, entry policy overridden by name in `entry_policy`) is evicted per directory once nothing inside changed for 7 days. Existing telemetry of the ledger pass (`storage_ledger_*` spans, per-class `evictions` and `bytes_reclaimed`) covers both.
 
