@@ -166,4 +166,3 @@ Parking (`broker/park.rs`) now follows the retirement decision's order: verdict,
 **Record cap.** `checkout_park.parked` holds at most 16,384 records. A new record evicts the lowest-id clean record; a record of a dirty park is never evicted, and when only dirty ones remain no new park is recorded (refusal `records_full`).
 
 **What a park discards.** Ignored files are discarded at park time on both routes (the clean Stale route no longer has the ignored-content proof; the snapshot never reads ignored files). A clean park keeps its commits on the session branch only: a manual `git branch -D` of a parked clean session's branch loses any commits that were never pushed.
-
