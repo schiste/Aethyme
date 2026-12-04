@@ -36,7 +36,17 @@ use std::time::{Duration, Instant};
 
 use crate::git::{GitError, GitRepo, SnapshotGitCall, run_snapshot_git};
 
-use super::retire_operation::OPERATION_MARKERS;
+/// The markers whose presence says a merge, rebase, cherry-pick, revert or
+/// bisect is in progress.
+const OPERATION_MARKERS: [&str; 7] = [
+    "MERGE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "BISECT_LOG",
+    "rebase-merge",
+    "rebase-apply",
+    "sequencer",
+];
 
 /// Namespace of the snapshot refs.
 pub(crate) const SNAPSHOT_REF_PREFIX: &str = "refs/aethyme/snapshots/";

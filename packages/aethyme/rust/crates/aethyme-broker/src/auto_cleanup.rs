@@ -602,27 +602,6 @@ pub(crate) fn parse_abandoned_operation_after_hours(
     }
 }
 
-/// [`ABANDONED_OPERATION_CONFIG_KEY`] of the primary checkout's config, in
-/// milliseconds. An unreadable or invalid value keeps the default (the
-/// cleanup policy loader reports it).
-pub(crate) fn abandoned_operation_after_ms(main_root: &Path) -> i64 {
-    let hours = (|| -> Result<i64, String> {
-        let Some((path, text)) = crate::cleanup_config::cleanup_config_toml(main_root)
-            .map_err(|error| error.to_string())?
-        else {
-            return parse_abandoned_operation_after_hours(None);
-        };
-        let root: toml::Value = toml::from_str(&text)
-            .map_err(|error| format!("cannot parse {}: {error}", path.display()))?;
-        parse_abandoned_operation_after_hours(
-            root.get("cleanup")
-                .and_then(|cleanup| cleanup.get(ABANDONED_OPERATION_CONFIG_KEY)),
-        )
-    })()
-    .unwrap_or(DEFAULT_ABANDONED_OPERATION_AFTER_HOURS);
-    hours.saturating_mul(3_600_000)
-}
-
 /// `[cleanup] recovery_archive_bound_gib`: the most this repository's
 /// recovery archives (both archive directories) may hold together, in GiB;
 /// `0` turns the bound off. Over it, the oldest archives whose content has
@@ -4489,31 +4468,6 @@ pub(crate) fn unclean_reason(
         main_root,
         policy,
         UnknownIgnoredDirectories::Keep,
-    )
-}
-
-/// [`unclean_reason`] for the checkout retirement lane's re-check under the
-/// lifecycle claim: an ignored directory nothing catalogues as regenerable
-/// that holds no file at all (only directories, or nothing) does not keep
-/// the checkout. The lane's plan archives such a directory file by file
-/// (`ArchiveIgnoredDirectoriesScope`), which is zero files, so it already
-/// called the checkout "nothing to preserve"; without this the re-check
-/// refused every run what the plan had just approved. The directory is
-/// walked again here, under the claim, so a file written into it after the
-/// plan still keeps the checkout.
-#[allow(dead_code)] // Phase 5 of the checkout lifecycle redesign deletes this.
-pub(crate) fn unclean_reason_for_retirement(
-    worktree: &Path,
-    branch: Option<&str>,
-    main_root: &Path,
-    policy: &AutoCleanupPolicy,
-) -> Result<Option<String>, String> {
-    unclean_reason_with(
-        worktree,
-        branch,
-        main_root,
-        policy,
-        UnknownIgnoredDirectories::ReleaseWhenEmpty,
     )
 }
 
@@ -12236,68 +12190,6 @@ mod tests {
             "second",
             &mut budget
         ));
-    }
-
-    /// The retirement re-check releases an ignored directory nothing
-    /// catalogues as regenerable only while it holds no file; every other
-    /// caller of proof 3 still keeps the checkout for it.
-    #[cfg(unix)]
-    #[test]
-    fn only_the_retirement_recheck_releases_an_empty_unknown_ignored_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let git = |args: &[&str]| {
-            let output = std::process::Command::new("git")
-                .args(args)
-                .current_dir(root)
-                .env_remove("GIT_DIR")
-                .env_remove("GIT_WORK_TREE")
-                .env_remove("GIT_INDEX_FILE")
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "git {args:?}: {output:?}");
-        };
-        git(&["init", "-q", "-b", "main"]);
-        git(&["config", "user.name", "Proof test"]);
-        git(&["config", "user.email", "proof@example.invalid"]);
-        std::fs::write(root.join(".gitignore"), "scratch-area/\n").unwrap();
-        git(&["add", ".gitignore"]);
-        git(&["commit", "-qm", "fixture"]);
-        std::fs::create_dir_all(root.join("scratch-area/nested")).unwrap();
-        let policy = AutoCleanupPolicy::default();
-
-        let kept = super::unclean_reason(root, None, root, &policy).unwrap();
-        assert!(
-            kept.as_deref().is_some_and(
-                |reason| reason.starts_with("ignored content requires explicit cleanup")
-            ),
-            "{kept:?}"
-        );
-        assert_eq!(
-            super::unclean_reason_for_retirement(root, None, root, &policy),
-            Ok(None)
-        );
-
-        let strict = AutoCleanupPolicy {
-            strict: true,
-            ..AutoCleanupPolicy::default()
-        };
-        let kept = super::unclean_reason_for_retirement(root, None, root, &strict).unwrap();
-        assert!(
-            kept.as_deref().is_some_and(
-                |reason| reason.starts_with("ignored content requires explicit cleanup")
-            ),
-            "strict mode never releases: {kept:?}"
-        );
-
-        std::fs::write(root.join("scratch-area/nested/notes.txt"), "work\n").unwrap();
-        let kept = super::unclean_reason_for_retirement(root, None, root, &policy).unwrap();
-        assert!(
-            kept.as_deref().is_some_and(
-                |reason| reason.starts_with("ignored content requires explicit cleanup")
-            ),
-            "{kept:?}"
-        );
     }
 
     /// A stopped listing takes its whole process group with it: a child the
