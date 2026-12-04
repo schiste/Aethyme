@@ -199,6 +199,34 @@ fn an_open_or_parked_sessions_snapshot_never_expires_even_when_old() {
     assert_eq!(report.rule.removed, 0, "{report:?}");
 }
 
+/// Phase 4 meets phase 3: the snapshot of a session parked with unsaved work
+/// is the only copy of that work. However old the clock reads, it stays while
+/// the session is open (and restores the checkout), and starts its 30 days
+/// only once the session is closed.
+#[test]
+fn a_dirty_parked_sessions_snapshot_survives_the_expiry_pass_while_the_session_is_open() {
+    let mut fixture = fixture();
+    let session = fixture.session("parked dirty");
+    let tree = PathBuf::from(&session.worktree_path);
+    std::fs::write(tree.join("unsaved.txt"), "edits only the snapshot holds\n").unwrap();
+    fixture.broker.park_dirty_for_test(session.id);
+    let snapshot = snapshot_ref(session.id);
+    assert!(fixture.exists(&snapshot));
+    assert!(!tree.exists());
+
+    let report = fixture.pass_later(400);
+    assert!(fixture.exists(&snapshot), "{report:?}");
+    assert_eq!(kept(&report, "snapshot_session_open"), 1, "{report:?}");
+    assert_eq!(report.rule.removed, 0, "{report:?}");
+
+    // Closed, the checkout still absent: the 30 days start now.
+    fixture.set_state(session.id, State::Closed { days_ago: Some(0) });
+    let report = fixture.pass_later(29);
+    assert!(fixture.exists(&snapshot), "{report:?}");
+    let report = fixture.pass_later(31);
+    assert!(!fixture.exists(&snapshot), "{report:?}");
+}
+
 #[test]
 fn a_closed_sessions_snapshot_keeps_while_its_checkout_exists_and_goes_when_both_conditions_hold() {
     let mut fixture = fixture();
