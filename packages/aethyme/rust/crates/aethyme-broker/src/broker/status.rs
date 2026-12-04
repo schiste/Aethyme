@@ -217,7 +217,8 @@ impl Broker {
                     format!(
                         "session {session_id}'s checkout was parked with unsaved work: it is in the \
                          snapshot {}; a command that writes in it recreates the checkout and puts \
-                         the work back, and `finish` closes the session without it",
+                         the work back, and `finish`, `close` and `cleanup` refuse until it is \
+                         committed or discarded with --abandon --reason",
                         super::snapshot::snapshot_ref(session_id)
                     )
                 } else {

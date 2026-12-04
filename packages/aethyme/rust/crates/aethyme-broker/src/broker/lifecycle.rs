@@ -7455,6 +7455,7 @@ impl Broker {
     /// ignored build artifacts may be reclaimed while the checkout is retained.
     pub fn close(&mut self, session_id: i64) -> Result<(), BrokerOpError> {
         let session = self.store.session(session_id)?;
+        self.guard_dirty_parked_close(&session, None)?;
         if let Some((head, unpushed_commits)) = self.unpushed_close_check(&session) {
             return Err(BrokerOpError::UnpushedSessionWork {
                 session_id,
@@ -7485,6 +7486,7 @@ impl Broker {
         reason: &str,
     ) -> Result<(), BrokerOpError> {
         let session = self.store.session(session_id)?;
+        self.guard_dirty_parked_close(&session, Some(reason))?;
         if let Some((head, unpushed_commits)) = self.unpushed_close_check(&session) {
             self.record_abandoned_unpushed(&session, &head, unpushed_commits, reason)?;
         }

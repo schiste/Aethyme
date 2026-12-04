@@ -176,6 +176,9 @@ pub(crate) enum ParkRefusal {
     /// Any other snapshot failure (time, Git, I/O, an unborn HEAD): nothing
     /// is removed that the snapshot does not hold.
     SnapshotFailed,
+    /// The parked-record map is full of records of dirty parks, which are
+    /// never evicted: no new park is recorded.
+    RecordsFull,
     NotExamined,
     LifecycleBusy,
     Changed,
@@ -209,6 +212,7 @@ impl ParkRefusal {
             Self::SnapshotTooLarge => "too_large",
             Self::SnapshotEnvironmentDenied => "environment_denied",
             Self::SnapshotFailed => "snapshot_failed",
+            Self::RecordsFull => "records_full",
             Self::NotExamined => "not_examined",
             Self::LifecycleBusy => "lifecycle_busy",
             Self::Changed => "changed",
@@ -242,6 +246,7 @@ impl ParkRefusal {
             Self::SnapshotTooLarge => "checkout_park_refused_too_large",
             Self::SnapshotEnvironmentDenied => "checkout_park_refused_environment_denied",
             Self::SnapshotFailed => "checkout_park_refused_snapshot_failed",
+            Self::RecordsFull => "checkout_park_refused_records_full",
             Self::NotExamined => "checkout_park_refused_not_examined",
             Self::LifecycleBusy => "checkout_park_refused_lifecycle_busy",
             Self::Changed => "checkout_park_refused_changed",
@@ -458,6 +463,30 @@ pub(crate) fn parked_checkout_in(
         .and_then(|mut parked| parked.remove(&session_id))
 }
 
+/// Record `record` for `session_id` in `stored`, keeping at most `max`
+/// records: the lowest-id clean record goes first, and a record of a park
+/// that held unsaved work is never evicted. `false` (nothing inserted) when
+/// the map is full of such records.
+fn insert_parked_bounded(
+    stored: &mut BTreeMap<i64, ParkedCheckout>,
+    session_id: i64,
+    record: ParkedCheckout,
+    max: usize,
+) -> bool {
+    if !stored.contains_key(&session_id) && stored.len() >= max {
+        let Some(evict) = stored
+            .iter()
+            .find(|(_, parked)| parked.snapshot.is_none())
+            .map(|(id, _)| *id)
+        else {
+            return false;
+        };
+        stored.remove(&evict);
+    }
+    stored.insert(session_id, record);
+    true
+}
+
 impl Broker {
     /// The parked record of `session_id`, if its checkout is parked.
     pub(crate) fn parked_checkout(&self, session_id: i64) -> Option<ParkedCheckout> {
@@ -520,7 +549,7 @@ impl Broker {
         self.update_meta_json(
             CHECKOUT_PARKED_KEY,
             |stored: &mut BTreeMap<i64, ParkedCheckout>| {
-                stored.insert(session_id, record.clone());
+                insert_parked_bounded(stored, session_id, record.clone(), PARK_MEMO_MAX);
             },
         )
         .unwrap();
@@ -548,7 +577,7 @@ impl Broker {
         self.update_meta_json(
             CHECKOUT_PARKED_KEY,
             |stored: &mut BTreeMap<i64, ParkedCheckout>| {
-                stored.insert(session_id, record.clone());
+                insert_parked_bounded(stored, session_id, record.clone(), PARK_MEMO_MAX);
             },
         )
         .unwrap();
@@ -578,6 +607,47 @@ impl Broker {
             },
             _ => PARK_DIRTY_ENABLED_DEFAULT,
         }
+    }
+
+    /// `finish`, `close` and `cleanup` of a session parked with unsaved work:
+    /// the checkout is absent, so nothing would stop them closing a session
+    /// whose only copy of its edits is the snapshot. Without `discard` this
+    /// refuses as a present dirty checkout does, naming the snapshot ref and
+    /// the commands that bring the work back; with it (`--abandon --reason`,
+    /// `cleanup --force`) the discard is recorded and the ref is left to its
+    /// 30-day expiry after the close. `Ok` for any session not parked dirty.
+    pub(crate) fn guard_dirty_parked_close(
+        &mut self,
+        session: &Session,
+        discard: Option<&str>,
+    ) -> Result<(), BrokerOpError> {
+        if !self.parked_holds_unsaved_work(session) {
+            return Ok(());
+        }
+        let snapshot = super::snapshot::snapshot_ref(session.id);
+        let Some(reason) = discard else {
+            crate::phase_telemetry::add("checkout_park_close_refused_unsaved", Duration::ZERO);
+            return Err(BrokerOpError::DirtyWorktree {
+                id: session.id,
+                reason: format!(
+                    "worktree has uncommitted changes: they are parked in {snapshot} (the checkout was removed); \
+                     restore them with `{}` or `aethyme broker start --reuse`, then commit them, or discard them \
+                     explicitly with --abandon --reason \"<why>\" (cleanup: --force)",
+                    self.parked_restore_command(session.id)
+                ),
+            });
+        };
+        let head = self
+            .parked_checkout(session.id)
+            .map_or_else(String::new, |parked| parked.head);
+        self.record_abandoned_unpushed(
+            session,
+            &head,
+            0,
+            &format!("unsaved work in {snapshot} discarded: {reason}"),
+        )?;
+        crate::phase_telemetry::add("checkout_park_close_discarded_unsaved", Duration::ZERO);
+        Ok(())
     }
 
     /// Every parked session.
@@ -1098,18 +1168,21 @@ impl Broker {
             snapshot: plan.dirty.then(|| envelope.clone()),
         };
         let id = session.id;
+        // A record of a dirty park is the only pointer to its snapshot: when
+        // the map is full of them no new park is recorded (and so none made).
+        let mut recorded = true;
         crate::warn_unrecorded(
             "record the parked checkout",
             self.update_meta_json(
                 CHECKOUT_PARKED_KEY,
                 |stored: &mut BTreeMap<i64, ParkedCheckout>| {
-                    stored.insert(id, record.clone());
-                    while stored.len() > PARK_MEMO_MAX {
-                        stored.pop_first();
-                    }
+                    recorded = insert_parked_bounded(stored, id, record.clone(), PARK_MEMO_MAX);
                 },
             ),
         );
+        if !recorded {
+            return Err(ParkRefusal::RecordsFull);
+        }
         if self.parked_checkout(id).as_ref() != Some(&record) {
             // Without its record a parked checkout could not be restored.
             return Err(not_examined("record", &"the parked record was not stored"));
@@ -1146,7 +1219,7 @@ impl Broker {
         }
         let what = if plan.dirty {
             format!(
-                "its unsaved work is in the snapshot {} (its checkout was at {})",
+                "its unsaved work is in the snapshot {} (its checkout was at {}; ignored files were discarded)",
                 super::snapshot::snapshot_ref(id),
                 plan.head
             )
@@ -1156,13 +1229,18 @@ impl Broker {
         let note = format!(
             "The checkout of session {id} was parked: {what}, and the folder was freed. `{}` \
              (or any push, submit, exec or other command that writes in it) recreates it at {}{}; \
-             `finish` closes the session without it.",
+             {}.",
             self.parked_restore_command(id),
             session.worktree_path,
             if plan.dirty {
                 " and puts the unsaved work back"
             } else {
                 ""
+            },
+            if plan.dirty {
+                "`finish`, `close` and `cleanup` refuse while that work is unsaved (`--abandon --reason` discards it, recorded; the ref then expires 30 days after close)"
+            } else {
+                "`finish` closes the session without it; ignored files were discarded"
             }
         );
         if let Err(error) = self.store().record_automation_note(
@@ -1324,8 +1402,24 @@ impl Broker {
     fn recreate_parked_checkout_from_snapshot(
         &self,
         session: &Session,
+        parked: &ParkedCheckout,
         path: &Path,
     ) -> Result<ParkRestore, String> {
+        // The record names the snapshot that holds the work: the live ref must
+        // still be that one, or nothing is created and the record stays.
+        let live = self
+            .repo_handle()
+            .resolve_ref(&super::snapshot::snapshot_ref(session.id));
+        if live.as_deref() != parked.snapshot.as_deref() {
+            crate::phase_telemetry::add("checkout_park_restore_snapshot_missing", Duration::ZERO);
+            return Err(format!(
+                "cannot restore the parked checkout: its snapshot {} is {} (the park recorded {}); nothing was changed",
+                super::snapshot::snapshot_ref(session.id),
+                live.as_deref()
+                    .map_or("gone".to_string(), |oid| format!("now {oid}")),
+                parked.snapshot.as_deref().unwrap_or("none"),
+            ));
+        }
         let stale_registration = self
             .repo_handle()
             .worktree_paths()
@@ -1345,6 +1439,24 @@ impl Broker {
         self.recreate_checkout_from_snapshot(session, path)
             .map_err(|reason| format!("cannot restore the parked checkout: {reason}"))?;
         let report = super::retire::peek_last_checkout_restore();
+        // A restore that applied nothing (the snapshot could not be read or
+        // applied at all) leaves no checkout and keeps the record; one that
+        // applied (restored, moved base) or conflicted has put the work back
+        // or into the checkout, and the ref is kept.
+        if report
+            .as_ref()
+            .and_then(|report| report.snapshot.as_ref())
+            .is_some_and(|snapshot| snapshot.status == "snapshot_restore_failed")
+        {
+            let removed = self.repo.worktree_remove_registered(path, true);
+            return Err(format!(
+                "cannot restore the parked checkout: snapshot_restore_failed for {}; the parked record and the snapshot are kept{}",
+                super::snapshot::snapshot_ref(session.id),
+                removed.err().map_or(String::new(), |error| format!(
+                    "; the checkout it made could not be removed ({error})"
+                ))
+            ));
+        }
         let head = crate::git::GitRepo::discover(path)
             .ok()
             .and_then(|checkout| checkout.head_commit().ok())
@@ -1372,7 +1484,7 @@ impl Broker {
         }
         // A park that held unsaved work comes back from its snapshot.
         if parked.snapshot.is_some() {
-            return self.recreate_parked_checkout_from_snapshot(session, &path);
+            return self.recreate_parked_checkout_from_snapshot(session, parked, &path);
         }
         let main_root = self.main_root();
         let path_text = path.to_string_lossy().into_owned();
@@ -3370,5 +3482,153 @@ mod tests {
         assert!(restored.snapshot.is_none());
         assert!(tree.exists());
         crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    fn discard_events(broker: &crate::Broker, session_id: i64) -> i64 {
+        broker
+            .store_ref()
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE session_id = ?1 AND kind = ?2 \
+                 AND payload_json LIKE '%unsaved work in%'",
+                rusqlite::params![session_id, crate::events::BROKER_SESSION_ABANDONED_UNPUSHED],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn parked_dirty(broker: &mut crate::Broker, label: &str) -> crate::Session {
+        let (session, tree) = dirty_session(broker, label, "untracked");
+        make_idle(broker, &session, &tree);
+        enable_dirty_parking(broker);
+        assert_eq!(pass(broker).parked_dirty, 1);
+        session
+    }
+
+    /// `finish`, `close` and `cleanup` of a session parked with unsaved work
+    /// refuse as a present dirty checkout does, naming the snapshot; the
+    /// explicit discard closes it, is recorded, and leaves the ref alone.
+    #[test]
+    fn finish_close_and_cleanup_refuse_a_dirty_park_until_the_work_is_discarded() {
+        let (_owner, _storage, mut broker) = fixture();
+        let session = parked_dirty(&mut broker, "dirty close");
+        let snapshot = super::super::snapshot::snapshot_ref(session.id);
+
+        let report = broker.finish(session.id).unwrap();
+        assert!(!report.closed, "{report:#?}");
+        assert!(
+            report.warnings.iter().any(|warning| {
+                warning.contains("uncommitted changes") && warning.contains(&snapshot)
+            }),
+            "{report:#?}"
+        );
+        assert!(
+            report
+                .next_commands
+                .iter()
+                .any(|command| command.contains("--abandon")),
+            "{report:#?}"
+        );
+        assert!(matches!(
+            broker.close(session.id),
+            Err(crate::BrokerOpError::DirtyWorktree { .. })
+        ));
+        assert!(matches!(
+            broker.cleanup(session.id, false),
+            Err(crate::BrokerOpError::DirtyWorktree { .. })
+        ));
+        assert!(is_open(&broker, session.id));
+        assert!(broker.parked_checkout(session.id).is_some());
+        assert_eq!(discard_events(&broker, session.id), 0);
+
+        // `cleanup --force` is the explicit discard of that command: recorded
+        // (what it does afterwards with an open session is its own rule).
+        let forced = broker.cleanup(session.id, true);
+        assert!(
+            !matches!(forced, Err(crate::BrokerOpError::DirtyWorktree { .. })),
+            "{forced:?}"
+        );
+        assert_eq!(discard_events(&broker, session.id), 1);
+
+        let report = broker
+            .finish_abandoning_unpushed(session.id, crate::FinishOptions::default(), "not wanted")
+            .unwrap();
+        assert!(report.closed, "{report:#?}");
+        assert_eq!(discard_events(&broker, session.id), 2);
+        assert!(
+            broker.repo_handle().resolve_ref(&snapshot).is_some(),
+            "the ref is left to its 30-day expiry"
+        );
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// `close --abandon` is the same discard.
+    #[test]
+    fn close_abandoning_discards_a_dirty_park_on_the_record() {
+        let (_owner, _storage, mut broker) = fixture();
+        let session = parked_dirty(&mut broker, "dirty abandon");
+        broker
+            .close_abandoning_unpushed(session.id, "not wanted")
+            .unwrap();
+        assert!(!is_open(&broker, session.id));
+        assert_eq!(discard_events(&broker, session.id), 1);
+        assert!(
+            broker
+                .repo_handle()
+                .resolve_ref(&super::super::snapshot::snapshot_ref(session.id))
+                .is_some()
+        );
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// A restore whose snapshot ref is not the one the park recorded (moved
+    /// or gone) creates nothing and keeps the record.
+    #[test]
+    fn a_restore_with_a_changed_snapshot_ref_keeps_the_record() {
+        for gone in [false, true] {
+            let (_owner, _storage, mut broker) = fixture();
+            let session = parked_dirty(&mut broker, "ref changed");
+            let tree = PathBuf::from(&session.worktree_path);
+            let reference = super::super::snapshot::snapshot_ref(session.id);
+            if gone {
+                git(broker.main_root(), &["update-ref", "-d", &reference]);
+            } else {
+                let base = git(broker.main_root(), &["rev-parse", "HEAD"])
+                    .trim()
+                    .to_string();
+                git(broker.main_root(), &["update-ref", &reference, &base]);
+            }
+            let restored = broker.restore_parked_checkout(session.id);
+            assert!(restored.is_err(), "gone: {gone}");
+            assert!(broker.parked_checkout(session.id).is_some());
+            assert!(!tree.exists());
+            crate::session_holder::set_process_use_snapshot_for_tests(None);
+        }
+    }
+
+    /// The parked-record cap evicts clean records first and never a dirty
+    /// one; when only dirty ones remain nothing new is recorded.
+    #[test]
+    fn the_record_cap_never_evicts_a_dirty_record() {
+        let record = |dirty: bool| ParkedCheckout {
+            branch: "b".into(),
+            head: "h".into(),
+            path: "p".into(),
+            parked_at_ms: 0,
+            snapshot: dirty.then(|| "e".to_string()),
+        };
+        let mut stored = BTreeMap::new();
+        assert!(insert_parked_bounded(&mut stored, 1, record(true), 3));
+        assert!(insert_parked_bounded(&mut stored, 2, record(false), 3));
+        assert!(insert_parked_bounded(&mut stored, 3, record(false), 3));
+        assert!(insert_parked_bounded(&mut stored, 4, record(false), 3));
+        assert_eq!(stored.keys().copied().collect::<Vec<_>>(), vec![1, 3, 4]);
+        assert!(insert_parked_bounded(&mut stored, 5, record(true), 3));
+        assert!(insert_parked_bounded(&mut stored, 6, record(true), 3));
+        assert_eq!(stored.keys().copied().collect::<Vec<_>>(), vec![1, 5, 6]);
+        assert!(!insert_parked_bounded(&mut stored, 7, record(false), 3));
+        assert_eq!(stored.keys().copied().collect::<Vec<_>>(), vec![1, 5, 6]);
+        // An existing record is replaced, never refused.
+        assert!(insert_parked_bounded(&mut stored, 5, record(true), 3));
     }
 }
