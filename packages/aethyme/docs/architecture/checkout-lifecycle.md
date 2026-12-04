@@ -2,7 +2,7 @@
 
 Last Updated: 2026-12-04
 
-Status: phases 1 (the snapshot primitive), 2 (the retirement deadline, report-only until enforcement is switched on) and 3 (ref, archive and tombstone expiry) are implemented; phases 4 to 6 are the plan below.
+Status: phases 1 (the snapshot primitive), 2 (the retirement deadline, report-only until enforcement is switched on), 3 (ref, archive and tombstone expiry), 2b (re-judged keeps, sandbox awareness) and 4 (idle parking of checkouts holding unsaved work, report-only until enforcement is switched on) are implemented; phases 5 and 6 are the plan below.
 
 ## Why
 
@@ -65,7 +65,7 @@ An orphan (its Git registration is gone) is snapshotted with `GIT_DIR=<common>` 
 
 ### Restore
 
-`restore_from_snapshot(folder, session)` runs `git stash apply --index <W>` in a fresh checkout and then recomputes `working_tree_hash` against the value in E. When the checkout is not at H the state is applied on the new tip and reported as `base_moved` (the hash cannot match). Conflicts are reported as `snapshot_restore_conflicted` and the ref is kept. Phase 4 wires it into reuse; phase 1 implements and tests it.
+`restore_from_snapshot(folder, session)` runs `git stash apply --index <W>` in a fresh checkout and then recomputes `working_tree_hash` against the value in E. When the checkout is not at H the state is applied on the new tip and reported as `base_moved` (the hash cannot match). Conflicts are reported as `snapshot_restore_conflicted` and the ref is kept. Phase 2 wired it into the reuse of a retired checkout (`recreate_checkout_from_snapshot`), and phase 4 into the restore of a parked one.
 
 Phase 2 must re-compute `working_tree_hash_of` (in `broker/snapshot.rs`, not `GitRepo::working_tree_hash` directly: the latter cannot hash a checkout whose HEAD tree is empty, the base of an unborn snapshot) under the lifecycle claim and refuse the removal unless it equals E's `working_tree_hash`. A snapshot refusal (`nested_repository`, `index_flags`, `submodule_unsaved`, `too_large`) is a hard keep.
 
@@ -131,3 +131,39 @@ A worker spawned by an agent command inherits the agent's Seatbelt sandbox on ma
 - `broker status` advises `cleanup.retirement-sandboxed` while the last pass that ran was sandboxed, as information; it is a warning only when no unsandboxed lap has run for over 24 h (`checkout_retirement.unsandboxed_lap_ms`), and it is silent while the GC sweep service is installed and finished a pass within two of its intervals (30 minutes; read from the service's `last-pass.json`).
 
 **Where the work runs instead.** The scheduled GC sweep service (`com.aethyme.gc-sweep.<repository uuid>`, a launchd job running `aethyme broker gc sweep --json` outside any agent sandbox) or an operator's terminal `aethyme broker gc sweep`. Install: `aethyme broker gc service plan`, then `aethyme broker gc service activate --confirm <plan digest>`; it needs the installer-managed runtime pair (`~/.local/bin/aethyme` pointing into `.aethyme-managed/`), not a bare `cargo install`. Check with `aethyme broker gc service status --json` and `launchctl list | grep gc-sweep`.
+
+## Phase 4: idle parking of checkouts holding unsaved work (2026-12-04)
+
+Parking (`broker/park.rs`) now follows the retirement decision's order: verdict, snapshot outside the claim, then under the lifecycle claim a recheck and the move. It parks two kinds of checkout.
+
+**Candidates.** Open, spawned sessions recorded `stale` or `idle`. Two routes:
+
+- *Clean route* (as before): `stale`, holder seen gone past `[leases] stale_grace_minutes`, and no unexpired explicit lease. Only a checkout whose snapshot holds nothing beyond a HEAD the session branch contains is parked this way.
+- *Idle route* (the owner's rule): `last_activity_at` is 3 days old (`PARK_IDLE_AFTER_MS`, the retirement deadline's `FORCE_AFTER_MS`) **and** `strip_idle::recent_file_activity(worktree, now - 3d, deadline)` is `None`. That function reads the checkout's `HEAD` time, the timestamp *inside* the newest `logs/HEAD` entry (the file's own time is only a pre-filter, because `gc` and `reflog expire` rewrite reflogs), and the times of changed files from one `git status` probe (a bounded walk when the probe cannot finish); the index time counts only when a changed file corroborates it. A holder that is still alive elsewhere does not block; an explicit lease does not defer.
+
+**Hard stops** (counted `checkout_park_refused_<code>` and `checkout_park_hard_stop_<code>`, never overridden): a process with its cwd or an open file in the checkout, by an observation no older than `PROCESS_USE_FRESH_FOR` at the move (`process_using_checkout`, `process_use_unknown`); a contended artifact-use lock (`checkout_busy`); every snapshot refusal (`nested_repository`, `index_flags`, `submodule_unsaved`, `too_large`, `environment_denied`, other failures as `snapshot_failed`); a running operation or gate; a sandboxed context, where the pass stands down before any snapshot.
+
+**Verdict.** `park_verdict` no longer proves the work is pushed, clean or free of a stash or an operation in progress, and no longer scans ignored files: the snapshot holds what Git does not name (ignored files are disposable and are never read). Its remaining proofs are staleness (or the idle route), ownership, operations, gates, the start reservation, other open sessions, process use and the per-worktree Git state. `ParkPlan` carries `idle_quiet` (the idle route, quiet files).
+
+**Dirty or clean.** After the snapshot, `holds_more_than_head` or a HEAD off the session branch (`snapshot_head_off_branch`) makes the checkout dirty. A dirty checkout parks only on the idle route with quiet files (`dirty_not_idle` otherwise, remembered for 2 hours unless activity moves) and only once enforcement is on:
+
+**Enforcement switch.** `PARK_DIRTY_ENABLED_DEFAULT` (`broker/park.rs`, shipped `false`) or the meta key `checkout_park.dirty_enabled` (`true` or `false`). Off, the snapshot is taken, the checkout stays, the refusal is `would_park_dirty` (counter `checkout_park_would_park_dirty`, report field `would_park_dirty`, remembered for 2 hours unless activity moves; clear `checkout_park.refused` to re-judge at once). Clean parking is unaffected. The owner forbids soak periods: the default flips in the next release, right after the report-only numbers are read on the busiest repository.
+
+**Under the claim.** HEAD must equal the snapshot's `head` and `working_tree_hash_of` its stored `working_tree_hash` (`changed` otherwise; the next pass snapshots the new state), the artifact-use lock is taken, a fresh process observation is taken when the run's is older than 5 s, and the move runs under `SnapshotCoversScope` (the snapshot's envelope pins the reflog commits and an operation in progress no longer refuses it) with its own 30 s budget. Nothing releases a lease or claim: explicit leases stay, and implicit leases, a projection of the checkout's diff, are skipped while the checkout is absent and so stay as recorded.
+
+**Record.** `checkout_park.parked` entries gain `snapshot` (the envelope oid E), recorded only when the checkout held unsaved work (`Broker::parked_holds_unsaved_work`); it is decided at park time, so a branch that moves later cannot reclassify it. An entry without it is a clean park.
+
+**Parked is not clean.** `Broker::parked_head`, which the close lanes use to judge a parked session by its recorded commit, answers `None` for a dirty park. `landed_session_decline_with_memo` and its recheck decline as `worktree_unclean`, the no-work lane keeps as `no_work_worktree_dirty`, `stale_session_policy` classes the session `unpushed` (counter `stale_work_classification_parked_unsaved`: the 168 h close and the closing-soon notice), and the abandonment lane no longer needs a clean `parked_head` to skip the checkout-only checks of a parked session (its work class decides). `broker status --session` words the `checkout_parked` advice for the snapshot. The snapshot of an open session never expires (phase 3), parked or not.
+
+**Restore.** A park that held unsaved work is recreated by `recreate_parked_checkout_from_snapshot`, which is `recreate_checkout_from_snapshot` of a retired checkout's reuse: the branch (or, when it does not hold the saved HEAD, `<branch>-restored` at it, or detached when that exists) is checked out at the recorded path, then `git stash apply --index` and the hash verification. Off-branch, `base_moved`, `snapshot_restore_conflicted` and `snapshot_restore_verify_failed` are reported as `restore.snapshot` (`start --reuse`) and on stderr (`push`, `submit`, `exec`, ... through `command_restores_parked_checkout`), and the snapshot ref is kept in every case. A clean park restores as before from the branch, the remote branch or the recorded commit.
+
+**Telemetry.** Span `checkout_park_snapshot`; counters `checkout_park_parked_dirty`, `checkout_park_would_park_dirty`, `checkout_park_refused_{dirty_not_idle,would_park_dirty,explicit_lease,nested_repository,index_flags,submodule_unsaved,too_large,environment_denied,snapshot_failed}`, `checkout_park_hard_stop_{process_using_checkout,process_use_unknown,checkout_busy,nested_repository,index_flags,submodule_unsaved,too_large,environment_denied,snapshot_failed}`, `checkout_park_restored_snapshot`, and on the restore the shared `checkout_snapshot_restore_{ok,conflicted,verify_failed,failed}` with span `checkout_snapshot_restore`. Removed with the proofs they belonged to: `checkout_park_remote_batch*`, `checkout_park_remote`, `checkout_park_refused_{head_unpushed,head_diverged,in_progress,stash,dirty,untracked,ignored_not_regenerable}`.
+
+**Closing a dirty park.** `finish`, `close` and `cleanup` of an open session parked with unsaved work refuse, as they do for a present dirty checkout ("worktree has uncommitted changes: they are parked in `refs/aethyme/snapshots/<id>`"), and name the commands that restore it (`start --reuse`, or the restoring command of `Broker::parked_restore_command`) so the work can be committed. The explicit discard is the existing `--abandon --reason` (`finish`, `close`) or `cleanup --force`: it records a `broker.session.abandoned_unpushed` event whose reason begins `unsaved work in refs/aethyme/snapshots/<id> discarded:` (counter `checkout_park_close_discarded_unsaved`; refusals `checkout_park_close_refused_unsaved`), and the ref is left to its 30-day expiry after the close. A clean park still closes without a checkout.
+
+**Restore safety.** A dirty park restores only while `refs/aethyme/snapshots/<id>` still equals the envelope the park recorded; otherwise nothing is created and the record stays (`checkout_park_restore_snapshot_missing`). A restore that ends `snapshot_restore_failed` removes the checkout it made and keeps the record. The record is dropped after `restored`, `base_moved` or `snapshot_restore_conflicted`, with the ref kept.
+
+**Record cap.** `checkout_park.parked` holds at most 16,384 records. A new record evicts the lowest-id clean record; a record of a dirty park is never evicted, and when only dirty ones remain no new park is recorded (refusal `records_full`).
+
+**What a park discards.** Ignored files are discarded at park time on both routes (the clean Stale route no longer has the ignored-content proof; the snapshot never reads ignored files). A clean park keeps its commits on the session branch only: a manual `git branch -D` of a parked clean session's branch loses any commits that were never pushed.
+

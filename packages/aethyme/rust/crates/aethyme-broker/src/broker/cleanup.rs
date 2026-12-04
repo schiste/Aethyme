@@ -5016,6 +5016,12 @@ impl Broker {
         let _lifecycle_claim = self.claim_worktree_lifecycle()?;
         let session = self.store.session(session_id)?;
         ensure_lifecycle_session_unchanged(session_id, &initial_session, &session)?;
+        // A session parked with unsaved work keeps its only copy in the
+        // snapshot: cleanup refuses it unless forced, and a force is recorded.
+        self.guard_dirty_parked_close(
+            &session,
+            force.then_some("cleanup --force of a session parked with unsaved work"),
+        )?;
         // Preserve the idempotent success case, but never reinterpret a path
         // that reappeared after recorded cleanup as belonging to this row.
         if session.cleanup_state == crate::SessionCleanupState::Cleaned
