@@ -34,7 +34,7 @@ pub(crate) const FORCED_PER_RUN: usize = 20;
 /// Whether a checkout past its deadline is removed, when
 /// [`FORCE_ENABLED_KEY`] says nothing. Enforcement is switched on by changing
 /// this one value.
-pub(crate) const FORCE_ENABLED_DEFAULT: bool = false;
+pub(crate) const FORCE_ENABLED_DEFAULT: bool = true;
 
 /// Meta key overriding [`FORCE_ENABLED_DEFAULT`] (`true` or `false`).
 pub(crate) const FORCE_ENABLED_KEY: &str = "checkout_retirement.force_enabled";
