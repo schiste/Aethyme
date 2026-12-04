@@ -4,6 +4,41 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.222] - 2026-12-05
+
+### Removed
+
+- **Retirement paths that the snapshot replaced.** About 3,500 lines go. What is removed:
+  - the retirement recovery-archive path;
+  - `retire_operation.rs`, the abandoned-operation archive;
+  - `ArchiveDenialBackoff`;
+  - the plan-based long judgement;
+  - the regenerable-ignored refusals;
+  - tombstone writing and the archive-record writer;
+  - the lane's orphan resume;
+  - dead keep codes and counters.
+
+  What stays: existing recovery archives and tombstones restore exactly as before, and the archive bound and the 30-day archive expiry are unchanged (#2193).
+
+### Changed
+
+- **Orphan checkouts go through the snapshot path.** An orphan is a folder whose Git worktree registration is gone. It now passes through the same retirement decision as other checkouts: hard stops, the 3-day deadline, a snapshot taken with the repository's common directory, a second snapshot under the lifecycle claim whose hash must match, and then a move to the trash. Ownership must be proven: the folder's `.git` must name this repository's common directory, and the folder must sit at the session's recorded path inside a broker-owned pool. This replaces the old `orphan_cleanup_refused` keep (#2193).
+- **`finish cleanup` no longer refuses on an artifact-use marker whose producer does not hold its lock.** A live producer (`Contended`) still stops it (#2193).
+- **Discard events are written only on success.** The event recorded when a dirty parked session is closed with an explicit discard is written only after the close or cleanup succeeds (#2193).
+- **A failed snapshot restore deletes only a branch it created itself.** A branch that existed before the restore is never touched (#2193).
+
+### Added
+
+- **Attachment `checkout_snapshot_failure_sample`:** up to 5 `{cause, message}` entries per run, with no paths or identifiers. On the busiest repository, 0.8.221 recorded 136 snapshot I/O failures and 83 deadlines with no recorded cause (#2193).
+
+### Build and release
+
+- **CI cache measurement (#2184, shipped in 0.8.220).** Post-change PR runs built the test archive in 142, 186 and 257 s, against 101 to 117 s on a hit and 180 to 254 s on a miss before the change. The evidence is mixed so far, and measurement continues over the next runs.
+- **Forced retirement on the busiest repository, 0.8.221, within its first hours:**
+  - 29 forced retirements, all of them checkouts closed 3.5 to 33 days earlier with an operation left marked in progress; every folder is gone;
+  - worktree folders fell from 528 to 489;
+  - closed sessions still holding a checkout record fell from 501 to 461.
+
 ## [0.8.221] - 2026-12-04
 
 ### Changed
