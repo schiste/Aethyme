@@ -775,6 +775,8 @@ Usage:
       last knew it and as observed now, and the mode (fast-forward, lease,
       or would refuse, and why). The report of a push names the remote oid
       observed under the push lock and the refs it pushed.
+  aethyme broker push --train [--json]
+      Alias for `aethyme broker train`.
   aethyme broker sync [--session <id> | --all] [--unstack] [--json]
       Bring this session up to the freshly fetched default branch when it
       is safe: the tree must be clean and nothing in progress. An unpushed
@@ -851,7 +853,6 @@ Usage:
       latency, gate executions vs cache hits, and VCS train, rebase, conflict,
       throughput, and starvation metrics from SQLite audit events.
   aethyme broker train [--json]
-  aethyme broker push --train [--json]
       Assemble the next Verified JJ session batch, run candidate gates, publish
       one agent/<train-id> branch, and open a draft PR with its audit payload.
   aethyme broker doctor [--fix-version] [--json]

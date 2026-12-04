@@ -4,6 +4,24 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.220] - 2026-12-04
+
+### Fixed
+
+- Jujutsu sync preserves published and shared commit IDs by merging the target branch into a clean workspace. Private changes can still rebase, and workspaces already on the target skip the rewrite. Conflicts report the affected files and the resolution command (#2188).
+- Closing a parked session now refuses when it still holds unsaved work (#2185).
+
+### Added
+
+- The broker can park idle sessions with unsaved work for later resumption (#2185).
+- `broker push --train` is an alias for `broker train`. Sync audit events include the strategy, and workspace timings identify lock waits and materialization (#2188).
+- The repository act guide documents how to retry a refused preparation using a session-owned cache (#2187).
+
+### Build and release
+
+- Session start avoids a duplicate Jujutsu colocation check. OSS CI and Aethyme Gates exercise the colocated broker with a pinned Jujutsu binary (#2188).
+- CI retains the previous Cargo lockfile's incremental cache and saves a fresh cache earlier (#2184).
+
 ## [0.8.219] - 2026-12-04
 
 ### Fixed
