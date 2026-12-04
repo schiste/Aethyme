@@ -3631,4 +3631,277 @@ mod tests {
         // An existing record is replaced, never refused.
         assert!(insert_parked_bounded(&mut stored, 5, record(true), 3));
     }
+
+    // ---- Checkout lifecycle phase 6: reuse by default ------------------
+
+    const WIDGET_TASK: &str = "Fix the widget parser overflow bug";
+    const AGENT: &str = "Reuse Agent <reuse@example.invalid>";
+
+    fn identify(broker: &mut crate::Broker, session: &crate::Session, identity: &str) {
+        broker
+            .store()
+            .connection()
+            .execute(
+                "UPDATE sessions SET agent_identity = ?1 WHERE id = ?2",
+                rusqlite::params![identity, session.id],
+            )
+            .unwrap();
+    }
+
+    fn reuse_plan(
+        broker: &mut crate::Broker,
+        task: &str,
+        identity: Option<&str>,
+    ) -> crate::StartReusePlan {
+        let table = crate::session_holder::ProcessTable::parse("");
+        broker.plan_start_reuse(&crate::StartReuseRequest {
+            task,
+            pull_request: None,
+            agent_identity: identity,
+            tab_name: None,
+            caller: &crate::session_holder::Caller::Unidentified,
+            table: Some(&table),
+        })
+    }
+
+    /// A session of `identity` for `task`; `settle` makes it wait.
+    fn parked_for(
+        broker: &mut crate::Broker,
+        task: &str,
+        identity: &str,
+    ) -> (crate::Session, PathBuf) {
+        let (session, tree) = pushed(broker, task);
+        identify(broker, &session, identity);
+        (session, tree)
+    }
+
+    /// Idle for days, after every session exists (starting one refreshes
+    /// the others' status).
+    fn settle(broker: &mut crate::Broker, sessions: &[&(crate::Session, PathBuf)]) {
+        for (session, tree) in sessions {
+            make_idle(broker, session, tree);
+        }
+    }
+
+    /// Exactly one parked session of this agent with the same task: the
+    /// plan reuses it, and the reuse restores its checkout from the park.
+    #[test]
+    fn a_start_reuses_the_one_matching_parked_session_and_restores_it() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (session, tree) = stale_pushed(&mut broker, WIDGET_TASK);
+        identify(&mut broker, &session, AGENT);
+        assert_eq!(pass(&mut broker).parked, 1);
+        assert!(!tree.exists(), "the checkout is parked");
+
+        let plan = reuse_plan(
+            &mut broker,
+            "fix the WIDGET parser overflow bug!",
+            Some(AGENT),
+        );
+        let candidate = plan
+            .reuse
+            .clone()
+            .expect("one strong owned match is reused");
+        assert_eq!(candidate.session_id, session.id);
+        assert!(candidate.parked);
+        assert_eq!(candidate.owner, Some("agent_identity"));
+        assert_eq!(candidate.reason, crate::DuplicateWorkReason::SameTask);
+        assert!(plan.suggestions.is_empty());
+        assert_eq!(plan.duplicate_candidates, 1);
+
+        // What `start` does with it: the reuse path restores the checkout.
+        let path = PathBuf::from(&candidate.worktree_path);
+        assert!(broker.recreate_retired_checkout(&path).unwrap());
+        let report = broker
+            .adopt_with_options_and_context(
+                &path,
+                Some(WIDGET_TASK),
+                crate::AdoptOptions::new(crate::AdoptMode::Reuse),
+                Some(AGENT),
+                crate::SessionContext::default(),
+            )
+            .unwrap();
+        assert_eq!(report.outcome, crate::AdoptOutcome::Reused);
+        assert_eq!(report.session.id, session.id);
+        assert!(tree.join(format!("work-{}.txt", session.id)).exists());
+        assert!(is_open(&broker, session.id));
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// Two sessions of this agent match: nothing is reused, both are named.
+    #[test]
+    fn two_matching_sessions_are_a_suggestion_and_no_reuse() {
+        let (_owner, _storage, mut broker) = fixture();
+        let first = parked_for(&mut broker, WIDGET_TASK, AGENT);
+        let second = parked_for(&mut broker, WIDGET_TASK, AGENT);
+        settle(&mut broker, &[&first, &second]);
+        let (first, second) = (first.0, second.0);
+        let plan = reuse_plan(&mut broker, WIDGET_TASK, Some(AGENT));
+        assert!(plan.reuse.is_none(), "{plan:#?}");
+        let mut ids: Vec<_> = plan.suggestions.iter().map(|c| c.session_id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![first.id, second.id]);
+        assert!(plan.suggestion_reason.is_some());
+        assert_eq!(plan.duplicate_candidates, 2);
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// A matching session of another agent identity is counted as a
+    /// duplicate candidate but never reused or suggested.
+    #[test]
+    fn another_agents_session_is_never_reused() {
+        let (_owner, _storage, mut broker) = fixture();
+        let other = parked_for(
+            &mut broker,
+            WIDGET_TASK,
+            "Someone Else <else@example.invalid>",
+        );
+        settle(&mut broker, &[&other]);
+        let plan = reuse_plan(&mut broker, WIDGET_TASK, Some(AGENT));
+        assert!(plan.reuse.is_none(), "{plan:#?}");
+        assert!(plan.suggestions.is_empty());
+        assert_eq!(plan.duplicate_candidates, 1);
+        // Without any identity there is no owner to match either.
+        let plan = reuse_plan(&mut broker, WIDGET_TASK, None);
+        assert!(plan.reuse.is_none() && plan.suggestions.is_empty());
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// A session another agent still runs is not reused even with the same
+    /// identity and task, and neither is a session whose holder cannot be
+    /// judged (no process table).
+    #[test]
+    fn a_session_held_by_a_live_agent_is_never_reused() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (session, tree) = pushed(&mut broker, WIDGET_TASK);
+        identify(&mut broker, &session, AGENT);
+        make_idle(&mut broker, &session, &tree);
+        let table = crate::session_holder::ProcessTable::snapshot().expect("process table");
+        let me = table
+            .process(i64::from(std::process::id()))
+            .expect("this process is listed");
+        broker
+            .store()
+            .append_event(
+                crate::events::SESSION_HOLDER_BOUND,
+                Some(session.id),
+                Some(&crate::events::session_holder_bound_payload(
+                    &me, "fixture", None,
+                )),
+            )
+            .unwrap();
+        fn request<'a>(
+            table: Option<&'a crate::session_holder::ProcessTable>,
+            caller: &'a crate::session_holder::Caller,
+        ) -> crate::StartReuseRequest<'a> {
+            crate::StartReuseRequest {
+                task: WIDGET_TASK,
+                pull_request: None,
+                agent_identity: Some(AGENT),
+                tab_name: None,
+                caller,
+                table,
+            }
+        }
+        let unidentified = crate::session_holder::Caller::Unidentified;
+        let plan = broker.plan_start_reuse(&request(Some(&table), &unidentified));
+        assert!(
+            plan.reuse.is_none() && plan.suggestions.is_empty(),
+            "{plan:#?}"
+        );
+        assert_eq!(plan.duplicate_candidates, 1);
+        let plan = broker.plan_start_reuse(&request(None, &unidentified));
+        assert!(
+            plan.reuse.is_none() && plan.suggestions.is_empty(),
+            "{plan:#?}"
+        );
+
+        // The caller itself holding it is the same holder: reused.
+        let caller = crate::session_holder::Caller::Agent(me);
+        let plan = broker.plan_start_reuse(&crate::StartReuseRequest {
+            task: WIDGET_TASK,
+            pull_request: None,
+            agent_identity: None,
+            tab_name: None,
+            caller: &caller,
+            table: Some(&table),
+        });
+        assert_eq!(
+            plan.reuse
+                .map(|candidate| (candidate.session_id, candidate.owner)),
+            Some((session.id, Some("holder")))
+        );
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// An active session is not waiting: it is never a candidate to reuse.
+    #[test]
+    fn an_active_session_is_not_reused() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (session, _tree) = pushed(&mut broker, WIDGET_TASK);
+        identify(&mut broker, &session, AGENT);
+        let plan = reuse_plan(&mut broker, WIDGET_TASK, Some(AGENT));
+        assert!(
+            plan.reuse.is_none() && plan.suggestions.is_empty(),
+            "{plan:#?}"
+        );
+        assert_eq!(plan.duplicate_candidates, 0);
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// A shared file path in the tasks is a weak match: suggested only. A
+    /// PR number both tasks name is a strong one.
+    #[test]
+    fn a_weak_match_is_a_suggestion_and_a_shared_pr_is_reused() {
+        let (_owner, _storage, mut broker) = fixture();
+        let weak = parked_for(&mut broker, "Repair docs/guide.md headings", AGENT);
+        let pr = parked_for(&mut broker, "Resolve conflicts on PR #4242", AGENT);
+        settle(&mut broker, &[&weak, &pr]);
+        let pr_session = pr.0;
+        let plan = reuse_plan(&mut broker, "Reflow docs/guide.md tables", Some(AGENT));
+        assert!(plan.reuse.is_none(), "{plan:#?}");
+        assert_eq!(plan.suggestions.len(), 1);
+        let plan = reuse_plan(&mut broker, "Follow up review of PR 4242", Some(AGENT));
+        assert_eq!(
+            plan.reuse.map(|candidate| candidate.session_id),
+            Some(pr_session.id)
+        );
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// The churn record counts per UTC day and the status summary reads it.
+    #[test]
+    fn churn_events_are_counted_for_status() {
+        use crate::session_churn::{ChurnEvent, record, record_prepare, view};
+        let (_owner, _storage, mut broker) = fixture();
+        assert!(view(broker.store_ref()).is_none());
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let installed = crate::phase_telemetry::install(recorder.clone());
+        record(broker.store_ref(), ChurnEvent::StartNew);
+        record(broker.store_ref(), ChurnEvent::StartNew);
+        record(broker.store_ref(), ChurnEvent::StartReuseHit);
+        record(broker.store_ref(), ChurnEvent::StartDuplicateCandidate);
+        record_prepare(broker.store_ref(), Duration::from_millis(40));
+        record_prepare(broker.store_ref(), Duration::from_millis(10));
+        drop(installed);
+        let churn = view(broker.store_ref()).expect("recorded");
+        assert_eq!(churn.today.counts["session_start_new"], 2);
+        assert_eq!(churn.today.counts["session_start_reuse_hit"], 1);
+        assert_eq!(churn.today.counts["session_start_duplicate_candidate"], 1);
+        assert_eq!(churn.today.prepare_count, 2);
+        assert_eq!(churn.today.prepare_ms_total, 50);
+        assert_eq!(churn.today.prepare_ms_max, 40);
+        assert_eq!(churn.last_7_days.counts["session_start_new"], 2);
+        let counters = recorder.totals().1;
+        assert_eq!(counters.get("session_start_new"), Some(&2));
+        assert_eq!(counters.get("session_start_reuse_hit"), Some(&1));
+        // It rides the status view.
+        let json =
+            serde_json::to_value(broker.status_brief(crate::clock::epoch_ms()).unwrap()).unwrap();
+        assert_eq!(
+            json["session_churn"]["today"]["counts"]["session_start_new"],
+            2
+        );
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
 }

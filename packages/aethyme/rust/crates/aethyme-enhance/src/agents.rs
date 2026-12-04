@@ -1042,6 +1042,12 @@ blocked.
    new worktree starts from the latest fetched tip. `broker submit` verifies
    your work against the current default branch and lands nothing: the pull
    request is merged on GitHub.
+   A plain `broker start` continues your own idle or parked session instead
+   of creating another when exactly one of them (same holder, tab or agent
+   identity) has the same task or names the same PR, and says so; a parked
+   checkout is restored. Several or weak matches only print a suggestion.
+   Never an active session or one another live agent holds. Pass `--new` to
+   always create a new session.
    When `broker status` shows `coordination.land-shared-edit-first`, another
    session changes the same lines or symbol as yours: follow it -- the named
    session lands only the shared edit as its own small PR, then both rebase

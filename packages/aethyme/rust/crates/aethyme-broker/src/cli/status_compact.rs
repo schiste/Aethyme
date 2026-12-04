@@ -19,6 +19,9 @@ pub(crate) struct CompactStatus {
     /// has been recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
     main_checkout: Option<crate::MainCheckoutStatus>,
+    /// Session churn (checkout lifecycle phase 6); omitted until recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_churn: Option<crate::SessionChurnView>,
     session_contexts: BoundedRecords,
     #[serde(skip_serializing_if = "Option::is_none")]
     collaboration_fence: Option<crate::CollaborationFence>,
@@ -235,6 +238,7 @@ impl CompactStatus {
         };
         let waiter_count = brief.waiters.len();
         let main_checkout = brief.main_checkout;
+        let session_churn = brief.session_churn;
 
         Self {
             schema: SCHEMA,
@@ -253,6 +257,7 @@ impl CompactStatus {
                 records: [],
             },
             main_checkout,
+            session_churn,
             session_contexts,
             collaboration_fence: context.collaboration_fence,
             lease_release_requests,

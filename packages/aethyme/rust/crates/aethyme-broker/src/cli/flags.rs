@@ -139,6 +139,7 @@ pub(super) const FLAG_RULES: &[(&str, &[&str])] = &[
         "start",
         &[
             "--task",
+            "--new",
             "--base",
             "--stack-on",
             "--pull-request",

@@ -7464,7 +7464,14 @@ impl Broker {
                 unpushed_commits,
             });
         }
-        self.close_unchecked(session_id)
+        // Judged before the close, while the checkout is the session's.
+        let no_work = self.checkout_holds_no_work(&session);
+        self.close_unchecked(session_id)?;
+        if no_work {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            self.retire_no_work_inline_after_close(session_id, Some(deadline));
+        }
+        Ok(())
     }
 
     /// Discontinue an untouched duplicate task, based on the caller's

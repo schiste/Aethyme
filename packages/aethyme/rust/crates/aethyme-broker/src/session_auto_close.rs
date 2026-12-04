@@ -3508,6 +3508,52 @@ mod lane_tests {
         );
     }
 
+    /// A session that closes with no work has its checkout retired inline,
+    /// at the close (checkout lifecycle phase 6), and the retirement is
+    /// counted; the same close without a deadline leaves the checkout for the
+    /// lane.
+    #[test]
+    fn a_no_work_close_retires_its_checkout_inline() {
+        let (_owner, _storage, mut broker) = fixture("closed_worktree_grace_hours = 0\n");
+        crate::session_holder::set_process_use_snapshot_for_tests(Some(
+            crate::reclaim::OpenFileSnapshot::Complete(Vec::new()),
+        ));
+        crate::host_boot::set_boot_time_ms_for_tests(Some(now_ms() - HOUR_MS));
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+
+        let (inline, inline_tree) = no_work_session(&mut broker, "no work, retired at close");
+        quiet(&mut broker, &inline, 5);
+        let (lane, lane_tree) = no_work_session(&mut broker, "no work, left for the lane");
+        quiet(&mut broker, &lane, 5);
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        let deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(120));
+        let closed = broker
+            .try_close_no_work_session(inline.id, now_ms(), 4 * HOUR_MS, &mut table, true, deadline)
+            .unwrap();
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        let lane_closed = close_no_work_directly(&mut broker, &lane, &mut table);
+        crate::host_boot::set_boot_time_ms_for_tests(None);
+
+        assert_eq!(closed, crate::broker::AbandonedSessionCloseOutcome::Closed);
+        assert_eq!(
+            lane_closed,
+            crate::broker::AbandonedSessionCloseOutcome::Closed
+        );
+        assert!(!inline_tree.exists(), "retired at the close");
+        assert!(lane_tree.exists(), "no deadline: left for the lane");
+        assert_eq!(
+            phase_count(&recorder, "session_close_no_work_inline_retired"),
+            1
+        );
+        let churn = crate::session_churn::view(broker.store_ref()).expect("recorded");
+        assert_eq!(
+            churn.today.counts["session_close_no_work_inline_retired"],
+            1
+        );
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
     /// At five quiet hours, each single failing condition keeps the session
     /// and is counted under its own reason.
     #[test]

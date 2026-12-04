@@ -7067,3 +7067,11 @@ unregisters it). These are operation names only; IDs, paths and task text stay
 in event fields, not
 metric names. The existing per-child command timing records the JJ and gate
 process duration.
+
+## Session churn and start reuse (checkout lifecycle phase 6, 2026-12-04)
+
+`aethyme broker start --new` is a new flag (`start` otherwise reuses the caller's one idle or parked session for the same task or PR; see `checkout-lifecycle.md`, phase 6). `start --json` gains an optional top-level `start_reuse` object and removes nothing: on a reuse it carries `reused: true`, `session_id`, `reason` (a `duplicate_work` reason code), `pull_request`, `owner` (`holder`, `agent_identity` or `tab`), `parked`, `why` and `force_new`; on a new session it appears only when a matching idle or parked session exists or `--new` was given, with `reused: false`, `forced_new`, `duplicate_candidates`, `reason` and `suggestions` (candidates with `session_id`, `worktree_path`, `status`, `parked`, `reason`, `pull_request`, `owner`). A reuse's output is `start --reuse`'s, so it also has that command's fields (`outcome: reused`, `restore` for a restored parked checkout).
+
+`broker status --json` (compact and full) gains optional `session_churn`, omitted until an event is recorded: `schema_version` 1, `today` and `last_7_days`, each `{counts, prepare_count, prepare_ms_total, prepare_ms_max}`, and `days_recorded`. `counts` keys: `session_start_new`, `session_start_reuse_hit`, `session_start_duplicate_candidate`, `session_start_reuse_suggested`, `session_close_no_work_inline_retired`. It is read from the broker meta key `session_churn.days` (JSON map from UTC day number to a day record; seven days kept; written best effort).
+
+New phase counters, the same names as the `counts` keys. New spans `session_start_checkout_prepare` (a new session's worktree allocation inside `start`) and `start_reuse_plan` (the reuse decision). Span names carry no paths, ids or task text.

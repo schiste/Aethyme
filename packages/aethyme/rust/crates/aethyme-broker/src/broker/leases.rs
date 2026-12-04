@@ -2149,6 +2149,9 @@ impl Broker {
         if outcome == AbandonedSessionCloseOutcome::Closed {
             process_table.clear_keep_reason();
             crate::phase_telemetry::add("session_closed_no_work", std::time::Duration::ZERO);
+            // The checkout of a session that did nothing holds nothing: it
+            // goes now, not at the next lane pass.
+            self.retire_no_work_inline_after_close(session_id, deadline);
         } else {
             let reason = process_table
                 .keep_reason()
