@@ -58,6 +58,23 @@ pub(crate) const CHECKOUT_RETIREMENT_IN_PROGRESS_KEY: &str =
 /// Meta key: remembered keeps (JSON: session id to key, reason, time and
 /// attempts), so a kept checkout is not re-planned every lap.
 pub(crate) const CHECKOUT_RETIREMENT_KEEPS_KEY: &str = "checkout_retirement.keeps";
+/// The decision a remembered keep was made by. A keep records a verdict of
+/// the retirement decision as it stood: one recorded by an older decision is
+/// discarded on read and the checkout is judged afresh. A record without this
+/// field (version 0) predates phase 2b: it was written by 0.8.217 (phase 2)
+/// or by the pre-phase-2 chain of plan, archive and orphan proofs. Raise this
+/// when the decision changes what a reason means.
+pub(crate) const KEEP_DECISION_VERSION: u32 = 2;
+/// Meta key: when a retirement judgement or park pass last stood down
+/// because this process is sandboxed (epoch ms), shown by `broker status`
+/// until a pass that is not sandboxed runs.
+pub(crate) const CHECKOUT_RETIREMENT_SANDBOXED_KEY: &str = "checkout_retirement.sandboxed_at_ms";
+/// Meta key: when a lap that was not sandboxed last ran (epoch ms), written
+/// at most every [`UNSANDBOXED_LAP_RECORD_GAP_MS`]; `broker status` judges
+/// how stale the sandboxed stand-down is by it.
+pub(crate) const CHECKOUT_RETIREMENT_UNSANDBOXED_LAP_KEY: &str =
+    "checkout_retirement.unsandboxed_lap_ms";
+const UNSANDBOXED_LAP_RECORD_GAP_MS: i64 = 10 * 60 * 1_000;
 /// Meta key: sessions whose checkout the broker confirmed moved into the
 /// trash (JSON array), kept after the entry is deleted until the session is
 /// recorded as cleaned: the tombstone that lets a lost cleaned record be
@@ -727,7 +744,7 @@ impl Drop for SnapshotCoversScope {
 }
 
 /// A hard stop of the retirement decision: counted, never overridden.
-fn retire_hard_stop(code: &'static str) -> Result<RetireOutcome, BrokerOpError> {
+pub(super) fn retire_hard_stop(code: &'static str) -> Result<RetireOutcome, BrokerOpError> {
     crate::phase_telemetry::add(
         super::retire_deadline::hard_stop_counter(code),
         std::time::Duration::ZERO,
@@ -1086,6 +1103,8 @@ fn kept_counter(code: &'static str) -> &'static str {
         "snapshot_too_large" => "checkout_retirement_kept_snapshot_too_large",
         "snapshot_deadline" => "checkout_retirement_kept_snapshot_deadline",
         "snapshot_failed" => "checkout_retirement_kept_snapshot_failed",
+        "snapshot_environment_denied" => "checkout_retirement_kept_snapshot_environment_denied",
+        "sandboxed_context" => "checkout_retirement_kept_sandboxed_context",
         "changed_tree" => "checkout_retirement_kept_changed_tree",
         "environments_unavailable" => "checkout_retirement_kept_environments_unavailable",
         "would_force" => "checkout_retirement_kept_would_force",
@@ -1218,6 +1237,9 @@ fn remembered_keep(code: &str) -> bool {
             | "snapshot_submodule_unsaved"
             | "snapshot_too_large"
             | "snapshot_failed"
+            // The environment refused the snapshot's write: judged again
+            // after the back-off, from whatever context runs next.
+            | "snapshot_environment_denied"
             // A stash made on the session's branch: the plan does not
             // look at stashes, so the re-check under the claim refused the
             // same checkout on every run. It stays kept (the stash is
@@ -1251,6 +1273,23 @@ pub(crate) struct RetireKeep {
     /// `broker gc plan --json`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// [`KEEP_DECISION_VERSION`] when it was kept; 0 for a record that
+    /// predates the field.
+    #[serde(default)]
+    pub version: u32,
+}
+
+/// Whether a remembered keep still stands under the current decision. One
+/// made by an older decision, or for a reason the decision no longer
+/// produces ([`CodeClass::Obsolete`](super::retire_deadline::CodeClass)), is
+/// not replayed. `orphan_cleanup_refused` has no class of its own (an orphan
+/// is still resumed through `finish cleanup`, phase 5 revisits it) and
+/// stands.
+fn keep_is_current(keep: &RetireKeep) -> bool {
+    use super::retire_deadline::{CodeClass, classify};
+    keep.version >= KEEP_DECISION_VERSION
+        && (keep.reason == "orphan_cleanup_refused"
+            || classify(&keep.reason) != CodeClass::Obsolete)
 }
 
 /// Evidence one retirement run takes once and shares with every session it
@@ -2568,7 +2607,80 @@ impl Broker {
 
     /// The remembered keeps.
     pub(crate) fn checkout_retirement_keeps(&self) -> std::collections::BTreeMap<i64, RetireKeep> {
-        self.meta_json(CHECKOUT_RETIREMENT_KEEPS_KEY)
+        let mut keeps: std::collections::BTreeMap<i64, RetireKeep> =
+            self.meta_json(CHECKOUT_RETIREMENT_KEEPS_KEY);
+        // Judged afresh, not replayed: a keep of an older decision neither
+        // holds a checkout, nor shows in `gc plan`, nor makes the lane its
+        // owner ([`Self::checkout_retirement_owns`]).
+        keeps.retain(|_, keep| keep_is_current(keep));
+        keeps
+    }
+
+    /// Remove the keeps [`keep_is_current`] refuses from the stored record
+    /// and count each (`checkout_retirement_keep_discarded_obsolete`). The
+    /// read already ignores them; this ends the record. Once per lap.
+    fn discard_stale_keeps(&self) {
+        let stored: std::collections::BTreeMap<i64, RetireKeep> =
+            self.meta_json(CHECKOUT_RETIREMENT_KEEPS_KEY);
+        let stale = stored
+            .values()
+            .filter(|keep| !keep_is_current(keep))
+            .count();
+        if stale == 0 {
+            return;
+        }
+        crate::warn_unrecorded(
+            "discard obsolete checkout retirement keeps",
+            self.update_meta_json(
+                CHECKOUT_RETIREMENT_KEEPS_KEY,
+                |keeps: &mut std::collections::BTreeMap<i64, RetireKeep>| {
+                    keeps.retain(|_, keep| keep_is_current(keep));
+                },
+            ),
+        );
+        for _ in 0..stale {
+            crate::phase_telemetry::add(
+                "checkout_retirement_keep_discarded_obsolete",
+                std::time::Duration::ZERO,
+            );
+        }
+    }
+
+    /// This process is sandboxed and so stands down from work that needs the
+    /// repository's Git directory: counted and noted for `broker status`.
+    pub(super) fn note_sandboxed_stand_down(&self) {
+        crate::phase_telemetry::add(
+            "checkout_retirement_sandboxed_skip",
+            std::time::Duration::ZERO,
+        );
+        crate::warn_unrecorded(
+            "record the sandboxed retirement stand-down",
+            self.store_ref().meta_set(
+                CHECKOUT_RETIREMENT_SANDBOXED_KEY,
+                &crate::clock::epoch_ms().to_string(),
+            ),
+        );
+    }
+
+    /// When a lap that was not sandboxed last ran, to ten minutes.
+    pub(crate) fn checkout_retirement_unsandboxed_lap_ms(&self) -> Option<i64> {
+        self.store_ref()
+            .meta_get(CHECKOUT_RETIREMENT_UNSANDBOXED_LAP_KEY)
+            .ok()
+            .flatten()
+            .and_then(|value| value.parse().ok())
+            .filter(|at_ms: &i64| *at_ms > 0)
+    }
+
+    /// When a pass last stood down as sandboxed and no unsandboxed pass has
+    /// run since.
+    pub(crate) fn checkout_retirement_sandboxed_at_ms(&self) -> Option<i64> {
+        self.store_ref()
+            .meta_get(CHECKOUT_RETIREMENT_SANDBOXED_KEY)
+            .ok()
+            .flatten()
+            .and_then(|value| value.parse().ok())
+            .filter(|at_ms: &i64| *at_ms > 0)
     }
 
     /// The remembered keeps as `broker gc plan --json` shows them.
@@ -2660,7 +2772,8 @@ impl Broker {
                 |keeps: &mut std::collections::BTreeMap<i64, RetireKeep>| match key.as_ref() {
                     Some(key) => {
                         let previous = keeps.get(&session.id).filter(|keep| {
-                            &keep.key == key
+                            keep_is_current(keep)
+                                && &keep.key == key
                                 && (keep.reason == reason
                                     || (archive_attempt_keep(&keep.reason)
                                         && archive_attempt_keep(reason)))
@@ -2677,6 +2790,7 @@ impl Broker {
                                 attempts,
                                 out_of_time,
                                 detail: detail.clone(),
+                                version: KEEP_DECISION_VERSION,
                             },
                         );
                         while keeps.len() > RETIRE_KEEPS_MAX {
@@ -3579,6 +3693,13 @@ impl Broker {
             Ok(true) => return Ok(Kept("leftover_superseded")),
             Err(_) => return Ok(Kept("open_session_unknown")),
         }
+        // A sandboxed process cannot write a snapshot, and nothing is removed
+        // without one: no judgement, no snapshot attempt, no deadline
+        // override. Another context judges the checkout.
+        if crate::sandbox_context::current_process_sandboxed() {
+            self.note_sandboxed_stand_down();
+            return Ok(Kept("sandboxed_context"));
+        }
         let mut deadline = super::retire_deadline::Deadline::of(&session, crate::clock::epoch_ms());
         let _decision = crate::phase_telemetry::span("checkout_retirement_decision");
         if leftover {
@@ -3772,9 +3893,7 @@ impl Broker {
                         super::snapshot::lap_budget(run.deadline),
                     ) {
                         run.keep_detail = Some(error.to_string());
-                        return retire_hard_stop(super::retire_deadline::snapshot_keep_code(
-                            &error,
-                        ));
+                        return super::retire_deadline::snapshot_failure_outcome(&error);
                     }
                     return self.resume_orphan_cleanup(session_id, &worktree, run);
                 }
@@ -3799,7 +3918,7 @@ impl Broker {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
                     run.keep_detail = Some(error.to_string());
-                    return retire_hard_stop(super::retire_deadline::snapshot_keep_code(&error));
+                    return super::retire_deadline::snapshot_failure_outcome(&error);
                 }
             }
         };
@@ -4580,6 +4699,28 @@ impl Broker {
         };
         let mut complete = false;
         let mut stop = "deadline";
+        self.discard_stale_keeps();
+        if !crate::sandbox_context::current_process_sandboxed() {
+            // A lap that can write has run: the stand-down is over, and
+            // `broker status` knows when the last one ran.
+            let now = crate::clock::epoch_ms();
+            if self.checkout_retirement_sandboxed_at_ms().is_some() {
+                crate::warn_unrecorded(
+                    "clear the sandboxed retirement stand-down",
+                    self.store_ref()
+                        .meta_set(CHECKOUT_RETIREMENT_SANDBOXED_KEY, "0"),
+                );
+            }
+            if now.saturating_sub(self.checkout_retirement_unsandboxed_lap_ms().unwrap_or(0))
+                >= UNSANDBOXED_LAP_RECORD_GAP_MS
+            {
+                crate::warn_unrecorded(
+                    "record the unsandboxed retirement lap",
+                    self.store_ref()
+                        .meta_set(CHECKOUT_RETIREMENT_UNSANDBOXED_LAP_KEY, &now.to_string()),
+                );
+            }
+        }
         let superseded: std::collections::BTreeMap<i64, i64> =
             self.meta_json(CHECKOUT_RETIREMENT_SUPERSEDED_KEY);
         let mut newly_superseded = std::collections::BTreeMap::new();
@@ -4728,6 +4869,7 @@ impl Broker {
                             || code == "volume_turn_error"
                             || code == "cut_short"
                             || code == "inspection_deferred"
+                            || code == "sandboxed_context"
                             || (code == "archive_deferred" && report.examined > 1) =>
                     {
                         // Not a verdict about this checkout: the run
@@ -10786,6 +10928,7 @@ mod tests {
     /// Attempts go on through the keeps of one checkout's archives, so
     /// neither its back-off nor its budget starts again.
     #[test]
+    #[ignore = "exercises archive keeps that retirement no longer records (obsolete keeps are discarded on read); phase 5 deletes or rewrites it"]
     fn archive_attempts_are_counted_through_their_reasons() {
         let (_owner, _storage, mut broker) = fixture();
         let (session, _) = closed_needing_archive(&mut broker, "alternating");
@@ -14519,5 +14662,167 @@ mod tests {
         );
         assert!(worktree.join("node_modules").exists());
         crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// Overwrite the remembered keep of `session` as an earlier binary (or
+    /// the current one) would have recorded it for its checkout as it is.
+    fn plant_keep(
+        broker: &crate::Broker,
+        session: &crate::Session,
+        reason: &str,
+        version: u32,
+        at_ms: i64,
+        attempts: u32,
+    ) {
+        let key = super::checkout_keep_key(Path::new(&session.worktree_path)).unwrap();
+        let reason = reason.to_string();
+        broker
+            .update_meta_json(
+                super::CHECKOUT_RETIREMENT_KEEPS_KEY,
+                |keeps: &mut std::collections::BTreeMap<i64, super::RetireKeep>| {
+                    keeps.insert(
+                        session.id,
+                        super::RetireKeep {
+                            key: key.clone(),
+                            reason: reason.clone(),
+                            at_ms,
+                            attempts,
+                            out_of_time: false,
+                            detail: Some(
+                                "artifact-use markers are unresolved (--force does not override this)"
+                                    .into(),
+                            ),
+                            version,
+                        },
+                    );
+                },
+            )
+            .unwrap();
+    }
+
+    /// A keep recorded before phase 2 (no version) or for a reason the
+    /// decision no longer produces is discarded, not replayed: the checkout
+    /// is judged afresh by the current decision and goes, whatever its
+    /// attempts and however fresh the record.
+    #[test]
+    fn a_keep_of_an_older_decision_is_discarded_and_the_checkout_judged_afresh() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (old, old_worktree) = closed(&mut broker, "old version", |_| {});
+        let (obsolete, obsolete_worktree) = closed(&mut broker, "obsolete reason", |_| {});
+        let now = crate::clock::epoch_ms();
+        // No version at all (a record of 0.8.216 and before), and the exact
+        // text the owner saw on Mockup.
+        plant_keep(&broker, &old, "archive_cleanup_failed", 0, now, 7);
+        // The current version cannot rescue an obsolete reason.
+        plant_keep(
+            &broker,
+            &obsolete,
+            "plan_refused",
+            super::KEEP_DECISION_VERSION,
+            now,
+            3,
+        );
+        assert!(
+            broker.checkout_retirement_keeps().is_empty(),
+            "neither shows in `gc plan` nor owns the checkout"
+        );
+        assert!(broker.checkout_retirement_keep_report().is_empty());
+        assert!(!broker.checkout_retirement_owns(old.id));
+        let recorder = crate::phase_telemetry::Recorder::default();
+
+        let report = {
+            let _installed = crate::phase_telemetry::install(recorder.clone());
+            run(&mut broker)
+        };
+
+        assert_eq!(report.keep_memo_skips, 0, "{report:#?}");
+        assert_eq!(report.retired_clean, 2, "{report:#?}");
+        assert!(retired_away(&old_worktree) && retired_away(&obsolete_worktree));
+        let counts = recorder.totals().1;
+        assert_eq!(
+            counts
+                .get("checkout_retirement_keep_discarded_obsolete")
+                .copied(),
+            Some(2),
+            "{counts:?}"
+        );
+        // The stored record is gone too, not merely hidden.
+        let stored: std::collections::BTreeMap<i64, super::RetireKeep> =
+            broker.meta_json(super::CHECKOUT_RETIREMENT_KEEPS_KEY);
+        assert!(stored.is_empty(), "{stored:?}");
+    }
+
+    /// A keep of the current decision still holds its checkout until the
+    /// back-off ends, and is judged again after it.
+    #[test]
+    fn a_current_keep_is_honoured_with_its_backoff() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (session, worktree) = closed(&mut broker, "current keep", |_| {});
+        let now = crate::clock::epoch_ms();
+        plant_keep(
+            &broker,
+            &session,
+            "snapshot_failed",
+            super::KEEP_DECISION_VERSION,
+            now,
+            1,
+        );
+        let recorder = crate::phase_telemetry::Recorder::default();
+
+        let held = {
+            let _installed = crate::phase_telemetry::install(recorder.clone());
+            run(&mut broker)
+        };
+
+        assert_eq!(held.keep_memo_skips, 1, "{held:#?}");
+        assert_eq!(held.examined, 0, "{held:#?}");
+        assert!(worktree.exists());
+        assert!(broker.checkout_retirement_keeps().contains_key(&session.id));
+        assert_eq!(
+            recorder
+                .totals()
+                .1
+                .get("checkout_retirement_keep_discarded_obsolete"),
+            None
+        );
+
+        // The first back-off (an hour) has passed: judged again, and gone.
+        plant_keep(
+            &broker,
+            &session,
+            "snapshot_failed",
+            super::KEEP_DECISION_VERSION,
+            now - 2 * 3_600_000,
+            1,
+        );
+        let again = run(&mut broker);
+        assert_eq!(again.keep_memo_skips, 0, "{again:#?}");
+        assert_eq!(again.retired_clean, 1, "{again:#?}");
+        assert!(retired_away(&worktree));
+    }
+
+    /// Every keep the lane records carries the decision version; a record
+    /// without the field reads as version 0, and an orphan keep (still
+    /// produced by the live path) stands.
+    #[test]
+    fn a_recorded_keep_carries_the_version_and_a_record_without_one_reads_as_old() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (session, _worktree) = closed(&mut broker, "versioned", |_| {});
+        broker.remember_keep(&session, "snapshot_failed", None);
+        assert_eq!(
+            broker.checkout_retirement_keeps()[&session.id].version,
+            super::KEEP_DECISION_VERSION
+        );
+        let unversioned: super::RetireKeep =
+            serde_json::from_str(r#"{"key":"k","reason":"changed_stash","at_ms":1,"attempts":2}"#)
+                .unwrap();
+        assert_eq!(unversioned.version, 0);
+        assert!(!super::keep_is_current(&unversioned));
+        let orphan = super::RetireKeep {
+            reason: "orphan_cleanup_refused".into(),
+            version: super::KEEP_DECISION_VERSION,
+            ..unversioned
+        };
+        assert!(super::keep_is_current(&orphan));
     }
 }

@@ -117,9 +117,34 @@ pub(crate) enum SnapshotError {
     Deadline,
     Git(String),
     Io(String),
+    /// The write was refused by the environment (EPERM or EACCES, as a
+    /// sandbox inherited from the agent that spawned the worker answers):
+    /// nothing is wrong with the checkout, and a process in another context
+    /// can take the snapshot. Still no snapshot, so still no removal.
+    EnvironmentDenied(String),
+    /// This process is sandboxed ([`crate::sandbox_context`]): no attempt
+    /// was made.
+    Sandboxed,
+}
+
+/// Whether the words of a failed Git child say the environment refused a
+/// write.
+fn denied_by_environment(detail: &str) -> bool {
+    detail.contains("Operation not permitted")
+        || detail.contains("Permission denied")
+        || detail.contains("insufficient permission")
 }
 
 impl SnapshotError {
+    /// A failed Git child: an environment refusal when its words say so.
+    fn git_failure(detail: String) -> Self {
+        if denied_by_environment(&detail) {
+            Self::EnvironmentDenied(detail)
+        } else {
+            Self::Git(detail)
+        }
+    }
+
     /// The cause, for the counter and the record.
     pub(crate) fn cause(&self) -> &'static str {
         match self {
@@ -130,6 +155,8 @@ impl SnapshotError {
             Self::Deadline => "deadline",
             Self::Git(_) => "git",
             Self::Io(_) => "io",
+            Self::EnvironmentDenied(_) => "environment_denied",
+            Self::Sandboxed => "sandboxed",
         }
     }
 
@@ -142,6 +169,9 @@ impl SnapshotError {
             Self::Deadline => "checkout_snapshot_failed_deadline",
             Self::Git(_) => "checkout_snapshot_failed_git",
             Self::Io(_) => "checkout_snapshot_failed_io",
+            Self::EnvironmentDenied(_) => "checkout_snapshot_failed_environment_denied",
+            // Not a failure: nothing was tried.
+            Self::Sandboxed => "checkout_snapshot_skipped_sandboxed",
         }
     }
 }
@@ -181,6 +211,14 @@ impl std::fmt::Display for SnapshotError {
             Self::Deadline => write!(formatter, "the snapshot ran out of time"),
             Self::Git(detail) => write!(formatter, "snapshot git failure: {detail}"),
             Self::Io(detail) => write!(formatter, "snapshot io failure: {detail}"),
+            Self::EnvironmentDenied(detail) => write!(
+                formatter,
+                "snapshot_environment_denied: the environment refused the write ({detail}); another context can take it"
+            ),
+            Self::Sandboxed => write!(
+                formatter,
+                "sandboxed_context: this process is sandboxed and cannot write the repository's Git directory"
+            ),
         }
     }
 }
@@ -191,14 +229,26 @@ impl From<GitError> for SnapshotError {
     fn from(error: GitError) -> Self {
         match error {
             GitError::TimedOut { .. } => Self::Deadline,
-            other => Self::Git(other.to_string()),
+            other => {
+                let detail = other.to_string();
+                if denied_by_environment(&detail) {
+                    Self::EnvironmentDenied(detail)
+                } else {
+                    Self::Git(detail)
+                }
+            }
         }
     }
 }
 
 impl From<std::io::Error> for SnapshotError {
     fn from(error: std::io::Error) -> Self {
-        Self::Io(error.to_string())
+        // EPERM and EACCES both read as `PermissionDenied`.
+        if error.kind() == std::io::ErrorKind::PermissionDenied {
+            Self::EnvironmentDenied(error.to_string())
+        } else {
+            Self::Io(error.to_string())
+        }
     }
 }
 
@@ -327,7 +377,7 @@ impl<'a> Ctx<'a> {
     ) -> Result<Vec<u8>, SnapshotError> {
         let output = self.call(args, index, stdin, owned_group, &[])?;
         if !output.status.success() {
-            return Err(SnapshotError::Git(format!(
+            return Err(SnapshotError::git_failure(format!(
                 "git {} failed: {}",
                 args.first().copied().unwrap_or(""),
                 String::from_utf8_lossy(&output.stderr).trim()
@@ -371,7 +421,7 @@ impl<'a> Ctx<'a> {
             .collect();
         let output = self.call(&args, None, None, false, &env)?;
         if !output.status.success() {
-            return Err(SnapshotError::Git(format!(
+            return Err(SnapshotError::git_failure(format!(
                 "git commit-tree failed: {}",
                 String::from_utf8_lossy(&output.stderr).trim()
             )));
@@ -1281,6 +1331,13 @@ impl super::Broker {
         worktree: &Path,
         deadline: Instant,
     ) -> Result<Snapshot, SnapshotError> {
+        // A sandboxed process cannot write the repository's Git directory:
+        // no attempt, no failure, and the work waits for another context.
+        if crate::sandbox_context::current_process_sandboxed() {
+            let error = SnapshotError::Sandboxed;
+            crate::phase_telemetry::add(error.counter(), Duration::ZERO);
+            return Err(error);
+        }
         let registered = matches!(crate::git::checked_worktree_git_dir(worktree), Ok(Some(_)));
         let orphan = if registered {
             None
@@ -1344,6 +1401,10 @@ impl super::Broker {
         budget: Duration,
     ) {
         if let Err(error) = self.snapshot_for_retirement_within(session, worktree, budget) {
+            // Skipped, not failed: counted by `snapshot_checkout`.
+            if matches!(error, SnapshotError::Sandboxed) {
+                return;
+            }
             crate::phase_telemetry::attach(
                 "checkout_snapshot_last_failure",
                 serde_json::json!(error.cause()),
@@ -1390,6 +1451,12 @@ impl super::Broker {
     /// and has no snapshot ref, a few per pass. Yields to memory pressure
     /// like the other unattended lanes.
     pub(crate) fn run_snapshot_backfill_lane(&self) {
+        // A sandboxed worker cannot write snapshots: leave the pass due for
+        // a context that can.
+        if crate::sandbox_context::current_process_sandboxed() {
+            crate::phase_telemetry::add("checkout_snapshot_skipped_sandboxed", Duration::ZERO);
+            return;
+        }
         let now = crate::clock::epoch_ms();
         let due = self
             .store_ref()

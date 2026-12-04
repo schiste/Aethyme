@@ -99,6 +99,12 @@ pub(crate) fn classify(code: &str) -> CodeClass {
         | "artifact_use_unknown"
         | "would_force"
         | "would_remove_dirty"
+        // Not about the checkout: this process cannot write the snapshot
+        // (a sandbox it inherited, or an environment that refuses the
+        // write). Never overridden by the deadline (no snapshot, no
+        // removal), asked again from another context.
+        | "sandboxed_context"
+        | "snapshot_environment_denied"
         | "force_paced"
         | "deadline"
         | "out_of_time"
@@ -116,6 +122,11 @@ pub(crate) fn classify(code: &str) -> CodeClass {
         // Phase 5 deletes the code behind them.
         _ => CodeClass::Obsolete,
     }
+}
+
+/// Transient keep codes that the deadline must never override.
+pub(crate) fn never_overridden(code: &str) -> bool {
+    matches!(code, "sandboxed_context" | "snapshot_environment_denied")
 }
 
 /// The counter of `prefix` plus `code`, from the fixed set of codes that can
@@ -217,6 +228,9 @@ impl Deadline {
     /// (`Some`); past the deadline it is overridden and recorded (`None`).
     pub(super) fn transient(&mut self, code: &'static str) -> Option<RetireOutcome> {
         debug_assert_eq!(classify(code), CodeClass::Transient, "{code}");
+        // The snapshot could not be written here: no deadline makes removal
+        // without one acceptable.
+        debug_assert!(!never_overridden(code), "{code} is never overridden");
         if self.past {
             if !self.overridden.contains(&code) {
                 self.overridden.push(code);
@@ -228,7 +242,10 @@ impl Deadline {
     }
 }
 
-/// The keep code of a snapshot failure; every one is a hard stop.
+/// The keep code of a snapshot failure. Most are hard stops; the two a
+/// different context could avoid (`sandboxed_context`,
+/// `snapshot_environment_denied`) are transient, and none is overridden by
+/// the deadline.
 pub(super) fn snapshot_keep_code(error: &super::snapshot::SnapshotError) -> &'static str {
     match error.cause() {
         "nested_repository" => "snapshot_nested_repository",
@@ -236,8 +253,25 @@ pub(super) fn snapshot_keep_code(error: &super::snapshot::SnapshotError) -> &'st
         "submodule_unsaved" => "snapshot_submodule_unsaved",
         "too_large" => "snapshot_too_large",
         "deadline" => "snapshot_deadline",
+        "environment_denied" => "snapshot_environment_denied",
+        "sandboxed" => "sandboxed_context",
         _ => "snapshot_failed",
     }
+}
+
+/// The outcome of a snapshot failure of a retirement judgement. Every
+/// failure keeps the checkout and none is overridden by the deadline. Most
+/// are hard stops about the checkout; a snapshot this context cannot write
+/// (`sandboxed_context`, `snapshot_environment_denied`) is transient and not
+/// counted as a hard stop.
+pub(super) fn snapshot_failure_outcome(
+    error: &super::snapshot::SnapshotError,
+) -> Result<RetireOutcome, BrokerOpError> {
+    let code = snapshot_keep_code(error);
+    if classify(code) == CodeClass::HardStop {
+        return super::retire::retire_hard_stop(code);
+    }
+    Ok(RetireOutcome::Kept(code))
 }
 
 /// The keep code of a refused move into the trash, from the refusal's words

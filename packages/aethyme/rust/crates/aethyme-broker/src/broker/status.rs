@@ -58,6 +58,13 @@ impl Broker {
         );
         push_trash_identity_changed_advice(&mut view, &self.checkout_trash_identity_changed());
         push_retirement_keeps_advice(&mut view, &self.checkout_retirement_keeps());
+        push_retirement_sandboxed_advice(
+            &mut view,
+            self.checkout_retirement_sandboxed_at_ms(),
+            self.checkout_retirement_unsandboxed_lap_ms(),
+            crate::clock::epoch_ms(),
+            self.gc_sweep_service_sweeping_recently(),
+        );
         push_retirement_lane_advice(
             &mut view,
             &self.checkout_retirement_lane_record(),
@@ -822,6 +829,42 @@ impl Broker {
         }
     }
 
+    /// Whether the scheduled GC sweep service is installed and finished a
+    /// pass within two of its intervals (files only, no launchctl). False
+    /// off macOS, where there is no service.
+    pub(crate) fn gc_sweep_service_sweeping_recently(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+                return false;
+            };
+            let common = match &self.storage_context.git_common_dir {
+                Some(common) => common.clone(),
+                None => match self.main_git_common_dir() {
+                    Ok(common) => common,
+                    Err(_) => return false,
+                },
+            };
+            let Ok(Some(uuid)) =
+                crate::store::repository_identity::read_repository_uuid_marker(&common)
+            else {
+                return false;
+            };
+            // SAFETY: geteuid has no preconditions and reads this process's effective user ID.
+            let uid = unsafe { libc::geteuid() };
+            crate::gc_sweep_service::sweeping_within(
+                &home,
+                &uuid,
+                uid,
+                crate::gc_sweep_service::SWEEP_RECENT_WINDOW_MS,
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
     /// Warn when this repository's scheduled GC service is silently gone: it
     /// names a runtime that is no longer installed, a refresh left its record
     /// archived, or a load was meant and never confirmed; or, while it runs,
@@ -1097,6 +1140,13 @@ impl Broker {
         );
         push_trash_identity_changed_advice(&mut view, &self.checkout_trash_identity_changed());
         push_retirement_keeps_advice(&mut view, &self.checkout_retirement_keeps());
+        push_retirement_sandboxed_advice(
+            &mut view,
+            self.checkout_retirement_sandboxed_at_ms(),
+            self.checkout_retirement_unsandboxed_lap_ms(),
+            crate::clock::epoch_ms(),
+            self.gc_sweep_service_sweeping_recently(),
+        );
         push_retirement_lane_advice(
             &mut view,
             &self.checkout_retirement_lane_record(),
