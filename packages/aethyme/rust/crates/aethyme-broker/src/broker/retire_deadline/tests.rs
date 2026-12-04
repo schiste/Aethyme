@@ -866,6 +866,7 @@ fn off_branch_round_trip(label: &str, setup: impl FnOnce(&Path, &str)) {
         &["merge-base", "--is-ancestor", &head, &session.branch]
     ));
 
+    enforce(&broker, false);
     let report = run(&mut broker);
     assert_eq!(kept(&report, "would_remove_dirty"), 1, "{report:#?}");
     assert!(worktree.exists(), "report-only keeps it");
