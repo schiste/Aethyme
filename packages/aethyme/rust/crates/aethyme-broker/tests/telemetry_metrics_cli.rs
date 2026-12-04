@@ -285,7 +285,15 @@ fn event_stages_mirror_to_sqlite_and_jsonl_and_metrics_cli_aggregates_them() {
                 "SELECT trace_id, stage, duration_ms, conflicted_files_json, metadata_json
                  FROM broker_events WHERE event_id = ?1",
                 [event.event_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
             )
             .unwrap();
         assert_eq!(row.0, event.trace_id);
