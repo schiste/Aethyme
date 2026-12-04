@@ -1715,12 +1715,16 @@ existing pure-Git worktree path. JJ-backed `broker start` creates a named JJ
 workspace alongside the Git worktree (child workspace colocation requires JJ
 0.46 or newer). `broker sync [--session <id>]` fetches
 the configured default branch through the broker's coordinated Git lane,
-imports the updated refs into JJ, and rebases the session. A conflicted session
-gets `.aethyme/broker-action-required.md` with the change ID and conflicting
-paths; resolve it and run sync again. `broker sync --all` applies the same
-check to every live session and returns a refusal status if any session fails.
+and imports the updated refs into JJ. Sync rebases private changes when the
+rewrite stays within the session's workspace. It merges published or shared
+history into a clean working copy to preserve commit IDs. Commit or set aside
+pending edits before retrying a refused merge. A conflicted session gets
+`.aethyme/broker-action-required.md` with the change ID, conflicting paths,
+and resolution command. Resolve the conflicts and run sync again.
+`broker sync --all` checks every live session and returns a refusal status if
+any session fails.
 
-`aethyme broker train` takes up to `[train].max_size` (default 8) live sessions
+`aethyme broker train` (also `aethyme broker push --train`) takes up to `[train].max_size` (default 8) live sessions
 whose latest queue entries are `Verified` and whose heads still match those
 receipts. It builds their exact verified commits on one default-branch base in
 a temporary JJ workspace, detects conflicts, runs candidate gates, and

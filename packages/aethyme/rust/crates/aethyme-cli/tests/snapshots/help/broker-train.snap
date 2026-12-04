@@ -1,6 +1,7 @@
 exit: 0
 --- stdout
   aethyme broker train [--json]
+  aethyme broker push --train [--json]
       Assemble the next Verified JJ session batch, run candidate gates, publish
       one agent/<train-id> branch, and open a draft PR with its audit payload.
 --- stderr

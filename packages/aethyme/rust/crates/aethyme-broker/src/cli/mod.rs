@@ -851,6 +851,7 @@ Usage:
       latency, gate executions vs cache hits, and VCS train, rebase, conflict,
       throughput, and starvation metrics from SQLite audit events.
   aethyme broker train [--json]
+  aethyme broker push --train [--json]
       Assemble the next Verified JJ session batch, run candidate gates, publish
       one agent/<train-id> branch, and open a draft PR with its audit payload.
   aethyme broker doctor [--fix-version] [--json]

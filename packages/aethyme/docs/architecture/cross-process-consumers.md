@@ -7035,7 +7035,16 @@ verdict leaves all sessions in place. The Git operation journal
 retains the exact ref plan for reconciliation, with `transport: "jj"` on the
 recorded execution and the train's PR publication events. JJ sync uses the
 same coordinated exact-ref fetch contract with `jj git fetch --branch` as
-its transport.
+its transport. JJ sync merges published or shared ancestry when the working
+copy is clean and rebases private ancestry contained in that workspace.
+The `rebase_sync` event carries `metadata_json.strategy` and increments the
+rebase counter only when the Git-visible head changes through a rebase.
+
+The `jj_init_lock_wait` and `jj_workspace_lock_wait` command phases measure
+time acquiring the two colocation locks. The `jj_workspace_materialize`
+phase measures the workspace command after acquiring its lock. These phases
+are nested within the existing start and train timings. `broker push --train`
+is an alias for the explicit `broker train` command.
 
 `aethyme broker metrics [--window 24h] [--format json|table]` derives session
 throughput and PR compression, lead-time and gate/rebase/conflict percentiles,
