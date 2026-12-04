@@ -4,6 +4,36 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.219] - 2026-12-04
+
+### Fixed
+
+- **Remembered retirement keeps from older releases are judged again, not shown forever.** Keeps recorded by 0.8.217 or earlier, or with a reason that the retirement decision no longer uses (inspection limits, recovery archives, uncatalogued ignored folders), are now ignored on read and pruned each lap. Two effects follow:
+  - `gc plan` stops listing them.
+  - Older removal lanes stop treating those sessions as owned by retirement.
+  - Before this, a re-judgement that ended in a code which is not remembered left the old record in place. On the busiest repository, 326 of 371 listed keeps were such records.
+  - Keeps now carry `version` 2 (#2182).
+- **Snapshots and retirement no longer fail inside an agent's sandbox.** Agents run Aethyme under a Seatbelt sandbox that cannot write the repository's `.git`, so snapshots taken there failed with `Operation not permitted` and blocked retirement.
+  - A sandboxed process now detects that state (`sandbox_check`). It skips retirement, parking and the snapshot backfill, and skips finish's best-effort snapshot, leaving them to an unsandboxed run: the scheduled GC sweep service (`aethyme broker gc service plan`, `install`, `activate`) or a terminal command.
+  - An `EPERM`/`EACCES` snapshot failure is classified `snapshot_environment_denied`. It is retried from another context, never overridden by the deadline, and still blocks removal.
+  - `broker status` reports `cleanup.retirement-sandboxed`. It stays silent while the GC sweep service has run within 30 minutes, appears as info otherwise, and becomes a warning only after 24 hours with no unsandboxed lap (#2182).
+
+### Added
+
+- Counters `checkout_retirement_keep_discarded_obsolete`, `checkout_retirement_sandboxed_skip`, `checkout_retirement_kept_sandboxed_context`, `checkout_retirement_kept_snapshot_environment_denied`, `checkout_snapshot_skipped_sandboxed` and `checkout_snapshot_failed_environment_denied`.
+- Meta keys `checkout_retirement.sandboxed_at_ms` and `checkout_retirement.unsandboxed_lap_ms`.
+- All documented in `cross-process-consumers.md` and `checkout-lifecycle.md` (#2182).
+
+### Upgrade notes
+
+- **Old binaries:** a still-running older binary that rewrites the retirement keeps drops their `version` field. The new binary then judges those checkouts again every lap until the old process exits. This costs only back-off churn.
+- **Sweep service:** install the GC sweep service on each repository whose agents run sandboxed, otherwise retirement and parking only progress from terminal commands.
+
+### Build and release
+
+- **No CI change in this release.** This is the fourth consecutive release without one, so the next release must carry a CI or build-performance improvement.
+- **0.8.218 on the busiest repository:** the new `aethyme_refs` rule kept every prerequisite ref while the external volume holding the worktree pool was unmounted, as designed.
+
 ## [0.8.218] - 2026-12-04
 
 ### Added
