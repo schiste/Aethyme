@@ -433,6 +433,7 @@ fn report_only_mode_keeps_a_dirty_checkout_and_counts_it() {
         std::fs::write(worktree.join("notes.txt"), "untracked\n").unwrap();
     });
     let clean = closed(&mut broker, "clean report", |_| {});
+    enforce(&broker, false);
     assert!(!broker.retirement_force_enabled());
     let recorder = crate::phase_telemetry::Recorder::default();
 
@@ -596,7 +597,8 @@ fn report_only_mode_removes_nothing_but_records_what_it_would_do() {
     let (session, worktree) = closed(&mut broker, "report", |_| {});
     hold_lease(&mut broker, session.id);
     closed_days_ago(&broker, session.id, 5);
-    const { assert!(!FORCE_ENABLED_DEFAULT) }; // the shipped default is report-only
+    const { assert!(FORCE_ENABLED_DEFAULT) }; // enforcement is on since the report-only readout on the busiest repository (2026-12-04)
+    enforce(&broker, false);
     assert!(!broker.retirement_force_enabled());
 
     let report = run(&mut broker);
@@ -930,6 +932,7 @@ fn a_clean_branch_at_head_is_still_removed_in_report_only_mode() {
         git(worktree, &["add", "local.txt"]);
         git(worktree, &["commit", "-qm", "on the branch"]);
     });
+    enforce(&broker, false);
     assert!(!broker.retirement_force_enabled());
 
     let report = run(&mut broker);

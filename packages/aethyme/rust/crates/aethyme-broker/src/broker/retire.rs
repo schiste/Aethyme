@@ -8933,6 +8933,10 @@ mod tests {
             std::fs::write(worktree.join("notes.txt"), "leftover\n").unwrap();
         });
         broker
+            .store_ref()
+            .meta_set(super::super::retire_deadline::FORCE_ENABLED_KEY, "false")
+            .unwrap();
+        broker
             .retire_inline_after_close(session.id, Some(Instant::now() + Duration::from_secs(600)));
         assert!(worktree.join("notes.txt").exists());
         assert!(!is_cleaned(&broker, session.id));

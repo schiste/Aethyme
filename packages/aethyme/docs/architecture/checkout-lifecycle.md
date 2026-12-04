@@ -2,7 +2,7 @@
 
 Last Updated: 2026-12-04
 
-Status: phases 1 (the snapshot primitive), 2 (the retirement deadline, report-only until enforcement is switched on) and 3 (ref, archive and tombstone expiry) are implemented; phases 4 to 6 are the plan below.
+Status: phases 1 (the snapshot primitive), 2 (the retirement deadline, enforced since 0.8.220) and 3 (ref, archive and tombstone expiry) are implemented; phases 4 to 6 are the plan below.
 
 ## Why
 
@@ -92,7 +92,7 @@ Budget isolation: the snapshot is always taken before the claimed half of a remo
 
 **Environments** are best effort. In the window a store that cannot be opened (or an environment that cannot be destroyed) keeps the checkout as `environments_unavailable`. Past the deadline the move goes ahead and marks its trash row `environments_pending`; `Lifecycle::sweep_orphans` destroys every environment whose `worktree_root` no longer exists, so the move itself makes them reapable.
 
-**Enforcement switch.** The forced removal is gated by `FORCE_ENABLED_DEFAULT` (`broker/retire_deadline.rs`, shipped `false`) or the meta key `checkout_retirement.force_enabled`. In report-only mode every decision is computed (snapshot included), `checkout_retirement_would_force_<code>` is counted, the checkout is kept as `would_force`, and `aethyme broker gc plan --json` lists it under `checkout_retirement_would_force` (session id, age, overridden codes). Enforcing is a one-line change of that constant. Forced removals are capped at 20 per worker run and yield to memory pressure.
+**Enforcement switch.** The forced removal is gated by `FORCE_ENABLED_DEFAULT` (`broker/retire_deadline.rs`; shipped `false` in 0.8.217–0.8.219, `true` since 0.8.220 after the report-only readout on the busiest repository: 43 would-force removals, all closed 30–39 days earlier, and 10 dirty checkouts covered by snapshots) or the meta key `checkout_retirement.force_enabled`. In report-only mode every decision is computed (snapshot included), `checkout_retirement_would_force_<code>` is counted, the checkout is kept as `would_force`, and `aethyme broker gc plan --json` lists it under `checkout_retirement_would_force` (session id, age, overridden codes). Enforcing is a one-line change of that constant. Forced removals are capped at 20 per worker run and yield to memory pressure.
 
 An orphan (its Git registration is gone) is snapshotted and then resumed through `finish cleanup` as before: the move into the trash needs a registration, so phase 5 revisits it.
 
