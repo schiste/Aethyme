@@ -459,6 +459,9 @@ jobs:
           name: rust-tests-archive
           path: ${{ runner.temp }}/rust-tests-archive
 
+      - name: Install Jujutsu for colocated broker tests
+        uses: ./.github/actions/setup-test-jujutsu
+
       - name: Run workspace tests
         run: ../scripts/test-like-ci.sh --from-archive "$RUNNER_TEMP/rust-tests-archive/rust-tests.tar.zst" --partition "hash:${{ matrix.shard }}/10"
 
