@@ -4,6 +4,28 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.221] - 2026-12-04
+
+### Changed
+
+- **Forced checkout retirement is on.** A closed session's checkout that is still refused 3 days after close is now snapshotted and removed. A dirty closed checkout is also removed once its snapshot exists.
+  - **Hard stops are never overridden:** a live process using the checkout, a live artifact producer, a foreign worktree lock, or any snapshot refusal.
+  - **Restore:** `start --reuse` restores the snapshot.
+  - **Opt-out:** `checkout_retirement.force_enabled = false` in the broker meta restores report-only.
+  - **Report-only readout under 0.8.219** on the busiest repository, with the unsandboxed GC sweep service running:
+    - 43 removals would have been forced, all of sessions closed 30 to 39 days earlier. 41 of them were held by an operation marked in progress, whose state the snapshot records.
+    - 10 dirty checkouts were held, each covered by a snapshot.
+    - Kept checkouts had fallen from 371 to 30 once old keeps were judged again (#2186).
+
+### Build and release
+
+- **CI:** the test-build incremental cache change shipped in 0.8.220 (#2184) is measured on this release's runs. The first post-change PR run built the test archive in 142 s with a 15 s restore, against 180 to 254 s on the earlier misses.
+- **Busiest repository under 0.8.219:**
+  - worktree folders: 724 → 528;
+  - kept checkouts: 371 → 30;
+  - recovery-prerequisite refs: 12,701 → 10,001;
+  - snapshot refs: 386.
+
 ## [0.8.220] - 2026-12-04
 
 ### Fixed
