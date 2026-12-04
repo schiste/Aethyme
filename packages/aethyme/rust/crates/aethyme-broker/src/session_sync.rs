@@ -438,6 +438,12 @@ impl crate::Broker {
         if session.origin == crate::SessionOrigin::Spawned {
             crate::merge::require_session_checkout_identity(&session, &worktree, None)?;
         }
+        if let Some(operation) = crate::git::worktree_operation_in_progress(path) {
+            return Err(sync_refused(format!(
+                "a {operation} is already in progress in {}; finish or abort it first",
+                path.display()
+            )));
+        }
         let repository_default = tracked_default(self.repo_handle()).ok_or_else(|| {
             sync_refused(
                 "the main checkout tracks no fetched default branch; set origin/HEAD with `git remote set-head origin --auto`",
@@ -510,12 +516,53 @@ impl crate::Broker {
                     ))
                 })?;
         let source = format!("roots({base_target}..@)");
-        let rebase_result = crate::vcs::run_jj(
-            path,
-            &["rebase", "-s", source.as_str(), "-d", base_target.as_str()],
-        );
+        let strategy = if drift.behind == 0 {
+            SyncStrategy::None
+        } else if catch_up == CatchUp::Merge {
+            SyncStrategy::Merge
+        } else {
+            // -s rewrites every descendant of the selected roots. Preserve
+            // shared revisions and work reachable from another session.
+            let outside_session = format!("descendants({source}) & (immutable() | ~ancestors(@))");
+            let private = crate::vcs::run_jj(
+                path,
+                &[
+                    "--ignore-working-copy",
+                    "log",
+                    "-r",
+                    &outside_session,
+                    "--limit",
+                    "1",
+                    "--no-graph",
+                    "-T",
+                    "commit_id",
+                ],
+            )
+            .map_err(sync_refused)?
+            .trim()
+            .is_empty();
+            if private {
+                SyncStrategy::Rebase
+            } else {
+                SyncStrategy::Merge
+            }
+        };
+        let merge_conflicts = strategy == SyncStrategy::Merge && drift.would_conflict;
+        let result = match strategy {
+            SyncStrategy::None => Ok(()),
+            SyncStrategy::Rebase => {
+                crate::vcs::run_jj(path, &["rebase", "-s", &source, "-d", &base_target]).map(|_| ())
+            }
+            SyncStrategy::Merge if merge_conflicts => Ok(()),
+            SyncStrategy::Merge => merge_jj_worktree(
+                &worktree,
+                &before,
+                &default_commit,
+                &format!("Merge {default_ref} into {}", session.branch),
+            ),
+        };
         let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
-        if let Err(error) = rebase_result {
+        if let Err(error) = result {
             let mut event = crate::audit::NewBrokerEvent::new(
                 crate::audit::BrokerStage::RebaseSync,
                 crate::audit::BrokerOutcome::Error,
@@ -524,10 +571,12 @@ impl crate::Broker {
             event.session_id = Some(session_id);
             event.jj_change_id = Some(change_id.clone());
             event.base_target_sha = Some(default_commit.clone());
+            event.head_commit_sha = Some(before.clone());
             event.metadata = serde_json::json!({
                 "base_target_before": &base_before,
                 "base_target_after_fetch": &default_commit,
                 "rebased": false,
+                "strategy": strategy,
                 "error": error,
             });
             crate::warn_unrecorded(
@@ -542,21 +591,27 @@ impl crate::Broker {
         // A conflicted ancestor can remain in history after the working-copy
         // revision was resolved. First inspect `@` itself; only attribute
         // ancestor revisions while its current tree still has conflicts.
-        let current_conflicts = crate::vcs::run_jj(
-            path,
-            &[
-                "log",
-                "-r",
-                "@",
-                "--no-graph",
-                "-T",
-                "json(self.conflicted_files().map(|file| file.path()))",
-            ],
-        )
-        .map_err(sync_refused)?;
-        let conflict_files = crate::vcs::parse_conflicted_file_paths_json(&current_conflicts)
+        let conflict_files = if merge_conflicts {
+            worktree
+                .merge_tree_simulate(&default_commit, &before)?
+                .conflicts
+        } else {
+            let current_conflicts = crate::vcs::run_jj(
+                path,
+                &[
+                    "log",
+                    "-r",
+                    "@",
+                    "--no-graph",
+                    "-T",
+                    "json(self.conflicted_files().map(|file| file.path()))",
+                ],
+            )
             .map_err(sync_refused)?;
-        let mut conflict_ids = if conflict_files.is_empty() {
+            crate::vcs::parse_conflicted_file_paths_json(&current_conflicts)
+                .map_err(sync_refused)?
+        };
+        let mut conflict_ids = if conflict_files.is_empty() || merge_conflicts {
             Vec::new()
         } else {
             let conflicted_revisions = crate::vcs::run_jj(
@@ -619,8 +674,10 @@ impl crate::Broker {
         if session.origin == crate::SessionOrigin::Spawned && worktree.current_branch()? == "HEAD" {
             worktree.reattach_rebased_session_branch(&session.branch, &before, &after)?;
         }
-        self.store()
-            .set_session_diff_base(session_id, &default_commit)?;
+        if !merge_conflicts {
+            self.store()
+                .set_session_diff_base(session_id, &default_commit)?;
+        }
 
         let mut report = SessionSyncReport {
             session_id,
@@ -637,7 +694,7 @@ impl crate::Broker {
             strategy: if before == after {
                 SyncStrategy::None
             } else {
-                SyncStrategy::Rebase
+                strategy
             },
             before,
             after: after.clone(),
@@ -669,11 +726,13 @@ impl crate::Broker {
         rebase_event.files_touched_count = i64::try_from(conflict_files.len()).unwrap_or(i64::MAX);
         rebase_event.conflicted_files = conflict_files.clone();
         let (previous_rebase_count, _) = self.store_ref().session_vcs_counts(session_id)?;
+        let rebased = report.strategy == SyncStrategy::Rebase;
         rebase_event.metadata = serde_json::json!({
             "base_target_before": &base_before,
             "base_target_after_fetch": &default_commit,
-            "rebased": report.before != report.after,
-            "rebase_count": previous_rebase_count + if report.before != report.after { 1 } else { 0 },
+            "rebased": rebased,
+            "strategy": report.strategy,
+            "rebase_count": previous_rebase_count + i64::from(rebased),
             "conflicted_change_ids": &conflict_ids,
         });
         crate::warn_unrecorded(
@@ -705,10 +764,22 @@ impl crate::Broker {
                     self.store().record_broker_event(&repository_root, event),
                 );
             }
-            write_jj_action_required(path, session_id, &conflict_ids, &conflict_files)?;
+            let resolution = if merge_conflicts {
+                format!("git merge {}", shell_quote(&report.default_ref))
+            } else {
+                "jj resolve".into()
+            };
+            write_jj_action_required(
+                path,
+                session_id,
+                &conflict_ids,
+                &conflict_files,
+                &resolution,
+            )?;
+            report.next_action = None;
             report.manual_commands = vec![
                 format!("cd {}", shell_quote(&session.worktree_path)),
-                "jj resolve".into(),
+                resolution,
                 format!("aethyme broker sync --session {session_id}"),
             ];
         } else if let Some((conflict_started_at, resolved_files)) =
@@ -775,11 +846,39 @@ impl crate::Broker {
     }
 }
 
+fn merge_jj_worktree(
+    worktree: &GitRepo,
+    head: &str,
+    target: &str,
+    message: &str,
+) -> Result<(), String> {
+    let snapshot = crate::vcs::run_jj(
+        worktree.root(),
+        &["diff", "--from", head, "--to", "@", "--summary"],
+    )?;
+    let uncommitted = worktree
+        .uncommitted_summary()
+        .map_err(|error| error.to_string())?;
+    if !snapshot.trim().is_empty()
+        || !uncommitted.modified.is_empty()
+        || !uncommitted.untracked.is_empty()
+    {
+        return Err("merging a published or shared JJ session requires a clean working copy; commit or set aside its changes, then sync".to_owned());
+    }
+    worktree
+        .merge_commit_no_edit(target, message)
+        .inspect_err(|_| {
+            crate::warn_unrecorded("abort a failed JJ session merge", worktree.abort_merge());
+        })
+        .map_err(|error| error.to_string())
+}
+
 fn write_jj_action_required(
     worktree: &Path,
     session_id: i64,
     change_ids: &[String],
     conflicted_files: &[String],
+    resolution: &str,
 ) -> Result<(), BrokerOpError> {
     let directory = worktree.join(".aethyme");
     std::fs::create_dir_all(&directory).map_err(|error| {
@@ -793,10 +892,11 @@ fn write_jj_action_required(
         "session_id": session_id,
         "jj_change_ids": change_ids,
         "conflicted_files": conflicted_files,
+        "resolution_command": resolution,
         "next_command": format!("aethyme broker sync --session {session_id}"),
     });
     let text = format!(
-        "# Broker action required\n\nResolve the JJ conflict before submitting this session.\n\n```json\n{}\n```\n",
+        "# Broker action required\n\nResolve the sync conflict before submitting this session.\n\n```json\n{}\n```\n",
         serde_json::to_string_pretty(&payload).map_err(|error| sync_refused(error.to_string()))?
     );
     std::fs::write(directory.join("broker-action-required.md"), text).map_err(|error| {

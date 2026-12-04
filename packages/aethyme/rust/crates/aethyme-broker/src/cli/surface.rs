@@ -290,6 +290,20 @@ pub fn resolve(args: &[String]) -> Resolution {
             refusal,
         };
     }
+    if first == "push"
+        && let Some(index) = args
+            .iter()
+            .take_while(|arg| *arg != "--")
+            .position(|arg| arg == "--train")
+    {
+        let mut internal = args.to_vec();
+        internal.remove(index);
+        internal[0] = "train".to_owned();
+        return Resolution {
+            args: internal,
+            refusal: None,
+        };
+    }
     if PUBLIC_VERBS.iter().any(|(verb, _)| *verb == first) {
         if let Some(second) = args.get(1).map(String::as_str)
             && let Some((_, _, internal)) = MERGED_FORMS

@@ -57,7 +57,10 @@ impl VcsBackend {
             .truncate(false)
             .open(lock_dir.join("jj-init.lock"))
             .map_err(|error| error.to_string())?;
-        lock.lock().map_err(|error| error.to_string())?;
+        {
+            let _span = crate::phase_telemetry::span("jj_init_lock_wait");
+            lock.lock().map_err(|error| error.to_string())?;
+        }
         if repository_root.join(".jj").exists() {
             let status =
                 run_jj_in_canonical_checkout(repository_root, &["git", "colocation", "status"])?;
@@ -87,6 +90,7 @@ impl VcsBackend {
             .ok_or_else(|| format!("JJ initialization did not produce colocation: {status}"))
     }
 
+    /// Materialize a workspace after the caller has verified colocation.
     pub(crate) fn add_workspace(
         self,
         repository_root: &Path,
@@ -97,11 +101,11 @@ impl VcsBackend {
         if self == Self::GitOnly {
             return Err("JJ workspace requested while the Git-only backend is active".into());
         }
-        self.ensure_colocated(repository_root)?;
         let _lock = jj_workspace_lock(repository_root)?;
         let destination = destination
             .to_str()
             .ok_or_else(|| "JJ workspace destination is not valid UTF-8".to_string())?;
+        let _span = crate::phase_telemetry::span("jj_workspace_materialize");
         run_jj_in_canonical_checkout(
             repository_root,
             &[
@@ -172,7 +176,10 @@ fn jj_workspace_lock(repository_root: &Path) -> Result<std::fs::File, String> {
         .truncate(false)
         .open(lock_dir.join("jj-workspace.lock"))
         .map_err(|error| error.to_string())?;
-    lock.lock().map_err(|error| error.to_string())?;
+    {
+        let _span = crate::phase_telemetry::span("jj_workspace_lock_wait");
+        lock.lock().map_err(|error| error.to_string())?;
+    }
     Ok(lock)
 }
 
