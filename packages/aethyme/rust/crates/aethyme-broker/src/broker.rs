@@ -3153,7 +3153,7 @@ fn push_checkout_retirement_advice(
         view.advice.push(StatusAdvice {
             id: "cleanup.retired-pins",
             severity: StatusAdviceSeverity::Info,
-            reason: "commits only a retired checkout's reflog reached are pinned under refs/aethyme/retired/ until another ref holds them or their session has been cleaned for recovery_archive_days",
+            reason: "commits only a retired checkout's reflog reached are pinned under refs/aethyme/retired/ until another ref holds them or their session has been cleaned for 30 days",
             summary: format!(
                 "{} retired-commit pin(s) under refs/aethyme/retired/",
                 progress.retired_pins
@@ -3975,6 +3975,7 @@ pub struct Broker {
     pub(crate) worktree_lifecycle_test_observer: Option<WorktreeLifecycleTestObserver>,
 }
 
+mod aethyme_refs;
 mod archive_bound;
 mod cleanup;
 mod finish;
@@ -3995,6 +3996,7 @@ mod strip;
 pub(crate) use strip::venv_unexpected_names;
 mod strip_idle;
 mod tombstone;
+pub(crate) use aethyme_refs::{AethymeRefsReport, DUE_KEY as AETHYME_REFS_DUE_KEY};
 pub(crate) use leases::{
     AbandonedSessionCloseOutcome, AbandonmentKeepReason, LandedProof, LandedSessionDecline,
     long_proof_grant, validate_session_commit_args,

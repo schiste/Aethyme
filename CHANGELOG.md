@@ -4,6 +4,27 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.218] - 2026-12-04
+
+### Added
+
+- **Aethyme refs, recovery archives and tombstones expire after 30 days.** A new ref-backlog rule, `aethyme_refs`, runs hourly behind `[cleanup] prune_stale_git_litter`. On the busiest repository it finds 12,701 `refs/aethyme/recovery-prerequisites/*` refs, 1,131 `refs/aethyme/retired/*` refs and 115 tombstone folders; every ref listing pays for them.
+  - **Snapshot refs** expire 30 days after the latest of their own creation, the session's close and its cleaning. They are never removed while the session is open (parked included) or while a checkout folder exists. If the creation time can't be read, the ref is kept.
+  - **Retired refs** expire 30 days after the session was cleaned. `prune_retired_pins_until` now uses the same 30 days instead of `recovery_archive_days`.
+  - **Recovery archives older than 30 days** are re-proved under the lifecycle claim, removed under the host deleter slot, and only then are their prerequisite refs released. An archive is kept when its session is open, a tombstone younger than 30 days names it, its owner placed a keep marker, or its own minimum retention is longer.
+  - **Prerequisite refs whose archive no longer exists anywhere** expire 30 days after cleaning. When any archive root, pool binding or storage root can't be read, every such ref is kept. If the age is unknown, the ref is kept.
+  - **Tombstones** expire 30 days after cleaning. They also go once their archive and snapshot are gone, but not sooner than 3 days after cleaning.
+  - **Ref deletion** runs in batches of up to 2,000 `update-ref` deletes with old-value checks, at most 6,000 refs per pass, followed by `pack-refs`. A cursor resumes the one-off migration across passes (#2180).
+
+### Added (telemetry)
+
+- Span `ref_backlog_aethyme_pass`, counters `ref_backlog_aethyme_removed_<kind>` and `ref_backlog_aethyme_kept_<kind>_<reason>`, and the `aethyme_refs` attachment (per-kind counts, batches, `pack_refs`, migration cursor). All are documented in `cross-process-consumers.md` and `checkout-lifecycle.md` (#2180).
+
+### Build and release
+
+- **No CI change in this release.** It continues the checkout lifecycle redesign approved on 2026-12-03, and the next release carries the CI improvement.
+- **0.8.217 on the busiest repository, report-only:** within its first hours the new retirement decision judged 45 closed checkouts and flagged one as a forced removal. Most of the 371 kept checkouts were still replaying keeps recorded before the upgrade. Re-judging those, and handling sandboxed snapshot failures, is the next fix.
+
 ## [0.8.217] - 2026-12-03
 
 ### Added

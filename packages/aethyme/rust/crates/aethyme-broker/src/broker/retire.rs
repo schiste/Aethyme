@@ -3147,8 +3147,7 @@ impl Broker {
     /// its commit is contained in a delivery target (the default branch or
     /// its remote-tracking ref) or another remote-tracking ref, which a
     /// session branch or scratch ref deleted later cannot undo; or once its
-    /// session has been cleaned for `recovery_archive_days` (0 keeps pins
-    /// forever). Never otherwise. At most `RETIRED_PIN_CHECKS_PER_RUN` pins
+    /// session has been cleaned for 30 days. Never otherwise. At most `RETIRED_PIN_CHECKS_PER_RUN` pins
     /// are checked per run, from a cursor. Returns the pins left.
     #[cfg(test)]
     pub(crate) fn prune_retired_pins(&self) -> Result<usize, String> {
@@ -3191,9 +3190,9 @@ impl Broker {
         {
             targets.push(format!("refs/heads/{branch}"));
         }
-        let days = crate::load_retention_policy(&root)
-            .map(|policy| policy.recovery_archive_days)
-            .unwrap_or(30);
+        // Thirty days, the same rule as the ref-backlog lane's `aethyme_refs`
+        // (not `recovery_archive_days`, which keeps archives for 90).
+        let days = super::aethyme_refs::EXPIRY_DAYS;
         let now = crate::clock::epoch_ms();
         let cursor = self
             .store_ref()
