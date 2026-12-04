@@ -3338,13 +3338,24 @@ fn push_retirement_keeps_advice(
 /// sandboxed (a worker inherits the sandbox of the agent command that spawned
 /// it) and cannot write the snapshot every removal needs. The scheduled GC
 /// sweep service runs outside any agent sandbox.
-fn push_retirement_sandboxed_advice(view: &mut StatusView, sandboxed_at_ms: Option<i64>) {
+fn push_retirement_sandboxed_advice(
+    view: &mut StatusView,
+    sandboxed_at_ms: Option<i64>,
+    last_unsandboxed_lap_ms: Option<i64>,
+    now_ms: i64,
+    sweep_service_recent: bool,
+) {
     let Some(at_ms) = sandboxed_at_ms else {
+        return;
+    };
+    let Some(severity) =
+        sandboxed_advice_severity(last_unsandboxed_lap_ms, now_ms, sweep_service_recent)
+    else {
         return;
     };
     view.advice.push(StatusAdvice {
         id: "cleanup.retirement-sandboxed",
-        severity: StatusAdviceSeverity::Warning,
+        severity,
         reason: "checkout retirement and parking need a snapshot, which writes into the repository's Git directory; a worker started from a sandboxed agent command inherits that sandbox and cannot, so it stood down (reason sandboxed_context) and nothing is removed until a pass outside any sandbox runs: the scheduled GC sweep service, or `aethyme broker gc sweep` from a terminal",
         summary: "checkout retirement stood down: the process that ran it is sandboxed".into(),
         session_id: None,
@@ -3355,6 +3366,26 @@ fn push_retirement_sandboxed_advice(view: &mut StatusView, sandboxed_at_ms: Opti
             "aethyme broker gc service status --json".into(),
         ],
     });
+}
+
+/// How loudly a sandboxed stand-down is advised. Nothing while the GC sweep
+/// service is installed and finished a pass recently (it is doing the work
+/// the sandboxed passes leave); a warning only when no unsandboxed lap has
+/// run for over a day; otherwise information, since sandboxed passes are
+/// routine under an agent sandbox.
+fn sandboxed_advice_severity(
+    last_unsandboxed_lap_ms: Option<i64>,
+    now_ms: i64,
+    sweep_service_recent: bool,
+) -> Option<StatusAdviceSeverity> {
+    const STALE_AFTER_MS: i64 = 24 * 3_600_000;
+    if sweep_service_recent {
+        return None;
+    }
+    Some(match last_unsandboxed_lap_ms {
+        Some(last) if now_ms.saturating_sub(last) > STALE_AFTER_MS => StatusAdviceSeverity::Warning,
+        _ => StatusAdviceSeverity::Info,
+    })
 }
 
 fn push_retirement_lane_advice(
@@ -4035,3 +4066,31 @@ mod pid_liveness_tests;
 mod start_agent_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod sandboxed_advice_tests {
+    use super::*;
+
+    const DAY_MS: i64 = 24 * 3_600_000;
+
+    /// A healthy sweep service silences it; otherwise it is information
+    /// until no unsandboxed lap has run for over a day.
+    #[test]
+    fn the_sandboxed_advice_is_silent_with_a_running_service_and_loud_only_when_stale() {
+        let now = 10 * DAY_MS;
+        assert_eq!(sandboxed_advice_severity(Some(now), now, true), None);
+        assert_eq!(sandboxed_advice_severity(None, now, true), None);
+        assert!(matches!(
+            sandboxed_advice_severity(Some(now - 3_600_000), now, false),
+            Some(StatusAdviceSeverity::Info)
+        ));
+        assert!(matches!(
+            sandboxed_advice_severity(None, now, false),
+            Some(StatusAdviceSeverity::Info)
+        ));
+        assert!(matches!(
+            sandboxed_advice_severity(Some(now - DAY_MS - 1), now, false),
+            Some(StatusAdviceSeverity::Warning)
+        ));
+    }
+}

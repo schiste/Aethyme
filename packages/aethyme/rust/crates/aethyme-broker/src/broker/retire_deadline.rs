@@ -124,6 +124,11 @@ pub(crate) fn classify(code: &str) -> CodeClass {
     }
 }
 
+/// Transient keep codes that the deadline must never override.
+pub(crate) fn never_overridden(code: &str) -> bool {
+    matches!(code, "sandboxed_context" | "snapshot_environment_denied")
+}
+
 /// The counter of `prefix` plus `code`, from the fixed set of codes that can
 /// be overridden or stop a retirement (anything else counts as `other`).
 macro_rules! per_code {
@@ -223,6 +228,9 @@ impl Deadline {
     /// (`Some`); past the deadline it is overridden and recorded (`None`).
     pub(super) fn transient(&mut self, code: &'static str) -> Option<RetireOutcome> {
         debug_assert_eq!(classify(code), CodeClass::Transient, "{code}");
+        // The snapshot could not be written here: no deadline makes removal
+        // without one acceptable.
+        debug_assert!(!never_overridden(code), "{code} is never overridden");
         if self.past {
             if !self.overridden.contains(&code) {
                 self.overridden.push(code);

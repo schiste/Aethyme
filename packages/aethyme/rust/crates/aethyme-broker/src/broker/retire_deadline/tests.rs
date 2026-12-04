@@ -1063,6 +1063,38 @@ fn a_sandboxed_process_keeps_the_checkout_without_a_snapshot() {
     );
     assert!(gone(&first_worktree) && gone(&second_worktree));
     assert!(broker.checkout_retirement_sandboxed_at_ms().is_none());
+    assert!(
+        broker.checkout_retirement_unsandboxed_lap_ms().is_some(),
+        "the unsandboxed lap is recorded for `broker status`"
+    );
+}
+
+/// A future caller cannot route the two snapshot-environment codes through
+/// the deadline's override.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "never overridden")]
+fn the_deadline_cannot_override_a_sandboxed_context() {
+    let mut past = Deadline {
+        age_ms: FORCE_AFTER_MS,
+        past: true,
+        overridden: Vec::new(),
+        release_leases: false,
+    };
+    past.transient("sandboxed_context");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "never overridden")]
+fn the_deadline_cannot_override_an_environment_denied_snapshot() {
+    let mut past = Deadline {
+        age_ms: FORCE_AFTER_MS,
+        past: true,
+        overridden: Vec::new(),
+        release_leases: false,
+    };
+    past.transient("snapshot_environment_denied");
 }
 
 /// `finish` and the other best-effort snapshot callers skip the snapshot in a

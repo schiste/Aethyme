@@ -59,15 +59,22 @@ pub(crate) const CHECKOUT_RETIREMENT_IN_PROGRESS_KEY: &str =
 /// attempts), so a kept checkout is not re-planned every lap.
 pub(crate) const CHECKOUT_RETIREMENT_KEEPS_KEY: &str = "checkout_retirement.keeps";
 /// The decision a remembered keep was made by. A keep records a verdict of
-/// the retirement decision as it stood: one recorded by an older decision
-/// (the pre-phase-2 chain of plan, archive and orphan proofs, which a record
-/// without this field predates) is discarded on read and the checkout is
-/// judged afresh. Raise this when the decision changes what a reason means.
+/// the retirement decision as it stood: one recorded by an older decision is
+/// discarded on read and the checkout is judged afresh. A record without this
+/// field (version 0) predates phase 2b: it was written by 0.8.217 (phase 2)
+/// or by the pre-phase-2 chain of plan, archive and orphan proofs. Raise this
+/// when the decision changes what a reason means.
 pub(crate) const KEEP_DECISION_VERSION: u32 = 2;
 /// Meta key: when a retirement judgement or park pass last stood down
 /// because this process is sandboxed (epoch ms), shown by `broker status`
 /// until a pass that is not sandboxed runs.
 pub(crate) const CHECKOUT_RETIREMENT_SANDBOXED_KEY: &str = "checkout_retirement.sandboxed_at_ms";
+/// Meta key: when a lap that was not sandboxed last ran (epoch ms), written
+/// at most every [`UNSANDBOXED_LAP_RECORD_GAP_MS`]; `broker status` judges
+/// how stale the sandboxed stand-down is by it.
+pub(crate) const CHECKOUT_RETIREMENT_UNSANDBOXED_LAP_KEY: &str =
+    "checkout_retirement.unsandboxed_lap_ms";
+const UNSANDBOXED_LAP_RECORD_GAP_MS: i64 = 10 * 60 * 1_000;
 /// Meta key: sessions whose checkout the broker confirmed moved into the
 /// trash (JSON array), kept after the entry is deleted until the session is
 /// recorded as cleaned: the tombstone that lets a lost cleaned record be
@@ -2655,6 +2662,16 @@ impl Broker {
         );
     }
 
+    /// When a lap that was not sandboxed last ran, to ten minutes.
+    pub(crate) fn checkout_retirement_unsandboxed_lap_ms(&self) -> Option<i64> {
+        self.store_ref()
+            .meta_get(CHECKOUT_RETIREMENT_UNSANDBOXED_LAP_KEY)
+            .ok()
+            .flatten()
+            .and_then(|value| value.parse().ok())
+            .filter(|at_ms: &i64| *at_ms > 0)
+    }
+
     /// When a pass last stood down as sandboxed and no unsandboxed pass has
     /// run since.
     pub(crate) fn checkout_retirement_sandboxed_at_ms(&self) -> Option<i64> {
@@ -4683,15 +4700,26 @@ impl Broker {
         let mut complete = false;
         let mut stop = "deadline";
         self.discard_stale_keeps();
-        if !crate::sandbox_context::current_process_sandboxed()
-            && self.checkout_retirement_sandboxed_at_ms().is_some()
-        {
-            // A pass that can write has run: the stand-down is over.
-            crate::warn_unrecorded(
-                "clear the sandboxed retirement stand-down",
-                self.store_ref()
-                    .meta_set(CHECKOUT_RETIREMENT_SANDBOXED_KEY, "0"),
-            );
+        if !crate::sandbox_context::current_process_sandboxed() {
+            // A lap that can write has run: the stand-down is over, and
+            // `broker status` knows when the last one ran.
+            let now = crate::clock::epoch_ms();
+            if self.checkout_retirement_sandboxed_at_ms().is_some() {
+                crate::warn_unrecorded(
+                    "clear the sandboxed retirement stand-down",
+                    self.store_ref()
+                        .meta_set(CHECKOUT_RETIREMENT_SANDBOXED_KEY, "0"),
+                );
+            }
+            if now.saturating_sub(self.checkout_retirement_unsandboxed_lap_ms().unwrap_or(0))
+                >= UNSANDBOXED_LAP_RECORD_GAP_MS
+            {
+                crate::warn_unrecorded(
+                    "record the unsandboxed retirement lap",
+                    self.store_ref()
+                        .meta_set(CHECKOUT_RETIREMENT_UNSANDBOXED_LAP_KEY, &now.to_string()),
+                );
+            }
         }
         let superseded: std::collections::BTreeMap<i64, i64> =
             self.meta_json(CHECKOUT_RETIREMENT_SUPERSEDED_KEY);
