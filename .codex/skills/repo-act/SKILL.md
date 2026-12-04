@@ -69,6 +69,12 @@ description: Use after repo-onboarding or Explore when moving from orientation i
 
 ## Validation Checklist
 
+- If pinned broker preparation refuses a shared preparation-cache root with
+  unknown entries, leave the shared cache intact. Create a private directory
+  under this session's `scratch_dir` and set `AETHYME_PREPARATION_CACHE_ROOT`
+  to that directory for the explicit prepare retry. Check that the retry
+  reports `state: current` before using its dependencies.
+
 - Run the workspace `cargo fmt --all --check` before submission. If formatting
   one Rust file directly, use its crate edition; workspace crates may differ.
 
