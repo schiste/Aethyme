@@ -2274,6 +2274,11 @@ fn real_jj_fixture() -> Option<Fixture> {
     let jj = std::env::var_os("AETHYME_TEST_REAL_JJ")?;
     let fixture = Fixture::new();
     std::os::unix::fs::symlink(std::fs::canonicalize(jj).unwrap(), fixture.bin.join("jj")).unwrap();
+    git(&fixture.repo, &["config", "user.name", "Fixture"]);
+    git(
+        &fixture.repo,
+        &["config", "user.email", "fixture@example.invalid"],
+    );
     fixture.set_config_raw("[vcs]\nbackend = 'jj'\n[delivery]\npush_session_branches = true\n");
     fixture.git_env(&["remote", "set-head", "origin", "main"]);
     Some(fixture)
