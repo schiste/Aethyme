@@ -797,12 +797,6 @@ jobs:
         with:
           tool: cargo-nextest@0.9.146
 
-      - name: Compile the workspace tests
-        run: |
-          cargo build --locked --workspace --bins
-          cargo nextest run --locked --workspace --no-run
-          cargo test --locked --workspace --examples --no-run
-
       # Produce the incremental state `rust-tests-build` restores: the same
       # command and profile settings, so rustc finds it reusable. One entry per
       # day; later pushes that day restore it and skip the save.
@@ -835,15 +829,29 @@ jobs:
           path: packages/aethyme/rust/target/debug/incremental
           key: test-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-${{ steps.incr.outputs.day }}
 
+      # After the incremental entry is saved, so a release's new entry exists
+      # about five minutes sooner and pull requests that rebase onto it hit
+      # sooner. This step fills the dependency cache that `rust-cache` saves at
+      # the end of the job; it must not run before the save above, because it
+      # adds debug-info sessions to the incremental directory.
+      - name: Compile the workspace tests
+        run: |
+          cargo build --locked --workspace --bins
+          cargo nextest run --locked --workspace --no-run
+          cargo test --locked --workspace --examples --no-run
+
       # Restore keys carry the lockfile hash, so entries of an older hash can
       # never be restored; they only crowd the dependency caches out of the
       # repository's cache limit. Not fatal: the script only ever warns.
+      # KEEP_PREVIOUS also keeps the lock before the latest release, for pull
+      # requests branched from that main.
       - name: Delete superseded test-build incremental entries
         if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.incr_restore.outcome == 'success' }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
           KEEP_KEY: test-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-${{ steps.incr.outputs.day }}
+          KEEP_PREVIOUS: "1"
         working-directory: ${{ github.workspace }}
         run: .github/scripts/prune-superseded-caches.sh "test-incremental-${RUNNER_OS}-" "$KEEP_KEY"
 
