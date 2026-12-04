@@ -290,6 +290,10 @@ description: Use after repo-onboarding or Explore when moving from orientation i
   `.aethyme/logs/command-metrics.jsonl` before estimating timing from agent
   transcripts. Filter by command, outcome and observation period; report the
   number of records with phase timings separately from all invocations.
+  When comparing releases, group command metrics by `aethyme_version` and
+  audit events by `metadata_json.aethyme_version`. Keep unlabeled events in an
+  unknown cohort. A process started before rollout can write after the
+  installation timestamp.
   Command and phase measurements describe recorded workloads, not a controlled
   before/after benchmark; use isolated Playground samples for that comparison.
 - For startup profiling, use Git Trace2 event logs to count actual Git
