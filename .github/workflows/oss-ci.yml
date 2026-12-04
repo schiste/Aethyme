@@ -321,14 +321,14 @@ jobs:
         id: nextest_install
         continue-on-error: true
         timeout-minutes: 3
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-nextest@0.9.146
 
       - name: Retry cargo-nextest installation
         if: steps.nextest_install.outcome == 'failure'
         timeout-minutes: 3
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-nextest@0.9.146
 
@@ -793,7 +793,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-nextest@0.9.146
 
@@ -977,7 +977,7 @@ jobs:
         run: .github/scripts/prune-superseded-caches.sh "clippy-incremental-${RUNNER_OS}-" "$KEEP_KEY"
 
       - name: Check dependency advisories, licenses and sources
-        uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
           manifest-path: packages/aethyme/rust/Cargo.toml
           command: check
