@@ -210,6 +210,8 @@ fn every_keep_code_is_in_the_class_the_table_gives_it() {
                 "volume_turn_error",
                 "volume_turn_unavailable",
                 "deferred_to_lane",
+                "sandboxed_context",
+                "snapshot_environment_denied",
             ],
             Transient,
         ),
@@ -986,4 +988,207 @@ fn a_moved_base_names_the_saved_head_and_suggests_a_branch() {
         next.contains(&head) && next.contains("git switch -c"),
         "{next}"
     );
+}
+
+/// A sandboxed process neither snapshots nor removes: the checkout is kept as
+/// `sandboxed_context`, the lap stands down after the first one (the others
+/// are not judged), no snapshot is written, and the stand-down is noted for
+/// `broker status` until an unsandboxed pass runs and retires it.
+#[test]
+fn a_sandboxed_process_keeps_the_checkout_without_a_snapshot() {
+    let (_owner, _storage, mut broker) = fixture();
+    let root = broker.main_root().to_path_buf();
+    enforce(&broker, true);
+    let (first, first_worktree) = closed(&mut broker, "sandboxed one", |worktree| {
+        std::fs::write(worktree.join("notes.txt"), "untracked\n").unwrap();
+    });
+    let (second, second_worktree) = closed(&mut broker, "sandboxed two", |_| {});
+    closed_days_ago(&broker, first.id, 30);
+    closed_days_ago(&broker, second.id, 30);
+    let recorder = crate::phase_telemetry::Recorder::default();
+
+    let report = {
+        let _sandboxed = crate::sandbox_context::SandboxedOverride::set(true);
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+        run(&mut broker)
+    };
+
+    assert_eq!(kept(&report, "sandboxed_context"), 1, "{report:#?}");
+    assert_eq!(report.examined, 1, "the lap stood down: {report:#?}");
+    assert!(first_worktree.exists() && second_worktree.exists());
+    for id in [first.id, second.id] {
+        assert!(
+            !git_ok(
+                &root,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/aethyme/snapshots/{id}"),
+                ],
+            ),
+            "no snapshot is taken in a sandbox"
+        );
+    }
+    assert!(broker.checkout_retirement_forced_for_test().is_empty());
+    let counts = recorder.totals().1;
+    assert!(
+        counts
+            .get("checkout_retirement_sandboxed_skip")
+            .copied()
+            .unwrap_or(0)
+            >= 1,
+        "{counts:?}"
+    );
+    assert_eq!(
+        counts
+            .keys()
+            .filter(|name| name.starts_with("checkout_snapshot_failed_"))
+            .count(),
+        0,
+        "a stand-down is not a snapshot failure: {counts:?}"
+    );
+    assert!(
+        broker.checkout_retirement_keeps().is_empty(),
+        "a sandboxed stand-down is not remembered"
+    );
+    assert!(broker.checkout_retirement_sandboxed_at_ms().is_some());
+
+    // The next pass is not sandboxed: it judges both and ends the note.
+    let report = run(&mut broker);
+    assert_eq!(
+        report.retired_clean + report.retired_forced,
+        2,
+        "{report:#?}"
+    );
+    assert!(gone(&first_worktree) && gone(&second_worktree));
+    assert!(broker.checkout_retirement_sandboxed_at_ms().is_none());
+}
+
+/// `finish` and the other best-effort snapshot callers skip the snapshot in a
+/// sandbox and count it.
+#[test]
+fn a_sandboxed_best_effort_snapshot_is_skipped_and_counted() {
+    let (_owner, _storage, mut broker) = fixture();
+    let root = broker.main_root().to_path_buf();
+    let (session, worktree) = closed(&mut broker, "best effort", |_| {});
+    let recorder = crate::phase_telemetry::Recorder::default();
+    {
+        let _sandboxed = crate::sandbox_context::SandboxedOverride::set(true);
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+        broker.snapshot_before_removal_within(&session, &worktree, Duration::from_secs(30));
+    }
+    let counts = recorder.totals().1;
+    assert_eq!(
+        counts.get("checkout_snapshot_skipped_sandboxed").copied(),
+        Some(1),
+        "{counts:?}"
+    );
+    assert!(
+        !counts.contains_key("checkout_snapshot_created"),
+        "{counts:?}"
+    );
+    assert!(!git_ok(
+        &root,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("refs/aethyme/snapshots/{}", session.id),
+        ],
+    ));
+}
+
+#[test]
+fn a_permission_refusal_is_environment_denied_and_never_a_hard_stop() {
+    use crate::broker::snapshot::SnapshotError;
+    for errno in [libc::EPERM, libc::EACCES] {
+        let error = SnapshotError::from(std::io::Error::from_raw_os_error(errno));
+        assert_eq!(error.cause(), "environment_denied");
+        assert_eq!(snapshot_keep_code(&error), "snapshot_environment_denied");
+    }
+    let git_refusal = SnapshotError::from(crate::git::GitError::Git {
+        args: "commit-tree".into(),
+        stderr: "error: insufficient permission for adding an object to repository database".into(),
+    });
+    assert_eq!(git_refusal.cause(), "environment_denied");
+    let other = SnapshotError::from(std::io::Error::from_raw_os_error(libc::ENOSPC));
+    assert_eq!(other.cause(), "io");
+    assert_eq!(snapshot_keep_code(&other), "snapshot_failed");
+    assert_eq!(
+        classify("snapshot_environment_denied"),
+        CodeClass::Transient
+    );
+    assert!(matches!(
+        snapshot_failure_outcome(&SnapshotError::EnvironmentDenied("x".into())),
+        Ok(RetireOutcome::Kept("snapshot_environment_denied"))
+    ));
+}
+
+/// A snapshot the environment refuses keeps the checkout even past the
+/// deadline with enforcement on: it is transient (another context retries),
+/// counted apart from the hard failures, and removal never goes ahead
+/// without a snapshot.
+#[test]
+fn a_snapshot_the_environment_refuses_still_blocks_removal() {
+    use std::os::unix::fs::PermissionsExt as _;
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let (_owner, _storage, mut broker) = fixture();
+    let root = broker.main_root().to_path_buf();
+    enforce(&broker, true);
+    let (session, worktree) = closed(&mut broker, "denied", |worktree| {
+        std::fs::write(worktree.join("notes.txt"), "untracked\n").unwrap();
+    });
+    closed_days_ago(&broker, session.id, 30);
+    let common = root.join(".git");
+    let indexes = common.join("aethyme-broker/indexes");
+    std::fs::create_dir_all(&indexes).unwrap();
+    std::fs::set_permissions(&indexes, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let recorder = crate::phase_telemetry::Recorder::default();
+
+    let report = {
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+        run(&mut broker)
+    };
+    std::fs::set_permissions(&indexes, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert_eq!(
+        kept(&report, "snapshot_environment_denied"),
+        1,
+        "{report:#?}"
+    );
+    assert!(worktree.exists());
+    assert!(broker.checkout_retirement_forced_for_test().is_empty());
+    let counts = recorder.totals().1;
+    assert_eq!(
+        counts
+            .get("checkout_snapshot_failed_environment_denied")
+            .copied(),
+        Some(1),
+        "{counts:?}"
+    );
+    assert_eq!(
+        counts.get("checkout_snapshot_failed_io"),
+        None,
+        "{counts:?}"
+    );
+    assert_eq!(
+        counts.get("checkout_retirement_hard_stop_snapshot_failed"),
+        None,
+        "{counts:?}"
+    );
+
+    // Another context (the permission is back) takes the snapshot and then
+    // removes it; the back-off does not hold it.
+    broker.forget_keep(session.id);
+    let report = run(&mut broker);
+    assert_eq!(
+        report.retired_forced + report.retired_clean,
+        1,
+        "{report:#?}"
+    );
+    assert!(gone(&worktree));
 }

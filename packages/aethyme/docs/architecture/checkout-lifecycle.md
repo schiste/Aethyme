@@ -1,6 +1,6 @@
 # Checkout lifecycle: snapshot first, then remove (2026-12-03)
 
-Last Updated: 2026-12-03
+Last Updated: 2026-12-04
 
 Status: phases 1 (the snapshot primitive) and 2 (the retirement deadline, report-only until enforcement is switched on) are implemented; phases 3 to 6 are the plan below.
 
@@ -85,7 +85,7 @@ Budget isolation: the snapshot is always taken before the claimed half of a remo
 | --- | --- | --- |
 | Hard stop | `process_using_checkout`, `process_use_unknown`, `artifact_use_contended` (a live producer holds the lock; markers of a dead producer do not stop it), every snapshot failure (`snapshot_nested_repository`, `snapshot_index_flags`, `snapshot_submodule_unsaved`, `snapshot_too_large`, `snapshot_deadline`, `snapshot_failed`), `worktree_locked` (a lock somebody else placed) | never overridden |
 | Scope | `not_closed`, `adopted`, `not_owned`, `ownership_unknown`, `open_session`, `leftover_superseded`, `checkout_missing` | not this lane's to remove |
-| Transient | `operation_in_progress`, `operation_unresolved`, `operations_unknown`, `operation_state_unknown`, `lease_held` and `lease_unknown` (the closed session's leases are released at the deadline), `gate_running`, `gates_unknown`, `holder_alive`, `holder_unknown`, `open_session_unknown`, `lifecycle_busy`, `changed_session`, `changed_head`, `changed_tree`, `trash_refused`, `environments_unavailable`, `artifact_use_unknown`, and the scheduling codes (`deadline`, `out_of_time`, `cut_short`, `volume_turn_*`, `deferred_to_lane`, `force_paced`) | retried until the deadline, then overridden where there is something to override |
+| Transient | `sandboxed_context` and `snapshot_environment_denied` (phase 2b: never overridden, because the snapshot could not be written; see below), `operation_in_progress`, `operation_unresolved`, `operations_unknown`, `operation_state_unknown`, `lease_held` and `lease_unknown` (the closed session's leases are released at the deadline), `gate_running`, `gates_unknown`, `holder_alive`, `holder_unknown`, `open_session_unknown`, `lifecycle_busy`, `changed_session`, `changed_head`, `changed_tree`, `trash_refused`, `environments_unavailable`, `artifact_use_unknown`, and the scheduling codes (`deadline`, `out_of_time`, `cut_short`, `volume_turn_*`, `deferred_to_lane`, `force_paced`) | retried until the deadline, then overridden where there is something to override |
 | Obsolete | `plan_refused`, `inspection_failed`, `archive_*`, `operation_archive_failed`, `orphan_cleanup_refused`, `changed_ignored`, `changed_uncommitted`, `changed_unclean_*`, `changed_stash`, reflog-pin `trash_refused` | off the decision path: the snapshot replaced them (its envelope pins the reflog commits, so a pin failure never blocks); phase 5 deletes the code |
 
 **Recheck under the claim (normative):** after the claim the lane recomputes `working_tree_hash_of` and requires it to equal the snapshot's stored `working_tree_hash` (and HEAD to equal its `head`). A mismatch is counted (`checkout_retirement_recheck_mismatch`), the checkout is kept as `changed_head` or `changed_tree`, and the next pass snapshots the new state outside the claim.
@@ -95,3 +95,25 @@ Budget isolation: the snapshot is always taken before the claimed half of a remo
 **Enforcement switch.** The forced removal is gated by `FORCE_ENABLED_DEFAULT` (`broker/retire_deadline.rs`, shipped `false`) or the meta key `checkout_retirement.force_enabled`. In report-only mode every decision is computed (snapshot included), `checkout_retirement_would_force_<code>` is counted, the checkout is kept as `would_force`, and `aethyme broker gc plan --json` lists it under `checkout_retirement_would_force` (session id, age, overridden codes). Enforcing is a one-line change of that constant. Forced removals are capped at 20 per worker run and yield to memory pressure.
 
 An orphan (its Git registration is gone) is snapshotted and then resumed through `finish cleanup` as before: the move into the trash needs a registration, so phase 5 revisits it.
+
+## Phase 2b: re-judge, never replay; stand down when sandboxed (2026-12-04)
+
+Measured on Mockup after 0.8.217: 371 remembered keeps, 326 of them recorded before the install and still carrying their pre-phase-2 reasons. Two causes, both in how a remembered keep is used:
+
+- A remembered keep (`checkout_retirement.keeps`) records a verdict, and nothing tied it to the decision that made it. After its back-off a checkout was judged again, but a keep stayed in the record until a judgement replaced it, and a judgement that ended in an unremembered code (`process_using_checkout`, a lease, a gate) never replaced it. The stale record kept showing in `gc plan`, and `checkout_retirement_owns` made the retirement lane the owner of the session, so the old removal lanes skipped it too. The 35 `checkout_retirement_superseded_remembered` skips are a different memo (a row superseded at its path by the same row) whose decision phase 2 did not change.
+- The retirement lane of the installed binary cannot produce `archive_cleanup_failed`, `plan_refused` or `changed_stash` any more (the keep code path is `retire_closed_checkout_inner`, which neither plans nor archives). A record with those reasons and rising attempts must have been written by an older binary still running (a gc worker or lane process started before the install, or a copy an agent runs from its own path); this is inferred from the code, not observed, and `ps` for pre-install `aethyme` processes on Mockup would confirm it.
+
+**Decision.** Every keep carries `version` (`KEEP_DECISION_VERSION`, 2). A keep without the field (0), below the current version, or whose reason `retire_deadline::classify` calls obsolete (`orphan_cleanup_refused` excepted: the orphan path still produces it) is ignored on every read and removed at the start of a lap (`checkout_retirement_keep_discarded_obsolete`), so the checkout is judged afresh. `remember_keep` never continues the attempts of a keep that is not current. Raise the constant when the decision changes what a reason means.
+
+The `artifact-use markers are unresolved ... (--force does not override this)` text comes from `finish cleanup`'s marker gate (`cleanup.rs`). The retirement lane no longer reaches it except through the orphan resume, which records `orphan_cleanup_refused`; the lane's own gate (`retirement_artifact_use_gate`) stops only on `Contended`. Finish's own keeps (`checkout_retirement.finish_keeps`) are only quoted in a keep's detail and decide nothing.
+
+### Sandbox awareness
+
+A worker spawned by an agent command inherits the agent's Seatbelt sandbox on macOS, across fork and exec. It can read a checkout but cannot write the common Git directory (snapshot objects, refs, `<common>/aethyme-broker/indexes`), so it can never snapshot, and a snapshot is what every removal waits for.
+
+- `sandbox_context::current_process_sandboxed()` asks `sandbox_check(getpid(), NULL, SANDBOX_FILTER_NONE)` once per process (macOS; false elsewhere).
+- Sandboxed: a retirement judgement returns `sandboxed_context` before any snapshot attempt (not remembered, never overridden by the deadline, not a snapshot failure); the lap stops at the first one instead of judging every checkout; the park pass parks nothing; the backfill pass leaves itself due; `finish`'s best-effort snapshot is skipped (`checkout_snapshot_skipped_sandboxed`) and `finish` goes on as before.
+- An EPERM or EACCES refusal of the snapshot write (an `io::Error` of kind `PermissionDenied`, or a Git child whose words say `Operation not permitted`, `Permission denied` or `insufficient permission`) is `snapshot_environment_denied` (`checkout_snapshot_failed_environment_denied`), transient: remembered with the back-off, never overridden by the deadline, retried by whichever context runs next. Removal without a snapshot never happens.
+- `broker status` advises `cleanup.retirement-sandboxed` while the last pass that ran was sandboxed.
+
+**Where the work runs instead.** The scheduled GC sweep service (`com.aethyme.gc-sweep.<repository uuid>`, a launchd job running `aethyme broker gc sweep --json` outside any agent sandbox) or an operator's terminal `aethyme broker gc sweep`. Install: `aethyme broker gc service plan`, then `aethyme broker gc service activate --confirm <plan digest>`; it needs the installer-managed runtime pair (`~/.local/bin/aethyme` pointing into `.aethyme-managed/`), not a bare `cargo install`. Check with `aethyme broker gc service status --json` and `launchctl list | grep gc-sweep`.

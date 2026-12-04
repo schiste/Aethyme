@@ -458,6 +458,12 @@ impl Broker {
     ) -> ParkReport {
         let _span = crate::phase_telemetry::span("checkout_park_pass");
         let mut report = ParkReport::default();
+        // Parking snapshots and then removes a checkout; a sandboxed process
+        // cannot write the snapshot, so it parks nothing.
+        if crate::sandbox_context::current_process_sandboxed() {
+            self.note_sandboxed_stand_down();
+            return report;
+        }
         // Per failed step: how many checkouts, and the first bounded cause.
         let mut not_examined_causes: BTreeMap<&'static str, (u64, String)> = BTreeMap::new();
         let deadline = deadline.min(run.deadline());

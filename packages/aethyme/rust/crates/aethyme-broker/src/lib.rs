@@ -160,6 +160,7 @@ mod main_checkout_sync;
 mod main_drift;
 pub mod managed_services;
 mod merged_branches;
+mod sandbox_context;
 // Opt-in MCP server launching without launcher chains (`aethyme mcp`).
 pub mod mcp;
 mod measurement;

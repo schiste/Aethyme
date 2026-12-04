@@ -3334,6 +3334,29 @@ fn push_retirement_keeps_advice(
     });
 }
 
+/// Closed checkouts wait because the only retirement passes that ran were
+/// sandboxed (a worker inherits the sandbox of the agent command that spawned
+/// it) and cannot write the snapshot every removal needs. The scheduled GC
+/// sweep service runs outside any agent sandbox.
+fn push_retirement_sandboxed_advice(view: &mut StatusView, sandboxed_at_ms: Option<i64>) {
+    let Some(at_ms) = sandboxed_at_ms else {
+        return;
+    };
+    view.advice.push(StatusAdvice {
+        id: "cleanup.retirement-sandboxed",
+        severity: StatusAdviceSeverity::Warning,
+        reason: "checkout retirement and parking need a snapshot, which writes into the repository's Git directory; a worker started from a sandboxed agent command inherits that sandbox and cannot, so it stood down (reason sandboxed_context) and nothing is removed until a pass outside any sandbox runs: the scheduled GC sweep service, or `aethyme broker gc sweep` from a terminal",
+        summary: "checkout retirement stood down: the process that ran it is sandboxed".into(),
+        session_id: None,
+        queue_entry_id: None,
+        evidence: vec![format!("last sandboxed stand-down at {at_ms} ms since the epoch")],
+        commands: vec![
+            "aethyme broker gc service plan".into(),
+            "aethyme broker gc service status --json".into(),
+        ],
+    });
+}
+
 fn push_retirement_lane_advice(
     view: &mut StatusView,
     lane: &retire::RetirementLaneRecord,

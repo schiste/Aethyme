@@ -58,6 +58,7 @@ impl Broker {
         );
         push_trash_identity_changed_advice(&mut view, &self.checkout_trash_identity_changed());
         push_retirement_keeps_advice(&mut view, &self.checkout_retirement_keeps());
+        push_retirement_sandboxed_advice(&mut view, self.checkout_retirement_sandboxed_at_ms());
         push_retirement_lane_advice(
             &mut view,
             &self.checkout_retirement_lane_record(),
@@ -1097,6 +1098,7 @@ impl Broker {
         );
         push_trash_identity_changed_advice(&mut view, &self.checkout_trash_identity_changed());
         push_retirement_keeps_advice(&mut view, &self.checkout_retirement_keeps());
+        push_retirement_sandboxed_advice(&mut view, self.checkout_retirement_sandboxed_at_ms());
         push_retirement_lane_advice(
             &mut view,
             &self.checkout_retirement_lane_record(),

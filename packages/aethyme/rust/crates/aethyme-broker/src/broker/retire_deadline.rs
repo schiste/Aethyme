@@ -99,6 +99,12 @@ pub(crate) fn classify(code: &str) -> CodeClass {
         | "artifact_use_unknown"
         | "would_force"
         | "would_remove_dirty"
+        // Not about the checkout: this process cannot write the snapshot
+        // (a sandbox it inherited, or an environment that refuses the
+        // write). Never overridden by the deadline (no snapshot, no
+        // removal), asked again from another context.
+        | "sandboxed_context"
+        | "snapshot_environment_denied"
         | "force_paced"
         | "deadline"
         | "out_of_time"
@@ -228,7 +234,10 @@ impl Deadline {
     }
 }
 
-/// The keep code of a snapshot failure; every one is a hard stop.
+/// The keep code of a snapshot failure. Most are hard stops; the two a
+/// different context could avoid (`sandboxed_context`,
+/// `snapshot_environment_denied`) are transient, and none is overridden by
+/// the deadline.
 pub(super) fn snapshot_keep_code(error: &super::snapshot::SnapshotError) -> &'static str {
     match error.cause() {
         "nested_repository" => "snapshot_nested_repository",
@@ -236,8 +245,25 @@ pub(super) fn snapshot_keep_code(error: &super::snapshot::SnapshotError) -> &'st
         "submodule_unsaved" => "snapshot_submodule_unsaved",
         "too_large" => "snapshot_too_large",
         "deadline" => "snapshot_deadline",
+        "environment_denied" => "snapshot_environment_denied",
+        "sandboxed" => "sandboxed_context",
         _ => "snapshot_failed",
     }
+}
+
+/// The outcome of a snapshot failure of a retirement judgement. Every
+/// failure keeps the checkout and none is overridden by the deadline. Most
+/// are hard stops about the checkout; a snapshot this context cannot write
+/// (`sandboxed_context`, `snapshot_environment_denied`) is transient and not
+/// counted as a hard stop.
+pub(super) fn snapshot_failure_outcome(
+    error: &super::snapshot::SnapshotError,
+) -> Result<RetireOutcome, BrokerOpError> {
+    let code = snapshot_keep_code(error);
+    if classify(code) == CodeClass::HardStop {
+        return super::retire::retire_hard_stop(code);
+    }
+    Ok(RetireOutcome::Kept(code))
 }
 
 /// The keep code of a refused move into the trash, from the refusal's words
