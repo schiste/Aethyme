@@ -729,6 +729,13 @@ impl crate::Broker {
         let worktree = Path::new(&session.worktree_path);
         let repo = self.repo_handle();
         let branch_tip = repo.resolve_ref(&format!("refs/heads/{}", session.branch));
+        // A park that held unsaved work keeps it in its snapshot, not on the
+        // branch: closing it is the most protective class's call (the longer
+        // window and the closing-soon notice), never a clean close.
+        if self.parked_holds_unsaved_work(session) {
+            crate::phase_telemetry::add("stale_work_classification_parked_unsaved", Duration::ZERO);
+            return (StaleWorkClass::Unpushed, true);
+        }
         // A checkout that is gone holds nothing beyond its branch.
         let checkout_exists = std::fs::symlink_metadata(worktree).is_ok();
         let head = if checkout_exists {

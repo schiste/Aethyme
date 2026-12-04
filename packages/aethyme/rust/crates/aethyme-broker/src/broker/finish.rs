@@ -837,6 +837,30 @@ impl Broker {
             return Ok(report);
         }
 
+        if !worktree_path.exists() && self.parked_holds_unsaved_work(&session) {
+            // The checkout was parked with unsaved work: it lives in the
+            // snapshot alone, so a missing checkout is not "nothing to lose".
+            match abandon_reason {
+                None => {
+                    let snapshot = super::snapshot::snapshot_ref(session_id);
+                    report.warnings.push(format!(
+                        "worktree has uncommitted changes: they are parked in {snapshot} (the \
+                         checkout was removed); restore them, then commit them before finish, or \
+                         discard them with --abandon --reason"
+                    ));
+                    report
+                        .next_commands
+                        .push(self.parked_restore_command(session_id));
+                    report.next_commands.push(format!(
+                        "aethyme broker finish --session {session_id} --abandon --reason \"<why>\""
+                    ));
+                    report.pending_work.worktree_missing = true;
+                    self.finalize_finish_report(&mut report);
+                    return Ok(report);
+                }
+                Some(reason) => self.guard_dirty_parked_close(&session, Some(reason))?,
+            }
+        }
         if !worktree_path.exists() {
             report.pending_work.worktree_missing = true;
             report.status = FinishStatus::Closed;

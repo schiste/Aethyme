@@ -729,10 +729,10 @@ impl Drop for CheckoutIdentityProvenScope {
 /// Tells the move into the trash that a snapshot holds `session_id`'s
 /// checkout until dropped (see [`SNAPSHOT_COVERS`]). `holder_overridden` is
 /// set when the recorded holder's liveness was overridden by the deadline.
-struct SnapshotCoversScope(Option<(i64, bool)>);
+pub(super) struct SnapshotCoversScope(Option<(i64, bool)>);
 
 impl SnapshotCoversScope {
-    fn enter(session_id: i64, holder_overridden: bool) -> Self {
+    pub(super) fn enter(session_id: i64, holder_overridden: bool) -> Self {
         Self(SNAPSHOT_COVERS.with(|cell| cell.replace(Some((session_id, holder_overridden)))))
     }
 }
@@ -1783,6 +1783,13 @@ thread_local! {
 /// thread performed, if any (taken once).
 pub(crate) fn take_last_checkout_restore() -> Option<CheckoutRestored> {
     LAST_CHECKOUT_RESTORE.with(|cell| cell.borrow_mut().take())
+}
+
+/// The restore the last one on this thread performed, left in place for
+/// [`take_last_checkout_restore`] (the reuse command reads it after the
+/// parked-checkout restore that made it reported it too).
+pub(super) fn peek_last_checkout_restore() -> Option<CheckoutRestored> {
+    LAST_CHECKOUT_RESTORE.with(|cell| cell.borrow().clone())
 }
 
 /// The next step after restoring a checkout from its snapshot, `None` when
@@ -5981,7 +5988,7 @@ impl Broker {
     /// checkout as it is, reports why in the reuse output, and keeps the
     /// snapshot ref; the archive restore keeps priority for sessions retired
     /// before snapshots.
-    fn recreate_checkout_from_snapshot(
+    pub(super) fn recreate_checkout_from_snapshot(
         &self,
         session: &Session,
         path: &Path,

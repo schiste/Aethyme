@@ -208,12 +208,27 @@ impl Broker {
                 id: "checkout_parked",
                 severity: StatusAdviceSeverity::Notice,
                 reason: "checkout_parked",
-                summary: format!(
-                    "session {session_id}'s checkout was parked: its work is on the remote branch {} \
-                     at {}; a command that writes in it recreates it, and `finish` closes the \
-                     session without it",
-                    parked.branch, parked.head
-                ),
+                summary: if parked.snapshot.is_some()
+                    && self
+                        .store_ref()
+                        .session(session_id)
+                        .is_ok_and(|session| self.parked_holds_unsaved_work(&session))
+                {
+                    format!(
+                        "session {session_id}'s checkout was parked with unsaved work: it is in the \
+                         snapshot {}; a command that writes in it recreates the checkout and puts \
+                         the work back, and `finish`, `close` and `cleanup` refuse until it is \
+                         committed or discarded with --abandon --reason",
+                        super::snapshot::snapshot_ref(session_id)
+                    )
+                } else {
+                    format!(
+                        "session {session_id}'s checkout was parked: its work is on branch {} \
+                         at {}; a command that writes in it recreates it, and `finish` closes the \
+                         session without it",
+                        parked.branch, parked.head
+                    )
+                },
                 session_id: Some(session_id),
                 queue_entry_id: None,
                 evidence: Vec::new(),
