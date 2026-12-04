@@ -473,9 +473,9 @@ jobs:
         run: |
           set -euo pipefail
           if [ -n "$SELECTION" ]; then
-            ../scripts/test-like-ci.sh --from-archive "$RUNNER_TEMP/rust-tests-archive/rust-tests.tar.zst" --partition "hash:${{ matrix.shard }}/12" --selection "$SELECTION"
+            ../scripts/test-like-ci.sh --from-archive "$RUNNER_TEMP/rust-tests-archive/rust-tests.tar.zst" --partition "count:${{ matrix.shard }}/12" --selection "$SELECTION"
           else
-            ../scripts/test-like-ci.sh --from-archive "$RUNNER_TEMP/rust-tests-archive/rust-tests.tar.zst" --partition "hash:${{ matrix.shard }}/12"
+            ../scripts/test-like-ci.sh --from-archive "$RUNNER_TEMP/rust-tests-archive/rust-tests.tar.zst" --partition "count:${{ matrix.shard }}/12"
           fi
 
       - name: Upload the shard report

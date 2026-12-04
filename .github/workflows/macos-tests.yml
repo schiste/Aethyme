@@ -24,7 +24,7 @@ name: macOS tests
 #
 # Shape: the commands and jobs of aethyme-gates.yml's cargo-test gate, on
 # macos-15. One job compiles the suite once into a nextest archive, six shard
-# jobs each run one hash partition of it, one job runs examples and doctests,
+# jobs each run one count partition of it, one job runs examples and doctests,
 # and `macos-tests` gives the one verdict.
 # `macos_tests_run_the_workspace_suite_per_release` in aethyme-testkit's
 # ci_validation.rs keeps the commands equal to the Linux shards'.
@@ -203,7 +203,7 @@ jobs:
           path: ${{ runner.temp }}/rust-tests-archive
 
       - name: Run workspace tests
-        run: ../scripts/test-like-ci.sh --from-archive "$RUNNER_TEMP/rust-tests-archive/rust-tests.tar.zst" --partition "hash:${{ matrix.shard }}/6"
+        run: ../scripts/test-like-ci.sh --from-archive "$RUNNER_TEMP/rust-tests-archive/rust-tests.tar.zst" --partition "count:${{ matrix.shard }}/6"
 
       - name: Upload the shard report
         if: ${{ always() }}
