@@ -110,6 +110,15 @@ pub(crate) const PARK_DIRTY_ENABLED_KEY: &str = "checkout_park.dirty_enabled";
 /// The fingerprint of the note left for a parked session.
 pub(crate) const PARK_NOTE_FINGERPRINT: &str = "checkout-parked";
 
+/// The explicit discard of a dirty park's unsaved work, allowed by
+/// [`Broker::guard_dirty_parked_close`] and recorded only once the close or
+/// cleanup that it allowed has succeeded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DirtyParkDiscard {
+    head: String,
+    reason: String,
+}
+
 /// What was recorded when a checkout was parked.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ParkedCheckout {
@@ -609,20 +618,38 @@ impl Broker {
         }
     }
 
+    /// Record the discard that [`Self::guard_dirty_parked_close`] allowed, now
+    /// that the close or cleanup it allowed has succeeded. A close that failed
+    /// records nothing: the work is still in the snapshot.
+    pub(crate) fn record_dirty_park_discard(
+        &mut self,
+        session: &Session,
+        discard: Option<DirtyParkDiscard>,
+    ) -> Result<(), BrokerOpError> {
+        let Some(discard) = discard else {
+            return Ok(());
+        };
+        self.record_abandoned_unpushed(session, &discard.head, 0, &discard.reason)?;
+        crate::phase_telemetry::add("checkout_park_close_discarded_unsaved", Duration::ZERO);
+        Ok(())
+    }
+
     /// `finish`, `close` and `cleanup` of a session parked with unsaved work:
     /// the checkout is absent, so nothing would stop them closing a session
     /// whose only copy of its edits is the snapshot. Without `discard` this
     /// refuses as a present dirty checkout does, naming the snapshot ref and
     /// the commands that bring the work back; with it (`--abandon --reason`,
     /// `cleanup --force`) the discard is recorded and the ref is left to its
-    /// 30-day expiry after the close. `Ok` for any session not parked dirty.
+    /// 30-day expiry after the close. `Ok(None)` for any session not parked
+    /// dirty or closed without a discard; with one, the discard to record
+    /// through [`Self::record_dirty_park_discard`] once the close succeeds.
     pub(crate) fn guard_dirty_parked_close(
-        &mut self,
+        &self,
         session: &Session,
         discard: Option<&str>,
-    ) -> Result<(), BrokerOpError> {
+    ) -> Result<Option<DirtyParkDiscard>, BrokerOpError> {
         if !self.parked_holds_unsaved_work(session) {
-            return Ok(());
+            return Ok(None);
         }
         let snapshot = super::snapshot::snapshot_ref(session.id);
         let Some(reason) = discard else {
@@ -640,14 +667,10 @@ impl Broker {
         let head = self
             .parked_checkout(session.id)
             .map_or_else(String::new, |parked| parked.head);
-        self.record_abandoned_unpushed(
-            session,
-            &head,
-            0,
-            &format!("unsaved work in {snapshot} discarded: {reason}"),
-        )?;
-        crate::phase_telemetry::add("checkout_park_close_discarded_unsaved", Duration::ZERO);
-        Ok(())
+        Ok(Some(DirtyParkDiscard {
+            head,
+            reason: format!("unsaved work in {snapshot} discarded: {reason}"),
+        }))
     }
 
     /// Every parked session.
@@ -1449,12 +1472,38 @@ impl Broker {
             .is_some_and(|snapshot| snapshot.status == "snapshot_restore_failed")
         {
             let removed = self.repo.worktree_remove_registered(path, true);
+            // The branch the failed restore created goes with its checkout (a
+            // branch left behind would make the next restore believe it
+            // existed); one that was there before is never touched.
+            let created = report
+                .as_ref()
+                .and_then(|report| report.snapshot.as_ref())
+                .and_then(|snapshot| snapshot.created_branch.clone());
+            let mut left_behind = removed.err().map_or(String::new(), |error| {
+                format!("; the checkout it made could not be removed ({error})")
+            });
+            if let Some(branch) = created
+                && !neutered(ParkCheck::BranchCleanup)
+            {
+                match super::retire::run_git_text(self.main_root(), &["branch", "-D", &branch]) {
+                    Ok(_) => crate::phase_telemetry::add(
+                        "checkout_park_restore_branch_removed",
+                        Duration::ZERO,
+                    ),
+                    Err(error) => {
+                        crate::phase_telemetry::add(
+                            "checkout_park_restore_cleanup_failed",
+                            Duration::ZERO,
+                        );
+                        left_behind.push_str(&format!(
+                            "; the branch it created could not be removed ({error})"
+                        ));
+                    }
+                }
+            }
             return Err(format!(
-                "cannot restore the parked checkout: snapshot_restore_failed for {}; the parked record and the snapshot are kept{}",
+                "cannot restore the parked checkout: snapshot_restore_failed for {}; the parked record and the snapshot are kept{left_behind}",
                 super::snapshot::snapshot_ref(session.id),
-                removed.err().map_or(String::new(), |error| format!(
-                    "; the checkout it made could not be removed ({error})"
-                ))
             ));
         }
         let head = crate::git::GitRepo::discover(path)
@@ -3541,25 +3590,70 @@ mod tests {
         assert!(broker.parked_checkout(session.id).is_some());
         assert_eq!(discard_events(&broker, session.id), 0);
 
-        // `cleanup --force` is the explicit discard of that command: recorded
-        // (what it does afterwards with an open session is its own rule).
+        // `cleanup --force` is the explicit discard of that command, recorded
+        // only when the cleanup it allowed succeeds.
         let forced = broker.cleanup(session.id, true);
         assert!(
             !matches!(forced, Err(crate::BrokerOpError::DirtyWorktree { .. })),
             "{forced:?}"
         );
-        assert_eq!(discard_events(&broker, session.id), 1);
+        // A cleanup that did not close anything (an open session is not a
+        // cleanup candidate) records no discard: the work is still parked.
+        assert_eq!(discard_events(&broker, session.id), 0);
+        assert!(broker.parked_checkout(session.id).is_some());
 
         let report = broker
             .finish_abandoning_unpushed(session.id, crate::FinishOptions::default(), "not wanted")
             .unwrap();
         assert!(report.closed, "{report:#?}");
-        assert_eq!(discard_events(&broker, session.id), 2);
+        assert_eq!(discard_events(&broker, session.id), 1);
         assert!(
             broker.repo_handle().resolve_ref(&snapshot).is_some(),
             "the ref is left to its 30-day expiry"
         );
         crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// A restore from the snapshot that fails outright removes the checkout
+    /// and the branch it created (the session branch it recreated), and never
+    /// a branch that was already there.
+    #[test]
+    fn a_failed_snapshot_restore_deletes_only_the_branch_it_created() {
+        for branch_deleted_first in [true, false] {
+            let (_owner, _storage, mut broker) = fixture();
+            let session = parked_dirty(&mut broker, "failed restore");
+            let tree = PathBuf::from(&session.worktree_path);
+            let root = broker.main_root().to_path_buf();
+            if branch_deleted_first {
+                git(&root, &["branch", "-D", &session.branch]);
+                assert!(branch_tip(&broker, &session.branch).is_none());
+            }
+            super::super::retire::FAIL_SNAPSHOT_RESTORE.with(|cell| cell.set(true));
+            let error = broker.restore_parked_checkout(session.id).unwrap_err();
+            super::super::retire::FAIL_SNAPSHOT_RESTORE.with(|cell| cell.set(false));
+
+            assert!(
+                error.to_string().contains("snapshot_restore_failed"),
+                "{error}"
+            );
+            assert!(!tree.exists(), "the checkout it made is removed");
+            assert_eq!(
+                branch_tip(&broker, &session.branch).is_some(),
+                !branch_deleted_first,
+                "a branch the restore created goes; one that was there stays"
+            );
+            assert!(broker.parked_checkout(session.id).is_some());
+            assert!(
+                broker
+                    .repo_handle()
+                    .resolve_ref(&super::super::snapshot::snapshot_ref(session.id))
+                    .is_some()
+            );
+            // The next restore succeeds from the same snapshot.
+            let restored = broker.restore_parked_checkout(session.id).unwrap().unwrap();
+            assert!(restored.snapshot.is_some());
+            crate::session_holder::set_process_use_snapshot_for_tests(None);
+        }
     }
 
     /// `close --abandon` is the same discard.

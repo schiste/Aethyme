@@ -5018,7 +5018,7 @@ impl Broker {
         ensure_lifecycle_session_unchanged(session_id, &initial_session, &session)?;
         // A session parked with unsaved work keeps its only copy in the
         // snapshot: cleanup refuses it unless forced, and a force is recorded.
-        self.guard_dirty_parked_close(
+        let discard = self.guard_dirty_parked_close(
             &session,
             force.then_some("cleanup --force of a session parked with unsaved work"),
         )?;
@@ -5049,7 +5049,8 @@ impl Broker {
             }
             return Ok(());
         }
-        self.cleanup_under_lifecycle_claim(&session, force, None)
+        self.cleanup_under_lifecycle_claim(&session, force, None)?;
+        self.record_dirty_park_discard(&session, discard)
     }
 
     /// The broker-owned pool holding `worktree`, proved by the broker's own

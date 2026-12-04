@@ -743,6 +743,26 @@ impl Drop for SnapshotCoversScope {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Make the next snapshot restores on this thread fail outright.
+    pub(super) static FAIL_SNAPSHOT_RESTORE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// [`super::snapshot::restore_from_snapshot`], which a test can make fail.
+fn restore_snapshot_into(
+    folder: &Path,
+    session_id: i64,
+    deadline: Instant,
+) -> Result<super::snapshot::RestoreReport, super::snapshot::RestoreError> {
+    #[cfg(test)]
+    if FAIL_SNAPSHOT_RESTORE.with(std::cell::Cell::get) {
+        return Err(super::snapshot::RestoreError::NoSnapshot);
+    }
+    super::snapshot::restore_from_snapshot(folder, session_id, deadline)
+}
+
 /// A hard stop of the retirement decision: counted, never overridden.
 pub(super) fn retire_hard_stop(code: &'static str) -> Result<RetireOutcome, BrokerOpError> {
     crate::phase_telemetry::add(
@@ -1652,6 +1672,11 @@ pub(crate) struct SnapshotRestore {
     /// What to do when the edits did not come back whole.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_action: Option<String>,
+    /// The branch this restore itself created (the session branch it
+    /// recreated, or `<branch>-restored`); a failed restore deletes it again.
+    /// Never a branch that was there before.
+    #[serde(skip)]
+    pub created_branch: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -6007,6 +6032,7 @@ impl Broker {
                         .unwrap_or(false)
             });
         let branch_recreated = !branch_exists;
+        let created_branch = branch_recreated.then(|| session.branch.clone());
         // The new branch (or detached HEAD) the saved commits sit on when the
         // session branch does not contain them.
         let mut restored_branch = None;
@@ -6056,7 +6082,7 @@ impl Broker {
             self.recreate_checkout_from_branch(session, path)?;
         }
         let recorded_head = recorded.as_ref().map(|(head, _)| head.clone());
-        let restored = super::snapshot::restore_from_snapshot(
+        let restored = restore_snapshot_into(
             path,
             session.id,
             std::time::Instant::now() + super::snapshot::SNAPSHOT_BUDGET,
@@ -6112,6 +6138,7 @@ impl Broker {
                         restored_branch.as_deref(),
                     ),
                     conflicted,
+                    created_branch: created_branch.or_else(|| restored_branch.clone()),
                 },
             );
             report.next_action = next_action;
