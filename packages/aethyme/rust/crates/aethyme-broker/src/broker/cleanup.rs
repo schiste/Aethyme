@@ -132,8 +132,6 @@ impl CleanupStatusLimits {
         output_bytes: usize,
         path_fields: usize,
     ) -> Self {
-        // 15 s, or the allowance of the retirement inspection running on
-        // this thread (`InspectionAllowanceScope`).
         let per_call_deadline =
             std::time::Instant::now() + crate::cleanup_resolve::cleanup_listing_allowance();
         Self {
@@ -563,35 +561,6 @@ fn orphan_object_volume_matches(
         }
         Some(_) => refuse(crate::events::IDENTITY_VOLUME_UUID_DIFFERS),
         None => refuse(crate::events::IDENTITY_VOLUME_UUID_UNAVAILABLE),
-    }
-}
-
-thread_local! {
-    /// Set while the retirement lane resumes an orphan's interrupted
-    /// cleanup: only the content-verified removal may act.
-    static ORPHAN_RESUME_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Whether an orphan may be removed by the recursive
-/// [`Broker::remove_proven_orphan_worktree`] on this thread: not while an
-/// [`OrphanResumeOnlyScope`] is held.
-pub(super) fn orphan_tree_removal_allowed() -> bool {
-    !ORPHAN_RESUME_ONLY.with(std::cell::Cell::get)
-}
-
-/// Limits orphan removal on this thread to the content-verified
-/// interrupted-cleanup path until dropped.
-pub(super) struct OrphanResumeOnlyScope(bool);
-
-impl OrphanResumeOnlyScope {
-    pub(super) fn enter() -> Self {
-        Self(ORPHAN_RESUME_ONLY.with(|cell| cell.replace(true)))
-    }
-}
-
-impl Drop for OrphanResumeOnlyScope {
-    fn drop(&mut self) {
-        ORPHAN_RESUME_ONLY.with(|cell| cell.set(self.0));
     }
 }
 
@@ -4691,19 +4660,6 @@ impl Broker {
         Ok(())
     }
 
-    /// The interrupted finish-cleanup proof of an orphaned checkout, as the
-    /// cleanup that acts on it judges it (`Finish` lane), for the retirement
-    /// lane's decision to resume it.
-    pub(super) fn interrupted_finish_orphan_cleanup_proof_for_retirement(
-        &self,
-        session: &Session,
-    ) -> Option<crate::events::FinishCleanupRecoveryProof> {
-        self.interrupted_finish_orphan_cleanup_proof_in_lane(
-            session,
-            crate::auto_cleanup::OwnershipReproofLane::Finish,
-        )
-    }
-
     fn resume_interrupted_finish_orphan_cleanup(
         &mut self,
         session: &Session,
@@ -4829,19 +4785,6 @@ impl Broker {
         worktree_path: &Path,
         force: bool,
     ) -> Result<(String, String), BrokerOpError> {
-        // The retirement lane resumes an orphan only through the
-        // content-verified interrupted-cleanup removal, never this
-        // recursive one.
-        if !orphan_tree_removal_allowed() {
-            crate::phase_telemetry::add(
-                "checkout_retirement_orphan_recursive_removal_refused",
-                std::time::Duration::ZERO,
-            );
-            return Err(BrokerOpError::DirtyWorktree {
-                id: session.id,
-                reason: "the retirement lane removes an orphan only through its content-verified interrupted cleanup; preserved the checkout".into(),
-            });
-        }
         let current = self.store.session(session.id)?;
         let Some(item) = item else {
             return Err(BrokerOpError::DirtyWorktree {
@@ -5018,7 +4961,7 @@ impl Broker {
         ensure_lifecycle_session_unchanged(session_id, &initial_session, &session)?;
         // A session parked with unsaved work keeps its only copy in the
         // snapshot: cleanup refuses it unless forced, and a force is recorded.
-        self.guard_dirty_parked_close(
+        let discard = self.guard_dirty_parked_close(
             &session,
             force.then_some("cleanup --force of a session parked with unsaved work"),
         )?;
@@ -5049,7 +4992,8 @@ impl Broker {
             }
             return Ok(());
         }
-        self.cleanup_under_lifecycle_claim(&session, force, None)
+        self.cleanup_under_lifecycle_claim(&session, force, None)?;
+        self.record_dirty_park_discard(&session, discard)
     }
 
     /// The broker-owned pool holding `worktree`, proved by the broker's own
@@ -5189,6 +5133,64 @@ impl Broker {
                 );
                 self.remove_registered_checkout(session, worktree, force)?;
                 Ok(())
+            }
+        }
+    }
+
+    /// Move the checkout of an orphaned session (its Git registration is
+    /// gone) into its pool's trash, for the retirement decision: the
+    /// snapshot, taken with the repository's Git directory standing in for
+    /// the registration, holds its work. Without a broker-owned pool to
+    /// hold the move nothing is removed. The trash move looks up no
+    /// registration and the preparation does not read an operation state
+    /// that only the registration held.
+    pub(crate) fn remove_orphan_checkout_through_trash(
+        &self,
+        session: &Session,
+        worktree: &Path,
+    ) -> Result<(), BrokerOpError> {
+        let refuse = |reason: String| BrokerOpError::DirtyWorktree {
+            id: session.id,
+            reason,
+        };
+        let Some(pool) = self.trash_pool_for(session, worktree) else {
+            crate::phase_telemetry::add(
+                "checkout_trash_orphan_outside_pool",
+                std::time::Duration::ZERO,
+            );
+            return Err(refuse(
+                "the orphaned checkout is not inside a broker-owned pool".into(),
+            ));
+        };
+        let _orphan = super::retire::OrphanRemovalScope::enter();
+        self.prepare_checkout_for_trash(session, worktree)?;
+        let moved = self
+            .main_git_common_dir()
+            .map_err(|error| error.to_string())
+            .and_then(|common_dir| {
+                crate::checkout_trash::move_orphan_worktree_to_trash(
+                    &self.repo,
+                    &common_dir,
+                    &pool,
+                    worktree,
+                    session.id,
+                    &mut |trash_dir, entry, row| {
+                        self.record_checkout_trash_row(trash_dir, entry, row)
+                    },
+                )
+            });
+        match moved {
+            Ok(trashed) => {
+                self.note_checkout_trashed(&trashed);
+                crate::phase_telemetry::add(
+                    "checkout_retirement_orphan_trashed",
+                    std::time::Duration::ZERO,
+                );
+                Ok(())
+            }
+            Err(reason) => {
+                crate::phase_telemetry::add("checkout_trash_refused", std::time::Duration::ZERO);
+                Err(refuse(reason))
             }
         }
     }
@@ -5394,38 +5396,28 @@ impl Broker {
                         });
                     }
                 }
-                Ok(crate::file_lock::artifact_use::ArtifactUseReclaimTry::Blocked(block)) => {
-                    let reason = match block {
-                        crate::file_lock::artifact_use::ArtifactUseReclaimBlock::Contended => {
-                            "an artifact producer is active; preserved the worktree".to_owned()
-                        }
-                        crate::file_lock::artifact_use::ArtifactUseReclaimBlock::UnknownProducer {
-                            legacy_device_renumbered,
-                            ..
-                        } => {
-                            if legacy_device_renumbered == 0 {
-                                format!(
-                                    "artifact-use markers are unresolved; preserved the worktree; \
-                                     review them with `aethyme broker gc artifact-use reconcile plan {session_id}`"
-                                )
-                            } else {
-                                format!(
-                                    "artifact-use markers are unresolved; preserved the worktree; \
-                                     {legacy_device_renumbered} of them were saved before a device \
-                                     renumber (rule {}): {}",
-                                    crate::file_lock::artifact_use::LEGACY_MARKER_DEVICE_RENUMBER_RULE,
-                                    crate::file_lock::artifact_use::legacy_marker_review_hint(session_id)
-                                )
-                            }
-                        }
-                        crate::file_lock::artifact_use::ArtifactUseReclaimBlock::ProtocolUnavailable => {
-                            unreachable!("unavailable protocol is handled above")
-                        }
-                    };
+                // A live producer holds the checkout's lock: a hard stop.
+                Ok(crate::file_lock::artifact_use::ArtifactUseReclaimTry::Blocked(
+                    crate::file_lock::artifact_use::ArtifactUseReclaimBlock::Contended,
+                )) => {
                     return Err(BrokerOpError::CleanupArtifactUseRetained {
                         id: session_id,
-                        reason,
+                        reason: "an artifact producer is active; preserved the worktree".to_owned(),
                     });
+                }
+                // Markers of a producer that is gone protect nothing the
+                // snapshot does not hold (managed artifacts are regenerable),
+                // and the retirement decision passes them the same way.
+                Ok(crate::file_lock::artifact_use::ArtifactUseReclaimTry::Blocked(
+                    crate::file_lock::artifact_use::ArtifactUseReclaimBlock::UnknownProducer {
+                        ..
+                    },
+                )) => {
+                    crate::phase_telemetry::add(
+                        "cleanup_artifact_markers_passed",
+                        std::time::Duration::ZERO,
+                    );
+                    None
                 }
                 Err(source) => {
                     return Err(BrokerOpError::CleanupArtifactUseRetained {
@@ -6815,12 +6807,13 @@ mod registered_removal_failure_tests {
         assert_eq!(std::fs::read(second).unwrap(), b"keep two\n");
     }
 
-    /// A producer that died mid-run leaves its marker. Forced cleanup must
-    /// keep the checkout (descendants may still write into it) and must not
-    /// advertise `--force` as the way out: it names marker reconciliation.
+    /// A live producer (it holds the checkout's lock) is a hard stop for
+    /// cleanup, forced or not; the marker a producer that died mid-run left
+    /// behind is not: the snapshot-era removal rules pass it, and the
+    /// checkout goes.
     #[cfg(unix)]
     #[test]
-    fn forced_cleanup_of_unresolved_artifact_markers_names_reconciliation_not_force() {
+    fn a_live_artifact_producer_stops_cleanup_and_the_marker_of_a_dead_one_does_not() {
         let tmp = tempfile::tempdir().unwrap();
         let root = repository_with_ignored_cleanup_fixture(tmp.path());
         let storage = crate::test_storage::TestStorage::new();
@@ -6828,15 +6821,13 @@ mod registered_removal_failure_tests {
         let (session, worktree) =
             start_represented_cleanup_session(&mut broker, "stale artifact marker cleanup");
         broker.close(session.id).unwrap();
-        drop(
-            crate::file_lock::artifact_use::begin_artifact_use(
-                broker.main_root(),
-                &worktree,
-                session.id,
-                "test:killed-gate",
-            )
-            .unwrap(),
-        );
+        let producing = crate::file_lock::artifact_use::begin_artifact_use(
+            broker.main_root(),
+            &worktree,
+            session.id,
+            "test:live-gate",
+        )
+        .unwrap();
 
         for force in [false, true] {
             let error = broker.cleanup(session.id, force).unwrap_err();
@@ -6847,18 +6838,29 @@ mod registered_removal_failure_tests {
                 ),
                 "force={force}: {error:?}"
             );
-            let message = error.to_string();
             assert!(
-                message.contains("--force does not override this")
-                    && !message.contains("use --force")
-                    && message.contains(&format!(
-                        "aethyme broker gc artifact-use reconcile plan {}",
-                        session.id
-                    )),
-                "force={force}: {message}"
+                error.to_string().contains("producer is active"),
+                "force={force}: {error}"
             );
             assert!(worktree.is_dir(), "force={force} removed the checkout");
         }
+
+        // The producer died: its lock is gone and its marker stays.
+        drop(producing);
+        let recorder = crate::phase_telemetry::Recorder::default();
+        {
+            let _installed = crate::phase_telemetry::install(recorder.clone());
+            broker.cleanup(session.id, true).unwrap();
+        }
+        assert!(!worktree.exists());
+        assert_eq!(
+            recorder
+                .totals()
+                .1
+                .get("cleanup_artifact_markers_passed")
+                .copied(),
+            Some(1)
+        );
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

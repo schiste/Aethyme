@@ -917,3 +917,50 @@ fn a_lap_gives_a_snapshot_half_of_what_is_left_at_most_the_cap() {
     );
     assert_eq!(lap_budget(Instant::now()), Duration::ZERO);
 }
+
+/// Failed snapshots leave a bounded sample of causes in the run's metric
+/// row: at most five `{cause, message}` entries, in order, and no message
+/// carries a path, an id or a file name.
+#[test]
+fn the_failure_sample_is_bounded_and_carries_no_path_or_id() {
+    let recorder = crate::phase_telemetry::Recorder::default();
+    {
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+        for attempt in 0..8 {
+            SnapshotError::Io(format!(
+                "cannot read /Users/someone/repo/file-{attempt}.txt: No space left (session 2659, commit 0123abcdef01)"
+            ))
+            .record_sample();
+        }
+        SnapshotError::SubmoduleUnsaved {
+            paths: vec!["secret/submodule".into()],
+        }
+        .record_sample();
+    }
+    let attachments = recorder.attachments();
+    let sample = attachments["checkout_snapshot_failure_sample"]
+        .as_array()
+        .expect("an array");
+    assert_eq!(sample.len(), 5, "{sample:?}");
+    for entry in sample {
+        assert_eq!(entry["cause"], "io", "{entry}");
+        let message = entry["message"].as_str().unwrap();
+        for leaked in ["/Users", "someone", "file-", "2659", "0123abcdef01"] {
+            assert!(!message.contains(leaked), "{message}");
+        }
+        assert!(message.contains("No space left"), "{message}");
+        assert!(message.chars().count() <= 120, "{message}");
+    }
+    // Path-carrying causes say how many, never which.
+    let named = SnapshotError::SubmoduleUnsaved {
+        paths: vec!["secret/submodule".into(), "other".into()],
+    }
+    .sample_message();
+    assert!(
+        !named.contains("secret") && !named.contains("other"),
+        "{named}"
+    );
+    // A recorded run with no recorder installed costs nothing and fails
+    // nothing.
+    SnapshotError::Deadline.record_sample();
+}
