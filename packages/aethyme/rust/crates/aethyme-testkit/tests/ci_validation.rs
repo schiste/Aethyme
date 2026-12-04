@@ -116,7 +116,7 @@ fn main_has_one_automatic_full_workspace_owner() {
         ]
     );
     // `rust-tests` keeps the required check name. The suite itself is built
-    // once into a nextest archive and run in ten hash partitions; the verdict
+    // once into a nextest archive and run in ten count partitions; the verdict
     // job requires the build, every shard and the performance controls.
     let rust = block(&oss, "  rust-tests:");
     assert!(rust.contains(&"    if: ${{ !cancelled() && github.event_name != 'push' }}"));
@@ -148,7 +148,7 @@ fn main_has_one_automatic_full_workspace_owner() {
     assert!(shard.contains(&"    if: ${{ !cancelled() && needs.rust-tests-build.result == 'success' && (needs.classify_changes.result != 'success' || (needs.classify_changes.outputs.docs_fast != 'true' && needs.classify_changes.outputs.performance_fast != 'true')) }}"));
     assert!(shard.contains(&"      fail-fast: false"));
     assert!(shard.contains(&"        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]"));
-    assert!(shard.contains(&"        run: ../scripts/test-like-ci.sh --from-archive \"$RUNNER_TEMP/rust-tests-archive/rust-tests.tar.zst\" --partition \"hash:${{ matrix.shard }}/10\""));
+    assert!(shard.contains(&"        run: ../scripts/test-like-ci.sh --from-archive \"$RUNNER_TEMP/rust-tests-archive/rust-tests.tar.zst\" --partition \"count:${{ matrix.shard }}/10\""));
     assert!(shard.contains(&"          path: packages/aethyme/rust/target/nextest/ci/junit.xml"));
     // nextest runs neither example targets nor doctests, and the
     // release-manifest assertions in

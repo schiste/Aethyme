@@ -278,7 +278,7 @@ jobs:
   # separate `cargo build --bins` resolved features without dev-dependencies.
   # `rust-tests-build` compiles every test and product binary once into a
   # nextest archive; each `rust-tests-shard` extracts it over a checkout of the
-  # same tree and runs one hash partition with the CI profile. `rust-tests`
+  # same tree and runs one count partition with the CI profile. `rust-tests`
   # keeps the required check name: it passes only when the build, every shard
   # and the broker performance controls passed, and it publishes the run's
   # telemetry (job phases, shard balance, slowest and flaky tests).
@@ -459,8 +459,12 @@ jobs:
           name: rust-tests-archive
           path: ${{ runner.temp }}/rust-tests-archive
 
+      # `count:` deals the sorted test list round-robin, so the slow tests of one
+      # binary spread across shards. `hash:` left shards 6 and 7 about 30 %
+      # slower than the rest (median 190 s and 200 s against 150 s), and the
+      # slowest shard sets the run's wall time.
       - name: Run workspace tests
-        run: ../scripts/test-like-ci.sh --from-archive "$RUNNER_TEMP/rust-tests-archive/rust-tests.tar.zst" --partition "hash:${{ matrix.shard }}/10"
+        run: ../scripts/test-like-ci.sh --from-archive "$RUNNER_TEMP/rust-tests-archive/rust-tests.tar.zst" --partition "count:${{ matrix.shard }}/10"
 
       - name: Upload the shard report
         if: ${{ always() }}
