@@ -154,7 +154,7 @@ fn event_stages_mirror_to_sqlite_and_jsonl_and_metrics_cli_aggregates_them() {
         None,
         7,
         &[],
-        serde_json::json!({"pid": 101}),
+        serde_json::json!({"pid": 101, "aethyme_version": "caller-supplied"}),
     ));
     for session in [first.id, second.id] {
         recorded.push(record(
@@ -280,12 +280,12 @@ fn event_stages_mirror_to_sqlite_and_jsonl_and_metrics_cli_aggregates_them() {
         .unwrap();
     assert!(database_count >= i64::try_from(recorded.len()).unwrap());
     for event in &recorded {
-        let row: (String, String, i64, String) = database
+        let row: (String, String, i64, String, String) = database
             .query_row(
-                "SELECT trace_id, stage, duration_ms, conflicted_files_json
+                "SELECT trace_id, stage, duration_ms, conflicted_files_json, metadata_json
                  FROM broker_events WHERE event_id = ?1",
                 [event.event_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
             )
             .unwrap();
         assert_eq!(row.0, event.trace_id);
@@ -295,6 +295,12 @@ fn event_stages_mirror_to_sqlite_and_jsonl_and_metrics_cli_aggregates_them() {
             serde_json::from_str::<Vec<String>>(&row.3).unwrap(),
             event.conflicted_files_json
         );
+        let metadata: serde_json::Value = serde_json::from_str(&row.4).unwrap();
+        assert_eq!(metadata["aethyme_version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(metadata, event.metadata_json);
+        if event.stage == BrokerStage::AgentExec {
+            assert_eq!(metadata["pid"], 101);
+        }
     }
 
     let jsonl = std::fs::read_to_string(fixture.path().join(".aethyme/telemetry/events.jsonl"))
@@ -311,6 +317,7 @@ fn event_stages_mirror_to_sqlite_and_jsonl_and_metrics_cli_aggregates_them() {
         assert_eq!(mirror.trace_id, event.trace_id);
         assert_eq!(mirror.duration_ms, event.duration_ms);
         assert_eq!(mirror.conflicted_files_json, event.conflicted_files_json);
+        assert_eq!(mirror.metadata_json, event.metadata_json);
     }
 
     let output = run_metrics(&broker, fixture.path());
