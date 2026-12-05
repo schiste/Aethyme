@@ -4,6 +4,31 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.228] - 2026-12-05
+
+### Fixed
+
+- **A leaked lock marker no longer stalls the park lane.**
+  - **The cause:** parking refused `checkout_busy` when a checkout's artifact-use reclaimer was blocked. On the busiest repository, the two oldest idle sessions each carried one leaked `pre_dispatch` marker with no process recorded, and nothing could ever prove such a marker's producer gone.
+  - **The effect:** the refusal came only after the ~7 s park snapshot and was retried every run. Because candidates go oldest first, it ended the pass each time: 9 of 15 examinations on 0.8.226.
+  - **The change:** for parks only, a `pre_dispatch` marker with no process that is older than the 3-day idle window no longer blocks once the exclusive lock is held. The proof is the exclusive lock (no live producer holds the shared one) plus the park's process-use check under the claim. Markers are never removed, and idle-strip, retire, cleanup and lease callers are unchanged.
+  - **Check before the snapshot:** the same check now runs before the snapshot, so a blocked checkout costs no snapshot time.
+  - **New lasting refusal:** a marker whose producer is not proven gone is the new refusal `checkout_unknown_producer`. It is backed off for 2 h, or less if the session's activity moves. `checkout_busy` now means a lock held right now and stays transient (#2209).
+
+### Added
+
+- **Counters:**
+  - `checkout_park_artifact_use_pre_dispatch_passed`;
+  - `checkout_park_refused_checkout_unknown_producer` and its hard-stop counter;
+  - `checkout_park_checkout_busy_error`.
+- **Spans:** `checkout_park_artifact_use_precheck` and `checkout_park_artifact_use_claim`.
+- All are documented in `cross-process-consumers.md` (#2209).
+
+### Build and release
+
+- **No CI change in this release:** the per-release CI rule is waived for the cleanup work.
+- **0.8.226 on the busiest repository:** 4 checkouts parked (1 dirty), and 0 park snapshots failed on their deadline (11 of 11 had failed before).
+
 ## [0.8.227] - 2026-12-05
 
 **Breaking:** A pre-push hook timeout now returns exit code 6 when the broker proves that no update was sent. See [Upgrading to v0.8.227](UPGRADING.md#v08227).
