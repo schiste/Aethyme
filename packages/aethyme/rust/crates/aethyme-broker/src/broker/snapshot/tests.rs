@@ -1253,6 +1253,26 @@ fn staged_content_the_working_file_no_longer_shows_is_not_held() {
 }
 
 #[test]
+fn a_racy_stamp_that_reads_back_later_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let copy = dir.path().join("index");
+    std::fs::write(&copy, b"x").unwrap();
+    stamp_racy(&copy, |path| std::fs::metadata(path)?.modified()).unwrap();
+    let later = std::time::UNIX_EPOCH + Duration::from_secs(5);
+    let error = stamp_racy(&copy, |_| Ok(later)).unwrap_err();
+    assert!(matches!(error, SnapshotError::Io(_)), "{error}");
+}
+
+#[test]
+fn a_checkout_with_nothing_tracked_hashes_instead_of_failing_add() {
+    let fixture = init(false);
+    let empty = Ctx::new(&fixture.root, None).unwrap().empty_tree().unwrap();
+    assert_eq!(working_tree_hash_of(&fixture.root).unwrap(), empty);
+    write(&fixture.root, "loose.txt", "loose\n");
+    assert_ne!(working_tree_hash_of(&fixture.root).unwrap(), empty);
+}
+
+#[test]
 fn the_index_seeded_hash_sees_an_edit_in_the_index_write_second() {
     // Same size, modification time put back, and the file's mtime equal to
     // the index file's (a racily clean entry). Git re-reads such an entry

@@ -885,6 +885,7 @@ pub(super) fn checkout_matches_snapshot(
     }
     let ctx = Ctx::new(folder, None)?;
     let Some(index_tree) = state.index_tree else {
+        let _span = crate::phase_telemetry::span("checkout_snapshot_hash_stored_index");
         let stored = ctx.private_index("snapshot-stored");
         let Some(blob) =
             ctx.probe_bytes(&["cat-file", "blob", &format!("{envelope}:git-state/index")])?
@@ -989,7 +990,12 @@ fn working_state_trees<T>(
 ) -> Result<(T, String), SnapshotError> {
     {
         let _span = crate::phase_telemetry::span("checkout_snapshot_hash_refresh");
-        ctx.bytes(&["add", "-u", "--", "."], Some(index), None, true)?;
+        // With nothing tracked there is nothing to update, and `add -u -- .`
+        // then exits 128 (pathspec '.' did not match any file known to git).
+        let tracked = ctx.bytes(&["ls-files", "-z"], Some(index), None, true)?;
+        if !tracked.is_empty() {
+            ctx.bytes(&["add", "-u", "--", "."], Some(index), None, true)?;
+        }
     }
     let tracked_tree = ctx.text(&["write-tree"], Some(index))?;
     let value = with_tracked(&tracked_tree)?;
@@ -1384,10 +1390,26 @@ fn copy_index_for_refresh(ctx: &Ctx<'_>, real: &Path, copy: &Path) -> Result<(),
         crate::phase_telemetry::add("checkout_snapshot_index_copy_stat_lost", Duration::ZERO);
     }
     std::fs::copy(real, copy)?;
+    stamp_racy(copy, |path| std::fs::metadata(path)?.modified())
+}
+
+/// Stamp `copy` one second after the epoch and read it back through
+/// `modified_of`: a stamp that reads back later would let Git trust entries it
+/// must re-read, so it fails closed, as `copy_index_with_its_timestamp` does.
+fn stamp_racy(
+    copy: &Path,
+    modified_of: impl Fn(&Path) -> std::io::Result<std::time::SystemTime>,
+) -> Result<(), SnapshotError> {
+    let stamp = std::time::UNIX_EPOCH + Duration::from_secs(1);
     std::fs::File::options()
         .write(true)
         .open(copy)?
-        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))?;
+        .set_modified(stamp)?;
+    if modified_of(copy)? > stamp {
+        return Err(SnapshotError::Io(
+            "the index copy's racy timestamp was not kept".to_string(),
+        ));
+    }
     Ok(())
 }
 
