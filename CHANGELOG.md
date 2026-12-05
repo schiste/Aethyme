@@ -4,6 +4,42 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.224] - 2026-12-05
+
+### Fixed
+
+- **Retirement no longer keeps the same checkouts forever as "changed".**
+  - **The cause:** the snapshot recorded a tree built from the checkout's own index (as `git stash` does), but the recheck before removal, the snapshot reuse check and restore verification hashed a tree built from HEAD's file list.
+  - **When they differed:** on a checkout whose index had drifted from HEAD with ignored paths, such as a generated file that HEAD tracks, staged as deleted, still on disk and gitignored, or a force-added ignored file.
+  - **The effect:** every lap ended with `checkout_retirement_recheck_mismatch` after a full re-hash (p50 62 s, max 133 s on the busiest repository), and the checkout was kept. 27 of 40 rechecks in 35 minutes failed this way. The snapshot was never reused either.
+  - **The change:** snapshot creation and the recheck now build their tree through the same helpers, so they cannot drift.
+  - **Benchmark** on an affected checkout: 17.1 s → 1.9 s cold, 0.14 s warm, and the result now equals the recorded hash (#2200).
+- **The recheck before a removal is stricter.**
+  - **Index copy on untrusted file systems:** stat data is never trusted there. The copy keeps every entry, intent-to-add and unmerged entries included, and is stamped so Git re-reads every file.
+  - **Forced Git settings:** `core.trustctime=true` and `core.checkStat=default`, so no repository or user setting can hide a same-size edit.
+  - **Submodules:** uncommitted edits inside a submodule are refused, as the snapshot refuses them.
+  - **Staged state:** the real index is compared with the snapshot's index commit, so a staged change that the working file no longer shows is not lost and a stale snapshot is not reused. An unmerged index is compared by its stage listing.
+  - **Index flags:** assume-unchanged and skip-worktree entries are refused (#2200).
+
+### Changed
+
+- **Idle checkouts with unsaved work are parked by default.**
+  - **The switch:** `checkout_park.dirty_enabled` now defaults to `true`. Set it to `false` for report-only parking.
+  - **Which checkouts:** dirty parking applies only to a session idle long enough whose snapshot succeeded, and a reused session restores the checkout from that snapshot.
+  - **Evidence:** on the busiest repository the report-only counter `checkout_park_would_park_dirty` had never fired. Parking refuses earlier, mostly for a running Git operation (#2199).
+
+### Added
+
+- **New spans and counter:**
+  - spans `checkout_snapshot_hash`, `checkout_snapshot_hash_index_copy`, `_refresh`, `_untracked_list` and `_untracked`;
+  - counter `checkout_snapshot_index_copy_fs_untrusted`.
+  - These replace the `checkout_snapshot_tree_*` inner spans. The recheck no longer emits `tree_hash_seeded*`. All of this is documented in `cross-process-consumers.md` (#2200).
+
+### Build and release
+
+- **No CI change in this release:** the per-release CI rule is waived for the cleanup work.
+- **CI cache (#2184):** post-change runs built the test archive in 91 to 257 s (median about 174 s, against about 210 s before); still being measured.
+
 ## [0.8.223] - 2026-12-05
 
 ### Changed
