@@ -956,9 +956,45 @@ pub(crate) fn try_artifact_use_reclaimer_past_exited_producers(
     primary_root: &Path,
     checkout_root: &Path,
 ) -> io::Result<(ArtifactUseReclaimTry, usize)> {
+    let (attempt, passed, _) = reclaim_past_exited_producers(primary_root, checkout_root, None)?;
+    Ok((attempt, passed))
+}
+
+/// Like [`try_artifact_use_reclaimer_past_exited_producers`], and also past a
+/// `pre_dispatch` marker with no process identity whose file has not changed
+/// for `quiet_for`.
+///
+/// What proves it safe is the exclusive lock (no live producer holds the
+/// shared one) together with the caller's own process-use and open-file check
+/// under its claim; the marker itself proves nothing. A `pre_dispatch` marker
+/// can outlive a child that ran: (a) the broker is SIGKILLed between the
+/// spawn and persisting `running`, leaving an orphan child (the process-use
+/// check covers it; the quiet window only makes a live orphan unlikely), and
+/// (b) `ProcessStartIdentity::capture` fails, so the file stays `pre_dispatch`
+/// after a real dispatch and `finish_verified_quiescence` then refuses to
+/// remove it. (b) is a known source of leaked markers. The mtime is a
+/// heuristic: a forward clock jump, or a restore that keeps mtimes, can pass a
+/// marker early, and only the process-use check backs that up. A younger
+/// marker still blocks. Markers are never removed here. Returns the attempt,
+/// the markers passed as exited producers and the `pre_dispatch` markers
+/// passed.
+pub(crate) fn try_artifact_use_reclaimer_past_leaked_producers(
+    primary_root: &Path,
+    checkout_root: &Path,
+    quiet_for: Duration,
+) -> io::Result<(ArtifactUseReclaimTry, usize, usize)> {
+    reclaim_past_exited_producers(primary_root, checkout_root, Some(quiet_for))
+}
+
+fn reclaim_past_exited_producers(
+    primary_root: &Path,
+    checkout_root: &Path,
+    quiet_pre_dispatch_for: Option<Duration>,
+) -> io::Result<(ArtifactUseReclaimTry, usize, usize)> {
     if !cfg!(unix) {
         return Ok((
             ArtifactUseReclaimTry::Blocked(ArtifactUseReclaimBlock::ProtocolUnavailable),
+            0,
             0,
         ));
     }
@@ -967,6 +1003,7 @@ pub(crate) fn try_artifact_use_reclaimer_past_exited_producers(
         return Ok((
             ArtifactUseReclaimTry::Blocked(ArtifactUseReclaimBlock::Contended),
             0,
+            0,
         ));
     }
     let file = super::open_lock_file_nofollow(&locations.lock_path)?;
@@ -974,22 +1011,32 @@ pub(crate) fn try_artifact_use_reclaimer_past_exited_producers(
         return Ok((
             ArtifactUseReclaimTry::Blocked(ArtifactUseReclaimBlock::Contended),
             0,
+            0,
         ));
     };
     locations.require_unchanged()?;
     super::verify_named_lock_file(&locations.lock_path, &lock.file)?;
     let (markers, legacy_device_renumbered) = read_marker_inventory(&locations)?;
     locations.require_unchanged()?;
-    let total = markers.len();
-    let live: Vec<ArtifactUseMarker> = markers
-        .into_iter()
-        .filter(|marker| !producer_proved_exited(marker))
-        .collect();
-    let passed = total - live.len();
+    let mut passed_exited = 0_usize;
+    let mut passed_pre_dispatch = 0_usize;
+    let mut live: Vec<ArtifactUseMarker> = Vec::new();
+    for marker in markers {
+        if producer_proved_exited(&marker) {
+            passed_exited += 1;
+        } else if quiet_pre_dispatch_for
+            .is_some_and(|quiet| leaked_pre_dispatch_marker(&locations, &marker, quiet))
+        {
+            passed_pre_dispatch += 1;
+        } else {
+            live.push(marker);
+        }
+    }
     if live.is_empty() {
         Ok((
             ArtifactUseReclaimTry::Acquired(ArtifactUseReclaimer { _lock: lock }),
-            passed,
+            passed_exited,
+            passed_pre_dispatch,
         ))
     } else {
         Ok((
@@ -997,9 +1044,56 @@ pub(crate) fn try_artifact_use_reclaimer_past_exited_producers(
                 markers: live,
                 legacy_device_renumbered,
             }),
-            passed,
+            passed_exited,
+            passed_pre_dispatch,
         ))
     }
+}
+
+/// Whether `marker` is a `pre_dispatch` marker with no process identity whose
+/// file has not been modified for `quiet`. An unreadable or future mtime is
+/// not old: the marker blocks.
+fn leaked_pre_dispatch_marker(
+    locations: &ArtifactUseLocations,
+    marker: &ArtifactUseMarker,
+    quiet: Duration,
+) -> bool {
+    if marker.phase != ArtifactUsePhase::PreDispatch || marker.process.is_some() {
+        return false;
+    }
+    let path = locations.marker_dir.join(format!("{}.json", marker.nonce));
+    fs::symlink_metadata(&path)
+        .ok()
+        .filter(|metadata| metadata.file_type().is_file())
+        .and_then(|metadata| metadata.modified().ok())
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age >= quiet)
+}
+
+/// Write a `pre_dispatch` marker for `checkout` with no process identity,
+/// its file last modified `age` ago (tests only: a leaked or a young marker).
+#[cfg(test)]
+pub(crate) fn write_pre_dispatch_marker_for_test(
+    primary_root: &Path,
+    checkout_root: &Path,
+    nonce: &str,
+    age: Duration,
+) -> io::Result<PathBuf> {
+    let path = write_running_marker_for_test(primary_root, checkout_root, nonce, None)?;
+    let mut marker: ArtifactUseMarker =
+        serde_json::from_slice(&fs::read(&path)?).map_err(io::Error::other)?;
+    marker.phase = ArtifactUsePhase::PreDispatch;
+    fs::write(
+        &path,
+        serde_json::to_vec(&marker).map_err(io::Error::other)?,
+    )?;
+    let file = fs::OpenOptions::new().write(true).open(&path)?;
+    file.set_modified(
+        std::time::SystemTime::now()
+            .checked_sub(age)
+            .unwrap_or(std::time::UNIX_EPOCH),
+    )?;
+    Ok(path)
 }
 
 /// Write a `running` marker for `checkout` with `process` as its producer
