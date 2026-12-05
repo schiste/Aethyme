@@ -30,8 +30,8 @@
 //!   A holder that is still alive does not block, only a process using the
 //!   checkout does. Such a checkout may be dirty: staged, unstaged and
 //!   untracked files, an operation in progress, commits only the checkout
-//!   holds. Parking it is behind [`PARK_DIRTY_ENABLED_KEY`] (default off:
-//!   report-only, `checkout_park_would_park_dirty`).
+//!   holds. Parking it is behind [`PARK_DIRTY_ENABLED_KEY`] (default on; off
+//!   is report-only, `checkout_park_would_park_dirty`).
 //!
 //! Hard stops, never overridden: a process with its working directory or an
 //! open file in the checkout (by an observation no older than
@@ -108,9 +108,10 @@ const PARK_MOVE_BUDGET: Duration = Duration::from_secs(30);
 pub(crate) const PARK_IDLE_AFTER_MS: i64 = super::retire_deadline::FORCE_AFTER_MS;
 /// Whether a checkout holding unsaved work (a snapshot with more than its
 /// HEAD, or a HEAD off the session branch) is parked, when
-/// [`PARK_DIRTY_ENABLED_KEY`] says nothing. Enforcement is switched on by
-/// changing this one value.
-pub(crate) const PARK_DIRTY_ENABLED_DEFAULT: bool = false;
+/// [`PARK_DIRTY_ENABLED_KEY`] says nothing. On since the report-only counter
+/// never fired on the busiest repository; `false` in the meta key returns to
+/// report-only.
+pub(crate) const PARK_DIRTY_ENABLED_DEFAULT: bool = true;
 /// Meta key overriding [`PARK_DIRTY_ENABLED_DEFAULT`] (`true` or `false`).
 pub(crate) const PARK_DIRTY_ENABLED_KEY: &str = "checkout_park.dirty_enabled";
 /// The fingerprint of the note left for a parked session.
@@ -3015,6 +3016,13 @@ mod tests {
             .unwrap();
     }
 
+    fn disable_dirty_parking(broker: &mut crate::Broker) {
+        broker
+            .store()
+            .meta_set(PARK_DIRTY_ENABLED_KEY, "false")
+            .unwrap();
+    }
+
     fn enable_dirty_parking(broker: &mut crate::Broker) {
         broker
             .store()
@@ -3170,8 +3178,25 @@ mod tests {
         crate::session_holder::set_process_use_snapshot_for_tests(None);
     }
 
-    /// Without enforcement (the default) a dirty checkout stays, is counted,
-    /// and a clean one parks all the same; turning enforcement on parks it.
+    /// Dirty parking is on by default: an idle quiet dirty checkout parks
+    /// with its snapshot held and restores with its files.
+    #[test]
+    fn dirty_parking_is_on_by_default() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (dirty, dirty_tree) = dirty_session(&mut broker, "default on", "untracked");
+        make_idle(&mut broker, &dirty, &dirty_tree);
+        assert!(broker.park_dirty_enabled());
+        let report = pass(&mut broker);
+        assert_eq!(report.parked_dirty, 1, "{report:#?}");
+        assert_eq!(report.would_park_dirty, 0, "{report:#?}");
+        assert!(!dirty_tree.exists());
+        let record = broker.parked_checkout(dirty.id).expect("parked");
+        assert!(record.snapshot.is_some(), "the snapshot is held");
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// With the switch set to false a dirty checkout stays, is counted, and a
+    /// clean one parks all the same; turning enforcement on parks it.
     #[test]
     fn report_only_keeps_the_dirty_checkout_and_counts_it() {
         let (_owner, _storage, mut broker) = fixture();
@@ -3179,6 +3204,7 @@ mod tests {
         let (clean, clean_tree) = pushed(&mut broker, "report only, clean");
         make_idle(&mut broker, &dirty, &dirty_tree);
         make_stale(&mut broker, &clean);
+        disable_dirty_parking(&mut broker);
         assert!(!broker.park_dirty_enabled());
 
         let recorder = crate::phase_telemetry::Recorder::default();
@@ -3212,6 +3238,7 @@ mod tests {
         let (_owner, _storage, mut broker) = fixture();
         let (dirty, dirty_tree) = dirty_session(&mut broker, "switch", "untracked");
         make_idle(&mut broker, &dirty, &dirty_tree);
+        disable_dirty_parking(&mut broker);
         assert!(!broker.park_dirty_enabled());
         let first = pass(&mut broker);
         assert_eq!(first.would_park_dirty, 1, "{first:#?}");
