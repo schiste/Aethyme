@@ -225,7 +225,14 @@ pub(crate) enum ParkRefusal {
     NotExamined,
     LifecycleBusy,
     Changed,
+    /// A lock on the checkout is held right now (a live producer, or
+    /// the protocol or the lock could not be read): transient.
     CheckoutBusy,
+    /// The checkout's artifact-use lock is free but producer markers remain
+    /// that are not proved gone: lasting, backed off like the other lasting
+    /// refusals (the refused map), which clears when the session's activity
+    /// moves.
+    CheckoutUnknownProducer,
     TrashRefused,
     WorktreeState,
 }
@@ -261,6 +268,7 @@ impl ParkRefusal {
             Self::LifecycleBusy => "lifecycle_busy",
             Self::Changed => "changed",
             Self::CheckoutBusy => "checkout_busy",
+            Self::CheckoutUnknownProducer => "checkout_unknown_producer",
             Self::TrashRefused => "trash_refused",
             Self::WorktreeState => "worktree_state",
         }
@@ -296,6 +304,7 @@ impl ParkRefusal {
             Self::LifecycleBusy => "checkout_park_refused_lifecycle_busy",
             Self::Changed => "checkout_park_refused_changed",
             Self::CheckoutBusy => "checkout_park_refused_checkout_busy",
+            Self::CheckoutUnknownProducer => "checkout_park_refused_checkout_unknown_producer",
             Self::TrashRefused => "checkout_park_refused_trash_refused",
             Self::WorktreeState => "checkout_park_refused_worktree_state",
         }
@@ -308,6 +317,7 @@ impl ParkRefusal {
             Self::ProcessUsingCheckout => "checkout_park_hard_stop_process_using_checkout",
             Self::ProcessUseUnknown => "checkout_park_hard_stop_process_use_unknown",
             Self::CheckoutBusy => "checkout_park_hard_stop_checkout_busy",
+            Self::CheckoutUnknownProducer => "checkout_park_hard_stop_checkout_unknown_producer",
             Self::SnapshotNestedRepository => "checkout_park_hard_stop_nested_repository",
             Self::SnapshotIndexFlags => "checkout_park_hard_stop_index_flags",
             Self::SnapshotSubmoduleUnsaved => "checkout_park_hard_stop_submodule_unsaved",
@@ -335,6 +345,7 @@ impl ParkRefusal {
                 | Self::SnapshotSubmoduleUnsaved
                 | Self::SnapshotTooLarge
                 | Self::SnapshotDeadline
+                | Self::CheckoutUnknownProducer
         )
     }
 
@@ -1321,6 +1332,14 @@ impl Broker {
             neutered(ParkCheck::IdleActivity)
                 || super::strip_idle::recent_file_activity(&worktree, since, deadline).is_none()
         };
+        // Before the snapshot, which costs seconds: a checkout that is busy or
+        // holds unproven producer markers is refused now and the lock let go
+        // at once. The check under the claim stays.
+        drop(Self::park_checkout_use_gate(
+            self.main_root(),
+            &worktree,
+            false,
+        )?);
         Ok(ParkPlan {
             head,
             worktree,
@@ -1328,6 +1347,52 @@ impl Broker {
             snapshot: None,
             dirty: false,
         })
+    }
+
+    /// Try the checkout's artifact-use lock exclusively, past the markers of
+    /// producers proved gone and past a leaked `pre_dispatch` marker quiet for
+    /// the whole park idle window ([`PARK_IDLE_AFTER_MS`]); markers are never
+    /// removed. A lock held right now is [`ParkRefusal::CheckoutBusy`]; markers
+    /// not proved gone are [`ParkRefusal::CheckoutUnknownProducer`]. A failure
+    /// to read the lock or its markers stays transient `CheckoutBusy` but is
+    /// counted apart (`checkout_park_checkout_busy_error`). `under_claim`
+    /// picks the span and is the only call that counts the passed markers, so
+    /// one leaked marker counts once per park.
+    fn park_checkout_use_gate(
+        primary_root: &Path,
+        worktree: &Path,
+        under_claim: bool,
+    ) -> Result<crate::file_lock::artifact_use::ArtifactUseReclaimer, ParkRefusal> {
+        use crate::file_lock::artifact_use::{ArtifactUseReclaimBlock, ArtifactUseReclaimTry};
+        let _span = crate::phase_telemetry::span(if under_claim {
+            "checkout_park_artifact_use_claim"
+        } else {
+            "checkout_park_artifact_use_precheck"
+        });
+        let quiet = Duration::from_millis(u64::try_from(PARK_IDLE_AFTER_MS).unwrap_or(0));
+        let (attempt, _exited, pre_dispatch) =
+            crate::file_lock::artifact_use::try_artifact_use_reclaimer_past_leaked_producers(
+                primary_root,
+                worktree,
+                quiet,
+            )
+            .map_err(|_| {
+                crate::phase_telemetry::add("checkout_park_checkout_busy_error", Duration::ZERO);
+                ParkRefusal::CheckoutBusy
+            })?;
+        for _ in 0..(if under_claim { pre_dispatch } else { 0 }) {
+            crate::phase_telemetry::add(
+                "checkout_park_artifact_use_pre_dispatch_passed",
+                Duration::ZERO,
+            );
+        }
+        match attempt {
+            ArtifactUseReclaimTry::Acquired(lock) => Ok(lock),
+            ArtifactUseReclaimTry::Blocked(ArtifactUseReclaimBlock::UnknownProducer { .. }) => {
+                Err(ParkRefusal::CheckoutUnknownProducer)
+            }
+            ArtifactUseReclaimTry::Blocked(_) => Err(ParkRefusal::CheckoutBusy),
+        }
     }
 
     /// Under the lifecycle claim: re-check what may have changed since the
@@ -1357,17 +1422,7 @@ impl Broker {
         }
         // `submit prepare` holds this lock shared while it writes; busy means
         // a preparation (or a guarded command) is running in the checkout.
-        let _checkout_lock =
-            match crate::file_lock::artifact_use::try_artifact_use_reclaimer_past_exited_producers(
-                self.main_root(),
-                worktree,
-            ) {
-                Ok((crate::file_lock::artifact_use::ArtifactUseReclaimTry::Acquired(lock), _)) => {
-                    lock
-                }
-                Ok((crate::file_lock::artifact_use::ArtifactUseReclaimTry::Blocked(_), _))
-                | Err(_) => return Err(ParkRefusal::CheckoutBusy),
-            };
+        let _checkout_lock = Self::park_checkout_use_gate(self.main_root(), worktree, true)?;
         if !neutered(ParkCheck::ProcessUse)
             && run
                 .process_use_age()
@@ -2601,6 +2656,174 @@ mod tests {
             Some(&1)
         );
         assert!(broker.parked_checkout(live.id).is_none());
+    }
+
+    fn idle_pushed(broker: &mut crate::Broker, label: &str) -> (crate::Session, PathBuf) {
+        let (session, tree) = pushed(broker, label);
+        make_idle(broker, &session, &tree);
+        (session, tree)
+    }
+
+    fn counters_of(recorder: &crate::phase_telemetry::Recorder) -> BTreeMap<String, u64> {
+        recorder.totals().1
+    }
+
+    /// A leaked `pre_dispatch` marker (no process) quiet for the park idle
+    /// window does not keep the checkout from parking; it is counted and the
+    /// marker is left in place.
+    #[test]
+    fn an_old_pre_dispatch_marker_no_longer_blocks_a_park() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (session, tree) = idle_pushed(&mut broker, "leaked pre-dispatch");
+        let marker = crate::file_lock::artifact_use::write_pre_dispatch_marker_for_test(
+            broker.main_root(),
+            &tree,
+            "leaked",
+            Duration::from_millis(u64::try_from(PARK_IDLE_AFTER_MS).unwrap())
+                + Duration::from_secs(3600),
+        )
+        .unwrap();
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let installed = crate::phase_telemetry::install(recorder.clone());
+        let report = pass(&mut broker);
+        drop(installed);
+        assert_eq!(report.parked, 1, "{report:#?}");
+        assert!(broker.parked_checkout(session.id).is_some());
+        assert!(marker.is_file(), "the marker is never removed");
+        assert!(
+            counters_of(&recorder).get("checkout_park_artifact_use_pre_dispatch_passed")
+                == Some(&1),
+            "one leaked marker counts once per park"
+        );
+    }
+
+    /// A young `pre_dispatch` marker (its writer may be about to dispatch)
+    /// still blocks, as an unknown producer, which is lasting.
+    #[test]
+    fn a_young_pre_dispatch_marker_still_blocks_a_park() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (session, tree) = idle_pushed(&mut broker, "young pre-dispatch");
+        crate::file_lock::artifact_use::write_pre_dispatch_marker_for_test(
+            broker.main_root(),
+            &tree,
+            "young",
+            Duration::from_secs(3600),
+        )
+        .unwrap();
+        let report = pass(&mut broker);
+        assert_eq!(report.parked, 0, "{report:#?}");
+        assert_eq!(report.refused.get("checkout_unknown_producer"), Some(&1));
+        assert!(broker.parked_checkout(session.id).is_none());
+        assert!(tree.exists());
+    }
+
+    /// A live producer holds the shared lock: the park is refused `checkout_busy`,
+    /// which is transient (judged again at once, and parks when it is gone).
+    #[test]
+    fn a_held_artifact_use_lock_refuses_busy_and_stays_transient() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (session, tree) = idle_pushed(&mut broker, "live producer");
+        // Even a leaked old marker does not matter while the lock is held.
+        crate::file_lock::artifact_use::write_pre_dispatch_marker_for_test(
+            broker.main_root(),
+            &tree,
+            "leaked",
+            Duration::from_secs(10 * 86_400),
+        )
+        .unwrap();
+        let crate::file_lock::artifact_use::ArtifactUseScopeAdmission::Admitted(running) =
+            crate::file_lock::artifact_use::begin_artifact_use_scope(broker.main_root(), &tree)
+                .unwrap()
+        else {
+            panic!("artifact-use scope admitted");
+        };
+        let report = pass(&mut broker);
+        assert_eq!(report.parked, 0, "{report:#?}");
+        assert_eq!(report.refused.get("checkout_busy"), Some(&1));
+        assert!(!ParkRefusal::CheckoutBusy.lasting());
+        drop(running);
+        let again = pass(&mut broker);
+        assert_eq!(again.skipped_backoff, 0, "{again:#?}");
+        assert_eq!(again.parked, 1, "{again:#?}");
+        assert!(broker.parked_checkout(session.id).is_some());
+    }
+
+    /// A marker inventory that cannot be read (here an empty marker file) still
+    /// refuses as transient `checkout_busy`, and is counted apart.
+    #[test]
+    fn an_unreadable_marker_inventory_refuses_busy_and_is_counted_apart() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (session, tree) = idle_pushed(&mut broker, "unreadable inventory");
+        let marker = crate::file_lock::artifact_use::write_pre_dispatch_marker_for_test(
+            broker.main_root(),
+            &tree,
+            "broken",
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        std::fs::write(&marker, b"").unwrap();
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let installed = crate::phase_telemetry::install(recorder.clone());
+        let report = pass(&mut broker);
+        drop(installed);
+        assert_eq!(report.refused.get("checkout_busy"), Some(&1), "{report:#?}");
+        assert_eq!(
+            counters_of(&recorder).get("checkout_park_checkout_busy_error"),
+            Some(&1)
+        );
+        assert!(broker.parked_checkout(session.id).is_none());
+    }
+
+    /// A checkout refused for its producers is refused before the snapshot is
+    /// taken, so no snapshot time is spent on it.
+    #[test]
+    fn a_busy_checkout_is_refused_without_spending_a_snapshot() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (_session, tree) = idle_pushed(&mut broker, "refused before snapshot");
+        crate::file_lock::artifact_use::write_pre_dispatch_marker_for_test(
+            broker.main_root(),
+            &tree,
+            "young",
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let installed = crate::phase_telemetry::install(recorder.clone());
+        let report = pass(&mut broker);
+        drop(installed);
+        assert_eq!(report.refused.get("checkout_unknown_producer"), Some(&1));
+        let counters = counters_of(&recorder);
+        assert_eq!(counters.get("checkout_park_snapshot"), None, "{counters:?}");
+        assert_eq!(
+            counters.get("checkout_park_artifact_use_precheck"),
+            Some(&1),
+            "{counters:?}"
+        );
+    }
+
+    /// An unknown-producer refusal is backed off on the next pass, and it
+    /// does not end the pass: the sessions behind it are still examined.
+    #[test]
+    fn an_unknown_producer_refusal_is_backed_off_and_does_not_stall_the_pass() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (blocked, blocked_tree) = idle_pushed(&mut broker, "oldest, leaked marker");
+        set_idle_since(&mut broker, &blocked, 9);
+        crate::file_lock::artifact_use::write_pre_dispatch_marker_for_test(
+            broker.main_root(),
+            &blocked_tree,
+            "young",
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        let (clean, _) = idle_pushed(&mut broker, "newer, clean");
+        let first = pass(&mut broker);
+        assert_eq!(first.refused.get("checkout_unknown_producer"), Some(&1));
+        assert_eq!(first.parked, 1, "{first:#?}");
+        assert!(broker.parked_checkout(clean.id).is_some());
+        assert!(!first.more_remaining, "{first:#?}");
+        let second = pass(&mut broker);
+        assert_eq!(second.skipped_backoff, 1, "{second:#?}");
+        assert_eq!(second.examined, 0, "{second:#?}");
     }
 
     /// Each refusal is counted under its own name, and the pass parks
