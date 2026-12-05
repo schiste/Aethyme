@@ -5034,6 +5034,30 @@ impl Broker {
         worktree: &Path,
         force: bool,
     ) -> Result<(), BrokerOpError> {
+        self.remove_checkout_through_trash_classified(session, worktree, force)
+            .map_err(|failure| failure.error)
+    }
+
+    /// [`Self::remove_checkout_through_trash`], saying whether a failure may
+    /// be answered by Git's removal. A refusal of the preparation (an
+    /// operation in progress, a process in the checkout, reflog commits that
+    /// could not be pinned) and of a JJ checkout's unsaved content may not:
+    /// the registration the removal drops is what holds that state. Only the
+    /// move itself failing (or being unavailable) may.
+    pub(super) fn remove_checkout_through_trash_classified(
+        &self,
+        session: &Session,
+        worktree: &Path,
+        force: bool,
+    ) -> Result<(), TrashRemoveFailure> {
+        let fallback = |error: BrokerOpError| TrashRemoveFailure {
+            error,
+            git_fallback: true,
+        };
+        let preserved = |error: BrokerOpError| TrashRemoveFailure {
+            error,
+            git_fallback: false,
+        };
         // The retirement lane keeps what the move refuses, and `finish`
         // falls back to Git's removal itself (counted once there): neither
         // gets a fallback here.
@@ -5064,30 +5088,35 @@ impl Broker {
                     std::time::Duration::ZERO,
                 );
                 if jj_workspace {
-                    return Err(refuse(
+                    return Err(preserved(refuse(
                         "the JJ checkout has uncommitted content; preserved the workspace and its metadata".into(),
-                    ));
+                    )));
                 }
                 if no_fallback {
-                    return Err(refuse("the checkout changed since it was judged".into()));
+                    return Err(fallback(refuse(
+                        "the checkout changed since it was judged".into(),
+                    )));
                 }
-                self.remove_registered_checkout(session, worktree, false)?;
+                self.remove_registered_checkout(session, worktree, false)
+                    .map_err(fallback)?;
                 return Ok(());
             }
         }
         let Some(pool) = self.trash_pool_for(session, worktree) else {
             crate::phase_telemetry::add("checkout_trash_outside_pool", std::time::Duration::ZERO);
             if no_fallback {
-                return Err(refuse(
+                return Err(fallback(refuse(
                     "the checkout is not inside a broker-owned pool".into(),
-                ));
+                )));
             }
-            self.remove_registered_checkout(session, worktree, force)?;
+            self.remove_registered_checkout(session, worktree, force)
+                .map_err(fallback)?;
             return Ok(());
         };
         // An operation in progress, a process in the checkout, or reflog
         // commits that cannot be pinned keep it: never a Git fallback.
-        self.prepare_checkout_for_trash(session, worktree)?;
+        self.prepare_checkout_for_trash(session, worktree)
+            .map_err(preserved)?;
         let moved = self
             .main_git_common_dir()
             .map_err(|error| error.to_string())
@@ -5108,12 +5137,14 @@ impl Broker {
                 if jj_workspace {
                     crate::vcs::VcsBackend::JjColocated
                         .forget_session_workspace_by_branch(self.main_root(), &session.branch)
-                        .map_err(|reason| BrokerOpError::DirtyWorktree {
-                            id: session.id,
-                            reason: format!(
-                                "checkout moved to {} but JJ workspace metadata could not be forgotten before trash removal: {reason}",
-                                trashed.trash_dir.join(&trashed.entry).display()
-                            ),
+                        .map_err(|reason| {
+                            preserved(BrokerOpError::DirtyWorktree {
+                                id: session.id,
+                                reason: format!(
+                                    "checkout moved to {} but JJ workspace metadata could not be forgotten before trash removal: {reason}",
+                                    trashed.trash_dir.join(&trashed.entry).display()
+                                ),
+                            })
                         })?;
                 }
                 self.note_checkout_trashed(&trashed);
@@ -5125,13 +5156,14 @@ impl Broker {
             Err(reason) => {
                 crate::phase_telemetry::add("checkout_trash_refused", std::time::Duration::ZERO);
                 if no_fallback {
-                    return Err(refuse(reason));
+                    return Err(fallback(refuse(reason)));
                 }
                 crate::phase_telemetry::add(
                     "checkout_trash_fell_back_to_git",
                     std::time::Duration::ZERO,
                 );
-                self.remove_registered_checkout(session, worktree, force)?;
+                self.remove_registered_checkout(session, worktree, force)
+                    .map_err(fallback)?;
                 Ok(())
             }
         }
@@ -5361,15 +5393,27 @@ impl Broker {
         self.refuse_live_checkout(session_id, &worktree_path)?;
         let artifact_use_reclaimer = if worktree_path_is_real_directory(&worktree_path, session_id)?
         {
-            match crate::file_lock::artifact_use::try_artifact_use_reclaimer(
+            match crate::file_lock::artifact_use::try_artifact_use_reclaimer_past_exited_producers(
                 self.main_root(),
                 &worktree_path,
             ) {
-                Ok(crate::file_lock::artifact_use::ArtifactUseReclaimTry::Acquired(reclaimer)) => {
+                Ok((
+                    crate::file_lock::artifact_use::ArtifactUseReclaimTry::Acquired(reclaimer),
+                    passed,
+                )) => {
+                    if passed > 0 {
+                        crate::phase_telemetry::add(
+                            "cleanup_artifact_markers_passed",
+                            std::time::Duration::ZERO,
+                        );
+                    }
                     Some(reclaimer)
                 }
-                Ok(crate::file_lock::artifact_use::ArtifactUseReclaimTry::Blocked(
-                    crate::file_lock::artifact_use::ArtifactUseReclaimBlock::ProtocolUnavailable,
+                Ok((
+                    crate::file_lock::artifact_use::ArtifactUseReclaimTry::Blocked(
+                        crate::file_lock::artifact_use::ArtifactUseReclaimBlock::ProtocolUnavailable,
+                    ),
+                    _,
                 )) => {
                     #[cfg(not(unix))]
                     {
@@ -5397,27 +5441,39 @@ impl Broker {
                     }
                 }
                 // A live producer holds the checkout's lock: a hard stop.
-                Ok(crate::file_lock::artifact_use::ArtifactUseReclaimTry::Blocked(
-                    crate::file_lock::artifact_use::ArtifactUseReclaimBlock::Contended,
+                Ok((
+                    crate::file_lock::artifact_use::ArtifactUseReclaimTry::Blocked(
+                        crate::file_lock::artifact_use::ArtifactUseReclaimBlock::Contended,
+                    ),
+                    _,
                 )) => {
                     return Err(BrokerOpError::CleanupArtifactUseRetained {
                         id: session_id,
                         reason: "an artifact producer is active; preserved the worktree".to_owned(),
                     });
                 }
-                // Markers of a producer that is gone protect nothing the
+                // Markers of a producer proved gone protect nothing the
                 // snapshot does not hold (managed artifacts are regenerable),
-                // and the retirement decision passes them the same way.
-                Ok(crate::file_lock::artifact_use::ArtifactUseReclaimTry::Blocked(
-                    crate::file_lock::artifact_use::ArtifactUseReclaimBlock::UnknownProducer {
-                        ..
-                    },
+                // and the retirement decision passes them the same way. A
+                // marker whose producer is not proved gone (no recorded
+                // process identity, a live process group, legacy state) is
+                // a refusal: the checkout is kept.
+                Ok((
+                    crate::file_lock::artifact_use::ArtifactUseReclaimTry::Blocked(
+                        crate::file_lock::artifact_use::ArtifactUseReclaimBlock::UnknownProducer {
+                            ..
+                        },
+                    ),
+                    _,
                 )) => {
                     crate::phase_telemetry::add(
-                        "cleanup_artifact_markers_passed",
+                        "cleanup_artifact_use_unproven",
                         std::time::Duration::ZERO,
                     );
-                    None
+                    return Err(BrokerOpError::CleanupArtifactUseRetained {
+                        id: session_id,
+                        reason: "an artifact marker's producer is not proved gone (no recorded process identity, a live process group, or legacy state); preserved the worktree".to_owned(),
+                    });
                 }
                 Err(source) => {
                     return Err(BrokerOpError::CleanupArtifactUseRetained {
@@ -5735,20 +5791,35 @@ impl Broker {
                     // under this claim: one rename into the trash instead of
                     // `git worktree remove` deleting it here (a median 48 s
                     // with every start and finish waiting on this claim).
-                    // Whatever the move refuses falls back to Git's removal,
-                    // exactly as before.
+                    // A move that fails falls back to Git's removal, exactly
+                    // as before. A refused preparation (an operation in
+                    // progress, reflog commits that could not be pinned) does
+                    // not: the checkout is kept and the refusal reported,
+                    // since the registration Git's removal drops is what
+                    // holds that state.
                     let moved = {
                         let _span = crate::phase_telemetry::span("finish_retire_move");
-                        self.remove_checkout_through_trash(session, &worktree_path, force)
+                        self.remove_checkout_through_trash_classified(
+                            session,
+                            &worktree_path,
+                            force,
+                        )
                     };
-                    if let Err(error) = moved {
+                    if let Err(failure) = moved {
+                        if !failure.git_fallback {
+                            crate::phase_telemetry::add(
+                                "finish_retire_preparation_refused",
+                                std::time::Duration::ZERO,
+                            );
+                            return Err(failure.error);
+                        }
                         crate::phase_telemetry::add(
                             "finish_retire_git_fallback",
                             std::time::Duration::ZERO,
                         );
                         crate::warn_unrecorded::<(), _>(
                             "move a finished checkout into the trash",
-                            Err(error),
+                            Err(failure.error),
                         );
                         self.remove_registered_checkout(session, &worktree_path, force)?;
                     }
@@ -6005,6 +6076,13 @@ fn tombstone_at_checkout_path(path: &Path) -> bool {
         );
     }
     tombstone
+}
+
+/// A failed removal through the trash, and whether Git's removal may answer
+/// it (see [`Broker::remove_checkout_through_trash_classified`]).
+pub(super) struct TrashRemoveFailure {
+    pub(super) error: BrokerOpError,
+    pub(super) git_fallback: bool,
 }
 
 fn worktree_path_is_real_directory(path: &Path, session_id: i64) -> Result<bool, BrokerOpError> {
@@ -6808,12 +6886,12 @@ mod registered_removal_failure_tests {
     }
 
     /// A live producer (it holds the checkout's lock) is a hard stop for
-    /// cleanup, forced or not; the marker a producer that died mid-run left
-    /// behind is not: the snapshot-era removal rules pass it, and the
-    /// checkout goes.
+    /// cleanup, forced or not; so is a marker whose producer is not proved
+    /// gone. The marker a producer proved gone left behind is not: the
+    /// snapshot-era removal rules pass it, and the checkout goes.
     #[cfg(unix)]
     #[test]
-    fn a_live_artifact_producer_stops_cleanup_and_the_marker_of_a_dead_one_does_not() {
+    fn a_live_artifact_producer_stops_cleanup_and_only_a_proved_gone_producers_marker_does_not() {
         let tmp = tempfile::tempdir().unwrap();
         let root = repository_with_ignored_cleanup_fixture(tmp.path());
         let storage = crate::test_storage::TestStorage::new();
@@ -6845,8 +6923,75 @@ mod registered_removal_failure_tests {
             assert!(worktree.is_dir(), "force={force} removed the checkout");
         }
 
-        // The producer died: its lock is gone and its marker stays.
+        // The producer died: its lock is gone and its marker stays. A
+        // marker whose producer is not proved gone (here, none recorded)
+        // refuses cleanup, forced or not.
         drop(producing);
+        let marker_dir = {
+            let leaked = crate::file_lock::artifact_use::write_running_marker_for_test(
+                broker.main_root(),
+                &worktree,
+                "no-identity",
+                None,
+            )
+            .unwrap();
+            leaked.parent().unwrap().to_path_buf()
+        };
+        let unproven_recorder = crate::phase_telemetry::Recorder::default();
+        for force in [false, true] {
+            let _installed = crate::phase_telemetry::install(unproven_recorder.clone());
+            let error = broker.cleanup(session.id, force).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    crate::BrokerOpError::CleanupArtifactUseRetained { id, .. } if id == session.id
+                ),
+                "force={force}: {error:?}"
+            );
+            assert!(
+                error.to_string().contains("not proved gone"),
+                "force={force}: {error}"
+            );
+            assert!(worktree.is_dir(), "force={force} removed the checkout");
+        }
+        assert_eq!(
+            unproven_recorder
+                .totals()
+                .1
+                .get("cleanup_artifact_use_unproven")
+                .copied(),
+            Some(2)
+        );
+        // Every marker left is that of a producer proved gone.
+        for entry in std::fs::read_dir(&marker_dir).unwrap() {
+            std::fs::remove_file(entry.unwrap().path()).unwrap();
+        }
+        {
+            use std::os::unix::process::CommandExt;
+            let mut child = std::process::Command::new("sleep")
+                .arg("30")
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let pid = i32::try_from(child.id()).unwrap();
+            let identity =
+                crate::file_lock::artifact_use::ProcessStartIdentity::capture(pid, pid).unwrap();
+            child.kill().unwrap();
+            child.wait().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !crate::gates::gate_process_group_absent(pid)
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            crate::file_lock::artifact_use::write_running_marker_for_test(
+                broker.main_root(),
+                &worktree,
+                "exited-producer",
+                Some(identity),
+            )
+            .unwrap();
+        }
         let recorder = crate::phase_telemetry::Recorder::default();
         {
             let _installed = crate::phase_telemetry::install(recorder.clone());
