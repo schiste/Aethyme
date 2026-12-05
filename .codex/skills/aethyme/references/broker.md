@@ -411,6 +411,10 @@ blocked.
    exact source head and use the PR checks for its current verdict; avoid
    status-only body edits that retrigger required checks. After a necessary
    body edit, verify the newly triggered checks before merging.
+   For an exact GitHub merge candidate, read the current target branch tip
+   with `baseRef { target { oid } }` in GraphQL or the GitHub branch ref API.
+   The pull request's `baseRefOid` can retain an earlier commit after the
+   branch advances. Bind the simulation and its gate evidence to the live tip.
    Put any justification on a plain-text line starting exactly
    `Contract justification: ` with at least 24 characters after the prefix.
    For a `none` choice, avoid comment-only bodies containing tracked terms
