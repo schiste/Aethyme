@@ -3928,6 +3928,9 @@ fn filesystem_keeps_ctime_and_inode(path: &Path) -> bool {
                 0x2FC1_2FC1, // zfs
                 0x0102_1994, // tmpfs
             ];
+            // `f_type` is i64 on glibc x86_64 but a narrower or unsigned type on
+            // other Linux targets, so the cast stays.
+            #[allow(clippy::unnecessary_cast)]
             let kind = stat.f_type as i64;
             KNOWN.contains(&kind)
         }
