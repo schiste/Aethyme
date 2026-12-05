@@ -36,9 +36,13 @@
 //! Hard stops, never overridden: a process with its working directory or an
 //! open file in the checkout (by an observation no older than
 //! `PROCESS_USE_FRESH_FOR` at the move), a contended artifact-use lock, a
-//! running operation or gate, any snapshot refusal (`nested_repository`,
+//! running gate, any snapshot refusal (`nested_repository`,
 //! `index_flags`, `submodule_unsaved`, `too_large`, `environment_denied`), and
-//! a sandboxed context (nothing is parked at all).
+//! a sandboxed context (nothing is parked at all). An unresolved or unknown
+//! operation record refuses before the idle window and is overridden after it
+//! (counters `checkout_park_operation_unresolved_overridden` and
+//! `checkout_park_operation_unknown_overridden`): the record stays, and a
+//! reused session restores from the snapshot.
 //!
 //! The order is the retirement decision's: the verdict, then the snapshot
 //! outside the claim under its own budget, then under the lifecycle claim
@@ -1113,9 +1117,24 @@ impl Broker {
             return Err(ParkRefusal::WorktreeState);
         }
         if !neutered(ParkCheck::Operation) {
+            // An operation record carries no checkout data that parking
+            // would lose: the session, its branch, its records and the
+            // snapshot ref all stay. Idle for the whole window, an
+            // unresolved or unknown result is overridden (as retirement's
+            // 3-day deadline does); before it, it still refuses. The
+            // process-use, gate, worktree-state and snapshot checks run
+            // regardless.
             match self.session_operations_unresolved_ignoring_dead_receipts(session.id) {
                 Ok(false) => {}
+                Ok(true) if idle_by_age => crate::phase_telemetry::add(
+                    "checkout_park_operation_unresolved_overridden",
+                    Duration::ZERO,
+                ),
                 Ok(true) => return Err(ParkRefusal::OperationRunning),
+                Err(_) if idle_by_age => crate::phase_telemetry::add(
+                    "checkout_park_operation_unknown_overridden",
+                    Duration::ZERO,
+                ),
                 Err(_) => return Err(ParkRefusal::OperationUnknown),
             }
         }
@@ -2125,6 +2144,122 @@ mod tests {
             judge(&broker, recent.id),
             Err(ParkRefusal::OperationRunning)
         );
+    }
+
+    /// An unresolved operation record of the given kind on `session`.
+    fn leave_unresolved_operation(broker: &mut crate::Broker, session_id: i64, kind: &str) {
+        if kind == "outcome_unknown_receipt" {
+            let receipt = broker
+                .store()
+                .begin_guarded_exec_receipt(session_id)
+                .unwrap();
+            broker
+                .store()
+                .connection()
+                .execute(
+                    "UPDATE guarded_exec_receipts SET phase = 'outcome_unknown', \
+                     command_outcome = 'unknown' WHERE receipt_id = ?1",
+                    [receipt],
+                )
+                .unwrap();
+        } else {
+            broker
+                .store()
+                .connection()
+                .execute(
+                    "INSERT INTO coordinated_operations (session_id, provider, repository, \
+                     scope, effect, status, command_json, pid, created_at, updated_at) \
+                     VALUES (?1, 'git', 'fixture', 'scope', 'write', 'running', '[]', 1, 1, 1)",
+                    [session_id],
+                )
+                .unwrap();
+        }
+    }
+
+    const UNRESOLVED_KINDS: [&str; 2] = ["outcome_unknown_receipt", "running_operation"];
+
+    /// Idle for the whole window, a session with an unresolved operation
+    /// record is parked and the override is counted; the record is untouched.
+    #[test]
+    fn an_idle_session_with_an_unresolved_operation_is_parked() {
+        let (_owner, _storage, mut broker) = fixture();
+        for kind in UNRESOLVED_KINDS {
+            let (session, tree) = pushed(&mut broker, kind);
+            leave_unresolved_operation(&mut broker, session.id, kind);
+            make_idle(&mut broker, &session, &tree);
+            let recorder = crate::phase_telemetry::Recorder::default();
+            let installed = crate::phase_telemetry::install(recorder.clone());
+            let report = pass(&mut broker);
+            drop(installed);
+            assert_eq!(
+                report.parked + report.parked_dirty,
+                1,
+                "{kind}: {report:#?}"
+            );
+            assert!(!tree.exists(), "{kind}");
+            let counters = recorder.totals().1;
+            assert_eq!(
+                counters.get("checkout_park_operation_unresolved_overridden"),
+                Some(&1),
+                "{kind}: {counters:?}"
+            );
+            assert_eq!(
+                counters.get("checkout_park_refused_operation_running"),
+                None
+            );
+            let records: i64 = broker
+                .store()
+                .connection()
+                .query_row(
+                    "SELECT (SELECT count(*) FROM guarded_exec_receipts WHERE session_id = ?1) \
+                     + (SELECT count(*) FROM coordinated_operations WHERE session_id = ?1)",
+                    [session.id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(records, 1, "{kind}: the record is kept");
+        }
+    }
+
+    /// Before the idle window the same records still refuse.
+    #[test]
+    fn a_session_not_idle_by_age_with_an_unresolved_operation_still_refuses() {
+        let (_owner, _storage, mut broker) = fixture();
+        for kind in UNRESOLVED_KINDS {
+            let (session, _tree) = pushed(&mut broker, kind);
+            leave_unresolved_operation(&mut broker, session.id, kind);
+            make_stale(&mut broker, &session);
+            assert_eq!(
+                judge(&broker, session.id),
+                Err(ParkRefusal::OperationRunning),
+                "{kind}"
+            );
+        }
+    }
+
+    /// The override covers only the operation record: a process using the
+    /// checkout still stops an idle session's park.
+    #[test]
+    fn an_idle_session_with_an_unresolved_operation_and_a_process_in_it_is_refused() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (session, tree) = pushed(&mut broker, "operation and process");
+        leave_unresolved_operation(&mut broker, session.id, "running_operation");
+        make_idle(&mut broker, &session, &tree);
+        crate::session_holder::set_process_use_snapshot_for_tests(Some(
+            crate::reclaim::OpenFileSnapshot::Complete(vec![crate::reclaim::OpenFileUse {
+                pid: std::process::id(),
+                command: "editor".into(),
+                descriptor: "cwd".into(),
+                file_type: Some("DIR".into()),
+                path: std::fs::canonicalize(&tree).unwrap(),
+            }]),
+        ));
+        let report = pass(&mut broker);
+        assert_eq!(report.parked + report.parked_dirty, 0, "{report:#?}");
+        assert_eq!(report.refused.get("process_using_checkout"), Some(&1));
+        assert_eq!(report.refused.get("operation_running"), None);
+        assert!(tree.exists());
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
     }
 
     /// A live guarded command holds the checkout's artifact-use lock: its
