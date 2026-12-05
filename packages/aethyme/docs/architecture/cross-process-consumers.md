@@ -7070,7 +7070,7 @@ process duration.
 
 `broker status --json` (compact and full) gains optional `session_churn`, omitted until an event is recorded: `schema_version` 1, `today` and `last_7_days`, each `{counts, prepare_count, prepare_ms_total, prepare_ms_max}`, and `days_recorded`. `counts` keys: `session_start_new`, `session_start_reuse_hit`, `session_start_duplicate_candidate`, `session_start_reuse_suggested`, `session_close_no_work_inline_retired`. It is read from the broker meta key `session_churn.days` (JSON map from UTC day number to a day record; seven days kept; written best effort).
 
-Behavior change: an explicit `broker close` of a session whose checkout holds nothing (on its branch, HEAD at the session base, clean) now retires that checkout immediately instead of leaving it for the lane. New phase counters, the same names as the `counts` keys. New spans `session_start_checkout_prepare` (a new session's worktree allocation inside `start`) and `start_reuse_plan` (the reuse decision). Span names carry no paths, ids or task text.
+The automatic no-work close lane now retires the checkout inline; an explicit `broker close` still leaves it in place. New phase counters, the same names as the `counts` keys. New spans `session_start_checkout_prepare` (a new session's worktree allocation inside `start`) and `start_reuse_plan` (the reuse decision). Span names carry no paths, ids or task text.
 ## Checkout lifecycle phase 5: deleted code, orphans, snapshot failure sample (2026-12-04)
 
 Follow-up to phase 2b ([`checkout-lifecycle.md`](checkout-lifecycle.md), Phase 5). The documentation of what it deleted was removed from the sections above where a bullet was only about it; sentences that name a deleted counter inside a longer bullet are historical.

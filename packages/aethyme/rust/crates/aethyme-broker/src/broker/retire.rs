@@ -3143,29 +3143,6 @@ impl Broker {
         retired
     }
 
-    /// Whether `session`'s checkout holds nothing: on its branch, at the
-    /// commit it started from, with no staged, unstaged or untracked file.
-    /// Anything unreadable is work.
-    pub(crate) fn checkout_holds_no_work(&self, session: &Session) -> bool {
-        let Some(base) = session.diff_base.as_deref() else {
-            return false;
-        };
-        if session.origin != crate::SessionOrigin::Spawned {
-            return false;
-        }
-        let Ok(checkout) = GitRepo::discover(Path::new(&session.worktree_path)) else {
-            return false;
-        };
-        checkout.root() == Path::new(&session.worktree_path)
-            && checkout
-                .current_branch()
-                .is_ok_and(|branch| branch == session.branch)
-            && checkout.head_commit().is_ok_and(|head| head == base)
-            && checkout
-                .uncommitted_summary()
-                .is_ok_and(|summary| summary.is_empty())
-    }
-
     fn retire_closed_checkout_inner(
         &mut self,
         session_id: i64,
