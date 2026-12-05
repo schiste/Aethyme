@@ -1,6 +1,6 @@
 # Cross-process consumers of Aethyme entry points
 
-Last Updated: 2026-11-26
+Last Updated: 2026-12-05
 
 When code outside the `packages/aethyme/` Rust source tree invokes an
 Aethyme command, it crosses a process boundary. Static
@@ -6936,7 +6936,7 @@ Owner decision 2026-11-30: sessions dead for days with unpushed commits have tho
 
 Follow-up to the checkout parking section above and to phase 2 ([`checkout-lifecycle.md`](checkout-lifecycle.md), Phase 4). The park pass snapshots every checkout before it removes it and no longer proves it pushed or clean; an open session idle for 3 days with quiet files is parked even when its checkout holds unsaved work, once enforcement is on.
 
-- Meta key `checkout_park.dirty_enabled` (`true` or `false`, overriding the compiled default `PARK_DIRTY_ENABLED_DEFAULT`, which ships `false`): whether a checkout whose snapshot holds more than its HEAD, or whose HEAD is off the session branch, is parked. Off, it is kept and counted (`checkout_park_would_park_dirty`, refusal `would_park_dirty`). Clean parking is unaffected.
+- Meta key `checkout_park.dirty_enabled` (`true` or `false`, overriding the compiled default `PARK_DIRTY_ENABLED_DEFAULT`, which ships `true`): whether a checkout whose snapshot holds more than its HEAD, or whose HEAD is off the session branch, is parked. Set to `false`, it is kept and counted (`checkout_park_would_park_dirty`, refusal `would_park_dirty`). Clean parking is unaffected.
 - Meta key `checkout_park.parked` entries gain `snapshot` (the snapshot's envelope oid), present only for a park that held unsaved work; an entry without it is a clean park. Consumers must tolerate the field.
 - Candidates are open spawned sessions recorded `stale` or `idle`. The old preconditions `head_unpushed`, `head_diverged`, `in_progress`, `stash`, `dirty`, `untracked` and `ignored_not_regenerable` are gone (the snapshot holds that work); `not_stale` now also covers an `idle` session younger than 3 days whose holder is not gone. New refusal codes, each counted `checkout_park_refused_<code>`: `explicit_lease` (an unexpired explicit lease holds a session that is not yet idle 3 days), `dirty_not_idle` (unsaved work, and the session is not idle 3 days or its files moved: `HEAD`, the newest reflog entry's own time or a changed file), `would_park_dirty` (report-only), and the snapshot refusals `nested_repository`, `index_flags`, `submodule_unsaved`, `too_large`, `environment_denied`, `snapshot_failed`. Lasting (backed off 2 hours unless activity moves): `dirty_not_idle`, `would_park_dirty`, `nested_repository`, `index_flags`, `submodule_unsaved`, `too_large`.
 - Hard stops also counted `checkout_park_hard_stop_<code>`: `process_using_checkout`, `process_use_unknown`, `checkout_busy`, and every snapshot refusal above. A sandboxed process parks nothing and takes no snapshot (as phase 2b).
