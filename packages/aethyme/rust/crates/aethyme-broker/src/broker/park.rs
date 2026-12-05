@@ -213,6 +213,12 @@ pub(crate) enum ParkRefusal {
     /// Any other snapshot failure (time, Git, I/O, an unborn HEAD): nothing
     /// is removed that the snapshot does not hold.
     SnapshotFailed,
+    /// The snapshot ran out of its whole fresh budget ([`PARK_SNAPSHOT_BUDGET`]):
+    /// the checkout is too slow to snapshot, and examining it first on every
+    /// run would stall the lane behind it, so it is backed off like a lasting
+    /// refusal (the refused map, [`PARK_REFUSAL_BACKOFF_MS`]) and the pass
+    /// goes on to the next candidate.
+    SnapshotDeadline,
     /// The parked-record map is full of records of dirty parks, which are
     /// never evicted: no new park is recorded.
     RecordsFull,
@@ -249,6 +255,7 @@ impl ParkRefusal {
             Self::SnapshotTooLarge => "too_large",
             Self::SnapshotEnvironmentDenied => "environment_denied",
             Self::SnapshotFailed => "snapshot_failed",
+            Self::SnapshotDeadline => "snapshot_deadline",
             Self::RecordsFull => "records_full",
             Self::NotExamined => "not_examined",
             Self::LifecycleBusy => "lifecycle_busy",
@@ -283,6 +290,7 @@ impl ParkRefusal {
             Self::SnapshotTooLarge => "checkout_park_refused_too_large",
             Self::SnapshotEnvironmentDenied => "checkout_park_refused_environment_denied",
             Self::SnapshotFailed => "checkout_park_refused_snapshot_failed",
+            Self::SnapshotDeadline => "checkout_park_refused_snapshot_deadline",
             Self::RecordsFull => "checkout_park_refused_records_full",
             Self::NotExamined => "checkout_park_refused_not_examined",
             Self::LifecycleBusy => "checkout_park_refused_lifecycle_busy",
@@ -306,6 +314,7 @@ impl ParkRefusal {
             Self::SnapshotTooLarge => "checkout_park_hard_stop_too_large",
             Self::SnapshotEnvironmentDenied => "checkout_park_hard_stop_environment_denied",
             Self::SnapshotFailed => "checkout_park_hard_stop_snapshot_failed",
+            Self::SnapshotDeadline => "checkout_park_hard_stop_snapshot_deadline",
             _ => return None,
         })
     }
@@ -325,6 +334,7 @@ impl ParkRefusal {
                 | Self::SnapshotIndexFlags
                 | Self::SnapshotSubmoduleUnsaved
                 | Self::SnapshotTooLarge
+                | Self::SnapshotDeadline
         )
     }
 
@@ -336,6 +346,7 @@ impl ParkRefusal {
             "submodule_unsaved" => Self::SnapshotSubmoduleUnsaved,
             "too_large" => Self::SnapshotTooLarge,
             "environment_denied" => Self::SnapshotEnvironmentDenied,
+            "deadline" if !neutered(ParkCheck::DeadlineBackoff) => Self::SnapshotDeadline,
             _ => Self::SnapshotFailed,
         }
     }
@@ -357,6 +368,7 @@ pub(crate) enum ParkCheck {
     MoveBudget,
     ClaimTreeRecheck,
     SnapshotBudget,
+    DeadlineBackoff,
 }
 
 #[cfg(test)]
@@ -366,6 +378,8 @@ thread_local! {
     /// Test seam: the budget of every park snapshot on this thread, in order.
     static SNAPSHOT_BUDGET_GRANTED: std::cell::RefCell<Vec<Duration>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Test seam: treat every park snapshot as having outrun the pass's share.
+    /// Test seam: the next park snapshot fails on its deadline.
+    static SNAPSHOT_FAILS_DEADLINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SNAPSHOT_OVERRAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static NEUTERED: std::cell::RefCell<Vec<ParkCheck>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -397,6 +411,7 @@ enum ParkCheck {
     MoveBudget,
     ClaimTreeRecheck,
     SnapshotBudget,
+    DeadlineBackoff,
 }
 
 #[cfg(not(test))]
@@ -832,6 +847,16 @@ impl Broker {
                 now_ms,
                 &mut overran_share,
             );
+            // A snapshot that ran out of its whole budget backs the session
+            // off; it must not end the pass, or the same slow checkout (first
+            // by age, every run) would stall the lane.
+            let deadline_failure = outcome == Err(ParkRefusal::SnapshotDeadline);
+            if deadline_failure {
+                crate::phase_telemetry::add(
+                    "checkout_park_snapshot_deadline_backed_off",
+                    Duration::ZERO,
+                );
+            }
             match outcome {
                 Ok(dirty) => {
                     report.parked += 1;
@@ -875,7 +900,7 @@ impl Broker {
             }
             // At most one snapshot per pass spends the fresh budget; the
             // lane continues with the rest on its next lap.
-            if overran_share {
+            if overran_share && !deadline_failure {
                 report.more_remaining = true;
                 crate::phase_telemetry::add(
                     "checkout_park_pass_stopped_after_snapshot",
@@ -1038,8 +1063,21 @@ impl Broker {
         let started = Instant::now();
         let snapshot = {
             let _span = crate::phase_telemetry::span("checkout_park_snapshot");
-            let _budget_span = crate::phase_telemetry::span("checkout_park_snapshot_budget");
             self.snapshot_for_retirement_within(session, &plan.worktree, budget)
+        };
+        // What the pass's share would have granted, and how far the snapshot
+        // ran past the checkout's deadline (the extra time the fresh budget
+        // bought); values, not time spent.
+        crate::phase_telemetry::value("checkout_park_snapshot_pass_share", share);
+        let past_deadline = Instant::now().saturating_duration_since(deadline);
+        if !past_deadline.is_zero() {
+            crate::phase_telemetry::value("checkout_park_snapshot_past_deadline", past_deadline);
+        }
+        #[cfg(test)]
+        let snapshot = if SNAPSHOT_FAILS_DEADLINE.with(|fails| fails.replace(false)) {
+            Err(super::snapshot::SnapshotError::Deadline)
+        } else {
+            snapshot
         };
         *overran_share = started.elapsed() > share;
         #[cfg(test)]
@@ -2870,6 +2908,33 @@ mod tests {
         assert!(first.more_remaining);
         let second = pass(&mut broker);
         assert_eq!(second.parked, 1, "{second:#?}");
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// A snapshot that runs out of its whole budget backs its session off
+    /// without ending the pass: the next candidate is examined in the same
+    /// pass, and the next pass skips the slow one.
+    #[test]
+    fn a_snapshot_deadline_backs_the_session_off_and_the_pass_goes_on() {
+        let (_owner, _storage, mut broker) = fixture();
+        let made: Vec<_> = (0..2)
+            .map(|index| pushed(&mut broker, &format!("slow snapshot {index}")).0)
+            .collect();
+        for session in &made {
+            make_stale(&mut broker, session);
+        }
+        SNAPSHOT_FAILS_DEADLINE.with(|fails| fails.set(true));
+        let first = pass(&mut broker);
+        assert_eq!(first.examined, 2, "{first:#?}");
+        assert_eq!(first.parked, 1, "{first:#?}");
+        assert_eq!(
+            first.refused.get("snapshot_deadline"),
+            Some(&1),
+            "{first:#?}"
+        );
+        let second = pass(&mut broker);
+        assert_eq!(second.skipped_backoff, 1, "{second:#?}");
+        assert_eq!(second.examined, 0, "{second:#?}");
         crate::session_holder::set_process_use_snapshot_for_tests(None);
     }
 
