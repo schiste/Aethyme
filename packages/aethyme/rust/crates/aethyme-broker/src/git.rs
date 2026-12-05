@@ -3894,7 +3894,7 @@ pub(crate) fn copy_index_with_its_timestamp(
 /// say yes: APFS and HFS+ on macOS; ext2/3/4, xfs, btrfs, zfs and tmpfs on
 /// Linux. exFAT, FAT, SMB, NFS, FUSE and anything unknown, and any error,
 /// say no. One `statfs` call, cheap enough not to cache.
-fn filesystem_keeps_ctime_and_inode(path: &Path) -> bool {
+pub(crate) fn filesystem_keeps_ctime_and_inode(path: &Path) -> bool {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use std::os::unix::ffi::OsStrExt;

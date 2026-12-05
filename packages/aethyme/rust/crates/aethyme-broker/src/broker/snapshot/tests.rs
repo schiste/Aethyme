@@ -1035,6 +1035,79 @@ fn the_index_seeded_hash_equals_the_full_hash_in_every_state() {
     assert_ne!(assert_hashes_agree(root, "untracked leftovers"), clean);
 }
 
+/// A tracked, generated file that is gitignored and then staged as deleted
+/// while it stays on disk: the index's tracked set no longer has it, HEAD's does.
+fn staged_deleted_ignored(fixture: &Fixture) {
+    let root = &fixture.root;
+    write(root, "gen/out.txt", "generated\n");
+    git(root, &["add", "-f", "gen/out.txt"]);
+    git(root, &["commit", "-qm", "track generated"]);
+    write(root, ".gitignore", "gen/\n");
+    git(root, &["add", ".gitignore"]);
+    git(root, &["rm", "-q", "--cached", "gen/out.txt"]);
+    assert!(root.join("gen/out.txt").is_file());
+}
+
+/// An ignored file that is force-added: the index tracks it, HEAD does not.
+fn force_added_ignored(fixture: &Fixture) {
+    let root = &fixture.root;
+    write(root, ".gitignore", "gen/\n");
+    git(root, &["add", ".gitignore"]);
+    write(root, "gen/out.txt", "generated\n");
+    git(root, &["add", "-f", "gen/out.txt"]);
+}
+
+fn assert_snapshot_and_recheck_agree(fixture: &Fixture) {
+    let root = &fixture.root;
+    let first = take(root, 1);
+    assert_eq!(
+        working_tree_hash_of(root).unwrap(),
+        first.working_tree_hash,
+        "the recheck names the snapshot's tree"
+    );
+    let second = take(root, 1);
+    assert!(second.reused, "{second:?}");
+    assert_eq!(second.envelope, first.envelope);
+    // An edit after the snapshot is still a mismatch.
+    write(root, "tracked.txt", "edited after the snapshot\n");
+    assert_ne!(working_tree_hash_of(root).unwrap(), first.working_tree_hash);
+    let third = take(root, 1);
+    assert!(!third.reused);
+    assert_eq!(working_tree_hash_of(root).unwrap(), third.working_tree_hash);
+    // Restore verification recomputes the same definition.
+    let fresh = fresh_checkout(fixture, &third.head);
+    let report = restore_from_snapshot(&fresh, 1, soon()).unwrap();
+    assert!(report.verified && !report.base_moved, "{report:?}");
+    no_private_indexes(root);
+}
+
+#[test]
+fn the_recheck_hash_matches_the_snapshot_for_a_staged_deleted_ignored_file() {
+    let fixture = init(true);
+    staged_deleted_ignored(&fixture);
+    assert_snapshot_and_recheck_agree(&fixture);
+}
+
+#[test]
+fn the_recheck_hash_matches_the_snapshot_for_a_force_added_ignored_file() {
+    let fixture = init(true);
+    force_added_ignored(&fixture);
+    assert_snapshot_and_recheck_agree(&fixture);
+}
+
+#[test]
+fn the_recheck_hash_refuses_flagged_index_entries_like_the_snapshot() {
+    let fixture = init(true);
+    git(
+        &fixture.root,
+        &["update-index", "--assume-unchanged", "tracked.txt"],
+    );
+    assert!(matches!(
+        working_tree_hash_of(&fixture.root),
+        Err(SnapshotError::IndexFlags { .. })
+    ));
+}
+
 #[test]
 fn the_index_seeded_hash_sees_an_edit_in_the_index_write_second() {
     // Same size, modification time put back, and the file's mtime equal to
