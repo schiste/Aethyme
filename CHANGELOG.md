@@ -4,6 +4,42 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.225] - 2026-12-05
+
+### Changed
+
+- **Idle checkouts are parked past stale operation records.**
+  - **The cause:** parking refused whenever the session had an unresolved broker operation record. These records never expire on their own:
+    - a guarded command left `running` or `starting` (an agent tool call killed mid-command, about 0.5% of guarded commands), which is ignored only after 24 h of quiet;
+    - an `outcome_unknown` receipt;
+    - a coordinated operation left `prepared`, `running` or `outcome_unknown`.
+  - **The effect:** on the busiest repository this was the most common park refusal: 26 of 35 examinations in the first hour of 0.8.224, and 2,106 over the repository's life. 11 sessions idle for 3 days or more were held this way.
+  - **The change:** once a session has been idle for the whole park window, an unresolved or unreadable operation record no longer refuses, as retirement already does after its deadline. Parking still refuses while any unresolved coordinated write, or the session's recorded process, has an owner that is not proven gone.
+  - **Unchanged:** process-use, open-file, gate, worktree-state, lifecycle-claim and snapshot checks. Operation records are not modified, and a parked session restores from its snapshot (#2204).
+
+### Fixed
+
+- **The recheck before a removal fails closed when its index stamp does not hold.** The snapshot recheck stamps its private index copy so that Git re-reads every file. It now reads that stamp back and refuses if the file system kept a later time (#2203).
+- **A checkout with no tracked files no longer fails the recheck.** `git add -u` exited 128 on an empty index; the step is now skipped when nothing is tracked (#2203).
+- **A timing-sensitive test is stable on Linux.** `a_repository_config_cannot_blind_the_recheck_to_a_same_size_edit` edited a file in the same second as the index refresh, which Git on the Linux runner often cannot see. The test now waits past the second boundary (#2203).
+
+### Added
+
+- **New counters and spans:**
+  - counters `checkout_park_operation_unresolved_overridden`, `checkout_park_operation_unknown_overridden` and `checkout_park_operation_owner_alive_kept`;
+  - span `checkout_park_operation_owner`;
+  - span `checkout_snapshot_hash_stored_index`.
+  - All are documented in `cross-process-consumers.md` (#2203, #2204).
+
+### Build and release
+
+- **No CI change in this release:** the per-release CI rule is waived for the cleanup work.
+- **0.8.224 on the busiest repository, first 203 commands:**
+  - recheck mismatches went from 27 of 40 to 0 of 8;
+  - recheck time went from p50 62 s to p50 3.2 s;
+  - snapshot reuse went from 0 to 11;
+  - 9 checkouts were retired, 6 of them forced.
+
 ## [0.8.224] - 2026-12-05
 
 ### Fixed
