@@ -18,9 +18,11 @@ Either list can be empty or omitted. Put always-required names in these lists.
 Review routing and gate selection remain separate. A path-scoped gate that did
 not run has no pass receipt. A review waived, still running, or completed for
 another head cannot satisfy a required dimension. The repository's review
-schedule determines whether the review must also match the base. If the
-router already recorded a review for the same head on a previous base, sync
-the session and request a review for the new head.
+schedule determines whether the review must also match the base. With
+`head_and_base`, compare the review ledger's base with the provider's live
+target tip before merging. The router can still observe a stored PR base
+after the target moves. If the ledger has an earlier base, the broker refuses
+the merge until the review workflow records a passing verdict for the live base.
 
 The broker reads policy from the live provider base branch tip for the default
 branch. GitHub can retain an earlier pull request base OID after that branch moves. For other branches in repositories with a locally known upstream

@@ -7132,8 +7132,8 @@ Measured on Mockup with 0.8.226: of 15 park examinations, 4 parked and 9 were re
 
 ## Repository merge acceptance
 
-`broker advanced gh … -- pr merge` reads the provider's `baseRefOid`
-alongside the head and branch names. Repositories can declare
+`broker advanced gh … -- pr merge` reads the live `baseRef.target.oid`
+alongside the head and branch names in one GitHub GraphQL request. Repositories can declare
 `[merge_acceptance]` in committed `.aethyme/config.toml` (or its YAML
 equivalent) with `required_gates` and `required_reviews`. Both are lists
 of names and default to empty. The coordinated merge lane returns an
