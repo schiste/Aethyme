@@ -1242,9 +1242,9 @@ impl Broker {
             return Err(not_examined("snapshot", &"the park has no snapshot"));
         };
         if !neutered(ParkCheck::ClaimTreeRecheck) {
-            match super::snapshot::working_tree_hash_of(worktree) {
-                Ok(hash) if hash == *tree_hash => {}
-                Ok(_) => return Err(ParkRefusal::Changed),
+            match super::snapshot::checkout_matches_snapshot(worktree, envelope, tree_hash) {
+                Ok(true) => {}
+                Ok(false) => return Err(ParkRefusal::Changed),
                 Err(error) => return Err(not_examined("claim_tree_hash", &error)),
             }
         }

@@ -2687,6 +2687,10 @@ pub(crate) fn run_snapshot_git(
         "core.untrackedCache=false",
         "-c",
         "core.ignoreStat=false",
+        "-c",
+        "core.trustctime=true",
+        "-c",
+        "core.checkStat=default",
     ];
     isolated.extend_from_slice(args);
     let args = isolated.as_slice();
