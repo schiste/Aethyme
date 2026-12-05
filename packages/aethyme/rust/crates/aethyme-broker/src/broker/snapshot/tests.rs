@@ -964,3 +964,169 @@ fn the_failure_sample_is_bounded_and_carries_no_path_or_id() {
     // nothing.
     SnapshotError::Deadline.record_sample();
 }
+
+/// `working_tree_hash_of` (index-seeded) against `GitRepo::working_tree_hash`
+/// (a fresh index from HEAD, every tracked file re-read), on one checkout.
+fn assert_hashes_agree(root: &Path, case: &str) -> String {
+    let seeded = working_tree_hash_of(root).unwrap();
+    let full = GitRepo::discover(root)
+        .unwrap()
+        .working_tree_hash()
+        .unwrap();
+    assert_eq!(seeded, full, "{case}");
+    seeded
+}
+
+#[test]
+fn the_index_seeded_hash_equals_the_full_hash_in_every_state() {
+    let fixture = init(true);
+    let root = &fixture.root;
+    git(root, &["config", "core.hooksPath", "/dev/null"]);
+    let clean = assert_hashes_agree(root, "clean");
+    assert_eq!(clean, git(root, &["rev-parse", "HEAD^{tree}"]));
+
+    // Tracked edit, unstaged.
+    write(root, "tracked.txt", "edited, and longer\n");
+    let edited = assert_hashes_agree(root, "unstaged edit");
+    assert_ne!(edited, clean);
+    // Staged, then edited again.
+    git(root, &["add", "tracked.txt"]);
+    write(root, "tracked.txt", "edited a third time\n");
+    assert_hashes_agree(root, "staged then edited");
+    git(root, &["checkout", "-q", "--", "tracked.txt"]);
+    git(root, &["reset", "-q", "--hard"]);
+    assert_eq!(assert_hashes_agree(root, "reset"), clean);
+
+    // Untracked files, one inside a new directory.
+    write(root, "new.txt", "new\n");
+    write(root, "newdir/inner.txt", "inner\n");
+    assert_ne!(assert_hashes_agree(root, "untracked"), clean);
+
+    // A staged addition and a staged removal, files kept.
+    git(root, &["add", "new.txt"]);
+    git(root, &["rm", "-q", "--cached", "dir/nested.txt"]);
+    assert_hashes_agree(root, "staged add and remove, files kept");
+    // Deletions: staged and unstaged.
+    std::fs::remove_file(root.join("new.txt")).unwrap();
+    std::fs::remove_file(root.join("dir/nested.txt")).unwrap();
+    assert_hashes_agree(root, "deleted after staging");
+    git(root, &["reset", "-q", "--hard"]);
+    std::fs::remove_file(root.join("tracked.txt")).unwrap();
+    assert_ne!(assert_hashes_agree(root, "unstaged deletion"), clean);
+    git(root, &["checkout", "-q", "--", "tracked.txt"]);
+
+    // Mode changes, unstaged and staged.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = root.join("tracked.txt");
+        let original = std::fs::metadata(&path).unwrap().permissions();
+        let mut executable = original.clone();
+        executable.set_mode(0o755);
+        std::fs::set_permissions(&path, executable).unwrap();
+        assert_ne!(assert_hashes_agree(root, "mode change"), clean);
+        git(root, &["add", "tracked.txt"]);
+        assert_hashes_agree(root, "staged mode change");
+        std::fs::set_permissions(&path, original).unwrap();
+        assert_hashes_agree(root, "staged mode change reverted on disk");
+        git(root, &["reset", "-q", "--hard"]);
+    }
+    // Untracked leftovers (newdir) remain part of the hash.
+    assert_ne!(assert_hashes_agree(root, "untracked leftovers"), clean);
+}
+
+#[test]
+fn the_index_seeded_hash_sees_an_edit_in_the_index_write_second() {
+    // Same size, modification time put back, and the file's mtime equal to
+    // the index file's (a racily clean entry). Git re-reads such an entry
+    // when the index copy keeps the original's timestamp.
+    let fixture = init(true);
+    let root = &fixture.root;
+    let clean = assert_hashes_agree(root, "clean");
+    let index = root.join(".git/index");
+    let stamp = std::fs::metadata(&index).unwrap().modified().unwrap();
+    write(root, "tracked.txt", "BASELINE\n");
+    std::fs::File::options()
+        .write(true)
+        .open(root.join("tracked.txt"))
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
+    let changed = assert_hashes_agree(root, "racy edit");
+    assert_ne!(changed, clean);
+}
+
+#[test]
+fn the_snapshot_index_copy_keeps_the_original_timestamp() {
+    let fixture = init(true);
+    let root = &fixture.root;
+    let ctx = Ctx::new(root, None).unwrap();
+    let real = root.join(".git/index");
+    let stamp = std::time::SystemTime::UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789);
+    std::fs::File::options()
+        .write(true)
+        .open(&real)
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
+    let original = std::fs::metadata(&real).unwrap().modified().unwrap();
+    let copy = ctx.private_index("snapshot-test");
+    copy_index_for_refresh(&ctx, &real, &copy, false).unwrap();
+    let kept = std::fs::metadata(&copy).unwrap().modified().unwrap();
+    assert_eq!(kept, original);
+    // And a snapshot taken from it still stores a racy edit's content.
+    write(root, "tracked.txt", "BASELINE\n");
+    let snapshot = take(root, 41);
+    assert_eq!(
+        git(
+            root,
+            &["show", &format!("{}:tracked.txt", snapshot.worktree_commit)]
+        ),
+        "BASELINE"
+    );
+}
+
+/// Manual benchmark: `AETHYME_SNAPSHOT_BENCH_REPO=<checkout> cargo test -p
+/// aethyme-broker --lib snapshot_speed_benchmark -- --ignored --nocapture`.
+/// Times the full hash against the index-seeded one, and a snapshot.
+#[test]
+#[ignore = "manual benchmark; needs AETHYME_SNAPSHOT_BENCH_REPO"]
+fn snapshot_speed_benchmark() {
+    let Some(repo) = std::env::var_os("AETHYME_SNAPSHOT_BENCH_REPO") else {
+        return;
+    };
+    let root = PathBuf::from(repo);
+    let timed = |label: &str, run: &dyn Fn() -> String| {
+        let started = Instant::now();
+        let value = run();
+        println!("{label}: {:?} ({value})", started.elapsed());
+        value
+    };
+    let full = || {
+        GitRepo::discover(&root)
+            .unwrap()
+            .working_tree_hash()
+            .unwrap()
+    };
+    let seeded = || working_tree_hash_of(&root).unwrap();
+    let a = timed("full hash        ", &full);
+    let b = timed("seeded hash      ", &seeded);
+    let c = timed("seeded hash again", &seeded);
+    assert_eq!(a, b);
+    assert_eq!(b, c);
+    let started = Instant::now();
+    let snapshot = snapshot_checkout_at(&root, &request(990_001), soon()).unwrap();
+    println!(
+        "snapshot (created): {:?} reused={}",
+        started.elapsed(),
+        snapshot.reused
+    );
+    let started = Instant::now();
+    let again = snapshot_checkout_at(&root, &request(990_001), soon()).unwrap();
+    println!(
+        "snapshot (again):   {:?} reused={}",
+        started.elapsed(),
+        again.reused
+    );
+    assert_eq!(snapshot.working_tree_hash, a);
+}

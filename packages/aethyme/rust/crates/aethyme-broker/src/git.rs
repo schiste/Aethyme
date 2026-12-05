@@ -3824,7 +3824,8 @@ pub(crate) enum SeedFallback {
     TimestampNotKept,
     /// An entry is assume-unchanged or skip-worktree.
     EntryFlags,
-    /// The index names another tree than HEAD (staged changes).
+    /// The index still names another tree than HEAD after staged entries
+    /// were put back (unmerged entries, or too many differences).
     IndexNotHead,
     /// An attribute or setting converts content between files and Git.
     ContentConversion,
@@ -3851,7 +3852,10 @@ impl SeedFallback {
 /// modification time, so Git's racy-clean rule judges the copy's entries
 /// against the moment the original was written. A copy taken while the
 /// index was being rewritten is refused.
-fn copy_index_with_its_timestamp(index: &Path, destination: &Path) -> Result<(), SeedFallback> {
+pub(crate) fn copy_index_with_its_timestamp(
+    index: &Path,
+    destination: &Path,
+) -> Result<(), SeedFallback> {
     let before = std::fs::metadata(index).map_err(|_| SeedFallback::Unreadable)?;
     let modified = before.modified().map_err(|_| SeedFallback::Unreadable)?;
     let bytes = std::fs::read(index).map_err(|_| SeedFallback::Unreadable)?;
@@ -3875,6 +3879,91 @@ fn copy_index_with_its_timestamp(index: &Path, destination: &Path) -> Result<(),
         .map_err(|_| SeedFallback::TimestampNotKept)?;
     if kept > modified {
         return Err(SeedFallback::TimestampNotKept);
+    }
+    Ok(())
+}
+
+/// A Git command run against the seeded index.
+type SeededGit<'a> = dyn Fn(&[&str], &mut bool) -> Result<Vec<u8>, SeedFallback> + 'a;
+
+/// The most staged-vs-HEAD differences the seeded hash will repair; more
+/// than this is rare enough that the full hash is the simpler answer.
+const SEED_STAGED_REPAIR_LIMIT: usize = 2_000;
+
+/// Put every index entry that differs from HEAD back to HEAD's version in the
+/// seeded index. An index that has staged edits, additions or removals is
+/// then equal to `read-tree HEAD` apart from stat data, which is exactly what
+/// the full hash starts from. Unmerged entries, too many differences, or an
+/// unexpected listing decline (the caller's `write-tree` check still proves
+/// the outcome).
+fn repair_staged_entries(git: &SeededGit<'_>, quiescent: &mut bool) -> Result<(), SeedFallback> {
+    let listed = git(
+        &[
+            "diff-index",
+            "--cached",
+            "--raw",
+            "--no-renames",
+            "--no-abbrev",
+            "-z",
+            "HEAD",
+            "--",
+        ],
+        quiescent,
+    )?;
+    if listed.is_empty() {
+        return Ok(());
+    }
+    // `-z` output: ":<old mode> <new mode> <old sha> <new sha> <status>" NUL
+    // <path> NUL, repeated.
+    let mut restore: Vec<String> = Vec::new();
+    let mut remove: Vec<Vec<u8>> = Vec::new();
+    let mut fields = listed.split(|byte| *byte == 0).filter(|f| !f.is_empty());
+    while let Some(meta) = fields.next() {
+        let path = fields.next().ok_or(SeedFallback::GitFailed)?;
+        let meta = std::str::from_utf8(meta).map_err(|_| SeedFallback::GitFailed)?;
+        let mut parts = meta
+            .strip_prefix(':')
+            .ok_or(SeedFallback::GitFailed)?
+            .split(' ');
+        let (Some(old_mode), Some(_), Some(old_sha), Some(_), Some(status)) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            return Err(SeedFallback::GitFailed);
+        };
+        match status {
+            "A" => remove.push(path.to_vec()),
+            "M" | "T" | "D" => {
+                let path = std::str::from_utf8(path).map_err(|_| SeedFallback::GitFailed)?;
+                restore.push(format!("{old_mode},{old_sha},{path}"));
+            }
+            // Unmerged or anything unknown: the full hash.
+            _ => return Err(SeedFallback::IndexNotHead),
+        }
+        if restore.len() + remove.len() > SEED_STAGED_REPAIR_LIMIT {
+            return Err(SeedFallback::IndexNotHead);
+        }
+    }
+    // Removals first, so a file/directory swap does not collide.
+    for chunk in remove.chunks(200) {
+        let paths = chunk
+            .iter()
+            .map(|path| std::str::from_utf8(path).map_err(|_| SeedFallback::GitFailed))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut args: Vec<&str> = vec!["update-index", "--force-remove", "--"];
+        args.extend(paths);
+        git(&args, quiescent)?;
+    }
+    for chunk in restore.chunks(200) {
+        let mut args: Vec<&str> = vec!["update-index", "--add", "--replace"];
+        for entry in chunk {
+            args.push("--cacheinfo");
+            args.push(entry);
+        }
+        git(&args, quiescent)?;
     }
     Ok(())
 }
@@ -8458,6 +8547,10 @@ impl GitRepo {
     /// checkout the broker itself just created from a commit and that only
     /// the broker has touched since (a submit verification slot).
     ///
+    /// Not only for broker-made slots: `snapshot::working_tree_hash_of` uses
+    /// it for any checkout (the snapshot reuse check, the recheck under the
+    /// lifecycle claim and the restore verification).
+    ///
     /// The full hash re-reads every tracked file because its private index
     /// starts from `read-tree HEAD`, with no stat data. This one starts the
     /// private index from a copy of the checkout's own index, with the copy's
@@ -8467,8 +8560,9 @@ impl GitRepo {
     /// `git status` would. Git compares mtime, ctime, size, inode and owner;
     /// stat checking, trusting ctime and the default stat check are forced,
     /// and fsmonitor and the untracked cache are disabled. It answers only when it can prove
-    /// the seeded index equals a fresh `read-tree HEAD` apart from stat data,
-    /// and that no attribute or setting converts content between the files
+    /// the seeded index equals a fresh `read-tree HEAD` apart from stat data
+    /// (staged differences are put back to HEAD's version first, so only
+    /// those entries are re-read), and that no attribute or setting converts content between the files
     /// and Git (where a fresh checkout can re-hash to a different tree than
     /// the commit's): every other case, and any error, takes the full hash.
     /// Each outcome is counted (`tree_hash_seeded`,
@@ -8551,6 +8645,14 @@ impl GitRepo {
                 }
             };
             copy_index_with_its_timestamp(&index, tmp)?;
+        }
+        // Entries that differ from HEAD (staged edits, additions, removals)
+        // are put back to HEAD's version, so only they lose their stat data
+        // and every other entry keeps its; the `write-tree` check below then
+        // proves the seeded index names exactly HEAD's tree.
+        {
+            let _span = crate::phase_telemetry::span("tree_hash_seed_staged_repair");
+            repair_staged_entries(&git, writers_quiescent)?;
         }
         let checks = crate::phase_telemetry::span("tree_hash_seed_checks");
         // Entry flags: an assume-unchanged (lowercase tag) or skip-worktree
@@ -15759,12 +15861,118 @@ mod seeded_tree_hash_tests {
     }
 
     #[test]
-    fn staged_content_falls_back_to_the_full_hash() {
+    fn staged_content_is_put_back_and_matches_the_full_hash() {
         let slot = Slot::new(None);
+        let fresh = slot.full();
         std::fs::write(slot.path("a.txt"), "staged\n").unwrap();
         git(slot.slot.root(), &["add", "a.txt"]);
+        // Staged edit, then the working file edited again.
+        std::fs::write(slot.path("a.txt"), "staged and then more\n").unwrap();
+        assert_ne!(slot.assert_seeded_matches("staged then edited"), fresh);
+        // Staged edit, working file back to HEAD's content.
         std::fs::write(slot.path("a.txt"), "alpha\n").unwrap();
-        slot.assert_falls_back(SeedFallback::IndexNotHead);
+        assert_eq!(slot.assert_seeded_matches("staged then reverted"), fresh);
+    }
+
+    #[test]
+    fn staged_additions_removals_renames_and_modes_match_the_full_hash() {
+        let slot = Slot::new(None);
+        let root = slot.slot.root();
+
+        // A new file, staged.
+        std::fs::write(slot.path("dir/added.txt"), "added\n").unwrap();
+        git(root, &["add", "dir/added.txt"]);
+        slot.assert_seeded_matches("staged addition");
+        // ... and then deleted from the working tree.
+        std::fs::remove_file(slot.path("dir/added.txt")).unwrap();
+        slot.assert_seeded_matches("staged addition, file deleted");
+
+        // Removed from the index but kept on disk (becomes untracked).
+        git(root, &["rm", "-q", "--cached", "dir/b.txt"]);
+        slot.assert_seeded_matches("staged removal, file kept");
+        // Removed from both.
+        std::fs::remove_file(slot.path("dir/b.txt")).unwrap();
+        slot.assert_seeded_matches("staged removal, file deleted");
+
+        // A staged rename with an edit.
+        git(root, &["mv", "a.txt", "renamed.txt"]);
+        std::fs::write(slot.path("renamed.txt"), "alpha, renamed and edited\n").unwrap();
+        slot.assert_seeded_matches("staged rename");
+
+        // Staged mode change.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(slot.path("crlf.txt"))
+                .unwrap()
+                .permissions();
+            let mut changed = mode.clone();
+            changed.set_mode(0o755);
+            std::fs::set_permissions(slot.path("crlf.txt"), changed).unwrap();
+            git(root, &["add", "crlf.txt"]);
+            slot.assert_seeded_matches("staged mode change");
+            std::fs::set_permissions(slot.path("crlf.txt"), mode).unwrap();
+            slot.assert_seeded_matches("staged mode change, reverted on disk");
+        }
+    }
+
+    #[test]
+    fn ignored_files_staged_or_unstaged_match_the_full_hash() {
+        let slot = Slot::new(None);
+        let root = slot.slot.root();
+        let exclude = super::run_git(root, &["rev-parse", "--git-path", "info/exclude"]).unwrap();
+        let exclude = root.join(exclude.trim());
+        std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+        std::fs::write(&exclude, "*.log\n").unwrap();
+        // Force-added ignored file: the full hash leaves it out.
+        std::fs::write(slot.path("forced.log"), "forced\n").unwrap();
+        git(root, &["add", "-f", "forced.log"]);
+        slot.assert_seeded_matches("force-added ignored file");
+        // A tracked file that became ignored and left the index.
+        std::fs::write(slot.path("dir/tracked.log"), "tracked\n").unwrap();
+        git(root, &["add", "-f", "dir/tracked.log"]);
+        git(root, &["commit", "-qm", "track a log"]);
+        git(root, &["rm", "-q", "--cached", "dir/tracked.log"]);
+        slot.assert_seeded_matches("ignored file removed from the index");
+    }
+
+    #[test]
+    fn intent_to_add_and_type_changes_match_the_full_hash() {
+        let slot = Slot::new(None);
+        let root = slot.slot.root();
+        std::fs::write(slot.path("dir/intent.txt"), "intent\n").unwrap();
+        git(root, &["add", "-N", "dir/intent.txt"]);
+        slot.assert_seeded_matches("intent to add");
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(slot.path("a.txt")).unwrap();
+            std::os::unix::fs::symlink("dir/b.txt", slot.path("a.txt")).unwrap();
+            slot.assert_seeded_matches("file replaced by a symlink");
+            git(root, &["add", "a.txt"]);
+            slot.assert_seeded_matches("staged type change");
+        }
+    }
+
+    #[test]
+    fn an_unmerged_index_falls_back_to_the_full_hash() {
+        let slot = Slot::new(None);
+        let root = slot.slot.root();
+        git(root, &["checkout", "-q", "-b", "side"]);
+        std::fs::write(slot.path("a.txt"), "side\n").unwrap();
+        git(root, &["commit", "-qam", "side"]);
+        git(root, &["checkout", "-q", "-b", "other", "HEAD~1"]);
+        std::fs::write(slot.path("a.txt"), "other\n").unwrap();
+        git(root, &["commit", "-qam", "other"]);
+        let merge = super::run_isolated_graph_git(root, &["merge", "side"]);
+        assert!(merge.is_err(), "the merge must conflict");
+        let seeded = slot.seeded();
+        assert!(seeded.is_err(), "{seeded:?}");
+        let public = slot
+            .slot
+            .working_tree_hash_observation_for_fresh_checkout()
+            .result
+            .unwrap();
+        assert_eq!(public, slot.full());
     }
 
     #[test]

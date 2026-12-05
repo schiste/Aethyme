@@ -841,11 +841,21 @@ fn pin_parents(ctx: &Ctx<'_>, pins: &[String]) -> Result<Vec<String>, SnapshotEr
 /// The `working_tree_hash` of `folder`. A checkout whose HEAD tree is empty
 /// (the base of an unborn snapshot) cannot take `add -u -- .`, so the same
 /// tree is built without it: with nothing tracked there is nothing to update.
+///
+/// For any other checkout the hash starts from a copy of the checkout's own
+/// index (see `GitRepo::working_tree_hash_observation_for_fresh_checkout`):
+/// `add -u` then re-reads only files whose stat data changed or that Git's
+/// racy-clean rule makes suspect, instead of every tracked file, and the
+/// value is the same tree as `GitRepo::working_tree_hash`. Whatever the copy
+/// cannot prove (assume-unchanged or skip-worktree entries, content
+/// conversion, unmerged entries) takes the full hash.
 pub(super) fn working_tree_hash_of(folder: &Path) -> Result<String, SnapshotError> {
     let ctx = Ctx::new(folder, None)?;
     let head_tree = ctx.probe(&["rev-parse", "--verify", "--quiet", "HEAD^{tree}"])?;
     if head_tree.is_some() && head_tree != Some(ctx.empty_tree()?) {
-        return Ok(GitRepo::discover(folder)?.working_tree_hash()?);
+        return Ok(GitRepo::discover(folder)?
+            .working_tree_hash_observation_for_fresh_checkout()
+            .result?);
     }
     let index = ctx.private_index("snapshot-hash");
     if head_tree.is_some() {
@@ -1125,13 +1135,14 @@ pub(crate) fn snapshot_checkout_at(
         let index = match listing_index {
             Some(index) => index,
             None => {
+                let _span = crate::phase_telemetry::span("checkout_snapshot_tree_index_copy");
                 // The tracked set of a stash is the index's (newly staged
                 // files included), refreshed with `add -u`; an unmerged
                 // index is resolved to the working files' content by it.
                 let index = ctx.private_index("snapshot-tree");
                 match &real_index {
                     Some(real) if real.is_file() => {
-                        std::fs::copy(real, &index)?;
+                        copy_index_for_refresh(&ctx, real, &index, unmerged)?;
                     }
                     _ if !unborn => {
                         ctx.bytes(&["read-tree", &head], Some(&index), None, true)?;
@@ -1141,7 +1152,10 @@ pub(crate) fn snapshot_checkout_at(
                 index
             }
         };
-        ctx.bytes(&["add", "-u", "--", "."], Some(&index), None, true)?;
+        {
+            let _span = crate::phase_telemetry::span("checkout_snapshot_tree_refresh");
+            ctx.bytes(&["add", "-u", "--", "."], Some(&index), None, true)?;
+        }
         let tracked_tree = ctx.text(&["write-tree"], Some(&index))?;
         let mut parents = vec![head.as_str(), index_commit.as_str()];
         if let Some(untracked) = &untracked_commit {
@@ -1156,6 +1170,7 @@ pub(crate) fn snapshot_checkout_at(
         let full = if pathspecs.is_empty() {
             tracked_tree
         } else {
+            let _span = crate::phase_telemetry::span("checkout_snapshot_tree_untracked");
             let file = ctx.private_index("snapshot-pathspec");
             std::fs::write(&file, &pathspecs)?;
             add_pathspecs(&ctx, &index, &file)?;
@@ -1240,6 +1255,34 @@ pub(crate) fn snapshot_checkout_at(
         unborn,
         unmerged,
     })
+}
+
+/// Copy the checkout's index to `copy` for `add -u` to refresh, keeping its
+/// stat data valid. The copy takes the original's modification time: Git
+/// judges an entry racily clean (and re-reads it) when its mtime is not older
+/// than the index file's, and a copy stamped "now" would make an edit made in
+/// the second the original was written pass for unchanged. When the time
+/// cannot be kept, a copy without stat data is built instead (the index's own
+/// tree read back into a fresh index, so every file is re-read), or for an
+/// unmerged index, which has no tree, the plain copy. Counted as
+/// `checkout_snapshot_index_copy_stat_lost`.
+fn copy_index_for_refresh(
+    ctx: &Ctx<'_>,
+    real: &Path,
+    copy: &Path,
+    unmerged: bool,
+) -> Result<(), SnapshotError> {
+    if crate::git::copy_index_with_its_timestamp(real, copy).is_ok() {
+        return Ok(());
+    }
+    crate::phase_telemetry::add("checkout_snapshot_index_copy_stat_lost", Duration::ZERO);
+    std::fs::copy(real, copy)?;
+    if !unmerged {
+        let tree = ctx.text(&["write-tree"], Some(copy))?;
+        std::fs::remove_file(copy)?;
+        ctx.bytes(&["read-tree", &tree], Some(copy), None, true)?;
+    }
+    Ok(())
 }
 
 fn add_pathspecs(ctx: &Ctx<'_>, index: &Path, pathspec_file: &Path) -> Result<(), SnapshotError> {
