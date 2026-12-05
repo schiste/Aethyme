@@ -1236,13 +1236,19 @@ are re-read, the way `git status` decides.
   `core.ignoreStat=false`, `core.trustctime=true`, `core.checkStat=default`, `core.fsmonitor=false`
   and `core.untrackedCache=false`. The seeded result is used only when all of
   these hold, each checked rather than assumed:
+  - the checkout's file system keeps a real inode change time and inode number
+    (`statfs`: APFS and HFS+ on macOS; ext2/3/4, xfs, btrfs, zfs and tmpfs on
+    Linux). exFAT, FAT, SMB, NFS and anything unknown synthesize or do not
+    maintain them, so a same-size edit with a restored mtime could pass for
+    unchanged; they take the full hash, counted `tree_hash_seed_fs_untrusted`;
   - no entry is assume-unchanged or skip-worktree (`ls-files -v`);
   - the copied index's `write-tree` equals `HEAD^{tree}`, so the entries are
     those of a fresh `read-tree HEAD`. Entries that differ from HEAD (staged
     edits, additions, removals; `diff-index --cached`, at most 2,000, no
     unmerged) are first put back to HEAD's version with `update-index`, which
     drops only their stat data (span `tree_hash_seed_staged_repair`);
-  - `core.autocrlf` is unset or false;
+  - `core.autocrlf` is unset or false (the `check-attr` call is bounded by the
+    Git deadline like every other call; a timeout takes the full hash);
   - `check-attr` reports `text`, `eol`, `crlf`, `filter`, `ident` and
     `working-tree-encoding` as unspecified or unset on every tracked path.
 
@@ -1266,7 +1272,7 @@ are re-read, the way `git status` decides.
 - **Counters (introduced).** `tree_hash_seeded`, or one of
   `tree_hash_seed_fallback_<reason>` with `<reason>` one of `switched_off`,
   `unreadable`, `index_moving`, `timestamp_not_kept`, `entry_flags`, `index_not_head`,
-  `content_conversion` or `git_failed`.
+  `content_conversion` or `git_failed`, or `tree_hash_seed_fs_untrusted`.
 - **Attachment (introduced).** `tree_hash_files` on the command's metric line:
   `hashes`, `tracked_entries` and `untracked_files`, totals over the command.
   `tracked_entries` counts index entries. The full path re-reads all of them;

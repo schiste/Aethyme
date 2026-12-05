@@ -3831,6 +3831,10 @@ pub(crate) enum SeedFallback {
     ContentConversion,
     /// A Git command failed or printed something unexpected.
     GitFailed,
+    /// The checkout's file system is not known to keep a real inode change
+    /// time and inode number (exFAT, FAT, SMB, NFS and the like synthesize
+    /// or do not maintain them), so stat data cannot vouch for content.
+    FsUntrusted,
 }
 
 impl SeedFallback {
@@ -3844,6 +3848,7 @@ impl SeedFallback {
             Self::IndexNotHead => "tree_hash_seed_fallback_index_not_head",
             Self::ContentConversion => "tree_hash_seed_fallback_content_conversion",
             Self::GitFailed => "tree_hash_seed_fallback_git_failed",
+            Self::FsUntrusted => "tree_hash_seed_fs_untrusted",
         }
     }
 }
@@ -3881,6 +3886,57 @@ pub(crate) fn copy_index_with_its_timestamp(
         return Err(SeedFallback::TimestampNotKept);
     }
     Ok(())
+}
+
+/// Whether the file system holding `path` keeps a real inode change time and
+/// inode number, which the seeded hash relies on to notice a same-size edit
+/// whose modification time was put back. Only file systems known to do so
+/// say yes: APFS and HFS+ on macOS; ext2/3/4, xfs, btrfs, zfs and tmpfs on
+/// Linux. exFAT, FAT, SMB, NFS, FUSE and anything unknown, and any error,
+/// say no. One `statfs` call, cheap enough not to cache.
+fn filesystem_keeps_ctime_and_inode(path: &Path) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let mut stat = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+        // SAFETY: `c_path` is NUL terminated and `stat` is writable storage of
+        // the type statfs fills; it is read only after a successful call.
+        if unsafe { libc::statfs(c_path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+            return false;
+        }
+        // SAFETY: the successful call initialized the structure.
+        let stat = unsafe { stat.assume_init() };
+        #[cfg(target_os = "macos")]
+        {
+            let name: Vec<u8> = stat
+                .f_fstypename
+                .iter()
+                .take_while(|byte| **byte != 0)
+                .map(|byte| *byte as u8)
+                .collect();
+            matches!(name.as_slice(), b"apfs" | b"hfs")
+        }
+        #[cfg(target_os = "linux")]
+        {
+            const KNOWN: [i64; 5] = [
+                0xEF53,      // ext2, ext3, ext4
+                0x5846_5342, // xfs
+                0x9123_683E, // btrfs
+                0x2FC1_2FC1, // zfs
+                0x0102_1994, // tmpfs
+            ];
+            let kind = stat.f_type as i64;
+            KNOWN.contains(&kind)
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        std::mem::drop(path);
+        false
+    }
 }
 
 /// A Git command run against the seeded index.
@@ -3979,34 +4035,52 @@ fn attributes_convert_content(
     paths: &[u8],
 ) -> Result<bool, SeedFallback> {
     let _span = crate::phase_telemetry::span("tree_hash_seed_attributes");
+    let args = [
+        "check-attr",
+        "--stdin",
+        "-z",
+        "text",
+        "eol",
+        "crlf",
+        "filter",
+        "ident",
+        "working-tree-encoding",
+    ];
     let mut command = git_command();
     command
-        .args([
-            "check-attr",
-            "--stdin",
-            "-z",
-            "text",
-            "eol",
-            "crlf",
-            "filter",
-            "ident",
-            "working-tree-encoding",
-        ])
+        .args(args)
         .current_dir(root)
         .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_INDEX_FILE", index_file)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-    let mut child = command.spawn().map_err(|_| SeedFallback::GitFailed)?;
-    let mut stdin = child.stdin.take().ok_or(SeedFallback::GitFailed)?;
-    let input = paths.to_vec();
-    let writer = std::thread::spawn(move || stdin.write_all(&input));
-    let output = child
-        .wait_with_output()
+        .env("GIT_INDEX_FILE", index_file);
+    // Bounded like every other Git call of the hash: the paths come from a
+    // file (the bounded runner feeds stdin from one), and a stalled child
+    // ends at the git deadline instead of holding a lifecycle claim. A
+    // timeout is `GitFailed`, which the caller answers with the full hash.
+    let mut input = tempfile::tempfile().map_err(|_| SeedFallback::GitFailed)?;
+    input
+        .write_all(paths)
+        .and_then(|()| input.seek(SeekFrom::Start(0)).map(|_| ()))
         .map_err(|_| SeedFallback::GitFailed)?;
-    let written = writer.join().map_err(|_| SeedFallback::GitFailed)?;
-    if written.is_err() || !output.status.success() {
+    let args_display = args.join(" ");
+    let started = Instant::now();
+    let deadline = effective_git_deadline(&args_display, git_timeout(), started)
+        .map_err(|_| SeedFallback::GitFailed)?;
+    let budget =
+        remaining_git_budget(&args_display, deadline).map_err(|_| SeedFallback::GitFailed)?;
+    let output = match crate::bounded_output::output_with_input_limited(
+        &mut command,
+        input,
+        budget,
+        MAX_WORKING_TREE_HASH_OUTPUT_BYTES,
+    ) {
+        Ok(crate::bounded_output::LimitedOutput::Completed(output)) => output,
+        Ok(_) => {
+            note_git_timeout();
+            return Err(SeedFallback::GitFailed);
+        }
+        Err(_) => return Err(SeedFallback::GitFailed),
+    };
+    if !output.status.success() {
         return Err(SeedFallback::GitFailed);
     }
     // `-z` output: <path> NUL <attribute> NUL <value> NUL, repeated.
@@ -8593,6 +8667,9 @@ impl GitRepo {
     ) -> Result<String, SeedFallback> {
         if std::env::var_os(TREE_HASH_SEED_ENV).is_some_and(|value| value == "off") {
             return Err(SeedFallback::SwitchedOff);
+        }
+        if !filesystem_keeps_ctime_and_inode(&self.root) {
+            return Err(SeedFallback::FsUntrusted);
         }
         let _span = crate::phase_telemetry::span("tree_hash_seeded_total");
         let index_dir = self
@@ -15973,6 +16050,46 @@ mod seeded_tree_hash_tests {
             .result
             .unwrap();
         assert_eq!(public, slot.full());
+    }
+
+    #[test]
+    fn an_expired_deadline_makes_the_attribute_check_fall_back() {
+        let slot = Slot::new(None);
+        let index = slot.slot.root().join(
+            super::run_git(slot.slot.root(), &["rev-parse", "--git-path", "index"])
+                .unwrap()
+                .trim(),
+        );
+        let paths = b"a.txt\0";
+        let index = index.to_string_lossy().into_owned();
+        assert_eq!(
+            super::attributes_convert_content(slot.slot.root(), &index, paths),
+            Ok(false)
+        );
+        let past = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap();
+        let _deadline = super::limit_git_until(past);
+        assert_eq!(
+            super::attributes_convert_content(slot.slot.root(), &index, paths),
+            Err(SeedFallback::GitFailed)
+        );
+    }
+
+    #[test]
+    fn only_file_systems_with_real_ctime_and_inode_are_trusted() {
+        assert!(!super::filesystem_keeps_ctime_and_inode(Path::new(
+            "/nonexistent/aethyme/path"
+        )));
+        #[cfg(target_os = "macos")]
+        {
+            // The system volume is APFS.
+            assert!(super::filesystem_keeps_ctime_and_inode(Path::new("/usr")));
+        }
+        assert_eq!(
+            SeedFallback::FsUntrusted.counter(),
+            "tree_hash_seed_fs_untrusted"
+        );
     }
 
     #[test]
