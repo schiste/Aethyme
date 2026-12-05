@@ -31,12 +31,16 @@ policy to an agent branch does not update the fetched default's policy.
 For gates, run `broker submit --session <id>` from the PR's session worktree.
 Use the same session for the merge. The broker compares the latest receipt for
 that head against both provider commits and the locally simulated merge tree.
+The ordinary submit command verifies against the fetched default branch.
+If a stacked PR targets a different commit, retarget it through the broker
+after its parent lands, then submit it against the current base.
 Use squash or merge when requiring gate receipts. For reviews, run the router
 against provider evidence and record completion in the review ledger before
 attempting the merge.
 
-This check runs in the broker's GitHub lane before the provider write. The broker reads the head and base again after
-acquiring the write lane and refuses if either has changed. GitHub's
+This check runs in the broker's GitHub lane before the provider write.
+The broker reads the head and base again after acquiring the write lane
+and refuses if either has changed. GitHub's
 head constraint protects the reviewed head, while GitHub branch protection or
 a merge queue must enforce the current base and required evidence on the
 server. A base can move after a local observation, and actors outside this
