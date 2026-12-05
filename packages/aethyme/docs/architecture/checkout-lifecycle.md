@@ -1,6 +1,6 @@
 # Checkout lifecycle: snapshot first, then remove (2026-12-03)
 
-Last Updated: 2026-12-04
+Last Updated: 2026-12-05
 
 Status: phases 1 (the snapshot primitive), 2 (the retirement deadline, enforced since 0.8.220), 3 (ref, archive and tombstone expiry), 2b (re-judged keeps, sandbox awareness) 4 (idle parking of checkouts holding unsaved work, report-only until enforcement is switched on) and 5 (the obsolete code deleted; orphans go through the snapshot) are implemented; phase 6 is the plan below.
 
@@ -66,6 +66,8 @@ An orphan (its Git registration is gone) is snapshotted with `GIT_DIR=<common>` 
 ### Restore
 
 `restore_from_snapshot(folder, session)` runs `git stash apply --index <W>` in a fresh checkout and then recomputes `working_tree_hash` against the value in E. When the checkout is not at H the state is applied on the new tip and reported as `base_moved` (the hash cannot match). Conflicts are reported as `snapshot_restore_conflicted` and the ref is kept. Phase 2 wired it into the reuse of a retired checkout (`recreate_checkout_from_snapshot`), and phase 4 into the restore of a parked one.
+
+`working_tree_hash_of` starts from a copy of the checkout's own index (original timestamp kept) instead of `read-tree HEAD`, so `add -u` re-reads only files whose stat data no longer matches, as `git status` would; it is the same tree as `GitRepo::working_tree_hash` and falls back to it when the copy cannot prove that (see the seeded tree hash in [`cross-process-consumers.md`](cross-process-consumers.md)). On Mockup the full hash cost 235 to 1,523 s per retirement lap (the snapshot's reuse check and the recheck under the claim), measured 2026-12-05. W's index copy keeps the original's timestamp for the same racy-clean reason.
 
 Phase 2 must re-compute `working_tree_hash_of` (in `broker/snapshot.rs`, not `GitRepo::working_tree_hash` directly: the latter cannot hash a checkout whose HEAD tree is empty, the base of an unborn snapshot) under the lifecycle claim and refuse the removal unless it equals E's `working_tree_hash`. A snapshot refusal (`nested_repository`, `index_flags`, `submodule_unsaved`, `too_large`) is a hard keep.
 

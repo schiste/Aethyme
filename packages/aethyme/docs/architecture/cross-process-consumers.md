@@ -1226,7 +1226,9 @@ private index from the slot's own index instead. With the seeded index,
 unchanged files are matched by stat data, and changed or racily clean entries
 are re-read, the way `git status` decides.
 
-- **Seeded hash (submit verification slot only).** The private index is a
+- **Seeded hash (submit verification slot; since 2026-12-05 also the checkout
+  snapshot's reuse check, the recheck under the lifecycle claim and the
+  restore verification).** The private index is a
   copy of the slot's index, with the copy's modification time set to the
   original's so Git's racy-clean rule is unchanged. A copy taken while the
   index was being rewritten, or whose timestamp reads back later than the
@@ -1234,21 +1236,35 @@ are re-read, the way `git status` decides.
   `core.ignoreStat=false`, `core.trustctime=true`, `core.checkStat=default`, `core.fsmonitor=false`
   and `core.untrackedCache=false`. The seeded result is used only when all of
   these hold, each checked rather than assumed:
+  - the checkout's file system keeps a real inode change time and inode number
+    (`statfs`: APFS and HFS+ on macOS; ext2/3/4, xfs, btrfs, zfs and tmpfs on
+    Linux). exFAT, FAT, SMB, NFS and anything unknown synthesize or do not
+    maintain them, so a same-size edit with a restored mtime could pass for
+    unchanged; they take the full hash, counted `tree_hash_seed_fs_untrusted`;
   - no entry is assume-unchanged or skip-worktree (`ls-files -v`);
-  - the copied index's `write-tree` equals `HEAD^{tree}`, so nothing is
-    staged and the entries are those of a fresh `read-tree HEAD`;
-  - `core.autocrlf` is unset or false;
+  - the copied index's `write-tree` equals `HEAD^{tree}`, so the entries are
+    those of a fresh `read-tree HEAD`. Entries that differ from HEAD (staged
+    edits, additions, removals; `diff-index --cached`, at most 2,000, no
+    unmerged) are first put back to HEAD's version with `update-index`, which
+    drops only their stat data (span `tree_hash_seed_staged_repair`);
+  - `core.autocrlf` is unset or false (the `check-attr` call is bounded by the
+    Git deadline like every other call; a timeout takes the full hash);
   - `check-attr` reports `text`, `eol`, `crlf`, `filter`, `ident` and
     `working-tree-encoding` as unspecified or unset on every tracked path.
 
   Any other case, and any error, takes the full hash. Session gate runs, the
   shared-verdict recheck, native gates, semantic-patch preview and graph
   integrity keep the full hash. `AETHYME_TREE_HASH_SEED=off` disables the
-  seeded hash.
+  seeded hash. Soundness is Git's own: a file is trusted unchanged only while
+  its mtime, ctime, size, inode and owner match the index entry and the entry
+  is older than the index file, as for `git status`; only a rewrite that
+  restores every one of them (to the nanosecond) is invisible, to the seeded
+  hash as to `git status`.
 - **Spans (introduced).** Inside every hash: `tree_hash_index_build` (full
   path only), `tree_hash_tracked_rehash`, `tree_hash_untracked_walk`,
   `tree_hash_untracked_add` and `tree_hash_write_tree`. In the seeded path:
-  `tree_hash_seeded_total`, `tree_hash_seed_index`, `tree_hash_seed_checks`
+  `tree_hash_seeded_total`, `tree_hash_seed_index`,
+  `tree_hash_seed_staged_repair`, `tree_hash_seed_checks`
   and `tree_hash_seed_attributes`. Per call site: `gate_inputs_tree_hash`,
   `gate_shared_wait_tree_hash`, `session_gate_tree_hash`,
   `native_gate_tree_hash`, `semantic_patch_tree_hash` and
@@ -1256,7 +1272,7 @@ are re-read, the way `git status` decides.
 - **Counters (introduced).** `tree_hash_seeded`, or one of
   `tree_hash_seed_fallback_<reason>` with `<reason>` one of `switched_off`,
   `unreadable`, `index_moving`, `timestamp_not_kept`, `entry_flags`, `index_not_head`,
-  `content_conversion` or `git_failed`.
+  `content_conversion` or `git_failed`, or `tree_hash_seed_fs_untrusted`.
 - **Attachment (introduced).** `tree_hash_files` on the command's metric line:
   `hashes`, `tracked_entries` and `untracked_files`, totals over the command.
   `tracked_entries` counts index entries. The full path re-reads all of them;
@@ -6954,8 +6970,8 @@ explicit-only. Trusting a gate-policy change remains a separate decision.
 
 Phase 1 of the checkout lifecycle redesign ([`checkout-lifecycle.md`](checkout-lifecycle.md)): `Broker::snapshot_checkout` writes `refs/aethyme/snapshots/<session-id>` (an envelope commit holding the checkout's HEAD, index, untracked files, working tree, pinned commits and operation state) and nothing else. It is taken before every removal path acts (`finish` cleanup, the retirement lap and its inline form at close, the abandoned-operation archive, park) and by a paced backfill in the artifact worker. In this phase a failed snapshot never blocks the removal; it is counted.
 
-- Spans: `checkout_snapshot` (the whole snapshot), `checkout_snapshot_index` (the index commit I), `checkout_snapshot_untracked` (the untracked listing, size check and commit U), `checkout_snapshot_tree` (the working-tree commit W and the full-tree hash), `checkout_snapshot_ref` (the `update-ref --stdin` transaction), `checkout_snapshot_restore` (`restore_from_snapshot`), `checkout_snapshot_backfill` (one worker pass), `ref_backlog_index_tmp` (the index file rule).
-- Counters: `checkout_snapshot_created`, `checkout_snapshot_reused` (the existing ref already described this HEAD and `working_tree_hash`), `checkout_snapshot_failed_<cause>` with cause `submodule_unsaved`, `nested_repository`, `index_flags`, `too_large`, `deadline`, `git` or `io`; `checkout_snapshot_restore_ok`, `checkout_snapshot_restore_conflicted`, `checkout_snapshot_restore_verify_failed` (and `checkout_snapshot_restore_failed` for a missing snapshot or a Git failure); `checkout_snapshot_backfill_examined`, `_taken`, `_failed`, `_superseded` (a later session owns the folder), `_not_owned`, `_pressure_yield` (memory pressure stopped the pass).
+- Spans: `checkout_snapshot` (the whole snapshot), `checkout_snapshot_index` (the index commit I), `checkout_snapshot_untracked` (the untracked listing, size check and commit U), `checkout_snapshot_tree` (the working-tree commit W and the full-tree hash; inside it `checkout_snapshot_tree_index_copy`, `checkout_snapshot_tree_refresh` (the `add -u`) and `checkout_snapshot_tree_untracked` (the second add of the untracked files)), `checkout_snapshot_ref` (the `update-ref --stdin` transaction), `checkout_snapshot_restore` (`restore_from_snapshot`), `checkout_snapshot_backfill` (one worker pass), `ref_backlog_index_tmp` (the index file rule).
+- Counters: `checkout_snapshot_index_copy_stat_lost` (the index copy could not keep the original's timestamp, so W's index was rebuilt without stat data and every file re-read), `checkout_snapshot_created`, `checkout_snapshot_reused` (the existing ref already described this HEAD and `working_tree_hash`), `checkout_snapshot_failed_<cause>` with cause `submodule_unsaved`, `nested_repository`, `index_flags`, `too_large`, `deadline`, `git` or `io`; `checkout_snapshot_restore_ok`, `checkout_snapshot_restore_conflicted`, `checkout_snapshot_restore_verify_failed` (and `checkout_snapshot_restore_failed` for a missing snapshot or a Git failure); `checkout_snapshot_backfill_examined`, `_taken`, `_failed`, `_superseded` (a later session owns the folder), `_not_owned`, `_pressure_yield` (memory pressure stopped the pass).
 - Attachments: `checkout_snapshot_last_failure` and `checkout_snapshot_backfill_last_failure` carry the cause only, never a path.
 - Backfill: broker meta keys `checkout_snapshot.backfill.cursor` (last closed session examined) and `checkout_snapshot.backfill.next_due_ms`; at most 3 snapshots and 64 sessions per pass within 90 s, every 60 s while work remains and hourly when the cursor wraps with nothing taken. It follows the unattended pressure check of the other worker lanes.
 - Private index rule (`index_temp_files::remove_stale`, meta key `ref_backlog.index_tmp.next_due_ms`, due hourly): removes regular files directly in `<git common dir>/aethyme-broker/indexes/` last modified at least 24 hours ago and named like the broker's own (`index-*.tmp`, `snapshot-*.tmp`, their `.lock` siblings and `.tmp*` pathspec files of a killed command), at most 2,000 per pass. The directory and its `aethyme-broker` parent must be real directories; otherwise the rule is skipped (`index_directory_not_real`). Kept, with a reason: `unrecognised_name`, `too_young`, `not_a_regular_file`, `age_unknown`, `metadata_unreadable`, `entry_unreadable`, `pass_cap`, `remove_failed`. The `ref_backlog` attachment carries `index_tmp` beside `pack_tmp`.
