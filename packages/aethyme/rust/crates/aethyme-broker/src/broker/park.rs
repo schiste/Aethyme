@@ -2369,6 +2369,37 @@ mod tests {
         );
     }
 
+    /// A session whose recorded pid is alive is not parked past an unresolved
+    /// receipt, which records no process of its own.
+    #[test]
+    fn an_idle_session_with_a_live_recorded_pid_is_not_parked_past_a_receipt() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (session, tree) = pushed(&mut broker, "live session pid");
+        leave_unresolved_operation(&mut broker, session.id, "outcome_unknown_receipt");
+        make_idle(&mut broker, &session, &tree);
+        broker
+            .store()
+            .connection()
+            .execute(
+                "UPDATE sessions SET pid = ?1 WHERE id = ?2",
+                rusqlite::params![i64::from(std::process::id()), session.id],
+            )
+            .unwrap();
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let installed = crate::phase_telemetry::install(recorder.clone());
+        let verdict = judge(&broker, session.id);
+        drop(installed);
+        assert_eq!(verdict, Err(ParkRefusal::OperationRunning));
+        assert_eq!(
+            recorder
+                .totals()
+                .1
+                .get("checkout_park_operation_owner_alive_kept"),
+            Some(&1)
+        );
+        assert!(tree.exists());
+    }
+
     /// When the operation lookup itself fails, an idle session is parked
     /// (counted) and a session not idle by age is refused `operation_unknown`.
     #[test]
