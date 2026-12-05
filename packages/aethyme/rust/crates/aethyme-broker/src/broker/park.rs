@@ -343,6 +343,8 @@ pub(crate) enum ParkCheck {
 
 #[cfg(test)]
 thread_local! {
+    /// Test seam: make the park verdict's operation lookup fail.
+    static OPERATION_LOOKUP_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static NEUTERED: std::cell::RefCell<Vec<ParkCheck>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -1031,6 +1033,36 @@ impl Broker {
         })
     }
 
+    /// [`Self::session_operations_unresolved_ignoring_dead_receipts`], with a
+    /// test seam that makes the lookup fail.
+    fn operations_unresolved_for_park(&self, session_id: i64) -> Result<bool, crate::BrokerError> {
+        #[cfg(test)]
+        if OPERATION_LOOKUP_FAILS.with(std::cell::Cell::get) {
+            return Err(rusqlite::Error::InvalidQuery.into());
+        }
+        self.session_operations_unresolved_ignoring_dead_receipts(session_id)
+    }
+
+    /// Whether the owner of an unresolved operation of `session` may still be
+    /// alive: a coordinated write whose owner pid (or recorded provider
+    /// process) is not proven gone, or a recorded session pid still alive.
+    /// Guarded-exec receipts record no process, so they never prove a live
+    /// owner here.
+    fn unresolved_operation_owner_alive(
+        &self,
+        session: &Session,
+    ) -> Result<bool, crate::BrokerError> {
+        let _span = crate::phase_telemetry::span("checkout_park_operation_owner");
+        if session.pid.is_some_and(crate::broker::session_pid_alive) {
+            return Ok(true);
+        }
+        Ok(self
+            .store_ref()
+            .unresolved_write_operations(session.id)?
+            .iter()
+            .any(|operation| !crate::operations::operation_owner_proven_gone(operation)))
+    }
+
     /// Whether `session`'s checkout may be parked now, without changing
     /// anything: the proofs of the module documentation, cheapest first. What
     /// the checkout holds is the snapshot's to say (taken next, by
@@ -1121,15 +1153,27 @@ impl Broker {
             // would lose: the session, its branch, its records and the
             // snapshot ref all stay. Idle for the whole window, an
             // unresolved or unknown result is overridden (as retirement's
-            // 3-day deadline does); before it, it still refuses. The
-            // process-use, gate, worktree-state and snapshot checks run
-            // regardless.
-            match self.session_operations_unresolved_ignoring_dead_receipts(session.id) {
+            // 3-day deadline does) unless the record's owner is still alive:
+            // `last_activity_at` moves only with agent-hook activity, so a
+            // command queued behind a lock can outlive the window. Before
+            // the window it still refuses. The process-use, gate,
+            // worktree-state and snapshot checks run regardless.
+            match self.operations_unresolved_for_park(session.id) {
                 Ok(false) => {}
-                Ok(true) if idle_by_age => crate::phase_telemetry::add(
-                    "checkout_park_operation_unresolved_overridden",
-                    Duration::ZERO,
-                ),
+                Ok(true) if idle_by_age => match self.unresolved_operation_owner_alive(session) {
+                    Ok(false) => crate::phase_telemetry::add(
+                        "checkout_park_operation_unresolved_overridden",
+                        Duration::ZERO,
+                    ),
+                    Ok(true) => {
+                        crate::phase_telemetry::add(
+                            "checkout_park_operation_owner_alive_kept",
+                            Duration::ZERO,
+                        );
+                        return Err(ParkRefusal::OperationRunning);
+                    }
+                    Err(_) => return Err(ParkRefusal::OperationUnknown),
+                },
                 Ok(true) => return Err(ParkRefusal::OperationRunning),
                 Err(_) if idle_by_age => crate::phase_telemetry::add(
                     "checkout_park_operation_unknown_overridden",
@@ -2146,37 +2190,101 @@ mod tests {
         );
     }
 
-    /// An unresolved operation record of the given kind on `session`.
+    /// A pid that is proven gone: a child that has exited and been reaped.
+    fn dead_pid() -> i64 {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = i64::from(child.id());
+        child.wait().unwrap();
+        pid
+    }
+
+    /// An unresolved operation record of the given kind on the session; the
+    /// `live_owner_*` kinds are owned by this test process, the others by a
+    /// process proven gone.
     fn leave_unresolved_operation(broker: &mut crate::Broker, session_id: i64, kind: &str) {
-        if kind == "outcome_unknown_receipt" {
-            let receipt = broker
-                .store()
-                .begin_guarded_exec_receipt(session_id)
-                .unwrap();
-            broker
-                .store()
-                .connection()
-                .execute(
-                    "UPDATE guarded_exec_receipts SET phase = 'outcome_unknown', \
-                     command_outcome = 'unknown' WHERE receipt_id = ?1",
-                    [receipt],
-                )
-                .unwrap();
-        } else {
-            broker
-                .store()
-                .connection()
-                .execute(
-                    "INSERT INTO coordinated_operations (session_id, provider, repository, \
-                     scope, effect, status, command_json, pid, created_at, updated_at) \
-                     VALUES (?1, 'git', 'fixture', 'scope', 'write', 'running', '[]', 1, 1, 1)",
-                    [session_id],
-                )
-                .unwrap();
+        match kind {
+            "outcome_unknown_receipt" => {
+                let receipt = broker
+                    .store()
+                    .begin_guarded_exec_receipt(session_id)
+                    .unwrap();
+                broker
+                    .store()
+                    .connection()
+                    .execute(
+                        "UPDATE guarded_exec_receipts SET phase = 'outcome_unknown', \
+                         command_outcome = 'unknown' WHERE receipt_id = ?1",
+                        [receipt],
+                    )
+                    .unwrap();
+            }
+            // Written just now, so the orphan rule (quiet for the stale grace)
+            // does not already ignore it: only the idle window overrides it.
+            "running_operation" => {
+                leave_write(
+                    broker,
+                    session_id,
+                    "running",
+                    dead_pid(),
+                    crate::clock::epoch_ms(),
+                );
+            }
+            "prepared_operation" => {
+                leave_write(
+                    broker,
+                    session_id,
+                    "prepared",
+                    dead_pid(),
+                    crate::clock::epoch_ms(),
+                );
+            }
+            "live_owner_prepared" => {
+                leave_write(
+                    broker,
+                    session_id,
+                    "prepared",
+                    i64::from(std::process::id()),
+                    crate::clock::epoch_ms(),
+                );
+            }
+            "live_owner_running" => {
+                leave_write(
+                    broker,
+                    session_id,
+                    "running",
+                    i64::from(std::process::id()),
+                    crate::clock::epoch_ms(),
+                );
+            }
+            other => panic!("{other}"),
         }
     }
 
-    const UNRESOLVED_KINDS: [&str; 2] = ["outcome_unknown_receipt", "running_operation"];
+    fn leave_write(
+        broker: &mut crate::Broker,
+        session_id: i64,
+        status: &str,
+        pid: i64,
+        at_ms: i64,
+    ) {
+        broker
+            .store()
+            .connection()
+            .execute(
+                "INSERT INTO coordinated_operations (session_id, provider, repository, \
+                 scope, effect, status, command_json, pid, created_at, updated_at) \
+                 VALUES (?1, 'git', 'fixture', 'scope', 'write', ?2, '[]', ?3, ?4, ?4)",
+                rusqlite::params![session_id, status, pid, at_ms],
+            )
+            .unwrap();
+    }
+
+    const UNRESOLVED_KINDS: [&str; 3] = [
+        "outcome_unknown_receipt",
+        "running_operation",
+        "prepared_operation",
+    ];
+    const LIVE_OWNER_KINDS: [&str; 2] = ["live_owner_prepared", "live_owner_running"];
 
     /// Idle for the whole window, a session with an unresolved operation
     /// record is parked and the override is counted; the record is untouched.
@@ -2219,6 +2327,72 @@ mod tests {
                 .unwrap();
             assert_eq!(records, 1, "{kind}: the record is kept");
         }
+    }
+
+    /// An idle session whose unresolved coordinated write is owned by a live
+    /// process (a command queued behind a lock) is not parked.
+    #[test]
+    fn an_idle_session_with_a_live_operation_owner_is_not_parked() {
+        let (_owner, _storage, mut broker) = fixture();
+        let mut trees = Vec::new();
+        let mut sessions = Vec::new();
+        for kind in LIVE_OWNER_KINDS {
+            let (session, tree) = pushed(&mut broker, kind);
+            leave_unresolved_operation(&mut broker, session.id, kind);
+            sessions.push(session);
+            trees.push(tree);
+        }
+        // Starting a session refreshes the others' status: idle them last.
+        for (session, tree) in sessions.iter().zip(&trees) {
+            make_idle(&mut broker, session, tree);
+        }
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let installed = crate::phase_telemetry::install(recorder.clone());
+        let report = pass(&mut broker);
+        drop(installed);
+        assert_eq!(report.parked + report.parked_dirty, 0, "{report:#?}");
+        assert_eq!(
+            report.refused.get("operation_running"),
+            Some(&2),
+            "{report:#?}"
+        );
+        assert!(trees.iter().all(|tree| tree.exists()));
+        let counters = recorder.totals().1;
+        assert_eq!(
+            counters.get("checkout_park_operation_owner_alive_kept"),
+            Some(&2),
+            "{counters:?}"
+        );
+        assert_eq!(
+            counters.get("checkout_park_operation_unresolved_overridden"),
+            None
+        );
+    }
+
+    /// When the operation lookup itself fails, an idle session is parked
+    /// (counted) and a session not idle by age is refused `operation_unknown`.
+    #[test]
+    fn a_failed_operation_lookup_is_overridden_only_when_idle() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (stale, _stale_tree) = pushed(&mut broker, "lookup fails, stale");
+        let (idle, idle_tree) = pushed(&mut broker, "lookup fails, idle");
+        make_stale(&mut broker, &stale);
+        make_idle(&mut broker, &idle, &idle_tree);
+        OPERATION_LOOKUP_FAILS.with(|fails| fails.set(true));
+        assert_eq!(judge(&broker, stale.id), Err(ParkRefusal::OperationUnknown));
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let installed = crate::phase_telemetry::install(recorder.clone());
+        let verdict = judge(&broker, idle.id);
+        drop(installed);
+        OPERATION_LOOKUP_FAILS.with(|fails| fails.set(false));
+        assert!(verdict.is_ok(), "{verdict:?}");
+        assert_eq!(
+            recorder
+                .totals()
+                .1
+                .get("checkout_park_operation_unknown_overridden"),
+            Some(&1)
+        );
     }
 
     /// Before the idle window the same records still refuse.
