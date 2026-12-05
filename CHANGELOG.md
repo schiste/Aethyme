@@ -4,6 +4,33 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.226] - 2026-12-05
+
+### Fixed
+
+- **Parking no longer fails every snapshot on its deadline.**
+  - **The cause:** the park snapshot got half of what remained of a per-checkout deadline of 20 s or less, itself taken from the park pass's share of the run (about 10 s).
+  - **The effect:** on the busiest repository, where worktrees sit on an external SSD, every park snapshot stopped at about 7.4 s: 11 of 11 failed on their deadline and nothing was parked. The checkout was judged again every lap with the same budget.
+  - **The change:** the snapshot gets its own fresh budget of 60 s after the verdict, as the move already gets 30 s.
+  - **Bounded cost:** a pass ends after the first snapshot that needed more than the old share, and the lane continues on the next run. This runs only in the background artifact worker.
+  - **No stall:** a snapshot that still fails on its 60 s deadline is a new lasting refusal, `snapshot_deadline`. Its session is backed off for 2 h, or less if its activity moves, and the pass goes on to the next candidate, so one slow checkout cannot stall the lane (#2206).
+
+### Added
+
+- **New counters:**
+  - `checkout_park_pass_stopped_after_snapshot`;
+  - `checkout_park_snapshot_deadline_backed_off`;
+  - `checkout_park_refused_snapshot_deadline` and its hard-stop counter.
+- **New values:**
+  - `checkout_park_snapshot_pass_share` (the share the old rule would have granted);
+  - `checkout_park_snapshot_past_deadline`.
+- All are documented in `cross-process-consumers.md` (#2206).
+
+### Build and release
+
+- **No CI change in this release:** the per-release CI rule is waived for the cleanup work.
+- **0.8.225 on the busiest repository:** the `operation_running` park refusals went from 26 of 35 examinations to 0. 8 records were overridden. The snapshot deadline then became the only refusal.
+
 ## [0.8.225] - 2026-12-05
 
 ### Changed
