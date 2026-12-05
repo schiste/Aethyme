@@ -1190,6 +1190,11 @@ fn a_repository_config_cannot_blind_the_recheck_to_a_same_size_edit() {
     git(root, &["update-index", "--really-refresh"]);
     let snapshot = take(root, 1);
     assert!(still_held(root, &snapshot));
+    // Git compares the inode change time at the file system's own granularity,
+    // and some Git builds compare whole seconds only: an edit in the same
+    // second as the refresh would leave nothing for the recheck to see, with
+    // or without the forced setting. Wait for the next second.
+    std::thread::sleep(Duration::from_millis(1100));
     write(root, "tracked.txt", "BASELINE\n");
     set_mtime("tracked.txt");
     assert!(!still_held(root, &snapshot));
@@ -1250,6 +1255,26 @@ fn staged_content_the_working_file_no_longer_shows_is_not_held() {
     let again = take(root, 1);
     assert!(!again.reused, "{again:?}");
     assert!(still_held(root, &again));
+}
+
+#[test]
+fn a_racy_stamp_that_reads_back_later_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let copy = dir.path().join("index");
+    std::fs::write(&copy, b"x").unwrap();
+    stamp_racy(&copy, |path| std::fs::metadata(path)?.modified()).unwrap();
+    let later = std::time::UNIX_EPOCH + Duration::from_secs(5);
+    let error = stamp_racy(&copy, |_| Ok(later)).unwrap_err();
+    assert!(matches!(error, SnapshotError::Io(_)), "{error}");
+}
+
+#[test]
+fn a_checkout_with_nothing_tracked_hashes_instead_of_failing_add() {
+    let fixture = init(false);
+    let empty = Ctx::new(&fixture.root, None).unwrap().empty_tree().unwrap();
+    assert_eq!(working_tree_hash_of(&fixture.root).unwrap(), empty);
+    write(&fixture.root, "loose.txt", "loose\n");
+    assert_ne!(working_tree_hash_of(&fixture.root).unwrap(), empty);
 }
 
 #[test]
