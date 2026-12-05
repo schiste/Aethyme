@@ -22,8 +22,8 @@ schedule determines whether the review must also match the base. If the
 router already recorded a review for the same head on a previous base, sync
 the session and request a review for the new head.
 
-The broker reads policy from the provider's base commit for the default
-branch. For other branches in repositories with a locally known upstream
+The broker reads policy from the live provider base branch tip for the default
+branch. GitHub can retain an earlier pull request base OID after that branch moves. For other branches in repositories with a locally known upstream
 default, it uses the fetched default's committed policy. Refresh that ref
 before relying on the policy for a stacked pull request. Committing proposed
 policy to an agent branch does not update the fetched default's policy.

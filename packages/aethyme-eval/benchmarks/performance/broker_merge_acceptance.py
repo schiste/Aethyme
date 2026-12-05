@@ -47,7 +47,7 @@ def evaluate(binary, git, output):
         gh.write_text(
             '#!/bin/sh\n'
             'case "$1 $2" in\n'
-            f'  "pr view") cat {shlex.quote(str(provider_refs))} ;;\n'
+            f'  "api graphql") cat {shlex.quote(str(provider_refs))} ;;\n'
             f'  "pr merge") printf "%s\\n" "$@" >> {shlex.quote(str(witness))} ;;\n'
             '  *) exit 64 ;;\n'
             'esac\n',
@@ -55,10 +55,14 @@ def evaluate(binary, git, output):
         )
 
         def merge(label, candidate, expected_refusal=None):
-            provider_refs.write_bytes(canonical_json_bytes({
-                'baseRefName': 'main', 'baseRefOid': base,
-                'headRefName': session['branch'], 'headRefOid': candidate,
-            }))
+            provider_refs.write_bytes(canonical_json_bytes({'data': {'repository': {
+                'pullRequest': {
+                    'baseRefName': 'main',
+                    'baseRefOid': playground['baseline_commit'],
+                    'baseRef': {'name': 'main', 'target': {'oid': base}},
+                    'headRefName': session['branch'], 'headRefOid': candidate,
+                },
+            }}}))
             argv = [
                 str(binary), 'broker', 'advanced', 'gh', '--session', str(session['id']),
                 '--repo', WORKTREE_REPO, '--reason', 'synthetic Playground evaluation',

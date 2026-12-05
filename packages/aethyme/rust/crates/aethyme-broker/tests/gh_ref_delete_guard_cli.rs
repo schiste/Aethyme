@@ -20,10 +20,10 @@ mod common;
 
 const HEAD_OID: &str = "1111111111111111111111111111111111111111";
 
-/// `pr view` answers with the head the test sets (or fails, or returns
+/// The ref lookup answers with the head the test sets (or fails, or returns
 /// garbage); every other call is logged with its exact argv.
 const FAKE_GH: &str = r#"#!/bin/sh
-if [ "$1 $2" = 'pr view' ]; then
+if [ "$1 $2" = 'api graphql' ]; then
   case "$AETHYME_FAKE_VIEW" in
     fail) echo 'GraphQL: Could not resolve to a PullRequest' >&2; exit 1 ;;
     garbage) echo 'not json'; exit 0 ;;
@@ -36,8 +36,9 @@ if [ "$1 $2" = 'pr view' ]; then
       touch "$AETHYME_FAKE_GH_LOG.viewed"
     fi
   fi
-  printf '{"headRefName":"%s","headRefOid":"%s","baseRefName":"%s","baseRefOid":"%s"}\n' \
-    "$AETHYME_FAKE_HEAD" "$AETHYME_FAKE_OID" "${AETHYME_FAKE_BASE:-main}" "$base_oid"
+  base_name=${AETHYME_FAKE_BASE:-main}
+  printf '{"data":{"repository":{"pullRequest":{"headRefName":"%s","headRefOid":"%s","baseRefName":"%s","baseRefOid":"%s","baseRef":{"name":"%s","target":{"oid":"%s"}}}}}}\n' \
+    "$AETHYME_FAKE_HEAD" "$AETHYME_FAKE_OID" "$base_name" "$AETHYME_FAKE_OID" "$base_name" "$base_oid"
   exit 0
 fi
 printf '%s\n' "$*" >> "$AETHYME_FAKE_GH_LOG"
@@ -174,6 +175,10 @@ impl Fixture {
             .env("GIT_SSH_COMMAND", "false")
             .env_remove("GH_HOST")
             .env("AETHYME_FAKE_OID", HEAD_OID)
+            .env(
+                "AETHYME_FAKE_BASE_OID",
+                git(self.repo.path(), &["rev-parse", "main"]),
+            )
             .env("AETHYME_FAKE_GH_LOG", self.log());
         for (key, value) in env {
             command.env(key, value);

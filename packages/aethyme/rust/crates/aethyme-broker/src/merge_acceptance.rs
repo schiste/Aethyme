@@ -159,19 +159,12 @@ fn evaluate(
         {
             // A stacked PR's base branch can contain proposed policy edits.
             // Use the tracked default's committed rules on that lane.
-            Some(commit.as_str())
-        } else if refs.base_oid.is_empty() {
-            upstream.as_ref().map(|(_, oid)| oid.as_str())
+            commit.as_str()
         } else {
-            if !matches!(refs.base_oid.len(), 40 | 64)
-                || repo.resolve_ref(&refs.base_oid).as_deref() != Some(refs.base_oid.as_str())
-            {
+            if repo.resolve_ref(&refs.base_oid).as_deref() != Some(refs.base_oid.as_str()) {
                 return Err("the provider base commit is unavailable locally; sync or fetch the exact base before retrying".into());
             }
-            Some(refs.base_oid.as_str())
-        };
-        let Some(source) = source else {
-            return Ok(false);
+            refs.base_oid.as_str()
         };
         let Some(config) = repo
             .config_at_resolved_commit_checked(source, "config")
@@ -191,9 +184,6 @@ fn evaluate(
     };
     if !policy.active() {
         return Ok(false);
-    }
-    if refs.base_oid.is_empty() || !matches!(refs.head_oid.len(), 40 | 64) {
-        return Err("the provider did not return full commit IDs for both sides".into());
     }
     if request.args.iter().any(|arg| arg == "--rebase") && !policy.required_gates.is_empty() {
         return Err("submission gates verify a merged tree; use --squash or --merge".into());
