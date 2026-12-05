@@ -23,7 +23,8 @@ const HEAD_OID: &str = "1111111111111111111111111111111111111111";
 /// The ref lookup answers with the head the test sets (or fails, or returns
 /// garbage); every other call is logged with its exact argv.
 const FAKE_GH: &str = r#"#!/bin/sh
-if [ "$1 $2" = 'api graphql' ]; then
+if [ "$1 $2 $3 $4" = 'api graphql --hostname github.com' ] &&
+   [ "${6#query=query}" != "$6" ]; then
   case "$AETHYME_FAKE_VIEW" in
     fail) echo 'GraphQL: Could not resolve to a PullRequest' >&2; exit 1 ;;
     garbage) echo 'not json'; exit 0 ;;
