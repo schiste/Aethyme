@@ -7129,3 +7129,26 @@ Measured on Mockup with 0.8.226: of 15 park examinations, 4 parked and 9 were re
 - A refusal at the precheck (before any snapshot) does not end the pass: no snapshot was spent. One raised under the claim after an over-share snapshot can only come from a race and ends the pass like any other (`checkout_park_pass_stopped_after_snapshot`), so the fresh snapshot budget is spent once per pass.
 - Counter `checkout_park_checkout_busy_error`: the lock or its marker inventory could not be read (an `io::Error`, which can be persistent: malformed inventory, an empty marker). It still refuses as transient `checkout_busy`, and also adds `checkout_park_refused_checkout_busy`; this counter makes it visible apart from a lock held right now.
 - Expected effect, to check against `checkout_park_refused_checkout_busy`, `checkout_park_pass_stopped_after_snapshot` and `checkout_park_snapshot` span counts after release.
+
+## Repository merge acceptance
+
+`broker advanced gh … -- pr merge` reads the provider's `baseRefOid`
+alongside the head and branch names. Repositories can declare
+`[merge_acceptance]` in committed `.aethyme/config.toml` (or its YAML
+equivalent) with `required_gates` and `required_reviews`. Both are lists
+of names and default to empty. The coordinated merge lane returns an
+invalid-operation refusal before invoking the GitHub write if evidence
+is missing. See [Merge acceptance](../guides/merge-acceptance.md).
+
+Command metrics include `pr_merge_acceptance` for the whole decision,
+`pr_merge_acceptance_policy` for committed policy reads,
+`pr_merge_acceptance_gates` for receipt lookup and candidate simulation,
+and `pr_merge_acceptance_reviews` for ledger lookup and verification.
+One zero-duration marker records the outcome per decision:
+`pr_merge_acceptance_disabled`, `pr_merge_acceptance_pass`, or
+`pr_merge_acceptance_refused`. They carry no repository identifiers,
+paths, policy values or task text.
+
+For opted-in merges, `pr_merge_acceptance_revalidate` times a bounded
+provider read under the write lane. `pr_merge_acceptance_candidate_unconfirmed`
+counts cases where that read could not confirm the planned candidate.

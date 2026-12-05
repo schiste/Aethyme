@@ -28,8 +28,16 @@ if [ "$1 $2" = 'pr view' ]; then
     fail) echo 'GraphQL: Could not resolve to a PullRequest' >&2; exit 1 ;;
     garbage) echo 'not json'; exit 0 ;;
   esac
-  printf '{"headRefName":"%s","headRefOid":"%s","baseRefName":"%s"}\n' \
-    "$AETHYME_FAKE_HEAD" "$AETHYME_FAKE_OID" "${AETHYME_FAKE_BASE:-main}"
+  base_oid=$AETHYME_FAKE_BASE_OID
+  if [ -n "$AETHYME_FAKE_MOVED_BASE" ]; then
+    if [ -e "$AETHYME_FAKE_GH_LOG.viewed" ]; then
+      base_oid=$AETHYME_FAKE_MOVED_BASE
+    else
+      touch "$AETHYME_FAKE_GH_LOG.viewed"
+    fi
+  fi
+  printf '{"headRefName":"%s","headRefOid":"%s","baseRefName":"%s","baseRefOid":"%s"}\n' \
+    "$AETHYME_FAKE_HEAD" "$AETHYME_FAKE_OID" "${AETHYME_FAKE_BASE:-main}" "$base_oid"
   exit 0
 fi
 printf '%s\n' "$*" >> "$AETHYME_FAKE_GH_LOG"
@@ -60,7 +68,7 @@ struct Fixture {
     other: Session,
 }
 
-fn git(repo: &Path, args: &[&str]) {
+fn git(repo: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
         .args(args)
         .current_dir(repo)
@@ -71,6 +79,7 @@ fn git(repo: &Path, args: &[&str]) {
         .output()
         .unwrap();
     assert!(output.status.success(), "git {args:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
 impl Fixture {
@@ -1123,5 +1132,116 @@ fn a_brokered_merge_without_a_graph_policy_says_nothing_about_the_graph() {
         !stderr(&output).contains("[graph-integrity]"),
         "{}",
         stderr(&output)
+    );
+}
+
+#[test]
+fn repository_merge_acceptance_requires_both_evidence_types() {
+    use aethyme_broker::{BrokerStore, MergeStatus, ReviewVerdict};
+
+    let fixture = Fixture::new();
+    let repo = fixture.repo.path();
+    std::fs::create_dir_all(repo.join(".aethyme")).unwrap();
+    std::fs::write(
+        repo.join(".aethyme/config.toml"),
+        "[merge_acceptance]\nrequired_gates = ['quick']\nrequired_reviews = ['maintainer']\n",
+    )
+    .unwrap();
+    git(repo, &["add", "-f", ".aethyme/config.toml"]);
+    git(repo, &["commit", "-qm", "configure acceptance"]);
+    let base = git(repo, &["rev-parse", "HEAD"]);
+    std::fs::write(repo.join("a.txt"), "changed\n").unwrap();
+    git(repo, &["commit", "-qam", "candidate"]);
+    let head = git(repo, &["rev-parse", "HEAD"]);
+    let tree = git(repo, &["rev-parse", "HEAD^{tree}"]);
+    let merge = || {
+        fixture.gh_env(
+            &[],
+            &["pr", "merge", "7", "--squash"],
+            &fixture.own.branch,
+            &[
+                ("AETHYME_FAKE_BASE_OID", &base),
+                ("AETHYME_FAKE_OID", &head),
+            ],
+        )
+    };
+
+    assert_refused(&fixture, &merge(), "no verified submission");
+    let mut store = BrokerStore::open_in_repo(repo).unwrap();
+    let entry = store
+        .submit(fixture.own.id.parse().unwrap(), &head, &base)
+        .unwrap();
+    store
+        .set_merge_status(
+            entry.id,
+            MergeStatus::Verified,
+            Some(&tree),
+            Some(&serde_json::json!({"base": base, "gates": []}).to_string()),
+        )
+        .unwrap();
+    assert_refused(&fixture, &merge(), "required gate \"quick\" has no pass");
+    let details = serde_json::json!({"base": base, "gates": [{"gate": "quick", "status": "pass", "tree_hash": tree}]});
+    store
+        .set_merge_status(
+            entry.id,
+            MergeStatus::Verified,
+            Some(&tree),
+            Some(&details.to_string()),
+        )
+        .unwrap();
+    assert_refused(
+        &fixture,
+        &merge(),
+        "required review \"maintainer\" has no passing completion",
+    );
+    assert_eq!(fixture.journaled(), 0);
+
+    let (review, _) = store
+        .record_review_request(
+            "schiste/Aethyme",
+            7,
+            "maintainer",
+            &head,
+            Some(&base),
+            "fixture",
+            1,
+        )
+        .unwrap();
+    store
+        .complete_review_request(
+            review.id,
+            &head,
+            ReviewVerdict::Pass,
+            "fixture",
+            None,
+            None,
+            2,
+        )
+        .unwrap();
+    let moved = fixture.gh_env(
+        &[],
+        &["pr", "merge", "7", "--squash"],
+        &fixture.own.branch,
+        &[
+            ("AETHYME_FAKE_BASE_OID", &base),
+            ("AETHYME_FAKE_OID", &head),
+            ("AETHYME_FAKE_MOVED_BASE", &head),
+        ],
+    );
+    assert!(!moved.status.success());
+    assert!(
+        stderr(&moved)
+            .contains("changed or could not be verified after waiting for the merge lane"),
+        "{}",
+        stderr(&moved)
+    );
+    assert!(fixture.ran().is_empty(), "the provider write must not run");
+
+    let merged = merge();
+    assert!(merged.status.success(), "{}", stderr(&merged));
+    assert!(
+        fixture
+            .ran()
+            .contains(&format!("pr merge 7 --squash --match-head-commit {head}"))
     );
 }

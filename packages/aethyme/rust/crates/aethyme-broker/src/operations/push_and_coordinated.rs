@@ -3201,11 +3201,26 @@ impl Broker {
             Ok(refs) => refs,
             Err(why) => return refuse(why),
         };
+        let accepted = crate::merge_acceptance::check(self, request, target, &number, &refs)
+            .map_err(|reason| BrokerOpError::InvalidCoordinatedOperation { reason })?;
         self.advise_pr_merge_graph_integrity(request.session_id, cwd, &number, &refs.head_oid);
         // The head may be deleted (rewrite); the base is advanced.
         let targets = GhRefTargets {
-            rewrite: vec![refs.head],
-            advance: vec![refs.base],
+            rewrite: vec![refs.head.clone()],
+            advance: vec![refs.base.clone()],
+            acceptance_candidate: if accepted {
+                Some((
+                    number.clone(),
+                    PullRequestRefs {
+                        head: refs.head,
+                        base: refs.base,
+                        head_oid: refs.head_oid.clone(),
+                        base_oid: refs.base_oid,
+                    },
+                ))
+            } else {
+                None
+            },
         };
         match match_head_commit {
             Some(sha) if sha != refs.head_oid => refuse(format!(
@@ -3613,7 +3628,7 @@ impl Broker {
             authorization_reason =
                 authorization_reason.map(|reason| format!("{reason} [ref-write-acknowledged]"));
         }
-        let gh_targets = if request.provider == OperationProvider::Github {
+        let mut gh_targets = if request.provider == OperationProvider::Github {
             let (targets, bound_args) =
                 self.check_gh_ref_write(&request, cwd, github_target.as_ref())?;
             if let Some(args) = bound_args {
@@ -3632,6 +3647,7 @@ impl Broker {
             .chain(&gh_targets.advance)
             .cloned()
             .collect();
+        let acceptance_candidate = gh_targets.acceptance_candidate.take();
         if let Some(owner) = self.refuse_foreign_session_branches(&request, effect, gh_targets)? {
             // Recorded with the authorization, so the journal says which
             // session's branch this operation was allowed to touch.
@@ -4932,6 +4948,26 @@ impl Broker {
             return Err(BrokerOpError::InvalidCoordinatedOperation { reason });
         }
 
+        if let Some((number, expected)) = acceptance_candidate {
+            let _phase = crate::phase_telemetry::span("pr_merge_acceptance_revalidate");
+            let current = verify_github_origin(cwd, github_target.as_ref())
+                .and_then(|target| gh_pr_refs(&number, cwd, target));
+            if current.as_ref() != Ok(&expected) {
+                self.resolve_unstarted_operation(
+                    queued_operation_id,
+                    "merge_candidate_unconfirmed",
+                );
+                crate::phase_telemetry::add(
+                    "pr_merge_acceptance_candidate_unconfirmed",
+                    Duration::ZERO,
+                );
+                return Err(BrokerOpError::InvalidCoordinatedOperation {
+                    reason: format!(
+                        "PR #{number} changed or could not be verified after waiting for the merge lane; obtain current evidence and retry"
+                    ),
+                });
+            }
+        }
         // A bounded request may spend its entire budget in revalidation or
         // push planning. It has not started the provider command in this
         // case, so leave the prepared journal row failed rather than claiming

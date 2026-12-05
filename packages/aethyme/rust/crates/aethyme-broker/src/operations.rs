@@ -2892,6 +2892,7 @@ struct GhRefTargets {
     rewrite: Vec<String>,
     /// Only advanced (a merge's base, a PR's chosen base).
     advance: Vec<String>,
+    acceptance_candidate: Option<(String, PullRequestRefs)>,
 }
 
 impl GhRefTargets {
@@ -2899,6 +2900,7 @@ impl GhRefTargets {
         Self {
             rewrite,
             advance: Vec::new(),
+            acceptance_candidate: None,
         }
     }
 
@@ -2906,6 +2908,7 @@ impl GhRefTargets {
         Self {
             rewrite: Vec::new(),
             advance,
+            acceptance_candidate: None,
         }
     }
 
@@ -3177,10 +3180,12 @@ fn same_directory(left: &Path, right: &Path) -> bool {
 }
 
 /// The branches a pull request joins, read in one call.
-struct PullRequestRefs {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PullRequestRefs {
     head: String,
-    head_oid: String,
-    base: String,
+    pub(crate) head_oid: String,
+    pub(crate) base: String,
+    pub(crate) base_oid: String,
 }
 
 /// The head branch, head commit and base branch of pull request `number`,
@@ -3190,19 +3195,25 @@ fn gh_pr_refs(
     cwd: &Path,
     target: &crate::ResolvedGithubTarget,
 ) -> Result<PullRequestRefs, String> {
-    let output = provider_command(OperationProvider::Github)
+    let mut command = provider_command(OperationProvider::Github);
+    command
         .args([
             "pr",
             "view",
             number,
             "--json",
-            "headRefName,headRefOid,baseRefName",
+            "headRefName,headRefOid,baseRefName,baseRefOid",
         ])
         .current_dir(cwd)
-        .stdin(Stdio::null())
-        .env("GH_REPO", &target.display_slug)
-        .output()
-        .map_err(|error| format!("cannot run gh pr view {number}: {error}"))?;
+        .env("GH_REPO", &target.display_slug);
+    let output = output_within(
+        command,
+        AdmissionDeadline::start_with_budget(Some(Duration::from_secs(10))),
+        &target.display_slug,
+        "reading pull request refs",
+        None,
+    )
+    .map_err(|error| error.to_string())?;
     if !output.status.success() {
         return Err(format!(
             "gh pr view {number} failed: {}",
@@ -3232,6 +3243,7 @@ fn gh_pr_refs(
         head,
         head_oid,
         base,
+        base_oid: field("baseRefOid"),
     })
 }
 
