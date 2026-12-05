@@ -24,8 +24,12 @@ printf '%s\n' "$*" >> "$D/log"
 respond() {
   key="$1"
   n=$(cat "$D/$key.count" 2>/dev/null || echo 0)
-  n=$((n + 1))
-  echo "$n" > "$D/$key.count"
+  if [ "${2-}" = peek ]; then
+    if [ "$n" -eq 0 ]; then n=1; fi
+  else
+    n=$((n + 1))
+    echo "$n" > "$D/$key.count"
+  fi
   while [ "$n" -gt 0 ] && [ ! -f "$D/$key.$n" ]; do n=$((n - 1)); done
   if [ "$n" -eq 0 ]; then echo "no scripted response for $key" >&2; exit 1; fi
   cat "$D/$key.$n"
@@ -34,17 +38,19 @@ respond() {
 fail_if() {
   if [ -f "$D/fail-$1" ]; then cat "$D/fail-$1" >&2; exit 1; fi
 }
+read_pr() {
+  n="$1"
+  k="pr-$n"
+  for m in merged updated; do
+    if [ -f "$D/mark-$m-$n" ] && [ -f "$D/pr-$n@$m.1" ]; then k="pr-$n@$m"; break; fi
+  done
+  respond "$k" "${2-}"
+}
 case "$1" in
   pr)
     n="$3"
     case "$2" in
-      view)
-        k="pr-$n"
-        for m in merged updated; do
-          if [ -f "$D/mark-$m-$n" ] && [ -f "$D/pr-$n@$m.1" ]; then k="pr-$n@$m"; break; fi
-        done
-        respond "$k"
-        ;;
+      view) read_pr "$n" ;;
       ready) fail_if "ready-$n"; touch "$D/mark-ready-$n"; exit 0 ;;
       update-branch) fail_if "update-$n"; touch "$D/mark-updated-$n"; exit 0 ;;
       merge) fail_if "merge-$n"; touch "$D/mark-merged-$n"; exit 0 ;;
@@ -56,10 +62,19 @@ case "$1" in
   api)
     path="$2"
     case "$path" in
-      */compare/*) respond "compare-${path##*...}" ;;
+      graphql)
+        for arg in "$@"; do
+          case "$arg" in number=*) n=${arg#number=} ;; esac
+        done
+        pr=$(read_pr "$n" peek) || exit "$?"
+        base=$(git rev-parse refs/heads/main) || exit "$?"
+        pr=$(printf '%s' "$pr" | sed "s/\"baseRefName\":\"main\"/\"baseRefName\":\"main\",\"baseRef\":{\"name\":\"main\",\"target\":{\"oid\":\"$base\"}}/")
+        printf '{"data":{"repository":{"pullRequest":%s}}}\n' "$pr"
+        ;;
+      */compare/*) respond "compare-$(printf '%.3s' "${path##*...}")" ;;
       */check-runs*)
         sha="${path#*/commits/}"
-        respond "checks-${sha%%/*}"
+        respond "checks-$(printf '%.3s' "${sha%%/*}")"
         ;;
       */actions/runs*event=push*) respond "pushes" ;;
       */actions/runs*)
@@ -98,6 +113,7 @@ fn git(repo: &Path, args: &[&str]) {
 }
 
 fn pr(number: u64, state: &str, draft: bool, head: &str, merge: Option<&str>) -> String {
+    let head = head[..1].repeat(40);
     let merge = merge.map_or("null".to_string(), |oid| format!(r#"{{"oid":"{oid}"}}"#));
     format!(
         r#"{{"number":{number},"state":"{state}","isDraft":{draft},"headRefName":"agent/pr-{number}","headRefOid":"{head}","baseRefName":"main","mergeCommit":{merge}}}"#
@@ -300,7 +316,7 @@ fn a_draft_behind_its_base_is_readied_updated_verified_and_merged() {
         vec![
             "pr ready 5",
             "pr update-branch 5",
-            "pr merge 5 --merge --match-head-commit bbb",
+            "pr merge 5 --merge --match-head-commit bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         ],
         "{}",
         text(&output)
@@ -361,7 +377,7 @@ fn a_head_that_moves_while_checks_run_stops_the_chain() {
     assert_eq!(output.status.code(), Some(3), "{}", text(&output));
     assert!(fixture.writes().is_empty(), "{}", fixture.log());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("moved from aaa to ccc"), "{stdout}");
+    assert!(stdout.contains("moved from aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa to cccccccccccccccccccccccccccccccccccccccc"), "{stdout}");
 }
 
 /// A red default branch after a merge stops the chain: landing more on top
@@ -387,7 +403,7 @@ fn a_red_base_after_a_merge_stops_the_chain() {
     assert_eq!(output.status.code(), Some(4), "{}", text(&output));
     assert_eq!(
         fixture.writes(),
-        vec!["pr merge 5 --merge --match-head-commit aaa"]
+        vec!["pr merge 5 --merge --match-head-commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
     );
     assert!(!fixture.log().contains("pr view 6"), "{}", fixture.log());
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -513,7 +529,7 @@ fn a_rerun_skips_merged_pull_requests_and_reverifies_the_last_one() {
     assert!(output.status.success(), "{}", text(&output));
     assert_eq!(
         fixture.writes(),
-        vec!["pr merge 6 --merge --match-head-commit bbb"]
+        vec!["pr merge 6 --merge --match-head-commit bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]
     );
     let log = fixture.log();
     let verified = log.find("head_sha=m5").expect("m5 re-verified");
@@ -554,7 +570,7 @@ fn a_missing_base_run_dispatches_the_gates_workflow() {
     assert_eq!(
         fixture.writes(),
         vec![
-            "pr merge 5 --merge --match-head-commit aaa",
+            "pr merge 5 --merge --match-head-commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "workflow run gates.yml --ref main",
         ]
     );
