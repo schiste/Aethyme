@@ -39,8 +39,11 @@ fn fixture() -> common::FixtureRepository {
 }
 
 fn run(repo: &Path, args: &[&str]) -> Output {
+    // No agent holds these sessions: ownership comes from the identity
+    // alone, whichever agent happens to run the test.
     common::broker_cli_for_fixture(CLI, args, repo)
         .current_dir(repo)
+        .env("AETHYME_AGENT_PID", "none")
         .output()
         .unwrap()
 }

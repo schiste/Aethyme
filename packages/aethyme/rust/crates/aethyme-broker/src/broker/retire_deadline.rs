@@ -107,11 +107,8 @@ pub(crate) fn classify(code: &str) -> CodeClass {
         | "snapshot_environment_denied"
         | "force_paced"
         | "deadline"
-        | "out_of_time"
-        | "cut_short"
         | "volume_turn_error"
-        | "volume_turn_unavailable"
-        | "deferred_to_lane" => CodeClass::Transient,
+        | "volume_turn_unavailable" => CodeClass::Transient,
         // Everything else: the plan, its limits and the regenerable-ignored
         // catalogue (`plan_refused`, `plan_context_unavailable`,
         // `inspection_failed`, `inspection_deferred`), the archive
@@ -119,7 +116,7 @@ pub(crate) fn classify(code: &str) -> CodeClass {
         // the orphan proof, and the re-check's content verdicts
         // (`changed_ignored`, `changed_uncommitted`, `changed_unclean_*`,
         // `changed_stash`, `changed_operation`, `changed_policy_unavailable`).
-        // Phase 5 deletes the code behind them.
+        // None of them is produced any more.
         _ => CodeClass::Obsolete,
     }
 }

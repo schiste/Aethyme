@@ -48,11 +48,6 @@ pub(crate) const CHECKOUT_RETIREMENT_LISTING_REFUSED_KEY: &str =
 /// How often a judgement asks again for its volume's turn.
 const RETIRE_LANE_TURN_POLL: Duration = Duration::from_millis(250);
 
-/// How long the judgement of a checkout earlier attempts ran out of time on
-/// may take from its plan: four slices, a third of [`RETIRE_LANE_MAX`].
-#[allow(dead_code)] // Phase 5 of the checkout lifecycle redesign deletes this.
-pub(super) const RETIRE_LONG_JUDGEMENT: Duration = Duration::from_secs(20 * 60);
-
 /// What one lane process did, recorded as `checkout_retirement_lane` on
 /// its metric row.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
@@ -60,11 +55,6 @@ pub(crate) struct RetirementLaneReport {
     pub examined: usize,
     pub retired: usize,
     pub kept: std::collections::BTreeMap<String, usize>,
-    pub inspections_started: usize,
-    pub inspections_succeeded: usize,
-    pub inspections_failed: usize,
-    pub inspections_cut_by_deadline: usize,
-    pub median_inspection_ms: Option<u64>,
     pub slices: usize,
     pub paced_slices: usize,
     /// `backlog_done`, `cap`, `pressure`, `process_use_unknown`,
@@ -122,14 +112,6 @@ pub(crate) struct RetirementLaneRecord {
     #[serde(default)]
     pub last_examined: usize,
     #[serde(default)]
-    pub last_inspections_started: usize,
-    #[serde(default)]
-    pub last_inspections_succeeded: usize,
-    #[serde(default)]
-    pub last_inspections_failed: usize,
-    #[serde(default)]
-    pub last_inspections_cut_by_deadline: usize,
-    #[serde(default)]
     pub last_end_reason: String,
     /// The last run that ran a slice.
     #[serde(default)]
@@ -154,10 +136,6 @@ pub(crate) fn next_lane_record(
     RetirementLaneRecord {
         runs_without_retirement,
         last_examined: lane.examined,
-        last_inspections_started: lane.inspections_started,
-        last_inspections_succeeded: lane.inspections_succeeded,
-        last_inspections_failed: lane.inspections_failed,
-        last_inspections_cut_by_deadline: lane.inspections_cut_by_deadline,
         last_end_reason: lane.end_reason.to_string(),
         last_at_ms: if ran { now_ms } else { previous.last_at_ms },
     }
@@ -428,9 +406,6 @@ impl Broker {
             volume_key(&pool)
         ));
         let cap = Instant::now() + RETIRE_LANE_MAX;
-        let mut long_slot = true;
-        let mut short_cuts = std::collections::BTreeSet::new();
-        let mut succeeded_ms = Vec::new();
         loop {
             // Too little left for an inspection: slices would only defer.
             if Instant::now() + RETIRE_INSPECTION_MIN_LEFT >= cap {
@@ -461,11 +436,7 @@ impl Broker {
             let Some(mut run) = begun else {
                 return "open_paths_unresolved";
             };
-            run.archive_deadline = slice_deadline;
             run.volume_turn = Some(volume_turn.clone());
-            run.lane_end = Some(cap);
-            run.long_slot = long_slot;
-            run.short_cuts = std::mem::take(&mut short_cuts);
             let mut report = CheckoutRetirementReport::default();
             let closed_complete =
                 match self.retirement_lap(&mut run, &mut report, false, slice_deadline) {
@@ -478,25 +449,11 @@ impl Broker {
                     Ok(complete) => complete,
                     Err(_) => return "error",
                 };
-            long_slot = run.long_slot;
-            short_cuts = std::mem::take(&mut run.short_cuts);
             lane.examined += report.examined;
-            lane.retired +=
-                report.retired_clean + report.retired_archived + report.retired_operation_archived;
+            lane.retired += report.retired_clean;
             for (code, count) in &report.kept {
                 *lane.kept.entry(code.clone()).or_default() += count;
             }
-            let inspections = std::mem::take(&mut run.inspections);
-            lane.inspections_started += inspections.started;
-            lane.inspections_succeeded += inspections.succeeded;
-            lane.inspections_failed += inspections.failed;
-            lane.inspections_cut_by_deadline += inspections.cut_by_deadline;
-            succeeded_ms.extend(inspections.succeeded_ms);
-            lane.median_inspection_ms = InspectionStats {
-                succeeded_ms: succeeded_ms.clone(),
-                ..InspectionStats::default()
-            }
-            .median_succeeded_ms();
             if report.process_use_unavailable {
                 return "process_use_unknown";
             }

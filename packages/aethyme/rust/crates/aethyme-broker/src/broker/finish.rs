@@ -837,6 +837,7 @@ impl Broker {
             return Ok(report);
         }
 
+        let mut dirty_park_discard = None;
         if !worktree_path.exists() && self.parked_holds_unsaved_work(&session) {
             // The checkout was parked with unsaved work: it lives in the
             // snapshot alone, so a missing checkout is not "nothing to lose".
@@ -858,7 +859,9 @@ impl Broker {
                     self.finalize_finish_report(&mut report);
                     return Ok(report);
                 }
-                Some(reason) => self.guard_dirty_parked_close(&session, Some(reason))?,
+                Some(reason) => {
+                    dirty_park_discard = self.guard_dirty_parked_close(&session, Some(reason))?;
+                }
             }
         }
         if !worktree_path.exists() {
@@ -867,6 +870,8 @@ impl Broker {
             report.closed = true;
             if session.origin == SessionOrigin::Spawned && !options.keep_worktree {
                 self.run_finish_cleanup(&mut report, &session)?;
+                // Recorded only now that the close and cleanup succeeded.
+                self.record_dirty_park_discard(&session, dirty_park_discard.take())?;
                 return Ok(report);
             }
             report.cleanup.kept = options.keep_worktree;
@@ -879,6 +884,7 @@ impl Broker {
             );
             self.finalize_finish_report(&mut report);
             self.persist_finish_report(&report, None)?;
+            self.record_dirty_park_discard(&session, dirty_park_discard.take())?;
             return Ok(report);
         }
 

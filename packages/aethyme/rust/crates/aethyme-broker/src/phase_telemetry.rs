@@ -272,6 +272,32 @@ pub(crate) fn attach(name: &'static str, value: serde_json::Value) {
     });
 }
 
+/// Append `entry` to the array attached under `name`, keeping at most `max`
+/// entries (later ones are dropped): a bounded sample of a recurring event
+/// for one recorded run. Free when no command is recording.
+pub(crate) fn attach_bounded_sample(name: &'static str, entry: serde_json::Value, max: usize) {
+    ACTIVE.with(|active| {
+        if let Some(recorder) = active.borrow().as_ref()
+            && let Ok(mut accumulated) = recorder.0.lock()
+        {
+            match accumulated.attachments.get_mut(name) {
+                Some(serde_json::Value::Array(entries)) => {
+                    if entries.len() < max {
+                        entries.push(entry);
+                    }
+                }
+                _ => {
+                    if max > 0 {
+                        accumulated
+                            .attachments
+                            .insert(name, serde_json::Value::Array(vec![entry]));
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// Count `id` under `name` once, however often it is seen while recording.
 /// The metric line carries only how many distinct ids were seen
 /// (`phase_distinct_counts`), never the ids.

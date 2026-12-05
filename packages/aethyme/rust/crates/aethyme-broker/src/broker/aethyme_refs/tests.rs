@@ -725,3 +725,41 @@ fn a_bound_root_that_cannot_be_read_keeps_every_prerequisite_ref() {
         "{report:?}"
     );
 }
+
+/// A repository bound to a worktree pool whose directory has been renamed
+/// away (an ejected volume, a moved folder): archives may be in it, so the
+/// listing is incomplete and every prerequisite ref is kept.
+#[test]
+fn a_bound_pool_whose_directory_was_renamed_away_keeps_every_prerequisite_ref() {
+    use crate::store::repository_binding::RepositoryWorktreeBindingState as Binding;
+    let mut fixture = fixture();
+    let session = fixture.session("pool renamed away");
+    fixture.set_state(session.id, State::Cleaned { days_ago: Some(90) });
+    let head = fixture.head();
+    let name = format!("{PREREQUISITE_PREFIX}{}/digest/target/0", session.id);
+    fixture.set_ref(&name, &head);
+    let binding = fixture
+        .broker
+        .store_ref()
+        .repository_worktree_binding()
+        .unwrap();
+    assert_eq!(binding.state, Binding::Bound, "{binding:?}");
+    let pool = fixture
+        .broker
+        .validate_bound_repository_worktree_root()
+        .unwrap()
+        .expect("a bound pool");
+    // With the pool in place its (empty) archive listing is complete.
+    assert!(fixture.broker.archive_directory_sessions().is_some());
+    std::fs::rename(&pool, pool.with_file_name("pool-renamed-away")).unwrap();
+
+    assert!(fixture.broker.archive_directory_sessions().is_none());
+    let report = fixture.pass(Limits::PRODUCTION);
+
+    assert!(fixture.exists(&name), "{report:?}");
+    assert_eq!(
+        kept(&report, "recovery_prerequisite_archive_listing_incomplete"),
+        1,
+        "{report:?}"
+    );
+}
