@@ -627,6 +627,14 @@ pub(crate) fn running_operation_orphaned(operation: &CoordinatedOperation) -> bo
     if operation.status != OperationStatus::Running || operation.finished_at.is_some() {
         return false;
     }
+    operation_owner_proven_gone(operation)
+}
+
+/// Whether the broker process that owns `operation` (its recorded pid) is
+/// proven gone, and so is the provider process it recorded, when it recorded
+/// one. A pid that cannot be probed, or that still exists (including a reused
+/// one), is not proof: the owner may be a live command waiting on a lock.
+pub(crate) fn operation_owner_proven_gone(operation: &CoordinatedOperation) -> bool {
     if !process_is_gone(operation.pid) {
         return false;
     }

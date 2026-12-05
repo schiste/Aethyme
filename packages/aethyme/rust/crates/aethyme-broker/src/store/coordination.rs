@@ -366,6 +366,32 @@ impl BrokerStore {
         Ok(operations)
     }
 
+    /// The session's coordinated writes that are not settled (`prepared`,
+    /// `running` or `outcome_unknown`). Read-only: the caller judges whether
+    /// their owners are still alive.
+    pub(crate) fn unresolved_write_operations(
+        &self,
+        session_id: i64,
+    ) -> Result<Vec<CoordinatedOperation>, BrokerError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, session_id, provider, repository, scope, effect,
+                    status, authorization_reason, command_json, pid,
+                    exit_code, details_json,
+                    created_at, updated_at, finished_at,
+                    host_operation_id, identity_provenance, agent_provenance_json
+             FROM coordinated_operations
+             WHERE session_id = ?1 AND effect <> 'read'
+               AND status IN ('prepared', 'running', 'outcome_unknown')
+             ORDER BY id",
+        )?;
+        let rows = stmt.query_map([session_id], coordinated_operation_from_row)?;
+        let mut operations = Vec::new();
+        for row in rows {
+            operations.push(row??);
+        }
+        Ok(operations)
+    }
+
     /// The session's coordinated writes still marked `running` that have not
     /// been updated since `updated_before`: candidates for an owner that
     /// died. Read-only; the caller proves the process gone.
