@@ -4,6 +4,23 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.227] - 2026-12-05
+
+**Breaking:** A pre-push hook timeout now returns exit code 6 when the broker proves that no update was sent. See [Upgrading to v0.8.227](UPGRADING.md#v08227).
+
+### Fixed
+
+- A pre-push hook timeout with proof that no update was sent is reported as an environment failure. An uncertain remote write still returns exit code 5 and requires reconciliation (#2202).
+
+### Performance
+
+- The read-only Jujutsu colocation probe skips working-copy snapshotting. Its median dropped from 197.5 ms to 37.6 ms on a 2,000-file fixture (#2202).
+- Submit capture reuses verified, published blobs across both snapshots. In five paired runs on a 605-path fixture, median snapshot retention fell from 83.5 s to 41.0 s, with identical snapshot IDs (#2202).
+
+### Added
+
+- The `submit_collaboration_capture` phase records time spent retaining collaboration snapshots separately from gate execution (#2202).
+
 ## [0.8.226] - 2026-12-05
 
 ### Fixed
