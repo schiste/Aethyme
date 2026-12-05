@@ -961,14 +961,23 @@ pub(crate) fn try_artifact_use_reclaimer_past_exited_producers(
 }
 
 /// Like [`try_artifact_use_reclaimer_past_exited_producers`], and also past a
-/// leaked `pre_dispatch` marker: one with no process identity whose file has
-/// not changed for `quiet_for`. Under the exclusive lock no live producer
-/// holds the shared one, and a producer writes `pre_dispatch` while holding
-/// it, so such a marker's writer died before dispatching. (A child spawned
-/// whose `running` write failed, and which did not inherit the lock, is the
-/// caller's open-file and process-use check.) A younger one still blocks.
-/// Markers are never removed here. Returns the attempt, the markers passed
-/// as exited producers and the `pre_dispatch` markers passed.
+/// `pre_dispatch` marker with no process identity whose file has not changed
+/// for `quiet_for`.
+///
+/// What proves it safe is the exclusive lock (no live producer holds the
+/// shared one) together with the caller's own process-use and open-file check
+/// under its claim; the marker itself proves nothing. A `pre_dispatch` marker
+/// can outlive a child that ran: (a) the broker is SIGKILLed between the
+/// spawn and persisting `running`, leaving an orphan child (the process-use
+/// check covers it; the quiet window only makes a live orphan unlikely), and
+/// (b) `ProcessStartIdentity::capture` fails, so the file stays `pre_dispatch`
+/// after a real dispatch and `finish_verified_quiescence` then refuses to
+/// remove it. (b) is a known source of leaked markers. The mtime is a
+/// heuristic: a forward clock jump, or a restore that keeps mtimes, can pass a
+/// marker early, and only the process-use check backs that up. A younger
+/// marker still blocks. Markers are never removed here. Returns the attempt,
+/// the markers passed as exited producers and the `pre_dispatch` markers
+/// passed.
 pub(crate) fn try_artifact_use_reclaimer_past_leaked_producers(
     primary_root: &Path,
     checkout_root: &Path,
