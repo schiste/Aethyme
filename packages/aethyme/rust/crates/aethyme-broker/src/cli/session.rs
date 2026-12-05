@@ -1313,8 +1313,10 @@ impl AutoReuse {
         self.candidate.describe()
     }
 
-    fn json(&self) -> serde_json::Value {
+    fn json(&self, dirty_paths: &[String], restore_status: &str) -> serde_json::Value {
         serde_json::json!({
+            "dirty_paths": dirty_paths,
+            "restore_status": restore_status,
             "reused": true,
             "session_id": self.candidate.session_id,
             "reason": self.candidate.reason.as_str(),
@@ -1431,6 +1433,53 @@ pub(super) fn run_adopt_with(
         );
         crate::session_churn::record_prepare(broker.store_ref(), reuse_started.elapsed());
     }
+    let restore_status: String = match &checkout_restored {
+        None => "the checkout was present; nothing was restored".into(),
+        Some(restored) => match &restored.snapshot {
+            Some(snapshot) => format!("restored from its snapshot: {}", snapshot.status),
+            None => format!(
+                "recreated on branch {} at {}",
+                restored.branch,
+                short_commit(&restored.head)
+            ),
+        },
+    };
+    let reuse_dirty_paths: Vec<String> = if auto_reuse.is_some() {
+        crate::GitRepo::discover(std::path::Path::new(&report.session.worktree_path))
+            .and_then(|repo| repo.dirty_paths())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if let Some(auto) = auto_reuse {
+        // On stderr so `--json` stays parseable: what an agent must know
+        // before it builds on a session it did not just create.
+        eprintln!(
+            "note: `start` reused session {} ({}); pass --new to create a new session instead",
+            report.session.id,
+            auto.why()
+        );
+        eprintln!("note: checkout restore: {restore_status}");
+        if reuse_dirty_paths.is_empty() {
+            eprintln!("note: the reused checkout has no uncommitted paths");
+        } else {
+            eprintln!(
+                "WARNING: the reused checkout has {} uncommitted path(s) from the earlier work: {}{}",
+                reuse_dirty_paths.len(),
+                reuse_dirty_paths
+                    .iter()
+                    .take(10)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                if reuse_dirty_paths.len() > 10 {
+                    ", ..."
+                } else {
+                    ""
+                }
+            );
+        }
+    }
     telemetry::set_metric_session(report.session.id);
     bind_caller_as_holder(broker.store(), report.session.id);
     let tab_rename = crate::chau7_mcp::rename_session_tab_if_applicable(
@@ -1505,7 +1554,10 @@ pub(super) fn run_adopt_with(
             && let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&text)
             && let Some(object) = value.as_object_mut()
         {
-            object.insert("start_reuse".into(), auto.json());
+            object.insert(
+                "start_reuse".into(),
+                auto.json(&reuse_dirty_paths, &restore_status),
+            );
             text = serde_json::to_string_pretty(&value)?;
         }
         out!("{}", text);

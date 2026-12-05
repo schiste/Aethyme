@@ -244,10 +244,10 @@ Usage:
       branch starts at that session's tip, its draft PR targets that branch,
       `sync` follows it, and when the parent PR merges the broker retargets
       this PR onto the default branch (or the nearest unmerged ancestor).
-      When exactly one idle or parked session of this agent (same holder,
-      tab or agent identity) has the same task or names the same PR, `start`
-      reuses it (restoring a parked checkout) and says so; --new always
-      creates a new session. Several or weak matches only print a suggestion.
+      When exactly one stale or parked session of this tab, whose holder is
+      gone, has the same task, `start` continues it (restoring a parked
+      checkout, listing its uncommitted paths) and says so; --new always
+      creates a new session. Other matches only print a suggestion.
   aethyme broker start-agent --task <text> --cmd <command> [--short-name <name>] [--pull-request <number>] [--agent <identity>] [--repo-name <name>] [--tab-name <name>] [--ai-provider <provider>] [--json]
       Create a worktree + branch and spawn <command> in it (sh -c),
       logging to .aethyme/logs/.

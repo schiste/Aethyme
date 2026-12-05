@@ -299,21 +299,28 @@ pub struct StartReuseCandidate {
     pub parked: bool,
     pub reason: DuplicateWorkReason,
     pub pull_request: Option<i64>,
-    /// How the caller owns it: `holder`, `agent_identity` or `tab`. `None`
-    /// for a session the caller does not own.
+    /// How the caller relates to it: `holder` (the caller is its recorded
+    /// holder), `tab` (same tab name) or `agent_identity` (the shared
+    /// identity string only: never ownership). `None` when unrelated.
     pub owner: Option<&'static str>,
+    /// The match is strong enough to reuse on: the same normalized task, or
+    /// the pull request the caller named explicitly. A PR number merely
+    /// written in a task, or a shared file path, is not.
+    pub strong: bool,
+    /// The recorded holder is proven gone (process and start time).
+    pub holder_gone: bool,
 }
 
 impl StartReuseCandidate {
-    /// A match strong enough to reuse on: the same normalized task, or a
-    /// pull request both name. A shared file path alone is not.
-    fn strong(&self) -> bool {
-        matches!(
-            self.reason,
-            DuplicateWorkReason::SameTask
-                | DuplicateWorkReason::SamePr
-                | DuplicateWorkReason::TaskMentionsPr
-        )
+    /// Whether a plain `start` may continue this session on its own: the
+    /// caller owns it by tab, its holder is proven gone, it is stale or
+    /// parked (not merely idle: a live agent may be waiting), and the match
+    /// is strong.
+    pub(crate) fn reusable(&self) -> bool {
+        self.strong
+            && self.holder_gone
+            && self.owner == Some("tab")
+            && (self.parked || self.status == SessionStatus::Stale)
     }
 
     /// Why this session is the one to continue, in words.
@@ -326,7 +333,7 @@ impl StartReuseCandidate {
         let owner = match self.owner {
             Some("holder") => "held by this agent",
             Some("tab") => "from this tab",
-            Some(_) => "owned by this agent identity",
+            Some(_) => "of the same agent identity",
             None => "owned by someone else",
         };
         format!(
@@ -400,9 +407,11 @@ fn holder_relation(
 impl Broker {
     /// Decide whether a `start` without `--new` continues an existing
     /// session. Reuse needs exactly one idle or parked session of this
-    /// caller (same holder, tab or agent identity) whose task or PR matches
-    /// by the duplicate-work rules, and never a session another live agent
-    /// holds. Anything less is a suggestion at most.
+    /// session of this caller's tab that is stale or parked, whose recorded
+    /// holder is proven gone, with the same task (or an explicitly named
+    /// PR). Idle sessions, ones the caller itself holds (a subagent or fork
+    /// of the same agent shares its holder), unbound ones and anything held
+    /// by a live agent are suggestions at most.
     pub fn plan_start_reuse(&mut self, request: &StartReuseRequest<'_>) -> StartReusePlan {
         let _span = crate::phase_telemetry::span("start_reuse_plan");
         let prs_by_head = self.cached_open_prs_by_head();
@@ -443,23 +452,23 @@ impl Broker {
             };
             plan.duplicate_candidates += 1;
             let relation = holder_relation(self.store_ref(), session.id, request);
+            let tab_match = request
+                .tab_name
+                .is_some_and(|tab| session.tab_name.as_deref() == Some(tab));
             let owner = if matches!(relation, HolderRelation::Caller) {
                 Some("holder")
+            } else if tab_match {
+                Some("tab")
             } else if request
                 .agent_identity
                 .is_some_and(|identity| session.agent_identity.as_deref() == Some(identity))
             {
                 Some("agent_identity")
-            } else if request
-                .tab_name
-                .is_some_and(|tab| session.tab_name.as_deref() == Some(tab))
-            {
-                Some("tab")
             } else {
                 None
             };
             // A session another live agent runs, or whose holder cannot be
-            // judged, is never taken over by a plain start.
+            // judged, is never touched by a plain start, not even to suggest.
             let free = matches!(
                 relation,
                 HolderRelation::Caller | HolderRelation::Unbound | HolderRelation::Gone
@@ -467,6 +476,10 @@ impl Broker {
             if owner.is_none() || !free {
                 continue;
             }
+            let theirs = duplicate_target(session, &prs_by_head);
+            let explicit_pr = request
+                .pull_request
+                .is_some_and(|pr| theirs.own_pr == Some(pr) || theirs.task_prs.contains(&pr));
             owned.push(StartReuseCandidate {
                 session_id: session.id,
                 worktree_path: session.worktree_path.clone(),
@@ -475,19 +488,21 @@ impl Broker {
                 reason,
                 pull_request,
                 owner,
+                strong: reason == DuplicateWorkReason::SameTask || explicit_pr,
+                holder_gone: matches!(relation, HolderRelation::Gone),
             });
         }
-        match owned.len() {
-            0 => {}
-            1 if owned[0].strong() => plan.reuse = owned.pop(),
-            1 => {
-                plan.suggestion_reason = Some("the match is weak (a shared file path only)");
-                plan.suggestions = owned;
-            }
-            _ => {
-                plan.suggestion_reason = Some("more than one of your sessions matches");
-                plan.suggestions = owned;
-            }
+        if owned.len() == 1 && owned[0].reusable() {
+            plan.reuse = owned.pop();
+        } else if !owned.is_empty() {
+            plan.suggestion_reason = Some(if owned.len() > 1 {
+                "more than one of your sessions matches"
+            } else {
+                "it cannot be continued automatically: only a stale or parked session \
+                 whose holder is gone, from this tab, with the same task or an explicit \
+                 PR, is"
+            });
+            plan.suggestions = owned;
         }
         plan
     }
