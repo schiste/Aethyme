@@ -1190,6 +1190,11 @@ fn a_repository_config_cannot_blind_the_recheck_to_a_same_size_edit() {
     git(root, &["update-index", "--really-refresh"]);
     let snapshot = take(root, 1);
     assert!(still_held(root, &snapshot));
+    // Git compares the inode change time at the file system's own granularity,
+    // and some Git builds compare whole seconds only: an edit in the same
+    // second as the refresh would leave nothing for the recheck to see, with
+    // or without the forced setting. Wait for the next second.
+    std::thread::sleep(Duration::from_millis(1100));
     write(root, "tracked.txt", "BASELINE\n");
     set_mtime("tracked.txt");
     assert!(!still_held(root, &snapshot));
