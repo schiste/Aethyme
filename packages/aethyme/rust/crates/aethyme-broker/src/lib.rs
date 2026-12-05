@@ -290,6 +290,7 @@ mod rule_comments;
 mod schema;
 mod session_abandonment;
 mod session_auto_close;
+mod session_churn;
 mod session_push;
 mod session_rescue;
 mod session_scratch;
@@ -390,7 +391,10 @@ pub use delivery::{
     DELIVERY_OUTBOX_SCHEMA_VERSION, DeliveryClaimReport, DeliveryCompletion, DeliveryEnvelope,
     DeliveryError, DeliveryOutboxItem, DeliveryPolicy, DeliveryStatus, DeliverySubscription,
 };
-pub use duplicate_work::{DuplicateWork, DuplicateWorkReason, pr_numbers_in_task};
+pub use duplicate_work::{
+    DuplicateWork, DuplicateWorkReason, StartReuseCandidate, StartReusePlan, StartReuseRequest,
+    pr_numbers_in_task,
+};
 pub use enrollment_publication::{EnrollmentPublication, EnrollmentPublicationRequest};
 pub use error::BrokerError;
 pub use exposures::{
@@ -713,6 +717,7 @@ pub use session_abandonment::{
     AbandonmentDecision, AbandonmentVerdict, SessionActivity, abandoned as abandoned_sessions,
     decide as decide_abandonment, survey as survey_abandonment,
 };
+pub use session_churn::{ChurnDay, SessionChurnView};
 pub use session_push::{
     SESSION_PUSH_POLICY_KEY, SessionPullRequest, SessionPushPlan, SessionPushReport,
     SessionPushState, UncommittedCounts,

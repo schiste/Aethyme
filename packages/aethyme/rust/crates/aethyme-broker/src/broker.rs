@@ -2011,6 +2011,12 @@ pub struct StatusView {
     /// why it was held. Omitted until an attempt has been recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub main_checkout: Option<crate::MainCheckoutStatus>,
+    /// Session churn (checkout lifecycle phase 6): per-day counts of new
+    /// starts, reuse hits, duplicate-candidate starts and no-work inline
+    /// retirements, with the time starts spent preparing checkouts. Omitted
+    /// until the first event.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_churn: Option<crate::SessionChurnView>,
 }
 
 /// How many refused reviews `broker status` carries.
@@ -2077,6 +2083,9 @@ pub struct StatusBrief {
     /// Same as the full view's `main_checkout`: one meta read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub main_checkout: Option<crate::MainCheckoutStatus>,
+    /// Same as the full view's `session_churn`: one meta read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_churn: Option<crate::SessionChurnView>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
