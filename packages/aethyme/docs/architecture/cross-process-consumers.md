@@ -4228,7 +4228,15 @@ hook); `hook_elapsed_ms` reports time observed during an interrupted hook.
 `after_hook_ms` is present only when transfer started and both split
 boundaries are known. Missing fields represent missing evidence. The
 `push_git_timeout_trace` span times the diagnostic read; these fields never
-change the write outcome or its lock scope.
+change the write outcome or its lock scope. When the operation journal records
+a push as `failed` with `remote_outcome: not_sent` after an interrupted pre-push
+hook, the CLI reports exit 6 (`environment_failure`). Exit 5 remains the
+signal to inspect an uncertain remote write.
+
+The `submit_collaboration_capture` span measures opt-in contribution
+capture. Required capture runs before verification. Advisory capture runs
+after the gate verdict and can delay the JSON response. A capture verifies and
+publishes each distinct Git blob once across its base and result snapshots.
 
 Changed 2026-11-21. A configured or granted duration (a budget, a reserve,
 a retry delay) is no longer recorded as a timing: it is counted in
@@ -7053,7 +7061,9 @@ The `rebase_sync` event carries `metadata_json.strategy` and increments the
 rebase counter only when the Git-visible head changes through a rebase.
 
 The `jj_init_lock_wait` and `jj_workspace_lock_wait` command phases measure
-time acquiring the two colocation locks. The `jj_workspace_materialize`
+time acquiring the two colocation locks. The colocation status probe reads the
+repository layout without snapshotting the canonical checkout. The
+`jj_workspace_materialize`
 phase measures the workspace command after acquiring its lock. These phases
 are nested within the existing start and train timings. `broker push --train`
 is an alias for the explicit `broker train` command.

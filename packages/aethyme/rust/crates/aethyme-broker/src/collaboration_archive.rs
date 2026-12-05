@@ -23,8 +23,9 @@
 //! - **Capture reads Git, not the worktree.** The commit is named by a full
 //!   object id, so a branch that moves cannot change what is retained. The
 //!   commit, every tree and every blob are read through `git cat-file
-//!   --batch` and checked against their object ids (Git does not check loose
-//!   objects on read, and `ls-tree` would list a damaged tree). Replace
+//!   --batch` and checked against their object ids on first use in a capture
+//!   (Git does not check loose objects on read, and `ls-tree` would list a
+//!   damaged tree). Replace
 //!   refs, grafts and lazy fetching are off; inherited repository and
 //!   configuration variables are cleared; a configured fsmonitor or hook
 //!   never runs. A partial clone is reported incomplete up front.
@@ -52,7 +53,7 @@
 //! Retention roots, receipts and the capture state machine are #658's;
 //! reclamation is #659's. Nothing here deletes an object.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -1399,6 +1400,7 @@ pub(crate) fn retain_snapshot_with(
         before_blob,
         &mut before_copy_write,
         &mut on_copy_error,
+        &mut PublishedBlobs::new(),
     )
 }
 
@@ -1431,8 +1433,12 @@ pub(crate) fn retain_snapshot_for_binding(
         &mut before_blob,
         &mut before_copy_write,
         &mut on_copy_error,
+        &mut PublishedBlobs::new(),
     )
 }
+
+/// Blobs verified against Git and durably published during this capture.
+type PublishedBlobs = HashMap<String, ([u8; 32], u64)>;
 
 fn retain_snapshot_inner(
     store: &mut CollaborationStore,
@@ -1441,6 +1447,7 @@ fn retain_snapshot_inner(
     before_blob: &mut dyn FnMut(usize) -> Result<(), ArchiveError>,
     before_copy_write: &mut dyn FnMut(&CommitOid, u64),
     on_copy_error: &mut dyn FnMut(&ArchiveError),
+    published: &mut PublishedBlobs,
 ) -> Result<RetainedSnapshot, ArchiveError> {
     refuse_partial_clone(repo)?;
     let mut reader = ObjectReader::open(repo)?;
@@ -1451,36 +1458,42 @@ fn retain_snapshot_inner(
     let mut content_bytes: u64 = 0;
     for (index, entry) in tree.iter().enumerate() {
         before_blob(index)?;
-        let Some((kind, size)) = reader.request(&entry.oid)? else {
-            return Err(ArchiveError::SourceUnavailable {
-                oid: entry.oid.clone(),
-                detail: format!(
-                    "blob for {} is missing from the repository",
-                    String::from_utf8_lossy(&entry.path)
-                ),
-            });
-        };
-        if kind != "blob" {
-            return Err(ArchiveError::SourceMismatch {
-                oid: entry.oid.clone(),
-            });
-        }
-        let mut temporary = new_temporary(store)?;
-        before_copy_write(commit, size);
-        let content = match reader.copy_body(&entry.oid, &kind, size, temporary.as_file_mut()) {
-            Ok(content) => content,
-            Err(error) => {
+        let (content, size) = if let Some(published_blob) = published.get(&entry.oid) {
+            *published_blob
+        } else {
+            let Some((kind, size)) = reader.request(&entry.oid)? else {
+                return Err(ArchiveError::SourceUnavailable {
+                    oid: entry.oid.clone(),
+                    detail: format!(
+                        "blob for {} is missing from the repository",
+                        String::from_utf8_lossy(&entry.path)
+                    ),
+                });
+            };
+            if kind != "blob" {
+                return Err(ArchiveError::SourceMismatch {
+                    oid: entry.oid.clone(),
+                });
+            }
+            let mut temporary = new_temporary(store)?;
+            before_copy_write(commit, size);
+            let content = match reader.copy_body(&entry.oid, &kind, size, temporary.as_file_mut()) {
+                Ok(content) => content,
+                Err(error) => {
+                    on_copy_error(&error);
+                    return Err(error);
+                }
+            };
+            let path = temporary.path().to_path_buf();
+            if let Err(source) = temporary.as_file().sync_all() {
+                let error = io(&path, source);
                 on_copy_error(&error);
                 return Err(error);
             }
+            publish(store, temporary, ObjectDigest(content))?;
+            published.insert(entry.oid.clone(), (content, size));
+            (content, size)
         };
-        let path = temporary.path().to_path_buf();
-        if let Err(source) = temporary.as_file().sync_all() {
-            let error = io(&path, source);
-            on_copy_error(&error);
-            return Err(error);
-        }
-        publish(store, temporary, ObjectDigest(content))?;
         content_bytes += size;
         entries.push(SourceEntry::from_content_digest(
             entry.path.clone(),
@@ -1712,6 +1725,9 @@ fn retain_contribution_inner(
         .parse()
         .map_err(|_| unavailable("unreadable commit count".into()))?;
 
+    // Both snapshots share the same Git object namespace and archive-use
+    // guard. A reused object has already been verified and published.
+    let mut published = PublishedBlobs::new();
     let base_snapshot = retain_snapshot_inner(
         store,
         repo,
@@ -1719,6 +1735,7 @@ fn retain_contribution_inner(
         before_blob,
         before_copy_write,
         on_copy_error,
+        &mut published,
     )?;
     let result_snapshot = retain_snapshot_inner(
         store,
@@ -1727,6 +1744,7 @@ fn retain_contribution_inner(
         before_blob,
         before_copy_write,
         on_copy_error,
+        &mut published,
     )?;
     let format = ObjectReader::open(repo)?.format;
     let (bytes, lineage_record_id) = encode(
@@ -3179,7 +3197,19 @@ mod tests {
         git_in(source.path(), &["commit", "-qm", "two"]);
         let result = head(source.path());
         let (_host, mut store) = store();
-        let contribution = retain_contribution(&mut store, source.path(), &base, &result).unwrap();
+        let mut copied = Vec::new();
+        let contribution = retain_contribution_observed(
+            &mut store,
+            source.path(),
+            &base,
+            &result,
+            &mut |_| Ok(()),
+            &mut |commit, _| copied.push(commit.clone()),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(copied.iter().filter(|commit| **commit == base).count(), 5);
+        assert_eq!(copied.iter().filter(|commit| **commit == result).count(), 2);
         assert_ne!(
             contribution.base.snapshot_id,
             contribution.result.snapshot_id

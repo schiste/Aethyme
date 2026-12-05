@@ -5253,6 +5253,13 @@ impl Broker {
                         provider_wait_ms: admission.elapsed_ms().saturating_sub(preparation_ms),
                     });
                 }
+                if killed_in_hook && operation.status == OperationStatus::Failed {
+                    return Err(BrokerOpError::PrePushHookTimedOut {
+                        operation_id: operation.id,
+                        repository,
+                        budget,
+                    });
+                }
                 return Err(BrokerOpError::CoordinatedOperationTimedOut {
                     provider: request.provider.as_str(),
                     operation_id: operation.id,

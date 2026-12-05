@@ -193,6 +193,16 @@ pub enum BrokerOpError {
         stage: String,
         budget: String,
     },
+    /// A Git trace proves the child was stopped before the pre-push hook
+    /// returned and before any update was sent.
+    #[error(
+        "coordinated git push {operation_id} for {repository} exceeded its {budget} budget in the pre-push hook; no update was sent"
+    )]
+    PrePushHookTimedOut {
+        operation_id: i64,
+        repository: String,
+        budget: String,
+    },
     /// A read-only operation got no answer within its budget. It changed
     /// nothing, so unlike a timed-out write it needs no reconciliation; the
     /// phase split says whether the broker or the provider spent the time
