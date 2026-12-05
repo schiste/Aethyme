@@ -97,6 +97,7 @@ pub(crate) fn classify(code: &str) -> CodeClass {
         | "trash_refused"
         | "environments_unavailable"
         | "artifact_use_unknown"
+        | "artifact_use_unproven"
         | "would_force"
         | "would_remove_dirty"
         // Not about the checkout: this process cannot write the snapshot
@@ -149,6 +150,7 @@ macro_rules! per_code {
             "trash_refused" => concat!($prefix, "trash_refused"),
             "environments_unavailable" => concat!($prefix, "environments_unavailable"),
             "artifact_use_unknown" => concat!($prefix, "artifact_use_unknown"),
+            "artifact_use_unproven" => concat!($prefix, "artifact_use_unproven"),
             "force_paced" => concat!($prefix, "force_paced"),
             "process_using_checkout" => concat!($prefix, "process_using_checkout"),
             "process_use_unknown" => concat!($prefix, "process_use_unknown"),
