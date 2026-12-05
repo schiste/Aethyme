@@ -4,6 +4,45 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.223] - 2026-12-05
+
+### Changed
+
+- **Snapshots of large checkouts are about 7× faster.**
+  - **The cost:** the working-tree hash, taken for the snapshot's reuse check and again under the lifecycle claim before a removal, re-hashed every tracked file. Its index came from `read-tree HEAD`, which carries no stat data.
+  - **The effect:** on the busiest repository (worktrees on an external SSD), 34 of 73 snapshots in a few hours ran out of time. Each failure is a hard stop, so those checkouts could not be retired or parked.
+  - **The change:** the hash now starts from a copy of the real index that keeps its timestamp. Entries that differ from HEAD are reset to HEAD's version, so only changed files are read again.
+  - **Fallback to the full hash:** used for flagged entries, content-converting attributes, unmerged entries, more than 2,000 staged differences, and file systems without real ctime and inode numbers. Only APFS, HFS, ext2/3/4, XFS, Btrfs, ZFS and tmpfs are trusted.
+  - **Bounded check:** `git check-attr` now runs under the Git deadline.
+  - **Benchmark** on a 13,000-file clone on the external SSD: 58.6 s → 21.1 s cold, 15.8 s → about 2 s warm (#2197).
+- **`broker start` continues your own abandoned session.** A plain `start` reuses an existing session only when all of the following hold:
+  - its holder process is proven gone;
+  - it is stale or parked;
+  - it has the caller's tab name;
+  - it carries the same task;
+  - it is the only candidate.
+  - **Restore:** a parked checkout is restored from its snapshot.
+  - **Report:** the output names the session, why it was chosen, its uncommitted paths and its restore status.
+  - **Other matches,** including sibling subagents' sessions, idle sessions and PR mentions, only print a suggestion.
+  - **Opting out:** `--new` always creates a new session (#2195).
+- **Retirement and `finish` follow-ups (#2196).**
+  - **Report-only verdicts:** `would_force`, `would_remove_dirty` and `would_park_dirty` are dropped as soon as their switch is on, instead of waiting out their back-off.
+  - **Artifact-use markers:** a marker passes only when its producer is proven gone. An unproven marker is a transient keep in retirement and a refusal in `finish cleanup`.
+  - **`finish` fallback:** `finish` no longer falls back to `git worktree remove` when the trash preparation refused the move. The refusals are reflog pins that could not be written, or an operation in progress.
+
+### Added
+
+- **Session churn telemetry** in `broker status --json` (`session_churn`, per day for 7 days): new starts, reuse hits, duplicate candidates, suggestions, and checkout preparation time. The automatic no-work close lane now retires its checkout inline (`session_close_no_work_inline_retired`) (#2195).
+- **New spans and counters:**
+  - spans `checkout_snapshot_tree_index_copy`, `_tree_refresh`, `_tree_untracked` and `tree_hash_seed_staged_repair`;
+  - counters `checkout_snapshot_index_copy_stat_lost`, `tree_hash_seed_fs_untrusted`, `checkout_retirement_keep_discarded_switch`, `checkout_park_refusal_discarded_switch`, `cleanup_artifact_use_unproven` and `finish_retire_preparation_refused`.
+  - All are documented in `cross-process-consumers.md` (#2195, #2196, #2197).
+
+### Build and release
+
+- **CI cache (#2184):** post-change PR runs built the test archive in 91, 116, 123, 142, 174, 186, 214, 216 and 257 s. The pre-change range was 180 to 254 s, and 101 to 117 s on a hit. The median moved from about 210 s to 174 s; still measured.
+- **Forced retirement on the busiest repository (0.8.221–0.8.222):** worktree folders fell from 489 to 427, and from 724 at the start of this work.
+
 ## [0.8.222] - 2026-12-05
 
 ### Removed
