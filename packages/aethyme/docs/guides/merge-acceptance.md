@@ -42,3 +42,17 @@ a merge queue must enforce the current base and required evidence on the
 server. A base can move after a local observation, and actors outside this
 broker can use other merge paths. The review ledger is local broker evidence,
 so the operator must control which processes can write it.
+
+## Playground evaluation
+
+Run the public CLI against a disposable Git repository and local provider
+stand-in. The evaluation checks that the broker refuses a missing or stale
+review, accepts an exact passing review, and ignores policy removal proposed
+in the pull request head. It writes command receipts and a versioned JSON
+summary with the tested binary digest and timings.
+
+```bash
+python3 packages/aethyme-eval/benchmarks/performance/broker_merge_acceptance.py \
+  --binary /absolute/path/to/aethyme \
+  --output /absolute/path/to/new-playground-evidence
+```
