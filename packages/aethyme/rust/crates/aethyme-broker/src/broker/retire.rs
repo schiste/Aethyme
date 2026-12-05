@@ -3519,19 +3519,23 @@ impl Broker {
         // An orphan has no registration to hash through: its state is taken
         // again under the claim (the same recorded head, the repository's Git
         // directory standing in), and must be the state already held.
-        let current_hash = if orphan {
+        let still_held = if orphan {
             self.snapshot_for_retirement_within(
                 &session,
                 &worktree,
                 super::snapshot::lap_budget(run.deadline),
             )
-            .map(|again| again.working_tree_hash)
+            .map(|again| again.working_tree_hash == snapshot.working_tree_hash)
         } else {
-            super::snapshot::working_tree_hash_of(&worktree)
+            super::snapshot::checkout_matches_snapshot(
+                &worktree,
+                &snapshot.envelope,
+                &snapshot.working_tree_hash,
+            )
         };
-        match current_hash {
-            Ok(hash) if hash == snapshot.working_tree_hash => {}
-            Ok(_) => {
+        match still_held {
+            Ok(true) => {}
+            Ok(false) => {
                 crate::phase_telemetry::add(
                     "checkout_retirement_recheck_mismatch",
                     std::time::Duration::ZERO,
