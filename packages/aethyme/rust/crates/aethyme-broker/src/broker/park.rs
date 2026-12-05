@@ -80,6 +80,12 @@ pub(crate) const CHECKOUT_PARKED_KEY: &str = "checkout_park.parked";
 /// [`PARK_REFUSAL_BACKOFF_MS`] unless their activity moves, so the same
 /// refused sessions cannot take every pass.
 const CHECKOUT_PARK_REFUSED_KEY: &str = "checkout_park.refused";
+/// Meta key: the sessions in [`CHECKOUT_PARK_REFUSED_KEY`] whose refusal is
+/// the report-only `would_park_dirty` (JSON: list of session ids). The
+/// refusal record carries no reason, so this is what lets turning
+/// [`PARK_DIRTY_ENABLED_KEY`] on end those refusals at once. A refusal
+/// written before this record existed has no entry and ends with its back-off.
+const CHECKOUT_PARK_REPORT_ONLY_KEY: &str = "checkout_park.refused_report_only";
 /// Parks per pass, at most.
 pub(crate) const PARKS_PER_PASS: usize = 10;
 /// Sessions examined per pass, at most (each may ask the remote once).
@@ -757,8 +763,11 @@ impl Broker {
             return report;
         }
         candidates.sort_by_key(|session| (session.last_activity_at, session.id));
-        let refused_before: BTreeMap<i64, (i64, i64)> = self.meta_json(CHECKOUT_PARK_REFUSED_KEY);
+        let mut refused_before: BTreeMap<i64, (i64, i64)> =
+            self.meta_json(CHECKOUT_PARK_REFUSED_KEY);
+        self.discard_report_only_refusals(&mut refused_before);
         let mut newly_refused: BTreeMap<i64, (i64, i64)> = BTreeMap::new();
+        let mut newly_report_only: Vec<i64> = Vec::new();
         let mut cleared: Vec<i64> = Vec::new();
         let mut table: Option<Option<crate::session_holder::ProcessTable>> = None;
         for session in &candidates {
@@ -802,6 +811,7 @@ impl Broker {
                     }
                     if refusal == ParkRefusal::WouldParkDirty {
                         report.would_park_dirty += 1;
+                        newly_report_only.push(session.id);
                     }
                     if refusal == ParkRefusal::NotExamined {
                         let (step, detail) = NOT_EXAMINED_CAUSE
@@ -838,6 +848,23 @@ impl Broker {
                         stored.retain(|_, (_, at)| {
                             now_ms.saturating_sub(*at) < 8 * PARK_REFUSAL_BACKOFF_MS
                         });
+                        while stored.len() > PARK_MEMO_MAX {
+                            stored.pop_first();
+                        }
+                    },
+                ),
+            );
+        }
+        if !newly_refused.is_empty() || !cleared.is_empty() {
+            crate::warn_unrecorded(
+                "remember which park refusals are report-only",
+                self.update_meta_json(
+                    CHECKOUT_PARK_REPORT_ONLY_KEY,
+                    |stored: &mut std::collections::BTreeSet<i64>| {
+                        for id in cleared.iter().chain(newly_refused.keys()) {
+                            stored.remove(id);
+                        }
+                        stored.extend(newly_report_only.iter().copied());
                         while stored.len() > PARK_MEMO_MAX {
                             stored.pop_first();
                         }
@@ -891,6 +918,44 @@ impl Broker {
         let dirty = plan.dirty;
         self.park_move(session, &plan, run, deadline)?;
         Ok(dirty)
+    }
+
+    /// While dirty parking is on, drop the remembered `would_park_dirty`
+    /// refusals from `refused` and from storage, so those sessions are judged
+    /// again at once instead of after the back-off, and count each
+    /// (`checkout_park_refusal_discarded_switch`).
+    fn discard_report_only_refusals(&self, refused: &mut BTreeMap<i64, (i64, i64)>) {
+        if !self.park_dirty_enabled() {
+            return;
+        }
+        let report_only: std::collections::BTreeSet<i64> =
+            self.meta_json(CHECKOUT_PARK_REPORT_ONLY_KEY);
+        if report_only.is_empty() {
+            return;
+        }
+        let mut discarded = 0usize;
+        for id in &report_only {
+            if refused.remove(id).is_some() {
+                discarded += 1;
+            }
+        }
+        crate::warn_unrecorded(
+            "discard report-only park refusals",
+            self.update_meta_json(
+                CHECKOUT_PARK_REFUSED_KEY,
+                |stored: &mut BTreeMap<i64, (i64, i64)>| {
+                    stored.retain(|id, _| !report_only.contains(id));
+                },
+            ),
+        );
+        crate::warn_unrecorded(
+            "forget report-only park refusals",
+            self.store_ref()
+                .meta_set(CHECKOUT_PARK_REPORT_ONLY_KEY, "[]"),
+        );
+        for _ in 0..discarded {
+            crate::phase_telemetry::add("checkout_park_refusal_discarded_switch", Duration::ZERO);
+        }
     }
 
     /// Snapshot the judged checkout, outside any claim and under its own
@@ -3137,6 +3202,47 @@ mod tests {
         assert_eq!(report.parked_dirty, 1, "{report:#?}");
         assert!(!dirty_tree.exists());
         crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
+    /// A remembered report-only `would_park_dirty` refusal does not outlive
+    /// the switch: turning dirty parking on judges the session at once, with
+    /// no edit of the remembered refusals, and counts the discard.
+    #[test]
+    fn turning_dirty_parking_on_ends_the_report_only_refusal_at_once() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (dirty, dirty_tree) = dirty_session(&mut broker, "switch", "untracked");
+        make_idle(&mut broker, &dirty, &dirty_tree);
+        assert!(!broker.park_dirty_enabled());
+        let first = pass(&mut broker);
+        assert_eq!(first.would_park_dirty, 1, "{first:#?}");
+        // Remembered: the next pass does not examine it.
+        let second = pass(&mut broker);
+        assert_eq!(second.skipped_backoff, 1, "{second:#?}");
+        assert_eq!(second.examined, 0, "{second:#?}");
+        // Same pass count while the switch stays off.
+        let report_only: std::collections::BTreeSet<i64> =
+            broker.meta_json(CHECKOUT_PARK_REPORT_ONLY_KEY);
+        assert!(report_only.contains(&dirty.id), "{report_only:?}");
+
+        enable_dirty_parking(&mut broker);
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let installed = crate::phase_telemetry::install(recorder.clone());
+        let report = pass(&mut broker);
+        drop(installed);
+        assert_eq!(report.skipped_backoff, 0, "{report:#?}");
+        assert_eq!(report.parked_dirty, 1, "{report:#?}");
+        assert!(!dirty_tree.exists());
+        let counters = recorder.totals().1;
+        assert_eq!(
+            counters.get("checkout_park_refusal_discarded_switch"),
+            Some(&1),
+            "{counters:?}"
+        );
+        let refused: BTreeMap<i64, (i64, i64)> = broker.meta_json(CHECKOUT_PARK_REFUSED_KEY);
+        assert!(!refused.contains_key(&dirty.id), "{refused:?}");
+        let report_only: std::collections::BTreeSet<i64> =
+            broker.meta_json(CHECKOUT_PARK_REPORT_ONLY_KEY);
+        assert!(report_only.is_empty(), "{report_only:?}");
     }
 
     /// A process with its working directory (or an open file) in the checkout

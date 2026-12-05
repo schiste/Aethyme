@@ -527,6 +527,12 @@ const RETIRE_KEEP_DETAIL_MAX: usize = 400;
 const RETIRE_INLINE_MIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
 const RETIRE_INLINE_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 
+#[cfg(test)]
+thread_local! {
+    /// Tests only: every reflog pin fails.
+    static PIN_FAILS_FOR_TESTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 thread_local! {
     /// Set while the retirement lane (or inline retirement) runs on this
     /// thread: a refused trash move then keeps the checkout instead of
@@ -969,6 +975,7 @@ fn kept_counter(code: &'static str) -> &'static str {
         "leftover_superseded" => "checkout_retirement_kept_leftover_superseded",
         "artifact_use_contended" => "checkout_retirement_kept_artifact_use_contended",
         "artifact_use_unknown" => "checkout_retirement_kept_artifact_use_unknown",
+        "artifact_use_unproven" => "checkout_retirement_kept_artifact_use_unproven",
         "worktree_locked" => "checkout_retirement_kept_worktree_locked",
         "snapshot_nested_repository" => "checkout_retirement_kept_snapshot_nested_repository",
         "snapshot_index_flags" => "checkout_retirement_kept_snapshot_index_flags",
@@ -1052,6 +1059,12 @@ pub(crate) struct RetireKeep {
 fn keep_is_current(keep: &RetireKeep) -> bool {
     use super::retire_deadline::{CodeClass, classify};
     keep.version >= KEEP_DECISION_VERSION && classify(&keep.reason) != CodeClass::Obsolete
+}
+
+/// Whether a keep records a report-only verdict: what enforcement would have
+/// done, not a refusal. Once enforcement is on it is judged again at once.
+fn keep_is_report_only(keep: &RetireKeep) -> bool {
+    matches!(keep.reason.as_str(), "would_force" | "would_remove_dirty")
 }
 
 /// Evidence one retirement run takes once and shares with every session it
@@ -1800,42 +1813,56 @@ impl Broker {
             .any(|row| row.session_id == session_id && row.environments_pending)
     }
 
-    /// The artifact-use gate of the retirement decision: a live producer
-    /// (`Contended`) is a hard stop; markers of a producer that is gone do
-    /// not stop it; an inventory that cannot be read is a transient keep.
-    /// The reclaimer, when acquired, holds the producers' lock until it is
-    /// dropped.
+    /// The artifact-use gate of the retirement decision: a producer holding
+    /// the checkout's lock (`Contended`) is a hard stop; markers whose
+    /// producer is proved gone (process identity recorded, PID and start
+    /// token absent or reused, process group absent, checked twice) do not
+    /// stop it; a marker whose producer is not proved gone
+    /// (`artifact_use_unproven`: no recorded identity, a live process
+    /// group, legacy pre-renumber state) and an inventory that cannot be
+    /// read are transient keeps. The reclaimer, when acquired, holds the
+    /// producers' lock until it is dropped.
     fn retirement_artifact_use_gate(
         &self,
         worktree: &Path,
         deadline: &mut super::retire_deadline::Deadline,
     ) -> Result<Option<crate::file_lock::artifact_use::ArtifactUseReclaimer>, RetireOutcome> {
         use crate::file_lock::artifact_use::{ArtifactUseReclaimBlock, ArtifactUseReclaimTry};
-        match crate::file_lock::artifact_use::try_artifact_use_reclaimer(self.main_root(), worktree)
-        {
-            Ok(ArtifactUseReclaimTry::Acquired(reclaimer)) => Ok(Some(reclaimer)),
-            Ok(ArtifactUseReclaimTry::Blocked(ArtifactUseReclaimBlock::Contended)) => {
+        match crate::file_lock::artifact_use::try_artifact_use_reclaimer_past_exited_producers(
+            self.main_root(),
+            worktree,
+        ) {
+            Ok((ArtifactUseReclaimTry::Acquired(reclaimer), passed)) => {
+                if passed > 0 {
+                    crate::phase_telemetry::add(
+                        "checkout_retirement_artifact_markers_passed",
+                        std::time::Duration::ZERO,
+                    );
+                }
+                Ok(Some(reclaimer))
+            }
+            Ok((ArtifactUseReclaimTry::Blocked(ArtifactUseReclaimBlock::Contended), _)) => {
                 crate::phase_telemetry::add(
                     super::retire_deadline::hard_stop_counter("artifact_use_contended"),
                     std::time::Duration::ZERO,
                 );
                 Err(RetireOutcome::Kept("artifact_use_contended"))
             }
-            Ok(ArtifactUseReclaimTry::Blocked(ArtifactUseReclaimBlock::UnknownProducer {
-                ..
-            })) => {
-                crate::phase_telemetry::add(
-                    "checkout_retirement_artifact_markers_passed",
-                    std::time::Duration::ZERO,
-                );
-                Ok(None)
-            }
-            Ok(ArtifactUseReclaimTry::Blocked(ArtifactUseReclaimBlock::ProtocolUnavailable))
-                if !cfg!(unix) =>
-            {
-                Ok(None)
-            }
-            Ok(ArtifactUseReclaimTry::Blocked(ArtifactUseReclaimBlock::ProtocolUnavailable))
+            Ok((
+                ArtifactUseReclaimTry::Blocked(ArtifactUseReclaimBlock::UnknownProducer { .. }),
+                _,
+            )) => match deadline.transient("artifact_use_unproven") {
+                Some(keep) => Err(keep),
+                None => Ok(None),
+            },
+            Ok((
+                ArtifactUseReclaimTry::Blocked(ArtifactUseReclaimBlock::ProtocolUnavailable),
+                _,
+            )) if !cfg!(unix) => Ok(None),
+            Ok((
+                ArtifactUseReclaimTry::Blocked(ArtifactUseReclaimBlock::ProtocolUnavailable),
+                _,
+            ))
             | Err(_) => match deadline.transient("artifact_use_unknown") {
                 Some(keep) => Err(keep),
                 None => Ok(None),
@@ -2244,6 +2271,10 @@ impl Broker {
         // holds a checkout, nor shows in `gc plan`, nor makes the lane its
         // owner ([`Self::checkout_retirement_owns`]).
         keeps.retain(|_, keep| keep_is_current(keep));
+        // A report-only verdict does not outlive the switch that produced it.
+        if self.retirement_force_enabled() {
+            keeps.retain(|_, keep| !keep_is_report_only(keep));
+        }
         keeps
     }
 
@@ -2257,7 +2288,16 @@ impl Broker {
             .values()
             .filter(|keep| !keep_is_current(keep))
             .count();
-        if stale == 0 {
+        let force = self.retirement_force_enabled();
+        let switched = if force {
+            stored
+                .values()
+                .filter(|keep| keep_is_current(keep) && keep_is_report_only(keep))
+                .count()
+        } else {
+            0
+        };
+        if stale == 0 && switched == 0 {
             return;
         }
         crate::warn_unrecorded(
@@ -2265,13 +2305,21 @@ impl Broker {
             self.update_meta_json(
                 CHECKOUT_RETIREMENT_KEEPS_KEY,
                 |keeps: &mut std::collections::BTreeMap<i64, RetireKeep>| {
-                    keeps.retain(|_, keep| keep_is_current(keep));
+                    keeps.retain(|_, keep| {
+                        keep_is_current(keep) && !(force && keep_is_report_only(keep))
+                    });
                 },
             ),
         );
         for _ in 0..stale {
             crate::phase_telemetry::add(
                 "checkout_retirement_keep_discarded_obsolete",
+                std::time::Duration::ZERO,
+            );
+        }
+        for _ in 0..switched {
+            crate::phase_telemetry::add(
+                "checkout_retirement_keep_discarded_switch",
                 std::time::Duration::ZERO,
             );
         }
@@ -2578,6 +2626,10 @@ impl Broker {
     /// refuses (the caller keeps the checkout). Pins expire by the rule of
     /// [`Self::prune_retired_pins`].
     fn pin_reflog_only_commits(&self, session_id: i64, worktree: &Path) -> Result<(), String> {
+        #[cfg(test)]
+        if PIN_FAILS_FOR_TESTS.with(std::cell::Cell::get) {
+            return Err("forced by a test".into());
+        }
         // The snapshot's envelope pins the same commits, and a pin failure
         // (too many candidates, an unreadable reflog) must not block.
         if SNAPSHOT_COVERS
@@ -3329,8 +3381,9 @@ impl Broker {
         {
             return retire_hard_stop("process_using_checkout");
         }
-        // A live artifact producer holds the checkout's lock. Markers of a
-        // producer that is gone are no hard stop.
+        // A producer holding the checkout's lock is a hard stop. Markers of
+        // a producer proved gone are not; those of one not proved gone are a
+        // transient keep (`artifact_use_unproven`).
         match self.retirement_artifact_use_gate(&worktree, &mut deadline) {
             Ok(reclaimer) => drop(reclaimer),
             Err(outcome) => return Ok(outcome),
@@ -12606,5 +12659,216 @@ mod tests {
         };
         // Nothing produces it any more: it is obsolete, not replayed.
         assert!(!super::keep_is_current(&orphan));
+    }
+
+    /// A report-only verdict does not outlive the switch: once enforcement
+    /// is on, a remembered `would_force` or `would_remove_dirty` keep is
+    /// neither honoured nor shown, is counted and removed, and the checkout
+    /// is judged afresh at once.
+    #[test]
+    fn report_only_keeps_are_discarded_once_enforcement_is_on() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (forced, forced_worktree) = closed(&mut broker, "would force", |_| {});
+        let (dirty, dirty_worktree) = closed(&mut broker, "would remove dirty", |_| {});
+        let (other, other_worktree) = closed(&mut broker, "other keep", |_| {});
+        let now = crate::clock::epoch_ms();
+        for (session, reason) in [
+            (&forced, "would_force"),
+            (&dirty, "would_remove_dirty"),
+            (&other, "snapshot_failed"),
+        ] {
+            plant_keep(
+                &broker,
+                session,
+                reason,
+                super::KEEP_DECISION_VERSION,
+                now,
+                3,
+            );
+        }
+
+        // Report-only: all three still hold.
+        broker
+            .store_ref()
+            .meta_set(super::super::retire_deadline::FORCE_ENABLED_KEY, "false")
+            .unwrap();
+        assert_eq!(broker.checkout_retirement_keeps().len(), 3);
+        assert!(broker.remembered_keep_holds(&forced, now));
+
+        // Enforcement on: the two report-only keeps are gone, the other holds.
+        broker
+            .store_ref()
+            .meta_set(super::super::retire_deadline::FORCE_ENABLED_KEY, "true")
+            .unwrap();
+        let keeps = broker.checkout_retirement_keeps();
+        assert_eq!(keeps.keys().copied().collect::<Vec<_>>(), vec![other.id]);
+        assert!(!broker.remembered_keep_holds(&forced, now));
+        assert!(!broker.checkout_retirement_owns(dirty.id));
+        let recorder = crate::phase_telemetry::Recorder::default();
+
+        let report = {
+            let _installed = crate::phase_telemetry::install(recorder.clone());
+            run(&mut broker)
+        };
+
+        assert_eq!(report.keep_memo_skips, 1, "{report:#?}");
+        assert_eq!(report.retired_clean, 2, "{report:#?}");
+        assert!(retired_away(&forced_worktree) && retired_away(&dirty_worktree));
+        assert!(other_worktree.exists(), "an ordinary keep still holds");
+        let counts = recorder.totals().1;
+        assert_eq!(
+            counts
+                .get("checkout_retirement_keep_discarded_switch")
+                .copied(),
+            Some(2),
+            "{counts:?}"
+        );
+        assert_eq!(
+            counts.get("checkout_retirement_keep_discarded_obsolete"),
+            None
+        );
+        let stored: std::collections::BTreeMap<i64, super::RetireKeep> =
+            broker.meta_json(super::CHECKOUT_RETIREMENT_KEEPS_KEY);
+        assert_eq!(stored.keys().copied().collect::<Vec<_>>(), vec![other.id]);
+    }
+
+    /// Marker of a producer that is not proved gone (no recorded process
+    /// identity) keeps the checkout as `artifact_use_unproven`, a transient
+    /// keep; the 3-day deadline overrides it; a producer proved gone does
+    /// not keep it at all.
+    #[cfg(unix)]
+    #[test]
+    fn an_unproven_artifact_producer_keeps_the_checkout_until_the_deadline() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (session, worktree) = closed(&mut broker, "unproven marker", |_| {});
+        let marker = crate::file_lock::artifact_use::write_running_marker_for_test(
+            broker.main_root(),
+            &worktree,
+            "no-identity",
+            None,
+        )
+        .unwrap();
+        let recorder = crate::phase_telemetry::Recorder::default();
+
+        let report = {
+            let _installed = crate::phase_telemetry::install(recorder.clone());
+            run(&mut broker)
+        };
+
+        assert_eq!(report.retired_clean, 0, "{report:#?}");
+        assert!(worktree.exists(), "{report:#?}");
+        let counts = recorder.totals().1;
+        assert_eq!(
+            counts
+                .get("checkout_retirement_kept_artifact_use_unproven")
+                .copied(),
+            Some(1),
+            "{counts:?}"
+        );
+        assert_eq!(
+            counts.get("checkout_retirement_artifact_markers_passed"),
+            None
+        );
+
+        // Past the 3-day deadline a transient keep is overridden.
+        let old = crate::clock::epoch_ms() - 4 * 24 * 3_600_000;
+        broker
+            .store()
+            .connection()
+            .execute(
+                "UPDATE sessions SET last_activity_at = ?1, closed_at = ?1 WHERE id = ?2",
+                rusqlite::params![old, session.id],
+            )
+            .unwrap();
+        broker.forget_keep(session.id);
+        let report = run(&mut broker);
+        assert_eq!(report.retired_forced, 1, "{report:#?}");
+        assert!(retired_away(&worktree));
+        drop(marker);
+    }
+
+    /// A marker whose producer is proved gone is passed.
+    #[cfg(unix)]
+    #[test]
+    fn an_exited_artifact_producer_does_not_keep_the_checkout() {
+        use std::os::unix::process::CommandExt;
+        let (_owner, _storage, mut broker) = fixture();
+        let (_session, worktree) = closed(&mut broker, "exited marker", |_| {});
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+        let identity =
+            crate::file_lock::artifact_use::ProcessStartIdentity::capture(pid, pid).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !crate::gates::gate_process_group_absent(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        crate::file_lock::artifact_use::write_running_marker_for_test(
+            broker.main_root(),
+            &worktree,
+            "exited",
+            Some(identity),
+        )
+        .unwrap();
+        let recorder = crate::phase_telemetry::Recorder::default();
+
+        let report = {
+            let _installed = crate::phase_telemetry::install(recorder.clone());
+            run(&mut broker)
+        };
+
+        assert_eq!(report.retired_clean, 1, "{report:#?}");
+        assert!(retired_away(&worktree));
+        assert!(
+            recorder
+                .totals()
+                .1
+                .get("checkout_retirement_artifact_markers_passed")
+                .is_some_and(|count| *count >= 1)
+        );
+    }
+
+    /// `finish` falls back to Git's removal only when the move itself
+    /// fails. A refused preparation (here, reflog commits that cannot be
+    /// pinned) keeps the checkout and its Git registration.
+    #[test]
+    fn finish_keeps_the_checkout_when_the_trash_preparation_is_refused() {
+        let (_owner, _storage, mut broker) = fixture();
+        let session = broker.start_worktree("finish pin failure", None).unwrap();
+        let worktree = PathBuf::from(&session.worktree_path);
+        let recorder = crate::phase_telemetry::Recorder::default();
+        PIN_FAILS_FOR_TESTS.with(|cell| cell.set(true));
+
+        let outcome = {
+            let _installed = crate::phase_telemetry::install(recorder.clone());
+            broker.finish(session.id)
+        };
+        PIN_FAILS_FOR_TESTS.with(|cell| cell.set(false));
+
+        let counts = recorder.totals().1;
+        assert!(worktree.exists(), "the checkout was removed: {outcome:?}");
+        let listed = git(broker.main_root(), &["worktree", "list", "--porcelain"]);
+        assert!(
+            listed.contains(&session.worktree_path),
+            "the registration was removed: {listed}"
+        );
+        assert_eq!(
+            counts.get("finish_retire_preparation_refused").copied(),
+            Some(1),
+            "{counts:#?} {outcome:?}"
+        );
+        assert_eq!(
+            counts.get("finish_retire_git_fallback"),
+            None,
+            "{counts:#?}"
+        );
+        if let Ok(report) = outcome {
+            assert!(!report.cleanup.completed, "{report:#?}");
+        }
     }
 }
