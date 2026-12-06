@@ -165,6 +165,7 @@ mod sandbox_context;
 pub mod mcp;
 mod measurement;
 mod merge;
+mod merge_acceptance;
 mod merge_chain;
 mod node_compile_cache;
 mod object_store;
