@@ -1881,6 +1881,59 @@ mod tests {
         std::fs::remove_dir_all(&unconfigured).unwrap();
     }
 
+    fn rendered_pr_size_guidance(name: &str, level: Option<&str>) -> String {
+        let level = level.map_or(String::new(), |level| format!(", level = \"{level}\""));
+        let repo = broker_repo_with_config(
+            name,
+            &format!(
+                "schema = 1\n[delivery]\npush_session_branches = true\n\n[review]\n\
+                 pr_size = {{ max_files = 12, max_changed_lines = 300{level} }}\n"
+            ),
+        );
+        let doc = render_agents_document(Some(&repo)).unwrap();
+        std::fs::remove_dir_all(&repo).unwrap();
+        // Wrapping may split the sentence across lines.
+        doc.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn pr_size_guidance_has_three_wordings_for_three_levels() {
+        let warning = rendered_pr_size_guidance("pr-size-lvl-warning", Some("warning"));
+        let omitted = rendered_pr_size_guidance("pr-size-lvl-omitted", None);
+        let error = rendered_pr_size_guidance("pr-size-lvl-error", Some("error"));
+        let off = rendered_pr_size_guidance("pr-size-lvl-off", Some("off"));
+
+        assert!(warning.contains("warns after it succeeds"), "{warning}");
+        assert!(!warning.contains("refuses before publishing"), "{warning}");
+        assert_eq!(warning, omitted, "an omitted level is the warning wording");
+
+        assert!(
+            error.contains("within 12 changed files and 300 changed lines"),
+            "{error}"
+        );
+        assert!(error.contains("refuses before publishing"), "{error}");
+        assert!(!error.contains("warns after it succeeds"), "{error}");
+
+        assert!(
+            off.contains(
+                "`[review] pr_size` is off (limits are 12 changed files and 300 changed lines)"
+            ),
+            "{off}"
+        );
+        assert!(
+            off.contains("classifies oversized changes as `large`"),
+            "{off}"
+        );
+        assert!(!off.contains("Keep each pull request within"), "{off}");
+        assert!(!off.contains("refuses before publishing"), "{off}");
+    }
+
+    #[test]
+    fn an_unknown_pr_size_level_states_no_guidance() {
+        let doc = rendered_pr_size_guidance("pr-size-lvl-bogus", Some("fatal"));
+        assert!(!doc.contains("pr_size"), "{doc}");
+    }
+
     #[test]
     fn automation_issues_policy_is_stated_only_when_allowed() {
         let allowed = broker_repo_with_config(

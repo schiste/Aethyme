@@ -1223,6 +1223,85 @@ mod tests {
         assert_eq!(c.size.churn, 4);
     }
 
+    fn policy_from(pr_size: &str) -> Result<ChangeClassificationPolicy, ChangeClassificationError> {
+        ChangeClassificationPolicy::from_toml_str(
+            &format!("[review]\npr_size = {pr_size}\n"),
+            ".aethyme/config.toml",
+        )
+    }
+
+    #[test]
+    fn pr_size_defaults_are_14_files_and_999_lines_at_warning_level() {
+        assert_eq!(DEFAULT_PR_SIZE.max_files, 14);
+        assert_eq!(DEFAULT_PR_SIZE.max_changed_lines, 999);
+        let policy = ChangeClassificationPolicy::default();
+        assert_eq!(policy.pr_size, DEFAULT_PR_SIZE);
+        assert_eq!(policy.pr_size_level, PrSizeLevel::Warning);
+        let parsed = ChangeClassificationPolicy::from_toml_str("", ".aethyme/config.toml").unwrap();
+        assert_eq!(parsed.pr_size, DEFAULT_PR_SIZE);
+        assert_eq!(parsed.pr_size_level, PrSizeLevel::Warning);
+        assert!(!parsed.pr_size_configured);
+    }
+
+    #[test]
+    fn pr_size_level_defaults_to_warning_and_parses_error_and_off() {
+        let omitted = policy_from("{ max_files = 5, max_changed_lines = 50 }").unwrap();
+        assert_eq!(omitted.pr_size_level, PrSizeLevel::Warning);
+        assert!(omitted.pr_size_configured);
+        for (text, level) in [
+            ("warning", PrSizeLevel::Warning),
+            ("error", PrSizeLevel::Error),
+            ("off", PrSizeLevel::Off),
+        ] {
+            let policy = policy_from(&format!(
+                "{{ max_files = 5, max_changed_lines = 50, level = \"{text}\" }}"
+            ))
+            .unwrap();
+            assert_eq!(policy.pr_size_level, level, "{text}");
+            assert_eq!(policy.pr_size.max_files, 5);
+            assert_eq!(policy.pr_size.max_changed_lines, 50);
+        }
+    }
+
+    #[test]
+    fn an_unknown_pr_size_level_or_key_is_a_parse_error() {
+        for bad in [
+            "{ max_files = 5, max_changed_lines = 50, level = \"fatal\" }",
+            "{ max_files = 5, max_changed_lines = 50, level = \"Error\" }",
+            "{ max_files = 5, max_changed_lines = 50, level = true }",
+            "{ max_files = 5, max_changed_lines = 50, severity = \"error\" }",
+        ] {
+            assert!(
+                matches!(
+                    policy_from(bad),
+                    Err(ChangeClassificationError::Parse { .. })
+                ),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_size_report_carries_level_and_over_threshold_in_every_mode() {
+        for (text, level) in [
+            ("warning", PrSizeLevel::Warning),
+            ("error", PrSizeLevel::Error),
+            ("off", PrSizeLevel::Off),
+        ] {
+            let policy = policy_from(&format!(
+                "{{ max_files = 5, max_changed_lines = 50, level = \"{text}\" }}"
+            ))
+            .unwrap();
+            let over = classify(&policy, &inputs(vec![file("src/a.rs", 51, 0)]));
+            let report = pr_size_report(&policy, &over);
+            assert_eq!(report.level, level, "{text}");
+            assert!(report.over_threshold, "{text}: over stays flagged");
+            assert_eq!(over.tier, SizeTier::Large, "{text}");
+            let within = classify(&policy, &inputs(vec![file("src/a.rs", 50, 0)]));
+            assert!(!pr_size_report(&policy, &within).over_threshold, "{text}");
+        }
+    }
+
     #[test]
     fn exceeding_pr_size_is_large_and_low_risk() {
         let c = classify(

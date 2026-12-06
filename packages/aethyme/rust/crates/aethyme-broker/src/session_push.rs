@@ -1197,7 +1197,7 @@ impl Broker {
                         .expect("authorized policy has committed text"),
                     ".aethyme/config.toml",
                 )
-                .map_err(|error| refused(error.to_string()))?,
+                .map_err(|error| refused(format!("{error}; nothing was pushed")))?,
             )
         } else {
             None
