@@ -461,6 +461,54 @@ fn report_only_mode_keeps_a_dirty_checkout_and_counts_it() {
     assert!(gone(&worktree));
 }
 
+/// Retirement moves the checkout away and removes its artifact-use layout in
+/// the same step, once nothing is left in the marker directory.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn retirement_removes_the_artifact_use_layout_of_the_checkout_it_moved() {
+    let (_owner, _storage, mut broker) = fixture();
+    let (session, worktree) = closed(&mut broker, "layout with retirement", |_| {});
+    let runtime = broker
+        .main_root()
+        .join(".aethyme")
+        .join("run")
+        .join("artifact-use");
+    // A producer that finished leaves its layout behind, with a settled marker
+    // directory.
+    drop(
+        crate::file_lock::artifact_use::begin_artifact_use(
+            broker.main_root(),
+            &worktree,
+            session.id,
+            "test:finished-retirement-gate",
+        )
+        .unwrap(),
+    );
+    for entry in std::fs::read_dir(
+        std::fs::read_dir(&runtime)
+            .unwrap()
+            .find_map(|entry| {
+                let path = entry.unwrap().path();
+                path.to_string_lossy().ends_with(".markers").then_some(path)
+            })
+            .unwrap(),
+    )
+    .unwrap()
+    {
+        std::fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    assert!(std::fs::read_dir(&runtime).unwrap().count() > 0);
+
+    let report = run(&mut broker);
+    assert_eq!(report.retired_clean, 1, "{report:#?}");
+    assert!(gone(&worktree));
+    let left: Vec<_> = std::fs::read_dir(&runtime)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(left.is_empty(), "layout left behind: {left:?}");
+}
+
 /// The run's open-file observation can be minutes old: the move looks again.
 #[test]
 fn a_stale_process_observation_is_taken_again_before_the_move() {

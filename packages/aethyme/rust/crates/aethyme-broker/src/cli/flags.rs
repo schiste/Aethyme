@@ -707,6 +707,7 @@ pub(super) const FLAG_RULES: &[(&str, &[&str])] = &[
             "--full-scan",
         ],
     ),
+    ("gc artifact-use reconcile-all", &["--apply"]),
     ("gc artifact-use reconcile plan", &["--confirm"]),
     ("gc artifact-use reconcile apply", &["--confirm"]),
     ("gc abandon", &["--confirm"]),

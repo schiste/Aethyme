@@ -10705,6 +10705,13 @@ impl Broker {
                         Some(&payload),
                     )?;
                     report.removed.push(removed);
+                    // The checkout is gone: release the producers' lock first,
+                    // then remove its artifact-use layout if no marker is left.
+                    drop(_artifact_use_reclaimer);
+                    crate::artifact_use_reconcile::release_layout_of_removed_checkout(
+                        self.main_root(),
+                        &candidate.worktree,
+                    );
                 }
                 Err(error) => keep_it(&mut report, format!("removal failed: {error}")),
             }
@@ -13017,7 +13024,23 @@ mod tests {
                 )
                 .unwrap();
             self.session = self.broker.store().session(successor.id).unwrap();
-            std::fs::create_dir_all(marker_path.parent().unwrap()).unwrap();
+            // Cleanup removed the checkout's now-empty artifact-use layout
+            // with it, as it does for every checkout. A producer that left
+            // this marker behind would have kept the layout, so bring the
+            // layout back the way a producer's admission does before the
+            // marker is restored into it.
+            drop(
+                crate::file_lock::artifact_use::begin_artifact_use(
+                    &self.primary_root,
+                    &self.checkout_root,
+                    self.session.id,
+                    "test:restore-layout",
+                )
+                .unwrap(),
+            );
+            for entry in std::fs::read_dir(marker_path.parent().unwrap()).unwrap() {
+                std::fs::remove_file(entry.unwrap().path()).unwrap();
+            }
             std::fs::write(&marker_path, leftover).unwrap();
             marker_path
         }
@@ -16718,6 +16741,61 @@ mod tests {
         assert!(lanes.removal_examined >= 1, "{lanes:?}");
         assert_eq!(report.removed.len(), 1, "{report:#?}");
         assert!(!worktree.exists(), "the closed landed checkout is removed");
+    }
+
+    /// The removal lane removes the artifact-use layout of the checkout it
+    /// removed in the same step, once nothing is left in its marker directory.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_removal_lane_removes_the_artifact_use_layout_of_the_checkout_it_removed() {
+        // Git only: a jj-colocated checkout keeps `.jj/` as unknown ignored
+        // content on machines that have jj installed.
+        let (_owner, _storage, mut broker) =
+            landed_lane_fixture(Some("[vcs]\nbackend = \"git\"\n"));
+        let (session, worktree) =
+            closed_landed_checkout(&mut broker, "removal lane removes the layout");
+        let runtime = broker
+            .main_root()
+            .join(".aethyme")
+            .join("run")
+            .join("artifact-use");
+        drop(
+            crate::file_lock::artifact_use::begin_artifact_use(
+                broker.main_root(),
+                &worktree,
+                session.id,
+                "test:finished-removal-lane-gate",
+            )
+            .unwrap(),
+        );
+        for entry in std::fs::read_dir(
+            std::fs::read_dir(&runtime)
+                .unwrap()
+                .find_map(|entry| {
+                    let path = entry.unwrap().path();
+                    path.to_string_lossy().ends_with(".markers").then_some(path)
+                })
+                .unwrap(),
+        )
+        .unwrap()
+        {
+            std::fs::remove_file(entry.unwrap().path()).unwrap();
+        }
+        assert!(std::fs::read_dir(&runtime).unwrap().count() > 0);
+
+        // Retirement uses up its share, so the removal lane removes it.
+        super::RETIREMENT_EXHAUSTS_ITS_SHARE.with(|flag| flag.set(true));
+        let report =
+            broker.auto_remove_disposable_checkouts(Some(Instant::now() + Duration::from_secs(30)));
+        super::RETIREMENT_EXHAUSTS_ITS_SHARE.with(|flag| flag.set(false));
+        let report = report.unwrap();
+        assert_eq!(report.removed.len(), 1, "{report:#?}");
+        assert!(!worktree.exists());
+        let left: Vec<_> = std::fs::read_dir(&runtime)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(left.is_empty(), "layout left behind: {left:?}");
     }
 
     /// A selection that runs to its deadline still leaves the apply step
