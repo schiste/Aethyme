@@ -213,6 +213,22 @@ fn evaluate(
     }
     if !policy.required_reviews.is_empty() {
         let _phase = phase_telemetry::span("pr_merge_acceptance_reviews");
+        if policy
+            .required_reviews
+            .iter()
+            .any(|name| review_trigger.schedule_for(name).freshness == ReviewFreshness::HeadAndBase)
+        {
+            let _ancestry = phase_telemetry::span("pr_merge_acceptance_review_ancestry");
+            // Completion attests the checkout's head; the base on the ledger
+            // was observed at request time. Require the reviewed head to
+            // include that base so the two facts describe the same candidate.
+            if !repo
+                .is_ancestor_checked(&refs.base_oid, &refs.head_oid)
+                .map_err(|err| err.to_string())?
+            {
+                return Err("required head_and_base review needs a head that includes the live base; update the PR branch and review the new head".into());
+            }
+        }
         let pr = number
             .parse::<i64>()
             .map_err(|_| "invalid pull request number")?;

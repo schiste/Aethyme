@@ -1150,7 +1150,8 @@ fn repository_merge_acceptance_requires_both_evidence_types() {
     std::fs::create_dir_all(repo.join(".aethyme")).unwrap();
     std::fs::write(
         repo.join(".aethyme/config.toml"),
-        "[merge_acceptance]\nrequired_gates = ['quick']\nrequired_reviews = ['maintainer']\n",
+        "[merge_acceptance]\nrequired_gates = ['quick']\nrequired_reviews = ['maintainer']\n\
+         [review.trigger.schedule.maintainer]\nfreshness = 'head_and_base'\n",
     )
     .unwrap();
     git(repo, &["add", "-f", ".aethyme/config.toml"]);
@@ -1250,4 +1251,62 @@ fn repository_merge_acceptance_requires_both_evidence_types() {
             .ran()
             .contains(&format!("pr merge 7 --squash --match-head-commit {head}"))
     );
+}
+
+#[test]
+fn head_and_base_merge_requires_the_reviewed_head_to_include_the_live_base() {
+    use aethyme_broker::{BrokerStore, ReviewVerdict};
+
+    let fixture = Fixture::new();
+    let repo = fixture.repo.path();
+    std::fs::create_dir_all(repo.join(".aethyme")).unwrap();
+    std::fs::write(
+        repo.join(".aethyme/config.toml"),
+        "[merge_acceptance]\nrequired_reviews = ['code']\n\
+         [review.trigger.schedule.code]\nfreshness = 'head_and_base'\n",
+    )
+    .unwrap();
+    git(repo, &["add", "-f", ".aethyme/config.toml"]);
+    git(repo, &["commit", "-qm", "configure acceptance"]);
+    let fork = git(repo, &["rev-parse", "HEAD"]);
+    git(repo, &["commit", "--allow-empty", "-qm", "advance target"]);
+    let base = git(repo, &["rev-parse", "HEAD"]);
+    git(repo, &["switch", "--detach", &fork]);
+    git(repo, &["commit", "--allow-empty", "-qm", "change topic"]);
+    let head = git(repo, &["rev-parse", "HEAD"]);
+
+    let mut store = BrokerStore::open_in_repo(repo).unwrap();
+    let (review, _) = store
+        .record_review_request(
+            "schiste/Aethyme",
+            7,
+            "code",
+            &head,
+            Some(&base),
+            "fixture",
+            1,
+        )
+        .unwrap();
+    store
+        .complete_review_request(
+            review.id,
+            &head,
+            ReviewVerdict::Pass,
+            "fixture",
+            None,
+            None,
+            2,
+        )
+        .unwrap();
+    let output = fixture.gh_env(
+        &[],
+        &["pr", "merge", "7", "--squash"],
+        &fixture.own.branch,
+        &[
+            ("AETHYME_FAKE_BASE_OID", &base),
+            ("AETHYME_FAKE_OID", &head),
+        ],
+    );
+    assert_refused(&fixture, &output, "head that includes the live base");
+    assert_eq!(fixture.journaled(), 0);
 }

@@ -2288,6 +2288,8 @@ Command metrics include `pr_merge_acceptance` for the whole decision,
 `pr_merge_acceptance_policy` for committed policy reads,
 `pr_merge_acceptance_gates` for receipt lookup and candidate simulation,
 and `pr_merge_acceptance_reviews` for ledger lookup and verification.
+`pr_merge_acceptance_review_ancestry` times the Git ancestry check when a
+required dimension uses `head_and_base` freshness.
 One zero-duration marker records the outcome per decision:
 `pr_merge_acceptance_disabled`, `pr_merge_acceptance_pass`, or
 `pr_merge_acceptance_refused`. They carry no repository identifiers,
