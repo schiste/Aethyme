@@ -418,11 +418,26 @@ Three rules follow from how this is decided, and each is load-bearing:
 - **A base that cannot be compared counts as moved.** A ledger row written
   before schema v36 has no recorded base, and a caller that cannot resolve
   today's base supplies none. Either way the question -- is the base *proven*
-  unchanged -- is unanswered, and silence does not prove it. That costs one
-  review; the other reading passes a stale one.
+  unchanged -- is unanswered, so the scheduler requests fresh evidence.
 - **The base is a commit, never a timestamp.** A clock-derived floor is what
   produced #619's deadlock. `review run` records the base SHA each review was
-  requested against and compares SHAs.
+  requested against and compares SHAs. For GitHub it uses the live target
+  branch tip. A provider-driven run with an unavailable target reports the
+  base as unknown, even when a local tracking ref exists.
+
+The router records this observed base on the review request. A completed
+request is still keyed by pull request, dimension, and head. Automatic
+same-head re-review after a base move needs a base-bound review attempt and
+completion contract.
+
+The disposable Playground exercise checks the recorded base and the
+unproven-base telemetry using the public CLI:
+
+```bash
+python3 packages/aethyme-eval/benchmarks/performance/broker_review_live_base.py \
+  --binary /absolute/path/to/aethyme \
+  --output /absolute/path/to/new-playground-evidence
+```
 
 ## Backends
 

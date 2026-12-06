@@ -2300,6 +2300,15 @@ and `review_on_push_child_wait`. What is reviewed, written and reported is
 unchanged; the review still runs on every push to a non-draft pull request,
 including a repeated push of the same head.
 
+### Live target evidence for review routing
+
+The `review_run_snapshot_read` span includes a GitHub GraphQL read of the
+pull request head and `baseRef.target.oid`. The latter is the current target
+branch tip. The scheduling decision emits `review_run_base_unproven` when no
+base commit is available. That counter carries no paths, refs, or commits.
+Provider-driven runs preserve unknown base evidence when the snapshot cannot
+prove the live target.
+
 ## Landed sessions close without `finish` (2026-11-13)
 
 Unattended session retirement (the inline sweep on a writable broker open and
