@@ -341,7 +341,12 @@ impl ArtifactUseLocations {
         let layout_lock = loop {
             let file = super::open_lock_file_nofollow(&self.layout_lock_path)?;
             if let Err(error) = super::verify_named_lock_file(&self.layout_lock_path, &file) {
-                if layout_removed_underfoot(&error, &mut removed_retries) {
+                if layout_removed_underfoot(
+                    &error,
+                    &self.layout_lock_path,
+                    &file,
+                    &mut removed_retries,
+                ) {
                     continue;
                 }
                 return Err(error);
@@ -353,7 +358,14 @@ impl ArtifactUseLocations {
                     // against the path rather than being refused.
                     match super::verify_named_lock_file(&self.layout_lock_path, &lock.file) {
                         Ok(()) => break lock,
-                        Err(error) if layout_removed_underfoot(&error, &mut removed_retries) => {
+                        Err(error)
+                            if layout_removed_underfoot(
+                                &error,
+                                &self.layout_lock_path,
+                                &lock.file,
+                                &mut removed_retries,
+                            ) =>
+                        {
                             continue;
                         }
                         Err(error) => return Err(error),
@@ -408,12 +420,7 @@ impl ArtifactUseLocations {
             })?;
             match super::verify_named_lock_file(&self.lock_path, &lock.file) {
                 Ok(()) => return Ok(lock),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
-                    ) =>
-                {
+                Err(error) if lock_path_replaced(&self.lock_path, &lock.file, &error) => {
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -445,14 +452,7 @@ impl ArtifactUseLocations {
         };
         match super::verify_named_lock_file(&self.lock_path, &lock.file) {
             Ok(()) => Ok(Some(lock)),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
-                ) =>
-            {
-                Ok(None)
-            }
+            Err(error) if lock_path_replaced(&self.lock_path, &lock.file, &error) => Ok(None),
             Err(error) => Err(error),
         }
     }
@@ -561,16 +561,51 @@ fn run_after_layout_initialized_hook() {}
 /// replaced) after it was opened, which a reconciler does under both locks.
 /// Bounded so a symlink or hard link planted at the path still ends in the
 /// original refusal.
-fn layout_removed_underfoot(error: &io::Error, retries: &mut u32) -> bool {
-    if !matches!(
-        error.kind(),
-        io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
-    ) || *retries >= LAYOUT_REINITIALIZE_ATTEMPTS * 2
-    {
+fn layout_removed_underfoot(
+    error: &io::Error,
+    path: &Path,
+    opened: &File,
+    retries: &mut u32,
+) -> bool {
+    if *retries >= LAYOUT_REINITIALIZE_ATTEMPTS * 2 || !lock_path_replaced(path, opened, error) {
         return false;
     }
     *retries += 1;
     true
+}
+
+/// Whether `error`, from `verify_named_lock_file(path, opened)`, means the
+/// lock file was replaced after it was opened, which is what a reconciler
+/// does under both locks: the path is now missing, or names another inode
+/// that is an ordinary single-link file. `InvalidInput` also reports a
+/// hard-linked or non-regular lock, which is a persistent fault and not a
+/// race: that stays a refusal.
+fn lock_path_replaced(path: &Path, opened: &File, error: &io::Error) -> bool {
+    match error.kind() {
+        io::ErrorKind::NotFound => true,
+        io::ErrorKind::InvalidInput => {
+            let named = match fs::symlink_metadata(path) {
+                Ok(named) => named,
+                Err(error) => return error.kind() == io::ErrorKind::NotFound,
+            };
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let Ok(opened) = opened.metadata() else {
+                    return false;
+                };
+                named.file_type().is_file()
+                    && named.nlink() == 1
+                    && (named.dev(), named.ino()) != (opened.dev(), opened.ino())
+            }
+            #[cfg(not(unix))]
+            {
+                drop((named, opened));
+                false
+            }
+        }
+        _ => false,
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -2681,6 +2716,34 @@ fn process_start_token(pid: i32) -> io::Result<(Option<u64>, &'static str)> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_missing_or_single_link_replacement_reads_as_a_replaced_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.lock");
+        fs::write(&path, b"").unwrap();
+        let opened = File::open(&path).unwrap();
+        let verify = |opened: &File| super::super::verify_named_lock_file(&path, opened);
+        // A hard-linked lock is a persistent fault, not a race.
+        let link = dir.path().join("alias");
+        fs::hard_link(&path, &link).unwrap();
+        let error = verify(&opened).unwrap_err();
+        assert!(!lock_path_replaced(&path, &opened, &error), "{error}");
+        fs::remove_file(&link).unwrap();
+        // Another single-link inode at the path: replaced.
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, b"").unwrap();
+        let error = verify(&opened).unwrap_err();
+        assert!(lock_path_replaced(&path, &opened, &error), "{error}");
+        // Missing: replaced.
+        fs::remove_file(&path).unwrap();
+        let error = verify(&opened).unwrap_err();
+        assert!(lock_path_replaced(&path, &opened, &error), "{error}");
+        // A directory (not a regular file) is a persistent fault too.
+        fs::create_dir(&path).unwrap();
+        let error = verify(&opened).unwrap_err();
+        assert!(!lock_path_replaced(&path, &opened, &error), "{error}");
+    }
     use std::process::{Command, Stdio};
 
     fn checkout(primary: &Path, name: &str) -> PathBuf {

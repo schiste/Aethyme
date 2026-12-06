@@ -2288,6 +2288,17 @@ fn run_gc_artifact_use_reconcile_all(parsed: Parsed) -> Result<(), UsageError> {
         "  layouts {verb} (lock files and marker directory): {}",
         report.layout_removed
     );
+    if report.layout_repaired > 0 {
+        out!(
+            "  layouts {} (marker directory recreated): {}",
+            if report.applied {
+                "repaired"
+            } else {
+                "to repair"
+            },
+            report.layout_repaired
+        );
+    }
     out!("  files {verb}: {}", report.files_removed);
     if report.failed > 0 {
         out!("  failed: {}", report.failed);

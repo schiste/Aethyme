@@ -186,6 +186,9 @@ pub(crate) struct InventoryReport {
     pub(crate) kept_unproven: u64,
     pub(crate) markers_removed: u64,
     pub(crate) layout_removed: u64,
+    /// Layouts of existing checkouts that had a lock and no marker
+    /// directory, whose directory was recreated (or would be, planned).
+    pub(crate) layout_repaired: u64,
     /// An I/O error, or a removal that did not complete.
     pub(crate) failed: u64,
     /// Files removed (or, planned, that would be): markers and layout files.
@@ -341,13 +344,23 @@ pub(crate) fn reconcile_inventory(
             run.report.next_start = Some(key.clone());
             break;
         }
-        // The pacer's go-ahead comes before the key's locks are taken.
-        if !run.go_ahead() {
+        // The proofs and the key's removal candidates are read with no lock
+        // held. The pacer is asked only for a key that has something to
+        // delete, one permit per file, before the key's locks are taken: a
+        // key with nothing to remove costs it nothing and never takes the
+        // host deleter slot.
+        let gathered = run.gather(key, parts);
+        let planned = if limits.apply {
+            run.candidate_files(key, parts, &gathered)
+        } else {
+            0
+        };
+        if planned > 0 && !run.go_ahead(planned) {
             run.report.next_start = Some(key.clone());
             break;
         }
         run.report.examined += 1;
-        run.key(key, parts);
+        run.key(key, parts, &gathered);
         if run.stop {
             // The cap ended the key's work part-way: resume at it.
             run.report.next_start = Some(key.clone());
@@ -369,6 +382,10 @@ pub(crate) fn reconcile_inventory(
         (
             "artifact_use_reconcile_layout_removed",
             report.layout_removed,
+        ),
+        (
+            "artifact_use_reconcile_layout_repaired",
+            report.layout_repaired,
         ),
         ("artifact_use_reconcile_failed", report.failed),
         (
@@ -523,25 +540,112 @@ enum Resolved {
 }
 
 impl Run<'_, '_> {
-    /// The pacer's go-ahead for the next key, asked before the key's locks
-    /// are taken (it may sleep). Plans and the retirement hook never wait.
-    /// `false` ends the pass at this key.
-    fn go_ahead(&mut self) -> bool {
+    /// The pacer's go-ahead for a key that has `files` files to delete,
+    /// asked before the key's locks are taken (it may sleep): one permit per
+    /// planned file, never more than the cap leaves room for. Plans and the
+    /// retirement hook never wait. `false` ends the pass at this key.
+    fn go_ahead(&mut self, files: u64) -> bool {
         if !self.limits.apply {
             return true;
         }
-        if self.report.files_removed >= self.limits.removal_cap as u64 {
+        let room = (self.limits.removal_cap as u64).saturating_sub(self.report.files_removed);
+        if room == 0 {
             self.report.capped = true;
             self.stop = true;
             return false;
         }
-        if !(self.pacing.before)(self.limits.deadline) {
-            self.report.paced_stop = true;
-            self.report.capped = true;
-            self.stop = true;
-            return false;
+        for _ in 0..files.min(room) {
+            if !(self.pacing.before)(self.limits.deadline) {
+                self.report.paced_stop = true;
+                self.report.capped = true;
+                self.stop = true;
+                return false;
+            }
         }
         true
+    }
+
+    /// How many files this key would lose, read with no lock held: the
+    /// markers the rules remove, plus the layout's files when every marker
+    /// goes and the checkout is gone (or never named). A guide for the
+    /// pacer, never an authority: the removal itself is decided again under
+    /// the locks.
+    fn candidate_files(
+        &self,
+        key: &str,
+        parts: &KeyParts,
+        gathered: &HashMap<PathBuf, (ArtifactUseMarker, Evidence)>,
+    ) -> u64 {
+        let marker_dir = self.runtime_dir.join(format!("{key}.markers"));
+        let lock_path = self.runtime_dir.join(format!("{key}.lock"));
+        let Ok(inventory) = read_markers(&marker_dir, key) else {
+            return 0;
+        };
+        let (reads, unreadable) = match &inventory {
+            MarkerInventory::Missing => (&[][..], 0),
+            MarkerInventory::Read(reads, unreadable) => (reads.as_slice(), *unreadable),
+            MarkerInventory::Blocked => return 0,
+        };
+        let (resolved, volume, presence) = self.locate(key, reads);
+        let mut files = 0_u64;
+        let mut remaining = unreadable;
+        for read in reads {
+            let class = marker_class_for(&read.marker, &resolved, presence.as_ref());
+            let checkout = match &resolved {
+                Resolved::Path(path) => Some(path.as_path()),
+                Resolved::Orphan => None,
+            };
+            let evidence = gathered
+                .get(&read.path)
+                .filter(|(marker, _)| *marker == read.marker)
+                .map(|(_, evidence)| *evidence);
+            let decision = decide(
+                &read.marker,
+                class,
+                &read.path,
+                checkout,
+                self.world,
+                self.limits,
+                evidence,
+            );
+            if matches!(decision, Decision::Remove(_)) {
+                files += 1;
+            } else {
+                remaining += 1;
+            }
+        }
+        if remaining == 0 && parts.init && !self.world.open_session_holds_key(key) {
+            let removable = match &resolved {
+                Resolved::Path(path) => path_is_absent(path, &volume),
+                Resolved::Orphan => layout_quiet(&marker_dir, &lock_path, self.limits.quiet),
+            };
+            if removable {
+                files += u64::from(parts.markers) + u64::from(parts.lock) + 1;
+            }
+        }
+        files
+    }
+
+    /// The checkout a key names, the volume evidence for it and what is at
+    /// its path now.
+    fn locate(
+        &self,
+        key: &str,
+        reads: &[MarkerRead],
+    ) -> (Resolved, VolumeEvidence, Option<CheckoutPresence>) {
+        let resolved = match reads.first() {
+            Some(first) => Resolved::Path(PathBuf::from(&first.marker.checkout_root)),
+            None => match self.world.session_path_for_key(key) {
+                Some(path) => Resolved::Path(path),
+                None => Resolved::Orphan,
+            },
+        };
+        let volume = self.volume_evidence(key, reads);
+        let presence = match &resolved {
+            Resolved::Path(path) => Some(checkout_presence(path, &volume)),
+            Resolved::Orphan => None,
+        };
+        (resolved, volume, presence)
     }
 
     /// May one more file be removed under the locks? A plan always may; an
@@ -606,8 +710,12 @@ impl Run<'_, '_> {
         }
     }
 
-    fn key(&mut self, key: &str, parts: &KeyParts) {
-        let gathered = self.gather(key, parts);
+    fn key(
+        &mut self,
+        key: &str,
+        parts: &KeyParts,
+        gathered: &HashMap<PathBuf, (ArtifactUseMarker, Evidence)>,
+    ) {
         let init_path = self.runtime_dir.join(format!("{key}.init.lock"));
         let lock_path = self.runtime_dir.join(format!("{key}.lock"));
         let marker_dir = self.runtime_dir.join(format!("{key}.markers"));
@@ -643,21 +751,25 @@ impl Run<'_, '_> {
         };
         self.report.kept_unproven += unreadable as u64;
 
-        let resolved = match reads.first() {
-            Some(first) => Resolved::Path(PathBuf::from(&first.marker.checkout_root)),
-            None => match self.world.session_path_for_key(key) {
-                Some(path) => Resolved::Path(path),
-                None => Resolved::Orphan,
-            },
-        };
-
-        let volume = self.volume_evidence(key, reads);
-        let presence = match &resolved {
-            Resolved::Path(path) => Some(checkout_presence(path, &volume)),
-            Resolved::Orphan => None,
-        };
+        let (resolved, volume, presence) = self.locate(key, reads);
         if matches!(presence, Some(CheckoutPresence::VolumeAbsent)) {
             self.report.kept_volume_absent += 1;
+        }
+
+        // A layout of an existing checkout whose lock has no marker
+        // directory: every admission refuses it ("marker directory is
+        // missing for an existing lock"). Both locks are held, so no
+        // producer exists and nobody is initializing; with no directory
+        // there are no markers to protect. Recreate the directory, which is
+        // exactly what an admission does for a layout it finds without a
+        // lock.
+        if matches!(inventory, MarkerInventory::Missing)
+            && lock.is_some()
+            && init.is_some()
+            && matches!(presence, Some(CheckoutPresence::Exists(_)))
+        {
+            self.repair_layout(&marker_dir);
+            return;
         }
 
         let mut remaining = unreadable;
@@ -666,13 +778,8 @@ impl Run<'_, '_> {
                 remaining += 1;
                 continue;
             }
-            let class = match (&resolved, &presence) {
-                (Resolved::Path(path), Some(presence)) => {
-                    marker_class(&read.marker, path, presence)
-                }
-                _ => CheckoutClass::Unknown,
-            };
-            if !self.marker(key, read, class, &resolved, &marker_dir, &gathered) {
+            let class = marker_class_for(&read.marker, &resolved, presence.as_ref());
+            if !self.marker(key, read, class, &resolved, &marker_dir, gathered) {
                 remaining += 1;
             }
         }
@@ -700,6 +807,23 @@ impl Run<'_, '_> {
         if layout_removable {
             self.remove_layout(&marker_dir, &lock_path, &init_path, lock, init);
         }
+    }
+
+    /// Recreate a missing marker directory, with both locks held. Creating
+    /// the directory leaves the lock files (and so the inodes any opener
+    /// holds) alone, so it cannot race an admission opening the lock; the
+    /// alternative, removing the lock file, would.
+    fn repair_layout(&mut self, marker_dir: &Path) {
+        if self.limits.apply {
+            if super::super::ensure_real_directory(marker_dir).is_err() {
+                self.report.failed += 1;
+                return;
+            }
+            if sync_directory(self.runtime_dir).is_err() {
+                self.report.failed += 1;
+            }
+        }
+        self.report.layout_repaired += 1;
     }
 
     /// Decide one marker from a fresh read and remove it when the verdict is
@@ -994,6 +1118,18 @@ fn checkout_presence(path: &Path, evidence: &VolumeEvidence) -> CheckoutPresence
 
 fn path_is_absent(path: &Path, evidence: &VolumeEvidence) -> bool {
     matches!(checkout_presence(path, evidence), CheckoutPresence::Gone)
+}
+
+/// The class of `marker`'s checkout given what the key resolved to.
+fn marker_class_for(
+    marker: &ArtifactUseMarker,
+    resolved: &Resolved,
+    presence: Option<&CheckoutPresence>,
+) -> CheckoutClass {
+    match (resolved, presence) {
+        (Resolved::Path(path), Some(presence)) => marker_class(marker, path, presence),
+        _ => CheckoutClass::Unknown,
+    }
 }
 
 /// The class of the checkout object `marker` recorded, given what is at
@@ -2219,7 +2355,140 @@ mod tests {
         let report =
             reconcile_inventory(fixture.primary.path(), &world, &limits, &mut pacing).unwrap();
         assert_eq!(report.layout_removed, 3, "{report:?}");
-        assert_eq!(asked.get(), 3, "one go-ahead per key");
+        assert_eq!(
+            asked.get(),
+            9,
+            "one permit per planned file: three keys of three files"
+        );
+    }
+
+    /// An applied run whose pacer counts the permits it grants.
+    fn run_counting_permits(
+        fixture: &Fixture,
+        world: &MockWorld,
+        removal_cap: usize,
+    ) -> (InventoryReport, u32) {
+        let asked = Cell::new(0_u32);
+        let limits = InventoryLimits {
+            start_at: None,
+            quiet: QUIET,
+            removal_cap,
+            deadline: None,
+            apply: true,
+        };
+        let mut before = |_: Option<Instant>| {
+            asked.set(asked.get() + 1);
+            true
+        };
+        let mut after = |_: u64| {};
+        let mut pacing = InventoryPacing {
+            before: &mut before,
+            after: &mut after,
+        };
+        let report =
+            reconcile_inventory(fixture.primary.path(), world, &limits, &mut pacing).unwrap();
+        (report, asked.get())
+    }
+
+    #[test]
+    fn keys_with_nothing_to_delete_take_no_permit_and_no_slot() {
+        let fixture = Fixture::new();
+        let mut world = MockWorld::new();
+        let live: Vec<Keyed> = (0..3)
+            .map(|index| fixture.checkout(&format!("live-{index}")))
+            .collect();
+        for keyed in &live {
+            world
+                .paths
+                .insert(keyed.locations.checkout_key.clone(), keyed.checkout.clone());
+        }
+        let (report, asked) = run_counting_permits(&fixture, &world, usize::MAX);
+        assert_eq!(report.examined, 3, "{report:?}");
+        assert_eq!(report.files_removed, 0, "{report:?}");
+        assert_eq!(
+            asked, 0,
+            "no key had anything to delete: no permit, no slot"
+        );
+        assert!(live.iter().all(Keyed::whole_layout_present));
+        // One key that does have something to delete asks, and only for it.
+        let gone = fixture.checkout("gone");
+        gone.remove_checkout();
+        world
+            .paths
+            .insert(gone.locations.checkout_key.clone(), gone.checkout.clone());
+        let (report, asked) = run_counting_permits(&fixture, &world, usize::MAX);
+        assert_eq!(report.layout_removed, 1, "{report:?}");
+        assert_eq!(asked, 3, "the three live keys asked nothing");
+    }
+
+    #[test]
+    fn a_key_is_charged_one_permit_per_planned_file() {
+        let fixture = Fixture::new();
+        let keyed = fixture.checkout("many");
+        for index in 0..5 {
+            keyed.write(
+                &keyed.marker(&format!("m{index}"), ArtifactUsePhase::PreDispatch),
+                Duration::ZERO,
+            );
+        }
+        keyed.remove_checkout();
+        let mut world = MockWorld::new();
+        world
+            .paths
+            .insert(keyed.locations.checkout_key.clone(), keyed.checkout.clone());
+        let (report, asked) = run_counting_permits(&fixture, &world, usize::MAX);
+        assert_eq!(report.files_removed, 8, "{report:?}");
+        assert_eq!(asked, 8, "five markers and three layout files");
+    }
+
+    #[test]
+    fn a_live_checkouts_lock_without_a_marker_directory_is_repaired() {
+        let fixture = Fixture::new();
+        let keyed = fixture.checkout("stuck");
+        fs::remove_dir(&keyed.locations.marker_dir).unwrap();
+        let mut world = MockWorld::new();
+        world
+            .paths
+            .insert(keyed.locations.checkout_key.clone(), keyed.checkout.clone());
+        // Every admission refuses it.
+        assert!(keyed.locations.initialize_layout(Duration::ZERO).is_err());
+        let plan = fixture.run(&world, false, 0);
+        assert_eq!(plan.layout_repaired, 1, "{plan:?}");
+        assert!(
+            !keyed.locations.marker_dir.exists(),
+            "a plan repairs nothing"
+        );
+        let report = fixture.apply(&world);
+        assert_eq!(report.layout_repaired, 1, "{report:?}");
+        assert_eq!(report.failed, 0, "{report:?}");
+        assert!(keyed.whole_layout_present());
+        assert!(
+            keyed.locations.initialize_layout(Duration::ZERO).unwrap(),
+            "the next admission initializes the layout"
+        );
+        let again = fixture.apply(&world);
+        assert_eq!(again.layout_repaired, 0, "{again:?}");
+    }
+
+    #[test]
+    fn a_held_lock_is_never_repaired() {
+        let fixture = Fixture::new();
+        let keyed = fixture.checkout("busy");
+        fs::remove_dir(&keyed.locations.marker_dir).unwrap();
+        let mut world = MockWorld::new();
+        world
+            .paths
+            .insert(keyed.locations.checkout_key.clone(), keyed.checkout.clone());
+        let held = crate::file_lock::SharedFileLock::try_acquire(
+            open_existing_lock_readwrite(&keyed.locations.lock_path).unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        let report = fixture.apply(&world);
+        assert_eq!(report.layout_repaired, 0, "{report:?}");
+        assert_eq!(report.kept_live, 1, "{report:?}");
+        assert!(!keyed.locations.marker_dir.exists());
+        drop(held);
     }
 
     // ---- Resuming, and a complete breakdown. ----
