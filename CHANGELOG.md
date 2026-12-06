@@ -4,6 +4,39 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.229] - 2026-12-06
+
+### Added
+
+- **Leftover artifact-use locks and markers are reconciled with reality.**
+  - **The cause:** each checkout gets `<key>.lock`, `<key>.init.lock` and `<key>.markers/` under `.aethyme/run/artifact-use/`, and nothing ever removed them.
+  - **The effect:** the busiest repository held 11,745 sets (about 35,000 files) and 602 markers. Most of the markers belonged to deleted checkouts or to producers that had exited. Leaked `pre_dispatch` markers blocked parking and retirement for good.
+  - **The change:** a whole-inventory reconciler. The GC worker runs it hourly, at most 2,000 files per run, paced, and resuming where it stopped. It is also available as `aethyme broker gc artifact-use reconcile-all` (a plan unless `--apply`).
+  - **Its rules:**
+    - a key whose lock is held is in use and is kept;
+    - a checkout whose volume cannot be proven present is kept;
+    - a marker is removed only if its producer is proven gone, or its checkout is gone;
+    - a `pre_dispatch` marker on an existing checkout is removed only if it is more than 3 days old, its session is idle, and a process scan finds nothing using the checkout;
+    - a layout is removed only when its checkout is gone and nothing names it;
+    - a lock left with no marker directory is repaired.
+  - **Retirement and cleanup** now remove the layout of the checkout they remove.
+  - **Planned on the busiest repository:** 602 markers and 10,978 layouts (33,536 files) to remove; 453 keys kept because their volume could not be proven (#2216).
+- **Producer admission re-opens the lock without creating it** and re-initializes if the layout was removed underneath, so a removal can never leave a lock without a marker directory (#2216).
+
+### Fixed
+
+- **A gate whose process identity cannot be captured no longer leaks its marker.** The gate kills and reaps its child, confirms the process group is gone, then clears the `pre_dispatch` marker. Before this, the marker stayed for good and blocked parking and retirement (#2217).
+
+### Added (telemetry)
+
+- **Counters and spans:** `artifact_use_reconcile_*` counters and spans, `artifact_use_layout_removed_at_retirement`, and `artifact_use_marker_cleared_after_capture_failure`.
+- All are documented in `cross-process-consumers.md` (#2216, #2217).
+
+### Build and release
+
+- **No CI change in this release:** the per-release CI rule is waived for the cleanup work.
+- **0.8.228 on the busiest repository:** `checkout_busy` park refusals went from 9 of 15 examinations to 0, and 3 checkouts were parked in the first hour.
+
 ## [0.8.228] - 2026-12-05
 
 ### Fixed
