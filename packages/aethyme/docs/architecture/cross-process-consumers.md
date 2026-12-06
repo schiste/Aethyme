@@ -2274,6 +2274,31 @@ Covered by `aethyme-broker/tests/status_compact_cli.rs`,
 `cli::telemetry` unit tests, `storage_ledger` tests, and the `aethyme-cli`
 help and JSON-shape snapshots.
 
+## Repository merge acceptance
+
+`broker advanced gh … -- pr merge` reads the live `baseRef.target.oid`
+alongside the head and branch names in one GitHub GraphQL request. Repositories can declare
+`[merge_acceptance]` in committed `.aethyme/config.toml` (or its YAML
+equivalent) with `required_gates` and `required_reviews`. Both are lists
+of names and default to empty. The coordinated merge lane returns an
+invalid-operation refusal before invoking the GitHub write if evidence
+is missing. See [Merge acceptance](../guides/merge-acceptance.md).
+
+Command metrics include `pr_merge_acceptance` for the whole decision,
+`pr_merge_acceptance_policy` for committed policy reads,
+`pr_merge_acceptance_gates` for receipt lookup and candidate simulation,
+and `pr_merge_acceptance_reviews` for ledger lookup and verification.
+`pr_merge_acceptance_review_ancestry` times the Git ancestry check when a
+required dimension uses `head_and_base` freshness.
+One zero-duration marker records the outcome per decision:
+`pr_merge_acceptance_disabled`, `pr_merge_acceptance_pass`, or
+`pr_merge_acceptance_refused`. They carry no repository identifiers,
+paths, policy values or task text.
+
+For opted-in merges, `pr_merge_acceptance_revalidate` times a bounded
+provider read under the write lane. `pr_merge_acceptance_candidate_unconfirmed`
+counts cases where that read could not confirm the planned candidate.
+
 ## Push finalization and review-on-push reads (2026-11-13)
 
 `broker push` reports `duplicate_work` exactly as before, but derives liveness
