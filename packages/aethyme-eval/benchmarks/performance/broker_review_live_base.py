@@ -78,7 +78,7 @@ def evaluate(binary, git, output):
                 'pullRequest': {
                     'headRefOid': head, 'baseRefName': 'main', 'baseRef': target,
                     'baseRefOid': stored_base, 'isDraft': False, 'state': 'OPEN',
-                    'isCrossRepository': False, 'reviews': {'nodes': []},
+                    'isCrossRepository': False, 'reviews': {'totalCount': 0},
                 },
             }}}))
             review = runner.run(

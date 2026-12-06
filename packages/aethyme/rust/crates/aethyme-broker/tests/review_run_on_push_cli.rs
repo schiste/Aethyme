@@ -49,7 +49,7 @@ if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
 fi
 if [ "$1" = "api" ] && [ "$2" = "graphql" ] && [ "${4#query=query AethymeReviewSnapshot}" != "$4" ]; then
   [ -n "$AETHYME_FAKE_VIEW_FAIL" ] && exit 1
-  printf '{"data":{"repository":{"pullRequest":{"headRefOid":"%s","baseRefName":"main","baseRef":{"name":"main","target":{"oid":"%s"}},"isDraft":%s,"state":"OPEN","isCrossRepository":%s,"reviews":{"nodes":[]}}}}}\n' "$AETHYME_FAKE_PR_HEAD" "$AETHYME_FAKE_PR_BASE" "$draft" "false"
+  printf '{"data":{"repository":{"pullRequest":{"headRefOid":"%s","baseRefName":"main","baseRef":{"name":"main","target":{"oid":"%s"}},"isDraft":%s,"state":"OPEN","isCrossRepository":%s,"reviews":{"totalCount":0}}}}}\n' "$AETHYME_FAKE_PR_HEAD" "$AETHYME_FAKE_PR_BASE" "$draft" "false"
   exit 0
 fi
 if [ "$1" = "pr" ] && [ "$2" = "view" ]; then

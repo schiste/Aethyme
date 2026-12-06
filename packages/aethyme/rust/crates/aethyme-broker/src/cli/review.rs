@@ -411,7 +411,8 @@ pub(super) fn read_pull_request_snapshot(
         repository(owner:$owner,name:$repository) {
             pullRequest(number:$number) {
                 headRefOid baseRefName baseRef { name target { oid } }
-                isDraft state isCrossRepository reviews(first:100) { nodes { state } }
+                isDraft state isCrossRepository
+                reviews(first:1,states:[DISMISSED]) { totalCount }
             }
         }
     }";
@@ -453,19 +454,7 @@ pub(super) fn read_pull_request_snapshot(
         .map(String::from);
     // Dismissal is an event, and a snapshot can only show it as a count that
     // grew since the last look.
-    let dismissed_reviews = json["reviews"]["nodes"]
-        .as_array()
-        .map(|reviews| {
-            reviews
-                .iter()
-                .filter(|review| {
-                    review["state"]
-                        .as_str()
-                        .is_some_and(|state| state.eq_ignore_ascii_case("dismissed"))
-                })
-                .count() as i64
-        })
-        .unwrap_or(0);
+    let dismissed_reviews = json["reviews"]["totalCount"].as_i64()?;
     Some(crate::ProviderPullRequest {
         head_commit: head_commit.into(),
         base_ref: base_ref.into(),
