@@ -189,6 +189,10 @@ pub(crate) struct InventoryReport {
     /// Layouts of existing checkouts that had a lock and no marker
     /// directory, whose directory was recreated (or would be, planned).
     pub(crate) layout_repaired: u64,
+    /// Lock-only layouts of existing checkouts kept because neither a clear
+    /// process snapshot nor a quiet owner without contrary use proved the
+    /// checkout idle.
+    pub(crate) kept_repair_unproven: u64,
     /// An I/O error, or a removal that did not complete.
     pub(crate) failed: u64,
     /// Files removed (or, planned, that would be): markers and layout files.
@@ -316,7 +320,7 @@ pub(crate) fn reconcile_inventory(
     let primary_device = directory_identity(&primary_root_of(&runtime_dir)?)?.device;
     // The slow, lock-free preparation: one host open-file snapshot, taken
     // only when some marker could need it.
-    if needs_process_snapshot(&runtime_dir, &keys, limits.quiet) {
+    if needs_process_snapshot(&runtime_dir, &keys, limits.quiet, world) {
         world.prepare_process_use();
     }
     let mut run = Run {
@@ -327,6 +331,8 @@ pub(crate) fn reconcile_inventory(
         report,
         stop: false,
         primary_device,
+        permits: 0,
+        key_removed: 0,
     };
     // Resume at the cursor, then wrap round to the keys before it.
     let split = limits.start_at.as_deref().map_or(0, |start| {
@@ -349,8 +355,14 @@ pub(crate) fn reconcile_inventory(
         // delete, one permit per file, before the key's locks are taken: a
         // key with nothing to remove costs it nothing and never takes the
         // host deleter slot.
-        let gathered = run.gather(key, parts);
+        let gathered = {
+            let _gather = crate::phase_telemetry::span("artifact_use_reconcile_gather");
+            run.gather(key, parts)
+        };
+        run.permits = 0;
+        run.key_removed = 0;
         let planned = if limits.apply {
+            let _plan = crate::phase_telemetry::span("artifact_use_reconcile_plan");
             run.candidate_files(key, parts, &gathered)
         } else {
             0
@@ -386,6 +398,10 @@ pub(crate) fn reconcile_inventory(
         (
             "artifact_use_reconcile_layout_repaired",
             report.layout_repaired,
+        ),
+        (
+            "artifact_use_reconcile_kept_repair_unproven",
+            report.kept_repair_unproven,
         ),
         ("artifact_use_reconcile_failed", report.failed),
         (
@@ -477,16 +493,28 @@ fn primary_root_of(runtime_dir: &Path) -> io::Result<PathBuf> {
         .ok_or_else(|| invalid_marker("artifact-use runtime directory has no repository root"))
 }
 
-/// Whether any marker needs the host open-file snapshot: a `pre_dispatch`
-/// marker with no process that is older than the quiet window. Read with no
-/// lock held; a marker that appears afterwards is kept this run.
+/// Whether anything needs the host open-file snapshot: a `pre_dispatch`
+/// marker with no process that is older than the quiet window, or a lock
+/// file with no marker directory whose checkout exists (a repair candidate;
+/// one whose checkout is gone is a layout removal and needs no snapshot).
+/// Read with no lock held; a marker that appears afterwards is kept this
+/// run.
 fn needs_process_snapshot(
     runtime_dir: &Path,
     keys: &[(String, KeyParts)],
     quiet: Duration,
+    world: &dyn InventoryWorld,
 ) -> bool {
     let _span = crate::phase_telemetry::span("artifact_use_reconcile_prescan");
     for (key, parts) in keys {
+        if parts.lock
+            && !parts.markers
+            && world
+                .session_path_for_key(key)
+                .is_some_and(|path| fs::symlink_metadata(path).is_ok())
+        {
+            return true;
+        }
         if !parts.markers {
             continue;
         }
@@ -516,6 +544,12 @@ struct Run<'a, 'p> {
     stop: bool,
     /// Device of the primary repository's directory: its volume is present.
     primary_device: u64,
+    /// Files the pacer granted permits for, for the key being processed, and
+    /// how many of them have been removed. An applied pass removes no file
+    /// beyond its permits: the plan that earned them was read before the
+    /// locks, and the decision under the locks may exceed it.
+    permits: u64,
+    key_removed: u64,
 }
 
 /// One marker read from a key's marker directory.
@@ -561,6 +595,7 @@ impl Run<'_, '_> {
                 self.stop = true;
                 return false;
             }
+            self.permits += 1;
         }
         true
     }
@@ -648,14 +683,26 @@ impl Run<'_, '_> {
         (resolved, volume, presence)
     }
 
-    /// May one more file be removed under the locks? A plan always may; an
-    /// applied pass respects the cap. Never waits: the pacer was asked
-    /// before the locks were taken.
-    fn may_remove(&mut self) -> bool {
+    /// May `files` more files be removed under the locks? A plan always
+    /// may; an applied pass respects the cap and the permits the pacer
+    /// granted for this key. Never waits: the pacer was asked before the
+    /// locks were taken. A removal the plan did not foresee (a checkout
+    /// retired or a producer dead since the plan was read) is refused and
+    /// stops the pass at this key, which the next pass plans afresh.
+    fn may_remove(&mut self, files: u64) -> bool {
         if !self.limits.apply {
             return true;
         }
-        if self.report.files_removed >= self.limits.removal_cap as u64 {
+        if self.report.files_removed + files > self.limits.removal_cap as u64 {
+            self.report.capped = true;
+            self.stop = true;
+            return false;
+        }
+        if self.key_removed + files > self.permits {
+            crate::phase_telemetry::add(
+                "artifact_use_reconcile_unplanned_removal_refused",
+                Duration::ZERO,
+            );
             self.report.capped = true;
             self.stop = true;
             return false;
@@ -705,6 +752,7 @@ impl Run<'_, '_> {
 
     fn removed_one_file(&mut self) {
         self.report.files_removed += 1;
+        self.key_removed += 1;
         if self.limits.apply {
             (self.pacing.after)(0);
         }
@@ -758,17 +806,29 @@ impl Run<'_, '_> {
 
         // A layout of an existing checkout whose lock has no marker
         // directory: every admission refuses it ("marker directory is
-        // missing for an existing lock"). Both locks are held, so no
-        // producer exists and nobody is initializing; with no directory
-        // there are no markers to protect. Recreate the directory, which is
-        // exactly what an admission does for a layout it finds without a
-        // lock.
+        // missing for an existing lock"), which is a deliberate fail-closed
+        // signal that markers may have been lost. Both locks are held, so no
+        // producer exists and nobody is initializing, but that alone does not
+        // say the checkout is idle (the lock file's mtime proves nothing:
+        // locking never updates it). The directory is recreated only when
+        // the process snapshot shows nothing using the checkout, or when the
+        // owner is quiet (every session at the checkout idle for the park
+        // window, or closed or cleaned) and the snapshot does not show it
+        // in use. Otherwise the key is kept, as admission keeps it.
         if matches!(inventory, MarkerInventory::Missing)
             && lock.is_some()
             && init.is_some()
-            && matches!(presence, Some(CheckoutPresence::Exists(_)))
+            && let Some(CheckoutPresence::Exists(_)) = presence
+            && let Resolved::Path(path) = &resolved
         {
-            self.repair_layout(&marker_dir);
+            let use_now = self.world.checkout_use(path);
+            let proven = use_now == CheckoutUse::Clear
+                || (use_now != CheckoutUse::InUse && self.world.owner_quiet(path));
+            if proven {
+                self.repair_layout(&marker_dir);
+            } else {
+                self.report.kept_repair_unproven += 1;
+            }
             return;
         }
 
@@ -889,7 +949,7 @@ impl Run<'_, '_> {
         if !matches!(decision, Decision::Remove(_)) {
             return false;
         }
-        if !self.may_remove() {
+        if !self.may_remove(1) {
             return false;
         }
         if self.limits.apply {
@@ -960,18 +1020,9 @@ impl Run<'_, '_> {
         let marker_dir_exists = path_exists(marker_dir).unwrap_or(true);
         let files = usize::from(marker_dir_exists) + usize::from(lock.is_some()) + 1;
         // A layout is removed whole or not at all: it needs room for all of
-        // its files under the cap.
-        if self.limits.apply
-            && self.report.files_removed + files as u64 > self.limits.removal_cap as u64
-        {
-            self.report.capped = true;
-            self.stop = true;
+        // its files under the cap and the key's permits.
+        if !self.may_remove(files as u64) {
             return;
-        }
-        for _ in 0..files {
-            if !self.may_remove() {
-                return;
-            }
         }
         if self.limits.apply {
             if marker_dir_exists {
@@ -1382,6 +1433,11 @@ pub(crate) fn remove_layout_of_gone_checkout(
         },
         stop: false,
         primary_device: directory_identity(&primary_root_of(&runtime_dir)?)?.device,
+        // The hook also runs inside the GC worker and bypasses the pacer for
+        // its few unlinks, which are already charged with the checkout
+        // removal: nothing to permit.
+        permits: u64::MAX,
+        key_removed: 0,
     };
     // The caller's session is cleaned, so no open session holds the key.
     for variant in checkout_path_variants(checkout) {
@@ -1457,6 +1513,8 @@ mod tests {
         quiet: bool,
         paths: HashMap<String, PathBuf>,
         open: HashSet<String>,
+        /// How many of the first `open_session_holds_key` calls answer yes.
+        open_first: Cell<u32>,
         volumes: HashMap<String, Vec<RecordedVolume>>,
         /// How often the snapshot was prepared, and how often judged with.
         prepared: Cell<usize>,
@@ -1472,6 +1530,7 @@ mod tests {
                 quiet: true,
                 paths: HashMap::new(),
                 open: HashSet::new(),
+                open_first: Cell::new(0),
                 volumes: HashMap::new(),
                 prepared: Cell::new(0),
                 consulted: Cell::new(0),
@@ -1504,6 +1563,10 @@ mod tests {
             self.paths.get(key).cloned()
         }
         fn open_session_holds_key(&self, key: &str) -> bool {
+            if self.open_first.get() > 0 {
+                self.open_first.set(self.open_first.get() - 1);
+                return true;
+            }
             self.open.contains(key)
         }
     }
@@ -2489,6 +2552,117 @@ mod tests {
         assert_eq!(report.kept_live, 1, "{report:?}");
         assert!(!keyed.locations.marker_dir.exists());
         drop(held);
+    }
+
+    #[test]
+    fn a_removal_the_plan_did_not_foresee_is_refused_and_resumes() {
+        let fixture = Fixture::new();
+        let keyed = fixture.checkout("raced");
+        for index in 0..2 {
+            keyed.write(
+                &keyed.marker(&format!("m{index}"), ArtifactUsePhase::PreDispatch),
+                Duration::ZERO,
+            );
+        }
+        keyed.remove_checkout();
+        let mut world = MockWorld::new();
+        world
+            .paths
+            .insert(keyed.locations.checkout_key.clone(), keyed.checkout.clone());
+        // The plan sees an open session on the key (so no layout to remove);
+        // by the time the locks are held it has closed.
+        world.open_first.set(1);
+        let (report, asked) = run_counting_permits(&fixture, &world, usize::MAX);
+        assert_eq!(
+            asked, 2,
+            "the plan foresaw the two markers only: {report:?}"
+        );
+        assert_eq!(report.markers_removed, 2, "{report:?}");
+        assert_eq!(
+            report.layout_removed, 0,
+            "the layout was not planned, so it has no permits: {report:?}"
+        );
+        assert_eq!(report.files_removed, 2, "{report:?}");
+        assert!(report.capped, "{report:?}");
+        assert_eq!(
+            report.next_start.as_deref(),
+            Some(keyed.locations.checkout_key.as_str()),
+            "the next pass resumes at the key"
+        );
+        assert_eq!(keyed.layout_present(), (true, true, true));
+        // The next pass plans the layout afresh and removes it with permits.
+        let (report, asked) = run_counting_permits(&fixture, &world, usize::MAX);
+        assert_eq!(report.layout_removed, 1, "{report:?}");
+        assert_eq!(asked, 3, "{report:?}");
+        assert!(keyed.layout_gone());
+    }
+
+    /// An applied pass over a live checkout whose lock has no marker
+    /// directory, with the given owner and snapshot; whether it was repaired.
+    fn lock_only_repaired(owner_quiet: bool, usage: CheckoutUse) -> bool {
+        let fixture = Fixture::new();
+        let keyed = fixture.checkout("lock-only");
+        fs::remove_dir(&keyed.locations.marker_dir).unwrap();
+        let mut world = MockWorld::new();
+        world
+            .paths
+            .insert(keyed.locations.checkout_key.clone(), keyed.checkout.clone());
+        world.quiet = owner_quiet;
+        world.usage = usage;
+        let report = fixture.apply(&world);
+        assert_eq!(report.failed, 0, "{report:?}");
+        let repaired = report.layout_repaired == 1;
+        assert_eq!(
+            report.kept_repair_unproven,
+            u64::from(!repaired),
+            "{report:?}"
+        );
+        assert_eq!(keyed.locations.marker_dir.exists(), repaired);
+        repaired
+    }
+
+    #[test]
+    fn a_quiet_owner_with_an_unknown_snapshot_is_repaired() {
+        assert!(lock_only_repaired(true, CheckoutUse::Unknown));
+    }
+
+    #[test]
+    fn a_quiet_owner_with_a_snapshot_showing_use_is_kept() {
+        assert!(!lock_only_repaired(true, CheckoutUse::InUse));
+    }
+
+    #[test]
+    fn an_active_owner_with_a_clear_snapshot_is_repaired() {
+        assert!(lock_only_repaired(false, CheckoutUse::Clear));
+    }
+
+    #[test]
+    fn an_active_owner_without_a_clear_snapshot_is_kept() {
+        assert!(!lock_only_repaired(false, CheckoutUse::Unknown));
+        assert!(!lock_only_repaired(false, CheckoutUse::InUse));
+    }
+
+    #[test]
+    fn a_lock_only_key_whose_checkout_is_gone_needs_no_snapshot() {
+        let fixture = Fixture::new();
+        let keyed = fixture.checkout("lock-only-gone");
+        fs::remove_dir(&keyed.locations.marker_dir).unwrap();
+        keyed.remove_checkout();
+        let mut world = MockWorld::new();
+        world
+            .paths
+            .insert(keyed.locations.checkout_key.clone(), keyed.checkout.clone());
+        let report = fixture.apply(&world);
+        assert_eq!(report.layout_removed, 1, "{report:?}");
+        assert_eq!(world.prepared.get(), 0, "no snapshot for a gone checkout");
+        // An existing checkout of the same shape does take it.
+        let live = fixture.checkout("lock-only-live");
+        fs::remove_dir(&live.locations.marker_dir).unwrap();
+        world
+            .paths
+            .insert(live.locations.checkout_key.clone(), live.checkout.clone());
+        fixture.apply(&world);
+        assert_eq!(world.prepared.get(), 1);
     }
 
     // ---- Resuming, and a complete breakdown. ----
