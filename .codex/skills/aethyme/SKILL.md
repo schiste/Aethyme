@@ -25,6 +25,11 @@ or temporary paths. `AETHYME_SESSION_SCRATCH_DIR` is supplied to commands run
 by the broker; do not assume it is exported in an independent shell. Check it
 is nonempty before appending a suffix, so an unset value cannot select `/target`.
 
+A `--session` argument identifies a broker session; it does not change the
+command's current directory. Run session-bound mutations from that session's
+registered worktree. In particular, `broker commit` refuses before invoking
+Git when called from the primary checkout.
+
 Important: `python -m src.cli ...` was removed — the Python CLI no longer
 exists, so that spelling fails outright. Use the `aethyme` binary for
 graph, task, facts, intents, analyze, enhance, and Explore.
@@ -95,7 +100,11 @@ claim; trace the consumer's check and state its limits.
 4. If `safe_to_use_as_answer=false`, follow `verification_steps` and the top
    subsystem lanes as an investigation plan. Do not run broad `rg`, `rg
    --files`, repository-wide grep, multi-file `sed`, or `rg -C` context dumps
-   unless the top targets fail.
+   unless the top targets fail. When a file inventory is necessary, scope it to
+   the relevant docs area; exclude
+   `packages/aethyme/docs/architecture/local-v3-qualification/` by default
+   because it contains large archived run artifacts. Include it only when those
+   artifacts are the subject of the investigation.
 
 5. Escalate deliberately. Prefer one deeper Explore call over several unrelated
    commands. Use `--depth 1/2/3` only when the previous result did not provide

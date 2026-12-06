@@ -1,0 +1,18 @@
+name: Set up test Jujutsu
+description: Install the pinned Jujutsu binary for colocated broker tests without changing PATH.
+runs:
+  using: composite
+  steps:
+    - name: Verify and install Jujutsu
+      shell: bash
+      run: |
+        set -euo pipefail
+        archive="$RUNNER_TEMP/jj-v0.47.1-x86_64-unknown-linux-musl.tar.gz"
+        curl --fail --silent --show-error --location --retry 3 \
+          https://github.com/jj-vcs/jj/releases/download/v0.47.1/jj-v0.47.1-x86_64-unknown-linux-musl.tar.gz \
+          --output "$archive"
+        echo "d4b657f622ee50929c8916466dfa3d6a6c17a0a32b50e7b2c793707ec9ebcad7  $archive" | sha256sum --check
+        mkdir -p "$RUNNER_TEMP/aethyme-test-jj"
+        tar -xzf "$archive" -C "$RUNNER_TEMP/aethyme-test-jj"
+        test -x "$RUNNER_TEMP/aethyme-test-jj/jj"
+        echo "AETHYME_TEST_REAL_JJ=$RUNNER_TEMP/aethyme-test-jj/jj" >> "$GITHUB_ENV"

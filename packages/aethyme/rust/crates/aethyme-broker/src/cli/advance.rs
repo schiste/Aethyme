@@ -64,14 +64,20 @@ impl Advance {
             _ => format!("aethyme broker status --session {id} --json"),
         };
         let mut code = exit::for_broker_error(&error);
-        let diagnostic = match &error {
+        let operation_id = match &error {
             BrokerOpError::CoordinatedOperationBlocked { operation_id, .. }
             | BrokerOpError::CoordinatedOperationTimedOut { operation_id, .. } => {
                 code = exit::OUTCOME_UNKNOWN;
-                self.operation_id = Some(*operation_id);
-                format!("aethyme broker advanced operations list --session {id} --json")
+                Some(*operation_id)
             }
-            _ => diagnostic,
+            BrokerOpError::PrePushHookTimedOut { operation_id, .. } => Some(*operation_id),
+            _ => None,
+        };
+        let diagnostic = if let Some(operation_id) = operation_id {
+            self.operation_id = Some(operation_id);
+            format!("aethyme broker advanced operations list --session {id} --json")
+        } else {
+            diagnostic
         };
         self.stop(code, error.to_string(), diagnostic);
     }

@@ -2274,6 +2274,11 @@ fn real_jj_fixture() -> Option<Fixture> {
     let jj = std::env::var_os("AETHYME_TEST_REAL_JJ")?;
     let fixture = Fixture::new();
     std::os::unix::fs::symlink(std::fs::canonicalize(jj).unwrap(), fixture.bin.join("jj")).unwrap();
+    git(&fixture.repo, &["config", "user.name", "Fixture"]);
+    git(
+        &fixture.repo,
+        &["config", "user.email", "fixture@example.invalid"],
+    );
     fixture.set_config_raw("[vcs]\nbackend = 'jj'\n[delivery]\npush_session_branches = true\n");
     fixture.git_env(&["remote", "set-head", "origin", "main"]);
     Some(fixture)
@@ -2300,6 +2305,63 @@ fn successful_jj_broker(fixture: &Fixture, args: &[&str]) -> serde_json::Value {
         String::from_utf8_lossy(&output.stderr)
     );
     serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn colocated_sync_merges_published_history_and_preserves_pending_changes() {
+    let Some(fixture) = real_jj_fixture() else {
+        return;
+    };
+    let run = |args: &[&str]| successful_jj_broker(&fixture, args);
+    let started = run(&["start", "--task", "published sync", "--json"]);
+    let checkout = Path::new(started["worktree_path"].as_str().unwrap());
+    let session = started["id"].as_i64().unwrap().to_string();
+    let branch = started["branch"].as_str().unwrap();
+    fixture.commit(checkout, "session.txt", "session\n", "session change");
+    let published = git_output(checkout, &["rev-parse", "HEAD"]);
+    run(&["push", "--session", &session, "--json"]);
+    fixture.commit(&fixture.repo, "baseline.txt", "new base\n", "advance main");
+    git(
+        &fixture.repo,
+        &["push", "-q", fixture.remote.to_str().unwrap(), "main"],
+    );
+    let upstream = git_output(&fixture.remote, &["rev-parse", "refs/heads/main"]);
+    let pending = checkout.join("session.txt");
+    std::fs::write(&pending, "unsaved\n").unwrap();
+    let sync = ["sync", "--session", &session, "--json"];
+    let refused = run_real_jj_broker(&fixture, &sync);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stdout).contains("clean working copy"));
+    assert_eq!(std::fs::read_to_string(&pending).unwrap(), "unsaved\n");
+    assert_eq!(git_output(checkout, &["rev-parse", "HEAD"]), published);
+
+    std::fs::write(&pending, "session\n").unwrap();
+    let synced = run(&sync);
+    assert_eq!(synced["outcome"], "synced", "{synced}");
+    assert_eq!(synced["strategy"], "merge", "{synced}");
+    assert_eq!(git_output(checkout, &["rev-parse", "HEAD^1"]), published);
+    assert_eq!(git_output(checkout, &["rev-parse", "HEAD^2"]), upstream);
+    assert_eq!(
+        git_output(
+            &fixture.remote,
+            &["rev-parse", &format!("refs/heads/{branch}")]
+        ),
+        published,
+    );
+    assert_eq!(run(&sync)["outcome"], "already_current");
+    let ledger =
+        std::fs::read_to_string(fixture.repo.join(".aethyme/telemetry/events.jsonl")).unwrap();
+    let merge_event = ledger
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|event| {
+            event["stage"] == "rebase_sync"
+                && event["outcome"] == "ok"
+                && event["metadata_json"]["strategy"] == "merge"
+        })
+        .unwrap();
+    assert_eq!(merge_event["metadata_json"]["rebased"], false);
+    assert_eq!(merge_event["metadata_json"]["rebase_count"], 0);
 }
 
 #[test]
@@ -2420,7 +2482,7 @@ fn colocated_train_runs_git_pre_push_before_native_bookmark_transfer() {
         &hook,
         &format!("#!/bin/sh\ngit push --no-verify origin {next_base}:refs/heads/main\n"),
     );
-    let stale = run(&["train", "--json"]);
+    let stale = run(&["push", "--train", "--json"]);
     assert!(!stale.status.success());
     let stale_report: serde_json::Value = serde_json::from_slice(&stale.stdout).unwrap();
     assert!(

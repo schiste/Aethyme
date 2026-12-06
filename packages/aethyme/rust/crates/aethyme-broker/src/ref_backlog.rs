@@ -18,13 +18,17 @@
 //! Pack temp files: `objects/pack/tmp_*` regular files older than 24 hours
 //! ([`crate::pack_temp_files`]).
 //!
-//! Not done here: the recovery-prerequisite refs
-//! (`refs/aethyme/recovery-prerequisites/v1/`). A schema v6 archive's full
-//! verification requires those refs to be installed exactly, so releasing
-//! them early would make the archive unprovable (never removable) even though
-//! its objects stay reachable. And local branches of cleaned sessions are
-//! already deleted by [`crate::merged_branches`], which keeps a retired
-//! spawned session's branch for `recovery_archive_days` on purpose.
+//! Aethyme's own refs (`aethyme_refs`, in `broker/aethyme_refs.rs`): snapshot,
+//! retired and recovery-prerequisite refs, recovery archives and tombstones
+//! expire 30 days after their session closed or was cleaned. A
+//! recovery-prerequisite ref is never released ahead of its archive: a schema
+//! v6 archive's full verification requires those refs to be installed exactly,
+//! so the rule removes the archive first and the refs with it, or the refs
+//! alone once no archive of the session exists.
+//!
+//! Local branches of cleaned sessions are already deleted by
+//! [`crate::merged_branches`], which keeps a retired spawned session's branch
+//! for `recovery_archive_days` on purpose.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Seek, Write};
@@ -36,6 +40,10 @@ use crate::bounded_output::LimitedOutput;
 const REMOTE_PRUNE_DUE_KEY: &str = "ref_backlog.remote_prune.next_due_ms";
 /// Broker meta key: the earliest epoch-ms the pack temp file rule runs again.
 const PACK_TMP_DUE_KEY: &str = "ref_backlog.pack_tmp.next_due_ms";
+/// Broker meta key: the earliest epoch-ms the private index file rule runs again.
+const INDEX_TMP_DUE_KEY: &str = "ref_backlog.index_tmp.next_due_ms";
+/// Broker meta key: the earliest epoch-ms the Aethyme refs rule runs again.
+const AETHYME_REFS_DUE_KEY: &str = crate::broker::AETHYME_REFS_DUE_KEY;
 /// Re-run gap of the pack temp file rule.
 const PACK_TMP_INTERVAL_MS: i64 = 3_600_000;
 /// Broker meta key: the last pass's summary ([`RefBacklogSummary`]).
@@ -63,6 +71,10 @@ pub(crate) struct RefBacklogSummary {
     pub(crate) remote_tracking: RuleSummary,
     #[serde(default)]
     pub(crate) pack_tmp: RuleSummary,
+    #[serde(default)]
+    pub(crate) index_tmp: RuleSummary,
+    #[serde(default)]
+    pub(crate) aethyme_refs: crate::broker::AethymeRefsReport,
 }
 
 /// One rule's counters for one pass.
@@ -409,7 +421,9 @@ impl crate::Broker {
         };
         let remote_due = due(REMOTE_PRUNE_DUE_KEY);
         let pack_tmp_due = due(PACK_TMP_DUE_KEY);
-        if !remote_due && !pack_tmp_due {
+        let index_tmp_due = due(INDEX_TMP_DUE_KEY);
+        let aethyme_due = due(AETHYME_REFS_DUE_KEY);
+        if !remote_due && !pack_tmp_due && !index_tmp_due && !aethyme_due {
             return None;
         }
         let _span = crate::phase_telemetry::span("ref_backlog_pass");
@@ -435,6 +449,25 @@ impl crate::Broker {
                     PACK_TMP_DUE_KEY,
                     &now.saturating_add(PACK_TMP_INTERVAL_MS).to_string(),
                 ),
+            );
+        }
+        if index_tmp_due {
+            summary.index_tmp = self.remove_stale_index_files();
+            crate::warn_unrecorded(
+                "schedule the private index file rule",
+                self.store_ref().meta_set(
+                    INDEX_TMP_DUE_KEY,
+                    &now.saturating_add(PACK_TMP_INTERVAL_MS).to_string(),
+                ),
+            );
+        }
+        if aethyme_due {
+            let (report, gap) = self.expire_aethyme_refs();
+            summary.aethyme_refs = report;
+            crate::warn_unrecorded(
+                "schedule the Aethyme refs rule",
+                self.store_ref()
+                    .meta_set(AETHYME_REFS_DUE_KEY, &now.saturating_add(gap).to_string()),
             );
         }
         attach_summary(&summary);
@@ -464,6 +497,23 @@ impl crate::Broker {
             std::time::SystemTime::now(),
             crate::pack_temp_files::MIN_AGE,
             crate::pack_temp_files::FILES_PER_PASS,
+        )
+    }
+
+    /// The private index file rule: `<common>/aethyme-broker/indexes/*`
+    /// older than 24 hours.
+    pub(crate) fn remove_stale_index_files(&self) -> RuleSummary {
+        let mut rule = RuleSummary::default();
+        let Ok(common) = self.repo_handle().git_common_dir() else {
+            rule.ran = true;
+            rule.skip("git_directory_unreadable");
+            return rule;
+        };
+        crate::index_temp_files::remove_stale(
+            &common.join("aethyme-broker").join("indexes"),
+            std::time::SystemTime::now(),
+            crate::index_temp_files::MIN_AGE,
+            crate::index_temp_files::FILES_PER_PASS,
         )
     }
 
@@ -619,6 +669,16 @@ fn attach_summary(summary: &RefBacklogSummary) {
         serde_json::json!({
             "remote_tracking": counters(&summary.remote_tracking),
             "pack_tmp": counters(&summary.pack_tmp),
+            "index_tmp": counters(&summary.index_tmp),
+            "aethyme_refs": {
+                "counts": counters(&summary.aethyme_refs.rule),
+                "examined_by_kind": summary.aethyme_refs.examined_by_kind,
+                "removed_by_kind": summary.aethyme_refs.removed_by_kind,
+                "batches": summary.aethyme_refs.batches,
+                "pack_refs": summary.aethyme_refs.pack_refs,
+                "migrating": summary.aethyme_refs.migrating,
+                "cursor": summary.aethyme_refs.cursor,
+            },
         }),
     );
 }

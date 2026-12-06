@@ -233,6 +233,26 @@
     "terminal_counts": []
   },
   "review_refusals": [],
+  "session_churn": {
+    "days_recorded": "integer",
+    "last_7_days": {
+      "counts": {
+        "session_start_new": "integer"
+      },
+      "prepare_count": "integer",
+      "prepare_ms_max": "integer",
+      "prepare_ms_total": "integer"
+    },
+    "schema_version": "integer",
+    "today": {
+      "counts": {
+        "session_start_new": "integer"
+      },
+      "prepare_count": "integer",
+      "prepare_ms_max": "integer",
+      "prepare_ms_total": "integer"
+    }
+  },
   "summary": {
     "active_sessions": "integer",
     "baseline_head": "string",

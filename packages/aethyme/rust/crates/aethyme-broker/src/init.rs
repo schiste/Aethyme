@@ -587,6 +587,7 @@ pub const CONFIG_SCHEMA_VERSION: i64 = 1;
 const CONFIG_KNOWN_KEYS: &[(&str, &[&str])] = &[
     ("promote", &["mode", "branch"]),
     ("delivery", &["default", "push_session_branches"]),
+    ("merge_acceptance", &["required_gates", "required_reviews"]),
     ("telemetry", &["events_rotation_bytes"]),
     ("vcs", &["backend"]),
     ("train", &["max_size"]),
@@ -1333,6 +1334,7 @@ const CONFIG_TEMPLATE: &str = "\
 #   [promote] mode    \"auto\" | \"manual\" | \"verify-only\"
 #   [promote] branch  integration branch name
 #   [delivery] push_session_branches  true | false (default false; authorizes `broker push`)
+#   [merge_acceptance] required_gates / required_reviews  lists of required evidence (default empty)
 #   [authorization] prepare_session_worktrees  true | false (default true; standing `submit prepare`)
 #   [authorization] disposable_test_environments  true | false (default true; session test databases)
 #   [issue_workflows] issue_sets  \"allow\" | \"deny\" (default deny)

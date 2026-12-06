@@ -2892,6 +2892,7 @@ struct GhRefTargets {
     rewrite: Vec<String>,
     /// Only advanced (a merge's base, a PR's chosen base).
     advance: Vec<String>,
+    acceptance_candidate: Option<(String, PullRequestRefs)>,
 }
 
 impl GhRefTargets {
@@ -2899,6 +2900,7 @@ impl GhRefTargets {
         Self {
             rewrite,
             advance: Vec::new(),
+            acceptance_candidate: None,
         }
     }
 
@@ -2906,6 +2908,7 @@ impl GhRefTargets {
         Self {
             rewrite: Vec::new(),
             advance,
+            acceptance_candidate: None,
         }
     }
 
@@ -3177,61 +3180,95 @@ fn same_directory(left: &Path, right: &Path) -> bool {
 }
 
 /// The branches a pull request joins, read in one call.
-struct PullRequestRefs {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PullRequestRefs {
     head: String,
-    head_oid: String,
-    base: String,
+    pub(crate) head_oid: String,
+    pub(crate) base: String,
+    pub(crate) base_oid: String,
 }
 
-/// The head branch, head commit and base branch of pull request `number`,
-/// read once with the same directory and `GH_REPO` the command will use.
+/// Read the pull request head and the current base branch tip in one provider
+/// observation. GitHub's PullRequest.baseRefOid can retain the original base
+/// after the branch advances; the live target comes from baseRef.target.
 fn gh_pr_refs(
     number: &str,
     cwd: &Path,
     target: &crate::ResolvedGithubTarget,
 ) -> Result<PullRequestRefs, String> {
-    let output = provider_command(OperationProvider::Github)
+    let (owner, repository) = target
+        .display_slug
+        .split_once('/')
+        .ok_or("invalid GitHub repository")?;
+    let query = "query($owner:String!,$repository:String!,$number:Int!) {
+        repository(owner:$owner,name:$repository) {
+            pullRequest(number:$number) {
+                headRefName headRefOid baseRefName
+                baseRef { name target { oid } }
+            }
+        }
+    }";
+    let mut command = provider_command(OperationProvider::Github);
+    command
         .args([
-            "pr",
-            "view",
-            number,
-            "--json",
-            "headRefName,headRefOid,baseRefName",
+            "api",
+            "graphql",
+            "--hostname",
+            "github.com",
+            "-f",
+            &format!("query={query}"),
+            "-f",
+            &format!("owner={owner}"),
+            "-f",
+            &format!("repository={repository}"),
+            "-F",
+            &format!("number={number}"),
         ])
         .current_dir(cwd)
-        .stdin(Stdio::null())
-        .env("GH_REPO", &target.display_slug)
-        .output()
-        .map_err(|error| format!("cannot run gh pr view {number}: {error}"))?;
+        .env("GH_REPO", &target.display_slug);
+    let output = output_within(
+        command,
+        AdmissionDeadline::start_with_budget(Some(Duration::from_secs(10))),
+        &target.display_slug,
+        "reading pull request refs",
+        None,
+    )
+    .map_err(|error| error.to_string())?;
     if !output.status.success() {
         return Err(format!(
-            "gh pr view {number} failed: {}",
+            "pull request #{number} ref lookup failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
     let value: serde_json::Value = serde_json::from_slice(&output.stdout)
-        .map_err(|error| format!("gh pr view {number} returned no JSON: {error}"))?;
-    let field = |name: &str| value[name].as_str().unwrap_or_default().to_string();
-    let (head, head_oid, base) = (
-        field("headRefName"),
-        field("headRefOid"),
-        field("baseRefName"),
-    );
-    if head.is_empty()
+        .map_err(|error| format!("pull request #{number} ref lookup returned no JSON: {error}"))?;
+    let pr = &value["data"]["repository"]["pullRequest"];
+    let head = pr["headRefName"].as_str().unwrap_or_default();
+    let head_oid = pr["headRefOid"].as_str().unwrap_or_default();
+    let base = pr["baseRefName"].as_str().unwrap_or_default();
+    let base_oid = pr["baseRef"]["target"]["oid"].as_str().unwrap_or_default();
+    let full_oid = |oid: &str| {
+        matches!(oid.len(), 40 | 64)
+            && oid
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    if value.get("errors").is_some()
+        || head.is_empty()
         || base.is_empty()
-        || !(1..=64).contains(&head_oid.len())
-        || !head_oid
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        || pr["baseRef"]["name"].as_str() != Some(base)
+        || !full_oid(head_oid)
+        || !full_oid(base_oid)
     {
         return Err(format!(
-            "gh pr view {number} did not name a head branch, a hex head commit and a base branch"
+            "pull request #{number} ref lookup did not prove the head and current base commits"
         ));
     }
     Ok(PullRequestRefs {
-        head,
-        head_oid,
-        base,
+        head: head.into(),
+        head_oid: head_oid.into(),
+        base: base.into(),
+        base_oid: base_oid.into(),
     })
 }
 
@@ -4155,7 +4192,8 @@ mod redaction;
 pub(crate) use git_scopes::{canonical_fetch_args, strict_push_args};
 pub use outcome_journal::{OutcomeConflict, PendingOutcomeRecord};
 pub(crate) use push_and_coordinated::{
-    github_command, is_within, running_operation_orphaned, worktree_relative_push_sources,
+    github_command, is_within, operation_owner_proven_gone, running_operation_orphaned,
+    worktree_relative_push_sources,
 };
 use push_and_coordinated::{is_github_pull_request_merge, provider_command};
 

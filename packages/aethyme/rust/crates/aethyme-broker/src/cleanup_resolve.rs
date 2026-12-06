@@ -130,16 +130,7 @@ pub(crate) struct CleanupResolveRetirementContext {
     deadline: Option<Instant>,
 }
 
-impl CleanupResolveRetirementContext {
-    /// The deadline the plans made with this context run under; the
-    /// retirement run moves it to each lap's own deadline, so a context
-    /// captured in one lap does not hold the next lap's plans to a deadline
-    /// already past.
-    pub(crate) fn set_deadline(&mut self, deadline: Instant) {
-        self.deadline = Some(deadline);
-        self.ancestry_memo.deadline = Some(deadline);
-    }
-}
+impl CleanupResolveRetirementContext {}
 
 /// A memo scoped to one captured retirement-planning context. Its keys are
 /// exact commit IDs, so results cannot leak across plans or changing refs.
@@ -1048,20 +1039,6 @@ fn ignored_inventory(
         .collect::<std::collections::BTreeSet<_>>();
     reject_unarchivable_special_nodes(worktree, &opaque_directories, deadline).map_err(refuse)?;
     Ok((roots, files))
-}
-
-/// The protected ignored files a recovery archive of `worktree` carries
-/// (ignored directories nothing catalogues as regenerable expanded file by
-/// file); catalogued regenerable output is left out. Refuses what an archive
-/// cannot preserve.
-pub(crate) fn preserved_ignored_files(
-    checkout: &GitRepo,
-    worktree: &Path,
-    policy: &crate::AutoCleanupPolicy,
-    session_id: i64,
-    deadline: Option<Instant>,
-) -> Result<Vec<ArchivedFile>, BrokerOpError> {
-    ignored_inventory(checkout, worktree, policy, session_id, deadline).map(|(_, files)| files)
 }
 
 thread_local! {
@@ -5204,41 +5181,11 @@ fn listing_resume_index(paths: &[PathBuf], cursor: &Path) -> usize {
         .unwrap_or(0)
 }
 
-/// How long one cleanup status listing may take when no inspection
-/// allowance is set on this thread.
-const CLEANUP_LISTING_DEFAULT_ALLOWANCE: std::time::Duration = std::time::Duration::from_secs(15);
-
-thread_local! {
-    /// The per-listing allowance of the inspection running on this thread
-    /// (see [`InspectionAllowanceScope`]), replacing the 15 s default.
-    static INSPECTION_ALLOWANCE: std::cell::Cell<Option<std::time::Duration>> =
-        const { std::cell::Cell::new(None) };
-}
-
 /// How long one cleanup `git status` listing (the eligibility status and
-/// the archive inventory's untracked listing) may take on this thread: the
-/// allowance of an [`InspectionAllowanceScope`], else 15 s. Any enclosing
-/// Git deadline still applies.
+/// the archive inventory's untracked listing) may take. Any enclosing Git
+/// deadline still applies.
 pub(crate) fn cleanup_listing_allowance() -> std::time::Duration {
-    INSPECTION_ALLOWANCE
-        .with(std::cell::Cell::get)
-        .unwrap_or(CLEANUP_LISTING_DEFAULT_ALLOWANCE)
-}
-
-/// Sets this thread's cleanup listing allowance until dropped (restoring
-/// the previous one).
-pub(crate) struct InspectionAllowanceScope(Option<std::time::Duration>);
-
-impl InspectionAllowanceScope {
-    pub(crate) fn enter(allowance: std::time::Duration) -> Self {
-        Self(INSPECTION_ALLOWANCE.with(|cell| cell.replace(Some(allowance))))
-    }
-}
-
-impl Drop for InspectionAllowanceScope {
-    fn drop(&mut self) {
-        INSPECTION_ALLOWANCE.with(|cell| cell.set(self.0));
-    }
+    std::time::Duration::from_secs(15)
 }
 
 /// The archive candidates directly under one configured archive root, in
@@ -5402,10 +5349,8 @@ fn prepare_archive_root(path: &Path) -> Result<PathBuf, String> {
             match std::fs::symlink_metadata(parent) {
                 Ok(_) => require_real_directory(parent)?,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    std::fs::create_dir(parent).map_err(|error| {
-                        note_archive_destination_error(&error);
-                        format!("cannot create archive parent: {error}")
-                    })?;
+                    std::fs::create_dir(parent)
+                        .map_err(|error| format!("cannot create archive parent: {error}"))?;
                     require_real_directory(parent)?;
                 }
                 Err(error) => {
@@ -5416,7 +5361,6 @@ fn prepare_archive_root(path: &Path) -> Result<PathBuf, String> {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => {
-                    note_archive_destination_error(&error);
                     return Err(format!("cannot create archive root: {error}"));
                 }
             }
@@ -5429,37 +5373,14 @@ fn prepare_archive_root(path: &Path) -> Result<PathBuf, String> {
         .ok_or_else(|| "archive root disappeared during setup".into())
 }
 
-thread_local! {
-    /// Set when creating a directory in the archive destination (its
-    /// parent, its root, or a staging directory) was refused with a
-    /// permission error: the destination, not the checkout, refused.
-    static ARCHIVE_DESTINATION_DENIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-fn note_archive_destination_error(error: &std::io::Error) {
-    if error.kind() == std::io::ErrorKind::PermissionDenied {
-        ARCHIVE_DESTINATION_DENIED.with(|denied| denied.set(true));
-    }
-}
-
-/// Whether, since the last call on this thread, creating a directory in an
-/// archive destination was refused with a permission error (`EPERM`,
-/// `EACCES`); clears it. A permission error reading the checkout's own
-/// files never sets it.
-pub(crate) fn take_archive_destination_denied() -> bool {
-    ARCHIVE_DESTINATION_DENIED.with(|denied| denied.replace(false))
-}
-
 fn create_exclusive_archive_directory(parent: &Path, name: &str) -> Result<PathBuf, String> {
     require_real_directory(parent)?;
     if !is_contained_relative(name) || name.contains('/') {
         return Err("archive staging directory name is invalid".into());
     }
     let path = parent.join(name);
-    std::fs::create_dir(&path).map_err(|error| {
-        note_archive_destination_error(&error);
-        format!("cannot exclusively create {}: {error}", path.display())
-    })?;
+    std::fs::create_dir(&path)
+        .map_err(|error| format!("cannot exclusively create {}: {error}", path.display()))?;
     require_real_directory(&path)?;
     Ok(path)
 }
@@ -9713,37 +9634,6 @@ mod tests {
 
         let described = describe_untracked(&file, "tool.sh").unwrap().unwrap();
         assert_eq!(described.mode, Some(0o751));
-    }
-
-    /// A permission error creating a directory in the archive destination
-    /// marks the destination as refusing; a permission error reading a file
-    /// elsewhere (a checkout's own unreadable file) does not.
-    #[cfg(unix)]
-    #[test]
-    fn only_the_archive_destination_refusing_a_directory_marks_a_denial() {
-        use std::os::unix::fs::PermissionsExt;
-        let root = tempfile::tempdir().unwrap();
-        let unreadable = root.path().join("unreadable.txt");
-        std::fs::write(&unreadable, "secret\n").unwrap();
-        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let locked = root.path().join("locked");
-        std::fs::create_dir(&locked).unwrap();
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
-        take_archive_destination_denied();
-
-        let read = std::fs::read(&unreadable);
-        let created = create_exclusive_archive_directory(&locked, "7.retirement-v6.partial");
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o600)).unwrap();
-        if read.is_ok() {
-            // A privileged runner reads and writes regardless.
-            return;
-        }
-        assert!(created.is_err());
-        assert!(take_archive_destination_denied(), "the destination refused");
-        assert!(!take_archive_destination_denied(), "taking it clears it");
-        let _ = std::fs::read(&unreadable);
-        assert!(!take_archive_destination_denied());
     }
 
     #[cfg(unix)]

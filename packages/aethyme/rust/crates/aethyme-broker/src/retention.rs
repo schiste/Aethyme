@@ -1179,6 +1179,22 @@ pub struct GcPlan {
     /// Reporting only; not part of the digest. Omitted when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checkout_retirement_keeps: Vec<GcRetirementKeep>,
+    /// Closed checkouts the retirement lane would remove past the 3-day
+    /// deadline, overriding the listed codes, were enforcement on. Reporting
+    /// only; not part of the digest. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checkout_retirement_would_force: Vec<GcRetirementWouldForce>,
+}
+
+/// One closed checkout that retirement would force-remove.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct GcRetirementWouldForce {
+    pub session_id: i64,
+    /// Time since the deadline anchor (`closed_at`, or `cleanup_completed_at`
+    /// for the leftover folder of a cleaned session), in milliseconds.
+    pub age_ms: i64,
+    /// The transient keep codes the deadline would override.
+    pub overridden_codes: Vec<String>,
 }
 
 /// One closed checkout the checkout retirement lane keeps on purpose.

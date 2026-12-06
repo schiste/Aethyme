@@ -15,4 +15,6 @@ exit: 0
       last knew it and as observed now, and the mode (fast-forward, lease,
       or would refuse, and why). The report of a push names the remote oid
       observed under the push lock and the refs it pushed.
+  aethyme broker push --train [--json]
+      Alias for `aethyme broker train`.
 --- stderr

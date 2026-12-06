@@ -193,6 +193,16 @@ pub enum BrokerOpError {
         stage: String,
         budget: String,
     },
+    /// A Git trace proves the child was stopped before the pre-push hook
+    /// returned and before any update was sent.
+    #[error(
+        "coordinated git push {operation_id} for {repository} exceeded its {budget} budget in the pre-push hook; no update was sent"
+    )]
+    PrePushHookTimedOut {
+        operation_id: i64,
+        repository: String,
+        budget: String,
+    },
     /// A read-only operation got no answer within its budget. It changed
     /// nothing, so unlike a timed-out write it needs no reconciliation; the
     /// phase split says whether the broker or the provider spent the time
@@ -2011,6 +2021,12 @@ pub struct StatusView {
     /// why it was held. Omitted until an attempt has been recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub main_checkout: Option<crate::MainCheckoutStatus>,
+    /// Session churn (checkout lifecycle phase 6): per-day counts of new
+    /// starts, reuse hits, duplicate-candidate starts and no-work inline
+    /// retirements, with the time starts spent preparing checkouts. Omitted
+    /// until the first event.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_churn: Option<crate::SessionChurnView>,
 }
 
 /// How many refused reviews `broker status` carries.
@@ -2077,6 +2093,9 @@ pub struct StatusBrief {
     /// Same as the full view's `main_checkout`: one meta read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub main_checkout: Option<crate::MainCheckoutStatus>,
+    /// Same as the full view's `session_churn`: one meta read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_churn: Option<crate::SessionChurnView>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -3080,9 +3099,6 @@ fn push_checkout_retirement_advice(
                 progress.strip.idle_backlog, progress.strip.last_idle_checkouts_stripped
             ));
         }
-        if let Some(failure) = &progress.last_inspection_failure {
-            evidence.push(format!("last inspection retried: {failure}"));
-        }
         view.advice.push(StatusAdvice {
             id: "storage.closed-checkouts-backlog",
             severity: StatusAdviceSeverity::Notice,
@@ -3123,7 +3139,7 @@ fn push_checkout_retirement_advice(
         view.advice.push(StatusAdvice {
             id: "cleanup.retire-operation-in-progress",
             severity: StatusAdviceSeverity::Notice,
-            reason: "a merge, rebase, cherry-pick, revert or bisect is in progress in these closed checkouts, or their index holds unmerged entries; that state is neither in Git nor archived, so they are kept",
+            reason: "a merge, rebase, cherry-pick, revert or bisect is in progress in these closed checkouts, or their index holds unmerged entries; they are kept until the retirement deadline, when the snapshot's copy of that state lets them go",
             summary: format!(
                 "{} closed checkout(s) are kept with an operation in progress",
                 in_progress.len()
@@ -3134,26 +3150,11 @@ fn push_checkout_retirement_advice(
             commands: Vec::new(),
         });
     }
-    if progress.abandoned_operations_archived > 0 {
-        view.advice.push(StatusAdvice {
-            id: "cleanup.retire-abandoned-operations-archived",
-            severity: StatusAdviceSeverity::Info,
-            reason: "closed checkouts whose merge, rebase, cherry-pick, revert or bisect was left in progress past [cleanup] abandoned_operation_after_hours were retired after their operation state, index, index-only objects and changed files were archived and verified; each archive's README.md says how to restore it. These archives expire by age like every recovery archive (by default 30 days, after 7 days named in broker status); keep one with `aethyme storage keep-archive <pool>/<archive>`",
-            summary: format!(
-                "{} closed checkout(s) with an abandoned Git operation archived and retired",
-                progress.abandoned_operations_archived
-            ),
-            session_id: None,
-            queue_entry_id: None,
-            evidence: Vec::new(),
-            commands: vec!["aethyme storage archives".into()],
-        });
-    }
     if progress.retired_pins > 0 {
         view.advice.push(StatusAdvice {
             id: "cleanup.retired-pins",
             severity: StatusAdviceSeverity::Info,
-            reason: "commits only a retired checkout's reflog reached are pinned under refs/aethyme/retired/ until another ref holds them or their session has been cleaned for recovery_archive_days",
+            reason: "commits only a retired checkout's reflog reached are pinned under refs/aethyme/retired/ until another ref holds them or their session has been cleaned for 30 days",
             summary: format!(
                 "{} retired-commit pin(s) under refs/aethyme/retired/",
                 progress.retired_pins
@@ -3260,21 +3261,6 @@ fn push_checkout_retirement_advice(
             commands: Vec::new(),
         });
     }
-    if progress.archive_denials_consecutive >= retire::ARCHIVE_DENIAL_ADVICE_AT {
-        view.advice.push(StatusAdvice {
-            id: "cleanup.retire-archive-denied",
-            severity: StatusAdviceSeverity::Warning,
-            reason: "creating a recovery archive was refused by its destination (a permission error creating the archive directory: a worker that inherited a sandbox, or a read-only archive volume); closed checkouts that need an archive wait, and archives are retried with a growing back-off",
-            summary: format!(
-                "{} archive attempt(s) in a row refused by the archive destination",
-                progress.archive_denials_consecutive
-            ),
-            session_id: None,
-            queue_entry_id: None,
-            evidence: Vec::new(),
-            commands: Vec::new(),
-        });
-    }
     push_trash_backlog_advice(view, progress, crate::clock::epoch_ms());
 }
 
@@ -3334,6 +3320,60 @@ fn push_retirement_keeps_advice(
     });
 }
 
+/// Closed checkouts wait because the only retirement passes that ran were
+/// sandboxed (a worker inherits the sandbox of the agent command that spawned
+/// it) and cannot write the snapshot every removal needs. The scheduled GC
+/// sweep service runs outside any agent sandbox.
+fn push_retirement_sandboxed_advice(
+    view: &mut StatusView,
+    sandboxed_at_ms: Option<i64>,
+    last_unsandboxed_lap_ms: Option<i64>,
+    now_ms: i64,
+    sweep_service_recent: bool,
+) {
+    let Some(at_ms) = sandboxed_at_ms else {
+        return;
+    };
+    let Some(severity) =
+        sandboxed_advice_severity(last_unsandboxed_lap_ms, now_ms, sweep_service_recent)
+    else {
+        return;
+    };
+    view.advice.push(StatusAdvice {
+        id: "cleanup.retirement-sandboxed",
+        severity,
+        reason: "checkout retirement and parking need a snapshot, which writes into the repository's Git directory; a worker started from a sandboxed agent command inherits that sandbox and cannot, so it stood down (reason sandboxed_context) and nothing is removed until a pass outside any sandbox runs: the scheduled GC sweep service, or `aethyme broker gc sweep` from a terminal",
+        summary: "checkout retirement stood down: the process that ran it is sandboxed".into(),
+        session_id: None,
+        queue_entry_id: None,
+        evidence: vec![format!("last sandboxed stand-down at {at_ms} ms since the epoch")],
+        commands: vec![
+            "aethyme broker gc service plan".into(),
+            "aethyme broker gc service status --json".into(),
+        ],
+    });
+}
+
+/// How loudly a sandboxed stand-down is advised. Nothing while the GC sweep
+/// service is installed and finished a pass recently (it is doing the work
+/// the sandboxed passes leave); a warning only when no unsandboxed lap has
+/// run for over a day; otherwise information, since sandboxed passes are
+/// routine under an agent sandbox.
+fn sandboxed_advice_severity(
+    last_unsandboxed_lap_ms: Option<i64>,
+    now_ms: i64,
+    sweep_service_recent: bool,
+) -> Option<StatusAdviceSeverity> {
+    const STALE_AFTER_MS: i64 = 24 * 3_600_000;
+    if sweep_service_recent {
+        return None;
+    }
+    Some(match last_unsandboxed_lap_ms {
+        Some(last) if now_ms.saturating_sub(last) > STALE_AFTER_MS => StatusAdviceSeverity::Warning,
+        _ => StatusAdviceSeverity::Info,
+    })
+}
+
 fn push_retirement_lane_advice(
     view: &mut StatusView,
     lane: &retire::RetirementLaneRecord,
@@ -3353,13 +3393,8 @@ fn push_retirement_lane_advice(
         session_id: None,
         queue_entry_id: None,
         evidence: vec![format!(
-            "last run: examined {}, inspections started {}, succeeded {}, failed {}, cut by deadline {}; ended {}",
-            lane.last_examined,
-            lane.last_inspections_started,
-            lane.last_inspections_succeeded,
-            lane.last_inspections_failed,
-            lane.last_inspections_cut_by_deadline,
-            lane.last_end_reason
+            "last run: examined {}; ended {}",
+            lane.last_examined, lane.last_end_reason
         )],
         commands: Vec::new(),
     });
@@ -3952,6 +3987,7 @@ pub struct Broker {
     pub(crate) worktree_lifecycle_test_observer: Option<WorktreeLifecycleTestObserver>,
 }
 
+mod aethyme_refs;
 mod archive_bound;
 mod cleanup;
 mod finish;
@@ -3960,16 +3996,18 @@ mod leases;
 mod missing_checkout;
 mod owners;
 mod park;
-pub(crate) use park::{command_restores_parked_checkout, parked_checkout_in};
+pub(crate) use park::{PARK_IDLE_AFTER_MS, command_restores_parked_checkout, parked_checkout_in};
 mod remote_heads;
 mod retire;
-mod retire_operation;
+mod retire_deadline;
 mod scratch;
+mod snapshot;
 mod strip;
 #[cfg(test)]
 pub(crate) use strip::venv_unexpected_names;
 mod strip_idle;
 mod tombstone;
+pub(crate) use aethyme_refs::{AethymeRefsReport, DUE_KEY as AETHYME_REFS_DUE_KEY};
 pub(crate) use leases::{
     AbandonedSessionCloseOutcome, AbandonmentKeepReason, LandedProof, LandedSessionDecline,
     long_proof_grant, validate_session_commit_args,
@@ -4008,3 +4046,31 @@ mod pid_liveness_tests;
 mod start_agent_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod sandboxed_advice_tests {
+    use super::*;
+
+    const DAY_MS: i64 = 24 * 3_600_000;
+
+    /// A healthy sweep service silences it; otherwise it is information
+    /// until no unsandboxed lap has run for over a day.
+    #[test]
+    fn the_sandboxed_advice_is_silent_with_a_running_service_and_loud_only_when_stale() {
+        let now = 10 * DAY_MS;
+        assert_eq!(sandboxed_advice_severity(Some(now), now, true), None);
+        assert_eq!(sandboxed_advice_severity(None, now, true), None);
+        assert!(matches!(
+            sandboxed_advice_severity(Some(now - 3_600_000), now, false),
+            Some(StatusAdviceSeverity::Info)
+        ));
+        assert!(matches!(
+            sandboxed_advice_severity(None, now, false),
+            Some(StatusAdviceSeverity::Info)
+        ));
+        assert!(matches!(
+            sandboxed_advice_severity(Some(now - DAY_MS - 1), now, false),
+            Some(StatusAdviceSeverity::Warning)
+        ));
+    }
+}

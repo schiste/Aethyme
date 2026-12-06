@@ -311,6 +311,16 @@ impl Broker {
         // Walk the checkout before taking the lifecycle claim: on a large tree
         // on a slow volume the walk takes tens of seconds, and every other
         // session's start, finish and cleanup waits on this claim meanwhile.
+        // Best effort and short, before the claim: a snapshot that does not
+        // finish within the budget is counted and `finish` goes on; the
+        // backfill covers kept checkouts.
+        if Path::new(&session.worktree_path).exists() {
+            self.snapshot_before_removal_within(
+                session,
+                Path::new(&session.worktree_path),
+                super::snapshot::FINISH_SNAPSHOT_BUDGET,
+            );
+        }
         let mut checkout_size = self.measure_checkout_before_lifecycle_claim(session);
         // Acquire before persisting finish's cleanup intent and keep the claim
         // through physical removal. Cleanup calls the already-claimed helper
@@ -827,12 +837,41 @@ impl Broker {
             return Ok(report);
         }
 
+        let mut dirty_park_discard = None;
+        if !worktree_path.exists() && self.parked_holds_unsaved_work(&session) {
+            // The checkout was parked with unsaved work: it lives in the
+            // snapshot alone, so a missing checkout is not "nothing to lose".
+            match abandon_reason {
+                None => {
+                    let snapshot = super::snapshot::snapshot_ref(session_id);
+                    report.warnings.push(format!(
+                        "worktree has uncommitted changes: they are parked in {snapshot} (the \
+                         checkout was removed); restore them, then commit them before finish, or \
+                         discard them with --abandon --reason"
+                    ));
+                    report
+                        .next_commands
+                        .push(self.parked_restore_command(session_id));
+                    report.next_commands.push(format!(
+                        "aethyme broker finish --session {session_id} --abandon --reason \"<why>\""
+                    ));
+                    report.pending_work.worktree_missing = true;
+                    self.finalize_finish_report(&mut report);
+                    return Ok(report);
+                }
+                Some(reason) => {
+                    dirty_park_discard = self.guard_dirty_parked_close(&session, Some(reason))?;
+                }
+            }
+        }
         if !worktree_path.exists() {
             report.pending_work.worktree_missing = true;
             report.status = FinishStatus::Closed;
             report.closed = true;
             if session.origin == SessionOrigin::Spawned && !options.keep_worktree {
                 self.run_finish_cleanup(&mut report, &session)?;
+                // Recorded only now that the close and cleanup succeeded.
+                self.record_dirty_park_discard(&session, dirty_park_discard.take())?;
                 return Ok(report);
             }
             report.cleanup.kept = options.keep_worktree;
@@ -845,6 +884,7 @@ impl Broker {
             );
             self.finalize_finish_report(&mut report);
             self.persist_finish_report(&report, None)?;
+            self.record_dirty_park_discard(&session, dirty_park_discard.take())?;
             return Ok(report);
         }
 
