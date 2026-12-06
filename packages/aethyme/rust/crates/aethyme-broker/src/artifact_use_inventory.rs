@@ -189,8 +189,9 @@ pub(crate) struct InventoryReport {
     /// Layouts of existing checkouts that had a lock and no marker
     /// directory, whose directory was recreated (or would be, planned).
     pub(crate) layout_repaired: u64,
-    /// Lock-only layouts of existing checkouts kept because neither a quiet
-    /// lock file nor a clear process snapshot proved the checkout idle.
+    /// Lock-only layouts of existing checkouts kept because neither a clear
+    /// process snapshot nor a quiet owner without contrary use proved the
+    /// checkout idle.
     pub(crate) kept_repair_unproven: u64,
     /// An I/O error, or a removal that did not complete.
     pub(crate) failed: u64,
@@ -319,7 +320,7 @@ pub(crate) fn reconcile_inventory(
     let primary_device = directory_identity(&primary_root_of(&runtime_dir)?)?.device;
     // The slow, lock-free preparation: one host open-file snapshot, taken
     // only when some marker could need it.
-    if needs_process_snapshot(&runtime_dir, &keys, limits.quiet) {
+    if needs_process_snapshot(&runtime_dir, &keys, limits.quiet, world) {
         world.prepare_process_use();
     }
     let mut run = Run {
@@ -354,7 +355,10 @@ pub(crate) fn reconcile_inventory(
         // delete, one permit per file, before the key's locks are taken: a
         // key with nothing to remove costs it nothing and never takes the
         // host deleter slot.
-        let gathered = run.gather(key, parts);
+        let gathered = {
+            let _gather = crate::phase_telemetry::span("artifact_use_reconcile_gather");
+            run.gather(key, parts)
+        };
         run.permits = 0;
         run.key_removed = 0;
         let planned = if limits.apply {
@@ -490,20 +494,24 @@ fn primary_root_of(runtime_dir: &Path) -> io::Result<PathBuf> {
 }
 
 /// Whether anything needs the host open-file snapshot: a `pre_dispatch`
-/// marker with no process that is older than the quiet window, or a young
-/// lock file with no marker directory (a repair candidate that is not yet
-/// quiet). Read with no lock held; a marker that appears afterwards is kept
-/// this run.
+/// marker with no process that is older than the quiet window, or a lock
+/// file with no marker directory whose checkout exists (a repair candidate;
+/// one whose checkout is gone is a layout removal and needs no snapshot).
+/// Read with no lock held; a marker that appears afterwards is kept this
+/// run.
 fn needs_process_snapshot(
     runtime_dir: &Path,
     keys: &[(String, KeyParts)],
     quiet: Duration,
+    world: &dyn InventoryWorld,
 ) -> bool {
     let _span = crate::phase_telemetry::span("artifact_use_reconcile_prescan");
     for (key, parts) in keys {
         if parts.lock
             && !parts.markers
-            && !file_older_than(&runtime_dir.join(format!("{key}.lock")), quiet)
+            && world
+                .session_path_for_key(key)
+                .is_some_and(|path| fs::symlink_metadata(path).is_ok())
         {
             return true;
         }
@@ -801,18 +809,21 @@ impl Run<'_, '_> {
         // missing for an existing lock"), which is a deliberate fail-closed
         // signal that markers may have been lost. Both locks are held, so no
         // producer exists and nobody is initializing, but that alone does not
-        // say the checkout is idle: the directory is recreated only when the
-        // lock file has not changed for the quiet window, or the process
-        // snapshot shows nothing using the checkout. Otherwise the key is
-        // kept, as admission keeps it.
+        // say the checkout is idle (the lock file's mtime proves nothing:
+        // locking never updates it). The directory is recreated only when
+        // the process snapshot shows nothing using the checkout, or when the
+        // owner is quiet (every session at the checkout idle for the park
+        // window, or closed or cleaned) and the snapshot does not show it
+        // in use. Otherwise the key is kept, as admission keeps it.
         if matches!(inventory, MarkerInventory::Missing)
             && lock.is_some()
             && init.is_some()
             && let Some(CheckoutPresence::Exists(_)) = presence
             && let Resolved::Path(path) = &resolved
         {
-            let proven = layout_quiet(&marker_dir, &lock_path, self.limits.quiet)
-                || matches!(self.world.checkout_use(path), CheckoutUse::Clear);
+            let use_now = self.world.checkout_use(path);
+            let proven = use_now == CheckoutUse::Clear
+                || (use_now != CheckoutUse::InUse && self.world.owner_quiet(path));
             if proven {
                 self.repair_layout(&marker_dir);
             } else {
@@ -1422,7 +1433,9 @@ pub(crate) fn remove_layout_of_gone_checkout(
         },
         stop: false,
         primary_device: directory_identity(&primary_root_of(&runtime_dir)?)?.device,
-        // The hook is a foreground caller with no pacer: nothing to permit.
+        // The hook also runs inside the GC worker and bypasses the pacer for
+        // its few unlinks, which are already charged with the checkout
+        // removal: nothing to permit.
         permits: u64::MAX,
         key_removed: 0,
     };
@@ -2584,48 +2597,72 @@ mod tests {
         assert!(keyed.layout_gone());
     }
 
-    #[test]
-    fn a_young_busy_lock_only_layout_is_kept_not_repaired() {
+    /// An applied pass over a live checkout whose lock has no marker
+    /// directory, with the given owner and snapshot; whether it was repaired.
+    fn lock_only_repaired(owner_quiet: bool, usage: CheckoutUse) -> bool {
         let fixture = Fixture::new();
-        let keyed = fixture.checkout("busy-young");
+        let keyed = fixture.checkout("lock-only");
         fs::remove_dir(&keyed.locations.marker_dir).unwrap();
         let mut world = MockWorld::new();
         world
             .paths
             .insert(keyed.locations.checkout_key.clone(), keyed.checkout.clone());
-        world.usage = CheckoutUse::InUse;
+        world.quiet = owner_quiet;
+        world.usage = usage;
         let report = fixture.apply(&world);
-        assert_eq!(report.layout_repaired, 0, "{report:?}");
-        assert_eq!(report.kept_repair_unproven, 1, "{report:?}");
-        assert!(!keyed.locations.marker_dir.exists());
-        // An unknown snapshot proves nothing either.
-        world.usage = CheckoutUse::Unknown;
-        let report = fixture.apply(&world);
-        assert_eq!(report.kept_repair_unproven, 1, "{report:?}");
-        assert!(!keyed.locations.marker_dir.exists());
+        assert_eq!(report.failed, 0, "{report:?}");
+        let repaired = report.layout_repaired == 1;
+        assert_eq!(
+            report.kept_repair_unproven,
+            u64::from(!repaired),
+            "{report:?}"
+        );
+        assert_eq!(keyed.locations.marker_dir.exists(), repaired);
+        repaired
     }
 
     #[test]
-    fn a_quiet_lock_only_layout_is_repaired_whatever_the_snapshot_says() {
+    fn a_quiet_owner_with_an_unknown_snapshot_is_repaired() {
+        assert!(lock_only_repaired(true, CheckoutUse::Unknown));
+    }
+
+    #[test]
+    fn a_quiet_owner_with_a_snapshot_showing_use_is_kept() {
+        assert!(!lock_only_repaired(true, CheckoutUse::InUse));
+    }
+
+    #[test]
+    fn an_active_owner_with_a_clear_snapshot_is_repaired() {
+        assert!(lock_only_repaired(false, CheckoutUse::Clear));
+    }
+
+    #[test]
+    fn an_active_owner_without_a_clear_snapshot_is_kept() {
+        assert!(!lock_only_repaired(false, CheckoutUse::Unknown));
+        assert!(!lock_only_repaired(false, CheckoutUse::InUse));
+    }
+
+    #[test]
+    fn a_lock_only_key_whose_checkout_is_gone_needs_no_snapshot() {
         let fixture = Fixture::new();
-        let keyed = fixture.checkout("busy-quiet");
+        let keyed = fixture.checkout("lock-only-gone");
         fs::remove_dir(&keyed.locations.marker_dir).unwrap();
-        let old = SystemTime::now().checked_sub(QUIET * 2).unwrap();
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&keyed.locations.lock_path)
-            .unwrap()
-            .set_modified(old)
-            .unwrap();
+        keyed.remove_checkout();
         let mut world = MockWorld::new();
         world
             .paths
             .insert(keyed.locations.checkout_key.clone(), keyed.checkout.clone());
-        world.usage = CheckoutUse::InUse;
         let report = fixture.apply(&world);
-        assert_eq!(report.layout_repaired, 1, "{report:?}");
-        assert_eq!(report.kept_repair_unproven, 0, "{report:?}");
-        assert!(keyed.locations.marker_dir.exists());
+        assert_eq!(report.layout_removed, 1, "{report:?}");
+        assert_eq!(world.prepared.get(), 0, "no snapshot for a gone checkout");
+        // An existing checkout of the same shape does take it.
+        let live = fixture.checkout("lock-only-live");
+        fs::remove_dir(&live.locations.marker_dir).unwrap();
+        world
+            .paths
+            .insert(live.locations.checkout_key.clone(), live.checkout.clone());
+        fixture.apply(&world);
+        assert_eq!(world.prepared.get(), 1);
     }
 
     // ---- Resuming, and a complete breakdown. ----
