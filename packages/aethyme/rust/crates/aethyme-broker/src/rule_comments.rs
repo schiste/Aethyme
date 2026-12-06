@@ -526,7 +526,7 @@ mod tests {
                 files: vec![crate::ChangedFile {
                     path: "src/auth/@everyone_[x](y).rs".into(),
                     old_path: None,
-                    added: Some(900),
+                    added: Some(1000),
                     deleted: Some(20),
                 }],
                 files_complete: true,
@@ -565,7 +565,7 @@ mod tests {
             &context(),
         );
         assert!(body.starts_with("<!-- aethyme:comment:size-heads-up -->\n"));
-        assert!(body.contains("**large**: 1 files, 920 lines @codex review"));
+        assert!(body.contains("**large**: 1 files, 1020 lines @codex review"));
         // `reasons` is rendered inert too.
         assert!(body.contains("pr\\_size"), "{body}");
     }
