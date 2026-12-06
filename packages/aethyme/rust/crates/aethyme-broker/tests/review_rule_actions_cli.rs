@@ -76,6 +76,10 @@ impl Fixture {
         std::fs::write(
             &gh,
             r#"#!/bin/sh
+if [ "$1" = "api" ] && [ "$2" = "graphql" ] && [ "${4#query=query AethymeReviewSnapshot}" != "$4" ]; then
+  printf '{"data":{"repository":{"pullRequest":{"headRefOid":"%s","baseRefName":"main","baseRef":{"name":"main","target":{"oid":"%s"}},"isDraft":%s,"state":"OPEN","isCrossRepository":%s,"reviews":{"nodes":[]}}}}}\n' "$FAKE_PR_HEAD" "$FAKE_PR_BASE" "false" "false"
+  exit 0
+fi
 if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
   case "$*" in
     *"--json headRefOid")
