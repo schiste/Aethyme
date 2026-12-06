@@ -27,6 +27,11 @@ case "$1 $2" in
       1111111111111111111111111111111111111111
     exit 0
     ;;
+  'api graphql')
+    printf '{"data":{"repository":{"pullRequest":{"headRefName":"agent/pr-506","headRefOid":"%s","baseRefName":"main","baseRef":{"name":"main","target":{"oid":"%s"}}}}}}\n' \
+      1111111111111111111111111111111111111111 2222222222222222222222222222222222222222
+    exit 0
+    ;;
   'pr update-branch')
     if [ -n "$AETHYME_FAKE_GH_DELAY" ]; then sleep "$AETHYME_FAKE_GH_DELAY"; fi
     printf '%s\n' "$AETHYME_FAKE_GH_STDERR" >&2
