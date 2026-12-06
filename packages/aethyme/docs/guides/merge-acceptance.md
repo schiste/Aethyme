@@ -1,5 +1,7 @@
 # Merge acceptance
 
+Last Updated: 2026-12-06
+
 A repository can require the coordinated GitHub merge command to find local
 submission and review evidence before it runs. The names come from the
 repository. Aethyme checks the records produced by the gate runner and review
