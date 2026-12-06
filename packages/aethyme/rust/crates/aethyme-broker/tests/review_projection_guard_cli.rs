@@ -22,7 +22,7 @@ const HEAD: &str = "cccccccccccccccccccccccccccccccccccccccc";
 /// write is logged with its exact argv and succeeds.
 const FAKE_GH: &str = r#"#!/bin/sh
 if [ "$1" = "api" ] && [ "$2" = "graphql" ] && [ "${4#query=query AethymeReviewSnapshot}" != "$4" ]; then
-  printf '{"data":{"repository":{"pullRequest":{"headRefOid":"%s","baseRefName":"main","baseRef":{"name":"main","target":{"oid":"%s"}},"isDraft":%s,"state":"OPEN","isCrossRepository":%s,"reviews":{"nodes":[]}}}}}\n' "$AETHYME_FAKE_PR_HEAD" "${AETHYME_LIVE_PR_BASE-$AETHYME_FAKE_PR_BASE}" "false" "false"
+  printf '{"data":{"repository":{"pullRequest":{"headRefOid":"%s","baseRefName":"main","baseRef":{"name":"main","target":{"oid":"%s"}},"isDraft":%s,"state":"OPEN","isCrossRepository":%s,"reviews":{"nodes":[]}}}}}\n' "${AETHYME_SNAPSHOT_PR_HEAD-$AETHYME_FAKE_PR_HEAD}" "${AETHYME_LIVE_PR_BASE-$AETHYME_FAKE_PR_BASE}" "false" "false"
   exit 0
 fi
 if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
@@ -426,7 +426,13 @@ enabled = true
 backend = "record"
 "#;
     const LIVE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    for (provider_base, expected) in [(LIVE, Some(LIVE)), ("", None), ("bad-oid", None)] {
+    const OTHER_HEAD: &str = "dddddddddddddddddddddddddddddddddddddddd";
+    for (provider_base, snapshot_head, expected) in [
+        (LIVE, HEAD, Some(LIVE)),
+        ("", HEAD, None),
+        ("bad-oid", HEAD, None),
+        (LIVE, OTHER_HEAD, None),
+    ] {
         let fixture = Fixture::with_policy(POLICY);
         assert_ne!(fixture.base, LIVE);
         let run = fixture.cli(
@@ -445,7 +451,10 @@ backend = "record"
                 "main",
                 "--json",
             ],
-            &[("AETHYME_LIVE_PR_BASE", provider_base)],
+            &[
+                ("AETHYME_LIVE_PR_BASE", provider_base),
+                ("AETHYME_SNAPSHOT_PR_HEAD", snapshot_head),
+            ],
         );
         assert!(
             run.status.success(),

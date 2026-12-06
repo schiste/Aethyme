@@ -1185,15 +1185,16 @@ pub(super) fn run_review_run(parsed: Parsed) -> Result<serde_json::Value, UsageE
     let eligible = crate::eligible_types(&trigger, &facts);
     let rule_actions = crate::rule_actions(&trigger, &facts, &eligible);
     // A provider-driven run must never present a local tracking ref as the
-    // current target of the PR. A local run without a provider observation
+    // current target of the PR, nor use a snapshot of a different head.
+    // A local run without a provider observation
     // can still schedule against the base it actually used to read the change.
     let base_commit = match &snapshot {
-        Some(snapshot) => snapshot.base_commit.clone(),
+        Some(snapshot) if snapshot.head_commit == head => snapshot.base_commit.clone(),
         None if !parsed.from_provider => git_output(&change_root, &["rev-parse", &base])
             .ok()
             .map(|oid| oid.trim().to_string())
             .filter(|oid| !oid.is_empty()),
-        None => None,
+        _ => None,
     };
     if base_commit.is_none() {
         crate::phase_telemetry::add("review_run_base_unproven", std::time::Duration::ZERO);
