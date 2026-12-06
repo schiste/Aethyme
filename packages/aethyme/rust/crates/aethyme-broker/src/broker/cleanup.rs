@@ -7069,6 +7069,72 @@ mod registered_removal_failure_tests {
         assert!(left.is_empty(), "layout left behind: {left:?}");
     }
 
+    /// The adopted-checkout path of cleanup is its own return, with its own
+    /// release of the layout: an adopted session's checkout goes through
+    /// `git worktree remove`, not the spawned-checkout path above.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn adopted_cleanup_removes_the_artifact_use_layout_of_the_checkout_it_removed() {
+        let owner = tempfile::tempdir().unwrap();
+        let repository = initialized_repository(owner.path());
+        let worktree = owner.path().join("adopted-layout-checkout");
+        let worktree_text = worktree.to_string_lossy().into_owned();
+        git(
+            &repository,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "fixture-adopted-layout",
+                &worktree_text,
+                "HEAD",
+            ],
+        );
+        let storage = crate::test_storage::TestStorage::new();
+        let mut broker = storage.open(&repository).unwrap();
+        let adopted = broker
+            .adopt(&worktree, Some("layout removed with adopted checkout"))
+            .unwrap();
+        broker.close(adopted.id).unwrap();
+        let runtime = broker
+            .main_root()
+            .join(".aethyme")
+            .join("run")
+            .join("artifact-use");
+        drop(
+            crate::file_lock::artifact_use::begin_artifact_use(
+                broker.main_root(),
+                &worktree,
+                adopted.id,
+                "test:finished-adopted-gate",
+            )
+            .unwrap(),
+        );
+        for entry in std::fs::read_dir(
+            std::fs::read_dir(&runtime)
+                .unwrap()
+                .find_map(|entry| {
+                    let path = entry.unwrap().path();
+                    path.to_string_lossy().ends_with(".markers").then_some(path)
+                })
+                .unwrap(),
+        )
+        .unwrap()
+        {
+            std::fs::remove_file(entry.unwrap().path()).unwrap();
+        }
+        assert!(std::fs::read_dir(&runtime).unwrap().count() > 0);
+
+        broker.cleanup(adopted.id, true).unwrap();
+        assert!(!worktree.exists());
+        let left: Vec<_> = std::fs::read_dir(&runtime)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(left.is_empty(), "layout left behind: {left:?}");
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn unresolved_archive_intent_blocks_even_forced_cleanup() {

@@ -29,23 +29,44 @@
 //! unprotected producer:
 //!
 //! * a producer waiting on the init lock we remove acquires the old inode
-//!   after we drop it, and `verify_named_lock_file` fails: admission is
-//!   refused and the next attempt initializes a fresh layout;
+//!   after we drop it, and `verify_named_lock_file` fails; initialization
+//!   treats that as a removed layout and starts again against the path;
 //! * a producer that opened the checkout lock file before our unlink and
-//!   takes it shared afterwards fails the same verification;
+//!   takes it shared afterwards fails the same verification, and admission
+//!   initializes again instead of being refused;
 //! * a producer between releasing the init lock and opening the lock file
-//!   again would create a fresh lock file with no marker directory and fail
-//!   at the marker write. That needs `ArtifactUseLocations::resolve` to have
-//!   found the checkout, so for a Gone checkout the path is checked absent
-//!   again under both locks right before the first unlink, and for a key
-//!   whose checkout cannot be named at all (orphaned layout) the marker
-//!   directory and lock must also be quiet for the whole quiet window.
+//!   again opens it without creating it (`open_existing_lock_file_nofollow`).
+//!   If we removed the layout in that window the open fails `NotFound` and
+//!   admission initializes a fresh layout, so a lock file is never created
+//!   with no marker directory beside it. Admission only gives up (a
+//!   retryable `WouldBlock`) after [`LAYOUT_REINITIALIZE_ATTEMPTS`] removals
+//!   in a row. For a Gone checkout the path is also checked absent again
+//!   under both locks right before the first unlink, and for a key whose
+//!   checkout cannot be named at all (orphaned layout) the marker directory
+//!   and lock must be quiet for the whole quiet window.
+//!
+//! # A volume that is not mounted is not a gone checkout
+//!
+//! A checkout on an unmounted or missing volume has no path either. A path is
+//! Gone only when its parent directory exists and sits on a volume that is
+//! proven present: the primary repository's volume, or the device or stable
+//! volume UUID the marker (or the session's spawn witness) recorded for the
+//! checkout. Otherwise the checkout is `volume_absent`, and its markers and
+//! layout stay (counter `artifact_use_reconcile_kept_volume_absent`).
+//!
+//! # Work under the locks
+//!
+//! Only quick, local work happens while a key's locks are held. Process
+//! proofs (which poll a process group) and the host open-file snapshot are
+//! gathered with no lock held, and the pacer's go-ahead is taken before the
+//! locks, so an admission that probes a key's init lock never finds it held
+//! for a sleep.
 //!
 //! Unlink order is marker directory, checkout lock, init lock: the init lock
 //! stays held until last, so no producer can start initializing a replacement
 //! layout in the middle of the removal.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use super::*;
 
@@ -67,9 +88,14 @@ pub(crate) enum CheckoutUse {
 /// What the reconciler needs to know that is not on disk in the runtime
 /// directory: the broker's records and the host's process-use snapshot.
 pub(crate) trait InventoryWorld {
-    /// Whether any process uses `checkout`. Expensive: the first call of a run
-    /// takes the host snapshot, later calls reuse it.
+    /// Take the host open-file snapshot that [`Self::checkout_use`] judges
+    /// with. Called once, before any lock is taken: the snapshot is slow.
+    fn prepare_process_use(&self);
+    /// Whether any process uses `checkout`, from the prepared snapshot.
+    /// `Unknown` when no snapshot was prepared: this never takes one.
     fn checkout_use(&self, checkout: &Path) -> CheckoutUse;
+    /// The volumes the broker's records say `key`'s checkout lived on.
+    fn recorded_volumes(&self, key: &str) -> Vec<RecordedVolume>;
     /// Whether every session recorded at `checkout` is cleaned or closed, or
     /// has been idle for the quiet window. A checkout no session records is
     /// not quiet: nobody is known to own it.
@@ -80,8 +106,19 @@ pub(crate) trait InventoryWorld {
     fn open_session_holds_key(&self, key: &str) -> bool;
 }
 
+/// A volume a record says a checkout lived on.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RecordedVolume {
+    pub(crate) device: u64,
+    pub(crate) uuid: Option<[u8; 16]>,
+}
+
 /// What bounds one pass and whether it changes anything.
 pub(crate) struct InventoryLimits {
+    /// Start at the first key not before this one, then wrap: a pass that
+    /// stopped at its cap resumes where it stopped, so keys at the front
+    /// that cost a lot can never starve the rest.
+    pub(crate) start_at: Option<String>,
     /// A `pre_dispatch` marker on a live checkout must be this old, and an
     /// orphaned layout this quiet, before it is removed.
     pub(crate) quiet: Duration,
@@ -106,6 +143,9 @@ pub(crate) enum CheckoutClass {
     Gone,
     Replaced,
     Live,
+    /// The path is missing and its volume is not proven present: the
+    /// checkout may be on an unmounted volume.
+    VolumeAbsent,
     /// The path could not be examined.
     Unknown,
 }
@@ -156,12 +196,45 @@ pub(crate) struct InventoryReport {
     pub(crate) paced_stop: bool,
     /// Runtime-directory entries that are not part of any key's layout.
     pub(crate) foreign_entries: u64,
+    /// Keys whose checkout path is missing without its volume being proven
+    /// present; their markers and layout were kept.
+    pub(crate) kept_volume_absent: u64,
+    /// Where the next pass starts when this one stopped early.
+    pub(crate) next_start: Option<String>,
+    /// Every marker verdict counted by phase, checkout class, action and
+    /// reason, complete whatever the cap on `markers`.
+    pub(crate) breakdown: Vec<BreakdownCount>,
     pub(crate) markers: Vec<MarkerVerdict>,
     pub(crate) markers_truncated: bool,
 }
 
+/// How many markers had one verdict.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub(crate) struct BreakdownCount {
+    pub(crate) phase: &'static str,
+    pub(crate) checkout: CheckoutClass,
+    pub(crate) action: VerdictAction,
+    pub(crate) reason: &'static str,
+    pub(crate) count: u64,
+}
+
 impl InventoryReport {
     fn verdict(&mut self, verdict: MarkerVerdict) {
+        match self.breakdown.iter_mut().find(|entry| {
+            entry.phase == verdict.phase
+                && entry.checkout == verdict.checkout
+                && entry.action == verdict.action
+                && entry.reason == verdict.reason
+        }) {
+            Some(entry) => entry.count += 1,
+            None => self.breakdown.push(BreakdownCount {
+                phase: verdict.phase,
+                checkout: verdict.checkout,
+                action: verdict.action,
+                reason: verdict.reason,
+                count: 1,
+            }),
+        }
         if self.markers.len() < MAX_REPORTED_VERDICTS {
             self.markers.push(verdict);
         } else {
@@ -185,12 +258,36 @@ enum Decision {
     KeepUnproven(&'static str),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Presence {
-    /// Same PID and start token, or the recorded process group is present (or
-    /// not confirmed absent).
-    Present,
-    Absent,
+/// What the process proofs say about one marker's producer, gathered with no
+/// lock held. A process proven gone stays gone, so the proof is still good
+/// under the locks; a producer that has exited since is merely kept this run.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct Evidence {
+    /// The recorded process and its group are both proven gone
+    /// ([`process_and_group_proven_gone`]): the only proof that removes.
+    proven_gone: bool,
+    /// The recorded PID still has the recorded start token.
+    same_alive: bool,
+}
+
+/// The proofs for one marker's producer, read without any lock held.
+#[cfg(unix)]
+fn gather_evidence(marker: &ArtifactUseMarker) -> Option<Evidence> {
+    let process = marker.process.as_ref()?;
+    let proven_gone = process_and_group_proven_gone(process);
+    let same_alive = !proven_gone
+        && validate_reconciliation_process_identity(process).is_ok()
+        && observe_process_identity(process) == ProcessIdentityObservation::Same;
+    Some(Evidence {
+        proven_gone,
+        same_alive,
+    })
+}
+
+/// No process proof exists off Unix, so nothing is proven gone.
+#[cfg(not(unix))]
+fn gather_evidence(_marker: &ArtifactUseMarker) -> Option<Evidence> {
+    None
 }
 
 /// Reconcile the whole artifact-use inventory of the repository at
@@ -213,6 +310,12 @@ pub(crate) fn reconcile_inventory(
         return Ok(report);
     };
     let keys = list_keys(&runtime_dir, &mut report)?;
+    let primary_device = directory_identity(&primary_root_of(&runtime_dir)?)?.device;
+    // The slow, lock-free preparation: one host open-file snapshot, taken
+    // only when some marker could need it.
+    if needs_process_snapshot(&runtime_dir, &keys, limits.quiet) {
+        world.prepare_process_use();
+    }
     let mut run = Run {
         runtime_dir: &runtime_dir,
         world,
@@ -220,8 +323,13 @@ pub(crate) fn reconcile_inventory(
         pacing,
         report,
         stop: false,
+        primary_device,
     };
-    for (key, parts) in &keys {
+    // Resume at the cursor, then wrap round to the keys before it.
+    let split = limits.start_at.as_deref().map_or(0, |start| {
+        keys.partition_point(|(key, _)| key.as_str() < start)
+    });
+    for (key, parts) in keys[split..].iter().chain(keys[..split].iter()) {
         if run.stop {
             break;
         }
@@ -230,10 +338,20 @@ pub(crate) fn reconcile_inventory(
             .is_some_and(|deadline| Instant::now() >= deadline)
         {
             run.report.capped = true;
+            run.report.next_start = Some(key.clone());
+            break;
+        }
+        // The pacer's go-ahead comes before the key's locks are taken.
+        if !run.go_ahead() {
+            run.report.next_start = Some(key.clone());
             break;
         }
         run.report.examined += 1;
         run.key(key, parts);
+        if run.stop {
+            // The cap ended the key's work part-way: resume at it.
+            run.report.next_start = Some(key.clone());
+        }
     }
     let report = run.report;
     for (name, count) in [
@@ -253,6 +371,10 @@ pub(crate) fn reconcile_inventory(
             report.layout_removed,
         ),
         ("artifact_use_reconcile_failed", report.failed),
+        (
+            "artifact_use_reconcile_kept_volume_absent",
+            report.kept_volume_absent,
+        ),
     ] {
         // Counters are one event each; a pass bounds how many it emits.
         for _ in 0..count.min(20_000) {
@@ -291,7 +413,7 @@ fn existing_runtime_directory(primary_root: &Path) -> io::Result<Option<PathBuf>
 fn list_keys(
     runtime_dir: &Path,
     report: &mut InventoryReport,
-) -> io::Result<BTreeMap<String, KeyParts>> {
+) -> io::Result<Vec<(String, KeyParts)>> {
     let _span = crate::phase_telemetry::span("artifact_use_reconcile_list");
     let mut keys: BTreeMap<String, KeyParts> = BTreeMap::new();
     for (count, entry) in fs::read_dir(runtime_dir)?.enumerate() {
@@ -325,7 +447,47 @@ fn list_keys(
             _ => parts.markers = true,
         }
     }
-    Ok(keys)
+    Ok(keys.into_iter().collect())
+}
+
+/// The primary root a runtime directory (`<root>/.aethyme/run/artifact-use`)
+/// belongs to.
+fn primary_root_of(runtime_dir: &Path) -> io::Result<PathBuf> {
+    runtime_dir
+        .ancestors()
+        .nth(3)
+        .map(Path::to_path_buf)
+        .ok_or_else(|| invalid_marker("artifact-use runtime directory has no repository root"))
+}
+
+/// Whether any marker needs the host open-file snapshot: a `pre_dispatch`
+/// marker with no process that is older than the quiet window. Read with no
+/// lock held; a marker that appears afterwards is kept this run.
+fn needs_process_snapshot(
+    runtime_dir: &Path,
+    keys: &[(String, KeyParts)],
+    quiet: Duration,
+) -> bool {
+    let _span = crate::phase_telemetry::span("artifact_use_reconcile_prescan");
+    for (key, parts) in keys {
+        if !parts.markers {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(runtime_dir.join(format!("{key}.markers"))) else {
+            continue;
+        };
+        for entry in entries.take(MAX_MARKERS_PER_CHECKOUT).flatten() {
+            let path = entry.path();
+            if let Ok(marker) = read_marker_file(&path)
+                && marker.phase == ArtifactUsePhase::PreDispatch
+                && marker.process.is_none()
+                && file_older_than(&path, quiet)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 struct Run<'a, 'p> {
@@ -335,6 +497,8 @@ struct Run<'a, 'p> {
     pacing: &'a mut InventoryPacing<'p>,
     report: InventoryReport,
     stop: bool,
+    /// Device of the primary repository's directory: its volume is present.
+    primary_device: u64,
 }
 
 /// One marker read from a key's marker directory.
@@ -359,9 +523,10 @@ enum Resolved {
 }
 
 impl Run<'_, '_> {
-    /// May one more file be removed? Plans always may; an applied pass
-    /// respects the cap, the deadline and the pacer.
-    fn may_remove(&mut self) -> bool {
+    /// The pacer's go-ahead for the next key, asked before the key's locks
+    /// are taken (it may sleep). Plans and the retirement hook never wait.
+    /// `false` ends the pass at this key.
+    fn go_ahead(&mut self) -> bool {
         if !self.limits.apply {
             return true;
         }
@@ -379,6 +544,61 @@ impl Run<'_, '_> {
         true
     }
 
+    /// May one more file be removed under the locks? A plan always may; an
+    /// applied pass respects the cap. Never waits: the pacer was asked
+    /// before the locks were taken.
+    fn may_remove(&mut self) -> bool {
+        if !self.limits.apply {
+            return true;
+        }
+        if self.report.files_removed >= self.limits.removal_cap as u64 {
+            self.report.capped = true;
+            self.stop = true;
+            return false;
+        }
+        true
+    }
+
+    /// The volume evidence for a checkout path of `key`: the primary
+    /// repository's volume, and whatever the markers and the broker's records
+    /// saw the checkout on.
+    fn volume_evidence(&self, key: &str, reads: &[MarkerRead]) -> VolumeEvidence {
+        let mut recorded = self.world.recorded_volumes(key);
+        for read in reads {
+            recorded.push(RecordedVolume {
+                device: read.marker.checkout_device,
+                uuid: read.marker.checkout_volume_uuid,
+            });
+        }
+        VolumeEvidence {
+            primary_device: self.primary_device,
+            recorded,
+            trust_existing_parent: false,
+        }
+    }
+
+    /// Process proofs for every marker of `key`, read with no lock held.
+    fn gather(
+        &self,
+        key: &str,
+        parts: &KeyParts,
+    ) -> HashMap<PathBuf, (ArtifactUseMarker, Evidence)> {
+        let mut gathered = HashMap::new();
+        if !parts.markers {
+            return gathered;
+        }
+        if let Ok(MarkerInventory::Read(reads, _)) =
+            read_markers(&self.runtime_dir.join(format!("{key}.markers")), key)
+        {
+            for read in reads {
+                if let Some(evidence) = gather_evidence(&read.marker) {
+                    gathered.insert(read.path, (read.marker, evidence));
+                }
+            }
+        }
+        gathered
+    }
+
     fn removed_one_file(&mut self) {
         self.report.files_removed += 1;
         if self.limits.apply {
@@ -387,6 +607,7 @@ impl Run<'_, '_> {
     }
 
     fn key(&mut self, key: &str, parts: &KeyParts) {
+        let gathered = self.gather(key, parts);
         let init_path = self.runtime_dir.join(format!("{key}.init.lock"));
         let lock_path = self.runtime_dir.join(format!("{key}.lock"));
         let marker_dir = self.runtime_dir.join(format!("{key}.markers"));
@@ -430,10 +651,14 @@ impl Run<'_, '_> {
             },
         };
 
+        let volume = self.volume_evidence(key, reads);
         let presence = match &resolved {
-            Resolved::Path(path) => Some(checkout_presence(path)),
+            Resolved::Path(path) => Some(checkout_presence(path, &volume)),
             Resolved::Orphan => None,
         };
+        if matches!(presence, Some(CheckoutPresence::VolumeAbsent)) {
+            self.report.kept_volume_absent += 1;
+        }
 
         let mut remaining = unreadable;
         for read in reads {
@@ -447,7 +672,7 @@ impl Run<'_, '_> {
                 }
                 _ => CheckoutClass::Unknown,
             };
-            if !self.marker(key, read, class, &resolved, &marker_dir) {
+            if !self.marker(key, read, class, &resolved, &marker_dir, &gathered) {
                 remaining += 1;
             }
         }
@@ -463,8 +688,9 @@ impl Run<'_, '_> {
         };
         let layout_removable = match &resolved {
             Resolved::Path(path) => {
-                // Absent again now, under both locks.
-                !self.world.open_session_holds_key(key) && path_is_absent(path)
+                // Absent again now, under both locks, on a volume that is
+                // present.
+                !self.world.open_session_holds_key(key) && path_is_absent(path, &volume)
             }
             Resolved::Orphan => {
                 !self.world.open_session_holds_key(key)
@@ -485,6 +711,7 @@ impl Run<'_, '_> {
         class: CheckoutClass,
         resolved: &Resolved,
         marker_dir: &Path,
+        gathered: &HashMap<PathBuf, (ArtifactUseMarker, Evidence)>,
     ) -> bool {
         // Re-read under the locks: the decision uses what the file says now.
         let fresh = match read_marker_file(&first_read.path) {
@@ -498,6 +725,12 @@ impl Run<'_, '_> {
             Resolved::Path(path) => Some(path.as_path()),
             Resolved::Orphan => None,
         };
+        // The proofs were read before the locks; they apply only to the very
+        // marker they were read from.
+        let evidence = gathered
+            .get(&first_read.path)
+            .filter(|(marker, _)| *marker == fresh)
+            .map(|(_, evidence)| *evidence);
         let decision = decide(
             &fresh,
             class,
@@ -505,6 +738,7 @@ impl Run<'_, '_> {
             checkout,
             self.world,
             self.limits,
+            evidence,
         );
         let phase = match fresh.phase {
             ArtifactUsePhase::PreDispatch => "pre_dispatch",
@@ -547,7 +781,11 @@ impl Run<'_, '_> {
                 self.report.failed += 1;
                 return false;
             }
-            let _ = sync_directory(marker_dir);
+            // The marker is gone; a failed directory sync only means the
+            // removal may not be durable yet, which the next pass repeats.
+            if sync_directory(marker_dir).is_err() {
+                self.report.failed += 1;
+            }
         }
         self.report.markers_removed += 1;
         self.removed_one_file();
@@ -632,7 +870,9 @@ impl Run<'_, '_> {
                 self.report.failed += 1;
                 return;
             }
-            let _ = sync_directory(self.runtime_dir);
+            if sync_directory(self.runtime_dir).is_err() {
+                self.report.failed += 1;
+            }
         }
         self.report.layout_removed += 1;
         for _ in 0..files {
@@ -694,14 +934,56 @@ fn read_markers(marker_dir: &Path, key: &str) -> io::Result<MarkerInventory> {
 }
 
 enum CheckoutPresence {
+    /// The path is missing and its parent directory is on a present volume.
     Gone,
     Exists(DirectoryIdentity),
+    /// The path is missing and nothing proves its volume is mounted.
+    VolumeAbsent,
     Unknown,
 }
 
-fn checkout_presence(path: &Path) -> CheckoutPresence {
+/// What proves a missing path's volume is present.
+struct VolumeEvidence {
+    /// Device of the primary repository's directory.
+    primary_device: u64,
+    /// Volumes the checkout was recorded on (markers, spawn witnesses).
+    recorded: Vec<RecordedVolume>,
+    /// The caller itself just removed the checkout, so an existing parent
+    /// directory is proof enough (the retirement hook).
+    trust_existing_parent: bool,
+}
+
+impl VolumeEvidence {
+    /// Whether `parent` (a directory that exists) sits on a proven-present
+    /// volume.
+    fn proves(&self, parent: &Path) -> bool {
+        let Ok(identity) = directory_identity(parent) else {
+            return false;
+        };
+        if self.trust_existing_parent || identity.device == self.primary_device {
+            return true;
+        }
+        let uuid = capture_stable_volume_uuid(parent, &identity);
+        self.recorded.iter().any(|volume| {
+            volume.device == identity.device
+                || (uuid.is_some() && volume.uuid.is_some() && volume.uuid == uuid)
+        })
+    }
+}
+
+/// Examine a checkout path. A path that does not exist is Gone only when its
+/// parent directory exists and its volume is proven present: an unmounted
+/// volume leaves no path either, and must not read as a removed checkout.
+fn checkout_presence(path: &Path, evidence: &VolumeEvidence) -> CheckoutPresence {
     match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => CheckoutPresence::Gone,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // `proves` needs the parent to exist as a directory.
+            if path.parent().is_some_and(|parent| evidence.proves(parent)) {
+                CheckoutPresence::Gone
+            } else {
+                CheckoutPresence::VolumeAbsent
+            }
+        }
         Err(_) => CheckoutPresence::Unknown,
         Ok(_) => match directory_identity(path) {
             Ok(identity) => CheckoutPresence::Exists(identity),
@@ -710,8 +992,8 @@ fn checkout_presence(path: &Path) -> CheckoutPresence {
     }
 }
 
-fn path_is_absent(path: &Path) -> bool {
-    matches!(checkout_presence(path), CheckoutPresence::Gone)
+fn path_is_absent(path: &Path, evidence: &VolumeEvidence) -> bool {
+    matches!(checkout_presence(path, evidence), CheckoutPresence::Gone)
 }
 
 /// The class of the checkout object `marker` recorded, given what is at
@@ -725,6 +1007,7 @@ fn marker_class(
 ) -> CheckoutClass {
     match presence {
         CheckoutPresence::Gone => CheckoutClass::Gone,
+        CheckoutPresence::VolumeAbsent => CheckoutClass::VolumeAbsent,
         CheckoutPresence::Unknown => CheckoutClass::Unknown,
         CheckoutPresence::Exists(identity) => {
             if marker.checkout_inode != identity.inode {
@@ -744,7 +1027,8 @@ fn marker_class(
     }
 }
 
-/// The rules. Called with a fresh read of the marker, under both locks.
+/// The rules. Called with a fresh read of the marker, under both locks, and
+/// the process proofs read before them (`None`: none, so none can remove).
 fn decide(
     marker: &ArtifactUseMarker,
     class: CheckoutClass,
@@ -752,33 +1036,42 @@ fn decide(
     checkout: Option<&Path>,
     world: &dyn InventoryWorld,
     limits: &InventoryLimits,
+    evidence: Option<Evidence>,
 ) -> Decision {
+    // What the producer's process proofs allow: only a process and group
+    // proven gone remove; the same live process keeps; anything else (an
+    // unknown observation, an invalid identity, an unreadable group) keeps.
+    let by_proof = |removing: &'static str| match evidence {
+        Some(Evidence {
+            proven_gone: true, ..
+        }) => Decision::Remove(removing),
+        Some(Evidence {
+            same_alive: true, ..
+        }) => Decision::KeepProducerAlive("producer_present"),
+        _ => Decision::KeepUnproven("producer_not_proved_exited"),
+    };
     match class {
+        CheckoutClass::VolumeAbsent => Decision::KeepUnproven("volume_absent"),
         CheckoutClass::Unknown => Decision::KeepUnproven("checkout_unexamined"),
         // The checkout object the marker protects no longer exists: no
-        // producer holds the lock, so only a producer proven still present
-        // keeps the marker (its process may yet exit and report).
+        // producer holds the lock, so only a producer proven gone lets its
+        // marker go (its process may yet exit and report).
         CheckoutClass::Gone | CheckoutClass::Replaced => {
             let reason = if class == CheckoutClass::Gone {
                 "checkout_gone"
             } else {
                 "checkout_replaced"
             };
-            match marker.process.as_ref().map(producer_presence) {
-                Some(Presence::Present) => Decision::KeepProducerAlive("producer_present"),
-                Some(Presence::Absent) | None => Decision::Remove(reason),
+            match (&marker.phase, marker.process.as_ref()) {
+                (ArtifactUsePhase::Running, None) => {
+                    Decision::KeepUnproven("running_without_identity")
+                }
+                (_, Some(_)) => by_proof(reason),
+                (ArtifactUsePhase::PreDispatch, None) => Decision::Remove(reason),
             }
         }
         CheckoutClass::Live => match (&marker.phase, marker.process.as_ref()) {
-            (ArtifactUsePhase::Running, Some(process)) => {
-                if producer_proved_exited(marker) {
-                    Decision::Remove("producer_exited")
-                } else if producer_presence(process) == Presence::Present {
-                    Decision::KeepProducerAlive("producer_present")
-                } else {
-                    Decision::KeepUnproven("producer_not_proved_exited")
-                }
-            }
+            (ArtifactUsePhase::Running, Some(_)) => by_proof("producer_exited"),
             (ArtifactUsePhase::Running, None) => Decision::KeepUnproven("running_without_identity"),
             (ArtifactUsePhase::PreDispatch, Some(_)) => {
                 Decision::KeepUnproven("pre_dispatch_with_process")
@@ -808,31 +1101,6 @@ fn decide(
     }
 }
 
-/// Whether the marker's producer is proven still present: the same PID with
-/// the same start token, or its recorded process group present (an absence
-/// not confirmed counts as present). Sends no signal.
-fn producer_presence(process: &ProcessStartIdentity) -> Presence {
-    #[cfg(unix)]
-    {
-        if process.process_group > 1
-            && !crate::gates::gate_process_group_absent(process.process_group)
-        {
-            return Presence::Present;
-        }
-        if validate_reconciliation_process_identity(process).is_ok()
-            && observe_process_identity(process) == ProcessIdentityObservation::Same
-        {
-            return Presence::Present;
-        }
-        Presence::Absent
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = process;
-        Presence::Present
-    }
-}
-
 /// Whether a regular file at `path` was last modified at least `age` ago. An
 /// unreadable or future mtime is not old.
 fn file_older_than(path: &Path, age: Duration) -> bool {
@@ -859,19 +1127,61 @@ fn layout_quiet(marker_dir: &Path, lock_path: &Path, quiet: Duration) -> bool {
 }
 
 /// The paths a checkout may have been keyed under: producers key the
-/// canonical path, a session may record another spelling of it, and a path
-/// that no longer exists cannot be canonicalized, so its parent is.
+/// canonical path, a session may record another spelling of it (a symlink,
+/// say), and a path whose target no longer exists cannot be canonicalized, so
+/// its symlink is followed by hand and its parent canonicalized instead.
 pub(crate) fn checkout_path_variants(path: &Path) -> Vec<PathBuf> {
     let mut variants = vec![path.to_path_buf()];
     if let Ok(canonical) = path.canonicalize() {
         variants.push(canonical);
-    } else if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
-        && let Ok(parent) = parent.canonicalize()
-    {
-        variants.push(parent.join(name));
+    } else {
+        let target = follow_missing_symlinks(path);
+        for candidate in [Some(target.as_path()), path.parent().map(|_| path)]
+            .into_iter()
+            .flatten()
+        {
+            if let (Some(parent), Some(name)) = (candidate.parent(), candidate.file_name())
+                && let Ok(parent) = parent.canonicalize()
+            {
+                variants.push(parent.join(name));
+            }
+        }
     }
     variants.dedup();
+    let mut seen = Vec::new();
+    variants.retain(|variant| {
+        let new = !seen.contains(variant);
+        if new {
+            seen.push(variant.clone());
+        }
+        new
+    });
     variants
+}
+
+/// Follow a chain of symbolic links whose final target is missing, as far as
+/// the links go (bounded). A path that is not a link comes back unchanged.
+fn follow_missing_symlinks(path: &Path) -> PathBuf {
+    let mut current = path.to_path_buf();
+    for _ in 0..40 {
+        let Ok(metadata) = fs::symlink_metadata(&current) else {
+            break;
+        };
+        if !metadata.file_type().is_symlink() {
+            break;
+        }
+        let Ok(link) = fs::read_link(&current) else {
+            break;
+        };
+        current = if link.is_absolute() {
+            link
+        } else {
+            current
+                .parent()
+                .map_or(link.clone(), |parent| parent.join(&link))
+        };
+    }
+    current
 }
 
 /// The runtime-directory key of a checkout path, as producers compute it.
@@ -889,8 +1199,12 @@ pub(crate) fn remove_layout_of_gone_checkout(
 ) -> io::Result<bool> {
     struct NoWorld;
     impl InventoryWorld for NoWorld {
+        fn prepare_process_use(&self) {}
         fn checkout_use(&self, _: &Path) -> CheckoutUse {
             CheckoutUse::Unknown
+        }
+        fn recorded_volumes(&self, _: &str) -> Vec<RecordedVolume> {
+            Vec::new()
         }
         fn owner_quiet(&self, _: &Path) -> bool {
             false
@@ -909,6 +1223,7 @@ pub(crate) fn remove_layout_of_gone_checkout(
         return Ok(false);
     };
     let limits = InventoryLimits {
+        start_at: None,
         quiet: Duration::MAX,
         removal_cap: usize::MAX,
         deadline: None,
@@ -930,6 +1245,7 @@ pub(crate) fn remove_layout_of_gone_checkout(
             ..InventoryReport::default()
         },
         stop: false,
+        primary_device: directory_identity(&primary_root_of(&runtime_dir)?)?.device,
     };
     // The caller's session is cleaned, so no open session holds the key.
     for variant in checkout_path_variants(checkout) {
@@ -964,8 +1280,15 @@ impl Run<'_, '_> {
             LockTry::Absent => None,
             LockTry::Held | LockTry::Failed => return,
         };
-        // Under both locks: still absent, and nothing in the marker directory.
-        if !path_is_absent(checkout) {
+        // Under both locks: still absent (the caller removed the checkout
+        // itself, so its existing parent is proof enough that its volume is
+        // present), and nothing in the marker directory.
+        let volume = VolumeEvidence {
+            primary_device: self.primary_device,
+            recorded: Vec::new(),
+            trust_existing_parent: true,
+        };
+        if !path_is_absent(checkout, &volume) {
             return;
         }
         match fs::read_dir(&marker_dir) {
@@ -998,7 +1321,12 @@ mod tests {
         quiet: bool,
         paths: HashMap<String, PathBuf>,
         open: HashSet<String>,
-        snapshots: Cell<usize>,
+        volumes: HashMap<String, Vec<RecordedVolume>>,
+        /// How often the snapshot was prepared, and how often judged with.
+        prepared: Cell<usize>,
+        consulted: Cell<usize>,
+        /// Run at the snapshot's preparation, to observe the locks then.
+        on_prepare: Option<Box<dyn Fn()>>,
     }
 
     impl MockWorld {
@@ -1008,15 +1336,30 @@ mod tests {
                 quiet: true,
                 paths: HashMap::new(),
                 open: HashSet::new(),
-                snapshots: Cell::new(0),
+                volumes: HashMap::new(),
+                prepared: Cell::new(0),
+                consulted: Cell::new(0),
+                on_prepare: None,
             }
         }
     }
 
     impl InventoryWorld for MockWorld {
+        fn prepare_process_use(&self) {
+            self.prepared.set(self.prepared.get() + 1);
+            if let Some(observe) = &self.on_prepare {
+                observe();
+            }
+        }
         fn checkout_use(&self, _: &Path) -> CheckoutUse {
-            self.snapshots.set(self.snapshots.get() + 1);
+            self.consulted.set(self.consulted.get() + 1);
+            if self.prepared.get() == 0 {
+                return CheckoutUse::Unknown;
+            }
             self.usage
+        }
+        fn recorded_volumes(&self, key: &str) -> Vec<RecordedVolume> {
+            self.volumes.get(key).cloned().unwrap_or_default()
         }
         fn owner_quiet(&self, _: &Path) -> bool {
             self.quiet
@@ -1058,7 +1401,18 @@ mod tests {
         }
 
         fn run(&self, world: &MockWorld, apply: bool, removal_cap: usize) -> InventoryReport {
+            self.run_from(world, apply, removal_cap, None)
+        }
+
+        fn run_from(
+            &self,
+            world: &MockWorld,
+            apply: bool,
+            removal_cap: usize,
+            start_at: Option<String>,
+        ) -> InventoryReport {
             let limits = InventoryLimits {
+                start_at,
                 quiet: QUIET,
                 removal_cap,
                 deadline: None,
@@ -1276,7 +1630,7 @@ mod tests {
             keyed.whole_layout_present(),
             "a live checkout keeps its layout"
         );
-        assert_eq!(world.snapshots.get(), 1);
+        assert_eq!(world.prepared.get(), 1);
     }
 
     #[test]
@@ -1315,9 +1669,9 @@ mod tests {
         assert_eq!(report.markers_removed, 0, "{report:?}");
         assert!(path.is_file());
         assert_eq!(
-            world.snapshots.get(),
+            world.consulted.get(),
             0,
-            "the cheap session check runs before the process snapshot"
+            "the cheap session check runs before the process snapshot is judged with"
         );
     }
 
@@ -1597,6 +1951,455 @@ mod tests {
             begin_artifact_use(fixture.primary.path(), &keyed.checkout, 7, "after-removal")
                 .unwrap()
         else {
+            panic!("protocol unavailable");
+        };
+        assert!(keyed.whole_layout_present());
+        drop(producer);
+    }
+
+    // ---- A volume that is not mounted is not a gone checkout. ----
+
+    #[test]
+    fn a_checkout_under_a_missing_parent_keeps_its_markers_and_layout() {
+        let fixture = Fixture::new();
+        // The checkout lives under a directory that stands in for a mount.
+        let mount = fixture.primary.path().join("mount");
+        fs::create_dir(&mount).unwrap();
+        let checkout = mount.join("checkout");
+        fs::create_dir(&checkout).unwrap();
+        let locations = ArtifactUseLocations::resolve(fixture.primary.path(), &checkout).unwrap();
+        assert!(locations.initialize_layout(Duration::ZERO).unwrap());
+        let keyed = Keyed {
+            checkout: checkout.clone(),
+            locations,
+        };
+        let path = keyed.write(
+            &keyed.marker("leaked", ArtifactUsePhase::PreDispatch),
+            Duration::ZERO,
+        );
+        // The "volume" goes away, parent and all.
+        fs::remove_dir_all(&mount).unwrap();
+
+        let report = fixture.apply(&MockWorld::new());
+        assert_eq!(report.markers_removed, 0, "{report:?}");
+        assert_eq!(report.layout_removed, 0, "{report:?}");
+        assert_eq!(report.kept_volume_absent, 1, "{report:?}");
+        assert!(path.is_file());
+        assert!(keyed.whole_layout_present());
+        assert!(
+            report
+                .breakdown
+                .iter()
+                .any(|entry| entry.checkout == CheckoutClass::VolumeAbsent
+                    && entry.reason == "volume_absent")
+        );
+        // The same key with no marker resolves through a session path and
+        // is kept the same way.
+        fs::remove_file(path).unwrap();
+        let mut world = MockWorld::new();
+        world
+            .paths
+            .insert(keyed.locations.checkout_key.clone(), checkout);
+        let report = fixture.apply(&world);
+        assert_eq!(report.layout_removed, 0, "{report:?}");
+        assert!(keyed.whole_layout_present());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_missing_path_is_gone_only_on_a_volume_the_evidence_proves() {
+        use std::os::unix::fs::MetadataExt;
+        let primary = tempfile::tempdir().unwrap();
+        let primary_device = fs::metadata(primary.path()).unwrap().dev();
+        let other = Path::new("/dev");
+        let other_device = fs::metadata(other).unwrap().dev();
+        if other_device == primary_device {
+            return;
+        }
+        let missing = other.join("aethyme-artifact-use-missing-checkout");
+        assert!(!missing.exists());
+        let evidence = |recorded: Vec<RecordedVolume>, trust: bool| VolumeEvidence {
+            primary_device,
+            recorded,
+            trust_existing_parent: trust,
+        };
+        // Another volume's existing parent, with nothing recorded for it.
+        assert!(matches!(
+            checkout_presence(&missing, &evidence(Vec::new(), false)),
+            CheckoutPresence::VolumeAbsent
+        ));
+        // A recorded device that is not that volume proves nothing.
+        assert!(matches!(
+            checkout_presence(
+                &missing,
+                &evidence(
+                    vec![RecordedVolume {
+                        device: other_device + 1,
+                        uuid: None
+                    }],
+                    false
+                )
+            ),
+            CheckoutPresence::VolumeAbsent
+        ));
+        // The volume the checkout was recorded on, present again.
+        assert!(matches!(
+            checkout_presence(
+                &missing,
+                &evidence(
+                    vec![RecordedVolume {
+                        device: other_device,
+                        uuid: None
+                    }],
+                    false
+                )
+            ),
+            CheckoutPresence::Gone
+        ));
+        // The primary repository's own volume.
+        assert!(matches!(
+            checkout_presence(&primary.path().join("gone"), &evidence(Vec::new(), false)),
+            CheckoutPresence::Gone
+        ));
+        // A parent that is itself missing proves nothing, whoever vouches.
+        assert!(matches!(
+            checkout_presence(&primary.path().join("a/b"), &evidence(Vec::new(), true)),
+            CheckoutPresence::VolumeAbsent
+        ));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_symlinked_spelling_of_an_absent_checkout_maps_to_the_canonical_key() {
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().canonicalize().unwrap().join("real-parent");
+        fs::create_dir(&real).unwrap();
+        let link_parent = root.path().join("link-parent");
+        std::os::unix::fs::symlink(&real, &link_parent).unwrap();
+        // A checkout recorded through the link, absent now.
+        let spelled = link_parent.join("checkout");
+        let canonical = real.join("checkout");
+        let keys = checkout_path_variants(&spelled)
+            .iter()
+            .map(|variant| key_for_checkout_path(variant))
+            .collect::<Vec<_>>();
+        assert!(
+            keys.contains(&key_for_checkout_path(&canonical)),
+            "{keys:?}"
+        );
+        // A link to a target that is itself absent.
+        let dangling = root.path().join("dangling");
+        std::os::unix::fs::symlink(real.join("target-gone"), &dangling).unwrap();
+        let keys = checkout_path_variants(&dangling)
+            .iter()
+            .map(|variant| key_for_checkout_path(variant))
+            .collect::<Vec<_>>();
+        assert!(
+            keys.contains(&key_for_checkout_path(&real.join("target-gone"))),
+            "{keys:?}"
+        );
+    }
+
+    // ---- Presence proofs: only proven gone removes. ----
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn an_unprovable_producer_identity_keeps_its_marker_on_a_gone_checkout() {
+        let fixture = Fixture::new();
+        let keyed = fixture.checkout("checkout");
+        let mut invalid_group = keyed.marker("invalid-group", ArtifactUsePhase::Running);
+        let mut identity = exited_producer();
+        identity.process_group = 1;
+        invalid_group.process = Some(identity.clone());
+        let invalid_group_path = keyed.write(&invalid_group, Duration::ZERO);
+        let mut no_token = keyed.marker("no-token", ArtifactUsePhase::Running);
+        let mut identity = exited_producer();
+        identity.start_time = None;
+        no_token.process = Some(identity);
+        let no_token_path = keyed.write(&no_token, Duration::ZERO);
+        let mut proven = keyed.marker("proven", ArtifactUsePhase::Running);
+        proven.process = Some(exited_producer());
+        let proven_path = keyed.write(&proven, Duration::ZERO);
+        let without = keyed.marker("running-no-identity", ArtifactUsePhase::Running);
+        let without_path = keyed.write(&without, Duration::ZERO);
+        keyed.remove_checkout();
+
+        let report = fixture.apply(&MockWorld::new());
+        assert!(invalid_group_path.is_file(), "{report:?}");
+        assert!(no_token_path.is_file(), "{report:?}");
+        assert!(without_path.is_file(), "{report:?}");
+        assert!(!proven_path.exists(), "{report:?}");
+        assert_eq!(report.markers_removed, 1, "{report:?}");
+        assert!(keyed.whole_layout_present());
+    }
+
+    // ---- Nothing slow happens while a key's locks are held. ----
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn the_process_snapshot_is_taken_before_any_key_lock() {
+        let fixture = Fixture::new();
+        let keyed = fixture.checkout("checkout");
+        keyed.write(
+            &keyed.marker("old", ArtifactUsePhase::PreDispatch),
+            QUIET + Duration::from_secs(60),
+        );
+        let locks = [
+            keyed.locations.lock_path.clone(),
+            keyed.locations.layout_lock_path.clone(),
+        ];
+        let mut world = MockWorld::new();
+        world.on_prepare = Some(Box::new(move || {
+            for path in &locks {
+                let file = open_existing_lock_readwrite(path).unwrap();
+                assert!(
+                    crate::file_lock::ExclusiveFileLock::try_acquire(file)
+                        .unwrap()
+                        .is_some(),
+                    "a key lock was held while the snapshot was prepared"
+                );
+            }
+        }));
+        let report = fixture.apply(&world);
+        assert_eq!(world.prepared.get(), 1);
+        assert_eq!(report.markers_removed, 1, "{report:?}");
+    }
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn the_pacer_is_asked_before_a_keys_locks_are_taken() {
+        let fixture = Fixture::new();
+        let keys: Vec<Keyed> = (0..3)
+            .map(|index| {
+                let keyed = fixture.checkout(&format!("checkout-{index}"));
+                keyed.remove_checkout();
+                keyed
+            })
+            .collect();
+        let mut world = MockWorld::new();
+        for keyed in &keys {
+            world
+                .paths
+                .insert(keyed.locations.checkout_key.clone(), keyed.checkout.clone());
+        }
+        let init_locks: Vec<PathBuf> = keys
+            .iter()
+            .map(|keyed| keyed.locations.layout_lock_path.clone())
+            .collect();
+        let asked = Cell::new(0_u32);
+        let limits = InventoryLimits {
+            start_at: None,
+            quiet: QUIET,
+            removal_cap: usize::MAX,
+            deadline: None,
+            apply: true,
+        };
+        let mut before = |_: Option<Instant>| {
+            asked.set(asked.get() + 1);
+            // Whatever the pacer does here (it may sleep), no key lock is held.
+            for path in &init_locks {
+                // An earlier key's layout is gone by now; nothing to hold.
+                let Ok(file) = open_existing_lock_readwrite(path) else {
+                    continue;
+                };
+                assert!(
+                    crate::file_lock::ExclusiveFileLock::try_acquire(file)
+                        .unwrap()
+                        .is_some(),
+                    "a key lock was held while the pacer was asked"
+                );
+            }
+            true
+        };
+        let mut after = |_: u64| {};
+        let mut pacing = InventoryPacing {
+            before: &mut before,
+            after: &mut after,
+        };
+        let report =
+            reconcile_inventory(fixture.primary.path(), &world, &limits, &mut pacing).unwrap();
+        assert_eq!(report.layout_removed, 3, "{report:?}");
+        assert_eq!(asked.get(), 3, "one go-ahead per key");
+    }
+
+    // ---- Resuming, and a complete breakdown. ----
+
+    #[test]
+    fn a_capped_pass_resumes_at_its_key_and_wraps() {
+        let fixture = Fixture::new();
+        let keys: Vec<Keyed> = (0..6)
+            .map(|index| {
+                let keyed = fixture.checkout(&format!("checkout-{index}"));
+                keyed.remove_checkout();
+                keyed
+            })
+            .collect();
+        let mut world = MockWorld::new();
+        for keyed in &keys {
+            world
+                .paths
+                .insert(keyed.locations.checkout_key.clone(), keyed.checkout.clone());
+        }
+        // A layout is three files (marker directory, lock, init lock): a cap
+        // of 4 holds one.
+        let first = fixture.run_from(&world, true, 4, None);
+        assert!(first.capped, "{first:?}");
+        assert_eq!(first.layout_removed, 1, "{first:?}");
+        let resume = first
+            .next_start
+            .clone()
+            .expect("a capped pass records where it stopped");
+        let mut order: Vec<&str> = keys
+            .iter()
+            .map(|keyed| keyed.locations.checkout_key.as_str())
+            .collect();
+        order.sort_unstable();
+        let removed_first = keys.iter().find(|keyed| keyed.layout_gone()).unwrap();
+        assert_eq!(removed_first.locations.checkout_key, order[0]);
+        assert_eq!(
+            resume, order[1],
+            "the next pass starts at the key that did not fit"
+        );
+        // Starting mid-list starts at the key given, and still reaches the
+        // keys before it.
+        let last_key = order[order.len() - 1].to_owned();
+        let from_last = fixture.run_from(&world, true, 3, Some(last_key.clone()));
+        assert_eq!(from_last.layout_removed, 1, "{from_last:?}");
+        let last = keys
+            .iter()
+            .find(|keyed| keyed.locations.checkout_key == last_key)
+            .unwrap();
+        assert!(last.layout_gone(), "the pass began at the key it was given");
+        let report = fixture.run_from(&world, true, usize::MAX, Some(last_key));
+        assert!(!report.capped, "{report:?}");
+        assert!(keys.iter().all(Keyed::layout_gone));
+    }
+
+    #[test]
+    fn the_breakdown_counts_every_marker_whatever_the_verdict_cap() {
+        let fixture = Fixture::new();
+        let mut total = 0_u64;
+        let mut all = Vec::new();
+        for index in 0..3 {
+            let keyed = fixture.checkout(&format!("checkout-{index}"));
+            for marker in 0..200 {
+                keyed.write(
+                    &keyed.marker(&format!("m{marker}"), ArtifactUsePhase::PreDispatch),
+                    Duration::ZERO,
+                );
+                total += 1;
+            }
+            keyed.remove_checkout();
+            all.push(keyed);
+        }
+        let report = fixture.run(&MockWorld::new(), false, 0);
+        assert_eq!(report.markers.len(), MAX_REPORTED_VERDICTS);
+        assert!(report.markers_truncated);
+        assert_eq!(
+            report
+                .breakdown
+                .iter()
+                .map(|entry| entry.count)
+                .sum::<u64>(),
+            total
+        );
+        assert_eq!(report.breakdown.len(), 1, "{:?}", report.breakdown);
+        assert_eq!(report.breakdown[0].reason, "checkout_gone");
+    }
+
+    // ---- Admission against a layout removal. ----
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn a_layout_removed_between_initialization_and_the_lock_open_is_initialized_again() {
+        let fixture = Fixture::new();
+        let keyed = fixture.checkout("checkout");
+        let layout = [
+            keyed.locations.lock_path.clone(),
+            keyed.locations.layout_lock_path.clone(),
+        ];
+        let marker_dir = keyed.locations.marker_dir.clone();
+        let fired = std::rc::Rc::new(Cell::new(false));
+        let seen = fired.clone();
+        AFTER_LAYOUT_INITIALIZED.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                if seen.replace(true) {
+                    return;
+                }
+                // What a reconciler's removal does, in the window.
+                fs::remove_dir(&marker_dir).unwrap();
+                for path in &layout {
+                    fs::remove_file(path).unwrap();
+                }
+            }));
+        });
+        let admission =
+            begin_artifact_use(fixture.primary.path(), &keyed.checkout, 7, "removed-window");
+        AFTER_LAYOUT_INITIALIZED.with(|hook| *hook.borrow_mut() = None);
+        let ArtifactUseAdmission::Admitted(producer) = admission.unwrap() else {
+            panic!("protocol unavailable");
+        };
+        assert!(fired.get());
+        assert!(keyed.whole_layout_present());
+        assert_eq!(
+            fs::read_dir(&keyed.locations.marker_dir).unwrap().count(),
+            1
+        );
+        drop(producer);
+        // And the layout is not a lock with no marker directory.
+        assert!(begin_artifact_use(fixture.primary.path(), &keyed.checkout, 7, "again").is_ok());
+    }
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn a_reclaimer_that_loses_its_layout_in_the_window_reports_contention() {
+        let fixture = Fixture::new();
+        let keyed = fixture.checkout("checkout");
+        let layout = [
+            keyed.locations.lock_path.clone(),
+            keyed.locations.layout_lock_path.clone(),
+        ];
+        let marker_dir = keyed.locations.marker_dir.clone();
+        AFTER_LAYOUT_INITIALIZED.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                fs::remove_dir(&marker_dir).unwrap();
+                for path in &layout {
+                    fs::remove_file(path).unwrap();
+                }
+            }));
+        });
+        let outcome = try_artifact_use_reclaimer(fixture.primary.path(), &keyed.checkout);
+        AFTER_LAYOUT_INITIALIZED.with(|hook| *hook.borrow_mut() = None);
+        assert!(matches!(
+            outcome.unwrap(),
+            ArtifactUseReclaimTry::Blocked(ArtifactUseReclaimBlock::Contended)
+        ));
+        assert!(
+            !keyed.locations.lock_path.exists(),
+            "an open that must not create left no lock behind"
+        );
+    }
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn an_initializer_polling_while_the_init_lock_is_removed_still_admits() {
+        let fixture = Fixture::new();
+        let keyed = fixture.checkout("checkout");
+        let init = crate::file_lock::ExclusiveFileLock::try_acquire(
+            open_existing_lock_readwrite(&keyed.locations.layout_lock_path).unwrap(),
+        )
+        .unwrap()
+        .expect("the layout is idle");
+        let primary = fixture.primary.path().to_path_buf();
+        let checkout = keyed.checkout.clone();
+        let waiter = std::thread::spawn(move || {
+            begin_artifact_use(&primary, &checkout, 7, "waiting-initializer")
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        // The reconciler's removal: init lock unlinked while held, then dropped.
+        fs::remove_file(&keyed.locations.layout_lock_path).unwrap();
+        drop(init);
+        let ArtifactUseAdmission::Admitted(producer) = waiter.join().unwrap().unwrap() else {
             panic!("protocol unavailable");
         };
         assert!(keyed.whole_layout_present());

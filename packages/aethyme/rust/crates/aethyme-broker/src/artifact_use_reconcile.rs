@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use crate::SessionCleanupState;
 use crate::SessionStatus;
 use crate::file_lock::artifact_use::inventory::{
-    CheckoutUse, InventoryLimits, InventoryPacing, InventoryReport, InventoryWorld,
+    CheckoutUse, InventoryLimits, InventoryPacing, InventoryReport, InventoryWorld, RecordedVolume,
     checkout_path_variants, key_for_checkout_path, reconcile_inventory,
     remove_layout_of_gone_checkout,
 };
@@ -26,6 +26,8 @@ use crate::store::SessionCheckoutRow;
 
 /// Broker meta key: when the last complete pass finished (epoch ms).
 pub(crate) const LAST_PASS_KEY: &str = "artifact_use.reconcile.last_pass_ms";
+/// Broker meta key: the key the next pass starts at (empty: the front).
+pub(crate) const CURSOR_KEY: &str = "artifact_use.reconcile.cursor";
 /// A complete pass is not repeated sooner than this.
 pub(crate) const PASS_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// Files one unattended run removes at most; the next run continues.
@@ -56,6 +58,7 @@ struct BrokerInventoryWorld {
 
 impl BrokerInventoryWorld {
     fn new(rows: Vec<SessionCheckoutRow>, now_ms: i64, quiet: Duration) -> Self {
+        let _span = crate::phase_telemetry::span("artifact_use_reconcile_world");
         let mut by_key: HashMap<String, Vec<(usize, PathBuf)>> = HashMap::new();
         for (index, row) in rows.iter().enumerate() {
             for variant in checkout_path_variants(Path::new(&row.worktree_path)) {
@@ -100,11 +103,33 @@ impl BrokerInventoryWorld {
 }
 
 impl InventoryWorld for BrokerInventoryWorld {
-    fn checkout_use(&self, checkout: &Path) -> CheckoutUse {
-        let snapshot = self.snapshot.get_or_init(|| {
+    fn prepare_process_use(&self) {
+        self.snapshot.get_or_init(|| {
             let _span = crate::phase_telemetry::span("artifact_use_reconcile_process_snapshot");
             crate::session_holder::retirement_run_process_use_snapshot(PROCESS_SNAPSHOT_BUDGET)
         });
+    }
+
+    fn recorded_volumes(&self, key: &str) -> Vec<RecordedVolume> {
+        self.by_key
+            .get(key)
+            .into_iter()
+            .flatten()
+            .filter_map(|(index, _)| {
+                let row = &self.rows[*index];
+                row.recorded_device.map(|device| RecordedVolume {
+                    device,
+                    uuid: row.recorded_volume_uuid,
+                })
+            })
+            .collect()
+    }
+
+    fn checkout_use(&self, checkout: &Path) -> CheckoutUse {
+        // Never takes the snapshot: it is slow and a key's locks are held.
+        let Some(snapshot) = self.snapshot.get() else {
+            return CheckoutUse::Unknown;
+        };
         match snapshot {
             crate::reclaim::OpenFileSnapshot::Complete(_) => {
                 if crate::reclaim::open_file_snapshot_blocker_for_worktree(snapshot, checkout)
@@ -177,6 +202,7 @@ impl crate::Broker {
         apply: bool,
     ) -> std::io::Result<InventoryReport> {
         let limits = InventoryLimits {
+            start_at: None,
             quiet: quiet_window(),
             removal_cap: usize::MAX,
             deadline: None,
@@ -205,7 +231,16 @@ impl crate::Broker {
             crate::phase_telemetry::add("artifact_use_reconcile_skipped_not_due", Duration::ZERO);
             return None;
         }
+        // The host deleter slot never outlives the pass, whatever exit it takes.
+        let _slot_release = crate::gc::unattended_pacing::HostDeleterSlotRelease;
+        let cursor = self
+            .store_ref()
+            .meta_get(CURSOR_KEY)
+            .ok()
+            .flatten()
+            .filter(|key| !key.is_empty());
         let limits = InventoryLimits {
+            start_at: cursor,
             quiet: quiet_window(),
             removal_cap: REMOVAL_CAP,
             deadline: Some(Instant::now() + PASS_BUDGET),
@@ -218,7 +253,7 @@ impl crate::Broker {
         let report = match self.artifact_use_reconcile_inventory(&limits, &mut pacing) {
             Ok(report) => report,
             Err(error) => {
-                crate::phase_telemetry::add("artifact_use_reconcile_failed", Duration::ZERO);
+                crate::phase_telemetry::add("artifact_use_reconcile_pass_failed", Duration::ZERO);
                 crate::warn_unrecorded("reconcile artifact-use leftovers", Err::<(), _>(error));
                 return None;
             }
@@ -228,6 +263,14 @@ impl crate::Broker {
             object.remove("markers");
         }
         crate::phase_telemetry::attach("artifact_use_reconcile", summary);
+        // A pass that stopped early resumes at the key it stopped on; one
+        // that listed everything starts over from the front.
+        crate::warn_unrecorded(
+            "record the artifact-use reconcile cursor",
+            self.store_ref()
+                .meta_set(CURSOR_KEY, report.next_start.as_deref().unwrap_or(""))
+                .map_err(|error| error.to_string()),
+        );
         if !report.capped {
             crate::warn_unrecorded(
                 "record the artifact-use reconcile pass",

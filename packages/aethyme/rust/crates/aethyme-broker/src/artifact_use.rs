@@ -47,6 +47,9 @@ const MAX_MARKERS_PER_CHECKOUT: usize = 256;
 const MAX_MARKER_BYTES: u64 = 16 * 1024;
 const ARTIFACT_LAYOUT_LOCK_WAIT: Duration = Duration::from_secs(1);
 const ARTIFACT_LAYOUT_LOCK_POLL: Duration = Duration::from_millis(10);
+/// How many times admission re-initializes a layout that a reconciler removed
+/// while it was opening it, before it asks the caller to retry.
+const LAYOUT_REINITIALIZE_ATTEMPTS: u32 = 4;
 static NEXT_MARKER_NONCE: AtomicU64 = AtomicU64::new(1);
 
 /// Immutable owned-process identity captured at the dispatch boundary. The
@@ -334,11 +337,28 @@ impl ArtifactUseLocations {
     /// missing marker directory is retained as unknown evidence.
     fn initialize_layout(&self, wait: Duration) -> io::Result<bool> {
         let deadline = Instant::now() + wait;
+        let mut removed_retries = 0_u32;
         let layout_lock = loop {
             let file = super::open_lock_file_nofollow(&self.layout_lock_path)?;
-            super::verify_named_lock_file(&self.layout_lock_path, &file)?;
+            if let Err(error) = super::verify_named_lock_file(&self.layout_lock_path, &file) {
+                if layout_removed_underfoot(&error, &mut removed_retries) {
+                    continue;
+                }
+                return Err(error);
+            }
             match super::ExclusiveFileLock::try_acquire(file)? {
-                Some(lock) => break lock,
+                Some(lock) => {
+                    // A reconciler unlinks the init lock last, while it holds
+                    // it. A waiter that wakes on that removed inode retries
+                    // against the path rather than being refused.
+                    match super::verify_named_lock_file(&self.layout_lock_path, &lock.file) {
+                        Ok(()) => break lock,
+                        Err(error) if layout_removed_underfoot(&error, &mut removed_retries) => {
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
                 None if Instant::now() >= deadline => return Ok(false),
                 None => thread::sleep(
                     ARTIFACT_LAYOUT_LOCK_POLL
@@ -346,8 +366,6 @@ impl ArtifactUseLocations {
                 ),
             }
         };
-        super::verify_named_lock_file(&self.layout_lock_path, &layout_lock.file)?;
-
         self.require_unchanged()?;
         let lock_preexisted = path_exists(&self.lock_path)?;
         self.ensure_marker_dir_for_producer(lock_preexisted)?;
@@ -357,6 +375,86 @@ impl ArtifactUseLocations {
         self.require_unchanged()?;
         drop(layout_lock);
         Ok(true)
+    }
+
+    /// Initialize the layout, then take the checkout lock shared without
+    /// waiting. The lock file is opened without creating it: a layout removal
+    /// between initialization and this open makes the open fail `NotFound`,
+    /// and the layout is initialized again, so a producer never creates a lock
+    /// with no marker directory beside it. A lock removed after it was opened
+    /// fails the named-file check the same way and is retried.
+    fn acquire_shared_checkout_lock(
+        &self,
+        layout_wait: Duration,
+    ) -> io::Result<super::SharedFileLock> {
+        for _ in 0..LAYOUT_REINITIALIZE_ATTEMPTS {
+            if !self.initialize_layout(layout_wait)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "artifact-use layout is being initialized; retry producer admission",
+                ));
+            }
+            run_after_layout_initialized_hook();
+            let file = match super::open_existing_lock_file_nofollow(&self.lock_path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let lock = super::SharedFileLock::try_acquire(file)?.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "checkout artifact use is reserved; retry producer admission",
+                )
+            })?;
+            match super::verify_named_lock_file(&self.lock_path, &lock.file) {
+                Ok(()) => return Ok(lock),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "artifact-use layout was removed while admission opened it; retry producer admission",
+        ))
+    }
+
+    /// Initialize the layout, then try the checkout lock exclusively without
+    /// waiting. `None` means the layout is busy, the lock is held, or the
+    /// layout was removed while this opened it: the caller reports contention
+    /// and tries again later. Opens the lock without creating it, for the
+    /// reason given on [`Self::acquire_shared_checkout_lock`].
+    fn try_exclusive_checkout_lock(&self) -> io::Result<Option<super::ExclusiveFileLock>> {
+        if !self.initialize_layout(Duration::ZERO)? {
+            return Ok(None);
+        }
+        run_after_layout_initialized_hook();
+        let file = match super::open_existing_lock_file_nofollow(&self.lock_path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let Some(lock) = super::ExclusiveFileLock::try_acquire(file)? else {
+            return Ok(None);
+        };
+        match super::verify_named_lock_file(&self.lock_path, &lock.file) {
+            Ok(()) => Ok(Some(lock)),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Persist the complete runtime-directory path and its entries before a
@@ -436,6 +534,43 @@ impl ArtifactUseLocations {
             _ => (LEGACY_MARKER_SCHEMA_VERSION, None, None),
         }
     }
+}
+
+// Test seam: runs once at the point a producer or reclaimer has finished
+// initializing the layout and not yet opened the checkout lock, so a test can
+// remove the layout in exactly that window.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_LAYOUT_INITIALIZED: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_after_layout_initialized_hook() {
+    AFTER_LAYOUT_INITIALIZED.with(|hook| {
+        if let Some(run) = hook.borrow_mut().as_mut() {
+            run();
+        }
+    });
+}
+
+#[cfg(not(test))]
+fn run_after_layout_initialized_hook() {}
+
+/// Whether a verification failure means the layout file was removed (or
+/// replaced) after it was opened, which a reconciler does under both locks.
+/// Bounded so a symlink or hard link planted at the path still ends in the
+/// original refusal.
+fn layout_removed_underfoot(error: &io::Error, retries: &mut u32) -> bool {
+    if !matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
+    ) || *retries >= LAYOUT_REINITIALIZE_ATTEMPTS * 2
+    {
+        return false;
+    }
+    *retries += 1;
+    true
 }
 
 #[cfg(target_os = "macos")]
@@ -833,21 +968,8 @@ fn begin_artifact_use_with_layout_wait(
         return Ok(ArtifactUseAdmission::ProtocolUnavailable);
     }
     let locations = ArtifactUseLocations::resolve(primary_root, checkout_root)?;
-    if !locations.initialize_layout(layout_wait)? {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "artifact-use layout is being initialized; retry producer admission",
-        ));
-    }
-    let file = super::open_lock_file_nofollow(&locations.lock_path)?;
-    let lock = super::SharedFileLock::try_acquire(file)?.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "checkout artifact use is reserved; retry producer admission",
-        )
-    })?;
+    let lock = locations.acquire_shared_checkout_lock(layout_wait)?;
     locations.require_unchanged()?;
-    super::verify_named_lock_file(&locations.lock_path, &lock.file)?;
 
     let nonce = next_nonce();
     let marker_path = locations.marker_dir.join(format!("{nonce}.json"));
@@ -928,21 +1050,8 @@ pub(crate) fn begin_artifact_use_scope(
         return Ok(ArtifactUseScopeAdmission::ProtocolUnavailable);
     }
     let locations = ArtifactUseLocations::resolve(primary_root, checkout_root)?;
-    if !locations.initialize_layout(ARTIFACT_LAYOUT_LOCK_WAIT)? {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "artifact-use layout is being initialized; retry producer admission",
-        ));
-    }
-    let file = super::open_lock_file_nofollow(&locations.lock_path)?;
-    let lock = super::SharedFileLock::try_acquire(file)?.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "checkout artifact use is reserved; retry producer admission",
-        )
-    })?;
+    let lock = locations.acquire_shared_checkout_lock(ARTIFACT_LAYOUT_LOCK_WAIT)?;
     locations.require_unchanged()?;
-    super::verify_named_lock_file(&locations.lock_path, &lock.file)?;
     Ok(ArtifactUseScopeAdmission::Admitted(ArtifactUseScope {
         _lock: lock,
     }))
@@ -1002,15 +1111,7 @@ fn reclaim_past_exited_producers(
         ));
     }
     let locations = ArtifactUseLocations::resolve(primary_root, checkout_root)?;
-    if !locations.initialize_layout(Duration::ZERO)? {
-        return Ok((
-            ArtifactUseReclaimTry::Blocked(ArtifactUseReclaimBlock::Contended),
-            0,
-            0,
-        ));
-    }
-    let file = super::open_lock_file_nofollow(&locations.lock_path)?;
-    let Some(lock) = super::ExclusiveFileLock::try_acquire(file)? else {
+    let Some(lock) = locations.try_exclusive_checkout_lock()? else {
         return Ok((
             ArtifactUseReclaimTry::Blocked(ArtifactUseReclaimBlock::Contended),
             0,
@@ -1018,7 +1119,6 @@ fn reclaim_past_exited_producers(
         ));
     };
     locations.require_unchanged()?;
-    super::verify_named_lock_file(&locations.lock_path, &lock.file)?;
     let (markers, legacy_device_renumbered) = read_marker_inventory(&locations)?;
     locations.require_unchanged()?;
     let mut passed_exited = 0_usize;
@@ -2194,19 +2294,12 @@ pub(crate) fn try_artifact_use_reclaimer(
         ));
     }
     let locations = ArtifactUseLocations::resolve(primary_root, checkout_root)?;
-    if !locations.initialize_layout(Duration::ZERO)? {
-        return Ok(ArtifactUseReclaimTry::Blocked(
-            ArtifactUseReclaimBlock::Contended,
-        ));
-    }
-    let file = super::open_lock_file_nofollow(&locations.lock_path)?;
-    let Some(lock) = super::ExclusiveFileLock::try_acquire(file)? else {
+    let Some(lock) = locations.try_exclusive_checkout_lock()? else {
         return Ok(ArtifactUseReclaimTry::Blocked(
             ArtifactUseReclaimBlock::Contended,
         ));
     };
     locations.require_unchanged()?;
-    super::verify_named_lock_file(&locations.lock_path, &lock.file)?;
     let (markers, legacy_device_renumbered) = read_marker_inventory(&locations)?;
     locations.require_unchanged()?;
     for _ in 0..legacy_device_renumbered {

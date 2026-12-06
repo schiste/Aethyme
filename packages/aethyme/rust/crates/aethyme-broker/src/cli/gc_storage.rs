@@ -2278,6 +2278,12 @@ fn run_gc_artifact_use_reconcile_all(parsed: Parsed) -> Result<(), UsageError> {
         report.kept_producer_alive
     );
     out!("  markers or keys kept, unproven: {}", report.kept_unproven);
+    if report.kept_volume_absent > 0 {
+        out!(
+            "  keys kept, checkout path missing and its volume not proven present: {}",
+            report.kept_volume_absent
+        );
+    }
     out!(
         "  layouts {verb} (lock files and marker directory): {}",
         report.layout_removed
@@ -2289,18 +2295,16 @@ fn run_gc_artifact_use_reconcile_all(parsed: Parsed) -> Result<(), UsageError> {
     if report.capped {
         out!("  stopped at its cap, deadline or pacer; run again to continue");
     }
-    for verdict in &report.markers {
+    // Every marker, counted by what was decided about it.
+    for entry in &report.breakdown {
         out!(
-            "  marker {}.. {} on a {:?} checkout: {:?} ({})",
-            verdict.key,
-            verdict.phase,
-            verdict.checkout,
-            verdict.action,
-            verdict.reason
+            "  {:>6} {} marker(s) on a {:?} checkout: {:?} ({})",
+            entry.count,
+            entry.phase,
+            entry.checkout,
+            entry.action,
+            entry.reason
         );
-    }
-    if report.markers_truncated {
-        out!("  (marker list truncated; use --json for the counts)");
     }
     if !report.applied {
         out!("  apply with: aethyme broker gc artifact-use reconcile-all --apply");
