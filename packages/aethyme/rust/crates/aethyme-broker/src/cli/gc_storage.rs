@@ -2288,6 +2288,12 @@ fn run_gc_artifact_use_reconcile_all(parsed: Parsed) -> Result<(), UsageError> {
         "  layouts {verb} (lock files and marker directory): {}",
         report.layout_removed
     );
+    if report.kept_repair_unproven > 0 {
+        out!(
+            "  keys kept, lock file without a marker directory and the checkout not proven idle: {}",
+            report.kept_repair_unproven
+        );
+    }
     if report.layout_repaired > 0 {
         out!(
             "  layouts {} (marker directory recreated): {}",
