@@ -1706,3 +1706,47 @@ Other participants can wait for that result. If a slot opens with only one
 eligible submit, that submit starts immediately. An incompatible, stale,
 or failed group falls back to ordinary verification. Use ordinary
 `broker submit` for repositories that land each pull request separately.
+
+## Colocated JJ workspaces and local integration trains
+
+`[vcs].backend` selects `auto` (default), `jj`, or `git`. Auto uses JJ when
+the repository is already colocated or `jj` is installed; `git` keeps the
+existing pure-Git worktree path. JJ-backed `broker start` creates a named JJ
+workspace alongside the Git worktree (child workspace colocation requires JJ
+0.46 or newer). `broker sync [--session <id>]` fetches
+the configured default branch through the broker's coordinated Git lane,
+and imports the updated refs into JJ. Sync rebases private changes when the
+rewrite stays within the session's workspace. It merges published or shared
+history into a clean working copy to preserve commit IDs. Commit or set aside
+pending edits before retrying a refused merge. A conflicted session gets
+`.aethyme/broker-action-required.md` with the change ID, conflicting paths,
+and resolution command. Resolve the conflicts and run sync again.
+`broker sync --all` checks every live session and returns a refusal status if
+any session fails.
+
+`aethyme broker train` (also `aethyme broker push --train`) takes up to `[train].max_size` (default 8) live sessions
+whose latest queue entries are `Verified` and whose heads still match those
+receipts. It builds their exact verified commits on one default-branch base in
+a temporary JJ workspace, detects conflicts, runs candidate gates, and
+bisects/ejects an offending session when needed. A successful train creates a
+JJ bookmark at `agent/<train-id>`, publishes that ref through the coordinated
+Git lane, and opens one draft PR through the coordinated GitHub lane. The
+commit trailers and bottom-of-body audit comment preserve
+the train, session, base and gate lineage for any host CI or release workflow.
+Train assembly is serialized, and sessions with a successful PR publication
+are excluded from later trains.
+No deployment topology or provider behavior is configured by Aethyme; the
+host repository's pipeline decides what to do with that audit payload.
+
+The immutable SQLite `broker_events` ledger is mirrored to
+`.aethyme/telemetry/events.jsonl`; `aethyme broker metrics` summarizes the
+configured window, gate and rebase latency percentiles, compression, conflict
+hotspots, bisections and active-session starvation. See
+`docs/architecture/cross-process-consumers.md` for the event fields and JSON
+contract.
+
+The train and telemetry interfaces are additive contracts: session columns and
+`broker_events` arrive through additive SQLite migrations, and the PR lineage
+comment is versioned as `aethyme-audit:v1`. Repositories that require the
+legacy Git-only workspace path can set `[vcs].backend = "git"`; no host
+promotion or deployment behavior is inferred from the audit payload.

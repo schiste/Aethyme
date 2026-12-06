@@ -3093,6 +3093,29 @@ pub(crate) fn status_service_advice(
     advice
 }
 
+/// Whether this repository's scheduled GC service is installed (its plan and
+/// unit are recorded) and finished a sweep pass within `window_ms`, from its
+/// files only (no launchctl).
+#[cfg(target_os = "macos")]
+pub(crate) fn sweeping_within(home: &Path, uuid: &str, uid: u32, window_ms: u64) -> bool {
+    let Ok(record) = read_record(home, uuid, uid) else {
+        return false;
+    };
+    if record.plan_bytes.is_none() || !record.unit_present {
+        return false;
+    }
+    let (_, last_pass) = tick_timestamps(&record.directory, uid);
+    match (last_pass, now_unix_ms().ok()) {
+        (Some(pass), Some(now)) => now.saturating_sub(pass) <= window_ms,
+        _ => false,
+    }
+}
+
+/// How recent a finished sweep pass must be for the service to count as
+/// running: two of its intervals.
+#[cfg(target_os = "macos")]
+pub(crate) const SWEEP_RECENT_WINDOW_MS: u64 = 2 * SERVICE_INTERVAL_SECONDS * 1000;
+
 /// A `broker status` advice row about this repository's scheduled GC
 /// service: each is a way for the service to be silently gone.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3287,16 +3310,15 @@ fn refusing_or_stale_advice(
 }
 
 /// What `broker status` should say when the service runs but its passes
-/// have reclaimed nothing for [`UNRECLAIMED_PASSES_ADVICE_THRESHOLD`] passes
-/// while the last one saw reclaimable work: the cause it recorded and the
-/// command that acts on it. Files only (no launchctl).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+/// have reclaimed nothing, read from the plan's files (tests only: the
+/// status path loads the plan itself).
+#[cfg(test)]
 pub(crate) fn reclaim_advice(home: &Path, uuid: &str) -> Option<RepairAdvice> {
     let (plan, _) = load(home, uuid).ok()?;
     reclaim_advice_for_plan(&plan)
 }
 
-/// [`reclaim_advice`] for a plan already loaded.
+/// What `broker status` should say for a plan already loaded.
 fn reclaim_advice_for_plan(plan: &Plan) -> Option<RepairAdvice> {
     let receipt = read_last_pass(plan).ok().flatten()?;
     reclaim_advice_for(&receipt)

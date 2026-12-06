@@ -2,6 +2,39 @@
 
 use super::*;
 
+/// `broker train` assembles the next locally verified JJ batch and opens one
+/// draft PR with the versioned audit contract.
+pub(super) fn run_train(parsed: Parsed) -> Result<(), UsageError> {
+    if !parsed.positional.is_empty() || parsed.session.is_some() {
+        return Err(UsageError::Message(
+            "train accepts no positional selectors or --session; candidates come from the Verified queue".into(),
+        ));
+    }
+    let mut broker = open_broker(false)?;
+    let report = broker.create_integration_train()?;
+    if parsed.json {
+        out!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        out!(
+            "Train {}: {} session(s)",
+            report.train_id,
+            report.session_ids.len()
+        );
+        out!("  branch: {}", report.branch);
+        out!("  base: {}", report.base_target_sha);
+        for gate in &report.gate_outcomes {
+            out!(
+                "  gate {}: {} ({} ms)",
+                gate.gate,
+                gate.status.as_str(),
+                gate.duration_ms.unwrap_or_default()
+            );
+        }
+        out!("  pull request: {}", report.pr_url);
+    }
+    Ok(())
+}
+
 pub(super) fn queue_status_is_current(status: crate::MergeStatus) -> bool {
     matches!(
         status,
@@ -864,9 +897,67 @@ fn with_prepare_next(mut report: serde_json::Value, next: Option<&str>) -> serde
 }
 
 pub(super) fn run_sync(parsed: Parsed) -> Result<(), UsageError> {
-    let session = parsed
-        .session
-        .ok_or(UsageError::Message("sync requires --session <id>".into()))?;
+    if parsed.all {
+        if parsed.session.is_some() {
+            return Err(UsageError::Message(
+                "sync --all cannot be combined with --session".into(),
+            ));
+        }
+        let mut broker = open_broker(parsed.read_only_snapshot)?;
+        let sessions = broker
+            .store()
+            .live_sessions()?
+            .into_iter()
+            .map(|session| session.id)
+            .collect::<Vec<_>>();
+        let mut reports = Vec::new();
+        let mut failures = Vec::new();
+        for session_id in sessions {
+            match broker.sync_session_with(session_id, parsed.unstack) {
+                Ok(report) => reports.push(report),
+                Err(error) => failures.push(serde_json::json!({
+                    "session_id": session_id,
+                    "error": error.to_string(),
+                })),
+            }
+        }
+        if parsed.json {
+            out!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "sessions_scanned": reports.len() + failures.len(),
+                    "reports": reports,
+                    "failures": failures,
+                }))?
+            );
+        } else {
+            for report in &reports {
+                out!(
+                    "session {}: {:?} ({})",
+                    report.session_id,
+                    report.outcome,
+                    report.branch
+                );
+                for path in &report.conflicts {
+                    out!("  conflict: {path}");
+                }
+            }
+            for failure in &failures {
+                out!(
+                    "session {}: sync failed: {}",
+                    failure["session_id"].as_i64().unwrap_or_default(),
+                    failure["error"].as_str().unwrap_or("unknown error")
+                );
+            }
+        }
+        if !failures.is_empty() {
+            return Err(UsageError::SilentExit(crate::exit_status::REFUSED));
+        }
+        return Ok(());
+    }
+    let session = parsed.session.ok_or(UsageError::Message(
+        "sync requires --session <id> or --all".into(),
+    ))?;
     let mut broker = open_broker(parsed.read_only_snapshot)?;
     let report = broker.sync_session_with(session, parsed.unstack)?;
     let conflict = report.outcome == crate::SyncOutcome::Conflict;

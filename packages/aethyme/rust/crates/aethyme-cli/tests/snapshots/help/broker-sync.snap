@@ -1,6 +1,6 @@
 exit: 0
 --- stdout
-  aethyme broker sync --session <id> [--unstack] [--json]
+  aethyme broker sync [--session <id> | --all] [--unstack] [--json]
       Bring this session up to the freshly fetched default branch when it
       is safe: the tree must be clean and nothing in progress. An unpushed
       branch is rebased; a published one has the default branch merged in,

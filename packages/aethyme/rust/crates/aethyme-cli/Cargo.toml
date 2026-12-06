@@ -35,6 +35,7 @@ criterion = { workspace = true }
 aethyme-testkit = { path = "../aethyme-testkit" }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

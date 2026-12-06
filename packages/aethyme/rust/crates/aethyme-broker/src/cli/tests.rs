@@ -2117,8 +2117,19 @@ fn every_usage_example_passes_flag_validation() {
     let invocations = documented_invocations(super::USAGE);
     assert!(invocations.len() > 100, "found {}", invocations.len());
     for (path, flags) in invocations {
+        // Push spellings are public, including flags consumed by the router
+        // before the internal command's flag rules run.
+        let refusal = if path[0] == "push" {
+            let args = path.iter().chain(&flags).cloned().collect::<Vec<_>>();
+            let resolution = super::resolve(&args);
+            resolution
+                .refusal
+                .or_else(|| super::flag_refusal(&resolution.args[0], &[], &resolution.args[1..]))
+        } else {
+            super::flag_refusal(&path[0], &path[1..], &flags)
+        };
         assert_eq!(
-            super::flag_refusal(&path[0], &path[1..], &flags),
+            refusal,
             None,
             "USAGE documents `broker {}` with {flags:?}",
             path.join(" ")

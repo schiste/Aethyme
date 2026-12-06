@@ -2149,6 +2149,9 @@ impl Broker {
         if outcome == AbandonedSessionCloseOutcome::Closed {
             process_table.clear_keep_reason();
             crate::phase_telemetry::add("session_closed_no_work", std::time::Duration::ZERO);
+            // The checkout of a session that did nothing holds nothing: it
+            // goes now, not at the next lane pass.
+            self.retire_no_work_inline_after_close(session_id, deadline);
         } else {
             let reason = process_table
                 .keep_reason()
@@ -2352,6 +2355,11 @@ impl Broker {
         // can hide commits on the session branch.
         // A parked session has no checkout: the branch ref, which its
         // parked record says is where its checkout was, is all there is.
+        // A parked session that held unsaved work is not a clean checkout
+        // (and has no checkout to read): it is never "no work".
+        if self.parked_holds_unsaved_work(session) {
+            return Some(AbandonmentKeepReason::NoWorkWorktreeDirty);
+        }
         let parked = self.parked_head(session).is_some();
         let Ok(checkout) =
             crate::git::GitRepo::discover(if parked { self.main_root() } else { worktree })
@@ -2825,6 +2833,12 @@ impl Broker {
         if out_of_budget() {
             return Err(exhausted());
         }
+        // A park that held unsaved work (edits, untracked files, commits off
+        // the branch) lives in its snapshot: landing the branch says nothing
+        // about it, so it is never closed as clean.
+        if self.parked_holds_unsaved_work(session) {
+            return Err(LandedSessionDecline::WorktreeUnclean);
+        }
         let worktree = std::path::Path::new(&session.worktree_path);
         // A parked session has no checkout: its recorded head, which the
         // kept branch still holds, stands in for the checkout's HEAD.
@@ -2996,8 +3010,9 @@ impl Broker {
             return Err(exhausted());
         }
         let clean = if parked_head.is_some() {
-            // Nothing uncommitted can exist: the park proved it and kept
-            // nothing but regenerable output.
+            // Nothing uncommitted can exist: the park's snapshot held
+            // nothing beyond its HEAD (a park that held more was declined
+            // above and has no `parked_head`).
             Ok(None)
         } else if clean_rechecked_under_claims && !policy.ignored_directory_sweep {
             crate::phase_telemetry::add(
@@ -3126,6 +3141,9 @@ impl Broker {
         let _git_deadline = session_deadline.map(crate::git::limit_git_until);
         if let Err(reason) = self.landed_session_preconditions(session) {
             return Some(reason);
+        }
+        if self.parked_holds_unsaved_work(session) {
+            return Some(LandedSessionDecline::WorktreeUnclean);
         }
         let worktree = std::path::Path::new(&session.worktree_path);
         let parked_head = self.parked_head(session);
@@ -4951,10 +4969,14 @@ impl Broker {
             }
             let worktree = std::path::Path::new(&current.worktree_path);
             // A parked session has no checkout and so no artifact-use
-            // lock or producers there: its branch ref is the safety.
+            // lock or producers there: its branch ref (and, when it held
+            // unsaved work, its snapshot) is the safety. Whether that work
+            // lets it close at all is the work class's call, not this one's.
             let parked_absent = std::fs::symlink_metadata(worktree)
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-                && self.parked_head(&current).is_some();
+                && self
+                    .parked_checkout(current.id)
+                    .is_some_and(|parked| parked.path == current.worktree_path);
             if !parked_absent {
                 match std::fs::symlink_metadata(worktree) {
                     Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}

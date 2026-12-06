@@ -1612,8 +1612,24 @@ fn ensure_real_directory(path: &Path) -> io::Result<()> {
     }
 }
 fn open_lock_file_nofollow(path: &Path) -> io::Result<File> {
+    open_lock_file_nofollow_with(path, true)
+}
+
+/// Open a lock file that must already exist: a missing path is `NotFound`,
+/// never a fresh file. A caller whose layout may have been removed since it
+/// initialized it re-initializes on `NotFound` rather than creating a lock
+/// with no marker directory beside it.
+fn open_existing_lock_file_nofollow(path: &Path) -> io::Result<File> {
+    open_lock_file_nofollow_with(path, false)
+}
+
+fn open_lock_file_nofollow_with(path: &Path, create: bool) -> io::Result<File> {
     let mut options = OpenOptions::new();
-    options.create(true).read(true).write(true).truncate(false);
+    options
+        .create(create)
+        .read(true)
+        .write(true)
+        .truncate(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;

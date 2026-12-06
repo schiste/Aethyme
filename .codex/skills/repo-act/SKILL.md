@@ -69,6 +69,12 @@ description: Use after repo-onboarding or Explore when moving from orientation i
 
 ## Validation Checklist
 
+- If pinned broker preparation refuses a shared preparation-cache root with
+  unknown entries, leave the shared cache intact. Create a private directory
+  under this session's `scratch_dir` and set `AETHYME_PREPARATION_CACHE_ROOT`
+  to that directory for the explicit prepare retry. Check that the retry
+  reports `state: current` before using its dependencies.
+
 - Run the workspace `cargo fmt --all --check` before submission. If formatting
   one Rust file directly, use its crate edition; workspace crates may differ.
 
@@ -205,6 +211,11 @@ description: Use after repo-onboarding or Explore when moving from orientation i
   broker help can contain legacy spellings that are rewritten at the public
   boundary. Audit the whole changed batch after a spelling failure; fixing
   the first reported caller does not establish that other scan groups pass.
+- When adding a public broker verb, update its resolver and dispatch, canonical
+  CLI reference, help snapshots, and deprecated-spelling caller coverage
+  together. That scanner also checks documentation, so a valid new verb can be
+  rejected as legacy when its current-spelling allow-list is stale; cover the
+  new spelling and its existing alias in the focused test.
 - Validate a command's complete action, arity, and required confirmation before
   opening broker state or scanning host or worktree inventories. Add a CLI
   regression that checks the structured refusal and confirms no repository or
@@ -281,6 +292,10 @@ description: Use after repo-onboarding or Explore when moving from orientation i
   number of records with phase timings separately from all invocations.
   Command and phase measurements describe recorded workloads, not a controlled
   before/after benchmark; use isolated Playground samples for that comparison.
+- For per-phase telemetry assertions, read the names from both
+  `phase_timings_ms` and `phase_counts`. When a phase has a timing and no
+  explicit count, infer one occurrence. When neither map has the phase,
+  infer zero. A count-only phase can be a counter or a sub-millisecond span.
 - For startup profiling, use Git Trace2 event logs to count actual Git
   subprocess starts and group repeated argv. Also sample the parent process:
   repeated child calls can coexist with costly parent-side parsing or database

@@ -467,6 +467,9 @@ jobs:
           name: rust-tests-archive
           path: ${{ runner.temp }}/rust-tests-archive
 
+      - name: Install Jujutsu for colocated broker tests
+        uses: ./.github/actions/setup-test-jujutsu
+
       - name: Run workspace tests
         env:
           SELECTION: ${{ needs.tested-tree.outputs.selection }}

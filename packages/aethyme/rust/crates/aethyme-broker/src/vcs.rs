@@ -1,0 +1,410 @@
+//! Repository VCS capability selection and bounded Jujutsu commands.
+
+use std::fs::{self, OpenOptions};
+use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VcsBackend {
+    GitOnly,
+    JjColocated,
+}
+
+impl VcsBackend {
+    /// Resolve `[vcs].backend` (`auto` by default) for one repository.
+    pub fn detect(repository_root: &Path) -> Result<Self, String> {
+        let configured =
+            crate::config_source::read_config_toml(&repository_root.join(".aethyme"), "config")
+                .map_err(|error| error.to_string())?
+                .map(|(_, text)| {
+                    text.parse::<toml::Value>()
+                        .map_err(|error| error.to_string())
+                })
+                .transpose()?
+                .and_then(|value| {
+                    value
+                        .get("vcs")?
+                        .get("backend")?
+                        .as_str()
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| "auto".into());
+
+        match configured.as_str() {
+            "git" => Ok(Self::GitOnly),
+            "jj" => Ok(Self::JjColocated),
+            "auto" if repository_root.join(".jj").exists() || jj_is_available() => {
+                Ok(Self::JjColocated)
+            }
+            "auto" => Ok(Self::GitOnly),
+            other => Err(format!(
+                "[vcs].backend must be `auto`, `jj` or `git`, found {other:?}"
+            )),
+        }
+    }
+
+    /// Initialize JJ in colocated mode once, serialized across concurrent starts.
+    pub fn ensure_colocated(self, repository_root: &Path) -> Result<(), String> {
+        if self == Self::GitOnly {
+            return Ok(());
+        }
+        let lock_dir = repository_root.join(".aethyme/run");
+        fs::create_dir_all(&lock_dir).map_err(|error| error.to_string())?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(lock_dir.join("jj-init.lock"))
+            .map_err(|error| error.to_string())?;
+        {
+            let _span = crate::phase_telemetry::span("jj_init_lock_wait");
+            lock.lock().map_err(|error| error.to_string())?;
+        }
+        if repository_root.join(".jj").exists() {
+            let status = jj_colocation_status(repository_root)?;
+            if colocation_status_is_enabled(&status) {
+                return Ok(());
+            }
+            if !status.to_ascii_lowercase().contains("not colocated") {
+                return Err(format!(
+                    "could not determine JJ colocation status: {status}"
+                ));
+            }
+            run_jj_in_canonical_checkout(repository_root, &["git", "colocation", "enable"])?;
+            let status = jj_colocation_status(repository_root)?;
+            return colocation_status_is_enabled(&status)
+                .then_some(())
+                .ok_or_else(|| format!("JJ colocation enable did not take effect: {status}"));
+        }
+        run_jj_in_canonical_checkout(repository_root, &["git", "init", "--colocate"])?;
+        if !repository_root.join(".jj").exists() {
+            return Err("`jj git init --colocate` succeeded without creating .jj".into());
+        }
+        let status = jj_colocation_status(repository_root)?;
+        colocation_status_is_enabled(&status)
+            .then_some(())
+            .ok_or_else(|| format!("JJ initialization did not produce colocation: {status}"))
+    }
+
+    /// Materialize a workspace after the caller has verified colocation.
+    pub(crate) fn add_workspace(
+        self,
+        repository_root: &Path,
+        name: &str,
+        destination: &Path,
+        revision: &str,
+    ) -> Result<(), String> {
+        if self == Self::GitOnly {
+            return Err("JJ workspace requested while the Git-only backend is active".into());
+        }
+        let _lock = jj_workspace_lock(repository_root)?;
+        let destination = destination
+            .to_str()
+            .ok_or_else(|| "JJ workspace destination is not valid UTF-8".to_string())?;
+        let _span = crate::phase_telemetry::span("jj_workspace_materialize");
+        run_jj_in_canonical_checkout(
+            repository_root,
+            &[
+                "workspace",
+                "add",
+                "--name",
+                name,
+                "--colocate",
+                destination,
+                "--revision",
+                revision,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn forget_workspace(self, repository_root: &Path, name: &str) -> Result<(), String> {
+        if self == Self::GitOnly {
+            return Ok(());
+        }
+        let _lock = jj_workspace_lock(repository_root)?;
+        run_jj_in_canonical_checkout(repository_root, &["workspace", "forget", name]).map(|_| ())
+    }
+
+    /// Forget a broker-created colocated workspace before its Git checkout is
+    /// removed. Broker workspaces use the session branch suffix as their JJ
+    /// name, so cleanup never guesses from an arbitrary adopted checkout path.
+    pub(crate) fn forget_session_workspace(
+        self,
+        repository_root: &Path,
+        branch: &str,
+        worktree: &Path,
+    ) -> Result<(), String> {
+        if self == Self::GitOnly || !worktree.join(".jj").exists() {
+            return Ok(());
+        }
+        self.forget_session_workspace_by_branch(repository_root, branch)
+    }
+
+    pub(crate) fn forget_session_workspace_by_branch(
+        self,
+        repository_root: &Path,
+        branch: &str,
+    ) -> Result<(), String> {
+        if self == Self::GitOnly {
+            return Ok(());
+        }
+        let name = branch
+            .strip_prefix("agent/")
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| format!("spawned JJ workspace has no agent/<slug> branch: {branch}"))?;
+        self.forget_workspace(repository_root, name)
+    }
+}
+
+fn jj_colocation_status(repository_root: &Path) -> Result<String, String> {
+    // This probe reads only the repository layout. Snapshotting the canonical
+    // checkout here needlessly scans it on every broker start.
+    run_jj_in_canonical_checkout(
+        repository_root,
+        &["--ignore-working-copy", "git", "colocation", "status"],
+    )
+}
+
+fn colocation_status_is_enabled(status: &str) -> bool {
+    status
+        .to_ascii_lowercase()
+        .contains("currently colocated with git")
+}
+
+fn jj_workspace_lock(repository_root: &Path) -> Result<std::fs::File, String> {
+    let lock_dir = repository_root.join(".aethyme/run");
+    fs::create_dir_all(&lock_dir).map_err(|error| error.to_string())?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(lock_dir.join("jj-workspace.lock"))
+        .map_err(|error| error.to_string())?;
+    {
+        let _span = crate::phase_telemetry::span("jj_workspace_lock_wait");
+        lock.lock().map_err(|error| error.to_string())?;
+    }
+    Ok(lock)
+}
+
+/// Administrative commands in the canonical checkout must not turn its
+/// untracked files into JJ working-copy changes or Git intent-to-add entries.
+/// Keep normal snapshot behavior when a command runs inside an agent workspace.
+pub(crate) fn run_jj_in_canonical_checkout(
+    repository_root: &Path,
+    args: &[&str],
+) -> Result<String, String> {
+    let mut command_args = vec!["--config", "snapshot.auto-track=none()"];
+    command_args.extend_from_slice(args);
+    run_jj(repository_root, &command_args)
+}
+
+pub(crate) fn run_jj(repository_root: &Path, args: &[&str]) -> Result<String, String> {
+    let _span = crate::phase_telemetry::span("jj_command");
+    let mut command = Command::new("jj");
+    command.args(args).current_dir(repository_root);
+    let output = crate::bounded_output::output_within(&mut command, Duration::from_secs(10 * 60))
+        .map_err(|error| format!("could not run jj {}: {error}", args.join(" ")))?
+        .ok_or_else(|| {
+            format!(
+                "jj {} exceeded its ten minute command limit",
+                args.join(" ")
+            )
+        })?;
+    if !output.status.success() {
+        return Err(format!(
+            "jj {} failed ({}): {}",
+            args.join(" "),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .trim_end()
+        .to_string())
+}
+
+pub(crate) fn parse_conflicted_file_paths_json(output: &str) -> Result<Vec<String>, String> {
+    let mut files = serde_json::from_str::<Vec<String>>(output)
+        .map_err(|error| format!("JJ returned invalid conflicted file JSON: {error}"))?;
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+fn jj_is_available() -> bool {
+    let _span = crate::phase_telemetry::span("jj_capability_check");
+    let mut command = Command::new("jj");
+    command.arg("--version").stdout(std::process::Stdio::null());
+    crate::bounded_output::output_within(&mut command, Duration::from_secs(2))
+        .ok()
+        .flatten()
+        .is_some_and(|output| output.status.success())
+}
+
+/// Recognize a linked workspace's generated metadata without treating an
+/// independent JJ repository or unknown ignored files as disposable.
+pub(crate) fn is_shared_workspace_metadata(repository_root: &Path, worktree: &Path) -> bool {
+    fn exact_entries(dir: &Path, names: &[&str]) -> Option<()> {
+        if !fs::symlink_metadata(dir).ok()?.is_dir() {
+            return None;
+        }
+        let mut count = 0;
+        for entry in fs::read_dir(dir).ok()? {
+            let name = entry.ok()?.file_name();
+            if !names.iter().any(|expected| name == *expected) {
+                return None;
+            }
+            count += 1;
+        }
+        (count == names.len()).then_some(())
+    }
+
+    fn bounded_text(path: &Path) -> Option<String> {
+        use std::io::Read;
+
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        if !fs::symlink_metadata(path).ok()?.is_file() {
+            return None;
+        }
+        let file = options.open(path).ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut content = String::new();
+        file.take(4097).read_to_string(&mut content).ok()?;
+        (content.len() <= 4096).then_some(content)
+    }
+
+    fn validate(repository_root: &Path, worktree: &Path) -> Option<()> {
+        let metadata = worktree.join(".jj");
+        let working_copy = metadata.join("working_copy");
+        exact_entries(&metadata, &[".gitignore", "repo", "working_copy"])?;
+        exact_entries(&working_copy, &["checkout", "tree_state", "type"])?;
+        if bounded_text(&metadata.join(".gitignore"))? != "/*\n"
+            || bounded_text(&working_copy.join("type"))? != "local"
+            || !fs::symlink_metadata(working_copy.join("checkout"))
+                .ok()?
+                .is_file()
+            || !fs::symlink_metadata(working_copy.join("tree_state"))
+                .ok()?
+                .is_file()
+        {
+            return None;
+        }
+        let pointer = bounded_text(&metadata.join("repo"))?;
+        let source = metadata.join(pointer.trim_end()).canonicalize().ok()?;
+        let expected = repository_root.join(".jj/repo");
+        if !fs::symlink_metadata(&expected).ok()?.is_dir() {
+            return None;
+        }
+        (source == expected.canonicalize().ok()?).then_some(())
+    }
+
+    validate(repository_root, worktree).is_some()
+}
+
+pub(crate) fn workspace_name(worktree: &Path) -> Option<String> {
+    worktree
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backend_config_accepts_explicit_git_and_jj_and_defaults_to_auto() {
+        let repository = tempfile::tempdir().unwrap();
+        fs::create_dir_all(repository.path().join(".aethyme")).unwrap();
+        fs::create_dir(repository.path().join(".jj")).unwrap();
+        assert_eq!(
+            VcsBackend::detect(repository.path()).unwrap(),
+            VcsBackend::JjColocated
+        );
+
+        fs::write(
+            repository.path().join(".aethyme/config.toml"),
+            "[vcs]\nbackend = 'git'\n",
+        )
+        .unwrap();
+        assert_eq!(
+            VcsBackend::detect(repository.path()).unwrap(),
+            VcsBackend::GitOnly
+        );
+
+        fs::write(
+            repository.path().join(".aethyme/config.toml"),
+            "[vcs]\nbackend = 'jj'\n",
+        )
+        .unwrap();
+        assert_eq!(
+            VcsBackend::detect(repository.path()).unwrap(),
+            VcsBackend::JjColocated
+        );
+    }
+
+    #[test]
+    fn shared_workspace_metadata_requires_exact_layout_and_store() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("repo");
+        let checkout = fixture.path().join("checkout");
+        let metadata = checkout.join(".jj");
+        let working_copy = metadata.join("working_copy");
+        fs::create_dir_all(root.join(".jj/repo")).unwrap();
+        fs::create_dir_all(&working_copy).unwrap();
+        fs::write(metadata.join(".gitignore"), "/*\n").unwrap();
+        fs::write(metadata.join("repo"), "../../repo/.jj/repo/").unwrap();
+        fs::write(working_copy.join("type"), "local").unwrap();
+        fs::write(working_copy.join("checkout"), []).unwrap();
+        fs::write(working_copy.join("tree_state"), []).unwrap();
+        assert!(is_shared_workspace_metadata(&root, &checkout));
+
+        fs::write(working_copy.join("notes"), "preserve me").unwrap();
+        assert!(!is_shared_workspace_metadata(&root, &checkout));
+        fs::remove_file(working_copy.join("notes")).unwrap();
+
+        let other_store = fixture.path().join("other-store");
+        fs::create_dir(&other_store).unwrap();
+        fs::write(metadata.join("repo"), "../../other-store").unwrap();
+        assert!(!is_shared_workspace_metadata(&root, &checkout));
+
+        fs::remove_file(metadata.join("repo")).unwrap();
+        fs::create_dir(metadata.join("repo")).unwrap();
+        assert!(!is_shared_workspace_metadata(&root, &checkout));
+    }
+
+    #[test]
+    fn structured_conflict_path_output_preserves_spaces_and_deduplicates() {
+        assert_eq!(
+            parse_conflicted_file_paths_json(
+                r#"["src/lib.rs", "docs/user guide.md", "src/lib.rs"]"#
+            )
+            .unwrap(),
+            ["docs/user guide.md", "src/lib.rs"]
+        );
+        assert!(parse_conflicted_file_paths_json("not json").is_err());
+    }
+
+    #[test]
+    fn colocation_status_parser_rejects_non_colocated_and_unknown_output() {
+        assert!(colocation_status_is_enabled(
+            "Workspace is currently colocated with Git."
+        ));
+        assert!(!colocation_status_is_enabled(
+            "Workspace is currently not colocated with Git."
+        ));
+        assert!(!colocation_status_is_enabled("unexpected JJ output"));
+    }
+}

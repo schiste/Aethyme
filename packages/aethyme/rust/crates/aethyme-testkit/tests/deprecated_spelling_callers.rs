@@ -1,4 +1,4 @@
-//! Keeps every caller on the six-verb broker surface.
+//! Keeps every caller on the current broker surface.
 //!
 //! v0.8.4 moved the broker to six public verbs plus `advanced`, and
 //! `aethyme-broker/src/cli/surface.rs` keeps the older spellings working
@@ -75,7 +75,6 @@ const OLD_BROKER_VERBS: &[&str] = &[
     "quality-report",
     "external-events",
     "events",
-    "metrics",
     "worktree-root",
     "worktrees",
     "scaffold",
@@ -482,6 +481,9 @@ fn the_matcher_ignores_current_spellings_and_machine_entry_points() {
         "aethyme broker finish cleanup 7",
         "aethyme broker gc storage plan",
         "aethyme broker unblock --json",
+        "aethyme broker metrics --window 24h",
+        "aethyme broker train --json",
+        "aethyme broker advanced metrics --json",
         "aethyme broker quick-test",
         "aethyme broker check-contract",
         "\"$AETHYME\" broker hooks pre-commit || true",

@@ -21,6 +21,10 @@ const HEAD: &str = "cccccccccccccccccccccccccccccccccccccccc";
 /// answers the labels this fake has created; other reads answer empty; every
 /// write is logged with its exact argv and succeeds.
 const FAKE_GH: &str = r#"#!/bin/sh
+if [ "$1" = "api" ] && [ "$2" = "graphql" ] && [ "${4#query=query AethymeReviewSnapshot}" != "$4" ]; then
+  printf '{"data":{"repository":{"pullRequest":{"headRefOid":"%s","baseRefName":"main","baseRef":{"name":"main","target":{"oid":"%s"}},"isDraft":%s,"state":"OPEN","isCrossRepository":%s,"reviews":{"totalCount":0}}}}}\n' "${AETHYME_SNAPSHOT_PR_HEAD-$AETHYME_FAKE_PR_HEAD}" "${AETHYME_LIVE_PR_BASE-$AETHYME_FAKE_PR_BASE}" "false" "false"
+  exit 0
+fi
 if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
   if [ -n "$AETHYME_READ_BARRIER" ] && [ "$7" = "labels,comments" ]; then
     touch "$AETHYME_READ_BARRIER/view-started"
@@ -112,6 +116,10 @@ fn git(repo: &Path, args: &[&str]) -> String {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_policy("[review.projection]\nenabled = true\n")
+    }
+
+    fn with_policy(policy: &str) -> Self {
         use std::os::unix::fs::PermissionsExt as _;
 
         let repo = tempfile::tempdir().unwrap();
@@ -124,11 +132,7 @@ impl Fixture {
         let path = repo.path();
         git(path, &["init", "-q", "-b", "main"]);
         std::fs::create_dir_all(path.join(".aethyme")).unwrap();
-        std::fs::write(
-            path.join(".aethyme/config.toml"),
-            "[review.projection]\nenabled = true\n",
-        )
-        .unwrap();
+        std::fs::write(path.join(".aethyme/config.toml"), policy).unwrap();
         std::fs::write(path.join(".gitignore"), "/.aethyme/broker.db*\n").unwrap();
         std::fs::write(path.join("README.md"), "initial\n").unwrap();
         git(path, &["add", "-A"]);
@@ -404,4 +408,77 @@ fn every_projection_write_runs_through_the_ref_guard_without_acknowledgement() {
         !writes.iter().any(|w| w.starts_with("pr comment")),
         "a second comment was created: {writes:?}"
     );
+}
+
+#[test]
+fn provider_review_records_live_target_or_leaves_base_unproven() {
+    const POLICY: &str = r#"
+[review.trigger]
+enabled = true
+[review.trigger.default_schedule]
+freshness = "head_and_base"
+[[review.trigger.rule]]
+name = "always-code-review"
+require = ["code"]
+[review.routing]
+enabled = true
+[review.routing.default_route]
+backend = "record"
+"#;
+    const LIVE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const OTHER_HEAD: &str = "dddddddddddddddddddddddddddddddddddddddd";
+    for (provider_base, snapshot_head, expected) in [
+        (LIVE, HEAD, Some(LIVE)),
+        ("", HEAD, None),
+        ("bad-oid", HEAD, None),
+        (LIVE, OTHER_HEAD, None),
+    ] {
+        let fixture = Fixture::with_policy(POLICY);
+        assert_ne!(fixture.base, LIVE);
+        let run = fixture.cli(
+            &[
+                "advanced",
+                "review",
+                "run",
+                "--session",
+                &fixture.session,
+                "--repo",
+                "acme/product",
+                "--pr",
+                "7",
+                "--from-provider",
+                "--base",
+                "main",
+                "--json",
+            ],
+            &[
+                ("AETHYME_LIVE_PR_BASE", provider_base),
+                ("AETHYME_SNAPSHOT_PR_HEAD", snapshot_head),
+            ],
+        );
+        assert!(
+            run.status.success(),
+            "{}\n{}",
+            stderr(&run),
+            String::from_utf8_lossy(&run.stdout)
+        );
+        let ledger = fixture.cli(
+            &[
+                "advanced",
+                "review",
+                "ledger",
+                "--repo",
+                "acme/product",
+                "--pr",
+                "7",
+                "--json",
+            ],
+            &[],
+        );
+        assert!(ledger.status.success(), "{}", stderr(&ledger));
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&ledger.stdout).unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["head_commit"], HEAD);
+        assert_eq!(rows[0]["base_commit"].as_str(), expected);
+    }
 }

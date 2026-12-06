@@ -2512,7 +2512,7 @@ fn run_git_bytes_with_index_for_tree_hash(
     }
 }
 
-fn untracked_hash_pathspecs(output: &[u8]) -> Result<Vec<u8>, GitError> {
+pub(crate) fn untracked_hash_pathspecs(output: &[u8]) -> Result<Vec<u8>, GitError> {
     const ARGS: &str = "ls-files --others --exclude-standard -z";
     let malformed = || GitError::UntrustedOutput {
         detail: format!("git {ARGS} emitted malformed NUL-separated paths"),
@@ -2651,6 +2651,141 @@ fn run_git_command_output(
         });
     }
     Ok(output)
+}
+
+/// One Git child for the checkout snapshot (`crate::broker::snapshot`), run
+/// through the same deadline-aware process runners as every other Git call.
+pub(crate) struct SnapshotGitCall<'a> {
+    pub(crate) cwd: &'a Path,
+    /// Extra environment, such as `GIT_DIR` and `GIT_WORK_TREE` for an orphan.
+    pub(crate) env: &'a [(&'a str, &'a std::ffi::OsStr)],
+    /// A private index (`GIT_INDEX_FILE`).
+    pub(crate) index: Option<&'a Path>,
+    /// Bounded bytes for the child's stdin.
+    pub(crate) stdin: Option<&'a [u8]>,
+    /// Run in an owned process group, so completion proves clean-filter
+    /// descendants are quiescent (the private-index hash discipline).
+    pub(crate) owned_group: bool,
+}
+
+/// Run `args` as described by `call` and return the finished child. A
+/// non-zero exit is the caller's to judge (`rev-parse --verify` answers by
+/// it); spawn failures and deadline expiry are errors.
+pub(crate) fn run_snapshot_git(
+    call: &SnapshotGitCall<'_>,
+    args: &[&str],
+) -> Result<std::process::Output, GitError> {
+    // Unattended, in an agent's checkout: no fsmonitor or hook the repository
+    // configures runs, and no stat shortcut is trusted.
+    let hooks_off = format!("core.hooksPath={NO_HOOKS_PATH}");
+    let mut isolated: Vec<&str> = vec![
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        &hooks_off,
+        "-c",
+        "core.untrackedCache=false",
+        "-c",
+        "core.ignoreStat=false",
+        "-c",
+        "core.trustctime=true",
+        "-c",
+        "core.checkStat=default",
+    ];
+    isolated.extend_from_slice(args);
+    let args = isolated.as_slice();
+    let mut command = git_command();
+    command
+        .args(args)
+        .current_dir(call.cwd)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    // Routing and configuration injected through the environment are not
+    // inherited; the call names what it needs below.
+    for name in [
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+    ] {
+        command.env_remove(name);
+    }
+    for (name, _) in std::env::vars_os() {
+        let name = name.to_string_lossy();
+        if name.starts_with("GIT_CONFIG_KEY_") || name.starts_with("GIT_CONFIG_VALUE_") {
+            command.env_remove(name.as_ref());
+        }
+    }
+    for (key, value) in call.env {
+        command.env(key, value);
+    }
+    if let Some(index) = call.index {
+        command.env("GIT_INDEX_FILE", index);
+    }
+    if let Some(input) = call.stdin {
+        let args_display = args.join(" ");
+        if input.len() > MAX_GIT_BATCH_INPUT_BYTES {
+            return Err(GitError::Git {
+                args: args_display,
+                stderr: format!("Git stdin exceeded {MAX_GIT_BATCH_INPUT_BYTES} bytes"),
+            });
+        }
+        let started = Instant::now();
+        let deadline = effective_git_deadline(&args_display, git_timeout(), started)?;
+        let mut input_file = tempfile::tempfile().map_err(|source| GitError::Spawn {
+            args: format!("stage stdin for git {args_display}"),
+            source,
+        })?;
+        input_file
+            .write_all(input)
+            .and_then(|()| input_file.seek(SeekFrom::Start(0)).map(|_| ()))
+            .map_err(|source| GitError::Spawn {
+                args: format!("stage stdin for git {args_display}"),
+                source,
+            })?;
+        let budget = remaining_git_budget(&args_display, deadline)?;
+        let output = crate::bounded_output::output_with_input_limited(
+            &mut command,
+            input_file,
+            budget,
+            MAX_GIT_BATCH_OUTPUT_BYTES,
+        )
+        .map_err(|source| GitError::Spawn {
+            args: args_display.clone(),
+            source,
+        })?;
+        return match output {
+            crate::bounded_output::LimitedOutput::Completed(output) => Ok(output),
+            crate::bounded_output::LimitedOutput::Deadline => {
+                note_git_timeout();
+                Err(GitError::timed_out_running(
+                    args_display,
+                    Some(call.cwd),
+                    started,
+                    deadline_is_outer(deadline),
+                    budget,
+                ))
+            }
+            crate::bounded_output::LimitedOutput::OutputLimit => Err(GitError::Git {
+                args: args_display,
+                stderr: format!(
+                    "Git output exceeded {MAX_GIT_BATCH_OUTPUT_BYTES} bytes per stream"
+                ),
+            }),
+        };
+    }
+    #[cfg(unix)]
+    if call.owned_group {
+        let mut quiescent = true;
+        return run_git_process_output_in_owned_group(command, args, git_timeout(), &mut quiescent);
+    }
+    run_git_process_output(command, args, git_timeout())
 }
 
 #[derive(Debug, Clone)]
@@ -3693,12 +3828,17 @@ pub(crate) enum SeedFallback {
     TimestampNotKept,
     /// An entry is assume-unchanged or skip-worktree.
     EntryFlags,
-    /// The index names another tree than HEAD (staged changes).
+    /// The index still names another tree than HEAD after staged entries
+    /// were put back (unmerged entries, or too many differences).
     IndexNotHead,
     /// An attribute or setting converts content between files and Git.
     ContentConversion,
     /// A Git command failed or printed something unexpected.
     GitFailed,
+    /// The checkout's file system is not known to keep a real inode change
+    /// time and inode number (exFAT, FAT, SMB, NFS and the like synthesize
+    /// or do not maintain them), so stat data cannot vouch for content.
+    FsUntrusted,
 }
 
 impl SeedFallback {
@@ -3712,6 +3852,7 @@ impl SeedFallback {
             Self::IndexNotHead => "tree_hash_seed_fallback_index_not_head",
             Self::ContentConversion => "tree_hash_seed_fallback_content_conversion",
             Self::GitFailed => "tree_hash_seed_fallback_git_failed",
+            Self::FsUntrusted => "tree_hash_seed_fs_untrusted",
         }
     }
 }
@@ -3720,7 +3861,10 @@ impl SeedFallback {
 /// modification time, so Git's racy-clean rule judges the copy's entries
 /// against the moment the original was written. A copy taken while the
 /// index was being rewritten is refused.
-fn copy_index_with_its_timestamp(index: &Path, destination: &Path) -> Result<(), SeedFallback> {
+pub(crate) fn copy_index_with_its_timestamp(
+    index: &Path,
+    destination: &Path,
+) -> Result<(), SeedFallback> {
     let before = std::fs::metadata(index).map_err(|_| SeedFallback::Unreadable)?;
     let modified = before.modified().map_err(|_| SeedFallback::Unreadable)?;
     let bytes = std::fs::read(index).map_err(|_| SeedFallback::Unreadable)?;
@@ -3748,6 +3892,145 @@ fn copy_index_with_its_timestamp(index: &Path, destination: &Path) -> Result<(),
     Ok(())
 }
 
+/// Whether the file system holding `path` keeps a real inode change time and
+/// inode number, which the seeded hash relies on to notice a same-size edit
+/// whose modification time was put back. Only file systems known to do so
+/// say yes: APFS and HFS+ on macOS; ext2/3/4, xfs, btrfs, zfs and tmpfs on
+/// Linux. exFAT, FAT, SMB, NFS, FUSE and anything unknown, and any error,
+/// say no. One `statfs` call, cheap enough not to cache.
+pub(crate) fn filesystem_keeps_ctime_and_inode(path: &Path) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let mut stat = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+        // SAFETY: `c_path` is NUL terminated and `stat` is writable storage of
+        // the type statfs fills; it is read only after a successful call.
+        if unsafe { libc::statfs(c_path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+            return false;
+        }
+        // SAFETY: the successful call initialized the structure.
+        let stat = unsafe { stat.assume_init() };
+        #[cfg(target_os = "macos")]
+        {
+            let name: Vec<u8> = stat
+                .f_fstypename
+                .iter()
+                .take_while(|byte| **byte != 0)
+                .map(|byte| *byte as u8)
+                .collect();
+            matches!(name.as_slice(), b"apfs" | b"hfs")
+        }
+        #[cfg(target_os = "linux")]
+        {
+            const KNOWN: [i64; 5] = [
+                0xEF53,      // ext2, ext3, ext4
+                0x5846_5342, // xfs
+                0x9123_683E, // btrfs
+                0x2FC1_2FC1, // zfs
+                0x0102_1994, // tmpfs
+            ];
+            // `f_type` is i64 on glibc x86_64 but a narrower or unsigned type on
+            // other Linux targets, so the cast stays.
+            #[allow(clippy::unnecessary_cast)]
+            let kind = stat.f_type as i64;
+            KNOWN.contains(&kind)
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        std::mem::drop(path);
+        false
+    }
+}
+
+/// A Git command run against the seeded index.
+type SeededGit<'a> = dyn Fn(&[&str], &mut bool) -> Result<Vec<u8>, SeedFallback> + 'a;
+
+/// The most staged-vs-HEAD differences the seeded hash will repair; more
+/// than this is rare enough that the full hash is the simpler answer.
+const SEED_STAGED_REPAIR_LIMIT: usize = 2_000;
+
+/// Put every index entry that differs from HEAD back to HEAD's version in the
+/// seeded index. An index that has staged edits, additions or removals is
+/// then equal to `read-tree HEAD` apart from stat data, which is exactly what
+/// the full hash starts from. Unmerged entries, too many differences, or an
+/// unexpected listing decline (the caller's `write-tree` check still proves
+/// the outcome).
+fn repair_staged_entries(git: &SeededGit<'_>, quiescent: &mut bool) -> Result<(), SeedFallback> {
+    let listed = git(
+        &[
+            "diff-index",
+            "--cached",
+            "--raw",
+            "--no-renames",
+            "--no-abbrev",
+            "-z",
+            "HEAD",
+            "--",
+        ],
+        quiescent,
+    )?;
+    if listed.is_empty() {
+        return Ok(());
+    }
+    // `-z` output: ":<old mode> <new mode> <old sha> <new sha> <status>" NUL
+    // <path> NUL, repeated.
+    let mut restore: Vec<String> = Vec::new();
+    let mut remove: Vec<Vec<u8>> = Vec::new();
+    let mut fields = listed.split(|byte| *byte == 0).filter(|f| !f.is_empty());
+    while let Some(meta) = fields.next() {
+        let path = fields.next().ok_or(SeedFallback::GitFailed)?;
+        let meta = std::str::from_utf8(meta).map_err(|_| SeedFallback::GitFailed)?;
+        let mut parts = meta
+            .strip_prefix(':')
+            .ok_or(SeedFallback::GitFailed)?
+            .split(' ');
+        let (Some(old_mode), Some(_), Some(old_sha), Some(_), Some(status)) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            return Err(SeedFallback::GitFailed);
+        };
+        match status {
+            "A" => remove.push(path.to_vec()),
+            "M" | "T" | "D" => {
+                let path = std::str::from_utf8(path).map_err(|_| SeedFallback::GitFailed)?;
+                restore.push(format!("{old_mode},{old_sha},{path}"));
+            }
+            // Unmerged or anything unknown: the full hash.
+            _ => return Err(SeedFallback::IndexNotHead),
+        }
+        if restore.len() + remove.len() > SEED_STAGED_REPAIR_LIMIT {
+            return Err(SeedFallback::IndexNotHead);
+        }
+    }
+    // Removals first, so a file/directory swap does not collide.
+    for chunk in remove.chunks(200) {
+        let paths = chunk
+            .iter()
+            .map(|path| std::str::from_utf8(path).map_err(|_| SeedFallback::GitFailed))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut args: Vec<&str> = vec!["update-index", "--force-remove", "--"];
+        args.extend(paths);
+        git(&args, quiescent)?;
+    }
+    for chunk in restore.chunks(200) {
+        let mut args: Vec<&str> = vec!["update-index", "--add", "--replace"];
+        for entry in chunk {
+            args.push("--cacheinfo");
+            args.push(entry);
+        }
+        git(&args, quiescent)?;
+    }
+    Ok(())
+}
+
 /// Whether any tracked path has an attribute that makes Git convert content
 /// on its way in or out (`text`, `eol`, `crlf`, `filter`, `ident`,
 /// `working-tree-encoding`): set, or set to a value. Unspecified and unset
@@ -3759,34 +4042,52 @@ fn attributes_convert_content(
     paths: &[u8],
 ) -> Result<bool, SeedFallback> {
     let _span = crate::phase_telemetry::span("tree_hash_seed_attributes");
+    let args = [
+        "check-attr",
+        "--stdin",
+        "-z",
+        "text",
+        "eol",
+        "crlf",
+        "filter",
+        "ident",
+        "working-tree-encoding",
+    ];
     let mut command = git_command();
     command
-        .args([
-            "check-attr",
-            "--stdin",
-            "-z",
-            "text",
-            "eol",
-            "crlf",
-            "filter",
-            "ident",
-            "working-tree-encoding",
-        ])
+        .args(args)
         .current_dir(root)
         .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_INDEX_FILE", index_file)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-    let mut child = command.spawn().map_err(|_| SeedFallback::GitFailed)?;
-    let mut stdin = child.stdin.take().ok_or(SeedFallback::GitFailed)?;
-    let input = paths.to_vec();
-    let writer = std::thread::spawn(move || stdin.write_all(&input));
-    let output = child
-        .wait_with_output()
+        .env("GIT_INDEX_FILE", index_file);
+    // Bounded like every other Git call of the hash: the paths come from a
+    // file (the bounded runner feeds stdin from one), and a stalled child
+    // ends at the git deadline instead of holding a lifecycle claim. A
+    // timeout is `GitFailed`, which the caller answers with the full hash.
+    let mut input = tempfile::tempfile().map_err(|_| SeedFallback::GitFailed)?;
+    input
+        .write_all(paths)
+        .and_then(|()| input.seek(SeekFrom::Start(0)).map(|_| ()))
         .map_err(|_| SeedFallback::GitFailed)?;
-    let written = writer.join().map_err(|_| SeedFallback::GitFailed)?;
-    if written.is_err() || !output.status.success() {
+    let args_display = args.join(" ");
+    let started = Instant::now();
+    let deadline = effective_git_deadline(&args_display, git_timeout(), started)
+        .map_err(|_| SeedFallback::GitFailed)?;
+    let budget =
+        remaining_git_budget(&args_display, deadline).map_err(|_| SeedFallback::GitFailed)?;
+    let output = match crate::bounded_output::output_with_input_limited(
+        &mut command,
+        input,
+        budget,
+        MAX_WORKING_TREE_HASH_OUTPUT_BYTES,
+    ) {
+        Ok(crate::bounded_output::LimitedOutput::Completed(output)) => output,
+        Ok(_) => {
+            note_git_timeout();
+            return Err(SeedFallback::GitFailed);
+        }
+        Err(_) => return Err(SeedFallback::GitFailed),
+    };
+    if !output.status.success() {
         return Err(SeedFallback::GitFailed);
     }
     // `-z` output: <path> NUL <attribute> NUL <value> NUL, repeated.
@@ -4328,7 +4629,7 @@ impl GitRepo {
         if !git_dir.join("HEAD").is_file() {
             return None;
         }
-        let back = PathBuf::from(pointer(&git_dir.join("gitdir"))?);
+        let back = git_dir.join(pointer(&git_dir.join("gitdir"))?);
         if back.canonicalize().ok()? != git_file.canonicalize().ok()? {
             return None;
         }
@@ -8267,6 +8568,11 @@ impl GitRepo {
         Ok(GitRepo { root })
     }
 
+    /// Switch only this checkout's HEAD to a resolved commit.
+    pub(crate) fn switch_detached(&self, commit: &str) -> Result<(), GitError> {
+        run_git(&self.root, &["switch", "--quiet", "--detach", commit]).map(|_| ())
+    }
+
     /// Create a detached worktree at `dest` checked out at `commit`.
     pub fn worktree_add_detached(&self, dest: &Path, commit: &str) -> Result<GitRepo, GitError> {
         if let Some(parent) = dest.parent() {
@@ -8322,6 +8628,10 @@ impl GitRepo {
     /// checkout the broker itself just created from a commit and that only
     /// the broker has touched since (a submit verification slot).
     ///
+    /// Not only for broker-made slots: `snapshot::working_tree_hash_of` uses
+    /// it for any checkout (the snapshot reuse check, the recheck under the
+    /// lifecycle claim and the restore verification).
+    ///
     /// The full hash re-reads every tracked file because its private index
     /// starts from `read-tree HEAD`, with no stat data. This one starts the
     /// private index from a copy of the checkout's own index, with the copy's
@@ -8331,8 +8641,9 @@ impl GitRepo {
     /// `git status` would. Git compares mtime, ctime, size, inode and owner;
     /// stat checking, trusting ctime and the default stat check are forced,
     /// and fsmonitor and the untracked cache are disabled. It answers only when it can prove
-    /// the seeded index equals a fresh `read-tree HEAD` apart from stat data,
-    /// and that no attribute or setting converts content between the files
+    /// the seeded index equals a fresh `read-tree HEAD` apart from stat data
+    /// (staged differences are put back to HEAD's version first, so only
+    /// those entries are re-read), and that no attribute or setting converts content between the files
     /// and Git (where a fresh checkout can re-hash to a different tree than
     /// the commit's): every other case, and any error, takes the full hash.
     /// Each outcome is counted (`tree_hash_seeded`,
@@ -8363,6 +8674,9 @@ impl GitRepo {
     ) -> Result<String, SeedFallback> {
         if std::env::var_os(TREE_HASH_SEED_ENV).is_some_and(|value| value == "off") {
             return Err(SeedFallback::SwitchedOff);
+        }
+        if !filesystem_keeps_ctime_and_inode(&self.root) {
+            return Err(SeedFallback::FsUntrusted);
         }
         let _span = crate::phase_telemetry::span("tree_hash_seeded_total");
         let index_dir = self
@@ -8415,6 +8729,14 @@ impl GitRepo {
                 }
             };
             copy_index_with_its_timestamp(&index, tmp)?;
+        }
+        // Entries that differ from HEAD (staged edits, additions, removals)
+        // are put back to HEAD's version, so only they lose their stat data
+        // and every other entry keeps its; the `write-tree` check below then
+        // proves the seeded index names exactly HEAD's tree.
+        {
+            let _span = crate::phase_telemetry::span("tree_hash_seed_staged_repair");
+            repair_staged_entries(&git, writers_quiescent)?;
         }
         let checks = crate::phase_telemetry::span("tree_hash_seed_checks");
         // Entry flags: an assume-unchanged (lowercase tag) or skip-worktree
@@ -9495,6 +9817,34 @@ impl GitRepo {
         self.worktree_add_full(dest, branch, base)
     }
 
+    /// Attach the conventional broker branch to a JJ-created colocated Git
+    /// worktree. This remains a local write in the fresh, reserved checkout.
+    pub(crate) fn create_branch_at(&self, branch: &str, revision: &str) -> Result<(), GitError> {
+        run_git(&self.root, &["switch", "-c", branch, revision]).map(|_| ())
+    }
+
+    /// Reattach Git HEAD after JJ detaches it during a rebase. JJ may have
+    /// already exported the rewritten bookmark to the session branch. For
+    /// a ref still at the old head, compare-and-swap prevents overwriting a
+    /// concurrent branch edit. HEAD and the branch already resolve to the
+    /// same commit, so change only the symbolic ref. A checkout would refuse
+    /// JJ's unmerged index rather than preserving it for conflict resolution.
+    pub(crate) fn reattach_rebased_session_branch(
+        &self,
+        branch: &str,
+        old_head: &str,
+        new_head: &str,
+    ) -> Result<(), GitError> {
+        let branch_ref = format!("refs/heads/{branch}");
+        if let Err(error) = run_git(&self.root, &["update-ref", &branch_ref, new_head, old_head])
+            && self.resolve_ref(&branch_ref).as_deref() != Some(new_head)
+        {
+            return Err(error);
+        }
+        run_git(&self.root, &["symbolic-ref", "HEAD", &branch_ref])?;
+        Ok(())
+    }
+
     // Respect an operator's effective Git setting. Only supply a bounded
     // command-local default when configuration is absent and the host has
     // enough CPUs; never write repository or global configuration.
@@ -10215,6 +10565,10 @@ impl GitRepo {
     /// names, when that registration is this repository's and names the
     /// checkout back; `Err(())` when that cannot be established.
     pub(crate) fn registration_lock_reason(&self, worktree: &Path) -> Result<Option<String>, ()> {
+        Self::read_registration_lock(&self.registered_worktree_admin(worktree)?)
+    }
+
+    fn registered_worktree_admin(&self, worktree: &Path) -> Result<PathBuf, ()> {
         let worktree = worktree.canonicalize().map_err(|_| ())?;
         let pointer = worktree.join(".git");
         let text = fs::read_to_string(&pointer).map_err(|_| ())?;
@@ -10239,9 +10593,13 @@ impl GitRepo {
             return Err(());
         }
         let named = fs::read_to_string(admin.join("gitdir")).map_err(|_| ())?;
-        if Path::new(named.trim()).canonicalize().map_err(|_| ())? != pointer {
+        if admin.join(named.trim()).canonicalize().map_err(|_| ())? != pointer {
             return Err(());
         }
+        Ok(admin)
+    }
+
+    fn read_registration_lock(admin: &Path) -> Result<Option<String>, ()> {
         match fs::read_to_string(admin.join("locked")) {
             Ok(reason) => Ok(Some(reason.trim_end_matches(['\n', '\r']).to_string())),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -10265,7 +10623,7 @@ impl GitRepo {
             let Ok(named) = fs::read_to_string(admin.join("gitdir")) else {
                 continue;
             };
-            let named = PathBuf::from(named.trim());
+            let named = admin.join(named.trim());
             let same = named == wanted
                 || named
                     .canonicalize()
@@ -10325,6 +10683,37 @@ impl GitRepo {
         worktree: &Path,
         force: bool,
     ) -> Result<(), GitError> {
+        self.worktree_remove_registered_internal(worktree, force, None, true)
+    }
+
+    /// Remove a colocated JJ checkout whose workspace name is not its
+    /// directory basename (integration trains use a stable prefixed name).
+    pub(crate) fn worktree_remove_registered_with_jj_name(
+        &self,
+        worktree: &Path,
+        force: bool,
+        jj_workspace_name: Option<&str>,
+    ) -> Result<(), GitError> {
+        self.worktree_remove_registered_internal(worktree, force, jj_workspace_name, true)
+    }
+
+    /// Remove an adopted checkout without claiming ownership of its JJ
+    /// workspace metadata. Broker-created workspaces use the forget path.
+    pub(crate) fn worktree_remove_registered_without_jj_forget(
+        &self,
+        worktree: &Path,
+        force: bool,
+    ) -> Result<(), GitError> {
+        self.worktree_remove_registered_internal(worktree, force, None, false)
+    }
+
+    fn worktree_remove_registered_internal(
+        &self,
+        worktree: &Path,
+        force: bool,
+        jj_workspace_name: Option<&str>,
+        forget_jj_workspace: bool,
+    ) -> Result<(), GitError> {
         // Whatever judged this checkout removable ran on this process's Git;
         // a deletion never rests on a cached verdict about that Git.
         ensure_fresh_git_verdict()?;
@@ -10340,6 +10729,144 @@ impl GitRepo {
             });
         }
         drop(environments);
+        let vcs_backend =
+            crate::vcs::VcsBackend::detect(&self.root).map_err(|stderr| GitError::Git {
+                args: "resolve VCS backend before worktree removal".into(),
+                stderr,
+            })?;
+        if vcs_backend == crate::vcs::VcsBackend::JjColocated && worktree.join(".jj").exists() {
+            if !force {
+                let checkout = GitRepo::discover(worktree)?;
+                let git_head = checkout.head_commit()?;
+                let jj_diff = crate::vcs::run_jj(
+                    worktree,
+                    &[
+                        "diff",
+                        "--from",
+                        git_head.as_str(),
+                        "--to",
+                        "@",
+                        "--summary",
+                    ],
+                )
+                .map_err(|stderr| GitError::Git {
+                    args: "check JJ working-copy changes before removal".into(),
+                    stderr,
+                })?;
+                let dirty = checkout.dirty_paths()?;
+                if !jj_diff.trim().is_empty() || !dirty.is_empty() {
+                    return Err(GitError::Git {
+                        args: format!("worktree remove {}", worktree.display()),
+                        stderr: format!(
+                            "worktree has uncommitted Git or JJ changes; preserve or explicitly discard them before removal{}",
+                            if dirty.is_empty() {
+                                String::new()
+                            } else {
+                                format!(
+                                    " ({})",
+                                    dirty.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+                                )
+                            }
+                        ),
+                    });
+                }
+            }
+            let registration_error = |()| GitError::Git {
+                args: format!("inspect worktree lock {}", worktree.display()),
+                stderr: "could not verify the exact Git worktree registration and lock".into(),
+            };
+            let admin = self
+                .registered_worktree_admin(worktree)
+                .map_err(registration_error)?;
+            let lock_reason = Self::read_registration_lock(&admin).map_err(registration_error)?;
+            if let Some(reason) = lock_reason.as_deref()
+                && reason != BROKER_WORKTREE_LOCK_REASON
+            {
+                return Err(GitError::Git {
+                    args: format!("worktree remove {}", worktree.display()),
+                    stderr: format!("worktree is locked: {reason}"),
+                });
+            }
+            if lock_reason.as_deref() == Some(BROKER_WORKTREE_LOCK_REASON) {
+                run_git(
+                    &self.root,
+                    &["worktree", "unlock", worktree.to_str().unwrap_or_default()],
+                )?;
+            }
+            if forget_jj_workspace {
+                let remove_error = |stderr| GitError::Git {
+                    args: format!("remove forgotten JJ worktree {}", worktree.display()),
+                    stderr,
+                };
+                let pinned = crate::gc::PinnedTreeRemoval::open(worktree)
+                    .map_err(|error| remove_error(error.to_string()))?;
+                let worktree_pointer = worktree.join(".git");
+                let registered_pointer =
+                    fs::read(&worktree_pointer).map_err(|error| GitError::Git {
+                        args: format!("read worktree registration {}", worktree_pointer.display()),
+                        stderr: error.to_string(),
+                    })?;
+                let name = jj_workspace_name
+                    .map(str::to_owned)
+                    .or_else(|| crate::vcs::workspace_name(worktree))
+                    .ok_or_else(|| GitError::Git {
+                        args: format!("jj workspace forget {}", worktree.display()),
+                        stderr: "workspace path has no UTF-8 name".into(),
+                    })?;
+                crate::vcs::VcsBackend::JjColocated
+                    .forget_workspace(&self.root, &name)
+                    .map_err(|stderr| GitError::Git {
+                        args: format!("jj workspace forget {name}"),
+                        stderr,
+                    })?;
+                // Modern JJ also unregisters the Git worktree when it
+                // forgets a colocated workspace. It may delete the checkout's
+                // .git file too. Never remove a checkout re-registered since
+                // the forget, or a replacement for the directory we pinned.
+                if fs::symlink_metadata(&admin)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                {
+                    let pointer_preserved = match fs::symlink_metadata(&worktree_pointer) {
+                        Ok(metadata) if metadata.is_file() => fs::read(&worktree_pointer)
+                            .is_ok_and(|pointer| pointer == registered_pointer),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                        _ => false,
+                    };
+                    if !pointer_preserved {
+                        return Err(remove_error(
+                            "the checkout changed after JJ unregistered it; preserved it".into(),
+                        ));
+                    }
+                    let _span = crate::phase_telemetry::span("jj_workspace_remove");
+                    return match pinned.remove_with_observed_file_bytes(None, None) {
+                        Ok((crate::gc::TreeRemoval::Complete, _)) => Ok(()),
+                        Ok((crate::gc::TreeRemoval::Interrupted, _)) => {
+                            Err(remove_error("the checkout remains".into()))
+                        }
+                        Err(error) => Err(remove_error(error.source.to_string())),
+                    };
+                }
+            }
+            // Let Git remove this exact linked worktree so its admin
+            // registration cannot become stale. Broker-owned JJ workspaces
+            // were forgotten above; adopted ones keep their JJ metadata.
+            // The JJ and Git dirty checks above have already decided whether
+            // removal is allowed.
+            let path = worktree.to_str().unwrap_or_default();
+            let args: Vec<&str> = if force {
+                vec!["worktree", "remove", "--force", path]
+            } else {
+                vec!["worktree", "remove", path]
+            };
+            run_git(&self.root, &args)?;
+            if worktree.exists() {
+                return Err(GitError::Git {
+                    args: format!("remove JJ worktree {}", worktree.display()),
+                    stderr: "Git reported success but the worktree directory remains".into(),
+                });
+            }
+            return Ok(());
+        }
         // A locked worktree refuses removal. Release only the lock the broker
         // itself placed on a removable root; a lock someone else set is their
         // protection, and the removal must keep failing on it.
@@ -12574,6 +13101,26 @@ mod worktree_common_dir_tests {
         assert_eq!(GitRepo::worktree_common_dir(&linked).unwrap(), expected);
         assert_eq!(count("worktree_common_dir_registered"), 1);
         assert_eq!(count("worktree_common_dir_probe"), 0, "no Git was needed");
+
+        // Jujutsu and newer Git can record both sides as relative pointers.
+        let admin = expected.join("worktrees").join("linked");
+        std::fs::write(
+            linked.join(".git"),
+            "gitdir: ../main/.git/worktrees/linked\n",
+        )
+        .unwrap();
+        std::fs::write(admin.join("gitdir"), "../../../../linked/.git\n").unwrap();
+        assert_eq!(
+            GitRepo::registered_worktree_common_dir(&linked),
+            Some(expected.clone())
+        );
+        let root = GitRepo::discover(&main).unwrap();
+        assert_eq!(root.registration_lock_reason(&linked), Ok(None));
+        std::fs::write(admin.join("locked"), "fixture owner\n").unwrap();
+        assert_eq!(
+            root.registration_lock_reason(&linked),
+            Ok(Some("fixture owner".into()))
+        );
 
         // The main checkout and a path inside the worktree have no
         // registration of their own, so Git answers.
@@ -15398,12 +15945,158 @@ mod seeded_tree_hash_tests {
     }
 
     #[test]
-    fn staged_content_falls_back_to_the_full_hash() {
+    fn staged_content_is_put_back_and_matches_the_full_hash() {
         let slot = Slot::new(None);
+        let fresh = slot.full();
         std::fs::write(slot.path("a.txt"), "staged\n").unwrap();
         git(slot.slot.root(), &["add", "a.txt"]);
+        // Staged edit, then the working file edited again.
+        std::fs::write(slot.path("a.txt"), "staged and then more\n").unwrap();
+        assert_ne!(slot.assert_seeded_matches("staged then edited"), fresh);
+        // Staged edit, working file back to HEAD's content.
         std::fs::write(slot.path("a.txt"), "alpha\n").unwrap();
-        slot.assert_falls_back(SeedFallback::IndexNotHead);
+        assert_eq!(slot.assert_seeded_matches("staged then reverted"), fresh);
+    }
+
+    #[test]
+    fn staged_additions_removals_renames_and_modes_match_the_full_hash() {
+        let slot = Slot::new(None);
+        let root = slot.slot.root();
+
+        // A new file, staged.
+        std::fs::write(slot.path("dir/added.txt"), "added\n").unwrap();
+        git(root, &["add", "dir/added.txt"]);
+        slot.assert_seeded_matches("staged addition");
+        // ... and then deleted from the working tree.
+        std::fs::remove_file(slot.path("dir/added.txt")).unwrap();
+        slot.assert_seeded_matches("staged addition, file deleted");
+
+        // Removed from the index but kept on disk (becomes untracked).
+        git(root, &["rm", "-q", "--cached", "dir/b.txt"]);
+        slot.assert_seeded_matches("staged removal, file kept");
+        // Removed from both.
+        std::fs::remove_file(slot.path("dir/b.txt")).unwrap();
+        slot.assert_seeded_matches("staged removal, file deleted");
+
+        // A staged rename with an edit.
+        git(root, &["mv", "a.txt", "renamed.txt"]);
+        std::fs::write(slot.path("renamed.txt"), "alpha, renamed and edited\n").unwrap();
+        slot.assert_seeded_matches("staged rename");
+
+        // Staged mode change.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(slot.path("crlf.txt"))
+                .unwrap()
+                .permissions();
+            let mut changed = mode.clone();
+            changed.set_mode(0o755);
+            std::fs::set_permissions(slot.path("crlf.txt"), changed).unwrap();
+            git(root, &["add", "crlf.txt"]);
+            slot.assert_seeded_matches("staged mode change");
+            std::fs::set_permissions(slot.path("crlf.txt"), mode).unwrap();
+            slot.assert_seeded_matches("staged mode change, reverted on disk");
+        }
+    }
+
+    #[test]
+    fn ignored_files_staged_or_unstaged_match_the_full_hash() {
+        let slot = Slot::new(None);
+        let root = slot.slot.root();
+        let exclude = super::run_git(root, &["rev-parse", "--git-path", "info/exclude"]).unwrap();
+        let exclude = root.join(exclude.trim());
+        std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+        std::fs::write(&exclude, "*.log\n").unwrap();
+        // Force-added ignored file: the full hash leaves it out.
+        std::fs::write(slot.path("forced.log"), "forced\n").unwrap();
+        git(root, &["add", "-f", "forced.log"]);
+        slot.assert_seeded_matches("force-added ignored file");
+        // A tracked file that became ignored and left the index.
+        std::fs::write(slot.path("dir/tracked.log"), "tracked\n").unwrap();
+        git(root, &["add", "-f", "dir/tracked.log"]);
+        git(root, &["commit", "-qm", "track a log"]);
+        git(root, &["rm", "-q", "--cached", "dir/tracked.log"]);
+        slot.assert_seeded_matches("ignored file removed from the index");
+    }
+
+    #[test]
+    fn intent_to_add_and_type_changes_match_the_full_hash() {
+        let slot = Slot::new(None);
+        let root = slot.slot.root();
+        std::fs::write(slot.path("dir/intent.txt"), "intent\n").unwrap();
+        git(root, &["add", "-N", "dir/intent.txt"]);
+        slot.assert_seeded_matches("intent to add");
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(slot.path("a.txt")).unwrap();
+            std::os::unix::fs::symlink("dir/b.txt", slot.path("a.txt")).unwrap();
+            slot.assert_seeded_matches("file replaced by a symlink");
+            git(root, &["add", "a.txt"]);
+            slot.assert_seeded_matches("staged type change");
+        }
+    }
+
+    #[test]
+    fn an_unmerged_index_falls_back_to_the_full_hash() {
+        let slot = Slot::new(None);
+        let root = slot.slot.root();
+        git(root, &["checkout", "-q", "-b", "side"]);
+        std::fs::write(slot.path("a.txt"), "side\n").unwrap();
+        git(root, &["commit", "-qam", "side"]);
+        git(root, &["checkout", "-q", "-b", "other", "HEAD~1"]);
+        std::fs::write(slot.path("a.txt"), "other\n").unwrap();
+        git(root, &["commit", "-qam", "other"]);
+        let merge = super::run_isolated_graph_git(root, &["merge", "side"]);
+        assert!(merge.is_err(), "the merge must conflict");
+        let seeded = slot.seeded();
+        assert!(seeded.is_err(), "{seeded:?}");
+        let public = slot
+            .slot
+            .working_tree_hash_observation_for_fresh_checkout()
+            .result
+            .unwrap();
+        assert_eq!(public, slot.full());
+    }
+
+    #[test]
+    fn an_expired_deadline_makes_the_attribute_check_fall_back() {
+        let slot = Slot::new(None);
+        let index = slot.slot.root().join(
+            super::run_git(slot.slot.root(), &["rev-parse", "--git-path", "index"])
+                .unwrap()
+                .trim(),
+        );
+        let paths = b"a.txt\0";
+        let index = index.to_string_lossy().into_owned();
+        assert_eq!(
+            super::attributes_convert_content(slot.slot.root(), &index, paths),
+            Ok(false)
+        );
+        let past = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap();
+        let _deadline = super::limit_git_until(past);
+        assert_eq!(
+            super::attributes_convert_content(slot.slot.root(), &index, paths),
+            Err(SeedFallback::GitFailed)
+        );
+    }
+
+    #[test]
+    fn only_file_systems_with_real_ctime_and_inode_are_trusted() {
+        assert!(!super::filesystem_keeps_ctime_and_inode(Path::new(
+            "/nonexistent/aethyme/path"
+        )));
+        #[cfg(target_os = "macos")]
+        {
+            // The system volume is APFS.
+            assert!(super::filesystem_keeps_ctime_and_inode(Path::new("/usr")));
+        }
+        assert_eq!(
+            SeedFallback::FsUntrusted.counter(),
+            "tree_hash_seed_fs_untrusted"
+        );
     }
 
     #[test]

@@ -1,8 +1,11 @@
-//! The tombstone a retired checkout leaves at its path.
+//! The tombstone a checkout retired before snapshots left at its path.
 //!
-//! When the retirement lane removes a closed session's checkout (its work
-//! in Git, or saved in a verified recovery archive), the path does not
-//! simply vanish: a directory stays there holding only
+//! Retirement no longer writes tombstones (the snapshot ref holds the work
+//! and `start --reuse` restores it), but sessions retired earlier still have
+//! one, and every reader below keeps working. When the lane removed a closed
+//! session's checkout (its work in Git, or saved in a verified recovery
+//! archive), the path did not simply vanish: a directory stayed there
+//! holding only
 //! [`TOMBSTONE_FILE`], a short plain-text note saying when the session was
 //! retired, that its work is saved (and where), and the one command that
 //! brings the checkout back at the same path (`broker start --reuse
@@ -113,73 +116,6 @@ pub(crate) fn restore_command(path: &Path) -> String {
         "aethyme broker start --reuse '{}'",
         path.display().to_string().replace('\'', "'\\''")
     )
-}
-
-/// Where a retired checkout's work is saved, for its tombstone.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum SavedIn {
-    /// Its uncommitted work in a verified recovery archive that `start
-    /// --reuse` restores.
-    Recovery(PathBuf),
-    /// An abandoned operation's state, index and changed files in an
-    /// operation archive, which restore does not read: manual steps.
-    Operation(PathBuf),
-}
-
-/// Leave a tombstone at `worktree` for `session`, whose checkout was just
-/// retired, saying truthfully where its work is (see [`SavedIn`]). Nothing
-/// is written over an existing path, and a failed write removes only what
-/// this call created (the file, then the directory with `remove_dir`, which
-/// fails rather than delete anything that appeared there meanwhile).
-pub(crate) fn write_checkout_tombstone(
-    worktree: &Path,
-    session: &Session,
-    saved: &SavedIn,
-) -> std::io::Result<()> {
-    let command = restore_command(worktree);
-    let (saved_text, way_back, archive_line) = match saved {
-        SavedIn::Recovery(archive) => (
-            format!(
-                "All of its work is saved: its commits on branch {}, and its staged and unstaged \
-                 changes, untracked files and protected ignored files in the verified recovery \
-                 archive below.",
-                session.branch
-            ),
-            format!("Bring it back here, exactly as it was, with one command:\n\n    {command}"),
-            format!("archive: {}\n", archive.display()),
-        ),
-        SavedIn::Operation(archive) => (
-            format!(
-                "It was in the middle of a merge, rebase, cherry-pick, revert or bisect left \
-                 abandoned. Its commits are on branch {} (pinned), and the operation's state, its \
-                 index and its changed files are saved in the operation archive below. That \
-                 archive is not restored automatically.",
-                session.branch
-            ),
-            format!(
-                "To get the checkout back:\n\n\
-                 1. Recreate it from its branch (without the saved state):\n\n    {command}\n\n\
-                 2. Read {}/README.md and {}/manifest.json, and copy back by hand what you \
-                 need from that archive (the archive stays where it is).",
-                archive.display(),
-                archive.display()
-            ),
-            format!(
-                "operation archive: {}\nrestore: manual\n",
-                archive.display()
-            ),
-        ),
-    };
-    let body = format!(
-        "{TOMBSTONE_HEADER}\n\n\
-         Session {id} had no activity and its checkout was retired at {at} (epoch ms) to free \
-         disk space.\n{saved_text}\n\n{way_back}\n\n\
-         Regenerable dependencies are not restored; prepare the session again afterwards.\n\n\
-         session: {id}\n{archive_line}",
-        id = session.id,
-        at = crate::clock::epoch_ms(),
-    );
-    write_tombstone_note(worktree, &body)
 }
 
 /// Write a tombstone holding `note` at `worktree`, where nothing is.

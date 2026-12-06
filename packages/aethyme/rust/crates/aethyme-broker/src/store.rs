@@ -2875,12 +2875,15 @@ pub(crate) enum OperationSettlement {
 }
 
 mod base_incidents;
+mod broker_events;
+pub(crate) use broker_events::VerifiedTrainSession;
 pub(crate) mod cleanup_cohort;
 mod coordination;
 #[path = "store/fresh_database.rs"]
 pub(crate) mod fresh_database;
 pub(crate) mod guarded_exec;
 mod open;
+pub(crate) use open::SessionCheckoutRow;
 mod pull_requests;
 mod queue;
 #[path = "store/repository_binding.rs"]

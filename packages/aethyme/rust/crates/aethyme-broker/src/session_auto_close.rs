@@ -3508,6 +3508,52 @@ mod lane_tests {
         );
     }
 
+    /// A session that closes with no work has its checkout retired inline,
+    /// at the close (checkout lifecycle phase 6), and the retirement is
+    /// counted; the same close without a deadline leaves the checkout for the
+    /// lane.
+    #[test]
+    fn a_no_work_close_retires_its_checkout_inline() {
+        let (_owner, _storage, mut broker) = fixture("closed_worktree_grace_hours = 0\n");
+        crate::session_holder::set_process_use_snapshot_for_tests(Some(
+            crate::reclaim::OpenFileSnapshot::Complete(Vec::new()),
+        ));
+        crate::host_boot::set_boot_time_ms_for_tests(Some(now_ms() - HOUR_MS));
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+
+        let (inline, inline_tree) = no_work_session(&mut broker, "no work, retired at close");
+        quiet(&mut broker, &inline, 5);
+        let (lane, lane_tree) = no_work_session(&mut broker, "no work, left for the lane");
+        quiet(&mut broker, &lane, 5);
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        let deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(120));
+        let closed = broker
+            .try_close_no_work_session(inline.id, now_ms(), 4 * HOUR_MS, &mut table, true, deadline)
+            .unwrap();
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        let lane_closed = close_no_work_directly(&mut broker, &lane, &mut table);
+        crate::host_boot::set_boot_time_ms_for_tests(None);
+
+        assert_eq!(closed, crate::broker::AbandonedSessionCloseOutcome::Closed);
+        assert_eq!(
+            lane_closed,
+            crate::broker::AbandonedSessionCloseOutcome::Closed
+        );
+        assert!(!inline_tree.exists(), "retired at the close");
+        assert!(lane_tree.exists(), "no deadline: left for the lane");
+        assert_eq!(
+            phase_count(&recorder, "session_close_no_work_inline_retired"),
+            1
+        );
+        let churn = crate::session_churn::view(broker.store_ref()).expect("recorded");
+        assert_eq!(
+            churn.today.counts["session_close_no_work_inline_retired"],
+            1
+        );
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
     /// At five quiet hours, each single failing condition keeps the session
     /// and is counted under its own reason.
     #[test]
@@ -7344,6 +7390,92 @@ mod lane_tests {
             table.keep_reason()
         );
         assert!(is_open(&broker, dirty.id));
+    }
+
+    /// A session parked with unsaved work has its edits in a snapshot, not on
+    /// the branch: it is classed as unpushed work, no lane that proves a
+    /// clean checkout takes it for one, and the abandonment lane closes it only
+    /// at the unpushed class's window after a closing-soon notice. The same
+    /// session parked clean closes as before.
+    #[test]
+    fn a_dirty_parked_session_is_unpushed_work_and_never_closes_as_clean() {
+        use crate::broker::AbandonedSessionCloseOutcome::Closed;
+        use crate::stale_session_policy::StaleWorkClass;
+        let (_owner, _storage, mut broker) = fixture("");
+        shipped_class_windows(&broker);
+        crate::host_boot::set_boot_time_ms_for_tests(Some(now_ms() - HOUR_MS));
+
+        // Merged pull request lane.
+        let (clean, _) = merged_candidate(&mut broker, "parked clean, merged");
+        let (dirty, tree) = merged_candidate(&mut broker, "parked dirty, merged");
+        std::fs::write(tree.join("unsaved.txt"), "never committed\n").unwrap();
+        quiet(&mut broker, &clean, 3);
+        quiet(&mut broker, &dirty, 3);
+        broker.park_for_test(clean.id);
+        broker.park_dirty_for_test(dirty.id);
+        assert!(!tree.exists());
+        assert_ne!(
+            broker.stale_work_class_fresh(&clean),
+            StaleWorkClass::Unpushed
+        );
+        assert_eq!(
+            broker.stale_work_class_fresh(&dirty),
+            StaleWorkClass::Unpushed
+        );
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        assert_eq!(close_directly(&mut broker, &clean, &mut table), Closed);
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        assert_ne!(
+            close_directly(&mut broker, &dirty, &mut table),
+            Closed,
+            "merged lane: {:?}",
+            table.keep_reason()
+        );
+        assert!(is_open(&broker, dirty.id));
+
+        // Landed lane.
+        let (landed, landed_tree) = session(&mut broker, "parked dirty, landed", true);
+        std::fs::write(landed_tree.join("unsaved.txt"), "never committed\n").unwrap();
+        quiet(&mut broker, &landed, 30);
+        broker.park_dirty_for_test(landed.id);
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        assert_ne!(
+            close_landed_directly(&mut broker, &landed, &mut table),
+            Closed,
+            "landed lane: {:?}",
+            table.keep_reason()
+        );
+        assert!(is_open(&broker, landed.id));
+
+        // No-work lane: nothing committed, an untracked file saved.
+        let (idle, idle_tree) = no_work_session(&mut broker, "parked dirty, no work");
+        std::fs::write(idle_tree.join("notes.txt"), "work in a file\n").unwrap();
+        quiet(&mut broker, &idle, 5);
+        broker.park_dirty_for_test(idle.id);
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        assert_ne!(
+            close_no_work_directly(&mut broker, &idle, &mut table),
+            Closed,
+            "no-work lane: {:?}",
+            table.keep_reason()
+        );
+        assert!(is_open(&broker, idle.id));
+
+        // Abandonment lane: the unpushed class's week, then a standing notice.
+        let (early, early_tree) = session(&mut broker, "parked dirty, three days", false);
+        std::fs::write(early_tree.join("unsaved.txt"), "never committed\n").unwrap();
+        quiet(&mut broker, &early, 80);
+        broker.park_dirty_for_test(early.id);
+        kept_not_due(&mut broker, &early);
+        let (abandoned, abandoned_tree) = session(&mut broker, "parked dirty, abandoned", false);
+        std::fs::write(abandoned_tree.join("unsaved.txt"), "never committed\n").unwrap();
+        quiet(&mut broker, &abandoned, 400);
+        broker.park_dirty_for_test(abandoned.id);
+        kept_not_due(&mut broker, &abandoned);
+        assert_eq!(closing_soon_notes(&broker, &abandoned), 1);
+        age_closing_soon_notes(&mut broker, &abandoned, 25);
+        closes_as(&mut broker, &abandoned, "unpushed");
+        crate::host_boot::set_boot_time_ms_for_tests(None);
     }
 
     /// A parked session has no checkout, yet its unpushed head is rescued: the

@@ -919,28 +919,68 @@ impl Broker {
         session_id: i64,
         open_pr: bool,
     ) -> Result<SessionPushReport, BrokerOpError> {
-        let tip = match self.push_session_attempt(session_id, open_pr, None)? {
-            PushAttempt::Pushed(report) => return Ok(*report),
-            PushAttempt::RemoteTipMoved { tip, .. } => tip,
-        };
-        crate::phase_telemetry::add("push_remote_tip_redecided", std::time::Duration::ZERO);
-        match self.push_session_attempt(session_id, open_pr, Some(tip))? {
-            PushAttempt::Pushed(report) => Ok(*report),
-            PushAttempt::RemoteTipMoved { remote, tip } => {
-                let branch = self.store().session(session_id)?.branch;
-                let next = match tip.as_deref() {
-                    Some(tip) => remote_tip_next_steps(session_id, &branch, &remote, tip),
-                    None => format!(
-                        "It was deleted; re-run `aethyme broker push --session {session_id}`"
-                    ),
-                };
-                Err(refused(format!(
-                    "remote branch {remote}/{branch} moved again while broker push waited for \
-                     the push lock (it is now at {}); nothing was pushed. {next}",
-                    tip.as_deref().unwrap_or("nothing"),
-                )))
+        let push_started = std::time::Instant::now();
+        let result = (|| {
+            let tip = match self.push_session_attempt(session_id, open_pr, None)? {
+                PushAttempt::Pushed(report) => return Ok(*report),
+                PushAttempt::RemoteTipMoved { tip, .. } => tip,
+            };
+            crate::phase_telemetry::add("push_remote_tip_redecided", std::time::Duration::ZERO);
+            match self.push_session_attempt(session_id, open_pr, Some(tip))? {
+                PushAttempt::Pushed(report) => Ok(*report),
+                PushAttempt::RemoteTipMoved { remote, tip } => {
+                    let branch = self.store().session(session_id)?.branch;
+                    let next = match tip.as_deref() {
+                        Some(tip) => remote_tip_next_steps(session_id, &branch, &remote, tip),
+                        None => format!(
+                            "It was deleted; re-run `aethyme broker push --session {session_id}`"
+                        ),
+                    };
+                    Err(refused(format!(
+                        "remote branch {remote}/{branch} moved again while broker push waited for \
+                         the push lock (it is now at {}); nothing was pushed. {next}",
+                        tip.as_deref().unwrap_or("nothing"),
+                    )))
+                }
             }
+        })();
+        if open_pr && let Err(error) = &result {
+            self.record_failed_session_pr_push(session_id, push_started.elapsed(), error);
         }
+        result
+    }
+
+    fn record_failed_session_pr_push(
+        &mut self,
+        session_id: i64,
+        duration: std::time::Duration,
+        error: &BrokerOpError,
+    ) {
+        let repository_root = self.main_root().to_path_buf();
+        let session = self.store_ref().session(session_id).ok();
+        let default = tracked_default(self.repo_handle());
+        let mut event = crate::audit::NewBrokerEvent::new(
+            crate::audit::BrokerStage::PrPush,
+            crate::audit::BrokerOutcome::Error,
+            i64::try_from(duration.as_millis()).unwrap_or(i64::MAX),
+        );
+        event.session_id = session.as_ref().map(|session| session.id);
+        event.base_target_sha = default.map(|default| default.commit);
+        if let Some(session) = session {
+            event.head_commit_sha = self
+                .repo_handle()
+                .resolve_ref(&format!("refs/heads/{}", session.branch));
+        }
+        event.metadata = serde_json::json!({
+            "pr_mode": "session",
+            "requested_session_id": session_id,
+            "failure_phase": "session_push",
+            "error": error.to_string(),
+        });
+        crate::warn_unrecorded(
+            "record failed pull request push telemetry",
+            self.store().record_broker_event(&repository_root, event),
+        );
     }
 
     /// Describe what [`Self::push_session`] would do without pushing: the
@@ -1096,6 +1136,7 @@ impl Broker {
         open_pr: bool,
         known_tip: Option<Option<String>>,
     ) -> Result<PushAttempt, BrokerOpError> {
+        let push_started = std::time::Instant::now();
         let mut phase_timings_ms = std::collections::BTreeMap::new();
         let phase_started = std::time::Instant::now();
         let session = self.store().session(session_id)?;
@@ -1524,6 +1565,29 @@ impl Broker {
                 Some(&payload),
             )?;
         }
+        if open_pr {
+            let mut event = crate::audit::NewBrokerEvent::new(
+                crate::audit::BrokerStage::PrPush,
+                if pr.is_some() {
+                    crate::audit::BrokerOutcome::Ok
+                } else {
+                    crate::audit::BrokerOutcome::Error
+                },
+                i64::try_from(push_started.elapsed().as_millis()).unwrap_or(i64::MAX),
+            );
+            event.session_id = Some(session_id);
+            event.base_target_sha = Some(default.commit.clone());
+            event.head_commit_sha = Some(head.clone());
+            event.metadata = serde_json::json!({
+                "pr_number": pr.as_ref().map(|pull_request| pull_request.number),
+                "pr_url": pr.as_ref().map(|pull_request| pull_request.url.as_str()),
+                "pr_mode": "session",
+            });
+            crate::warn_unrecorded(
+                "record pull request push telemetry",
+                self.store().record_broker_event(&main_root, event),
+            );
+        }
 
         let pr_size = if open_pr {
             measure_pr_size(&main_root, &default.tracking_ref, &head)
@@ -1587,8 +1651,26 @@ impl Broker {
         target: Option<&crate::ResolvedRemoteTarget>,
         main_root: &Path,
     ) -> Result<(), String> {
+        self.fetch_default_branch_using(
+            session_id,
+            default,
+            target,
+            main_root,
+            crate::vcs::VcsBackend::GitOnly,
+        )
+    }
+
+    pub(crate) fn fetch_default_branch_using(
+        &mut self,
+        session_id: i64,
+        default: &TrackedDefault,
+        target: Option<&crate::ResolvedRemoteTarget>,
+        main_root: &Path,
+        backend: crate::vcs::VcsBackend,
+    ) -> Result<(), String> {
         let started_at_ms = crate::clock::epoch_ms();
-        let fetched = self.run_default_branch_fetch(session_id, default, target, main_root);
+        let fetched =
+            self.run_default_branch_fetch(session_id, default, target, main_root, backend);
         let record = match &fetched {
             Ok(()) => started_at_ms.to_string(),
             Err(_) => DEFAULT_BRANCH_FETCH_FAILED.to_string(),
@@ -1640,6 +1722,7 @@ impl Broker {
         default: &TrackedDefault,
         target: Option<&crate::ResolvedRemoteTarget>,
         main_root: &Path,
+        backend: crate::vcs::VcsBackend,
     ) -> Result<(), String> {
         let _span = crate::phase_telemetry::span("default_branch_fetch");
         let target = match target {
@@ -1655,25 +1738,30 @@ impl Broker {
                 })?,
         };
         let args = default_branch_fetch_args(default);
-        let fetch = self.run_coordinated_operation_at_with_wait(
-            CoordinatedCommand {
-                session_id,
-                provider: OperationProvider::Git,
-                repository: None,
-                resolved_target: Some(target),
-                scope: Some(format!("ref:{}", default.tracking_ref)),
-                declared_effect: None,
-                destructive_confirmed: false,
-                cross_session: None,
-                ref_write_acknowledged: false,
-                authorization_reason: Some(
-                    "refresh the default branch to compare a session with it".into(),
-                ),
-                args,
-            },
-            main_root,
-            fetch_operation_wait(),
-        );
+        let request = CoordinatedCommand {
+            session_id,
+            provider: OperationProvider::Git,
+            repository: None,
+            resolved_target: Some(target),
+            scope: Some(format!("ref:{}", default.tracking_ref)),
+            declared_effect: None,
+            destructive_confirmed: false,
+            cross_session: None,
+            ref_write_acknowledged: false,
+            authorization_reason: Some(
+                "refresh the default branch to compare a session with it".into(),
+            ),
+            args,
+        };
+        let wait = fetch_operation_wait();
+        let fetch = match backend {
+            crate::vcs::VcsBackend::GitOnly => {
+                self.run_coordinated_operation_at_with_wait(request, main_root, wait)
+            }
+            crate::vcs::VcsBackend::JjColocated => {
+                self.run_coordinated_jj_branch_fetch(request, main_root, wait, &default.branch)
+            }
+        };
         match fetch {
             Ok(fetch) if fetch.ok() => {
                 crate::environments::prebuild::nudge_after_fetch(main_root);
@@ -1847,6 +1935,17 @@ impl Broker {
             }
             None => body,
         };
+        let audit = serde_json::json!({
+            "train_id": null,
+            "sessions": [session.id],
+            "base_target_sha": default.commit.as_str(),
+            "gate_run_id": null,
+            "trace_ids": [format!("session-{}", session.id)],
+        });
+        let body = format!(
+            "{body}\n\n<!-- aethyme-audit:v1 {} -->",
+            serde_json::to_string(&audit).map_err(|error| refused(error.to_string()))?
+        );
         let base_branch = stacked.map_or_else(
             || default.branch.clone(),
             |stacked| stacked.base_branch.clone(),
@@ -1921,7 +2020,7 @@ impl Broker {
         Ok(created)
     }
 
-    fn find_session_pull_request(
+    pub(crate) fn find_session_pull_request(
         &mut self,
         session_id: i64,
         repository: &str,

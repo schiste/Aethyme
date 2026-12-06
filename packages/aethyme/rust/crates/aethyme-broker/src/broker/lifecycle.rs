@@ -90,6 +90,82 @@ struct CreatedSessionWorktree {
     reservation: crate::start_reservation::StartReservation,
 }
 
+fn record_workspace_create_event(
+    store: &mut crate::BrokerStore,
+    repository_root: &Path,
+    worktree: &GitRepo,
+    session_id: i64,
+    base_target_sha: &str,
+    duration_ms: u64,
+) {
+    let colocated_jj = worktree.root().join(".jj").exists();
+    let (jj_change_id, jj_change_id_error) = if colocated_jj {
+        match crate::vcs::run_jj(
+            worktree.root(),
+            &["log", "-r", "@", "--no-graph", "-T", "change_id"],
+        ) {
+            Ok(change_id) if !change_id.trim().is_empty() => {
+                (Some(change_id.trim().to_owned()), None)
+            }
+            Ok(_) => (None, Some("JJ returned an empty change id".to_owned())),
+            Err(error) => (None, Some(error)),
+        }
+    } else {
+        (None, None)
+    };
+    let mut event = crate::audit::NewBrokerEvent::new(
+        crate::audit::BrokerStage::WorkspaceCreate,
+        if jj_change_id_error.is_some() {
+            crate::audit::BrokerOutcome::Error
+        } else {
+            crate::audit::BrokerOutcome::Ok
+        },
+        i64::try_from(duration_ms).unwrap_or(i64::MAX),
+    );
+    event.session_id = Some(session_id);
+    event.jj_change_id = jj_change_id;
+    event.base_target_sha = Some(base_target_sha.to_string());
+    event.head_commit_sha = worktree.head_commit().ok();
+    event.metadata = serde_json::json!({
+        "vcs_backend": if colocated_jj { "jj_colocated" } else { "git_only" },
+        "workspace_slug": worktree.root().file_name().and_then(|name| name.to_str()),
+        "jj_change_id_error": jj_change_id_error,
+    });
+    crate::warn_unrecorded(
+        "record workspace creation telemetry",
+        store.record_broker_event(repository_root, event),
+    );
+}
+
+struct AgentExecutionTelemetry<'a> {
+    session_id: i64,
+    base_target_sha: &'a str,
+    pid: u32,
+    outcome: crate::audit::BrokerOutcome,
+    duration_ms: u64,
+}
+
+fn record_agent_execution_event(
+    store: &mut crate::BrokerStore,
+    repository_root: &Path,
+    worktree: &GitRepo,
+    telemetry: AgentExecutionTelemetry<'_>,
+) {
+    let mut event = crate::audit::NewBrokerEvent::new(
+        crate::audit::BrokerStage::AgentExec,
+        telemetry.outcome,
+        i64::try_from(telemetry.duration_ms).unwrap_or(i64::MAX),
+    );
+    event.session_id = Some(telemetry.session_id);
+    event.base_target_sha = Some(telemetry.base_target_sha.to_owned());
+    event.head_commit_sha = worktree.head_commit().ok();
+    event.metadata = serde_json::json!({"pid": telemetry.pid});
+    crate::warn_unrecorded(
+        "record agent execution telemetry",
+        store.record_broker_event(repository_root, event),
+    );
+}
+
 fn capture_spawned_worktree_instance_witness(
     worktree: &crate::git::GitRepo,
 ) -> Option<crate::events::SpawnedWorktreeInstanceWitness> {
@@ -7379,6 +7455,7 @@ impl Broker {
     /// ignored build artifacts may be reclaimed while the checkout is retained.
     pub fn close(&mut self, session_id: i64) -> Result<(), BrokerOpError> {
         let session = self.store.session(session_id)?;
+        self.guard_dirty_parked_close(&session, None)?;
         if let Some((head, unpushed_commits)) = self.unpushed_close_check(&session) {
             return Err(BrokerOpError::UnpushedSessionWork {
                 session_id,
@@ -7409,19 +7486,22 @@ impl Broker {
         reason: &str,
     ) -> Result<(), BrokerOpError> {
         let session = self.store.session(session_id)?;
+        let discard = self.guard_dirty_parked_close(&session, Some(reason))?;
         if let Some((head, unpushed_commits)) = self.unpushed_close_check(&session) {
             self.record_abandoned_unpushed(&session, &head, unpushed_commits, reason)?;
         }
-        self.close_unchecked(session_id)
+        self.close_unchecked(session_id)?;
+        self.record_dirty_park_discard(&session, discard)
     }
 
     /// Commits only this session's worktree holds, when the repository opted
     /// into the push lane and has a remote to push to; `None` otherwise.
     pub(crate) fn unpushed_close_check(&self, session: &Session) -> Option<(String, u32)> {
+        let jj_snapshot = self.unpublished_jj_snapshot(session);
         if !crate::session_push::session_push_enabled(&self.repo)
             || self.repo.remotes().unwrap_or_default().is_empty()
         {
-            return None;
+            return jj_snapshot;
         }
         let upstream = self
             .publication_baseline()
@@ -7432,7 +7512,52 @@ impl Broker {
         let (head, work) =
             session_off_remote_work(session, upstream.as_deref(), integration_head.as_deref())
                 .ok()??;
-        (work.commits > 0).then_some((head, work.commits))
+        (work.commits > 0)
+            .then_some((head, work.commits))
+            .or(jj_snapshot)
+    }
+
+    /// JJ snapshots edits into `@`, which Git status reports as clean. Do not
+    /// let finish remove the only checkout when that snapshot differs from
+    /// the worktree's Git-visible head. The existing remote-commit check
+    /// separately handles committed work; comparing against the latest main
+    /// would mistake unrelated commits made after this session for local work.
+    fn unpublished_jj_snapshot(&self, session: &Session) -> Option<(String, u32)> {
+        if crate::vcs::VcsBackend::detect(&self.main_root).ok()
+            != Some(crate::vcs::VcsBackend::JjColocated)
+        {
+            return None;
+        }
+        let worktree = Path::new(&session.worktree_path);
+        if !worktree.join(".jj").exists() {
+            return None;
+        }
+        let repo = GitRepo::discover(worktree).ok()?;
+        let git_head = repo.head_commit().ok()?;
+        let output = crate::vcs::run_jj(
+            worktree,
+            &[
+                "diff",
+                "--from",
+                git_head.as_str(),
+                "--to",
+                "@",
+                "--summary",
+            ],
+        );
+        match output {
+            Ok(diff) if diff.trim().is_empty() => None,
+            Ok(_) | Err(_) => {
+                let jj_head = crate::vcs::run_jj(
+                    worktree,
+                    &["log", "-r", "@", "--no-graph", "-T", "commit_id"],
+                )
+                .ok()
+                .filter(|head| !head.is_empty())
+                .unwrap_or(git_head);
+                Some((jj_head, 1))
+            }
+        }
     }
 
     pub(super) fn record_abandoned_unpushed(
@@ -7710,6 +7835,17 @@ impl Broker {
         };
         // The row now protects the checkout; the narrow claim is done.
         reservation.release();
+        record_workspace_create_event(
+            &mut self.store,
+            &self.main_root,
+            &worktree,
+            session.id,
+            &base,
+            phase_timings_ms
+                .get("git_worktree_add")
+                .copied()
+                .unwrap_or_default(),
+        );
         self.store.set_session_foreign_files(session.id, &[])?;
         let planned_explicit_leases = self.planned_explicit_leases(session.id, &planned_paths)?;
         phase_timings_ms.insert(
@@ -7869,6 +8005,8 @@ impl Broker {
             }
         };
 
+        let agent_execution_started = std::time::Instant::now();
+        let agent_execution_span = crate::phase_telemetry::span("agent_execution_start");
         let mut agent =
             match spawn_blocked_agent(command, &worktree_path, log_file, log_clone, Some(self)) {
                 Ok(agent) => agent,
@@ -7984,8 +8122,33 @@ impl Broker {
         };
         // The row now protects the checkout; the narrow claim is done.
         reservation.release();
+        record_workspace_create_event(
+            &mut self.store,
+            &self.main_root,
+            &worktree,
+            session.id,
+            &base,
+            phase_timings_ms
+                .get("git_worktree_add")
+                .copied()
+                .unwrap_or_default(),
+        );
 
         if let Err(source) = agent.release() {
+            record_agent_execution_event(
+                &mut self.store,
+                &self.main_root,
+                &worktree,
+                AgentExecutionTelemetry {
+                    session_id: session.id,
+                    base_target_sha: &base,
+                    pid,
+                    outcome: crate::audit::BrokerOutcome::Error,
+                    duration_ms: u64::try_from(agent_execution_started.elapsed().as_millis())
+                        .unwrap_or(u64::MAX),
+                },
+            );
+            drop(agent_execution_span);
             let cleanup = match agent.abort() {
                 Ok(()) => match self.store.set_session_status(
                     session.id,
@@ -8008,6 +8171,21 @@ impl Broker {
                 cleanup,
             });
         }
+
+        record_agent_execution_event(
+            &mut self.store,
+            &self.main_root,
+            &worktree,
+            AgentExecutionTelemetry {
+                session_id: session.id,
+                base_target_sha: &base,
+                pid,
+                outcome: crate::audit::BrokerOutcome::Ok,
+                duration_ms: u64::try_from(agent_execution_started.elapsed().as_millis())
+                    .unwrap_or(u64::MAX),
+            },
+        );
+        drop(agent_execution_span);
 
         phase_timings_ms.insert(
             "agent_setup".into(),
@@ -8092,6 +8270,21 @@ impl Broker {
         planned_paths: &[String],
     ) -> Result<CreatedSessionWorktree, BrokerOpError> {
         let mut phase_timings_ms = std::collections::BTreeMap::new();
+        let vcs_backend = crate::vcs::VcsBackend::detect(&self.main_root).map_err(|reason| {
+            BrokerOpError::WorktreeRootUnavailable {
+                path: self.main_root.clone(),
+                reason,
+            }
+        })?;
+        if vcs_backend == crate::vcs::VcsBackend::JjColocated {
+            let _span = crate::phase_telemetry::span("jj_colocated_initialize");
+            vcs_backend
+                .ensure_colocated(&self.main_root)
+                .map_err(|reason| BrokerOpError::WorktreeRootUnavailable {
+                    path: self.main_root.clone(),
+                    reason,
+                })?;
+        }
         let refresh = timed_start_phase(&mut phase_timings_ms, "upstream_fetch", || {
             self.refresh_default_branch_before_start()
         });
@@ -8269,12 +8462,24 @@ impl Broker {
         crate::start_reservation::run_before_add_hook(&worktree_path, &branch);
         let add_started = std::time::Instant::now();
         let added = timed_start_phase(&mut phase_timings_ms, "git_worktree_add", || {
-            self.repo.worktree_add_with_sparse_paths(
-                &worktree_path,
-                &branch,
-                &start_base.commit,
-                &sparse_paths,
-            )
+            if vcs_backend == crate::vcs::VcsBackend::JjColocated {
+                vcs_backend
+                    .add_workspace(&self.main_root, &slug, &worktree_path, &start_base.commit)
+                    .map_err(|stderr| crate::GitError::Git {
+                        args: "jj workspace add".into(),
+                        stderr,
+                    })?;
+                let repo = GitRepo::discover(&worktree_path)?;
+                repo.create_branch_at(&branch, &start_base.commit)?;
+                Ok((repo, None))
+            } else {
+                self.repo.worktree_add_with_sparse_paths(
+                    &worktree_path,
+                    &branch,
+                    &start_base.commit,
+                    &sparse_paths,
+                )
+            }
         });
         let add_elapsed = add_started.elapsed();
         let split = |rollback: Option<&str>| {
@@ -8292,6 +8497,21 @@ impl Broker {
             Ok(created) => created,
             Err(error) => {
                 let primary = BrokerOpError::Git(error);
+                let mut event = crate::audit::NewBrokerEvent::new(
+                    crate::audit::BrokerStage::WorkspaceCreate,
+                    crate::audit::BrokerOutcome::Error,
+                    i64::try_from(add_elapsed.as_millis()).unwrap_or(i64::MAX),
+                );
+                event.base_target_sha = Some(start_base.commit.clone());
+                event.metadata = serde_json::json!({
+                    "workspace_slug": slug,
+                    "vcs_backend": if vcs_backend == crate::vcs::VcsBackend::JjColocated { "jj_colocated" } else { "git_only" },
+                    "error": primary.to_string(),
+                });
+                crate::warn_unrecorded(
+                    "record failed workspace creation telemetry",
+                    self.store.record_broker_event(&self.main_root, event),
+                );
                 let recovery = timed_start_phase(&mut phase_timings_ms, "start_rollback", || {
                     self.rollback_reserved_session_checkout(
                         &worktree_path,
@@ -8458,26 +8678,42 @@ impl Broker {
             }
             Ok(None) => {
                 let mut recovery = Vec::new();
-                match std::fs::remove_dir(worktree_path) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => recovery.push(format!(
-                        "could not remove reserved directory {}: {error}; retained it",
-                        worktree_path.display()
-                    )),
-                }
-                match self.repo.resolve_ref(&format!("refs/heads/{branch}")) {
-                    None => {}
-                    Some(tip) if tip == base => {
-                        if let Err(error) = self.repo.delete_branch_ref_checked(branch, base) {
-                            recovery.push(format!(
-                                "could not delete branch {branch} at its base {base}: {error}"
-                            ));
-                        }
+                let forgot_jj_workspace = match crate::vcs::VcsBackend::JjColocated
+                    .forget_session_workspace(self.main_root(), branch, worktree_path)
+                {
+                    Ok(()) => true,
+                    Err(error) => {
+                        recovery.push(format!(
+                            "could not forget JJ workspace before removing reserved directory {}: {error}; retained it and branch {branch}",
+                            worktree_path.display()
+                        ));
+                        false
                     }
-                    Some(tip) => recovery.push(format!(
-                        "branch {branch} names {tip}, not the base {base}; retained it"
-                    )),
+                };
+                if forgot_jj_workspace {
+                    match std::fs::remove_dir(worktree_path) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => recovery.push(format!(
+                            "could not remove reserved directory {}: {error}; retained it",
+                            worktree_path.display()
+                        )),
+                    }
+                }
+                if forgot_jj_workspace {
+                    match self.repo.resolve_ref(&format!("refs/heads/{branch}")) {
+                        None => {}
+                        Some(tip) if tip == base => {
+                            if let Err(error) = self.repo.delete_branch_ref_checked(branch, base) {
+                                recovery.push(format!(
+                                    "could not delete branch {branch} at its base {base}: {error}"
+                                ));
+                            }
+                        }
+                        Some(tip) => recovery.push(format!(
+                            "branch {branch} names {tip}, not the base {base}; retained it"
+                        )),
+                    }
                 }
                 recovery
             }

@@ -370,6 +370,8 @@ impl crate::Broker {
         }
         let (rule, bytes_removed, protected) =
             self.prune_rerere_cache(&common, &cache, Instant::now() + PASS_BUDGET);
+        // `merge_rr_id_count` is a count: how many distinct ids all `MERGE_RR`
+        // files name, not the ids themselves.
         crate::phase_telemetry::attach(
             "rerere_cache",
             serde_json::json!({
@@ -378,7 +380,7 @@ impl crate::Broker {
                 "bytes_removed": bytes_removed,
                 "protected_by_merge_rr":
                     rule.kept_by_reason.get("protected_by_merge_rr").copied().unwrap_or(0),
-                "merge_rr_ids": protected,
+                "merge_rr_id_count": protected,
                 "kept_by_reason": rule.kept_by_reason,
                 "skipped": rule.skipped,
             }),

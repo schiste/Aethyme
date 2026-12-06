@@ -928,7 +928,32 @@ pub(super) fn run_events(parsed: Parsed) -> Result<(), UsageError> {
 
 /// `broker metrics`.
 pub(super) fn run_metrics(parsed: Parsed) -> Result<(), UsageError> {
+    let output_format =
+        parsed
+            .output_format
+            .as_deref()
+            .unwrap_or(if parsed.json { "json" } else { "table" });
+    if !matches!(output_format, "json" | "table") {
+        return Err(UsageError::Message(
+            "--format must be `json` or `table`".into(),
+        ));
+    }
+    if parsed.json && output_format == "table" {
+        return Err(UsageError::Message(
+            "--json cannot be combined with --format table".into(),
+        ));
+    }
+    let window_seconds = parse_metrics_window(parsed.window.as_deref().unwrap_or("24h"))?;
+    let now = crate::audit::utc_now_ms();
+    let since_utc = crate::audit::format_utc_ms(
+        now.saturating_sub(i64::try_from(window_seconds.saturating_mul(1_000)).unwrap_or(i64::MAX)),
+    );
     let mut broker = open_broker(parsed.read_only_snapshot)?;
+    let repository_root = broker.main_root().to_path_buf();
+    let optimization =
+        broker
+            .store()
+            .broker_optimization_metrics(&repository_root, &since_utc, window_seconds)?;
     // Gate executions (pass/fail) vs cache hits with saved time.
     let executed = broker.store().gate_execution_totals()?;
     let cached = broker
@@ -1022,8 +1047,9 @@ pub(super) fn run_metrics(parsed: Parsed) -> Result<(), UsageError> {
             (command.as_str(), *exit, message.as_str(), class.as_deref())
         }));
 
-    if parsed.json {
+    if output_format == "json" {
         let out = serde_json::json!({
+            "optimization": optimization,
             "failure_reasons": {
                 "window_days": FAILURE_WINDOW_DAYS,
                 "failures": failed.len() - wrapped_command_failures,
@@ -1045,6 +1071,57 @@ pub(super) fn run_metrics(parsed: Parsed) -> Result<(), UsageError> {
         });
         out!("{}", serde_json::to_string_pretty(&out)?);
     } else {
+        let throughput = optimization.get("throughput").expect("metrics throughput");
+        let conflicts = optimization.get("conflicts").expect("metrics conflicts");
+        out!("Optimization metrics (last {}s):", window_seconds);
+        out!(
+            "  {} session(s), {} consolidated PR(s), compression {:.2}:1, {:.2} session(s)/hour",
+            throughput["sessions_pushed"].as_u64().unwrap_or(0),
+            throughput["consolidated_prs_pushed"].as_u64().unwrap_or(0),
+            throughput["compression_ratio"].as_f64().unwrap_or(0.0),
+            throughput["sessions_per_hour"].as_f64().unwrap_or(0.0),
+        );
+        out!(
+            "  conflicts: {}/{} rebased session(s), {} train bisection(s)",
+            conflicts["sessions_with_conflict"].as_u64().unwrap_or(0),
+            conflicts["sessions_with_rebase"].as_u64().unwrap_or(0),
+            conflicts["train_bisections"].as_u64().unwrap_or(0),
+        );
+        for (name, value) in [
+            (
+                "session lead",
+                &optimization["latency_ms"]["session_lead_time"],
+            ),
+            ("gate", &optimization["latency_ms"]["gate_execution"]),
+            ("rebase", &optimization["latency_ms"]["rebase_sync"]),
+            (
+                "conflict resolution",
+                &optimization["latency_ms"]["conflict_resolution"],
+            ),
+        ] {
+            out!(
+                "  {name:<20} p50={}ms p95={}ms p99={}ms",
+                metric_value(&value["p50"]),
+                metric_value(&value["p95"]),
+                metric_value(&value["p99"]),
+            );
+        }
+        out!(
+            "  starvation: {} active session(s)",
+            optimization["starvation"]["count"].as_u64().unwrap_or(0),
+        );
+        out!("  conflict hotspots:");
+        for hotspot in optimization["conflicts"]["conflict_hotspots"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            out!(
+                "    {} ({})",
+                hotspot["path"].as_str().unwrap_or("?"),
+                hotspot["count"]
+            );
+        }
         out!("Gate executions:");
         for (gate, runs, ms) in &executed {
             out!("  {gate:<20} {runs} run(s), {ms}ms total");
@@ -1082,6 +1159,43 @@ pub(super) fn run_metrics(parsed: Parsed) -> Result<(), UsageError> {
         }
     }
     Ok(())
+}
+
+fn metric_value(value: &serde_json::Value) -> String {
+    value
+        .as_i64()
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "n/a".into())
+}
+
+fn parse_metrics_window(value: &str) -> Result<u64, UsageError> {
+    let (number, unit) = value.split_at(
+        value
+            .find(|character: char| !character.is_ascii_digit())
+            .unwrap_or(value.len()),
+    );
+    let amount = number
+        .parse::<u64>()
+        .ok()
+        .filter(|amount| *amount > 0)
+        .ok_or_else(|| {
+            UsageError::Message("--window must be a positive duration such as 24h".into())
+        })?;
+    let multiplier = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3_600,
+        "d" => 86_400,
+        "w" => 604_800,
+        _ => {
+            return Err(UsageError::Message(
+                "--window supports seconds, minutes, hours, days or weeks (s/m/h/d/w)".into(),
+            ));
+        }
+    };
+    amount
+        .checked_mul(multiplier)
+        .ok_or_else(|| UsageError::Message("--window is too large".into()))
 }
 
 /// `broker doctor`.

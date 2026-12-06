@@ -75,6 +75,18 @@ fn push_stage_span(push: bool, name: &'static str) -> Option<crate::phase_teleme
 /// remote read saw there (`None`: the ref does not exist on the remote).
 pub(crate) type RemoteTipCheck<'a> = (&'a str, &'a dyn Fn(Option<&str>) -> Result<(), String>);
 
+/// Native JJ only replaces the child process. The Git-shaped request still
+/// declares the exact ref footprint for locking, policy and reconciliation.
+enum JjTransport<'a> {
+    FetchBranch(&'a str),
+    BookmarkPush {
+        operation: &'a str,
+        bookmark: &'a str,
+        head: &'a str,
+        gated_base: &'a str,
+    },
+}
+
 fn plan_exact_push(
     cwd: &Path,
     args: &[String],
@@ -615,6 +627,14 @@ pub(crate) fn running_operation_orphaned(operation: &CoordinatedOperation) -> bo
     if operation.status != OperationStatus::Running || operation.finished_at.is_some() {
         return false;
     }
+    operation_owner_proven_gone(operation)
+}
+
+/// Whether the broker process that owns `operation` (its recorded pid) is
+/// proven gone, and so is the provider process it recorded, when it recorded
+/// one. A pid that cannot be probed, or that still exists (including a reused
+/// one), is not proof: the owner may be a live command waiting on a lock.
+pub(crate) fn operation_owner_proven_gone(operation: &CoordinatedOperation) -> bool {
     if !process_is_gone(operation.pid) {
         return false;
     }
@@ -3181,11 +3201,26 @@ impl Broker {
             Ok(refs) => refs,
             Err(why) => return refuse(why),
         };
+        let accepted = crate::merge_acceptance::check(self, request, target, &number, &refs)
+            .map_err(|reason| BrokerOpError::InvalidCoordinatedOperation { reason })?;
         self.advise_pr_merge_graph_integrity(request.session_id, cwd, &number, &refs.head_oid);
         // The head may be deleted (rewrite); the base is advanced.
         let targets = GhRefTargets {
-            rewrite: vec![refs.head],
-            advance: vec![refs.base],
+            rewrite: vec![refs.head.clone()],
+            advance: vec![refs.base.clone()],
+            acceptance_candidate: if accepted {
+                Some((
+                    number.clone(),
+                    PullRequestRefs {
+                        head: refs.head,
+                        base: refs.base,
+                        head_oid: refs.head_oid.clone(),
+                        base_oid: refs.base_oid,
+                    },
+                ))
+            } else {
+                None
+            },
         };
         match match_head_commit {
             Some(sha) if sha != refs.head_oid => refuse(format!(
@@ -3419,6 +3454,7 @@ impl Broker {
             on_success,
             None,
             None,
+            None,
         )
     }
 
@@ -3449,6 +3485,55 @@ impl Broker {
             |_, _| Ok(None),
             default_ref,
             Some(tip_check),
+            None,
+        )
+    }
+
+    /// Publish the pinned train bookmark with JJ while using the existing
+    /// Git push lane, pre-push checks and remote-outcome reconciliation.
+    pub(crate) fn run_coordinated_jj_bookmark_push(
+        &mut self,
+        request: CoordinatedCommand,
+        cwd: &Path,
+        operation: &str,
+        bookmark: &str,
+        head: &str,
+        default: (&str, &str),
+    ) -> Result<CoordinatedOperationReport, BrokerOpError> {
+        let (default_ref, gated_base) = default;
+        self.run_coordinated_operation_observing(
+            request,
+            cwd,
+            QueueWait::Seconds(60),
+            || Ok(()),
+            |_, _| Ok(None),
+            Some(default_ref),
+            None,
+            Some(JjTransport::BookmarkPush {
+                operation,
+                bookmark,
+                head,
+                gated_base,
+            }),
+        )
+    }
+
+    pub(crate) fn run_coordinated_jj_branch_fetch(
+        &mut self,
+        request: CoordinatedCommand,
+        cwd: &Path,
+        queue_wait: QueueWait,
+        branch: &str,
+    ) -> Result<CoordinatedOperationReport, BrokerOpError> {
+        self.run_coordinated_operation_observing(
+            request,
+            cwd,
+            queue_wait,
+            || Ok(()),
+            |_, _| Ok(None),
+            None,
+            None,
+            Some(JjTransport::FetchBranch(branch)),
         )
     }
 
@@ -3462,6 +3547,7 @@ impl Broker {
         on_success: F,
         observe_default: Option<&str>,
         tip_check: Option<RemoteTipCheck<'_>>,
+        jj_transport: Option<JjTransport<'_>>,
     ) -> Result<CoordinatedOperationReport, BrokerOpError>
     where
         P: FnOnce() -> Result<(), String>,
@@ -3542,7 +3628,7 @@ impl Broker {
             authorization_reason =
                 authorization_reason.map(|reason| format!("{reason} [ref-write-acknowledged]"));
         }
-        let gh_targets = if request.provider == OperationProvider::Github {
+        let mut gh_targets = if request.provider == OperationProvider::Github {
             let (targets, bound_args) =
                 self.check_gh_ref_write(&request, cwd, github_target.as_ref())?;
             if let Some(args) = bound_args {
@@ -3561,6 +3647,7 @@ impl Broker {
             .chain(&gh_targets.advance)
             .cloned()
             .collect();
+        let acceptance_candidate = gh_targets.acceptance_candidate.take();
         if let Some(owner) = self.refuse_foreign_session_branches(&request, effect, gh_targets)? {
             // Recorded with the authorization, so the journal says which
             // session's branch this operation was allowed to touch.
@@ -3925,11 +4012,14 @@ impl Broker {
             && session_branch_hooks
             && resource_scope.is_some()
             && git_scopes::pre_push_hook_installed(cwd, admission, &repository) == Some(true);
+        // JJ does not run Git pre-push hooks. Run the exact Git dry-run
+        // before taking the lane and compare its push plan again under lock.
         let hooks_ran_outside_lock = hooks_eligible
-            && match hooks_outside_lock_setting(self.main_root()) {
-                Some(setting) => setting,
-                None => session_push_hook_default,
-            };
+            && (matches!(&jj_transport, Some(JjTransport::BookmarkPush { .. }))
+                || match hooks_outside_lock_setting(self.main_root()) {
+                    Some(setting) => setting,
+                    None => session_push_hook_default,
+                });
 
         // Two identical commands from one session cannot both be intended: the
         // second would fire against state the first already changed. Now that a
@@ -4698,6 +4788,111 @@ impl Broker {
         } else {
             PushPlanning::NotApplicable
         };
+        let jj_command = if let Some(transport) = jj_transport {
+            let checked = (|| -> Result<Command, String> {
+                let target = resolved_target
+                    .as_ref()
+                    .ok_or("cannot prove the exact JJ remote")?;
+                let checkout = crate::GitRepo::discover(cwd).map_err(|error| error.to_string())?;
+                let current = checkout
+                    .resolve_remote_target(&target.remote_name, None)
+                    .map_err(|error| error.to_string())?;
+                if current.fetch_url != target.fetch_url || current.push_url != target.push_url {
+                    return Err("the JJ operation remote changed while it was queued".into());
+                }
+                let git = crate::git::git_command();
+                let program = git
+                    .get_program()
+                    .to_str()
+                    .ok_or("the verified Git executable path is not UTF-8")?;
+                let git_config = format!("git.executable-path={}", json!(program));
+                let mut command = Command::new("jj");
+                command.args(["--config", &git_config]);
+                match transport {
+                    JjTransport::FetchBranch(branch) => {
+                        let refspec = format!(
+                            "refs/heads/{branch}:refs/remotes/{}/{branch}",
+                            target.remote_name
+                        );
+                        if !repeatable_fetch || request.args.last() != Some(&refspec) {
+                            return Err(
+                                "cannot prove the single branch selected for JJ fetch".into()
+                            );
+                        }
+                        let branch = format!("exact:{branch}");
+                        command.args([
+                            "--ignore-working-copy",
+                            "git",
+                            "fetch",
+                            "--remote",
+                            &target.remote_name,
+                            "--branch",
+                            &branch,
+                        ]);
+                    }
+                    JjTransport::BookmarkPush {
+                        operation,
+                        bookmark,
+                        head,
+                        gated_base,
+                    } => {
+                        let Some(observed) = &remote_default_observation else {
+                            return Err(
+                                "cannot verify the train base on the remote default branch".into(),
+                            );
+                        };
+                        if observed.oid.as_deref() != Some(gated_base) {
+                            let tip = observed.oid.as_deref().unwrap_or("a missing ref");
+                            return Err(format!(
+                                "train gates used {gated_base}, but {} now reports {tip}; retry broker train against the current default branch",
+                                observed.remote_ref
+                            ));
+                        }
+                        if prechecked_plan.is_none() {
+                            return Err("the train push was not verified by a Git dry run".into());
+                        }
+                        let PushPlanning::Planned(plan) = &push_planning else {
+                            return Err("cannot prove the exact remote train push".into());
+                        };
+                        let destination = format!("refs/heads/{bookmark}");
+                        if !matches!(
+                            plan.destinations.as_slice(),
+                            [update] if update.destination_ref == destination
+                                && update.pre_push_sha.is_none() && update.proposed_sha == head
+                        ) || plan.remote != target.remote_name
+                        {
+                            return Err(
+                                "train push must create one new remote bookmark at the gated commit".into(),
+                            );
+                        }
+                        let bookmark = format!("exact:{bookmark}");
+                        command.args([
+                            "--at-operation",
+                            operation,
+                            "git",
+                            "push",
+                            "--remote",
+                            &target.remote_name,
+                            "--bookmark",
+                            &bookmark,
+                        ]);
+                    }
+                }
+                Ok(command)
+            })();
+            match checked {
+                Ok(command) => Some(command),
+                Err(reason) => {
+                    self.resolve_unstarted_operation(
+                        queued_operation_id,
+                        "jj_remote_revalidation_failed",
+                    );
+                    return Err(BrokerOpError::InvalidCoordinatedOperation { reason });
+                }
+            }
+        } else {
+            None
+        };
         // The counterpart for GitHub: what a create would produce, and the
         // number the repository already stands at. Taken here and not earlier
         // so the watermark is as close to the spawn as the lock allows --
@@ -4753,6 +4948,26 @@ impl Broker {
             return Err(BrokerOpError::InvalidCoordinatedOperation { reason });
         }
 
+        if let Some((number, expected)) = acceptance_candidate {
+            let _phase = crate::phase_telemetry::span("pr_merge_acceptance_revalidate");
+            let current = verify_github_origin(cwd, github_target.as_ref())
+                .and_then(|target| gh_pr_refs(&number, cwd, target));
+            if current.as_ref() != Ok(&expected) {
+                self.resolve_unstarted_operation(
+                    queued_operation_id,
+                    "merge_candidate_unconfirmed",
+                );
+                crate::phase_telemetry::add(
+                    "pr_merge_acceptance_candidate_unconfirmed",
+                    Duration::ZERO,
+                );
+                return Err(BrokerOpError::InvalidCoordinatedOperation {
+                    reason: format!(
+                        "PR #{number} changed or could not be verified after waiting for the merge lane; obtain current evidence and retry"
+                    ),
+                });
+            }
+        }
         // A bounded request may spend its entire budget in revalidation or
         // push planning. It has not started the provider command in this
         // case, so leave the prepared journal row failed rather than claiming
@@ -4784,6 +4999,9 @@ impl Broker {
             github_target.as_ref(),
             with_push_planning(json!({}), &push_planning),
         );
+        if jj_command.is_some() {
+            running_details["transport"] = json!("jj");
+        }
         if let Some(heartbeat) = operation_heartbeat.as_ref() {
             add_operation_liveness(&mut running_details, heartbeat.liveness(unix_now_ms()));
         }
@@ -4798,23 +5016,27 @@ impl Broker {
 
         // This is the spawn that performs the remote mutation, so the binary
         // it names is the whole point -- see `provider_command`.
-        let executable = provider_executable(request.provider);
-        let mut command = provider_command(request.provider);
-        let mut provider_args = pinned_push_args
-            .clone()
-            .unwrap_or_else(|| request.args.clone());
-        // Inserted right after the subcommand, before any `--` that ends the
-        // options, where `git push` accepts it. The repository opted in, the
-        // same hook already ran against these exact commits in the dry run
-        // above, and the plan was re-proven unchanged under the lock.
-        // Re-running it here would double the cost the opt-in exists to avoid
-        // (issues #138, #146).
-        if hooks_ran_outside_lock {
-            let after_subcommand =
-                git_subcommand_index(&provider_args).map_or(provider_args.len(), |index| index + 1);
-            provider_args.insert(after_subcommand, "--no-verify".into());
-        }
-        command.args(&provider_args);
+        let native_jj = jj_command.is_some();
+        let executable = if native_jj {
+            "jj"
+        } else {
+            provider_executable(request.provider)
+        };
+        let mut command = if let Some(command) = jj_command {
+            command
+        } else {
+            let mut command = provider_command(request.provider);
+            let mut provider_args = pinned_push_args.unwrap_or_else(|| request.args.clone());
+            // The hook already ran against these exact commits in the dry
+            // run, and the plan was re-proven unchanged under the lock.
+            if hooks_ran_outside_lock {
+                let after_subcommand = git_subcommand_index(&provider_args)
+                    .map_or(provider_args.len(), |index| index + 1);
+                provider_args.insert(after_subcommand, "--no-verify".into());
+            }
+            command.args(&provider_args);
+            command
+        };
         if request.provider == OperationProvider::Git {
             export_push_shape(&mut command, push_shape.as_ref());
         }
@@ -4826,7 +5048,8 @@ impl Broker {
         // status: a local pre-push hook can reject the command before any
         // transport child starts. Keep the trace private and use it only for
         // the journal; it must not alter the command's user-facing output.
-        let git_trace = (request.provider == OperationProvider::Git
+        let git_trace = (!native_jj
+            && request.provider == OperationProvider::Git
             && is_remote_git
             && effect != OperationEffect::Read)
             .then(|| tempfile::NamedTempFile::new().ok())
@@ -5010,6 +5233,9 @@ impl Broker {
                         &push_planning,
                     ),
                 );
+                if native_jj {
+                    details["transport"] = json!("jj");
+                }
                 if let Some(proof) = proven_push {
                     details["push_reconciliation"] = proof;
                 }
@@ -5071,6 +5297,13 @@ impl Broker {
                         provider_wait_ms: admission.elapsed_ms().saturating_sub(preparation_ms),
                     });
                 }
+                if killed_in_hook && operation.status == OperationStatus::Failed {
+                    return Err(BrokerOpError::PrePushHookTimedOut {
+                        operation_id: operation.id,
+                        repository,
+                        budget,
+                    });
+                }
                 return Err(BrokerOpError::CoordinatedOperationTimedOut {
                     provider: request.provider.as_str(),
                     operation_id: operation.id,
@@ -5095,6 +5328,9 @@ impl Broker {
                         &push_planning,
                     ),
                 );
+                if native_jj {
+                    details["transport"] = json!("jj");
+                }
                 if let Some(liveness) = operation_liveness {
                     add_operation_liveness(&mut details, liveness);
                 }
@@ -5379,6 +5615,9 @@ impl Broker {
                 ),
             )
         };
+        if native_jj {
+            details["transport"] = json!("jj");
+        }
         // One counter per way a failed remote write was settled, so the share
         // that still write-blocks is measurable.
         if is_remote_write && !output.status.success() {

@@ -1,0 +1,7 @@
+exit: 0
+--- stdout
+  aethyme broker metrics [--window <duration>] [--format json|table] [--json]
+      Cost/benefit accounting from safe local telemetry: broker command
+      latency, gate executions vs cache hits, and VCS train, rebase, conflict,
+      throughput, and starvation metrics from SQLite audit events.
+--- stderr

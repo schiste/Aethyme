@@ -173,12 +173,6 @@ pub(crate) fn neuter_for_test(check: Option<SafetyCheck>) {
     NEUTERED.with(|neutered| *neutered.borrow_mut() = check.into_iter().collect());
 }
 
-/// Skip every check in `checks` on this thread until cleared (tests only).
-#[cfg(test)]
-pub(crate) fn neuter_all_for_test(checks: &[SafetyCheck]) {
-    NEUTERED.with(|neutered| *neutered.borrow_mut() = checks.to_vec());
-}
-
 #[cfg(test)]
 fn neutered(check: SafetyCheck) -> bool {
     NEUTERED.with(|neutered| neutered.borrow().contains(&check))

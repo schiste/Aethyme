@@ -1368,6 +1368,32 @@ fn pr_opens_one_draft_and_then_reuses_it_unchanged() {
 }
 
 #[test]
+fn git_pr_audit_never_invokes_jj_in_the_session_checkout() {
+    let fixture = Fixture::new();
+    fixture.set_config_raw("[delivery]\npush_session_branches = true\n[vcs]\nbackend = \"git\"\n");
+    let (session, worktree) = fixture.session_with_commit();
+    std::fs::create_dir(worktree.join(".jj")).unwrap();
+    write_executable(
+        &fixture.bin.join("jj"),
+        "#!/bin/sh\ntouch \"$PWD/.jj/invoked\"\nprintf 'unexpected-change-id\\n'\n",
+    );
+
+    let pushed = json(&fixture.push(session, &["--pr"]));
+
+    assert_eq!(pushed["pr"]["number"], 7);
+    assert!(!worktree.join(".jj/invoked").exists());
+    let events =
+        std::fs::read_to_string(fixture.repo.join(".aethyme/telemetry/events.jsonl")).unwrap();
+    let audit = events
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|event| event["session_id"] == session && event["stage"] == "pr_push")
+        .expect("audit event for the pushed PR");
+    assert_eq!(audit["outcome"], "ok");
+    assert!(audit["jj_change_id"].is_null());
+}
+
+#[test]
 fn pr_opens_ready_when_trusted_default_branch_requests_it() {
     let fixture = Fixture::new();
     fixture.authorize(true);
@@ -2240,4 +2266,419 @@ fn reading_the_default_branch_leaves_the_recovery_plan_unchanged() {
         !plan.to_string().contains("refs/heads/main"),
         "the default branch never enters the recovery plan: {plan}"
     );
+}
+
+// Set AETHYME_TEST_REAL_JJ to an absolute executable path to exercise the
+// optional backend without enabling JJ in the surrounding pure-Git fixtures.
+fn real_jj_fixture() -> Option<Fixture> {
+    let jj = std::env::var_os("AETHYME_TEST_REAL_JJ")?;
+    let fixture = Fixture::new();
+    std::os::unix::fs::symlink(std::fs::canonicalize(jj).unwrap(), fixture.bin.join("jj")).unwrap();
+    git(&fixture.repo, &["config", "user.name", "Fixture"]);
+    git(
+        &fixture.repo,
+        &["config", "user.email", "fixture@example.invalid"],
+    );
+    fixture.set_config_raw("[vcs]\nbackend = 'jj'\n[delivery]\npush_session_branches = true\n");
+    fixture.git_env(&["remote", "set-head", "origin", "main"]);
+    Some(fixture)
+}
+
+fn run_real_jj_broker(fixture: &Fixture, args: &[&str]) -> Output {
+    let config = fixture.storage.owner_path().join("jj-config");
+    fixture.run_with_env(
+        args,
+        &[
+            ("XDG_CONFIG_HOME", config.to_str().unwrap()),
+            ("JJ_USER", "Fixture"),
+            ("JJ_EMAIL", "fixture@example.invalid"),
+        ],
+    )
+}
+
+fn successful_jj_broker(fixture: &Fixture, args: &[&str]) -> serde_json::Value {
+    let output = run_real_jj_broker(fixture, args);
+    assert!(
+        output.status.success(),
+        "{args:?}: {}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn colocated_sync_merges_published_history_and_preserves_pending_changes() {
+    let Some(fixture) = real_jj_fixture() else {
+        return;
+    };
+    let run = |args: &[&str]| successful_jj_broker(&fixture, args);
+    let started = run(&["start", "--task", "published sync", "--json"]);
+    let checkout = Path::new(started["worktree_path"].as_str().unwrap());
+    let session = started["id"].as_i64().unwrap().to_string();
+    let branch = started["branch"].as_str().unwrap();
+    fixture.commit(checkout, "session.txt", "session\n", "session change");
+    let published = git_output(checkout, &["rev-parse", "HEAD"]);
+    run(&["push", "--session", &session, "--json"]);
+    fixture.commit(&fixture.repo, "baseline.txt", "new base\n", "advance main");
+    git(
+        &fixture.repo,
+        &["push", "-q", fixture.remote.to_str().unwrap(), "main"],
+    );
+    let upstream = git_output(&fixture.remote, &["rev-parse", "refs/heads/main"]);
+    let pending = checkout.join("session.txt");
+    std::fs::write(&pending, "unsaved\n").unwrap();
+    let sync = ["sync", "--session", &session, "--json"];
+    let refused = run_real_jj_broker(&fixture, &sync);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stdout).contains("clean working copy"));
+    assert_eq!(std::fs::read_to_string(&pending).unwrap(), "unsaved\n");
+    assert_eq!(git_output(checkout, &["rev-parse", "HEAD"]), published);
+
+    std::fs::write(&pending, "session\n").unwrap();
+    let synced = run(&sync);
+    assert_eq!(synced["outcome"], "synced", "{synced}");
+    assert_eq!(synced["strategy"], "merge", "{synced}");
+    assert_eq!(git_output(checkout, &["rev-parse", "HEAD^1"]), published);
+    assert_eq!(git_output(checkout, &["rev-parse", "HEAD^2"]), upstream);
+    assert_eq!(
+        git_output(
+            &fixture.remote,
+            &["rev-parse", &format!("refs/heads/{branch}")]
+        ),
+        published,
+    );
+    assert_eq!(run(&sync)["outcome"], "already_current");
+    let ledger =
+        std::fs::read_to_string(fixture.repo.join(".aethyme/telemetry/events.jsonl")).unwrap();
+    let merge_event = ledger
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|event| {
+            event["stage"] == "rebase_sync"
+                && event["outcome"] == "ok"
+                && event["metadata_json"]["strategy"] == "merge"
+        })
+        .unwrap();
+    assert_eq!(merge_event["metadata_json"]["rebased"], false);
+    assert_eq!(merge_event["metadata_json"]["rebase_count"], 0);
+}
+
+#[test]
+fn colocated_workspace_lifecycle_preserves_canonical_git_files() {
+    let Some(fixture) = real_jj_fixture() else {
+        return;
+    };
+    let tracked = fixture.repo.join("tracked.txt");
+    std::fs::write(&tracked, "staged change\n").unwrap();
+    git(&fixture.repo, &["add", "tracked.txt"]);
+    std::fs::write(&tracked, "staged and unstaged changes\n").unwrap();
+    let local_note = fixture.repo.join("local-note.txt");
+    std::fs::write(&local_note, "untracked canonical file\n").unwrap();
+    let status = || git_output(&fixture.repo, &["status", "--porcelain=v1"]);
+    let staged = || git_output(&fixture.repo, &["diff", "--cached", "--binary"]);
+    let unstaged = || git_output(&fixture.repo, &["diff", "--binary"]);
+    let baseline_status = status();
+    let baseline_staged = staged();
+    let baseline_unstaged = unstaged();
+    assert_eq!(baseline_status, "MM tracked.txt\n?? local-note.txt");
+
+    let verify_checkout = || {
+        assert_eq!(status(), baseline_status);
+        assert_eq!(staged(), baseline_staged);
+        assert_eq!(unstaged(), baseline_unstaged);
+        assert_eq!(
+            std::fs::read_to_string(&local_note).unwrap(),
+            "untracked canonical file\n"
+        );
+    };
+    let started = successful_jj_broker(
+        &fixture,
+        &["start", "--task", "exercise canonical checkout", "--json"],
+    );
+    let worktree = Path::new(started["worktree_path"].as_str().unwrap());
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("tracked.txt")).unwrap(),
+        "base\n"
+    );
+    assert!(!worktree.join("local-note.txt").exists());
+    verify_checkout();
+
+    // Provisioning and forgetting each snapshot the canonical JJ workspace.
+    // A file created after init must stay untracked during cleanup as well.
+    let later_note = fixture.repo.join("later-note.txt");
+    std::fs::write(&later_note, "created after JJ init\n").unwrap();
+    let session_id = started["id"].as_i64().unwrap().to_string();
+    successful_jj_broker(&fixture, &["finish", "--session", &session_id, "--json"]);
+    assert!(!worktree.exists());
+    assert!(status().lines().any(|line| line == "?? later-note.txt"));
+    std::fs::remove_file(later_note).unwrap();
+    verify_checkout();
+}
+
+#[test]
+fn colocated_train_runs_git_pre_push_before_native_bookmark_transfer() {
+    let Some(fixture) = real_jj_fixture() else {
+        return;
+    };
+    let run = |args: &[&str]| run_real_jj_broker(&fixture, args);
+    let successful = |args: &[&str]| successful_jj_broker(&fixture, args);
+    let mut sessions = Vec::new();
+    for file in ["first.txt", "second.txt"] {
+        let started = successful(&["start", "--task", file, "--json"]);
+        let worktree = Path::new(started["worktree_path"].as_str().unwrap());
+        fixture.commit(worktree, file, "session change\n", &format!("add {file}"));
+        sessions.push(started["id"].as_i64().unwrap());
+    }
+    fixture.commit(
+        &fixture.repo,
+        "baseline.txt",
+        "new base\n",
+        "default branch advanced",
+    );
+    // Advance the server without using the configured remote alias so this
+    // push cannot refresh the local tracking ref that sync is meant to fetch.
+    git(
+        &fixture.repo,
+        &["push", "-q", fixture.remote.to_str().unwrap(), "main"],
+    );
+    let pushed_base = git_output(&fixture.remote, &["rev-parse", "refs/heads/main"]);
+    assert_ne!(fixture.tracking_main(), pushed_base);
+    for id in &sessions {
+        let sync = successful(&["sync", "--session", &id.to_string(), "--json"]);
+        assert_eq!(sync["default_commit"], pushed_base, "{sync}");
+        assert_eq!(sync["fetched"], true, "{sync}");
+        let report = successful(&["submit", "--session", &id.to_string(), "--json"]);
+        assert_eq!(report["entry"]["status"], "verified");
+    }
+
+    let hooks = fixture.storage.owner_path().join("train-hooks");
+    std::fs::create_dir(&hooks).unwrap();
+    git(
+        &fixture.repo,
+        &["config", "core.hooksPath", hooks.to_str().unwrap()],
+    );
+    let hook = hooks.join("pre-push");
+    write_executable(
+        &hook,
+        "#!/bin/sh\necho 'fixture pre-push refused' >&2\nexit 41\n",
+    );
+    let rejected = run(&["train", "--json"]);
+    assert!(!rejected.status.success());
+    assert!(
+        String::from_utf8_lossy(&rejected.stdout).contains("fixture pre-push refused")
+            || String::from_utf8_lossy(&rejected.stderr).contains("fixture pre-push refused")
+    );
+    assert!(git_output(&fixture.remote, &["for-each-ref", "refs/heads/agent/"]).is_empty());
+
+    fixture.commit(
+        &fixture.repo,
+        "advanced.txt",
+        "arrived during the pre-push check\n",
+        "advance the default branch again",
+    );
+    let next_base = git_output(&fixture.repo, &["rev-parse", "HEAD"]);
+    write_executable(
+        &hook,
+        &format!("#!/bin/sh\ngit push --no-verify origin {next_base}:refs/heads/main\n"),
+    );
+    let stale = run(&["push", "--train", "--json"]);
+    assert!(!stale.status.success());
+    let stale_report: serde_json::Value = serde_json::from_slice(&stale.stdout).unwrap();
+    assert!(
+        stale_report["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("retry broker train")),
+        "{stale_report}"
+    );
+    assert!(git_output(&fixture.remote, &["for-each-ref", "refs/heads/agent/"]).is_empty());
+
+    write_executable(&hook, "#!/bin/sh\nexit 0\n");
+    std::fs::write(
+        fixture.repo.join("local-note.txt"),
+        "untracked after init\n",
+    )
+    .unwrap();
+    let train = successful(&["train", "--json"]);
+    assert_eq!(
+        git_output(&fixture.repo, &["status", "--porcelain=v1"]),
+        "?? local-note.txt"
+    );
+    assert_eq!(train["base_target_sha"], next_base);
+    let branch = train["branch"].as_str().unwrap();
+    let head = train["head_commit_sha"].as_str().unwrap();
+    assert_eq!(train["session_ids"], serde_json::json!(sessions));
+    assert_eq!(train["pr_number"], 7);
+    assert_eq!(
+        git_output(
+            &fixture.remote,
+            &["rev-parse", &format!("refs/heads/{branch}")]
+        ),
+        head
+    );
+    let operations = fixture.broker().store().coordinated_operations().unwrap();
+    assert!(operations.iter().any(|operation| {
+        operation.scope.ends_with(":push")
+            && operation.details_json.as_deref().is_some_and(|details| {
+                serde_json::from_str::<serde_json::Value>(details).unwrap()["transport"] == "jj"
+            })
+    }));
+    assert!(
+        operations.iter().any(|operation| {
+            operation.command_json.contains("\"fetch\"")
+                && operation.command_json.contains("refs/remotes/origin/main")
+                && operation.status.as_str() == "succeeded"
+                && operation.details_json.as_deref().is_some_and(|details| {
+                    serde_json::from_str::<serde_json::Value>(details).unwrap()["transport"] == "jj"
+                })
+        }),
+        "expected the exact native fetch in the operation journal: {operations:#?}"
+    );
+}
+
+#[test]
+fn colocated_train_and_sync_write_runtime_audit_events() {
+    let Some(fixture) = real_jj_fixture() else {
+        return;
+    };
+    let started_at = std::time::Instant::now();
+    let run = |args: &[&str]| successful_jj_broker(&fixture, args);
+    let start = |name| {
+        let report = run(&["start", "--task", name, "--json"]);
+        (
+            report["id"].as_i64().unwrap(),
+            PathBuf::from(report["worktree_path"].as_str().unwrap()),
+        )
+    };
+    let (conflicted_id, conflicted_path) = start("sync audit");
+    fixture.commit(
+        &conflicted_path,
+        "tracked.txt",
+        "agent\n",
+        "change tracked file",
+    );
+    fixture.commit(
+        &fixture.repo,
+        "tracked.txt",
+        "upstream\n",
+        "advance tracked file",
+    );
+    git(
+        &fixture.repo,
+        &["push", "-q", fixture.remote.to_str().unwrap(), "main"],
+    );
+    let base = git_output(&fixture.remote, &["rev-parse", "refs/heads/main"]);
+    let conflict = run(&["sync", "--all", "--json"]);
+    assert_eq!(conflict["failures"], serde_json::json!([]));
+    assert_eq!(
+        conflict["reports"][0]["conflicts"],
+        serde_json::json!(["tracked.txt"])
+    );
+    let notice = conflicted_path.join(".aethyme/broker-action-required.md");
+    assert!(notice.is_file());
+    std::fs::write(conflicted_path.join("tracked.txt"), "resolved\n").unwrap();
+    let resolved = run(&["sync", "--all", "--json"]);
+    assert_eq!(resolved["reports"][0]["conflicts"], serde_json::json!([]));
+    assert!(!notice.exists());
+
+    let (first_id, first_path) = start("train audit first");
+    let (second_id, second_path) = start("train audit second");
+    let train_file = "train conflict.txt";
+    for (id, path, text) in [
+        (first_id, first_path, "first\n"),
+        (second_id, second_path, "second\n"),
+    ] {
+        fixture.commit(&path, train_file, text, "add shared path");
+        let submitted = run(&["submit", "--session", &id.to_string(), "--json"]);
+        assert_eq!(submitted["entry"]["status"], "verified");
+    }
+    let train = run(&["train", "--json"]);
+    assert_eq!(train["session_ids"], serde_json::json!([first_id]));
+    let train_id = train["train_id"].as_str().unwrap();
+
+    let mirror =
+        std::fs::read_to_string(fixture.repo.join(".aethyme/telemetry/events.jsonl")).unwrap();
+    let events = mirror
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    let session_event = |id, stage| {
+        events
+            .iter()
+            .find(|event| event["session_id"] == id && event["stage"] == stage)
+            .unwrap_or_else(|| panic!("missing runtime {stage} event for session {id}"))
+    };
+    let database = rusqlite::Connection::open(fixture.repo.join(".aethyme/broker.db")).unwrap();
+    for (id, stage, outcome, expected_base, paths) in [
+        (conflicted_id, "workspace_create", "ok", None, &[][..]),
+        (
+            conflicted_id,
+            "rebase_sync",
+            "conflict",
+            Some(base.as_str()),
+            &["tracked.txt"][..],
+        ),
+        (
+            conflicted_id,
+            "conflict_detected",
+            "conflict",
+            Some(base.as_str()),
+            &["tracked.txt"][..],
+        ),
+        (
+            conflicted_id,
+            "conflict_resolved",
+            "ok",
+            Some(base.as_str()),
+            &["tracked.txt"][..],
+        ),
+        (
+            second_id,
+            "train_bisect",
+            "bisected",
+            Some(base.as_str()),
+            &[train_file][..],
+        ),
+        (
+            first_id,
+            "train_assemble",
+            "ok",
+            Some(base.as_str()),
+            &[][..],
+        ),
+        (first_id, "pr_push", "ok", Some(base.as_str()), &[][..]),
+    ] {
+        let event = session_event(id, stage);
+        assert_eq!(event["outcome"], outcome, "{event}");
+        let creation = session_event(id, "workspace_create");
+        assert!(!creation["trace_id"].as_str().unwrap().is_empty());
+        assert_eq!(event["trace_id"], creation["trace_id"]);
+        assert_eq!(event["conflicted_files_json"], serde_json::json!(paths));
+        if let Some(expected_base) = expected_base {
+            assert_eq!(event["base_target_sha"], expected_base);
+        }
+        let duration = event["duration_ms"].as_u64().unwrap();
+        assert!(u128::from(duration) <= started_at.elapsed().as_millis());
+        if stage == "conflict_resolved" {
+            assert!(duration > 0);
+        }
+        if stage.starts_with("train_") || stage == "pr_push" {
+            assert_eq!(event["train_id"], train_id);
+        }
+        let row: (String, String, i64, String) = database
+            .query_row(
+                "SELECT trace_id, stage, duration_ms, conflicted_files_json
+                 FROM broker_events WHERE event_id = ?1",
+                [event["event_id"].as_i64().unwrap()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(event["trace_id"], row.0);
+        assert_eq!(event["stage"], row.1);
+        assert_eq!(event["duration_ms"], row.2);
+        assert_eq!(
+            event["conflicted_files_json"],
+            serde_json::from_str::<serde_json::Value>(&row.3).unwrap()
+        );
+    }
 }
