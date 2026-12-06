@@ -107,9 +107,12 @@ def evaluate(binary, git, output):
             row = json.loads(line)
             counts = {name: count for name, count in row.get('phase_counts', {}).items()
                       if name.startswith('review_run_')}
+            times = {name: duration for name, duration in row.get('phase_timings_ms', {}).items()
+                     if name.startswith('review_run_')}
+            # The compact telemetry format omits a count of one for timed phases.
+            for name in times:
+                counts.setdefault(name, 1)
             if counts.get('review_run_snapshot_read'):
-                times = {name: duration for name, duration in row.get('phase_timings_ms', {}).items()
-                         if name.startswith('review_run_')}
                 metrics.append({'counts': counts, 'timings_ms': times})
         if len(metrics) != 2 or [m['counts'].get('review_run_base_unproven', 0) for m in metrics] != [0, 1]:
             raise RuntimeError('Playground metrics did not distinguish live and unproven bases')
