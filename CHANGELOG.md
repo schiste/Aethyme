@@ -4,6 +4,25 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.230] - 2026-12-06
+
+### Fixed
+
+- **The artifact-use reconciler paces every removal.** A removal that the lock-free plan did not foresee is refused when nothing was planned for it, for example when a checkout is retired or a producer dies between the plan and taking the locks. The pass stops at that key and resumes there on the next run. Counter: `artifact_use_reconcile_unplanned_removal_refused` (#2219).
+- **A lock left with no marker directory is repaired only with proof that the checkout is idle.**
+  - **The rule:** the directory is recreated only when the process snapshot shows the checkout clear, or when every owning session has been idle for 3 days (or is closed) and the snapshot does not show it in use.
+  - **What is not evidence:** a lock file's mtime is set when the file is created and never changes.
+  - **Otherwise:** the key is kept, with counter `artifact_use_reconcile_kept_repair_unproven` (#2219).
+
+### Added
+
+- **Spans:** `artifact_use_reconcile_plan` and `artifact_use_reconcile_gather`.
+- **Docs:** the reconciler's rules are stated in one place in `cross-process-consumers.md` (#2219).
+
+### Build and release
+
+- **No CI change in this release:** the per-release CI rule is waived for the cleanup work.
+
 ## [0.8.229] - 2026-12-06
 
 ### Added
