@@ -10705,6 +10705,13 @@ impl Broker {
                         Some(&payload),
                     )?;
                     report.removed.push(removed);
+                    // The checkout is gone: release the producers' lock first,
+                    // then remove its artifact-use layout if no marker is left.
+                    drop(_artifact_use_reclaimer);
+                    crate::artifact_use_reconcile::release_layout_of_removed_checkout(
+                        self.main_root(),
+                        &candidate.worktree,
+                    );
                 }
                 Err(error) => keep_it(&mut report, format!("removal failed: {error}")),
             }

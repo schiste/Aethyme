@@ -5549,6 +5549,11 @@ impl Broker {
             }
             require_worktree_path_absent(&worktree_path, session_id)?;
             self.mark_removed_checkout_sessions_cleaned(&[session_id], session_id)?;
+            drop(_artifact_use_reclaimer);
+            crate::artifact_use_reconcile::release_layout_of_removed_checkout(
+                self.main_root(),
+                &worktree_path,
+            );
             return Ok(());
         }
         // Recorded sizes, not a walk: removal needs the provenance verdict,
@@ -5843,6 +5848,11 @@ impl Broker {
                 .delete_branch_ref_checked(&session.branch, &branch_tip)?;
         }
         self.mark_removed_checkout_sessions_cleaned(&removed_checkout_session_ids, session_id)?;
+        drop(_artifact_use_reclaimer);
+        crate::artifact_use_reconcile::release_layout_of_removed_checkout(
+            self.main_root(),
+            &worktree_path,
+        );
         Ok(())
     }
 
@@ -7006,6 +7016,57 @@ mod registered_removal_failure_tests {
                 .copied(),
             Some(1)
         );
+    }
+
+    /// The artifact-use layout of a checkout the cleanup just removed goes in
+    /// the same step, once nothing is left in its marker directory.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn cleanup_removes_the_artifact_use_layout_of_the_checkout_it_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = repository_with_ignored_cleanup_fixture(tmp.path());
+        let storage = crate::test_storage::TestStorage::new();
+        let mut broker = storage.open(&root).unwrap();
+        let (session, worktree) =
+            start_represented_cleanup_session(&mut broker, "layout removed with checkout");
+        broker.close(session.id).unwrap();
+        let runtime = broker
+            .main_root()
+            .join(".aethyme")
+            .join("run")
+            .join("artifact-use");
+        // A producer that finished leaves its layout behind.
+        drop(
+            crate::file_lock::artifact_use::begin_artifact_use(
+                broker.main_root(),
+                &worktree,
+                session.id,
+                "test:finished-gate",
+            )
+            .unwrap(),
+        );
+        for entry in std::fs::read_dir(
+            std::fs::read_dir(&runtime)
+                .unwrap()
+                .find_map(|entry| {
+                    let path = entry.unwrap().path();
+                    path.to_string_lossy().ends_with(".markers").then_some(path)
+                })
+                .unwrap(),
+        )
+        .unwrap()
+        {
+            std::fs::remove_file(entry.unwrap().path()).unwrap();
+        }
+        assert!(std::fs::read_dir(&runtime).unwrap().count() > 0);
+
+        broker.cleanup(session.id, true).unwrap();
+        assert!(!worktree.exists());
+        let left: Vec<_> = std::fs::read_dir(&runtime)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(left.is_empty(), "layout left behind: {left:?}");
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

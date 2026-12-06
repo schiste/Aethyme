@@ -39,6 +39,18 @@ exit: 0
       Uncertain processes and unmatched historical identities remain blocked;
       stopped applies report removed, retained and unknown markers; this never
       removes the checkout or its broker records.
+  aethyme broker gc artifact-use reconcile-all [--apply] [--json]
+      Reconcile the whole artifact-use directory of this repository with
+      reality: markers and lock files left by retired or removed checkouts and
+      killed producers. A plan by default; --apply removes. A key whose lock is
+      held is skipped. A marker is removed only when its checkout is gone or
+      replaced and its producer is not proven present, or its checkout is live
+      and its producer is proven exited, or it is a pre-dispatch marker older
+      than the park idle window whose checkout no process uses and whose
+      session is idle. A key's lock files are removed only when its checkout is
+      gone, nothing is left in its marker directory and no open session
+      records it. The GC worker runs the same pass hourly, at most 2,000 file
+      removals per run.
   aethyme broker gc sweep [--json]
       Run the unattended build-artifact sweep now with its full budget
       (scaled up when disk is below the gate headroom), ignoring its daily

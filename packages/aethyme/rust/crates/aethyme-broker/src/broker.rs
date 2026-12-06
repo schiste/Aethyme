@@ -3996,7 +3996,7 @@ mod leases;
 mod missing_checkout;
 mod owners;
 mod park;
-pub(crate) use park::{command_restores_parked_checkout, parked_checkout_in};
+pub(crate) use park::{PARK_IDLE_AFTER_MS, command_restores_parked_checkout, parked_checkout_in};
 mod remote_heads;
 mod retire;
 mod retire_deadline;

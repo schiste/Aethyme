@@ -3622,6 +3622,13 @@ impl Broker {
         // The checkout is in the trash either way; a failed record is
         // reconciled by the next run from the tombstone.
         self.record_trashed_session_cleaned(session_id);
+        // The checkout is gone: release the producers' lock first, then
+        // remove its artifact-use layout if no marker is left in it.
+        drop(_artifact_use);
+        crate::artifact_use_reconcile::release_layout_of_removed_checkout(
+            self.main_root(),
+            &worktree,
+        );
         // The closed session's leases go only now that the checkout is gone,
         // so a keep after the claim leaves them as they were.
         if deadline.release_leases {

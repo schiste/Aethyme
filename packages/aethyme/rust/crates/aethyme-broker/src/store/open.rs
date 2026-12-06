@@ -30,6 +30,16 @@ const PEER_LIVE_LEASES_IN_PATH_RANGE_SQL: &str = "SELECT peer.session_id, peer.p
        AND (peer.expires_at IS NULL OR peer.expires_at > ?4)
        AND peer_session.status IN ('active', 'idle', 'stale')";
 
+/// One session's checkout path and liveness (see
+/// [`BrokerStore::session_checkout_rows`]).
+#[derive(Debug, Clone)]
+pub(crate) struct SessionCheckoutRow {
+    pub(crate) worktree_path: String,
+    pub(crate) status: SessionStatus,
+    pub(crate) cleanup_state: SessionCleanupState,
+    pub(crate) last_activity_at: i64,
+}
+
 fn replace_implicit_leases_in_tx(
     tx: &Transaction<'_>,
     session_id: i64,
@@ -1338,6 +1348,42 @@ impl BrokerStore {
         let mut sessions = Vec::new();
         for row in rows {
             sessions.push(row??);
+        }
+        Ok(sessions)
+    }
+
+    /// Every session's checkout path and liveness, whatever its state, and
+    /// nothing else of its row: the whole-inventory artifact-use reconciler
+    /// maps checkout keys back to sessions with it. A cleaned or closed
+    /// session reports that state, as [`Session::status`] does.
+    pub(crate) fn session_checkout_rows(&self) -> Result<Vec<SessionCheckoutRow>, BrokerError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, worktree_path, status, cleanup_state, last_activity_at FROM sessions",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })?;
+        let mut sessions = Vec::new();
+        for row in rows {
+            let (_, worktree_path, status, cleanup_state, last_activity_at) = row?;
+            let cleanup_state = SessionCleanupState::parse(&cleanup_state)?;
+            let status = match cleanup_state {
+                SessionCleanupState::Closed => SessionStatus::Closed,
+                SessionCleanupState::Cleaned => SessionStatus::Cleaned,
+                SessionCleanupState::Open => SessionStatus::parse(&status)?,
+            };
+            sessions.push(SessionCheckoutRow {
+                worktree_path,
+                status,
+                cleanup_state,
+                last_activity_at,
+            });
         }
         Ok(sessions)
     }

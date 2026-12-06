@@ -26,6 +26,7 @@ pub mod analysis_view;
 mod archive_cleanup;
 mod artifact_catalog;
 mod artifact_claim;
+mod artifact_use_reconcile;
 mod atomic_file;
 pub mod attribution;
 pub mod audit;

@@ -2249,10 +2249,72 @@ fn artifact_use_refusal_message(
     )
 }
 
+/// `gc artifact-use reconcile-all [--apply]`: the whole-inventory pass.
+fn run_gc_artifact_use_reconcile_all(parsed: Parsed) -> Result<(), UsageError> {
+    let broker = open_broker(true)?;
+    let report = broker
+        .artifact_use_reconcile_all(parsed.apply)
+        .map_err(|error| {
+            UsageError::Message(format!("artifact-use reconciliation failed: {error}"))
+        })?;
+    if parsed.json {
+        out!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    let verb = if report.applied {
+        "removed"
+    } else {
+        "would remove"
+    };
+    out!(
+        "Artifact-use reconciliation ({}):",
+        if report.applied { "applied" } else { "plan" }
+    );
+    out!("  keys examined: {}", report.examined);
+    out!("  keys skipped, lock held: {}", report.kept_live);
+    out!("  markers {verb}: {}", report.markers_removed);
+    out!(
+        "  markers kept, producer present: {}",
+        report.kept_producer_alive
+    );
+    out!("  markers or keys kept, unproven: {}", report.kept_unproven);
+    out!(
+        "  layouts {verb} (lock files and marker directory): {}",
+        report.layout_removed
+    );
+    out!("  files {verb}: {}", report.files_removed);
+    if report.failed > 0 {
+        out!("  failed: {}", report.failed);
+    }
+    if report.capped {
+        out!("  stopped at its cap, deadline or pacer; run again to continue");
+    }
+    for verdict in &report.markers {
+        out!(
+            "  marker {}.. {} on a {:?} checkout: {:?} ({})",
+            verdict.key,
+            verdict.phase,
+            verdict.checkout,
+            verdict.action,
+            verdict.reason
+        );
+    }
+    if report.markers_truncated {
+        out!("  (marker list truncated; use --json for the counts)");
+    }
+    if !report.applied {
+        out!("  apply with: aethyme broker gc artifact-use reconcile-all --apply");
+    }
+    Ok(())
+}
+
 fn run_gc_artifact_use_reconcile(parsed: Parsed) -> Result<(), UsageError> {
+    if parsed.positional.len() == 2 && parsed.positional[1] == "reconcile-all" {
+        return run_gc_artifact_use_reconcile_all(parsed);
+    }
     if parsed.positional.len() != 4 || parsed.positional[1] != "reconcile" {
         return Err(UsageError::Message(
-            "usage: aethyme broker gc artifact-use reconcile <plan|apply> <exact-session-id> [--confirm <sha256>] [--json]".into(),
+            "usage: aethyme broker gc artifact-use reconcile <plan|apply> <exact-session-id> [--confirm <sha256>] [--json], or aethyme broker gc artifact-use reconcile-all [--apply] [--json]".into(),
         ));
     }
     let action = parsed.positional[2].as_str();

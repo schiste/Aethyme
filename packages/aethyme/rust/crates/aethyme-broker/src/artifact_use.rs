@@ -20,6 +20,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+#[path = "artifact_use_inventory.rs"]
+pub(crate) mod inventory;
+
 const LEGACY_MARKER_SCHEMA_VERSION: u32 = 1;
 const STABLE_MARKER_SCHEMA_VERSION: u32 = 2;
 /// Names the inventory rule that lists a schema-1 marker whose only
