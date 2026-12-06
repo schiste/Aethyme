@@ -6643,11 +6643,15 @@ fn run_gate_command_inner(
         }
         let wait_error = child.wait().err();
         let settlement = if gate_process_group_absent(process_group) {
-            artifact_use
-                .producer_mut()
-                .expect("producer was present")
-                .finish_verified_quiescence(&mut child)
-                .err()
+            let producer = artifact_use.producer_mut().expect("producer was present");
+            // A failed identity capture leaves no process identity: the child
+            // was killed and reaped above and its group is absent, which is
+            // the proof `finish_reaped_without_identity` requires.
+            if producer.has_process_identity() {
+                producer.finish_verified_quiescence(&mut child).err()
+            } else {
+                producer.finish_reaped_without_identity(&mut child).err()
+            }
         } else {
             Some(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
@@ -8252,6 +8256,77 @@ mod tests {
         assert!(
             filter_observed.exists(),
             "the working-tree clean filter must observe the marker before it can write"
+        );
+    }
+
+    /// A gate whose child ran but whose process identity could not be
+    /// captured: the gate kills and reaps it and clears the marker instead of
+    /// leaving a `pre_dispatch` file no reconciler may remove.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_identity_capture_clears_the_marker_after_the_child_is_reaped() {
+        let owner = tempfile::tempdir().unwrap();
+        let checkout_root = owner.path().join("checkout");
+        init_repo(&checkout_root);
+        let checkout = GitRepo::discover(&checkout_root).unwrap();
+        let database = owner.path().join("broker.db");
+        let mut store = BrokerStore::open(&database).unwrap();
+        let gate = synthetic_gate("capture-failure", false, "true");
+        let progress = Lines::default();
+        let admission_host = SequencedAdmissionHost::new(vec![None]);
+        let recorder = crate::phase_telemetry::Recorder::default();
+        crate::file_lock::artifact_use::FAIL_IDENTITY_CAPTURE.with(|flag| flag.set(true));
+        let outcomes = {
+            let _installed = crate::phase_telemetry::install(recorder.clone());
+            run_selections_with_admission(
+                &mut store,
+                &checkout_root,
+                &checkout,
+                vec![Selection {
+                    gate: &gate,
+                    triggered_by: None,
+                    owner_paths: Vec::new(),
+                }],
+                None,
+                CachePolicy::Use,
+                GateRuntimeContext {
+                    fresh_checkout: false,
+                    slot_handoff: None,
+                    progress: &progress,
+                    admission_host: &admission_host,
+                    deadline: None,
+                    comparison_base: None,
+                    storage: GateStorageLocations::default(),
+                },
+                |_, _| None,
+                |_, _, _, _| None,
+            )
+        };
+        crate::file_lock::artifact_use::FAIL_IDENTITY_CAPTURE.with(|flag| flag.set(false));
+        let outcomes = outcomes.unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert_ne!(
+            outcomes[0].status,
+            GateStatus::Pass,
+            "a gate that could not be tracked does not pass"
+        );
+        let runtime = checkout_root.join(".aethyme/run/artifact-use");
+        let markers = std::fs::read_dir(&runtime)
+            .unwrap()
+            .filter_map(|entry| {
+                let path = entry.unwrap().path();
+                path.to_string_lossy().ends_with(".markers").then_some(path)
+            })
+            .flat_map(|dir| std::fs::read_dir(dir).unwrap())
+            .count();
+        assert_eq!(markers, 0, "the marker was cleared");
+        assert_eq!(
+            recorder
+                .totals()
+                .1
+                .get("artifact_use_marker_cleared_after_capture_failure")
+                .copied(),
+            Some(1)
         );
     }
 

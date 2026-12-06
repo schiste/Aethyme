@@ -52,6 +52,14 @@ const ARTIFACT_LAYOUT_LOCK_POLL: Duration = Duration::from_millis(10);
 const LAYOUT_REINITIALIZE_ATTEMPTS: u32 = 4;
 static NEXT_MARKER_NONCE: AtomicU64 = AtomicU64::new(1);
 
+// Test seam: makes the process start identity capture fail, as it does when
+// the start token cannot be read.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_IDENTITY_CAPTURE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 /// Immutable owned-process identity captured at the dispatch boundary. The
 /// start token is opaque and comparable only on the host that created the
 /// marker.
@@ -830,8 +838,76 @@ impl ArtifactUseProducer {
                 ));
             }
         };
+        #[cfg(test)]
+        if FAIL_IDENTITY_CAPTURE.with(std::cell::Cell::get) {
+            return Err(io::Error::other(
+                "injected process start identity capture failure",
+            ));
+        }
         self.marker.process = Some(ProcessStartIdentity::capture(pid, process_group)?);
         self.persist_marker()
+    }
+
+    /// Whether this producer holds a process identity for its marker: the
+    /// identity capture after dispatch succeeded.
+    pub(crate) fn has_process_identity(&self) -> bool {
+        self.marker.process.is_some()
+    }
+
+    /// Clear the marker of a child whose dispatch happened but whose process
+    /// identity could not be captured, after the caller killed and reaped it.
+    ///
+    /// Without an identity the marker file stays `pre_dispatch`, which no
+    /// reconciler may remove on the lock alone, so a failed capture used to
+    /// leak it. Here the caller proves the child is gone itself: it owns the
+    /// child, so a reaped child cannot be recycled into another process, and
+    /// its process group (the group the gate created for it, whose id is the
+    /// child's PID) must be confirmed absent. Refuses unless both hold;
+    /// anything else keeps the marker.
+    pub(crate) fn finish_reaped_without_identity(
+        &mut self,
+        child: &mut std::process::Child,
+    ) -> io::Result<()> {
+        if self.marker_removed || self.marker.process.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "artifact-use marker is settled or already has a process identity",
+            ));
+        }
+        if child.try_wait()?.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "artifact-use command child is not reaped",
+            ));
+        }
+        #[cfg(unix)]
+        {
+            let group = i32::try_from(child.id()).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "supervised child PID cannot be represented as a process group",
+                )
+            })?;
+            if group <= 1 || !crate::gates::gate_process_group_absent(group) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "artifact-use process group is present or could not be confirmed absent",
+                ));
+            }
+            self.remove_marker()?;
+            crate::phase_telemetry::add(
+                "artifact_use_marker_cleared_after_capture_failure",
+                Duration::ZERO,
+            );
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "artifact-use process settlement is unavailable on this platform",
+            ))
+        }
     }
 
     /// Clear a marker only when dispatch is known not to have occurred.
@@ -1118,8 +1194,9 @@ pub(crate) fn try_artifact_use_reclaimer_past_exited_producers(
 /// spawn and persisting `running`, leaving an orphan child (the process-use
 /// check covers it; the quiet window only makes a live orphan unlikely), and
 /// (b) `ProcessStartIdentity::capture` fails, so the file stays `pre_dispatch`
-/// after a real dispatch and `finish_verified_quiescence` then refuses to
-/// remove it. (b) is a known source of leaked markers. The mtime is a
+/// after a real dispatch. The gate now kills and reaps such a child itself and
+/// clears the marker (`finish_reaped_without_identity`); (b) remains the
+/// source of markers leaked before that, and of any a supervisor death leaves. The mtime is a
 /// heuristic: a forward clock jump, or a restore that keeps mtimes, can pass a
 /// marker early, and only the process-use check backs that up. A younger
 /// marker still blocks. Markers are never removed here. Returns the attempt,
@@ -3179,6 +3256,112 @@ mod tests {
             try_artifact_use_reclaimer(primary.path(), &checkout).unwrap(),
             ArtifactUseReclaimTry::Blocked(ArtifactUseReclaimBlock::UnknownProducer { .. })
         ));
+    }
+
+    /// A gate-like child: its own process group, so the group id is its PID.
+    #[cfg(unix)]
+    fn spawn_group_leader(script: &str) -> std::process::Child {
+        use std::os::unix::process::CommandExt;
+        std::process::Command::new("sh")
+            .args(["-c", script])
+            .process_group(0)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    fn wait_for_group_absent(group: i32) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !crate::gates::gate_process_group_absent(group) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reaped_child_without_identity_clears_its_marker() {
+        let primary = tempfile::tempdir().unwrap();
+        let checkout = checkout(primary.path(), "checkout");
+        let mut producer = begin(primary.path(), &checkout, 31, "gate:31:capture-failure");
+        let mut child = spawn_group_leader("sleep 60");
+        let group = child.id() as i32;
+        FAIL_IDENTITY_CAPTURE.with(|flag| flag.set(true));
+        let started = producer.mark_process_started(&child, group);
+        FAIL_IDENTITY_CAPTURE.with(|flag| flag.set(false));
+        assert!(started.is_err());
+        assert!(!producer.has_process_identity());
+        assert_eq!(
+            read_marker_file(&producer.marker_path).unwrap().phase,
+            ArtifactUsePhase::PreDispatch,
+            "the file stays pre_dispatch after the failed capture"
+        );
+        // The gate's own settlement: kill, reap, group absent.
+        // SAFETY: killpg takes plain integers; the group is this test\'s own child.
+        unsafe {
+            libc::killpg(group, libc::SIGKILL);
+        }
+        child.wait().unwrap();
+        wait_for_group_absent(group);
+
+        producer.finish_reaped_without_identity(&mut child).unwrap();
+        assert!(!producer.marker_path.exists());
+        assert!(
+            producer.finish_reaped_without_identity(&mut child).is_err(),
+            "a settled marker is not settled twice"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreaped_child_or_a_present_group_keeps_the_marker() {
+        let primary = tempfile::tempdir().unwrap();
+        let checkout = checkout(primary.path(), "checkout");
+        let mut producer = begin(primary.path(), &checkout, 32, "gate:32:capture-failure");
+
+        // Not reaped yet.
+        let mut live = spawn_group_leader("sleep 60");
+        let error = producer
+            .finish_reaped_without_identity(&mut live)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(producer.marker_path.is_file());
+        // SAFETY: killpg takes plain integers; the group is this test\'s own child.
+        unsafe {
+            libc::killpg(live.id() as i32, libc::SIGKILL);
+        }
+        live.wait().unwrap();
+
+        // The leader is reaped but a descendant keeps the group present.
+        let mut leader = spawn_group_leader("sleep 60 & exit 0");
+        let group = leader.id() as i32;
+        leader.wait().unwrap();
+        let error = producer
+            .finish_reaped_without_identity(&mut leader)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(producer.marker_path.is_file());
+        // SAFETY: killpg takes plain integers; the group is this test\'s own child.
+        unsafe {
+            libc::killpg(group, libc::SIGKILL);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_producer_with_an_identity_is_not_cleared_without_one() {
+        let primary = tempfile::tempdir().unwrap();
+        let checkout = checkout(primary.path(), "checkout");
+        let mut producer = begin(primary.path(), &checkout, 33, "gate:33:identified");
+        let mut child = spawn_group_leader("exit 0");
+        let group = child.id() as i32;
+        producer.mark_process_started(&child, group).unwrap();
+        child.wait().unwrap();
+        wait_for_group_absent(group);
+        assert!(producer.has_process_identity());
+        assert!(producer.finish_reaped_without_identity(&mut child).is_err());
+        assert!(producer.marker_path.is_file());
+        producer.finish_verified_quiescence(&mut child).unwrap();
     }
 
     #[test]
