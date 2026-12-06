@@ -186,6 +186,11 @@ if [ "$1 $2" = 'pr view' ]; then
   printf '{"headRefName":"agent/pr-42","headRefOid":"1111111111111111111111111111111111111111","baseRefName":"main"}\n'
   exit 0
 fi
+if [ "$1 $2" = 'api graphql' ]; then
+  base=$(git rev-parse refs/remotes/origin/main) || exit 1
+  printf '{"data":{"repository":{"pullRequest":{"headRefName":"agent/pr-42","headRefOid":"1111111111111111111111111111111111111111","baseRefName":"main","baseRef":{"name":"main","target":{"oid":"%s"}}}}}}\n' "$base"
+  exit 0
+fi
 printf 'merged pull request 42\n'
 exit 0
 "#,
