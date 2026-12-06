@@ -418,8 +418,7 @@ Three rules follow from how this is decided, and each is load-bearing:
 - **A base that cannot be compared counts as moved.** A ledger row written
   before schema v36 has no recorded base, and a caller that cannot resolve
   today's base supplies none. Either way the question -- is the base *proven*
-  unchanged -- is unanswered, and silence does not prove it. That costs one
-  review; the other reading passes a stale one.
+  unchanged -- is unanswered, so the scheduler requests fresh evidence.
 - **The base is a commit, never a timestamp.** A clock-derived floor is what
   produced #619's deadlock. `review run` records the base SHA each review was
   requested against and compares SHAs. For GitHub it uses the live target
