@@ -963,12 +963,12 @@ fn release_builds_overlap_the_gates_and_publication_requires_them() {
     );
 
     let attach = block(&release, "  release:");
-    assert!(
-        attach.contains(
-            &"    needs: [verify-release-source, fast-gates, suite, build, build-windows]"
-        )
-    );
-    assert!(attach.contains(&"    if: ${{ success() && github.ref_type == 'tag' }}"));
+    assert!(attach.contains(
+        &"    needs: [verify-release-source, fast-gates, cosign-installer-smoke, suite, build, build-windows]"
+    ));
+    assert!(attach.contains(
+        &"    if: ${{ success() && github.event_name == 'push' && github.ref_type == 'tag' }}"
+    ));
 
     // The gates themselves start with the run and publish nothing.
     for job in [

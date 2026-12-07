@@ -193,6 +193,12 @@ jobs:
             [ "$(wc -l <<<"$new" | tr -d ' ')" = 1 ] || { echo "::error::more than one new OSS CI run on this commit: $new"; exit 1; }
             run_id="$new"
           fi
+          # The URL can be printed before the run is readable (a 404 for a
+          # second or two): wait until it is.
+          for _ in $(seq 1 30); do
+            gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --json status >/dev/null 2>&1 && break
+            sleep 2
+          done
           echo "$run_id" > "$RUNNER_TEMP/suite-run-id"
           echo "Suite: https://github.com/$GITHUB_REPOSITORY/actions/runs/$run_id" | tee -a "$GITHUB_STEP_SUMMARY"
           gh run watch "$run_id" --repo "$GITHUB_REPOSITORY" --interval 10 --exit-status
