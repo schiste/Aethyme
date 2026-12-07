@@ -15,19 +15,20 @@ Each is read independently. Enabling one does not enable the others, and a
 repository may sensibly run projection with no routing (record the decision,
 let CI carry the check) or routing with no projection (review quietly).
 
-## The default is that nothing happens
+## Review automation is off by default
 
-Every table is off by default, at three separate levels:
+The three review action tables are off by default, at three separate levels:
 
 - A repository with no `.aethyme/config.toml` loads the default policy.
 - A `.aethyme/config.toml` with no `[review.*]` table loads the default policy.
 - A `[review.*]` table without `enabled = true` is the default policy.
 
-With the default policy, `eligible_types` returns nothing, so nothing is
+With the default action policy, `eligible_types` returns nothing, so nothing is
 scheduled, nothing is routed, and nothing is projected. No comment appears, no
-label is written, no agent starts. A pull request in a repository that has not
-opted in is byte-for-byte identical to one in a repository running a broker
-without this feature at all.
+label is written, and no agent starts. Size classification and its default
+warning remain independent: `review plan` reports the tier, and `broker push
+--pr` warns above 14 changed files or 999 changed lines. These diagnostics do
+not schedule reviews or write to the pull request.
 
 Confirm it for any repository without changing anything:
 
@@ -590,9 +591,9 @@ Thresholds and paths are configuration:
 
 ```toml
 [review]
-# The advisory pull-request size (#239): above it a change is `large`, and
-# `aethyme broker push --pr` warns -- it never refuses. Default 30 files, 800 lines.
-pr_size = { max_files = 30, max_changed_lines = 800 }
+# Above this pull-request size (#239), a change is `large`. Default: warning,
+# with limits of 14 files and 999 changed lines.
+pr_size = { max_files = 14, max_changed_lines = 999, level = "warning" }
 
 [review.classification]
 trivial = { max_files = 3, max_changed_lines = 40 }   # the default
@@ -602,6 +603,12 @@ exclude_paths = []                                   # left out of the size
 exclude_lockfiles = true                             # the default
 contract_doc = "packages/aethyme/docs/architecture/cross-process-consumers.md"
 ```
+
+`level` accepts `warning` (the default), `error`, or `off`. A warning is shown
+after `broker push --pr`; error mode refreshes and measures the change before
+publishing, and refuses the push if it exceeds either limit or cannot be
+measured. `off` suppresses the size finding while the `large` tier remains
+available to review rules and projection.
 
 **By default this only flags.** With `[review.projection] enabled = true`, the
 pull request gets `aethyme/size:<tier>` and `aethyme/risk:<level>` labels

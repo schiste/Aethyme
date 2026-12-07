@@ -360,8 +360,8 @@ pub use broker::{
 pub use change_classification::{
     CHANGE_CLASSIFICATION_SCHEMA_VERSION, ChangeClassification, ChangeClassificationError,
     ChangeClassificationPolicy, ChangeInputs, ChangeSize, ChangedFile, ContractSurface,
-    DEFAULT_PR_SIZE, DEFAULT_TRIVIAL, PrSizeReport, RiskSignals, SIGNAL_NAMES, SizeBounds,
-    SizeTier, classify as classify_change, linguist_generated_paths, parse_numstat_z,
+    DEFAULT_PR_SIZE, DEFAULT_TRIVIAL, PrSizeLevel, PrSizeReport, RiskSignals, SIGNAL_NAMES,
+    SizeBounds, SizeTier, classify as classify_change, linguist_generated_paths, parse_numstat_z,
     pr_size_report, summary_line as change_summary_line,
 };
 pub use cleanup_audit::{
