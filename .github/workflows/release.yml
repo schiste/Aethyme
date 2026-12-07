@@ -201,7 +201,16 @@ jobs:
           done
           echo "$run_id" > "$RUNNER_TEMP/suite-run-id"
           echo "Suite: https://github.com/$GITHUB_REPOSITORY/actions/runs/$run_id" | tee -a "$GITHUB_STEP_SUMMARY"
-          gh run watch "$run_id" --repo "$GITHUB_REPOSITORY" --interval 10 --exit-status
+          # Poll rather than `gh run watch`: its jobs call 404s for a moment
+          # after the run is created, and any API error here is transient.
+          while :; do
+            state="$(gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --json status,conclusion --jq '"\(.status) \(.conclusion)"' 2>/dev/null || echo "unknown ")"
+            case "$state" in
+              "completed success") echo "suite passed"; exit 0 ;;
+              completed*) echo "::error::the suite run ended: $state"; exit 1 ;;
+            esac
+            sleep 10
+          done
 
       - name: Cancel the suite run when this job does not finish it
         if: ${{ always() }}
