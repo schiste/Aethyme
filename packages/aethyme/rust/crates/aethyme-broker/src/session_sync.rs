@@ -29,38 +29,87 @@ use crate::main_drift::CatchUp;
 use crate::session_push::{TrackedDefault, tracked_default};
 use crate::{BrokerOpError, DefaultBranchDrift, Session, SessionStartBase};
 
+/// A jj operation a catch-up made, with the marker it carries, so it can be
+/// told from every other operation in the shared operation log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MarkedJjOp {
+    pub id: String,
+    pub marker: String,
+}
+
 thread_local! {
-    /// The jj operation that this thread's last jj catch-up created for the
-    /// session branch (the rebase or the merge), so a caller can undo exactly
-    /// that operation without touching what other workspaces did meanwhile.
-    static LAST_JJ_CATCH_UP_OP: std::cell::RefCell<Option<String>> =
+    /// The jj operation that this thread's last jj rebase catch-up created,
+    /// so a caller can undo exactly that operation without touching what
+    /// other workspaces did meanwhile.
+    static LAST_JJ_CATCH_UP_OP: std::cell::RefCell<Option<MarkedJjOp>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// Take the id of the jj operation the last catch-up on this thread made.
-pub(crate) fn take_jj_catch_up_op() -> Option<String> {
+/// Take the jj operation the last catch-up on this thread made.
+pub(crate) fn take_jj_catch_up_op() -> Option<MarkedJjOp> {
     LAST_JJ_CATCH_UP_OP.with(|slot| slot.borrow_mut().take())
 }
 
-/// The newest jj operation, read without snapshotting the working copy so no
-/// operation of ours is interleaved.
-fn latest_jj_op(path: &Path) -> Option<String> {
-    crate::vcs::run_jj(
+/// Whether a strategy makes a jj operation to undo. A merge is made through
+/// Git, so no jj operation of it exists (jj only imports it later).
+pub(crate) fn strategy_makes_jj_op(strategy: SyncStrategy) -> bool {
+    matches!(strategy, SyncStrategy::Rebase)
+}
+
+/// A marker unique to one catch-up, set as the operation's username.
+pub(crate) fn new_jj_marker() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    format!("aethyme-freshen-{}-{nanos}", std::process::id())
+}
+
+/// The newest rebase operation carrying `marker`, read without snapshotting
+/// the working copy so no operation of ours is interleaved. An operation of
+/// anyone else, however recent, never matches.
+pub(crate) fn find_marked_jj_op(path: &Path, marker: &str) -> Option<String> {
+    let listed = crate::vcs::run_jj(
         path,
         &[
             "--ignore-working-copy",
             "op",
             "log",
             "--limit",
-            "1",
+            "30",
             "--no-graph",
             "-T",
-            "id",
+            "id ++ \"\\t\" ++ user ++ \"\\t\" ++ description.first_line() ++ \"\\n\"",
         ],
     )
-    .ok()
-    .map(|id| id.trim().to_string())
-    .filter(|id| !id.is_empty())
+    .ok()?;
+    listed.lines().find_map(|line| {
+        let mut fields = line.splitn(3, '\t');
+        let (id, user, description) = (fields.next()?, fields.next()?, fields.next()?);
+        (user.contains(marker) && description.starts_with("rebase")).then(|| id.to_string())
+    })
+}
+
+/// Check that `op` is the marked rebase operation before it is reverted.
+pub(crate) fn verify_marked_jj_op(path: &Path, op: &str, marker: &str) -> Result<(), String> {
+    let shown = crate::vcs::run_jj(
+        path,
+        &[
+            "--ignore-working-copy",
+            "op",
+            "show",
+            op,
+            "--no-op-diff",
+            "-T",
+            "user ++ \"\\t\" ++ description.first_line()",
+        ],
+    )?;
+    if shown.contains(marker) && shown.contains("\trebase") {
+        Ok(())
+    } else {
+        Err(format!(
+            "jj operation {op} is not this catch-up's rebase; it was not reverted"
+        ))
+    }
 }
 
 /// How `broker sync` brought a session up to the default branch.
@@ -614,11 +663,22 @@ impl crate::Broker {
             }
         };
         let merge_conflicts = strategy == SyncStrategy::Merge && drift.would_conflict;
+        let jj_marker = new_jj_marker();
         let result = match strategy {
             SyncStrategy::None => Ok(()),
-            SyncStrategy::Rebase => {
-                crate::vcs::run_jj(path, &["rebase", "-s", &source, "-d", &base_target]).map(|_| ())
-            }
+            SyncStrategy::Rebase => crate::vcs::run_jj(
+                path,
+                &[
+                    "--config",
+                    &format!("operation.username={jj_marker}"),
+                    "rebase",
+                    "-s",
+                    &source,
+                    "-d",
+                    &base_target,
+                ],
+            )
+            .map(|_| ()),
             SyncStrategy::Merge if merge_conflicts => Ok(()),
             SyncStrategy::Merge => merge_jj_worktree(
                 &worktree,
@@ -627,14 +687,19 @@ impl crate::Broker {
                 &format!("Merge {default_ref} into {}", session.branch),
             ),
         };
-        // Remember the operation the rebase or merge just made, even when a
-        // later step fails, so a caller can undo exactly it.
+        // Remember the rebase operation, selected by its marker so another
+        // workspace's operation landing meanwhile is never taken for it, even
+        // when a later step fails.
         if result.is_ok()
-            && matches!(strategy, SyncStrategy::Rebase | SyncStrategy::Merge)
-            && !merge_conflicts
-            && let Some(op) = latest_jj_op(path)
+            && strategy_makes_jj_op(strategy)
+            && let Some(id) = find_marked_jj_op(path, &jj_marker)
         {
-            LAST_JJ_CATCH_UP_OP.with(|slot| *slot.borrow_mut() = Some(op));
+            LAST_JJ_CATCH_UP_OP.with(|slot| {
+                *slot.borrow_mut() = Some(MarkedJjOp {
+                    id,
+                    marker: jj_marker.clone(),
+                })
+            });
         }
         let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
         if let Err(error) = result {
@@ -1007,6 +1072,13 @@ fn shell_quote(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_rebase_makes_a_jj_operation_to_undo() {
+        assert!(super::strategy_makes_jj_op(SyncStrategy::Rebase));
+        assert!(!super::strategy_makes_jj_op(SyncStrategy::Merge));
+        assert!(!super::strategy_makes_jj_op(SyncStrategy::None));
+    }
+
     use super::*;
 
     #[test]

@@ -289,7 +289,9 @@ fn status_by_head(sync_ok: bool, head_moved: bool) -> &'static str {
 }
 
 /// The operation to undo, or why there is none to undo.
-fn require_catch_up_op(op: Option<&str>) -> Result<&str, String> {
+fn require_catch_up_op(
+    op: Option<&crate::session_sync::MarkedJjOp>,
+) -> Result<&crate::session_sync::MarkedJjOp, String> {
     op.ok_or_else(|| "the jj operation of the catch-up was not recorded".to_string())
 }
 
@@ -365,6 +367,9 @@ impl Broker {
         mut report: FreshenReport,
     ) -> (FreshenReport, Option<String>) {
         let check = crate::phase_telemetry::span(stage.check_span());
+        // A recorded operation from an earlier catch-up on this thread must
+        // never be taken for this one's.
+        let _ = crate::session_sync::take_jj_catch_up_op();
         let Ok(session) = self.store().session(session_id) else {
             return (report.skip("session_unavailable", None), None);
         };
@@ -570,7 +575,9 @@ impl Broker {
         } else {
             None
         };
-        let sync_conflict = matches!(&synced, Ok(s) if s.outcome == SyncOutcome::Conflict);
+        // On jj only the conflicts this catch-up newly made refuse: `@` may carry
+        // older ones the sync also reports.
+        let sync_conflict = !jj && matches!(&synced, Ok(s) if s.outcome == SyncOutcome::Conflict);
         match synced {
             Ok(_) | Err(_) if sync_conflict || jj_conflicts.is_some() => {
                 counter("session_freshen_refused_conflict");
@@ -591,7 +598,7 @@ impl Broker {
                         path,
                         &worktree,
                         &session,
-                        catch_up_op.as_deref(),
+                        catch_up_op.as_ref(),
                         &head,
                         pre_branch.as_deref(),
                     ))
@@ -668,7 +675,7 @@ impl Broker {
         path: &Path,
         worktree: &GitRepo,
         session: &crate::Session,
-        op: Option<&str>,
+        op: Option<&crate::session_sync::MarkedJjOp>,
         head: &str,
         pre_branch: Option<&str>,
     ) -> Result<(), String> {
@@ -696,13 +703,35 @@ impl Broker {
     }
 }
 
-/// Revert exactly one jj operation. `jj op restore` would reset the whole
-/// repository view, which every colocated workspace shares, and so undo other
-/// sessions' work done meanwhile. `op revert` needs a jj that has it.
-pub(crate) fn undo_jj_operation(path: &Path, op: &str) -> Result<(), String> {
-    crate::vcs::run_jj(path, &["op", "revert", op])
-        .map(|_| ())
-        .map_err(|error| format!("could not revert jj operation {op}: {error}"))
+/// Revert exactly one jj operation, after checking it is the catch-up's own
+/// marked rebase. `jj op restore` would reset the whole repository view, which
+/// every colocated workspace shares, and so undo other sessions' work done
+/// meanwhile. `op revert` needs a jj that has it. Afterwards the session's
+/// change must not be divergent.
+pub(crate) fn undo_jj_operation(
+    path: &Path,
+    op: &crate::session_sync::MarkedJjOp,
+) -> Result<(), String> {
+    crate::session_sync::verify_marked_jj_op(path, &op.id, &op.marker)?;
+    crate::vcs::run_jj(path, &["op", "revert", &op.id])
+        .map_err(|error| format!("could not revert jj operation {}: {error}", op.id))?;
+    let divergent = crate::vcs::run_jj(
+        path,
+        &[
+            "log",
+            "-r",
+            "divergent() & @",
+            "--no-graph",
+            "-T",
+            "change_id",
+        ],
+    )
+    .unwrap_or_default();
+    if divergent.trim().is_empty() {
+        Ok(())
+    } else {
+        Err("the session's change is divergent after the undo".into())
+    }
 }
 
 #[cfg(test)]
@@ -711,8 +740,12 @@ mod tests {
 
     #[test]
     fn a_missing_catch_up_operation_is_a_restore_failure() {
+        let op = crate::session_sync::MarkedJjOp {
+            id: "abc".into(),
+            marker: "m".into(),
+        };
         assert!(require_catch_up_op(None).is_err());
-        assert_eq!(require_catch_up_op(Some("abc")), Ok("abc"));
+        assert_eq!(require_catch_up_op(Some(&op)), Ok(&op));
     }
 
     #[test]
@@ -771,21 +804,57 @@ mod tests {
                 ],
             )
         };
+        let marker = "aethyme-freshen-test-1";
         run(
             &repo,
-            &["rebase", "-s", "@", "-d", "description(exact:'other\n')"],
+            &[
+                "--config",
+                &format!("operation.username={marker}"),
+                "rebase",
+                "-s",
+                "@",
+                "-d",
+                "description(exact:'other\n')",
+            ],
         );
-        let rebase_op = op(&repo);
         assert_ne!(
             run(&repo, &["log", "-r", "@-", "--no-graph", "-T", "commit_id"]),
             before,
             "the rebase moved the session"
         );
-        // Another workspace commits after the rebase, before the undo.
+        // Another workspace commits after the rebase, before the undo; its
+        // operation is the newest one in the shared log.
         std::fs::write(ws2.join("g.txt"), "ws2\n").unwrap();
         run(&ws2, &["describe", "-m", "ws2 work"]);
+        // ...and it is itself a rebase, but not ours.
+        run(
+            &ws2,
+            &["rebase", "-r", "@", "-d", "description(exact:'other\n')"],
+        );
+        let newest = op(&repo);
+        let rebase_op = crate::session_sync::find_marked_jj_op(&repo, marker)
+            .expect("the marked rebase operation is found");
+        assert_ne!(
+            rebase_op, newest,
+            "another operation landed after the rebase"
+        );
+        let ours = crate::session_sync::MarkedJjOp {
+            id: rebase_op,
+            marker: marker.to_string(),
+        };
+        // The wrong operation is refused and nothing is reverted.
+        let theirs = crate::session_sync::MarkedJjOp {
+            id: newest,
+            marker: marker.to_string(),
+        };
+        assert!(undo_jj_operation(&repo, &theirs).is_err());
+        assert_ne!(
+            run(&repo, &["log", "-r", "@-", "--no-graph", "-T", "commit_id"]),
+            before,
+            "a foreign operation is never reverted"
+        );
 
-        undo_jj_operation(&repo, &rebase_op).unwrap();
+        undo_jj_operation(&repo, &ours).unwrap();
 
         assert_eq!(
             run(&repo, &["log", "-r", "@-", "--no-graph", "-T", "commit_id"]),
