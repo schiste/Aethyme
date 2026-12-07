@@ -3915,7 +3915,8 @@ fn a_wide_lane_session_push_keeps_its_hook_under_the_lock() {
 
 /// The hook run before the lock is handed what Git would hand the push's own
 /// hook: the remote name and URL as arguments, one stdin line per ref update
-/// with the remote's current value, and the broker's session environment.
+/// with the remote's current value, and the broker's session environment. The
+/// local ref field is the pinned SHA, as it is for the push's own hook.
 #[cfg(unix)]
 #[test]
 fn the_hook_before_the_lock_gets_git_s_arguments_stdin_and_the_session_environment() {
@@ -3955,9 +3956,7 @@ fn the_hook_before_the_lock_gets_git_s_arguments_stdin_and_the_session_environme
     );
     let zero = "0".repeat(40);
     assert!(
-        lines.contains(
-            &format!("stdin=refs/heads/{branch} {sha} refs/heads/{branch} {zero}").as_str()
-        ),
+        lines.contains(&format!("stdin={sha} {sha} refs/heads/{branch} {zero}").as_str()),
         "{recorded}"
     );
 }
