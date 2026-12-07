@@ -31,6 +31,13 @@ What is kept, whatever its age:
   contains or lies inside a live Aethyme session scratch directory.
 - Anything reached through a symbolic link. Walks never follow links and never
   cross onto another volume; a link inside a cache is never a way out of it.
+- Everything under the agent temp root unless that root, `s/`, and each
+  project, session or scratchpad directory on the way is a real directory
+  (not a link) that you own and that no group or other user can write.
+  `/private/tmp` is writable by every local user, who could pre-create one of
+  those paths; when a check fails, the scratchpad and task-output rules skip
+  it and the receipt records `untrusted_directory (<reason>)`, while the rest
+  of the pass goes on.
 - Extracted Cargo sources, file by file. A crate directory goes whole or not
   at all: unlinking old files inside one (the files keep their tarball's
   dates) leaves a `.cargo-ok` marker over a gutted crate that Cargo never

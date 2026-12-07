@@ -26,6 +26,8 @@ fn fixture() -> Fixture {
         agent_temp,
         volume: base.clone(),
         host_caches: vec![home.join("Library/Caches/Aethyme")],
+        // SAFETY: geteuid has no preconditions.
+        owner_uid: unsafe { libc::geteuid() },
     };
     Fixture {
         _tmp: tmp,
@@ -63,7 +65,11 @@ fn populate(roots: &Roots) {
     }
     let alias = roots.agent_temp.join("s/2/ae501/abc");
     write(&alias);
-    for path in [alias.clone(), roots.agent_temp.join("s/2/ae501"), roots.agent_temp.join("s/2")] {
+    for path in [
+        alias.clone(),
+        roots.agent_temp.join("s/2/ae501"),
+        roots.agent_temp.join("s/2"),
+    ] {
         age_hours(&path, 100);
     }
 }
@@ -163,18 +169,34 @@ fn an_applied_pass_removes_only_what_the_rules_allow_and_records_it() {
     let caches = fixture.roots.caches();
     assert!(!caches.join("Homebrew/old.tar").exists());
     assert!(caches.join("Homebrew/fresh.tar").exists());
-    assert!(!caches.join("Renamed-Aethyme-Cache/old.bin").exists(), "only exact Aethyme names are excluded");
-    assert!(caches.join("Aethyme/gates/old.bin").exists(), "Aethyme's host cache is the ledger's");
+    assert!(
+        !caches.join("Renamed-Aethyme-Cache/old.bin").exists(),
+        "only exact Aethyme names are excluded"
+    );
+    assert!(
+        caches.join("Aethyme/gates/old.bin").exists(),
+        "Aethyme's host cache is the ledger's"
+    );
     assert!(caches.join("com.apple.Safari/old.db").exists());
     assert!(!fixture.roots.agent_temp.join("s/1").exists());
-    assert!(fixture.roots.agent_temp.join("s/2/ae501/abc").exists(), "Aethyme scratch stays");
+    assert!(
+        fixture.roots.agent_temp.join("s/2/ae501/abc").exists(),
+        "Aethyme scratch stays"
+    );
     assert!(report.bytes_reclaimed > 0);
     assert_eq!(report.rules["agent_scratch"].removed, 1);
     assert_eq!(report.rules["agent_scratch"].kept, 1);
     let receipt = receipt::read(&fixture.host_state);
-    assert_eq!(receipt.last_pass.as_ref().unwrap().bytes_reclaimed, report.bytes_reclaimed);
+    assert_eq!(
+        receipt.last_pass.as_ref().unwrap().bytes_reclaimed,
+        report.bytes_reclaimed
+    );
     assert!(receipt.last_routine_unix_ms.is_some());
-    assert!(report.phase_timings_ms.contains_key("host_janitor_discover"));
+    assert!(
+        report
+            .phase_timings_ms
+            .contains_key("host_janitor_discover")
+    );
 }
 
 #[test]
@@ -187,7 +209,15 @@ fn a_host_cache_directory_under_any_name_is_excluded() {
     roots.host_caches.push(custom.clone());
     let fixture = Fixture { roots, ..fixture };
     let outside = Outside::new(100 * GIB);
-    let report = run(&fixture, &Policy::default(), Mode::Plan, false, now(), &outside).unwrap();
+    let report = run(
+        &fixture,
+        &Policy::default(),
+        Mode::Plan,
+        false,
+        now(),
+        &outside,
+    )
+    .unwrap();
     assert!(report.candidates.is_empty(), "{:?}", report.candidates);
     assert_eq!(report.skipped[0].reason, "aethyme_host_cache");
 }
@@ -208,12 +238,23 @@ fn scheduled_ticks_are_cheap_until_the_routine_is_due_or_space_is_low() {
     // Thirty minutes later: one statvfs, no walk.
     write(&fixture.roots.caches().join("Homebrew/again.tar"));
     age(&fixture.roots.caches().join("Homebrew/again.tar"), 40);
-    let idle = run(&fixture, &policy, Mode::Apply, true, start + 1_800_000, &outside).unwrap();
+    let idle = run(
+        &fixture,
+        &policy,
+        Mode::Apply,
+        true,
+        start + 1_800_000,
+        &outside,
+    )
+    .unwrap();
     assert_eq!(idle.decision, Some(TickDecision::Idle));
     assert!(idle.rules.is_empty() && idle.candidates.is_empty());
     assert!(fixture.roots.caches().join("Homebrew/again.tar").exists());
     let receipt = receipt::read(&fixture.host_state);
-    assert_eq!(receipt.last_tick.as_ref().unwrap().decision, TickDecision::Idle);
+    assert_eq!(
+        receipt.last_tick.as_ref().unwrap().decision,
+        TickDecision::Idle
+    );
     assert_eq!(receipt.last_routine_unix_ms, Some(start));
     assert_eq!(
         receipt.last_pass.as_ref().unwrap().started_at_unix_ms,
@@ -222,14 +263,33 @@ fn scheduled_ticks_are_cheap_until_the_routine_is_due_or_space_is_low() {
     );
     // Low on space: the next tick escalates at once.
     *outside.free.borrow_mut() = vec![Some(20 * GIB)];
-    let escalated = run(&fixture, &policy, Mode::Apply, true, start + 3_600_000, &outside).unwrap();
+    let escalated = run(
+        &fixture,
+        &policy,
+        Mode::Apply,
+        true,
+        start + 3_600_000,
+        &outside,
+    )
+    .unwrap();
     assert_eq!(escalated.decision, Some(TickDecision::Escalate));
     assert_eq!(escalated.tier, Some(Tier::Low));
     assert!(!fixture.roots.caches().join("Homebrew/again.tar").exists());
-    assert_eq!(receipt::read(&fixture.host_state).last_routine_unix_ms, Some(start));
+    assert_eq!(
+        receipt::read(&fixture.host_state).last_routine_unix_ms,
+        Some(start)
+    );
     // A day later the routine is due again.
     *outside.free.borrow_mut() = vec![Some(100 * GIB)];
-    let daily = run(&fixture, &policy, Mode::Apply, true, start + 86_400_000, &outside).unwrap();
+    let daily = run(
+        &fixture,
+        &policy,
+        Mode::Apply,
+        true,
+        start + 86_400_000,
+        &outside,
+    )
+    .unwrap();
     assert_eq!(daily.decision, Some(TickDecision::Routine));
 }
 
@@ -237,7 +297,12 @@ fn scheduled_ticks_are_cheap_until_the_routine_is_due_or_space_is_low() {
 fn critical_space_reports_top_consumers_and_notifies_once_per_interval() {
     let fixture = fixture();
     populate(&fixture.roots);
-    write(&fixture.roots.home.join("Library/Application Support/Big/blob"));
+    write(
+        &fixture
+            .roots
+            .home
+            .join("Library/Application Support/Big/blob"),
+    );
     let policy = Policy::default();
     let outside = Outside::new(5 * GIB);
     let start = now();
@@ -248,11 +313,27 @@ fn critical_space_reports_top_consumers_and_notifies_once_per_interval() {
     assert!(report.notified);
     assert_eq!(outside.notes.borrow().len(), 1);
     assert!(outside.notes.borrow()[0].starts_with("Only 5.0 GB free"));
-    let again = run(&fixture, &policy, Mode::Apply, true, start + 1_800_000, &outside).unwrap();
+    let again = run(
+        &fixture,
+        &policy,
+        Mode::Apply,
+        true,
+        start + 1_800_000,
+        &outside,
+    )
+    .unwrap();
     assert!(!again.notified, "at most one notification per interval");
     assert_eq!(outside.notes.borrow().len(), 1);
     // A dry run never notifies.
-    let dry = run(&fixture, &policy, Mode::DryRun, false, start + 86_400_000, &outside).unwrap();
+    let dry = run(
+        &fixture,
+        &policy,
+        Mode::DryRun,
+        false,
+        start + 86_400_000,
+        &outside,
+    )
+    .unwrap();
     assert!(!dry.notified && dry.top_consumers.is_some());
 }
 
@@ -273,8 +354,19 @@ fn escalation_runs_the_pressure_tools_but_not_the_daily_ones() {
     assert_eq!(*outside.tools.borrow(), vec!["brew".to_string()]);
     outside.tools.borrow_mut().clear();
     *outside.free.borrow_mut() = vec![Some(20 * GIB)];
-    run(&fixture, &policy, Mode::Apply, true, start + 1_800_000, &outside).unwrap();
-    assert_eq!(*outside.tools.borrow(), vec!["pip3".to_string(), "go".to_string()]);
+    run(
+        &fixture,
+        &policy,
+        Mode::Apply,
+        true,
+        start + 1_800_000,
+        &outside,
+    )
+    .unwrap();
+    assert_eq!(
+        *outside.tools.borrow(),
+        vec!["pip3".to_string(), "go".to_string()]
+    );
 }
 
 #[test]
@@ -288,9 +380,27 @@ fn a_held_lock_refuses_a_second_applied_pass() {
     )
     .unwrap();
     let outside = Outside::new(100 * GIB);
-    let error = run(&fixture, &Policy::default(), Mode::Apply, false, now(), &outside).unwrap_err();
+    let error = run(
+        &fixture,
+        &Policy::default(),
+        Mode::Apply,
+        false,
+        now(),
+        &outside,
+    )
+    .unwrap_err();
     assert!(matches!(error, PassError::Busy(ref message) if message.contains("host janitor lock")));
-    assert!(run(&fixture, &Policy::default(), Mode::Plan, false, now(), &outside).is_ok());
+    assert!(
+        run(
+            &fixture,
+            &Policy::default(),
+            Mode::Plan,
+            false,
+            now(),
+            &outside
+        )
+        .is_ok()
+    );
 }
 
 #[test]
@@ -314,5 +424,56 @@ fn cargo_sources_go_only_as_whole_crate_directories() {
     let outside = Outside::new(100 * GIB);
     run(&fixture, &policy, Mode::Apply, false, now(), &outside).unwrap();
     assert!(!old.exists(), "a crate extracted 90 days ago goes whole");
-    assert!(used.join("src/lib.rs").exists(), "a recently extracted crate keeps every file");
+    assert!(
+        used.join("src/lib.rs").exists(),
+        "a recently extracted crate keeps every file"
+    );
+}
+
+#[test]
+fn an_untrusted_agent_temp_root_skips_its_rules_but_not_the_pass() {
+    let fixture = fixture();
+    populate(&fixture.roots);
+    // Replace the agent temp root with a link to a directory holding the
+    // same layout: nothing behind the link may be touched.
+    let victim = fixture.roots.agent_temp.with_file_name("victim");
+    std::fs::rename(&fixture.roots.agent_temp, &victim).unwrap();
+    std::os::unix::fs::symlink(&victim, &fixture.roots.agent_temp).unwrap();
+    let mut policy = Policy::default();
+    policy.tool_gc = false;
+    let outside = Outside::new(5 * GIB);
+    let report = run(&fixture, &policy, Mode::Apply, false, now(), &outside).unwrap();
+    assert!(victim.join("s/1/scratchpad/notes.md").exists());
+    assert!(
+        !fixture.roots.caches().join("Homebrew/old.tar").exists(),
+        "the other rules still ran"
+    );
+    let skipped: Vec<_> = report
+        .skipped
+        .iter()
+        .filter(|skip| skip.path == fixture.roots.agent_temp)
+        .map(|skip| (skip.rule, skip.reason.as_str()))
+        .collect();
+    assert_eq!(
+        skipped,
+        vec![
+            (RuleId::AgentScratch, "untrusted_directory (symlink)"),
+            (RuleId::TaskOutput, "untrusted_directory (symlink)"),
+        ]
+    );
+    assert!(
+        report
+            .top_consumers
+            .iter()
+            .flatten()
+            .all(|consumer| !consumer.path.starts_with(&fixture.roots.agent_temp)),
+        "no scratchpad measured through the link"
+    );
+    let receipt = receipt::read(&fixture.host_state);
+    let last = receipt.last_pass.unwrap();
+    assert!(
+        last.skipped
+            .iter()
+            .any(|skip| skip.reason == "untrusted_directory (symlink)")
+    );
 }

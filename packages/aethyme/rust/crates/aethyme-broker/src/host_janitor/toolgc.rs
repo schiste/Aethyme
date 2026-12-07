@@ -192,7 +192,9 @@ pub fn run_steps(
 /// consumers by name.
 pub fn notification_text(free_bytes: Option<u64>, top: &[(String, u64)]) -> String {
     let gib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-    let free = free_bytes.map_or("unknown".to_string(), |bytes| format!("{:.1} GB", gib(bytes)));
+    let free = free_bytes.map_or("unknown".to_string(), |bytes| {
+        format!("{:.1} GB", gib(bytes))
+    });
     let largest: Vec<String> = top
         .iter()
         .take(3)
@@ -253,10 +255,17 @@ mod tests {
         };
         assert_eq!(
             names(Tier::Routine, true),
-            vec!["brew_cleanup", "npm_cache_verify", "simctl_delete_unavailable"]
+            vec![
+                "brew_cleanup",
+                "npm_cache_verify",
+                "simctl_delete_unavailable"
+            ]
         );
         assert!(names(Tier::Routine, false).is_empty());
-        assert_eq!(names(Tier::Low, false), vec!["pip_cache_purge", "go_clean_cache"]);
+        assert_eq!(
+            names(Tier::Low, false),
+            vec!["pip_cache_purge", "go_clean_cache"]
+        );
         assert_eq!(names(Tier::Critical, true).len(), 5);
     }
 
@@ -275,10 +284,17 @@ mod tests {
         let steps = steps_for(Tier::Routine, true);
         let mut calls = Vec::new();
         let later = Instant::now() + Duration::from_secs(3600);
-        let reports = run_steps(&steps, &path, true, later, &mut || Some(0), &mut |p, _, _| {
-            calls.push(p.to_path_buf());
-            "ok".into()
-        });
+        let reports = run_steps(
+            &steps,
+            &path,
+            true,
+            later,
+            &mut || Some(0),
+            &mut |p, _, _| {
+                calls.push(p.to_path_buf());
+                "ok".into()
+            },
+        );
         assert!(calls.is_empty(), "a dry run spawns nothing");
         let outcomes: Vec<_> = reports.iter().map(|r| r.outcome.as_str()).collect();
         assert_eq!(outcomes, vec!["would_run", "would_run", "not_installed"]);
@@ -302,17 +318,28 @@ mod tests {
         assert_eq!(reports[0].outcome, "failed");
         assert_eq!(reports[0].exit_code, Some(3));
         assert_eq!(reports[0].free_gained_bytes, Some(50));
-        assert_eq!(timeouts, vec![Duration::from_secs(300), Duration::from_secs(180)]);
+        assert_eq!(
+            timeouts,
+            vec![Duration::from_secs(300), Duration::from_secs(180)]
+        );
 
-        let reports = run_steps(&steps, &path, false, Instant::now(), &mut || None, &mut |_, _, _| {
-            panic!("no time left: nothing may run")
-        });
+        let reports = run_steps(
+            &steps,
+            &path,
+            false,
+            Instant::now(),
+            &mut || None,
+            &mut |_, _, _| panic!("no time left: nothing may run"),
+        );
         assert_eq!(reports[0].outcome, "skipped_budget");
     }
 
     #[test]
     fn notification_text_is_escaped_for_applescript() {
-        let text = notification_text(Some(5 * 1024 * 1024 * 1024), &[("Caches \"x\"".into(), 1 << 30)]);
+        let text = notification_text(
+            Some(5 * 1024 * 1024 * 1024),
+            &[("Caches \"x\"".into(), 1 << 30)],
+        );
         assert!(text.starts_with("Only 5.0 GB free"));
         let quoted = applescript_string(&format!("{text}\n\\"));
         assert!(quoted.contains("\\\"x\\\""));

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::policy::{Tier, TickDecision};
+use super::policy::{TickDecision, Tier};
 use super::rules::{CandidateView, RuleId, Skip};
 use super::toolgc::ToolReport;
 

@@ -40,7 +40,7 @@ pub mod scratch;
 pub mod service;
 pub mod toolgc;
 
-use policy::{Policy, Tier, TickDecision};
+use policy::{Policy, TickDecision, Tier};
 use receipt::{Consumer, PassReport, Receipt, TickRecord};
 use rules::{Candidate, Discovery, RuleId};
 use scratch::Cwds;
@@ -53,6 +53,9 @@ pub struct Roots {
     pub volume: PathBuf,
     /// Aethyme host cache directories (excluded wherever they lie).
     pub host_caches: Vec<PathBuf>,
+    /// The user every directory under the agent temp root must belong to
+    /// (this process's effective user).
+    pub owner_uid: u32,
 }
 
 fn uid() -> u32 {
@@ -102,6 +105,7 @@ impl Roots {
                 .unwrap_or_else(|| PathBuf::from("/")),
             home,
             host_caches,
+            owner_uid: uid(),
         })
     }
 
@@ -115,6 +119,13 @@ impl Roots {
 
     pub fn cargo(&self) -> PathBuf {
         self.home.join(".cargo")
+    }
+
+    /// Why the agent temp root's scratchpad directory `s/` (with the root
+    /// above it) may not be trusted, if it may not; `missing` included.
+    fn scratch_root_distrust(&self) -> Option<&'static str> {
+        scratch::untrusted_directory(&self.agent_temp, self.owner_uid)
+            .or_else(|| scratch::untrusted_directory(&self.agent_temp.join("s"), self.owner_uid))
     }
 
     fn is_host_cache(&self, path: &Path) -> bool {
@@ -183,13 +194,14 @@ fn discover(
     let now = seams.now_ms;
     let mut out = Discovery::default();
     // No scratch root, nothing to protect: skip the process listing.
-    let cwds = if roots.agent_temp.join("s").is_dir() {
+    let cwds = if roots.scratch_root_distrust().is_none() {
         (seams.cwds)()
     } else {
         Cwds::Known(Vec::new())
     };
     scratch::discover(
         &roots.agent_temp,
+        roots.owner_uid,
         ages.scratch_idle_hours,
         now,
         deadline,
@@ -251,6 +263,7 @@ fn discover(
         rules::days_ago(now, ages.task_output_days),
         deadline,
         &scratch::aethyme_owned_name,
+        &|path| scratch::untrusted_directory(path, roots.owner_uid),
         &mut out,
     );
     (out, cwds)
@@ -259,6 +272,7 @@ fn discover(
 /// Re-judge a whole entry just before it is renamed aside.
 fn recheck(
     candidate: &Candidate,
+    owner_uid: u32,
     cwds: &Cwds,
     live_scratch: &[PathBuf],
     now_ms: u64,
@@ -270,6 +284,7 @@ fn recheck(
             scratch::judge(
                 &candidate.root,
                 &candidate.path,
+                owner_uid,
                 idle_hours.max(1),
                 now_ms,
                 deadline,
@@ -290,17 +305,23 @@ fn recheck(
 /// its own small budget.
 fn top_consumers(roots: &Roots, deadline: Instant) -> Vec<Consumer> {
     let _span = crate::phase_telemetry::span("host_janitor_top_consumers");
-    let mut paths: Vec<PathBuf> = rules::child_directories(&roots.home.join("Library/Application Support"))
-        .into_iter()
-        .map(|(_, path)| path)
-        .collect();
+    let mut paths: Vec<PathBuf> =
+        rules::child_directories(&roots.home.join("Library/Application Support"))
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect();
     paths.push(roots.caches());
     paths.push(roots.home.join("Library/Developer"));
-    paths.extend(
-        rules::child_directories(&roots.agent_temp.join("s"))
-            .into_iter()
-            .map(|(_, path)| path),
-    );
+    // Scratchpads count only under a trusted agent temp root, and each
+    // only when it is trusted itself.
+    if roots.scratch_root_distrust().is_none() {
+        paths.extend(
+            rules::child_directories(&roots.agent_temp.join("s"))
+                .into_iter()
+                .map(|(_, path)| path)
+                .filter(|path| scratch::untrusted_directory(path, roots.owner_uid).is_none()),
+        );
+    }
     let mut measured: Vec<Consumer> = Vec::new();
     for path in paths {
         let now = Instant::now();
@@ -375,16 +396,18 @@ fn pass_recorded(
         report.phase_timings_ms = recorder.totals().0;
         if apply {
             receipt.last_tick = Some(tick);
-            receipt::write(inputs.host_state, &mut receipt)
-                .map_err(|error| PassError::Failed(format!("write the janitor receipt: {error}")))?;
+            receipt::write(inputs.host_state, &mut receipt).map_err(|error| {
+                PassError::Failed(format!("write the janitor receipt: {error}"))
+            })?;
         }
         return Ok(report);
     }
 
     let mut lock = if apply {
         let directory = receipt::directory(inputs.host_state);
-        std::fs::create_dir_all(&directory)
-            .map_err(|error| PassError::Failed(format!("create {}: {error}", directory.display())))?;
+        std::fs::create_dir_all(&directory).map_err(|error| {
+            PassError::Failed(format!("create {}: {error}", directory.display()))
+        })?;
         Some(
             crate::storage_ledger::check::WorkerLock::acquire_at(
                 &directory.join(receipt::LOCK_FILE),
@@ -408,7 +431,11 @@ fn pass_recorded(
     };
     if apply {
         let cargo = roots.cargo();
-        let mut parents = vec![roots.agent_temp.join("s"), roots.derived_data()];
+        let mut parents = vec![roots.derived_data()];
+        // Interrupted scratchpad evictions are swept only from a trusted `s/`.
+        if roots.scratch_root_distrust().is_none() {
+            parents.push(roots.agent_temp.join("s"));
+        }
         parents.extend(rules::second_level(&cargo.join("registry/src")));
         parents.extend(rules::second_level(&cargo.join("git/checkouts")));
         for parent in parents {
@@ -434,7 +461,9 @@ fn pass_recorded(
     if apply {
         for candidate in &discovery.candidates {
             if lost.get() {
-                report.errors.push("the janitor lock was taken over; pass stopped".into());
+                report
+                    .errors
+                    .push("the janitor lock was taken over; pass stopped".into());
                 break;
             }
             if Instant::now() >= deadline {
@@ -443,7 +472,16 @@ fn pass_recorded(
             }
             let removed = rules::remove(
                 candidate,
-                &|candidate| recheck(candidate, &cwds, &seams.live_scratch, seams.now_ms, deadline),
+                &|candidate| {
+                    recheck(
+                        candidate,
+                        roots.owner_uid,
+                        &cwds,
+                        &seams.live_scratch,
+                        seams.now_ms,
+                        deadline,
+                    )
+                },
                 &mut beat,
                 deadline,
             );
@@ -484,7 +522,10 @@ fn pass_recorded(
     report.free_after_bytes = free_after;
     let still_critical = free_after.is_some_and(|free| free < policy.tier2_below_bytes);
     if tier == Tier::Critical && still_critical {
-        let top = top_consumers(roots, deadline.min(Instant::now() + Duration::from_secs(60)));
+        let top = top_consumers(
+            roots,
+            deadline.min(Instant::now() + Duration::from_secs(60)),
+        );
         let due = receipt.last_notified_unix_ms.is_none_or(|last| {
             seams.now_ms < last || seams.now_ms - last >= policy.notify_interval_ms
         });
@@ -587,14 +628,12 @@ fn optional_human(bytes: Option<u64>) -> String {
 
 fn print_pass(report: &PassReport) {
     let tier = report.tier.map_or(0, Tier::number);
-    let decision = report
-        .decision
-        .map_or("unknown".to_string(), |decision| {
-            serde_json::to_value(decision)
-                .ok()
-                .and_then(|value| value.as_str().map(str::to_string))
-                .unwrap_or_default()
-        });
+    let decision = report.decision.map_or("unknown".to_string(), |decision| {
+        serde_json::to_value(decision)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_string))
+            .unwrap_or_default()
+    });
     println!(
         "host janitor{}: tier {tier}, {decision}; free {} -> {}; reclaimed {}{}",
         if report.dry_run { " (dry run)" } else { "" },
@@ -625,7 +664,11 @@ fn print_pass(report: &PassReport) {
     for candidate in largest.iter().take(10) {
         println!(
             "  {} {} {}",
-            if report.dry_run { "would remove" } else { "removed" },
+            if report.dry_run {
+                "would remove"
+            } else {
+                "removed"
+            },
             human(candidate.bytes),
             candidate.path.display()
         );
@@ -648,7 +691,11 @@ fn pass_json(report: &PassReport) -> serde_json::Value {
     serde_json::to_value(report).unwrap_or_default()
 }
 
-fn production_pass(host_state: &Path, mode: Mode, scheduled: bool) -> Result<PassReport, PassError> {
+fn production_pass(
+    host_state: &Path,
+    mode: Mode,
+    scheduled: bool,
+) -> Result<PassReport, PassError> {
     let policy = Policy::load(host_state).map_err(PassError::Failed)?;
     let roots = Roots::resolve(&policy).map_err(PassError::Failed)?;
     let uid = uid();

@@ -318,7 +318,11 @@ mod tests {
         assert_eq!(policy.ages(Tier::Routine), TIER0);
         let low = policy.ages(Tier::Low);
         assert_eq!(
-            (low.cache_days, low.scratch_idle_hours, low.derived_data_days),
+            (
+                low.cache_days,
+                low.scratch_idle_hours,
+                low.derived_data_days
+            ),
             (3, 12, 1)
         );
         assert_eq!(low.cargo_days, 60);
@@ -398,7 +402,10 @@ mod tests {
     #[test]
     fn invalid_configs_are_refused_with_a_reason() {
         for (text, expected) in [
-            ("tier1_below_gb = 5\ntier2_below_gb = 10\n", "must not exceed"),
+            (
+                "tier1_below_gb = 5\ntier2_below_gb = 10\n",
+                "must not exceed",
+            ),
             ("unknown_key = 1\n", "unknown field"),
             ("[tier1]\ncache_dayz = 3\n", "unknown field"),
             ("[tier2]\nscratch_idle_hours = 0\n", "at least 1"),

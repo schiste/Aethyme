@@ -149,17 +149,21 @@ fn home() -> io::Result<PathBuf> {
 
 /// The plan for the running installer-managed runtime.
 pub fn current_plan() -> io::Result<Plan> {
-    let runtime = crate::gc_sweep_service::runtime_pair(&std::env::current_exe()?).map_err(|error| {
-        invalid(format!(
-            "the host janitor service runs only from an installer-managed release \
+    let runtime =
+        crate::gc_sweep_service::runtime_pair(&std::env::current_exe()?).map_err(|error| {
+            invalid(format!(
+                "the host janitor service runs only from an installer-managed release \
              (install one, then `aethyme update`): {error}"
-        ))
-    })?;
+            ))
+        })?;
     Plan::from_runtime(&home()?, uid(), &runtime)
 }
 
 fn valid_hex(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// An installed plan is authority only when it re-derives exactly.
@@ -174,11 +178,15 @@ fn validate(plan: &Plan, bytes: &[u8], home: &Path, uid: u32) -> io::Result<()> 
         || !valid_hex(&plan.generation)
         || !valid_hex(&plan.digest)
     {
-        return Err(invalid("installed janitor service plan does not match this user"));
+        return Err(invalid(
+            "installed janitor service plan does not match this user",
+        ));
     }
     let rebuilt = Plan::from_runtime(home, uid, &runtime_of(plan))?;
     if rebuilt != *plan || serde_json::to_vec(plan).map_err(io::Error::other)? != bytes {
-        return Err(invalid("installed janitor service plan, unit or digest changed"));
+        return Err(invalid(
+            "installed janitor service plan, unit or digest changed",
+        ));
     }
     Ok(())
 }
@@ -191,10 +199,8 @@ pub fn load(home: &Path, uid: u32) -> io::Result<Option<(Plan, Vec<u8>)>> {
         _ => {}
     }
     crate::pr_watch_service_install::lifecycle::check_directories(home, &directory, uid, true)?;
-    let bytes = crate::pr_watch_service_install::lifecycle::checked_file(
-        &directory.join(PLAN_FILE),
-        uid,
-    )?;
+    let bytes =
+        crate::pr_watch_service_install::lifecycle::checked_file(&directory.join(PLAN_FILE), uid)?;
     let plan: Plan = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
     validate(&plan, &bytes, home, uid)?;
     match crate::pr_watch_service_install::existing(&plan.unit_path, uid)? {
@@ -221,7 +227,9 @@ pub fn install_files(plan: &Plan) -> io::Result<Vec<PathBuf>> {
 fn remove_exact(path: &Path, bytes: &[u8], uid: u32) -> io::Result<()> {
     match crate::pr_watch_service_install::existing(path, uid)? {
         Some((current, _)) if current == bytes => std::fs::remove_file(path),
-        Some(_) => Err(invalid("a janitor service file changed; refusing to remove it")),
+        Some(_) => Err(invalid(
+            "a janitor service file changed; refusing to remove it",
+        )),
         None => Ok(()),
     }
 }
@@ -344,8 +352,8 @@ pub fn verify_scheduled_tick() -> io::Result<()> {
         return Ok(());
     };
     let home = home()?;
-    let (plan, _) = load(&home, uid())?
-        .ok_or_else(|| invalid("no janitor service plan is installed"))?;
+    let (plan, _) =
+        load(&home, uid())?.ok_or_else(|| invalid("no janitor service plan is installed"))?;
     if generation.to_str() != Some(plan.generation.as_str()) {
         return Err(invalid(format!(
             "the service tick's generation is not the installed plan's; run `{REFRESH_COMMAND}`"
@@ -403,7 +411,8 @@ fn status(home: &Path, uid: u32) -> io::Result<Value> {
     let fresh = current_plan();
     let installed = load(home, uid);
     let state = label_state(uid, LABEL);
-    let receipt = crate::host_state::default_host_state_dir().map(|host| super::receipt::read(&host));
+    let receipt =
+        crate::host_state::default_host_state_dir().map(|host| super::receipt::read(&host));
     let (installed_view, next_action) = match &installed {
         Ok(None) => (
             Value::Null,
@@ -552,7 +561,9 @@ fn rebind(plan: &Plan, bytes: &[u8], fresh: &Plan) -> io::Result<Value> {
     let claim = crate::pr_watch_service_install::claim_installer(&plan.directory, plan.uid)?;
     let was_loaded = label_state(plan.uid, &plan.label) == LabelState::Loaded;
     if was_loaded && launchctl(&bootout_args(plan))? != Observation::Success {
-        return Err(invalid("could not unload the janitor service to refresh it"));
+        return Err(invalid(
+            "could not unload the janitor service to refresh it",
+        ));
     }
     remove_installed(plan, bytes)?;
     let fresh_bytes = serde_json::to_vec(fresh).map_err(io::Error::other)?;
@@ -567,7 +578,16 @@ fn rebind(plan: &Plan, bytes: &[u8], fresh: &Plan) -> io::Result<Value> {
     )?;
     let reloaded = if was_loaded {
         let observation = launchctl(&bootstrap_args(fresh))?;
-        write_control(fresh, "activate", observation_name(&observation), if observation == Observation::Success { "loaded" } else { "unknown" })?;
+        write_control(
+            fresh,
+            "activate",
+            observation_name(&observation),
+            if observation == Observation::Success {
+                "loaded"
+            } else {
+                "unknown"
+            },
+        )?;
         Some(observation_name(&observation))
     } else {
         None
@@ -660,7 +680,9 @@ pub fn cli(args: &[String]) -> u8 {
                 }))
             }
             Some("status") => status(&home, uid),
-            Some("install") => install(confirmation.ok_or_else(|| invalid("install needs --confirm <digest>"))?),
+            Some("install") => {
+                install(confirmation.ok_or_else(|| invalid("install needs --confirm <digest>"))?)
+            }
             Some(action @ ("activate" | "deactivate" | "uninstall")) => control(
                 &home,
                 uid,
@@ -677,7 +699,10 @@ pub fn cli(args: &[String]) -> u8 {
     match result {
         Ok(value) => {
             if json_output {
-                println!("{}", serde_json::to_string_pretty(&value).unwrap_or_default());
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&value).unwrap_or_default()
+                );
             } else {
                 print_human(&value);
             }
@@ -711,7 +736,10 @@ fn print_human(value: &Value) {
     {
         println!("  plan digest: {digest}");
     }
-    if let Some(legacy) = value.get("legacy_service").and_then(|legacy| legacy.get("advice")) {
+    if let Some(legacy) = value
+        .get("legacy_service")
+        .and_then(|legacy| legacy.get("advice"))
+    {
         println!("Warning: {}", legacy.as_str().unwrap_or_default());
     }
     if let Some(next) = field("next_action") {
@@ -762,7 +790,11 @@ mod tests {
         assert_eq!(first.digest.len(), 64);
         assert_ne!(first.digest, first.generation);
         assert_eq!(first.label, "com.aethyme.host-janitor");
-        assert!(first.unit.contains("<key>StartInterval</key><integer>1800</integer>"));
+        assert!(
+            first
+                .unit
+                .contains("<key>StartInterval</key><integer>1800</integer>")
+        );
         assert!(first.unit.contains("<string>storage</string><string>janitor</string><string>run</string><string>--scheduled</string>"));
         assert!(first.unit.contains("home &amp; &lt;me&gt;"));
         assert!(first.unit.contains("<key>RunAtLoad</key><false/>"));
@@ -771,7 +803,11 @@ mod tests {
             "<key>{ENV_GENERATION}</key><string>{}</string>",
             first.generation
         )));
-        assert!(first.unit_path.ends_with("Library/LaunchAgents/com.aethyme.host-janitor.plist"));
+        assert!(
+            first
+                .unit_path
+                .ends_with("Library/LaunchAgents/com.aethyme.host-janitor.plist")
+        );
         assert!(first.directory.ends_with("Aethyme/host-janitor-service"));
         let mut other = pair.clone();
         other.router_sha256 = "c".repeat(64);
@@ -797,12 +833,20 @@ mod tests {
         // An edited unit is refused; so is an edited plan.
         let unit = plan.unit_path.clone();
         std::fs::write(&unit, plan.unit.replace("1800", "60")).unwrap();
-        assert!(load(&home, uid).unwrap_err().to_string().contains("unit changed"));
+        assert!(
+            load(&home, uid)
+                .unwrap_err()
+                .to_string()
+                .contains("unit changed")
+        );
         std::fs::write(&unit, &plan.unit).unwrap();
         let mut edited = plan.clone();
         edited.interval_seconds = 60;
-        std::fs::write(plan.directory.join(PLAN_FILE), serde_json::to_vec(&edited).unwrap())
-            .unwrap();
+        std::fs::write(
+            plan.directory.join(PLAN_FILE),
+            serde_json::to_vec(&edited).unwrap(),
+        )
+        .unwrap();
         assert!(load(&home, uid).is_err());
         std::fs::write(plan.directory.join(PLAN_FILE), &bytes).unwrap();
         remove_installed(&plan, &bytes).unwrap();
@@ -822,7 +866,12 @@ mod tests {
         let mut other = pair;
         other.engine_sha256 = "d".repeat(64);
         let fresh = Plan::from_runtime(&home, uid, &other).unwrap();
-        assert!(install_files(&fresh).unwrap_err().to_string().contains("refusing to overwrite"));
+        assert!(
+            install_files(&fresh)
+                .unwrap_err()
+                .to_string()
+                .contains("refusing to overwrite")
+        );
     }
 
     #[test]
@@ -842,7 +891,11 @@ mod tests {
         std::fs::write(agents.join("com.aeptus.disk-janitor.plist"), b"<plist/>").unwrap();
         let legacy = legacy_service_in(&home, 501, |_, _| LabelState::Unknown).unwrap();
         assert!(legacy.unit_present);
-        assert!(legacy.next_action.starts_with("launchctl bootout gui/501/com.aeptus.disk-janitor; rm "));
+        assert!(
+            legacy
+                .next_action
+                .starts_with("launchctl bootout gui/501/com.aeptus.disk-janitor; rm ")
+        );
         assert!(legacy.advice.contains("Cargo"));
     }
 }

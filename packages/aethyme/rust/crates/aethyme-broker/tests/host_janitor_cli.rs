@@ -51,8 +51,14 @@ fn fixture(extra_config: &str) -> Fixture {
     let days = 24;
     file(&home.join("Library/Caches/Homebrew/old.tar"), 40 * days);
     file(&home.join("Library/Caches/Homebrew/new.tar"), 1);
-    file(&home.join("Library/Caches/Aethyme/gates/old.bin"), 40 * days);
-    file(&home.join("Library/Caches/com.apple.Safari/old.db"), 40 * days);
+    file(
+        &home.join("Library/Caches/Aethyme/gates/old.bin"),
+        40 * days,
+    );
+    file(
+        &home.join("Library/Caches/com.apple.Safari/old.db"),
+        40 * days,
+    );
     let pad = agent.join("s/111/scratchpad/notes.md");
     file(&pad, 100);
     backdate(pad.parent().unwrap(), 100);
@@ -75,7 +81,10 @@ fn janitor(fixture: &Fixture, args: &[&str]) -> Output {
         .args(args)
         .env("HOME", &fixture.home)
         .env("AETHYME_HOST_STATE_DIR", &fixture.state)
-        .env("AETHYME_HOST_CACHE_DIR", fixture.home.join("Library/Caches/Aethyme"))
+        .env(
+            "AETHYME_HOST_CACHE_DIR",
+            fixture.home.join("Library/Caches/Aethyme"),
+        )
         .env_remove("AETHYME_HOST_JANITOR_GENERATION")
         .env_remove("AETHYME_SESSION_SCRATCH_DIR")
         .env_remove("AETHYME_COMMAND_TEMP_DIR");
@@ -115,7 +124,9 @@ fn plan_and_dry_run_list_candidates_and_change_nothing() {
         assert!(paths.contains(&homebrew.display().to_string()), "{paths:?}");
         assert!(paths.contains(&scratch.display().to_string()), "{paths:?}");
         assert!(
-            paths.iter().all(|path| !path.contains("Aethyme") && !path.contains("s/222")),
+            paths
+                .iter()
+                .all(|path| !path.contains("Aethyme") && !path.contains("s/222")),
             "{paths:?}"
         );
         let reasons: Vec<&str> = pass["skipped"]
@@ -126,11 +137,18 @@ fn plan_and_dry_run_list_candidates_and_change_nothing() {
             .collect();
         assert!(reasons.contains(&"excluded_cache"), "{reasons:?}");
         assert!(
-            reasons.iter().any(|reason| reason.starts_with("aethyme_owned")),
+            reasons
+                .iter()
+                .any(|reason| reason.starts_with("aethyme_owned")),
             "{reasons:?}"
         );
     }
-    assert!(fixture.home.join("Library/Caches/Homebrew/old.tar").exists());
+    assert!(
+        fixture
+            .home
+            .join("Library/Caches/Homebrew/old.tar")
+            .exists()
+    );
     assert!(fixture.agent.join("s/111").exists());
     assert!(!fixture.state.join("host-janitor/receipt.json").exists());
 }
@@ -141,22 +159,56 @@ fn a_scheduled_run_applies_the_policy_writes_the_receipt_then_idles() {
     let pass = json(&janitor(&fixture, &["run", "--scheduled", "--json"]));
     assert_eq!(pass["decision"], "routine");
     assert!(pass["bytes_reclaimed"].as_u64().unwrap() > 0);
-    assert!(!fixture.home.join("Library/Caches/Homebrew/old.tar").exists());
-    assert!(fixture.home.join("Library/Caches/Homebrew/new.tar").exists());
-    assert!(fixture.home.join("Library/Caches/Aethyme/gates/old.bin").exists());
-    assert!(fixture.home.join("Library/Caches/com.apple.Safari/old.db").exists());
+    assert!(
+        !fixture
+            .home
+            .join("Library/Caches/Homebrew/old.tar")
+            .exists()
+    );
+    assert!(
+        fixture
+            .home
+            .join("Library/Caches/Homebrew/new.tar")
+            .exists()
+    );
+    assert!(
+        fixture
+            .home
+            .join("Library/Caches/Aethyme/gates/old.bin")
+            .exists()
+    );
+    assert!(
+        fixture
+            .home
+            .join("Library/Caches/com.apple.Safari/old.db")
+            .exists()
+    );
     assert!(!fixture.agent.join("s/111").exists());
-    assert!(fixture.agent.join("s/222/.aethyme-session-scratch/s1-abc/out.log").exists());
-    let receipt: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(fixture.state.join("host-janitor/receipt.json")).unwrap())
-            .unwrap();
+    assert!(
+        fixture
+            .agent
+            .join("s/222/.aethyme-session-scratch/s1-abc/out.log")
+            .exists()
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(fixture.state.join("host-janitor/receipt.json")).unwrap(),
+    )
+    .unwrap();
     assert_eq!(receipt["schema"], "aethyme.host-janitor-receipt/v1");
     assert!(receipt["last_routine_unix_ms"].as_u64().is_some());
 
-    file(&fixture.home.join("Library/Caches/Homebrew/again.tar"), 40 * 24);
+    file(
+        &fixture.home.join("Library/Caches/Homebrew/again.tar"),
+        40 * 24,
+    );
     let tick = json(&janitor(&fixture, &["run", "--scheduled", "--json"]));
     assert_eq!(tick["decision"], "idle");
-    assert!(fixture.home.join("Library/Caches/Homebrew/again.tar").exists());
+    assert!(
+        fixture
+            .home
+            .join("Library/Caches/Homebrew/again.tar")
+            .exists()
+    );
 
     let status = json(&janitor(&fixture, &["status", "--json"]));
     assert_eq!(status["receipt"]["last_tick"]["decision"], "idle");
@@ -171,18 +223,40 @@ fn low_space_escalates_a_scheduled_tick_to_the_shorter_ages() {
     file(&cache, 5 * 24);
     let pass = json(&janitor(&fixture, &["plan", "--json"]));
     assert_eq!(pass["tier"], "low");
-    assert!(candidate_paths(&pass).contains(&fixture.home.join("Library/Caches/pip").display().to_string()));
+    assert!(
+        candidate_paths(&pass).contains(
+            &fixture
+                .home
+                .join("Library/Caches/pip")
+                .display()
+                .to_string()
+        )
+    );
 }
 
 #[test]
 fn an_invalid_config_refuses_the_pass_and_is_recorded() {
     let fixture = fixture("");
-    std::fs::write(fixture.state.join("janitor.toml"), "tier1_below_gb = 5\ntier2_below_gb = 50\n").unwrap();
+    std::fs::write(
+        fixture.state.join("janitor.toml"),
+        "tier1_below_gb = 5\ntier2_below_gb = 50\n",
+    )
+    .unwrap();
     let output = janitor(&fixture, &["run", "--json"]);
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("must not exceed"));
-    assert!(fixture.home.join("Library/Caches/Homebrew/old.tar").exists());
+    assert!(
+        fixture
+            .home
+            .join("Library/Caches/Homebrew/old.tar")
+            .exists()
+    );
     let status = json(&janitor(&fixture, &["status", "--json"]));
     assert_eq!(status["config"]["valid"], false);
-    assert!(status["receipt"]["last_error"].as_str().unwrap().contains("must not exceed"));
+    assert!(
+        status["receipt"]["last_error"]
+            .as_str()
+            .unwrap()
+            .contains("must not exceed")
+    );
 }

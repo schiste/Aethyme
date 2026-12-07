@@ -312,7 +312,12 @@ pub fn old_files_per_child(
 /// project's DerivedData, an extracted crate, a git checkout revision).
 pub fn shallow_recency(path: &Path) -> Option<u64> {
     let mut newest = mtime_ms(&fs::symlink_metadata(path).ok()?);
-    for entry in fs::read_dir(path).into_iter().flatten().flatten().take(1000) {
+    for entry in fs::read_dir(path)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .take(1000)
+    {
         if let Ok(metadata) = fs::symlink_metadata(entry.path()) {
             newest = newest.max(mtime_ms(&metadata));
         }
@@ -373,30 +378,46 @@ pub fn second_level(root: &Path) -> Vec<PathBuf> {
 
 /// Claude Code background-task output files: exactly
 /// `<agent temp>/<project>/<session>/tasks/<file>`, never inside the
-/// scratchpads (`s/`), never inside an Aethyme-owned directory.
+/// scratchpads (`s/`), never inside an Aethyme-owned directory. The agent
+/// temp root and every project, session and `tasks` directory on the way
+/// must be trusted (`distrust` names why one is not, `missing` included).
 pub fn task_outputs(
     agent_temp: &Path,
     cutoff_ms: u64,
     deadline: Instant,
     aethyme_owned: &dyn Fn(&str) -> bool,
+    distrust: &dyn Fn(&Path) -> Option<&'static str>,
     out: &mut Discovery,
 ) {
     let rule = RuleId::TaskOutput;
+    match distrust(agent_temp) {
+        None => {}
+        Some("missing") => return,
+        Some(reason) => {
+            out.skip(rule, agent_temp, format!("untrusted_directory ({reason})"));
+            return;
+        }
+    }
     let mut files = Vec::new();
     let mut bytes = 0_u64;
+    let trusted = |path: &Path, out: &mut Discovery| match distrust(path) {
+        None => true,
+        Some("missing") => false,
+        Some(reason) => {
+            out.skip(rule, path, format!("untrusted_directory ({reason})"));
+            false
+        }
+    };
     for (project_name, project) in child_directories(agent_temp) {
-        if project_name == "s" || aethyme_owned(&project_name) {
+        if project_name == "s" || aethyme_owned(&project_name) || !trusted(&project, out) {
             continue;
         }
         for (session_name, session) in child_directories(&project) {
-            if aethyme_owned(&session_name) {
+            if aethyme_owned(&session_name) || !trusted(&session, out) {
                 continue;
             }
             let tasks = session.join("tasks");
-            let Ok(metadata) = fs::symlink_metadata(&tasks) else {
-                continue;
-            };
-            if !metadata.is_dir() {
+            if !trusted(&tasks, out) {
                 continue;
             }
             if Instant::now() >= deadline {
@@ -540,12 +561,9 @@ pub fn remove(
             ));
             fs::rename(&candidate.path, &aside)
                 .map_err(|error| format!("rename aside {}: {error}", candidate.path.display()))?;
-            let (done, bytes) = crate::storage_ledger::evict::delete_tree_measured(
-                &aside,
-                beat,
-                Some(deadline),
-            )
-            .map_err(|error| format!("delete {}: {error}", aside.display()))?;
+            let (done, bytes) =
+                crate::storage_ledger::evict::delete_tree_measured(&aside, beat, Some(deadline))
+                    .map_err(|error| format!("delete {}: {error}", aside.display()))?;
             removed.files = candidate.files;
             removed.bytes = bytes;
             removed.interrupted = !done;
@@ -607,7 +625,13 @@ pub(crate) mod tests {
 
     #[test]
     fn cache_exclusions_keep_apple_and_aethyme() {
-        for name in ["com.apple.Safari", "CloudKit", "FamilyCircle", "Aethyme", "aethyme"] {
+        for name in [
+            "com.apple.Safari",
+            "CloudKit",
+            "FamilyCircle",
+            "Aethyme",
+            "aethyme",
+        ] {
             assert!(cache_excluded(name), "{name}");
         }
         for name in ["Homebrew", "pip", "com.google.Chrome", "AethymeX"] {
@@ -663,7 +687,14 @@ pub(crate) mod tests {
         age(&caches.join("Tool/old.bin"), 40);
         let mut out = Discovery::default();
         let cutoff = days_ago(crate::storage_ledger::now_ms(), 30);
-        old_files_per_child(RuleId::UserCaches, &caches, cutoff, later(), &|_, _| None, &mut out);
+        old_files_per_child(
+            RuleId::UserCaches,
+            &caches,
+            cutoff,
+            later(),
+            &|_, _| None,
+            &mut out,
+        );
         fs::write(caches.join("Tool/old.bin"), b"rewritten now").unwrap();
         let removed = remove(&out.candidates[0], &|_| None, &mut || {}, later()).unwrap();
         assert_eq!((removed.files, removed.refused), (0, 1));
@@ -721,8 +752,13 @@ pub(crate) mod tests {
         );
         assert_eq!(out.candidates.len(), 1);
         assert_eq!(out.candidates[0].path, derived.join("Old-abc"));
-        let kept = remove(&out.candidates[0], &|_| Some("changed".into()), &mut || {}, later())
-            .unwrap();
+        let kept = remove(
+            &out.candidates[0],
+            &|_| Some("changed".into()),
+            &mut || {},
+            later(),
+        )
+        .unwrap();
         assert_eq!(kept.refused, 1);
         assert!(derived.join("Old-abc").exists());
         let removed = remove(&out.candidates[0], &|_| None, &mut || {}, later()).unwrap();
@@ -752,7 +788,14 @@ pub(crate) mod tests {
         }
         let mut out = Discovery::default();
         let cutoff = days_ago(crate::storage_ledger::now_ms(), 7);
-        task_outputs(&agent, cutoff, later(), &|name| name == "ae501", &mut out);
+        task_outputs(
+            &agent,
+            cutoff,
+            later(),
+            &|name| name == "ae501",
+            &|_| None,
+            &mut out,
+        );
         assert_eq!(out.candidates.len(), 1);
         assert_eq!(out.candidates[0].removal, Removal::Files(vec![old.clone()]));
         remove(&out.candidates[0], &|_| None, &mut || {}, later()).unwrap();
@@ -778,6 +821,75 @@ pub(crate) mod tests {
         assert!(out.candidates.is_empty());
         assert!(out.deadline_hit);
         assert_eq!(out.skipped[0].reason, "pass_budget_exhausted");
+    }
+
+    #[test]
+    fn task_outputs_skip_untrusted_roots_projects_and_sessions() {
+        use crate::host_janitor::scratch::untrusted_directory;
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() };
+        let tmp = tempfile::tempdir().unwrap();
+        let agent = tmp.path().join("claude-501");
+        let good = agent.join("-Users-me-good/0b1c/tasks/a.output");
+        let shared = agent.join("-Users-me-shared/0b1c/tasks/b.output");
+        let victim = tmp.path().join("victim/tasks/c.output");
+        for path in [&good, &shared, &victim] {
+            write(path, b"output");
+            age(path, 10);
+        }
+        fs::set_permissions(
+            agent.join("-Users-me-shared"),
+            fs::Permissions::from_mode(0o777),
+        )
+        .unwrap();
+        let linked_session = agent.join("-Users-me-good/linked");
+        std::os::unix::fs::symlink(tmp.path().join("victim"), &linked_session).unwrap();
+        let cutoff = days_ago(crate::storage_ledger::now_ms(), 7);
+        let run = |owner: u32| {
+            let mut out = Discovery::default();
+            task_outputs(
+                &agent,
+                cutoff,
+                later(),
+                &|_| false,
+                &|path| untrusted_directory(path, owner),
+                &mut out,
+            );
+            out
+        };
+        let out = run(me);
+        assert_eq!(out.candidates.len(), 1);
+        assert_eq!(
+            out.candidates[0].removal,
+            Removal::Files(vec![good.clone()])
+        );
+        assert_eq!(out.skipped.len(), 1, "{:?}", out.skipped);
+        assert_eq!(out.skipped[0].path, agent.join("-Users-me-shared"));
+        assert_eq!(
+            out.skipped[0].reason,
+            "untrusted_directory (group_or_world_writable)"
+        );
+        // Another user's root (owner injected): the whole rule is skipped.
+        let out = run(me.wrapping_add(1));
+        assert!(out.candidates.is_empty());
+        assert_eq!(out.skipped.len(), 1);
+        assert_eq!(out.skipped[0].reason, "untrusted_directory (foreign_owner)");
+        // A linked root: skipped, never followed.
+        let linked_root = tmp.path().join("claude-linked");
+        std::os::unix::fs::symlink(&agent, &linked_root).unwrap();
+        let mut out = Discovery::default();
+        task_outputs(
+            &linked_root,
+            cutoff,
+            later(),
+            &|_| false,
+            &|path| untrusted_directory(path, me),
+            &mut out,
+        );
+        assert!(out.candidates.is_empty());
+        assert_eq!(out.skipped[0].reason, "untrusted_directory (symlink)");
+        assert!(victim.is_file());
     }
 
     #[test]

@@ -8,6 +8,12 @@
 //! or any other `.aethyme-*` entry, or when it contains or lies inside a
 //! live Aethyme scratch directory this process knows of. When the process
 //! working directories cannot be listed, every scratchpad is kept.
+//!
+//! The agent temp root lies in world-writable `/tmp`, so another local user
+//! could pre-create it, `s/`, or a directory below them, as a link or as a
+//! directory they own. Every directory the janitor descends into or renames
+//! aside there must first pass [`untrusted_directory`]: a real directory, not
+//! a link, owned by the janitor's user and writable by nobody else.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -48,16 +54,43 @@ pub fn live_aethyme_scratch() -> Vec<PathBuf> {
     .collect()
 }
 
+/// Why the directory `metadata` describes (from `symlink_metadata`) may not
+/// be trusted as one `owner_uid` alone controls, if it may not.
+pub fn directory_distrust(metadata: &std::fs::Metadata, owner_uid: u32) -> Option<&'static str> {
+    use std::os::unix::fs::MetadataExt;
+    if metadata.file_type().is_symlink() {
+        Some("symlink")
+    } else if !metadata.is_dir() {
+        Some("not_a_directory")
+    } else if metadata.uid() != owner_uid {
+        Some("foreign_owner")
+    } else if metadata.mode() & 0o022 != 0 {
+        Some("group_or_world_writable")
+    } else {
+        None
+    }
+}
+
+/// Why `path` may not be trusted as a directory `owner_uid` alone controls,
+/// if it may not; `missing` when it does not exist (or cannot be read).
+pub fn untrusted_directory(path: &Path, owner_uid: u32) -> Option<&'static str> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => directory_distrust(&metadata, owner_uid),
+        Err(_) => Some("missing"),
+    }
+}
+
+/// The skip reason recorded for an untrusted directory.
+pub fn untrusted_reason(reason: &str) -> String {
+    format!("untrusted_directory ({reason})")
+}
+
 fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Why `scratchpad` must be kept regardless of its age, if it must.
-pub fn protected(
-    scratchpad: &Path,
-    cwds: &Cwds,
-    live_scratch: &[PathBuf],
-) -> Option<&'static str> {
+pub fn protected(scratchpad: &Path, cwds: &Cwds, live_scratch: &[PathBuf]) -> Option<&'static str> {
     let real = canonical(scratchpad);
     if live_scratch
         .iter()
@@ -79,16 +112,25 @@ fn aethyme_marker(name: &str) -> Option<String> {
 }
 
 /// Judge one scratchpad at `now_ms`: `Ok(candidate)` when it may go,
-/// `Err(reason)` when it is kept.
+/// `Err(reason)` when it is kept. `root` is the agent temp root; it, `s/`
+/// (where the scratchpad is renamed aside) and the scratchpad itself must
+/// each be trusted directories of `owner_uid`.
+#[allow(clippy::too_many_arguments)]
 pub fn judge(
     root: &Path,
     scratchpad: &Path,
+    owner_uid: u32,
     idle_hours: u64,
     now_ms: u64,
     deadline: Instant,
     cwds: &Cwds,
     live_scratch: &[PathBuf],
 ) -> Result<Candidate, String> {
+    for directory in [root, &root.join("s"), scratchpad] {
+        if let Some(reason) = untrusted_directory(directory, owner_uid) {
+            return Err(untrusted_reason(reason));
+        }
+    }
     if let Some(reason) = protected(scratchpad, cwds, live_scratch) {
         return Err(reason.to_string());
     }
@@ -122,6 +164,7 @@ pub fn judge(
 #[allow(clippy::too_many_arguments)]
 pub fn discover(
     agent_temp: &Path,
+    owner_uid: u32,
     idle_hours: u64,
     now_ms: u64,
     deadline: Instant,
@@ -131,18 +174,32 @@ pub fn discover(
 ) {
     let _span = crate::phase_telemetry::span("host_janitor_scratch_discover");
     let root = agent_temp.join("s");
-    // The `s` directory itself must be a real directory: never a link.
-    if !std::fs::symlink_metadata(&root).is_ok_and(|metadata| metadata.is_dir()) {
-        return;
+    // The agent temp root and `s/` must be trusted: never a link, never
+    // another user's, never writable by anyone else. Missing means nothing
+    // to do; anything else is recorded and the rule skipped.
+    for directory in [agent_temp, &root] {
+        match untrusted_directory(directory, owner_uid) {
+            None => {}
+            Some("missing") => return,
+            Some(reason) => {
+                out.skip(RuleId::AgentScratch, directory, untrusted_reason(reason));
+                return;
+            }
+        }
     }
     for (name, path) in rules::child_directories(&root) {
         if aethyme_owned_name(&name) {
-            out.skip(RuleId::AgentScratch, &path, format!("aethyme_owned ({name})"));
+            out.skip(
+                RuleId::AgentScratch,
+                &path,
+                format!("aethyme_owned ({name})"),
+            );
             continue;
         }
         match judge(
             agent_temp,
             &path,
+            owner_uid,
             idle_hours,
             now_ms,
             deadline,
@@ -220,6 +277,23 @@ mod tests {
     use super::*;
     use crate::host_janitor::rules::tests::age_hours;
 
+    fn me() -> u32 {
+        // SAFETY: geteuid has no preconditions.
+        unsafe { libc::geteuid() }
+    }
+
+    fn mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn reasons(out: &Discovery) -> Vec<(PathBuf, String)> {
+        out.skipped
+            .iter()
+            .map(|skip| (skip.path.clone(), skip.reason.clone()))
+            .collect()
+    }
+
     fn later() -> Instant {
         Instant::now() + Duration::from_secs(60)
     }
@@ -228,7 +302,11 @@ mod tests {
         let pad = agent.join("s").join(id);
         std::fs::create_dir_all(pad.join("scratchpad")).unwrap();
         std::fs::write(pad.join("scratchpad/notes.md"), b"notes").unwrap();
-        for path in [pad.join("scratchpad/notes.md"), pad.join("scratchpad"), pad.clone()] {
+        for path in [
+            pad.join("scratchpad/notes.md"),
+            pad.join("scratchpad"),
+            pad.clone(),
+        ] {
             age_hours(&path, hours_old);
         }
         pad
@@ -245,7 +323,7 @@ mod tests {
         let cwds = Cwds::Known(vec![PathBuf::from("/")]);
         let names = |idle_hours| {
             let mut out = Discovery::default();
-            discover(&agent, idle_hours, now, later(), &cwds, &[], &mut out);
+            discover(&agent, me(), idle_hours, now, later(), &cwds, &[], &mut out);
             out.candidates
                 .iter()
                 .map(|candidate| candidate.path.clone())
@@ -276,6 +354,7 @@ mod tests {
         let mut out = Discovery::default();
         discover(
             &agent,
+            me(),
             3,
             crate::storage_ledger::now_ms(),
             later(),
@@ -284,7 +363,11 @@ mod tests {
             &mut out,
         );
         assert!(out.candidates.is_empty(), "{:?}", out.candidates);
-        let reasons: Vec<_> = out.skipped.iter().map(|skip| skip.reason.as_str()).collect();
+        let reasons: Vec<_> = out
+            .skipped
+            .iter()
+            .map(|skip| skip.reason.as_str())
+            .collect();
         assert!(reasons.contains(&"aethyme_owned (ae501)"), "{reasons:?}");
         assert!(reasons.contains(&"aethyme_owned (.aethyme-session-scratch)"));
         assert!(reasons.contains(&"aethyme_owned (.aethyme-scratch-marker)"));
@@ -301,14 +384,27 @@ mod tests {
         let now = crate::storage_ledger::now_ms();
         let cwds = Cwds::Known(vec![canonical(&busy).join("scratchpad")]);
         let mut out = Discovery::default();
-        discover(&agent, 72, now, later(), &cwds, &[], &mut out);
+        discover(&agent, me(), 72, now, later(), &cwds, &[], &mut out);
         assert_eq!(out.candidates.len(), 1);
         assert_eq!(out.candidates[0].path, idle);
         assert_eq!(out.skipped[0].reason, "process_cwd_inside");
         let mut out = Discovery::default();
-        discover(&agent, 72, now, later(), &Cwds::Unknown("x".into()), &[], &mut out);
+        discover(
+            &agent,
+            me(),
+            72,
+            now,
+            later(),
+            &Cwds::Unknown("x".into()),
+            &[],
+            &mut out,
+        );
         assert!(out.candidates.is_empty());
-        assert!(out.skipped.iter().all(|skip| skip.reason == "process_cwds_unknown"));
+        assert!(
+            out.skipped
+                .iter()
+                .all(|skip| skip.reason == "process_cwds_unknown")
+        );
     }
 
     #[test]
@@ -321,8 +417,135 @@ mod tests {
         std::os::unix::fs::symlink(elsewhere.join("s"), agent.join("s")).unwrap();
         let mut out = Discovery::default();
         let cwds = Cwds::Known(vec![PathBuf::from("/")]);
-        discover(&agent, 3, crate::storage_ledger::now_ms(), later(), &cwds, &[], &mut out);
-        assert!(out.candidates.is_empty() && out.skipped.is_empty());
+        discover(
+            &agent,
+            me(),
+            3,
+            crate::storage_ledger::now_ms(),
+            later(),
+            &cwds,
+            &[],
+            &mut out,
+        );
+        assert!(out.candidates.is_empty());
+        assert_eq!(
+            reasons(&out),
+            vec![(agent.join("s"), "untrusted_directory (symlink)".into())]
+        );
+    }
+
+    #[test]
+    fn a_linked_agent_temp_root_is_skipped_and_its_target_untouched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let elsewhere = tmp.path().join("victim");
+        let pad = scratchpad(&elsewhere, "1", 100);
+        let agent = tmp.path().join("claude-501");
+        std::os::unix::fs::symlink(&elsewhere, &agent).unwrap();
+        let mut out = Discovery::default();
+        let cwds = Cwds::Known(vec![PathBuf::from("/")]);
+        discover(
+            &agent,
+            me(),
+            3,
+            crate::storage_ledger::now_ms(),
+            later(),
+            &cwds,
+            &[],
+            &mut out,
+        );
+        assert!(out.candidates.is_empty());
+        assert_eq!(
+            reasons(&out),
+            vec![(agent.clone(), "untrusted_directory (symlink)".into())]
+        );
+        assert!(pad.join("scratchpad/notes.md").is_file());
+    }
+
+    #[test]
+    fn another_users_agent_temp_root_is_skipped() {
+        // Real chown needs root: the owner the check expects is injected
+        // instead, so this user's directories look like a stranger's.
+        let tmp = tempfile::tempdir().unwrap();
+        let agent = tmp.path().join("claude-501");
+        scratchpad(&agent, "1", 100);
+        let stranger = me().wrapping_add(1);
+        let mut out = Discovery::default();
+        let cwds = Cwds::Known(vec![PathBuf::from("/")]);
+        let now = crate::storage_ledger::now_ms();
+        discover(&agent, stranger, 3, now, later(), &cwds, &[], &mut out);
+        assert!(out.candidates.is_empty());
+        assert_eq!(
+            reasons(&out),
+            vec![(agent.clone(), "untrusted_directory (foreign_owner)".into())]
+        );
+        let metadata = std::fs::symlink_metadata(&agent).unwrap();
+        assert_eq!(
+            directory_distrust(&metadata, stranger),
+            Some("foreign_owner")
+        );
+        assert_eq!(directory_distrust(&metadata, me()), None);
+    }
+
+    #[test]
+    fn group_or_world_writable_directories_are_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agent = tmp.path().join("claude-501");
+        let shared = scratchpad(&agent, "1", 100);
+        let kept = scratchpad(&agent, "2", 100);
+        let now = crate::storage_ledger::now_ms();
+        let cwds = Cwds::Known(vec![PathBuf::from("/")]);
+        // A world-writable scratchpad is skipped; its sibling still goes.
+        mode(&shared, 0o757);
+        age_hours(&shared, 100);
+        let mut out = Discovery::default();
+        discover(&agent, me(), 3, now, later(), &cwds, &[], &mut out);
+        assert_eq!(
+            out.candidates
+                .iter()
+                .map(|c| c.path.clone())
+                .collect::<Vec<_>>(),
+            vec![kept]
+        );
+        assert_eq!(
+            reasons(&out),
+            vec![(
+                shared.clone(),
+                "untrusted_directory (group_or_world_writable)".into()
+            )]
+        );
+        // A group-writable `s/` skips the whole rule.
+        mode(&agent.join("s"), 0o775);
+        let mut out = Discovery::default();
+        discover(&agent, me(), 3, now, later(), &cwds, &[], &mut out);
+        assert!(out.candidates.is_empty());
+        assert_eq!(
+            reasons(&out),
+            vec![(
+                agent.join("s"),
+                "untrusted_directory (group_or_world_writable)".into()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_linked_scratchpad_inside_s_is_neither_walked_nor_judged_removable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let victim = scratchpad(&tmp.path().join("victim"), "9", 100);
+        let agent = tmp.path().join("claude-501");
+        std::fs::create_dir_all(agent.join("s")).unwrap();
+        let link = agent.join("s/9");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        let now = crate::storage_ledger::now_ms();
+        let cwds = Cwds::Known(vec![PathBuf::from("/")]);
+        let mut out = Discovery::default();
+        discover(&agent, me(), 3, now, later(), &cwds, &[], &mut out);
+        assert!(out.candidates.is_empty());
+        // Swapped in after discovery, the re-check before rename refuses it.
+        assert_eq!(
+            judge(&agent, &link, me(), 3, now, later(), &cwds, &[]).err(),
+            Some("untrusted_directory (symlink)".into())
+        );
+        assert!(victim.join("scratchpad/notes.md").is_file());
     }
 
     #[test]
