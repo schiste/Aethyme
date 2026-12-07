@@ -7072,8 +7072,11 @@ bytes of the interrupted record.
 Each event carries `event_id`, millisecond RFC3339 `ts_utc`, `trace_id`,
 optional `session_id`, `train_id`, `jj_change_id`, stage and outcome, duration,
 the exact `base_target_sha`, head commit, touched-file count, a JSON array of
-conflicted paths, and structured metadata. Session trace IDs are stable across
-events. A train's versioned PR body comment is
+conflicted paths, and structured metadata. The broker sets
+`metadata_json.aethyme_version` to the version of the process that wrote the event.
+This matches `aethyme_version` in command metrics. Historical events may lack
+the field. Treat their producer version as unknown when comparing releases.
+Session trace IDs are stable across events. A train's versioned PR body comment is
 `<!-- aethyme-audit:v1 {json} -->`; its payload includes train and session
 IDs, base SHA, gate run ID and session trace IDs. The train commit message also
 has `Aethyme-Train-Id` and `Aethyme-Session-Ids` trailers. Host pipelines can
