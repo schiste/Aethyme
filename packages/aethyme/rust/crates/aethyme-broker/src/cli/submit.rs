@@ -454,13 +454,20 @@ pub(super) fn run_submit(parsed: Parsed, coordinator: Option<i64>) -> Result<(),
     // A stale session branch is caught up with the default branch before it
     // is verified. Only a conflict refuses; see `session_freshen`.
     // One catch-up at a time per session, held through the submission.
-    let _freshen_lock = if parsed.read_only_snapshot {
+    let freshen_lock = if parsed.read_only_snapshot {
         None
     } else {
         broker.session_freshen_lock(session)
     };
     let freshened = if parsed.read_only_snapshot {
         None
+    } else if freshen_lock.is_none() {
+        // Another push, submit or sync is catching this session up: do not
+        // race it; submit proceeds without freshening.
+        Some(crate::FreshenReport::not_run(
+            crate::session_freshen::FreshenStage::Submit,
+            "locked",
+        ))
     } else {
         let outcome =
             broker.freshen_session_branch(session, crate::session_freshen::FreshenStage::Submit);
@@ -971,6 +978,24 @@ pub(super) fn run_sync(parsed: Parsed) -> Result<(), UsageError> {
         let mut reports = Vec::new();
         let mut failures = Vec::new();
         for session_id in sessions {
+            // Skip a session another invocation is catching up right now.
+            let _lock = if parsed.read_only_snapshot {
+                None
+            } else {
+                match broker
+                    .session_freshen_lock_within(session_id, std::time::Duration::from_millis(500))
+                {
+                    Some(lock) => Some(lock),
+                    None => {
+                        failures.push(serde_json::json!({
+                            "session_id": session_id,
+                            "error": "skipped: another push, submit or sync is catching \
+                                      this session up",
+                        }));
+                        continue;
+                    }
+                }
+            };
             match broker.sync_session_with(session_id, parsed.unstack) {
                 Ok(report) => reports.push(report),
                 Err(error) => failures.push(serde_json::json!({
@@ -1018,11 +1043,20 @@ pub(super) fn run_sync(parsed: Parsed) -> Result<(), UsageError> {
     ))?;
     let mut broker = open_broker(parsed.read_only_snapshot)?;
     // Do not move a branch another push or submit is catching up.
-    let _freshen_lock = if parsed.read_only_snapshot {
+    let freshen_lock = if parsed.read_only_snapshot {
         None
     } else {
         broker.session_freshen_lock(session)
     };
+    if !parsed.read_only_snapshot && freshen_lock.is_none() {
+        return Err(UsageError::Exit {
+            message: format!(
+                "session {session} is being caught up by another push, submit or sync; \
+                 nothing was changed. Retry when it finishes"
+            ),
+            code: crate::exit_status::REFUSED,
+        });
+    }
     let report = broker.sync_session_with(session, parsed.unstack)?;
     let conflict = report.outcome == crate::SyncOutcome::Conflict;
     let prepare_next = stripped_next_action(&broker, session);

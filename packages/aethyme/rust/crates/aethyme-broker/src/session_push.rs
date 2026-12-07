@@ -605,11 +605,12 @@ fn journal_records_push(details: &str, branch_ref: &str, oid: &str) -> bool {
 
 /// Why a push does not freshen: a read-only snapshot never rewrites a branch,
 /// and a push its own checks would refuse leaves the branch untouched.
-fn freshen_not_run_reason(freshen: bool, admitted: bool) -> Option<&'static str> {
-    match (freshen, admitted) {
-        (true, true) => None,
-        (true, false) => Some("push_not_admitted"),
-        (false, _) => Some("read_only"),
+fn freshen_not_run_reason(freshen: bool, admitted: bool, locked: bool) -> Option<&'static str> {
+    match (freshen, admitted, locked) {
+        (true, true, true) => None,
+        (true, false, _) => Some("push_not_admitted"),
+        (true, true, false) => Some("locked"),
+        (false, ..) => Some("read_only"),
     }
 }
 
@@ -951,13 +952,13 @@ impl Broker {
         // One catch-up at a time per session, held through the push. Freshen
         // only a branch this push would be allowed to publish: an unauthorized
         // push or a non-session branch is refused untouched.
-        let _freshen_lock = if freshen {
+        let freshen_lock = if freshen {
             self.session_freshen_lock(session_id)
         } else {
             None
         };
         let admitted = freshen && self.push_admission_allows_freshen(session_id);
-        let freshened = match freshen_not_run_reason(freshen, admitted) {
+        let freshened = match freshen_not_run_reason(freshen, admitted, freshen_lock.is_some()) {
             None => {
                 let outcome = self.freshen_session_branch(session_id, FreshenStage::Push);
                 if let Some(reason) = outcome.refusal {
@@ -1961,7 +1962,7 @@ impl Broker {
             );
         };
         let reference = format!("{}/{}", default.remote, default.branch);
-        let catch_up = crate::main_drift::CatchUp::for_branch(repo, &default.remote, branch);
+        let catch_up = self.session_catch_up(session_id, &default.remote, branch);
         let drift = match crate::main_drift::measure(repo, &reference, &commit, head, catch_up) {
             Ok(mut drift) => {
                 if fetch_error.is_none()
@@ -2283,13 +2284,19 @@ fn measure_pr_size(
 mod tests {
     #[test]
     fn a_read_only_or_unadmitted_push_is_never_freshened() {
-        assert_eq!(freshen_not_run_reason(true, true), None);
+        assert_eq!(freshen_not_run_reason(true, true, true), None);
         assert_eq!(
-            freshen_not_run_reason(true, false),
+            freshen_not_run_reason(true, false, true),
             Some("push_not_admitted")
         );
-        assert_eq!(freshen_not_run_reason(false, true), Some("read_only"));
-        assert_eq!(freshen_not_run_reason(false, false), Some("read_only"));
+        assert_eq!(
+            freshen_not_run_reason(false, true, false),
+            Some("read_only")
+        );
+        assert_eq!(
+            freshen_not_run_reason(false, false, false),
+            Some("read_only")
+        );
     }
 
     use super::*;

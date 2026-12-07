@@ -7221,7 +7221,7 @@ impl Broker {
                 );
             }
         };
-        let catch_up = crate::main_drift::CatchUp::for_branch(checkout, remote, &session.branch);
+        let catch_up = self.session_catch_up(session.id, remote, &session.branch);
         match crate::main_drift::measure(checkout, &refresh.display_ref, commit, &head, catch_up) {
             Ok(drift) => (Some(drift), prefetched.note.clone()),
             Err(error) => {

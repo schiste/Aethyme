@@ -193,21 +193,14 @@ impl FreshenReport {
     }
 }
 
-/// The parts of a sync report a conflict refusal needs.
-struct SessionSyncStub {
-    conflicts: Vec<String>,
-    manual_commands: Vec<String>,
-}
-
-/// Paths conflicted in any commit the catch-up rewrote (the commits between
-/// the default branch and `@`), or `None` when there are none.
-fn jj_rewritten_conflicts(
+/// The change ids of conflicted commits between the default branch and `@`.
+fn jj_conflicted_changes(
     path: &Path,
     default: &crate::session_push::TrackedDefault,
-) -> Option<Vec<String>> {
+) -> std::collections::BTreeSet<String> {
     let base = format!("{}@{}", default.branch, default.remote);
     let revset = format!("conflicts() & ({base}..@)");
-    let ids = crate::vcs::run_jj(
+    crate::vcs::run_jj(
         path,
         &[
             "log",
@@ -218,11 +211,31 @@ fn jj_rewritten_conflicts(
             "change_id ++ \"\\n\"",
         ],
     )
-    .ok()?;
+    .map(|ids| {
+        ids.lines()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// Paths conflicted in commits that this catch-up newly conflicted: those in
+/// `base..@` that were not already conflicted before it (`pre`). `None` when
+/// it conflicted nothing new.
+fn jj_new_conflicts(
+    path: &Path,
+    default: &crate::session_push::TrackedDefault,
+    pre: &std::collections::BTreeSet<String>,
+) -> Option<Vec<String>> {
+    let now = jj_conflicted_changes(path, default);
+    let fresh: Vec<&String> = now.iter().filter(|id| !pre.contains(*id)).collect();
+    if fresh.is_empty() {
+        return None;
+    }
     let mut paths = Vec::new();
-    let mut any = false;
-    for id in ids.lines().map(str::trim).filter(|id| !id.is_empty()) {
-        any = true;
+    for id in fresh {
         if let Ok(listed) = crate::vcs::run_jj(
             path,
             &[
@@ -240,7 +253,7 @@ fn jj_rewritten_conflicts(
     }
     paths.sort();
     paths.dedup();
-    any.then_some(paths)
+    Some(paths)
 }
 
 /// The report, and the refusal text when a conflict stopped the command.
@@ -275,6 +288,17 @@ fn status_by_head(sync_ok: bool, head_moved: bool) -> &'static str {
     }
 }
 
+/// The operation to undo, or why there is none to undo.
+fn require_catch_up_op(op: Option<&str>) -> Result<&str, String> {
+    op.ok_or_else(|| "the jj operation of the catch-up was not recorded".to_string())
+}
+
+/// Whether to look for conflicts in rewritten jj commits: after a clean sync,
+/// and also after a failed one whose head had already moved.
+fn check_jj_conflicts(sync_ok: bool, head_moved: bool) -> bool {
+    sync_ok || head_moved
+}
+
 fn counter(name: &'static str) {
     crate::phase_telemetry::add(name, std::time::Duration::ZERO);
 }
@@ -282,20 +306,37 @@ fn counter(name: &'static str) {
 impl Broker {
     /// Hold the per-session catch-up lock, waiting a bounded time for another
     /// invocation to finish. `None` when it stayed busy or could not be taken:
-    /// the caller then proceeds as it did before freshening existed.
+    /// push and submit then skip freshening (`locked`) and sync refuses.
     pub(crate) fn session_freshen_lock(
         &self,
         session_id: i64,
+    ) -> Option<crate::file_lock::ExclusiveFileLock> {
+        // The override lets tests and impatient scripts shorten the wait.
+        let wait = std::env::var("AETHYME_FRESHEN_LOCK_WAIT_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .map_or(FRESHEN_LOCK_WAIT, std::time::Duration::from_millis);
+        self.session_freshen_lock_within(session_id, wait)
+    }
+
+    /// Like [`Self::session_freshen_lock`], waiting at most `wait`.
+    pub(crate) fn session_freshen_lock_within(
+        &self,
+        session_id: i64,
+        wait: std::time::Duration,
     ) -> Option<crate::file_lock::ExclusiveFileLock> {
         let _span = crate::phase_telemetry::span("session_freshen_lock_wait");
         let started = std::time::Instant::now();
         loop {
             match crate::file_lock::try_acquire_session_freshen_lock(self.main_root(), session_id) {
                 Ok(Some(lock)) => return Some(lock),
-                Ok(None) if started.elapsed() < FRESHEN_LOCK_WAIT => {
+                Ok(None) if started.elapsed() < wait => {
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
-                Ok(None) | Err(_) => return None,
+                Ok(None) | Err(_) => {
+                    counter("session_freshen_lock_timeout");
+                    return None;
+                }
             }
         }
     }
@@ -307,6 +348,9 @@ impl Broker {
         session_id: i64,
         stage: FreshenStage,
     ) -> FreshenOutcome {
+        // A stale refusal from an earlier call on this thread must not leak
+        // into this one.
+        LAST_REFUSAL.with(|slot| *slot.borrow_mut() = None);
         let (report, refusal) = self.freshen_inner(session_id, stage, FreshenReport::new(stage));
         if refusal.is_some() {
             LAST_REFUSAL.with(|slot| *slot.borrow_mut() = Some(report.clone()));
@@ -502,65 +546,67 @@ impl Broker {
             return (report, Some(text));
         }
         // A jj rebase records conflicts instead of failing, in any rewritten
-        // commit, so remember the operation to return to.
-        let jj_op = if jj {
-            crate::vcs::run_jj(
-                path,
-                &[
-                    "--ignore-working-copy",
-                    "op",
-                    "log",
-                    "--limit",
-                    "1",
-                    "--no-graph",
-                    "-T",
-                    "id",
-                ],
-            )
-            .ok()
-            .map(|id| id.trim().to_string())
-            .filter(|id| !id.is_empty())
+        // commit. Remember what conflicted already (so only new conflicts
+        // refuse) and where the branch stood, to verify an undo.
+        let pre_conflicts = if jj {
+            jj_conflicted_changes(path, &default)
+        } else {
+            Default::default()
+        };
+        let pre_branch = worktree.resolve_ref(&format!("refs/heads/{}", session.branch));
+        let synced = self.sync_session_fetching(session_id, false, false);
+        let catch_up_op = if jj {
+            crate::session_sync::take_jj_catch_up_op()
         } else {
             None
         };
-        let synced = self.sync_session_fetching(session_id, false, false);
         let new_head = worktree.head_commit().ok();
         let moved = new_head.as_deref().is_some_and(|new| new != head);
         // The sync only looks at `@`; a conflict recorded in an earlier
-        // rewritten commit (whose tip still merges cleanly) is found here.
-        let jj_conflicts = if jj && synced.is_ok() {
-            jj_rewritten_conflicts(path, &default)
+        // rewritten commit (whose tip still merges cleanly) is found here,
+        // also when a later step of the sync failed after the head moved.
+        let jj_conflicts = if jj && check_jj_conflicts(synced.is_ok(), moved) {
+            jj_new_conflicts(path, &default, &pre_conflicts)
         } else {
             None
         };
+        let sync_conflict = matches!(&synced, Ok(s) if s.outcome == SyncOutcome::Conflict);
         match synced {
-            Ok(synced) if synced.outcome == SyncOutcome::Conflict || jj_conflicts.is_some() => {
+            Ok(_) | Err(_) if sync_conflict || jj_conflicts.is_some() => {
                 counter("session_freshen_refused_conflict");
                 report.status = "refused_conflict";
-                report.conflicts = if synced.conflicts.is_empty() {
+                let (sync_conflicts, manual_commands) = match &synced {
+                    Ok(synced) => (synced.conflicts.clone(), synced.manual_commands.clone()),
+                    Err(_) => (Vec::new(), Vec::new()),
+                };
+                report.conflicts = if sync_conflicts.is_empty() {
                     jj_conflicts.clone().unwrap_or_default()
                 } else {
-                    synced.conflicts.clone()
+                    sync_conflicts
                 };
-                let synced = SessionSyncStub {
-                    conflicts: report.conflicts.clone(),
-                    manual_commands: synced.manual_commands.clone(),
+                // Undo only our own catch-up operation: other workspaces share
+                // the jj operation log and may have committed meanwhile.
+                let restored = if jj && (moved || catch_up_op.is_some()) {
+                    Some(self.restore_jj_session(
+                        path,
+                        &worktree,
+                        &session,
+                        catch_up_op.as_deref(),
+                        &head,
+                        pre_branch.as_deref(),
+                    ))
+                } else {
+                    None
                 };
-                let restored = match (&jj_op, jj) {
-                    (Some(op), true) => {
-                        self.restore_jj_session(path, &worktree, &session, op, &head)
-                    }
-                    _ => Ok(()),
-                };
-                let mut text = conflict_text(&synced.conflicts, &synced.manual_commands);
+                let mut text = conflict_text(&report.conflicts, &manual_commands);
                 match restored {
-                    Ok(()) if moved || jj => {
-                        text.push_str("\n  the session was restored to where it was")
-                    }
-                    Ok(()) => {}
-                    Err(error) => text.push_str(&format!(
+                    Some(Ok(())) => text.push_str("\n  the session was restored to where it was"),
+                    None if moved => text.push_str("\n  the session was restored to where it was"),
+                    None => {}
+                    Some(Err(error)) => text.push_str(&format!(
                         "\n  warning: restoring the session failed ({error}); inspect it with \
-                         `aethyme broker status --session {session_id}`"
+                         `jj op log` in {} and `aethyme broker status --session {session_id}`",
+                        session.worktree_path
                     )),
                 }
                 report.notice = Some(text.clone());
@@ -613,24 +659,34 @@ impl Broker {
         }
     }
 
-    /// Undo a jj catch-up that left conflicts: restore the operation taken
-    /// before it, then put the session branch back where it was.
+    /// Undo a jj catch-up that left conflicts by reverting the one operation
+    /// it made, then verify the head and the session branch are back where
+    /// they were before it. `op` is `None` when no operation was recorded,
+    /// which is a restore failure: nothing says what to undo.
     fn restore_jj_session(
         &mut self,
         path: &Path,
         worktree: &GitRepo,
         session: &crate::Session,
-        op: &str,
+        op: Option<&str>,
         head: &str,
+        pre_branch: Option<&str>,
     ) -> Result<(), String> {
-        crate::vcs::run_jj(path, &["op", "restore", op])?;
+        let op = require_catch_up_op(op)?;
+        undo_jj_operation(path, op)?;
         let branch_ref = format!("refs/heads/{}", session.branch);
+        let want = pre_branch.unwrap_or(head);
         if let Some(current) = worktree.resolve_ref(&branch_ref)
-            && current != head
+            && current != want
         {
             worktree
-                .reattach_rebased_session_branch(&session.branch, &current, head)
+                .reattach_rebased_session_branch(&session.branch, &current, want)
                 .map_err(|error| error.to_string())?;
+        }
+        if let Some(want) = pre_branch
+            && worktree.resolve_ref(&branch_ref).as_deref() != Some(want)
+        {
+            return Err(format!("{} is not back at {want}", session.branch));
         }
         match worktree.head_commit() {
             Ok(now) if now == head => Ok(()),
@@ -640,9 +696,118 @@ impl Broker {
     }
 }
 
+/// Revert exactly one jj operation. `jj op restore` would reset the whole
+/// repository view, which every colocated workspace shares, and so undo other
+/// sessions' work done meanwhile. `op revert` needs a jj that has it.
+pub(crate) fn undo_jj_operation(path: &Path, op: &str) -> Result<(), String> {
+    crate::vcs::run_jj(path, &["op", "revert", op])
+        .map(|_| ())
+        .map_err(|error| format!("could not revert jj operation {op}: {error}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_catch_up_operation_is_a_restore_failure() {
+        assert!(require_catch_up_op(None).is_err());
+        assert_eq!(require_catch_up_op(Some("abc")), Ok("abc"));
+    }
+
+    #[test]
+    fn conflicts_are_checked_after_a_failed_sync_that_moved_the_head() {
+        assert!(check_jj_conflicts(true, false));
+        assert!(check_jj_conflicts(false, true));
+        assert!(!check_jj_conflicts(false, false));
+    }
+
+    /// Undoing one catch-up leaves what another workspace did meanwhile.
+    /// Needs a real jj: set AETHYME_TEST_REAL_JJ to its path.
+    #[test]
+    fn undoing_the_catch_up_keeps_another_workspaces_commit() {
+        let Some(jj) = std::env::var_os("AETHYME_TEST_REAL_JJ") else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let ws2 = tmp.path().join("ws2");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |cwd: &Path, args: &[&str]| -> String {
+            let output = std::process::Command::new(&jj)
+                .args(args)
+                .current_dir(cwd)
+                .env("XDG_CONFIG_HOME", tmp.path().join("cfg"))
+                .env("JJ_USER", "t")
+                .env("JJ_EMAIL", "t@example.invalid")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "jj {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        run(&repo, &["git", "init", "--colocate"]);
+        std::fs::write(repo.join("f.txt"), "base\n").unwrap();
+        run(&repo, &["commit", "-m", "base"]);
+        run(&repo, &["new", "-m", "other", "@-"]);
+        run(&repo, &["new", "-m", "mine", "@-"]);
+        let before = run(&repo, &["log", "-r", "@-", "--no-graph", "-T", "commit_id"]);
+        run(&repo, &["workspace", "add", ws2.to_str().unwrap()]);
+        let op = |cwd: &Path| {
+            run(
+                cwd,
+                &[
+                    "--ignore-working-copy",
+                    "op",
+                    "log",
+                    "--limit",
+                    "1",
+                    "--no-graph",
+                    "-T",
+                    "id",
+                ],
+            )
+        };
+        run(
+            &repo,
+            &["rebase", "-s", "@", "-d", "description(exact:'other\n')"],
+        );
+        let rebase_op = op(&repo);
+        assert_ne!(
+            run(&repo, &["log", "-r", "@-", "--no-graph", "-T", "commit_id"]),
+            before,
+            "the rebase moved the session"
+        );
+        // Another workspace commits after the rebase, before the undo.
+        std::fs::write(ws2.join("g.txt"), "ws2\n").unwrap();
+        run(&ws2, &["describe", "-m", "ws2 work"]);
+
+        undo_jj_operation(&repo, &rebase_op).unwrap();
+
+        assert_eq!(
+            run(&repo, &["log", "-r", "@-", "--no-graph", "-T", "commit_id"]),
+            before,
+            "the session is back where it was"
+        );
+        assert!(
+            !run(
+                &repo,
+                &[
+                    "log",
+                    "-r",
+                    "description(exact:'ws2 work\n')",
+                    "--no-graph",
+                    "-T",
+                    "commit_id"
+                ],
+            )
+            .is_empty(),
+            "the other workspace's commit survives the undo"
+        );
+    }
 
     #[test]
     fn the_outcome_follows_the_head_not_the_sync_result() {

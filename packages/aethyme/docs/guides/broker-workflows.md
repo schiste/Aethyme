@@ -1248,10 +1248,13 @@ ship, still parses, is ignored, and `broker status` reports one
   failed fetch or any other failure. "Published" means a remote-tracking ref
   exists or the broker recorded pushing the branch, so a pruned tracking ref
   never turns the merge into a rebase and a force push. A colocated jj
-  catch-up that records a conflict in any rewritten commit is undone with
-  `jj op restore` and refused; a git rebase that fails midway is aborted and the
+  catch-up that newly conflicts any rewritten commit (conflicts already in
+  its history are ignored) is undone by reverting only the operation it made
+  (`jj op revert`, so another workspace's work is untouched) and refused; a git rebase that fails midway is aborted and the
   push continues unfreshened. One catch-up runs at a time per session (a
-  per-session lock held through the push or submit). A read-only snapshot open
+  per-session lock held through the push or submit; a push or submit that
+  finds it busy skips freshening with `locked`, `broker sync` refuses and
+  `broker sync --all` skips that session). A read-only snapshot open
   never freshens. On a conflict `broker push --json` prints one object with
   `pushed: false`, `freshened` and `error`, like `submit`. Expect the cost: on a
   busy repository a session more than 2 hours behind gets a merge commit

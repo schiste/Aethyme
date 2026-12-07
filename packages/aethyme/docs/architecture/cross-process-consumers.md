@@ -4222,7 +4222,7 @@ continued). `broker push --json` and `broker submit --json` carry
 `skipped_reason`, `strategy`, `conflicts`, `notice`); config is
 `[session_freshen]` (`mode`, `behind_threshold_commits`,
 `behind_threshold_hours`). A published branch (a remote-tracking ref, or a push the broker recorded) is merged, never rebased, so no
-lease push follows. A separate per-session lock (`session-freshen-<id>.lock`, span `session_freshen_lock_wait`) serializes catch-ups; `broker push --json` on a conflict prints `pushed: false` with `freshened` and `error`; skipped reasons also include `branch_mismatch`, `not_session_branch`, `push_not_admitted` and `read_only`.
+lease push follows. A separate per-session lock (`session-freshen-<id>.lock`, span `session_freshen_lock_wait`) serializes catch-ups; `broker push --json` on a conflict prints `pushed: false` with `freshened` and `error`; skipped reasons also include `branch_mismatch`, `not_session_branch`, `push_not_admitted`, `read_only` and `locked` (the session lock stayed busy, counter `session_freshen_lock_timeout`; the lock wait is 30 s, shortened by `AETHYME_FRESHEN_LOCK_WAIT_MS`). `broker sync --session` refuses while the lock is busy and `broker sync --all` reports a busy session as skipped in `failures`. A jj catch-up that newly conflicts any rewritten commit (conflicts already in the history do not count) is undone by reverting only the rebase or merge operation the sync made (`jj op revert`), never `jj op restore`, which would reset every colocated workspace's view; the head and the session bookmark are then checked against their pre-catch-up positions.
 
 Successful `broker push` command metrics add `push_preflight`, `push_git`,
 `push_pr_and_watch`, `push_default_branch`, `push_overlap`, and

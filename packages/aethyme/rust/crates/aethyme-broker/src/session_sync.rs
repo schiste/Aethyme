@@ -29,6 +29,40 @@ use crate::main_drift::CatchUp;
 use crate::session_push::{TrackedDefault, tracked_default};
 use crate::{BrokerOpError, DefaultBranchDrift, Session, SessionStartBase};
 
+thread_local! {
+    /// The jj operation that this thread's last jj catch-up created for the
+    /// session branch (the rebase or the merge), so a caller can undo exactly
+    /// that operation without touching what other workspaces did meanwhile.
+    static LAST_JJ_CATCH_UP_OP: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Take the id of the jj operation the last catch-up on this thread made.
+pub(crate) fn take_jj_catch_up_op() -> Option<String> {
+    LAST_JJ_CATCH_UP_OP.with(|slot| slot.borrow_mut().take())
+}
+
+/// The newest jj operation, read without snapshotting the working copy so no
+/// operation of ours is interleaved.
+fn latest_jj_op(path: &Path) -> Option<String> {
+    crate::vcs::run_jj(
+        path,
+        &[
+            "--ignore-working-copy",
+            "op",
+            "log",
+            "--limit",
+            "1",
+            "--no-graph",
+            "-T",
+            "id",
+        ],
+    )
+    .ok()
+    .map(|id| id.trim().to_string())
+    .filter(|id| !id.is_empty())
+}
+
 /// How `broker sync` brought a session up to the default branch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -457,6 +491,7 @@ impl crate::Broker {
         unstack: bool,
         fetch: bool,
     ) -> Result<SessionSyncReport, BrokerOpError> {
+        LAST_JJ_CATCH_UP_OP.with(|slot| *slot.borrow_mut() = None);
         let started = std::time::Instant::now();
         let repository_root = self.main_root().to_path_buf();
         let session_id = session.id;
@@ -592,6 +627,15 @@ impl crate::Broker {
                 &format!("Merge {default_ref} into {}", session.branch),
             ),
         };
+        // Remember the operation the rebase or merge just made, even when a
+        // later step fails, so a caller can undo exactly it.
+        if result.is_ok()
+            && matches!(strategy, SyncStrategy::Rebase | SyncStrategy::Merge)
+            && !merge_conflicts
+            && let Some(op) = latest_jj_op(path)
+        {
+            LAST_JJ_CATCH_UP_OP.with(|slot| *slot.borrow_mut() = Some(op));
+        }
         let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
         if let Err(error) = result {
             let mut event = crate::audit::NewBrokerEvent::new(

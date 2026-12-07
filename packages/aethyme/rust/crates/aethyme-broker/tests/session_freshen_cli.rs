@@ -783,3 +783,195 @@ fn a_colocated_jj_session_is_freshened_too() {
         pushed["pushed_oid"].as_str().unwrap()
     ));
 }
+
+/// Another invocation holding the session's catch-up lock, until dropped.
+struct HeldLock(std::process::Child);
+
+impl Drop for HeldLock {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn hold_session_lock(fixture: &Fixture, session: i64) -> HeldLock {
+    use std::io::BufRead;
+    let path = fixture
+        .repo
+        .join(".aethyme/run")
+        .join(format!("session-freshen-{session}.lock"));
+    let mut child = Command::new("python3")
+        .args([
+            "-c",
+            "import fcntl, sys, time\n\
+             f = open(sys.argv[1], 'a')\n\
+             fcntl.flock(f, fcntl.LOCK_EX)\n\
+             print('held', flush=True)\n\
+             time.sleep(60)",
+            path.to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(line.trim(), "held");
+    HeldLock(child)
+}
+
+fn short_wait() -> Vec<(&'static str, &'static Path)> {
+    vec![("AETHYME_FRESHEN_LOCK_WAIT_MS", Path::new("300"))]
+}
+
+#[test]
+fn a_push_skips_freshening_while_another_catch_up_holds_the_session() {
+    let fixture = Fixture::new("");
+    let (session, worktree) = fixture.session_changing("tracked.txt", "session\n");
+    fixture.land(11, "other.txt", None);
+    let before = head(&worktree);
+    let _held = hold_session_lock(&fixture, session);
+
+    let output = fixture.run_with(
+        &fixture.repo,
+        &["push", "--session", &session.to_string(), "--json"],
+        &short_wait(),
+    );
+
+    let pushed = json(&output);
+    assert_eq!(pushed["freshened"]["skipped_reason"], "locked", "{pushed}");
+    assert_eq!(head(&worktree), before, "the branch was not touched");
+}
+
+#[test]
+fn a_submit_skips_freshening_while_another_catch_up_holds_the_session() {
+    let fixture = Fixture::new("");
+    let (session, worktree) = fixture.session_changing("tracked.txt", "session\n");
+    fixture.land(11, "other.txt", None);
+    let before = head(&worktree);
+    let _held = hold_session_lock(&fixture, session);
+
+    let output = fixture.run_with(
+        &fixture.repo,
+        &["submit", "--session", &session.to_string(), "--json"],
+        &short_wait(),
+    );
+
+    let text = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(text.contains("\"locked\""), "{text}{:?}", output.stderr);
+    assert_eq!(head(&worktree), before, "the branch was not touched");
+}
+
+#[test]
+fn a_sync_refuses_while_another_catch_up_holds_the_session() {
+    let fixture = Fixture::new("");
+    let (session, worktree) = fixture.session_changing("tracked.txt", "session\n");
+    fixture.land(11, "other.txt", None);
+    let before = head(&worktree);
+    let _held = hold_session_lock(&fixture, session);
+
+    let output = fixture.run_with(
+        &fixture.repo,
+        &["sync", "--session", &session.to_string()],
+        &short_wait(),
+    );
+
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stderr).to_string();
+    assert!(text.contains("being caught up"), "{text}");
+    assert_eq!(head(&worktree), before);
+}
+
+#[test]
+fn sync_all_skips_a_session_another_catch_up_holds() {
+    let fixture = Fixture::new("");
+    let (session, worktree) = fixture.session_changing("tracked.txt", "session\n");
+    fixture.land(11, "other.txt", None);
+    let before = head(&worktree);
+    let _held = hold_session_lock(&fixture, session);
+
+    let output = fixture.run_with(&fixture.repo, &["sync", "--all", "--json"], &short_wait());
+
+    let printed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let failures = printed["failures"].as_array().unwrap();
+    assert_eq!(failures.len(), 1, "{printed}");
+    assert!(
+        failures[0]["error"].as_str().unwrap().contains("skipped"),
+        "{printed}"
+    );
+    assert_eq!(head(&worktree), before);
+}
+
+#[test]
+fn a_conflict_already_in_the_history_does_not_refuse_the_catch_up() {
+    let Some(jj) = std::env::var_os("AETHYME_TEST_REAL_JJ") else {
+        return;
+    };
+    let fixture = Fixture::new("[vcs]\nbackend = 'jj'\n");
+    std::os::unix::fs::symlink(std::fs::canonicalize(&jj).unwrap(), fixture.bin.join("jj"))
+        .unwrap();
+    git(&fixture.repo, &["config", "user.name", "Fixture"]);
+    git(
+        &fixture.repo,
+        &["config", "user.email", "fixture@example.invalid"],
+    );
+    let started = json(&fixture.run_with(
+        &fixture.repo,
+        &["start", "--task", "work", "--short-name", "work", "--json"],
+        &fixture.jj_env(),
+    ));
+    let session = started["id"].as_i64().unwrap();
+    let worktree = PathBuf::from(started["worktree_path"].as_str().unwrap());
+    let branch = git_output(&worktree, &["branch", "--show-current"]);
+    let jjc = |args: &[&str]| -> String {
+        let output = Command::new(&jj)
+            .args(args)
+            .current_dir(&worktree)
+            .env("XDG_CONFIG_HOME", fixture.jj_config_dir())
+            .env("JJ_USER", "Fixture")
+            .env("JJ_EMAIL", "fixture@example.invalid")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "jj {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    };
+    let change =
+        |jjc: &dyn Fn(&[&str]) -> String| jjc(&["log", "-r", "@", "--no-graph", "-T", "change_id"]);
+    let base = jjc(&["log", "-r", "@-", "--no-graph", "-T", "change_id"]);
+    jjc(&["new", &base, "-m", "left"]);
+    std::fs::write(worktree.join("tracked.txt"), "left\n").unwrap();
+    let left = change(&jjc);
+    jjc(&["new", &base, "-m", "right"]);
+    std::fs::write(worktree.join("tracked.txt"), "right\n").unwrap();
+    let right = change(&jjc);
+    jjc(&["new", &left, &right, "-m", "merge"]);
+    jjc(&["new", "-m", "fix"]);
+    std::fs::write(worktree.join("tracked.txt"), "resolved\n").unwrap();
+    let fix = change(&jjc);
+    jjc(&["new", "-m", "wc"]);
+    jjc(&["bookmark", "set", &branch, "-r", &fix, "--allow-backwards"]);
+    // jj detaches HEAD; a spawned session is checked out on its branch.
+    git(
+        &worktree,
+        &["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")],
+    );
+    assert!(
+        !jjc(&["log", "-r", "conflicts()", "--no-graph", "-T", "change_id"]).is_empty(),
+        "the history holds a conflicted commit"
+    );
+    fixture.land(11, "other.txt", None);
+
+    let output = fixture.run_with(
+        &fixture.repo,
+        &["push", "--session", &session.to_string(), "--json"],
+        &fixture.jj_env(),
+    );
+
+    let printed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(printed["freshened"]["status"], "applied", "{printed}");
+}
