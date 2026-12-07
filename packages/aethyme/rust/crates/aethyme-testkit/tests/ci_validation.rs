@@ -25,8 +25,8 @@ fn block<'a>(text: &'a str, header: &str) -> Vec<&'a str> {
         .collect()
 }
 
-/// CI runs on merged main. The contract check is the one exception, because its
-/// verdict is only useful before the merge.
+/// Heavy CI runs only when a release is cut. The contract check is the one
+/// pull-request lane, because its verdict is only useful before the merge.
 #[test]
 fn pull_requests_trigger_only_the_contract_check() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -47,16 +47,15 @@ fn pull_requests_trigger_only_the_contract_check() {
     }
     assert_eq!(triggered, ["cross-process-contract.yml"]);
 
-    // Each workflow that left the pull-request lane can still be run by hand on
-    // a branch, and on main. The tap's dispatch publishes, so its branch-free
-    // rehearsal stays on push.
+    // Heavy work runs only when a release is cut, never on a merge to main.
+    // OSS CI and the release targets run by hand on a branch; Aethyme Gates runs
+    // by hand or on a release tag. The tap's dispatch publishes, so its
+    // branch-free rehearsal (one light job, path-filtered) stays on push.
     for name in ["oss-ci.yml", "release-targets.yml"] {
         let text = workflow(name);
-        let on = block(&text, "on:");
-        assert!(on.contains(&"  workflow_dispatch:"), "{name}");
-        assert!(on.contains(&"  push:"), "{name}");
+        assert_eq!(block(&text, "on:"), ["  workflow_dispatch:"], "{name}");
     }
-    // Merges to main run Linux only. The Windows smoke runs on request; a
+    // The Windows smoke runs on request; a
     // release tag builds and smokes the Windows zip in release.yml.
     assert_eq!(
         block(&workflow("windows-release.yml"), "on:"),
@@ -109,11 +108,7 @@ fn main_has_one_automatic_full_workspace_owner() {
     let oss = workflow("oss-ci.yml");
     assert_eq!(
         block(&oss, "on:"),
-        [
-            "  push:",
-            "    branches: [\"main\", \"master\"]",
-            "  workflow_dispatch:"
-        ]
+        ["  workflow_dispatch:"]
     );
     // `rust-tests` keeps the required check name. The suite itself is built
     // once into a nextest archive and run in ten hash partitions; the verdict
@@ -242,10 +237,14 @@ fn main_has_one_automatic_full_workspace_owner() {
         block(&gates, "on:"),
         [
             "  push:",
-            "    branches: [\"main\", \"master\"]",
+            "    tags: [\"v*\"]",
             "  workflow_dispatch:"
         ]
     );
+    // The release's tag push runs the full suite and nothing else picks a
+    // narrower scope: no event or ref decides it.
+    assert!(gates.contains("echo \"scope=full\" >> \"$GITHUB_OUTPUT\""));
+    assert!(!gates.contains("scope=changed"));
     let job = block(&gates, "  gates:");
     // Unless a pull-request run already tested this exact tree, every gate
     // runs (`main_skips_only_the_gates_a_pr_run_tested_on_the_same_tree`), and
@@ -513,11 +512,7 @@ fn main_skips_only_the_gates_a_pr_run_tested_on_the_same_tree() {
     // and every non-PR event runs the full suite.
     assert_eq!(
         block(&oss, "on:"),
-        [
-            "  push:",
-            "    branches: [\"main\", \"master\"]",
-            "  workflow_dispatch:"
-        ],
+        ["  workflow_dispatch:"],
         "workflow_dispatch must declare no inputs"
     );
     for line in oss

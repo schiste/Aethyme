@@ -1,25 +1,13 @@
 name: Release Targets
 
 # Builds the targets that need a dedicated runner or cross toolchain, as well
-# as native arm64 release-lifecycle validation, whenever their inputs change.
-# v0.8.5's tag was the first run of musl and failed ("can't find crate for `core`"),
-# because nothing exercised it before a tag. This is not a required check.
+# as native arm64 release-lifecycle validation. Runs on request only, not on
+# merges to main (heavy builds happen only when a release is cut; release.yml
+# builds the release targets on the tag). Dispatch it on a branch that touches
+# the release path. v0.8.5's tag was the first run of musl and failed ("can't
+# find crate for `core`"). This is not a required check.
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - .github/workflows/release.yml
-      - .github/workflows/release-targets.yml
-      - rust-toolchain.toml
-      - install.sh
-      - packages/aethyme/rust/crates/aethyme-broker/src/update*.rs
-      - packages/aethyme/rust/crates/aethyme-broker/src/release_*.rs
-      - packages/aethyme/rust/crates/aethyme-broker/src/install_*.rs
-      - packages/aethyme/rust/crates/aethyme-broker/tests/broker.rs
-      - packages/aethyme/rust/crates/aethyme-broker/tests/host_operations_e2e.rs
-      - packages/aethyme/rust/crates/aethyme-testkit/tests/release_installer.rs
-      - packages/aethyme/rust/crates/aethyme-testkit/tests/release_contract.rs
   workflow_dispatch:
 
 permissions:
