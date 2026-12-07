@@ -57,9 +57,7 @@ jobs:
         check: [fmt, clippy, guards]
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    # Only to cancel this run.
     permissions:
-      actions: write
       contents: read
     defaults:
       run:
@@ -93,7 +91,8 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       # FAST_GUARD_SUITES in aethyme-broker/tests/gate_policy.rs, plus the CI
-      # schedule contracts that cover this workflow.
+      # schedule contracts that cover this workflow and the pilot report half of
+      # the script-contract gate (its installer half runs in the suite).
       - name: Run the guard suites
         if: matrix.check == 'guards'
         run: |
@@ -101,16 +100,55 @@ jobs:
             --test help_snapshots --test help_surface --test help_everywhere \
             --test broker_discarded_results --test deprecated_spelling_callers \
             --test docs_hygiene --test no_eval_tuning --test pr_template \
-            --test grammar_provenance --test gate_policy --test ci_validation
+            --test grammar_provenance --test gate_policy --test ci_validation \
+            --test pilot_report
 
-      - name: Cancel the release run
-        if: ${{ failure() }}
+  # Cancels the whole run, including the suite it dispatched, when a fast gate
+  # fails. Its own job so the gates themselves hold no write scope.
+  cancel-on-failure:
+    name: Cancel the release run
+    needs: [fast-gates, cosign-installer-smoke]
+    if: ${{ failure() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Cancel
         env:
           GH_TOKEN: ${{ github.token }}
-          CHECK: ${{ matrix.check }}
         run: |
-          echo "::error::fast gate $CHECK failed; cancelling the release run"
+          echo "::error::a fast gate failed; cancelling the release run"
           gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
+
+  # The release signing installer, checked in seconds instead of in Aethyme
+  # Gates (which no longer runs for a release).
+  cosign-installer-smoke:
+    name: Verify the release signing installer
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install legacy Cosign
+        timeout-minutes: 4
+        uses: ./.github/actions/install-cosign
+        with:
+          version: v2.6.5
+      - name: Install current Cosign
+        timeout-minutes: 4
+        uses: ./.github/actions/install-cosign
+        with:
+          version: v3.1.3
+      - name: Check installed binaries
+        run: |
+          "$RUNNER_TEMP/cosign-v2.6.5/cosign" version
+          "$RUNNER_TEMP/cosign-v3.1.3/cosign" version
 
   # The workspace suite, started with the run and awaited. OSS CI stays the one
   # definition of the suite; it runs on this ref as a dispatched run (the only
@@ -124,23 +162,37 @@ jobs:
       actions: write
       contents: read
     steps:
+      # The run this job dispatched is the only one it ever waits for or
+      # cancels. `gh workflow run` prints the new run's URL; if it does not,
+      # the run is the single new dispatched OSS CI run on this commit that
+      # was not there before (a tag ref's runs are not matched by branch, so
+      # no branch filter is used). Two candidates are ambiguous: fail rather
+      # than guess.
       - name: Dispatch OSS CI and wait for it
         env:
           GH_TOKEN: ${{ github.token }}
           REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          gh workflow run oss-ci.yml --repo "$GITHUB_REPOSITORY" --ref "$REF_NAME"
-          run_id=""
-          for _ in $(seq 1 30); do
-            run_id="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow oss-ci.yml \
-              --event workflow_dispatch --branch "$REF_NAME" --json databaseId,headSha,createdAt \
-              --jq "[.[] | select(.headSha == \"$GITHUB_SHA\" and .createdAt >= \"$started\")] | sort_by(.createdAt) | .[0].databaseId // empty")"
-            [ -n "$run_id" ] && break
-            sleep 4
-          done
-          [ -n "$run_id" ] || { echo "::error::the OSS CI run did not appear"; exit 1; }
+          list() {
+            gh run list --repo "$GITHUB_REPOSITORY" --workflow oss-ci.yml --event workflow_dispatch \
+              --limit 50 --json databaseId,headSha \
+              --jq "[.[] | select(.headSha == \"$GITHUB_SHA\") | .databaseId] | sort | .[]"
+          }
+          before="$(list)"
+          out="$(gh workflow run oss-ci.yml --repo "$GITHUB_REPOSITORY" --ref "$REF_NAME" 2>&1)"
+          echo "$out"
+          run_id="$(grep -Eo '/actions/runs/[0-9]+' <<<"$out" | head -n 1 | grep -Eo '[0-9]+' || true)"
+          if [ -z "$run_id" ]; then
+            for _ in $(seq 1 30); do
+              new="$(comm -13 <(printf '%s\n' "$before" | sort) <(list | sort) || true)"
+              [ -n "$new" ] && break
+              sleep 4
+            done
+            [ -n "${new:-}" ] || { echo "::error::the OSS CI run did not appear"; exit 1; }
+            [ "$(wc -l <<<"$new" | tr -d ' ')" = 1 ] || { echo "::error::more than one new OSS CI run on this commit: $new"; exit 1; }
+            run_id="$new"
+          fi
           echo "$run_id" > "$RUNNER_TEMP/suite-run-id"
           echo "Suite: https://github.com/$GITHUB_REPOSITORY/actions/runs/$run_id" | tee -a "$GITHUB_STEP_SUMMARY"
           gh run watch "$run_id" --repo "$GITHUB_REPOSITORY" --interval 10 --exit-status
@@ -175,43 +227,17 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # Provenance. A tag is releasable when its commit is already on main, or
-      # when ALL of these hold: it is the head of a pull request into main from
-      # a branch of this repository (no fork) named agent/prepare-release-v*,
-      # that pull request is open or merged, the branch is main plus at most
-      # the two release commits (bump, render) with no merge commit, and the
-      # tag's version is the workspace version at that commit.
+      # Provenance (verify-release-provenance.sh): the tag is the workspace
+      # version; the commit is on main, or heads an open or merged
+      # agent/prepare-release-v* pull request from this repository whose
+      # content is only the release files and workspace version lines.
       - name: Require release-branch provenance for the tagged commit
         if: ${{ github.ref_type == 'tag' }}
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ github.sha }}
           TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          workspace="$(git show "$SHA:packages/aethyme/rust/Cargo.toml" | sed -n 's/^version = "\(.*\)"/\1/p' | head -n 1)"
-          test "v$workspace" = "$TAG"
-          if git merge-base --is-ancestor "$SHA" origin/main; then
-            echo "tagged commit $SHA is on main"
-            exit 0
-          fi
-          prs="$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/pulls" --jq '[.[] | select(
-            .base.ref == "main"
-            and .head.sha == "'"$SHA"'"
-            and .head.repo.full_name == "'"$GITHUB_REPOSITORY"'"
-            and (.head.ref | test("^agent/prepare-release-v[0-9][0-9a-z-]*$"))
-            and (.state == "open" or .merged_at != null))] | length')"
-          if [ "$prs" -lt 1 ]; then
-            echo "tagged commit $SHA is not the head of an open or merged release pull request from this repository" >&2
-            exit 1
-          fi
-          ahead="$(git rev-list --count "origin/main..$SHA")"
-          merges="$(git rev-list --merges --count "origin/main..$SHA")"
-          if [ "$ahead" -gt 2 ] || [ "$merges" -ne 0 ]; then
-            echo "release branch is $ahead commits (merges: $merges) past main; expected main plus at most the bump and render commits" >&2
-            exit 1
-          fi
-          echo "tagged commit $SHA is a release branch head: main plus $ahead commit(s)"
+        run: bash .github/scripts/verify-release-provenance.sh
 
       - name: Require a dry run from a branch of this repository at the workspace version
         if: ${{ github.event_name == 'workflow_dispatch' }}
@@ -485,13 +511,14 @@ jobs:
 
   release:
     name: Attach to GitHub release
-    needs: [verify-release-source, fast-gates, suite, build, build-windows]
-    if: ${{ success() && github.ref_type == 'tag' }}
+    needs: [verify-release-source, fast-gates, cosign-installer-smoke, suite, build, build-windows]
+    if: ${{ success() && github.event_name == 'push' && github.ref_type == 'tag' }}
     runs-on: ubuntu-latest
     permissions:
       actions: read
       contents: write
       id-token: write
+      pull-requests: read
     steps:
       - name: Checkout release source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -568,6 +595,15 @@ jobs:
           fi
           cd dist
           sha256sum --check SHA256SUMS
+
+      # The pull request can change between the first job and here: check its
+      # state again right before anything is signed.
+      - name: Re-verify release-branch provenance before signing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          TAG: ${{ github.ref_name }}
+        run: bash .github/scripts/verify-release-provenance.sh
 
       - name: Install retry-safe legacy Cosign signer
         id: legacy_cosign
@@ -676,7 +712,7 @@ jobs:
   homebrew-tap:
     name: Homebrew tap
     needs: [release]
-    if: ${{ success() && github.ref_type == 'tag' && !contains(github.ref_name, '-') }}
+    if: ${{ success() && github.event_name == 'push' && github.ref_type == 'tag' && !contains(github.ref_name, '-') }}
     permissions:
       contents: read
     uses: ./.github/workflows/homebrew-tap.yml

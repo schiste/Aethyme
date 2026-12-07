@@ -19,8 +19,8 @@ name: macOS tests
 # Not on pull requests: the per-pull-request macOS job removed on 2026-10-06
 # waited 6-10 min for a runner and blocked every merge on it.
 #
-# Not a required check and not a release gate (yet): release verification
-# reads only Aethyme Gates' full-suite record.
+# Not a required check and not a release gate: release.yml's attach job does
+# not wait for it.
 #
 # Shape: the commands and jobs of aethyme-gates.yml's cargo-test gate, on
 # macos-15. One job compiles the suite once into a nextest archive, six shard

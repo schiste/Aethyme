@@ -971,7 +971,12 @@ fn release_builds_overlap_the_gates_and_publication_requires_them() {
     assert!(attach.contains(&"    if: ${{ success() && github.ref_type == 'tag' }}"));
 
     // The gates themselves start with the run and publish nothing.
-    for job in ["  fast-gates:", "  suite:", "  verify-release-source:"] {
+    for job in [
+        "  fast-gates:",
+        "  cosign-installer-smoke:",
+        "  suite:",
+        "  verify-release-source:",
+    ] {
         assert!(
             !block(&release, job)
                 .iter()
@@ -979,11 +984,16 @@ fn release_builds_overlap_the_gates_and_publication_requires_them() {
             "{job} must start with the run"
         );
     }
-    // A failed fast gate takes the whole run down, including the suite.
+    // A failed fast gate takes the whole run down, including the suite, from a
+    // job of its own: the gates hold no write scope.
     let fast = block(&release, "  fast-gates:").join("\n");
     assert!(fast.contains("fail-fast: true"));
-    assert!(fast.contains("gh run cancel \"$GITHUB_RUN_ID\""));
-    assert!(fast.contains("actions: write"));
+    assert!(!fast.contains("actions: write") && !fast.contains("gh run cancel"));
+    let cancel = block(&release, "  cancel-on-failure:").join("\n");
+    assert!(cancel.contains("needs: [fast-gates, cosign-installer-smoke]"));
+    assert!(cancel.contains("if: ${{ failure() }}"));
+    assert!(cancel.contains("actions: write"));
+    assert!(cancel.contains("gh run cancel \"$GITHUB_RUN_ID\""));
     assert!(fast.contains("cargo fmt --all -- --check"));
     assert!(fast.contains("cargo clippy --locked --workspace --all-targets -- -D warnings"));
     let suite = block(&release, "  suite:").join("\n");
@@ -993,7 +1003,9 @@ fn release_builds_overlap_the_gates_and_publication_requires_them() {
     let tap = block(&release, "  homebrew-tap:");
     assert!(tap.contains(&"    needs: [release]"));
     assert!(tap.iter().any(|line| {
-        line.trim_start().starts_with("if:") && line.contains("github.ref_type == 'tag'")
+        line.trim_start().starts_with("if:")
+            && line.contains("github.event_name == 'push'")
+            && line.contains("github.ref_type == 'tag'")
     }));
 
     // Only `release` and `homebrew-tap` write; any other job with write scope,
@@ -1015,6 +1027,13 @@ fn release_builds_overlap_the_gates_and_publication_requires_them() {
             assert!(
                 job == "release:" || job == "homebrew-tap:",
                 "{job} must not publish"
+            );
+        }
+        // Run-control scope is held by the suite dispatcher and the canceller only.
+        if !line.trim_start().starts_with('#') && line.contains("actions: write") {
+            assert!(
+                job == "suite:" || job == "cancel-on-failure:",
+                "{job} must not hold actions: write"
             );
         }
     }

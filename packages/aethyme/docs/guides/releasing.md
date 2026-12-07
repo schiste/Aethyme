@@ -94,22 +94,36 @@ the requested version change.
    | `Homebrew tap` | After every target is attached. |
    | `macOS tests` | After the builds; not a gate. |
 
-   Provenance: the tagged commit must already be on `main`, or satisfy all of:
-   it is the head of an open or merged pull request into `main` from a branch
-   of this repository (not a fork) named `agent/prepare-release-v*`; the branch
-   is `main` plus at most the bump and render commits, with no merge commit;
-   and the tag's version is the workspace version at that commit. Only a tag
-   run can sign or publish, and a dry run must be dispatched from a branch of
-   this repository at the workspace version.
+   Provenance (`.github/scripts/verify-release-provenance.sh`, run before
+   anything is signed and again in the attach job right before signing): the
+   tag is the workspace version at the tagged commit, and the commit is either
+   on `main` with no pull request claiming it, or the head of an open or
+   merged pull request into `main` from a branch of this repository (not a
+   fork) named `agent/prepare-release-v*`. Its content is limited: relative to
+   its base (the merge base with `main`; for a merged pull request the merge
+   commit's first parent) only these paths may differ: `Cargo.toml` and
+   `Cargo.lock` under `packages/aethyme/rust/` (workspace-crate `version = `
+   lines only), `CHANGELOG.md`, `UPGRADING.md`, `.aethyme/engine-version`, the
+   generated onboarding and act-starter JSON, `AGENTS.md`, `CLAUDE.md` and the
+   two `repo-onboarding` skills. A branch with no merge base (an orphan) is
+   refused. A merged pull request must have been merged with a **merge
+   commit** (`pr merge --merge`) whose second parent is the tagged commit;
+   squash and rebase merges are refused. Only a tag run can sign or publish,
+   and a dry run must be dispatched from a branch of this repository at the
+   workspace version. The preflight lists any published `v*` tag that is not
+   reachable from `main`.
 
    Why the tag is pushed before the merge: the installer, the updater and the
    tap verify the signature identity
    `release.yml@refs/tags/<tag>`. Only a run that the tag push starts signs as
    that identity, so signing cannot move to a branch dispatch. The merge
    commit contains the tagged commit, so the tag stays reachable from `main`.
-   If the release fails, fix forward on the branch, delete the tag locally and
-   remotely, and tag the new head; a failed attach or a runner-cancelled build
-   can be re-run by job id instead.
+   If the release fails, the fix lands on `main` first, as a normal pull
+   request. Then re-prepare the release branch on top of the new `main`
+   (bump, render, preflight), delete the old tag locally and remotely, and tag
+   the new head: provenance forbids anything but release files on the release
+   branch. A runner-cancelled build or a failed attach can be re-run by job id
+   without retagging.
 
    The release run restores Rust build caches that
    `.github/workflows/release-cache-warm.yml` saves from `main` every night

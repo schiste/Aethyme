@@ -531,7 +531,7 @@ fn release_workflow_uses_ephemeral_checkouts_and_source_sha_contract() {
         .collect();
     assert_eq!(
         checkout_steps.len(),
-        5,
+        6,
         "review checkout coverage when it changes"
     );
     for step in checkout_steps {
@@ -899,7 +899,7 @@ fn homebrew_tap_workflow_publishes_from_the_signed_manifest() {
     // the retry path and, on main, the rehearsal.
     assert!(release.contains("uses: ./.github/workflows/homebrew-tap.yml"));
     assert!(release.contains(
-        "if: ${{ success() && github.ref_type == 'tag' && !contains(github.ref_name, '-') }}"
+        "if: ${{ success() && github.event_name == 'push' && github.ref_type == 'tag' && !contains(github.ref_name, '-') }}"
     ));
     assert!(!release.contains("git push origin HEAD:main"));
     for trigger in ["workflow_call:", "workflow_dispatch:", "push:"] {
@@ -1392,7 +1392,7 @@ fn windows_release_builds_and_smokes_the_native_zip() {
         "x86_64-pc-windows-msvc",
         "Compress-Archive",
         "windows-release-smoke.ps1",
-        "needs: [verify-release-source, fast-gates, suite, build, build-windows]",
+        "needs: [verify-release-source, fast-gates, cosign-installer-smoke, suite, build, build-windows]",
         "windows_count",
         "test \"$windows_count\" = \"1\"",
         "Sign release assets with retry-safe legacy Cosign",
@@ -1431,38 +1431,298 @@ fn windows_release_builds_and_smokes_the_native_zip() {
     }
 }
 
-/// A release tag publishes only from reviewed source: on main, or the head of
-/// a release pull request from this repository (never a fork), main plus the
-/// bump and render commits, at the tagged version. Signing happens only for a
-/// tag run.
+/// The provenance gate runs before signing, from a script that the tests below
+/// drive against fixture repositories.
 #[test]
-fn release_provenance_is_pinned_to_the_release_branch() {
+fn release_provenance_gate_runs_twice_and_only_for_tag_pushes() {
     let workflow = std::fs::read_to_string(
         aethyme_testkit::paths::repo_root().join(".github/workflows/release.yml"),
     )
     .unwrap();
-    let step = workflow_step_block(
-        &workflow,
+    for name in [
         "Require release-branch provenance for the tagged commit",
-    );
-    for fragment in [
-        ".head.sha == ",
-        ".head.repo.full_name == ",
-        "agent/prepare-release-v",
-        ".state == \"open\" or .merged_at != null",
-        "git merge-base --is-ancestor \"$SHA\" origin/main",
-        "git rev-list --merges --count \"origin/main..$SHA\"",
-        "test \"v$workspace\" = \"$TAG\"",
+        "Re-verify release-branch provenance before signing",
     ] {
-        assert!(step.contains(fragment), "provenance step lacks {fragment}");
+        let step = workflow_step_block(&workflow, name);
+        assert!(step.contains("bash .github/scripts/verify-release-provenance.sh"));
     }
-    assert!(!step.contains("length >= 1"));
+    // Re-checked after the signer is installed? No: before anything is signed.
+    let recheck = workflow
+        .find("Re-verify release-branch provenance before signing")
+        .unwrap();
+    let sign = workflow
+        .find("Sign release assets with retry-safe legacy Cosign")
+        .unwrap();
+    assert!(recheck < sign);
     let dry = workflow_step_block(
         &workflow,
         "Require a dry run from a branch of this repository at the workspace version",
     );
     assert!(dry.contains("test \"$REF_TYPE\" = branch"));
     assert!(dry.contains("test \"$IS_FORK\" != true"));
-    // Only a tag run reaches signing, release and tap.
-    assert!(workflow.contains("if: ${{ success() && github.ref_type == 'tag' }}"));
+}
+
+#[cfg(unix)]
+mod provenance {
+    use std::path::Path;
+    use std::process::Command;
+
+    const BRANCH: &str = "agent/prepare-release-v0-9-1";
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    fn write(dir: &Path, path: &str, text: &str) {
+        let full = dir.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, text).unwrap();
+    }
+
+    fn commit(dir: &Path, message: &str) -> String {
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-q", "-m", message]);
+        git(dir, &["rev-parse", "HEAD"])
+    }
+
+    const TOML: &str = "[workspace.package]\nversion = \"0.9.0\"\n[dependencies]\nserde = \"1\"\n";
+    const LOCK: &str = "[[package]]\nname = \"aethyme-cli\"\nversion = \"0.9.0\"\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.0\"\n";
+
+    /// A repository whose `origin/main` is the base commit.
+    fn fixture() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        git(p, &["init", "-q", "-b", "main"]);
+        write(p, "packages/aethyme/rust/Cargo.toml", TOML);
+        write(p, "packages/aethyme/rust/Cargo.lock", LOCK);
+        write(p, "CHANGELOG.md", "old\n");
+        commit(p, "base");
+        git(p, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(p, &["checkout", "-q", "-b", "release"]);
+        dir
+    }
+
+    fn bump(dir: &Path) {
+        write(
+            dir,
+            "packages/aethyme/rust/Cargo.toml",
+            &TOML.replace("0.9.0", "0.9.1"),
+        );
+        write(
+            dir,
+            "packages/aethyme/rust/Cargo.lock",
+            &LOCK.replace(
+                "aethyme-cli\"\nversion = \"0.9.0",
+                "aethyme-cli\"\nversion = \"0.9.1",
+            ),
+        );
+        write(dir, "CHANGELOG.md", "new\n");
+    }
+
+    /// Runs the gate with a fake `gh` that answers the pulls lookup from `prs`.
+    fn run(dir: &Path, sha: &str, tag: &str, prs: &str) -> (bool, String) {
+        let bin = tempfile::tempdir().unwrap();
+        let gh = bin.path().join("gh");
+        std::fs::write(&gh, "#!/bin/sh\ncat \"$FAKE_PRS\"\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let prs_file = bin.path().join("prs.json");
+        std::fs::write(&prs_file, prs).unwrap();
+        let path = format!(
+            "{}:{}",
+            bin.path().display(),
+            std::env::var("PATH").unwrap()
+        );
+        let out = Command::new("bash")
+            .arg(
+                aethyme_testkit::paths::repo_root()
+                    .join(".github/scripts/verify-release-provenance.sh"),
+            )
+            .current_dir(dir)
+            .env("PATH", path)
+            .env("FAKE_PRS", &prs_file)
+            .env("GITHUB_REPOSITORY", "owner/repo")
+            .env("SHA", sha)
+            .env("TAG", tag)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    fn pr(sha: &str, repo: &str, head_ref: &str, state: &str, merged: bool) -> String {
+        format!(
+            r#"[{{"state":"{state}","merged_at":{},"merge_commit_sha":null,"base":{{"ref":"main"}},"head":{{"sha":"{sha}","ref":"{head_ref}","repo":{{"full_name":"{repo}"}}}}}}]"#,
+            if merged {
+                "\"2026-12-07T00:00:00Z\""
+            } else {
+                "null"
+            }
+        )
+    }
+
+    fn valid_release() -> (tempfile::TempDir, String) {
+        let dir = fixture();
+        bump(dir.path());
+        let sha = commit(dir.path(), "bump");
+        (dir, sha)
+    }
+
+    #[test]
+    fn accepts_the_release_branch_and_rejects_each_violation() {
+        let (dir, sha) = valid_release();
+        let ok = pr(&sha, "owner/repo", BRANCH, "open", false);
+        let (accepted, err) = run(dir.path(), &sha, "v0.9.1", &ok);
+        assert!(accepted, "valid release refused: {err}");
+
+        // Version mismatch.
+        let (accepted, err) = run(dir.path(), &sha, "v0.9.2", &ok);
+        assert!(!accepted && err.contains("workspace version"), "{err}");
+        // Fork pull request.
+        let (accepted, _) = run(
+            dir.path(),
+            &sha,
+            "v0.9.1",
+            &pr(&sha, "fork/repo", BRANCH, "open", false),
+        );
+        assert!(!accepted);
+        // Wrong branch name.
+        let (accepted, _) = run(
+            dir.path(),
+            &sha,
+            "v0.9.1",
+            &pr(&sha, "owner/repo", "feature/x", "open", false),
+        );
+        assert!(!accepted);
+        // Closed, unmerged pull request.
+        let (accepted, _) = run(
+            dir.path(),
+            &sha,
+            "v0.9.1",
+            &pr(&sha, "owner/repo", BRANCH, "closed", false),
+        );
+        assert!(!accepted);
+        // No pull request at all.
+        let (accepted, _) = run(dir.path(), &sha, "v0.9.1", "[]");
+        assert!(!accepted);
+        // The pull request head is another commit.
+        let (accepted, _) = run(
+            dir.path(),
+            &sha,
+            "v0.9.1",
+            &pr(&"0".repeat(40), "owner/repo", BRANCH, "open", false),
+        );
+        assert!(!accepted);
+    }
+
+    #[test]
+    fn rejects_a_disallowed_file_and_a_dependency_change() {
+        let dir = fixture();
+        bump(dir.path());
+        write(dir.path(), "src/evil.rs", "fn main() {}\n");
+        let sha = commit(dir.path(), "bump and extra");
+        let ok = pr(&sha, "owner/repo", BRANCH, "open", false);
+        let (accepted, err) = run(dir.path(), &sha, "v0.9.1", &ok);
+        assert!(!accepted && err.contains("src/evil.rs"), "{err}");
+
+        let dir = fixture();
+        bump(dir.path());
+        write(
+            dir.path(),
+            "packages/aethyme/rust/Cargo.lock",
+            &LOCK
+                .replace(
+                    "aethyme-cli\"\nversion = \"0.9.0",
+                    "aethyme-cli\"\nversion = \"0.9.1",
+                )
+                .replace("version = \"1.0.0", "version = \"1.0.1"),
+        );
+        let sha = commit(dir.path(), "bump and dependency");
+        let ok = pr(&sha, "owner/repo", BRANCH, "open", false);
+        let (accepted, err) = run(dir.path(), &sha, "v0.9.1", &ok);
+        assert!(!accepted && err.contains("Cargo.lock"), "{err}");
+
+        let dir = fixture();
+        bump(dir.path());
+        write(
+            dir.path(),
+            "packages/aethyme/rust/Cargo.toml",
+            &TOML
+                .replace("0.9.0", "0.9.1")
+                .replace("serde = \"1\"", "serde = \"2\""),
+        );
+        let sha = commit(dir.path(), "bump and manifest edit");
+        let ok = pr(&sha, "owner/repo", BRANCH, "open", false);
+        let (accepted, err) = run(dir.path(), &sha, "v0.9.1", &ok);
+        assert!(!accepted && err.contains("Cargo.toml"), "{err}");
+    }
+
+    #[test]
+    fn rejects_an_orphan_branch() {
+        let dir = fixture();
+        git(dir.path(), &["checkout", "-q", "--orphan", "orphan"]);
+        write(
+            dir.path(),
+            "packages/aethyme/rust/Cargo.toml",
+            &TOML.replace("0.9.0", "0.9.1"),
+        );
+        let sha = commit(dir.path(), "orphan release");
+        let ok = pr(&sha, "owner/repo", BRANCH, "open", false);
+        let (accepted, err) = run(dir.path(), &sha, "v0.9.1", &ok);
+        assert!(!accepted, "an orphan commit was accepted: {err}");
+    }
+
+    #[test]
+    fn a_merged_release_needs_a_merge_commit_with_the_tag_as_second_parent() {
+        let (dir, sha) = valid_release();
+        let p = dir.path();
+        git(p, &["checkout", "-q", "main"]);
+        git(p, &["merge", "-q", "--no-ff", "-m", "Merge release", &sha]);
+        let merge = git(p, &["rev-parse", "HEAD"]);
+        git(p, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        let merged = |m: &str| {
+            pr(&sha, "owner/repo", BRANCH, "closed", true).replace(
+                "\"merge_commit_sha\":null",
+                &format!("\"merge_commit_sha\":\"{m}\""),
+            )
+        };
+        let (accepted, err) = run(p, &sha, "v0.9.1", &merged(&merge));
+        assert!(accepted, "merge-commit release refused: {err}");
+
+        // A squash or rebase merge is not a merge commit of the tagged commit.
+        git(p, &["checkout", "-q", "-b", "squash", "HEAD~1"]);
+        git(p, &["merge", "-q", "--squash", &sha]);
+        let squash = commit(p, "squash release");
+        let (accepted, err) = run(p, &sha, "v0.9.1", &merged(&squash));
+        assert!(!accepted && err.contains("merge commit"), "{err}");
+    }
+
+    #[test]
+    fn a_commit_on_main_without_a_pull_request_is_accepted() {
+        let dir = fixture();
+        let p = dir.path();
+        git(p, &["checkout", "-q", "main"]);
+        write(
+            p,
+            "packages/aethyme/rust/Cargo.toml",
+            &TOML.replace("0.9.0", "0.9.1"),
+        );
+        let sha = commit(p, "bump on main");
+        git(p, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        let (accepted, err) = run(p, &sha, "v0.9.1", "[]");
+        assert!(accepted, "{err}");
+    }
 }

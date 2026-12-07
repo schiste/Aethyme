@@ -41,10 +41,30 @@ if command -v actionlint >/dev/null; then
   actionlint -shellcheck= .github/workflows/release.yml .github/workflows/release-cache-warm.yml || fail "actionlint"
 fi
 
+# Whitespace errors in the release branch's own changes (the old local gate's
+# `git diff --check`), and in anything uncommitted.
+git diff --check || fail "git diff --check reports whitespace errors in the working tree"
+if git rev-parse --verify -q origin/main >/dev/null; then
+  base="$(git merge-base origin/main HEAD || true)"
+  [ -z "$base" ] || git diff --check "$base" HEAD || fail "git diff --check reports whitespace errors in the branch"
+fi
+
+# Every published release tag must be reachable from main (a tag on a commit
+# that never merged cannot be audited from main). Only a warning here: history
+# holds such tags (0.8.230 was tagged on an unmerged commit); the provenance
+# gate refuses new ones.
+if git rev-parse --verify -q origin/main >/dev/null; then
+  for tag in $(git tag --list 'v*'); do
+    commit="$(git rev-parse -q --verify "$tag^{commit}" || true)"
+    [ -n "$commit" ] || continue
+    git merge-base --is-ancestor "$commit" origin/main || echo "preflight: WARN: tag $tag ($commit) is not reachable from origin/main" >&2
+  done
+fi
+
 # Every local guard suite must run in the release fast gate.
 suites="$(sed -n '/^const FAST_GUARD_SUITES/,/^];/p' packages/aethyme/rust/crates/aethyme-broker/tests/gate_policy.rs | sed -n 's/^ *"\(.*\)",/\1/p')"
 [ -n "$suites" ] || fail "could not read FAST_GUARD_SUITES"
-for suite in $suites ci_validation; do
+for suite in $suites ci_validation pilot_report; do
   grep -q -- "--test $suite" .github/workflows/release.yml || fail "release.yml fast gate lacks --test $suite"
 done
 
