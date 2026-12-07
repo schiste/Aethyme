@@ -606,6 +606,6 @@ fn a_colocated_jj_session_is_freshened_too() {
     assert!(is_ancestor(
         &worktree,
         "origin/main",
-        &pushed["pushed_oid"].as_str().unwrap().to_string()
+        pushed["pushed_oid"].as_str().unwrap()
     ));
 }

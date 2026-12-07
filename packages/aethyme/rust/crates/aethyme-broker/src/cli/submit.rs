@@ -469,7 +469,7 @@ pub(super) fn run_submit(parsed: Parsed, coordinator: Option<i64>) -> Result<(),
                 );
             }
             return Err(UsageError::Exit {
-                message: format!("{reason}"),
+                message: reason,
                 code: crate::exit_status::REFUSED,
             });
         }
