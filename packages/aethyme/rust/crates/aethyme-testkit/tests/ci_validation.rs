@@ -106,10 +106,7 @@ fn main_guards_the_generated_policy_on_push() {
 #[test]
 fn main_has_one_automatic_full_workspace_owner() {
     let oss = workflow("oss-ci.yml");
-    assert_eq!(
-        block(&oss, "on:"),
-        ["  workflow_dispatch:"]
-    );
+    assert_eq!(block(&oss, "on:"), ["  workflow_dispatch:"]);
     // `rust-tests` keeps the required check name. The suite itself is built
     // once into a nextest archive and run in ten hash partitions; the verdict
     // job requires the build, every shard and the performance controls.
@@ -235,11 +232,7 @@ fn main_has_one_automatic_full_workspace_owner() {
     let gates = workflow("aethyme-gates.yml");
     assert_eq!(
         block(&gates, "on:"),
-        [
-            "  push:",
-            "    tags: [\"v*\"]",
-            "  workflow_dispatch:"
-        ]
+        ["  push:", "    tags: [\"v*\"]", "  workflow_dispatch:"]
     );
     // The release's tag push runs the full suite and nothing else picks a
     // narrower scope: no event or ref decides it.
