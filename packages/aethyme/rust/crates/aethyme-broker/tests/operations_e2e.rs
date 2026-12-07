@@ -3878,6 +3878,261 @@ fn a_remote_that_moves_after_the_hook_refuses_the_unverified_push() {
     );
 }
 
+/// A custom SSH command is one of the configurations whose push footprint the
+/// broker cannot prove, so the push runs on the repository-wide lane.
+#[cfg(unix)]
+fn force_wide_lane(fx: &LaneFixture) {
+    git(fx.repo(), &["config", "core.sshCommand", "ssh"]);
+}
+
+/// The measured Mockup cascade: a repository whose configuration cannot prove a
+/// narrow lane ran the pre-push hook inside the push, under the repository
+/// lane, so a repository-wide write and every other push waited for it. The
+/// default now runs the hook before any lane on the wide lane as well.
+#[cfg(unix)]
+#[test]
+fn a_wide_lane_session_push_hook_holds_no_lane() {
+    let mut fx = LaneFixture::new(&["wide-hook-held", "wide-hook-free"]);
+    force_wide_lane(&fx);
+    let gate = HookGate::install(&fx.hooks(), "pre-push", "wide-hook-held");
+    let held_branch = fx.branch(0);
+    let other_branch = fx.branch(1);
+    let held_sha = fx.commit_plain(0, "held\n");
+    let pushing = fx.spawn(fx.strict_push(0, &held_sha, &held_branch));
+    gate.wait_started();
+
+    let wide = fx.try_now(request(fx.sessions[1], &["branch", "wide-during-hook"]));
+    let other_sha = fx.commit_plain(1, "other\n");
+    let other = fx.try_now(fx.strict_push(1, &other_sha, &other_branch));
+    let untouched = !remote_has_branch(&fx.remote, &held_branch);
+    gate.release();
+    let held = pushing.join().unwrap().expect("held push completes");
+
+    assert!(
+        wide.expect("a repository-wide write must not wait for the hook")
+            .ok()
+    );
+    assert!(other.expect("another session's push must not wait").ok());
+    assert!(untouched, "nothing is sent before the hook passes");
+    assert!(held.ok());
+    let timing: serde_json::Value =
+        serde_json::from_str(held.operation.details_json.as_deref().unwrap()).unwrap();
+    assert_eq!(timing["coordination_timing"]["hooks_outside_lock"], true);
+    assert_eq!(timing["coordination_timing"]["narrow_lane"], "unavailable");
+}
+
+/// The wide lane has no per-branch hook lane, so the only guard between the
+/// hook and the transfer is the re-read under the lanes: a remote that moved
+/// after the hook refuses the `--no-verify` push and sends nothing.
+#[cfg(unix)]
+#[test]
+fn a_wide_lane_remote_that_moves_after_the_hook_refuses_the_unverified_push() {
+    let mut fx = LaneFixture::new(&["wide-moved"]);
+    force_wide_lane(&fx);
+    let branch = fx.branch(0);
+    let base = git_output(&fx.worktrees[0], &["rev-parse", "HEAD"]);
+    let marker = fx.repo().join(".aethyme/wide-moved-once");
+    write_executable(
+        &fx.hooks().join("pre-push"),
+        &format!(
+            "#!/bin/sh\ncat >/dev/null\nif [ ! -f {marker} ]; then\n  : > {marker}\n  \
+             git push -q --no-verify origin {base}:refs/heads/{branch} || exit 1\nfi\nexit 0\n",
+            marker = shell_path(&marker),
+        ),
+    );
+    let held = fx.commit_plain(0, "held\n");
+    let result = fx.try_now(fx.strict_push(0, &held, &branch));
+    assert!(
+        matches!(
+            result,
+            Err(BrokerOpError::InvalidCoordinatedOperation { .. })
+        ),
+        "a moved remote must refuse the push: {result:?}"
+    );
+    assert_eq!(
+        git_output(&fx.remote, &["rev-parse", &format!("refs/heads/{branch}")]),
+        base,
+        "nothing the hook did not judge was sent"
+    );
+}
+
+/// The same guard for a local ref: the hook judged the commit the branch named
+/// when the dry run began, so a hook that moves the branch must not get the
+/// moved value pushed with the hook skipped. Wide lane, hook opted in.
+#[cfg(unix)]
+#[test]
+fn a_wide_lane_local_ref_that_moves_after_the_hook_pushes_nothing() {
+    let mut fx = LaneFixture::new(&["wide-local-moved"]);
+    force_wide_lane(&fx);
+    let config = fx.repo().join(".aethyme/config.toml");
+    let existing = std::fs::read_to_string(&config).unwrap_or_default();
+    std::fs::write(
+        &config,
+        format!("{existing}\n[coordination]\nhooks_outside_lock = true\n"),
+    )
+    .unwrap();
+    let branch = fx.branch(0);
+    let inspected = fx.commit_plain(0, "inspected\n");
+    let worktree = fx.worktrees[0].clone();
+    let tree = git_output(&worktree, &["rev-parse", &format!("{inspected}^{{tree}}")]);
+    let later = git_output(
+        &worktree,
+        &["commit-tree", &tree, "-p", &inspected, "-m", "later"],
+    );
+    write_executable(
+        &fx.hooks().join("pre-push"),
+        &format!(
+            "#!/bin/sh\ncat >/dev/null\ngit update-ref refs/heads/{branch} {later} {inspected}\n"
+        ),
+    );
+    let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+    let mut command = request(
+        fx.sessions[0],
+        &[
+            "push",
+            "--no-follow-tags",
+            "--porcelain",
+            "--",
+            "origin",
+            &refspec,
+        ],
+    );
+    command.resolved_target = Some(
+        GitRepo::discover(&worktree)
+            .unwrap()
+            .resolve_remote_target("origin", None)
+            .unwrap(),
+    );
+    let error = fx
+        .try_now(command)
+        .expect_err("the moved source ref must refuse before the transfer");
+    assert!(
+        error
+            .to_string()
+            .contains("a local ref moved between the pre-push hook and acquiring the lock"),
+        "{error}"
+    );
+    assert!(!remote_has_branch(&fx.remote, &branch));
+}
+
+/// The hook run before the lock is handed what Git would hand the push's own
+/// hook: the remote name and URL as arguments, one stdin line per ref update
+/// with the remote's current value, and the broker's session environment.
+#[cfg(unix)]
+#[test]
+fn the_hook_before_the_lock_gets_git_s_arguments_stdin_and_the_session_environment() {
+    let mut fx = LaneFixture::new(&["hook-protocol"]);
+    let record = fx.repo().join(".aethyme/hook-record");
+    write_executable(
+        &fx.hooks().join("pre-push"),
+        &format!(
+            "#!/bin/sh\n{{ printf 'args=%s %s\\n' \"$1\" \"$2\"; \
+             printf 'session=%s\\n' \"$AETHYME_BROKER_SESSION_ID\"; \
+             while read a b c d; do printf 'stdin=%s %s %s %s\\n' \"$a\" \"$b\" \"$c\" \"$d\"; done; \
+             }} >> {record}\nexit 0\n",
+            record = shell_path(&record),
+        ),
+    );
+    let branch = fx.branch(0);
+    let sha = fx.commit_plain(0, "protocol\n");
+    let report = fx.try_now(fx.strict_push(0, &sha, &branch)).unwrap();
+    assert!(report.ok());
+    let recorded = std::fs::read_to_string(&record).unwrap();
+    let lines: Vec<&str> = recorded.lines().collect();
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("args="))
+            .count(),
+        1,
+        "the hook runs once, not again inside the push: {recorded}"
+    );
+    assert!(
+        lines.contains(&format!("args=origin {}", fx.remote.display()).as_str()),
+        "{recorded}"
+    );
+    assert!(
+        lines.contains(&format!("session={}", fx.sessions[0]).as_str()),
+        "{recorded}"
+    );
+    let zero = "0".repeat(40);
+    assert!(
+        lines.contains(
+            &format!("stdin=refs/heads/{branch} {sha} refs/heads/{branch} {zero}").as_str()
+        ),
+        "{recorded}"
+    );
+}
+
+/// The queue wait and the git process have budgets of their own. A push that
+/// waited behind another for most of its queue budget used to be killed
+/// mid-hook (`environment_failure`) because the process ran on what the wait
+/// had left; it now gets its whole budget once it holds the lock.
+#[cfg(unix)]
+#[test]
+fn a_lock_wait_does_not_shrink_the_push_process_budget() {
+    let mut fx = LaneFixture::new(&["proc-held", "proc-waiter"]);
+    force_wide_lane(&fx);
+    let config = fx.repo().join(".aethyme/config.toml");
+    let existing = std::fs::read_to_string(&config).unwrap_or_default();
+    std::fs::write(
+        &config,
+        format!("{existing}\n[coordination]\nhooks_outside_lock = false\n"),
+    )
+    .unwrap();
+    let hooks = fx.hooks();
+    let started = hooks.join("held.started");
+    let release = hooks.join("held.release");
+    write_executable(
+        &hooks.join("pre-push"),
+        &format!(
+            "#!/bin/sh\ncase \"$PWD\" in\n  *proc-held*) : > {started}; i=0; \
+             while [ ! -f {release} ] && [ \"$i\" -lt 1200 ]; do sleep 0.05; i=$((i+1)); done ;;\n  \
+             *proc-waiter*) sleep 6 ;;\nesac\nexit 0\n",
+            started = shell_path(&started),
+            release = shell_path(&release),
+        ),
+    );
+    let held_sha = fx.commit_plain(0, "held\n");
+    let held_branch = fx.branch(0);
+    let waiter_sha = fx.commit_plain(1, "waiter\n");
+    let waiter_branch = fx.branch(1);
+    let pushing = fx.spawn(fx.strict_push(0, &held_sha, &held_branch));
+    let wait_for = Instant::now() + Duration::from_secs(120);
+    while !started.exists() {
+        assert!(Instant::now() < wait_for, "the held hook never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let waiter = fx.strict_push(1, &waiter_sha, &waiter_branch);
+    let waiting = std::thread::spawn({
+        let repo = fx.repo().to_path_buf();
+        move || {
+            let mut broker = common::open_fixture_repository_path_broker(&repo)
+                .unwrap()
+                .into_broker();
+            broker.run_coordinated_operation_with_wait(waiter, QueueWait::Seconds(8))
+        }
+    });
+    // Four seconds of the waiter's eight go on the queue; its six-second hook
+    // then needs more than the four that remain.
+    std::thread::sleep(Duration::from_secs(4));
+    std::fs::write(&release, "").unwrap();
+    let held = pushing.join().unwrap().expect("held push completes");
+    let waited = waiting
+        .join()
+        .unwrap()
+        .expect("the waiter keeps its whole process budget after the wait");
+    assert!(held.ok());
+    assert!(waited.ok());
+    assert_eq!(
+        git_output(
+            &fx.remote,
+            &["rev-parse", &format!("refs/heads/{waiter_branch}")]
+        ),
+        waiter_sha
+    );
+}
+
 /// A hook slower than the push's whole queue budget used to time the push
 /// out as `outcome_unknown`. It now has a budget of its own, so the push
 /// succeeds and leaves nothing for an operator to reconcile.

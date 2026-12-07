@@ -838,7 +838,12 @@ pub(super) fn validate_repository(
         // like any other: the extension itself writes no ref and moves no
         // transport. Linked-worktree tooling (`git sparse-checkout`, editors)
         // sets it, which kept every session push in such repositories wide.
-        if key == "extensions.worktreeconfig" {
+        // `extensions.relativeWorktrees` only stores linked-worktree paths
+        // relative to each other (git worktree add/move/repair); it reads no
+        // transport setting and writes no ref. Repositories that use relative
+        // worktrees kept every session push wide, and so kept the pre-push
+        // hook inside the push, for that alone.
+        if key == "extensions.worktreeconfig" || key == "extensions.relativeworktrees" {
             continue;
         }
         if key == "core.sshcommand" {
@@ -1727,6 +1732,16 @@ mod tests {
         git_in(
             root.path(),
             &["config", "extensions.worktreeConfig", "true"],
+        );
+        assert_eq!(check(root.path(), true), Ok(()));
+        // Git only honours an extension in a version 1 repository.
+        git_in(
+            root.path(),
+            &["config", "core.repositoryformatversion", "1"],
+        );
+        git_in(
+            root.path(),
+            &["config", "extensions.relativeWorktrees", "true"],
         );
         assert_eq!(check(root.path(), true), Ok(()));
         // The per-worktree file is still inventoried.
