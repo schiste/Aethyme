@@ -1,9 +1,8 @@
 name: OSS CI
 
-# Runs on merged main, not on pull requests. Aethyme Gates owns main's test
-# verdict; this workflow adds lint, the product path and the performance
-# controls there, and warms the cache. Dispatch it on a branch to run the whole
-# pull-request suite before merging:
+# Runs on request only: not on pull requests and not on merges to main (heavy
+# tests run only when a release is cut; Aethyme Gates does that on the tag).
+# Dispatch it on a branch to run the whole pull-request suite before merging:
 #   gh workflow run oss-ci.yml --ref <branch>
 # A dispatched run that passes records the branch's tree (record-tested-tree),
 # so a merge commit with that exact tree is not tested again by Aethyme Gates.
@@ -11,8 +10,6 @@ name: OSS CI
 # trigger brings the old lane back with its fast lanes; it records no tested
 # tree (see record-tested-tree).
 on:
-  push:
-    branches: ["main", "master"]
   workflow_dispatch:
 
 permissions:

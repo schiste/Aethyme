@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Wait for an Aethyme Gates run on $SHA that passed the whole workspace suite.
-# A push to main runs only the changed crates unless the commit changes the
-# workspace version; such a run passes but records no `full-suite` artifact,
-# and it does not qualify a release.
+# The tag push that starts release.yml also starts Aethyme Gates on the tagged
+# commit (head_sha is that commit), and that run always tests the whole
+# workspace and records `full-suite`. A run without the artifact (a failed or
+# partial run) does not qualify a release.
 #
 # A gates run whose suite was covered by a dispatched OSS CI run on the same
 # tree also uploads `tested-by-run-<id>`. That run is verified again here
