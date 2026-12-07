@@ -17,7 +17,6 @@ name: Release cache warm-up
 on:
   push: # TEMPORARY: registers the workflow for measurement on this branch; removed before merge
     branches: ["agent/fast-fail-release-pipeline-under-10-minu"]
-    paths: [".github/workflows/release-cache-warm.yml"]
   schedule:
     - cron: "41 2 * * *"
   workflow_dispatch:
