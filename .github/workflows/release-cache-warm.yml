@@ -15,8 +15,6 @@ name: Release cache warm-up
 # Dispatch it on a branch to measure a cold run against a warm one: the cache
 # is then saved under that branch's ref.
 on:
-  push: # TEMPORARY: registers the workflow for measurement on this branch; removed before merge
-    branches: ["agent/fast-fail-release-pipeline-under-10-minu"]
   schedule:
     - cron: "41 2 * * *"
   workflow_dispatch:
