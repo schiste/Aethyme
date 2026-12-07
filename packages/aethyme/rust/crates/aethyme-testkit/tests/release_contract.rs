@@ -1430,3 +1430,39 @@ fn windows_release_builds_and_smokes_the_native_zip() {
         );
     }
 }
+
+/// A release tag publishes only from reviewed source: on main, or the head of
+/// a release pull request from this repository (never a fork), main plus the
+/// bump and render commits, at the tagged version. Signing happens only for a
+/// tag run.
+#[test]
+fn release_provenance_is_pinned_to_the_release_branch() {
+    let workflow = std::fs::read_to_string(
+        aethyme_testkit::paths::repo_root().join(".github/workflows/release.yml"),
+    )
+    .unwrap();
+    let step = workflow_step_block(
+        &workflow,
+        "Require release-branch provenance for the tagged commit",
+    );
+    for fragment in [
+        ".head.sha == ",
+        ".head.repo.full_name == ",
+        "agent/prepare-release-v",
+        ".state == \"open\" or .merged_at != null",
+        "git merge-base --is-ancestor \"$SHA\" origin/main",
+        "git rev-list --merges --count \"origin/main..$SHA\"",
+        "test \"v$workspace\" = \"$TAG\"",
+    ] {
+        assert!(step.contains(fragment), "provenance step lacks {fragment}");
+    }
+    assert!(!step.contains("length >= 1"));
+    let dry = workflow_step_block(
+        &workflow,
+        "Require a dry run from a branch of this repository at the workspace version",
+    );
+    assert!(dry.contains("test \"$REF_TYPE\" = branch"));
+    assert!(dry.contains("test \"$IS_FORK\" != true"));
+    // Only a tag run reaches signing, release and tap.
+    assert!(workflow.contains("if: ${{ success() && github.ref_type == 'tag' }}"));
+}

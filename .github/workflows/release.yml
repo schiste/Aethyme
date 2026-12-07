@@ -175,31 +175,54 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Require a tagged commit on main or heading a pull request into main
+      # Provenance. A tag is releasable when its commit is already on main, or
+      # when ALL of these hold: it is the head of a pull request into main from
+      # a branch of this repository (no fork) named agent/prepare-release-v*,
+      # that pull request is open or merged, the branch is main plus at most
+      # the two release commits (bump, render) with no merge commit, and the
+      # tag's version is the workspace version at that commit.
+      - name: Require release-branch provenance for the tagged commit
         if: ${{ github.ref_type == 'tag' }}
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ github.sha }}
+          TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          workspace="$(git show "$SHA:packages/aethyme/rust/Cargo.toml" | sed -n 's/^version = "\(.*\)"/\1/p' | head -n 1)"
+          test "v$workspace" = "$TAG"
           if git merge-base --is-ancestor "$SHA" origin/main; then
             echo "tagged commit $SHA is on main"
             exit 0
           fi
-          prs="$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/pulls" --jq '[.[] | select(.base.ref == "main")] | length')"
-          if [ "$prs" -ge 1 ]; then
-            echo "tagged commit $SHA heads a pull request into main"
-            exit 0
+          prs="$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/pulls" --jq '[.[] | select(
+            .base.ref == "main"
+            and .head.sha == "'"$SHA"'"
+            and .head.repo.full_name == "'"$GITHUB_REPOSITORY"'"
+            and (.head.ref | test("^agent/prepare-release-v[0-9][0-9a-z-]*$"))
+            and (.state == "open" or .merged_at != null))] | length')"
+          if [ "$prs" -lt 1 ]; then
+            echo "tagged commit $SHA is not the head of an open or merged release pull request from this repository" >&2
+            exit 1
           fi
-          echo "tagged commit $SHA is neither on main nor the head of a pull request into main" >&2
-          exit 1
+          ahead="$(git rev-list --count "origin/main..$SHA")"
+          merges="$(git rev-list --merges --count "origin/main..$SHA")"
+          if [ "$ahead" -gt 2 ] || [ "$merges" -ne 0 ]; then
+            echo "release branch is $ahead commits (merges: $merges) past main; expected main plus at most the bump and render commits" >&2
+            exit 1
+          fi
+          echo "tagged commit $SHA is a release branch head: main plus $ahead commit(s)"
 
-      - name: Require the dry-run version to be the workspace version
+      - name: Require a dry run from a branch of this repository at the workspace version
         if: ${{ github.event_name == 'workflow_dispatch' }}
         env:
           INPUT_VERSION: ${{ inputs.version }}
+          REF_TYPE: ${{ github.ref_type }}
+          IS_FORK: ${{ github.event.repository.fork }}
         run: |
           set -euo pipefail
+          test "$REF_TYPE" = branch
+          test "$IS_FORK" != true
           workspace="$(sed -n 's/^version = "\(.*\)"/\1/p' packages/aethyme/rust/Cargo.toml | head -n 1)"
           test "$workspace" = "$INPUT_VERSION"
 

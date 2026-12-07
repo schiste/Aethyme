@@ -1,6 +1,6 @@
 # Releasing Aethyme
 
-Last Updated: 2026-10-22
+Last Updated: 2026-12-07
 
 This is the maintainer contract for choosing and publishing Aethyme versions.
 
@@ -68,53 +68,72 @@ the requested version change.
    `git apply --index release-generated.patch`, and commit through the broker
    session. The render depends only on the tracked tree and the built version,
    so it matches a local render byte for byte.
-4. Run `cargo fmt --check --all`, `cargo test --workspace`, release contract
-   checks, and `git diff --check`.
-5. Push the release series with `aethyme broker push --session <id> --pr` and
-   merge the pull request on GitHub; tag only the exact merged commit.
+4. Before anything is pushed, run
+   `packages/aethyme/scripts/release-preflight.sh` in the release worktree. It
+   needs no compilation: `cargo fmt --check` (a formatter, not a build), YAML
+   parsing of every workflow, `bash -n` of the workflow scripts, and a check
+   that the release run's guard step names every `FAST_GUARD_SUITES` entry.
+   0.8.231 failed twice on a rustfmt diff and an unused `mut` that the
+   preflight and the fast gates below catch in seconds or minutes.
+5. Push the release series with `aethyme broker push --session <id> --pr`. The
+   pull request merges on GitHub whenever its required check passes; the
+   release does not wait for it.
+6. Create and push the matching annotated tag on the **release branch head**
+   (the commit with the generated files), through the coordinated Git lane.
+   Do not wait for the merge and do not run the suite on the branch first:
+   the tag push starts `release.yml`, and that one run does everything in
+   parallel.
 
-   Run the full Linux suite on the release branch before merging:
-   `gh workflow run oss-ci.yml --ref <branch>` (an agent runs it through
-   `aethyme broker advanced gh`). When it passes, its `Record the tested tree`
-   job uploads `tested-tree-<tree sha>`. If main has not moved, the merge
-   commit has that same tree, and the Aethyme Gates run on the tag does not
-   run the workspace suite again: its `cargo-test gate` job cites the branch
-   run and still uploads the `full-suite` record (with `tree` and
-   `tested-by-run` files, plus a `tested-by-run-<id>` artifact) that
-   `release.yml` requires before it builds. The other gates still run on
-   the tag. If main moved, the trees differ and the tag run executes the whole
-   suite; nothing is skipped on a different tree. Merging to main starts no
-   CI run of this kind: Aethyme Gates starts on the `v*` tag push (step 6),
-   and `verify-green-main` waits up to 30 minutes for that run.
+   | Job | What it does |
+   | --- | --- |
+   | `Fast gate (fmt)`, `(clippy)`, `(guards)` | rustfmt, clippy with `-D warnings`, and the `FAST_GUARD_SUITES` plus `ci_validation`. A failure cancels the whole run, including the suite, so a bad release stops in about 3-4 minutes. |
+   | `Workspace suite` | Dispatches `oss-ci.yml` on the tag and waits for it; cancels it if it is itself cancelled. The suite is OSS CI's: lint, product path, performance controls, the build and ten shards, examples and doctests. |
+   | `Build (<target>)`, `Build (x86_64-pc-windows-msvc)` | Every platform archive, smoke-tested and uploaded as a run artifact. |
+   | `Tagged commit is reviewed source` | Provenance, below. |
+   | `Attach to GitHub release` | Needs every job above. Builds the manifest, signs and attaches. |
+   | `Homebrew tap` | After every target is attached. |
+   | `macOS tests` | After the builds; not a gate. |
 
-   The artifact name only finds candidates, since any run can upload an
-   artifact with that name. `.github/scripts/verify-tested-tree-run.sh`
-   accepts a cited run only when the API says it is
-   `.github/workflows/oss-ci.yml`, a `workflow_dispatch` run in this
-   repository, concluded `success`, with its build, every shard, the suite
-   verdict, the examples and doctests, and the tree record all successful,
-   on a head commit whose tree is the merge commit's tree. Main's tree
-   lookup, main's `cargo-test gate` verdict, and the release's
-   `verify-green-main` (`wait-for-release-gates.sh`) each run it again.
-   Pull-request runs never count: they test GitHub's merge ref, whose tree
-   the run does not name.
-   Measured on v0.8.186 (when main still ran them): the gates took 8m00 (run 45876819603) because
-   they rebuilt and re-ran the suite on the tree that run 45875430580 had
-   already passed; without the suite jobs, the other gates finish in about
-   4m50.
-6. Create and push the matching annotated tag through the coordinated Git
-   lane. Wait for the release workflow and verify the signed manifest,
-   checksums, installer, and every supported archive.
+   Provenance: the tagged commit must already be on `main`, or satisfy all of:
+   it is the head of an open or merged pull request into `main` from a branch
+   of this repository (not a fork) named `agent/prepare-release-v*`; the branch
+   is `main` plus at most the bump and render commits, with no merge commit;
+   and the tag's version is the workspace version at that commit. Only a tag
+   run can sign or publish, and a dry run must be dispatched from a branch of
+   this repository at the workspace version.
+
+   Why the tag is pushed before the merge: the installer, the updater and the
+   tap verify the signature identity
+   `release.yml@refs/tags/<tag>`. Only a run that the tag push starts signs as
+   that identity, so signing cannot move to a branch dispatch. The merge
+   commit contains the tagged commit, so the tag stays reachable from `main`.
+   If the release fails, fix forward on the branch, delete the tag locally and
+   remotely, and tag the new head; a failed attach or a runner-cancelled build
+   can be re-run by job id instead.
+
+   The release run restores Rust build caches that
+   `.github/workflows/release-cache-warm.yml` saves from `main` every night
+   (a cache written on a tag is visible to that tag only). They are keyed per
+   target and lockfile, so the lockfile change of a release is a prefix hit
+   that rebuilds only what changed. Dispatch that workflow on `main` after a
+   toolchain bump.
+
+   To rehearse or to measure without tagging or publishing, dispatch the same
+   workflow on a branch:
+   `gh workflow run release.yml --ref <branch> -f version=<workspace version>`
+   (an agent runs it through `aethyme broker advanced gh`). It runs the fast
+   gates, the suite and every build, then stops: the signing, release and tap
+   jobs need a pushed tag.
+
+   Wait for the run, then verify the signed manifest, checksums, installer,
+   and every supported archive.
 
    The macOS workspace suite for the tag runs inside the same "Release
    binaries" run, as the `macOS tests` job group that starts once the release
-   builds finish (it no longer starts on its own tag push, where it competed
-   with the macOS release builds for runners). Read its verdict from the job
-   named `macOS tests / macOS tests`: `gh run list --workflow release.yml
-   --branch vX.Y.Z --json databaseId`, then `gh run view <id> --json jobs`.
-   It is not a release gate: the release is attached, and the tap updated,
-   without waiting for it, so the run completes about 40 minutes after the
-   release is published.
+   builds finish. Read its verdict from the job named `macOS tests / macOS
+   tests`: `gh run list --workflow release.yml --branch vX.Y.Z --json
+   databaseId`, then `gh run view <id> --json jobs`. It is not a release gate:
+   the release is attached, and the tap updated, without waiting for it.
 7. For a stable release, `release.yml` calls `homebrew-tap.yml`, which
    verifies the signed manifest, renders `aethyme.rb` from the tag's exact
    source commit, and checks that this matches the release asset. It then
