@@ -13,6 +13,10 @@ fn main() -> ExitCode {
     if let Some(code) = aethyme_broker::agent_supervisor::dispatch(&args) {
         return ExitCode::from(code);
     }
+    // `aethyme storage ...` (the host storage ledger and janitor).
+    if args.first().map(String::as_str) == Some("storage") {
+        return ExitCode::from(aethyme_broker::storage_ledger::cli::run(&args[1..]));
+    }
     let rest = match args.first().map(String::as_str) {
         Some("broker") => &args[1..],
         _ => &args[..],

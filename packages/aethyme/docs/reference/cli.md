@@ -500,6 +500,42 @@ for the classes outside the ledger also `found`, `removed_for_age`,
 `kept_in_use`, `kept_unproven`); the human output says which classes still
 hold older artifacts.
 
+### Host janitor (`aethyme storage janitor`)
+
+The storage ledger deletes only what Aethyme created. The host janitor is its
+sibling for what the rest of a developer machine regenerates on demand, with
+tiers chosen by free space on `/`. See the [host janitor
+guide](../guides/host-janitor.md).
+
+- `aethyme storage janitor plan [--json]` (`aethyme.host-janitor-pass/v1`,
+  `trigger: "plan"`): the current tier and every candidate (rule, path,
+  bytes, files) and what was kept and why; removes nothing, writes nothing.
+- `aethyme storage janitor run [--dry-run] [--scheduled] [--json]`: one pass.
+  `--dry-run` removes nothing, runs no tool and writes no receipt.
+  `--scheduled` (what the service runs) applies the cheap-tick cadence:
+  `decision` is `idle` (one `statvfs`, no walk) unless free space is below a
+  threshold (`escalate`) or the daily routine is due (`routine`). Exit 3 when
+  another pass holds the janitor lock (0 for a scheduled tick).
+- `aethyme storage janitor status [--json]` (`aethyme.host-janitor-status/v1`):
+  the receipt (last tick, last routine, last pass, last error), the resolved
+  policy or why `janitor.toml` is refused, and `legacy_service`.
+- `aethyme storage janitor service plan|status [--json]`, `service install
+  --confirm <digest>`, `service activate|deactivate|uninstall --confirm
+  <digest>`, `service refresh` (`aethyme.host-janitor-service-plan/v1`,
+  `aethyme.host-janitor-service-control/v1`): the opt-in macOS LaunchAgent
+  `com.aethyme.host-janitor` (every 1800 s, background priority), pinned to the
+  installer-managed immutable runtime pair like the GC sweep service.
+  `uninstall` requires launchd to report the label not loaded. `aethyme update`
+  rebinds an installed service. `status`, `plan` and `install` report a
+  remaining `com.aeptus.disk-janitor` LaunchAgent as `legacy_service` with the
+  commands that remove it.
+
+Files in the host state directory: `janitor.toml` (optional policy; an invalid
+file refuses every pass rather than falling back to defaults),
+`host-janitor/receipt.json` (at most 64 KiB, replaced atomically) and
+`host-janitor/janitor.lock`; the service's plan and control receipt live in
+`host-janitor-service/`.
+
 ## Broker Commands
 
 The broker is the stable product front door for multi-agent coordination:

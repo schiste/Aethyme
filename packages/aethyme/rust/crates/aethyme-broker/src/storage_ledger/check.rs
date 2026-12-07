@@ -804,7 +804,13 @@ impl WorkerLock {
     /// Take the lock, taking over one whose owner is gone or whose heartbeat
     /// is stale. `Err` names who holds it.
     pub fn acquire(host_state: &Path) -> Result<Self, String> {
-        let path = host_state.join(LOCK_FILE);
+        Self::acquire_at(&host_state.join(LOCK_FILE), "storage")
+    }
+
+    /// [`Self::acquire`] for another single-instance worker's lock file
+    /// (`what` names it in the refusal), with the same takeover rules.
+    pub fn acquire_at(path: &Path, what: &str) -> Result<Self, String> {
+        let path = path.to_path_buf();
         let pid = std::process::id();
         let record = LockRecord {
             pid,
@@ -836,7 +842,7 @@ impl WorkerLock {
                         let stalled = now_ms().saturating_sub(held.heartbeat_ms)
                             > duration_ms(STALE_HEARTBEAT);
                         if !gone && !stalled {
-                            return Err(format!("worker pid {} holds the storage lock", held.pid));
+                            return Err(format!("worker pid {} holds the {what} lock", held.pid));
                         }
                     }
                     // Remove the dead or stalled record and race for a fresh one.
@@ -848,7 +854,9 @@ impl WorkerLock {
                 Err(error) => return Err(error.to_string()),
             }
         }
-        Err("the storage worker lock changed hands while taking it over".into())
+        Err(format!(
+            "the {what} worker lock changed hands while taking it over"
+        ))
     }
 
     /// Refresh the heartbeat; false (and from then on) when the lock was
