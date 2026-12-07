@@ -177,8 +177,9 @@ fn routine_rust_changes_select_fast_guards_and_main_runs_workspace_tests() {
         );
     }
     let workflow = fs::read_to_string(root.join(".github/workflows/aethyme-gates.yml")).unwrap();
-    // Heavy suites run when a release is tagged (or on dispatch), not on merges.
-    assert!(workflow.contains("tags: [\"v*\"]"));
+    // Heavy suites run by dispatch (a release's suite is the OSS CI run that
+    // release.yml dispatches), not on merges or tags.
+    assert!(!workflow.contains("tags: [\"v*\"]"));
     assert!(!workflow.contains("branches: [\"main\", \"master\"]"));
     assert!(workflow.contains("cargo-test-shard:"));
     assert!(workflow.contains("cargo-test-examples-doctests:"));
