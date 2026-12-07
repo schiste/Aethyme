@@ -736,3 +736,21 @@ jobs:
     secrets:
       # Fine-grained PAT, contents:write on schiste/homebrew-tap only.
       HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+
+  # Warms the caches for the next release: a cache saved by a tag run is
+  # visible to that tag only, so main must save them. Last job of a successful
+  # tag release; release-cache-warm.yml can also be dispatched by hand.
+  warm-caches-for-next-release:
+    name: Warm caches on main for the next release
+    needs: [release]
+    if: ${{ success() && github.event_name == 'push' && github.ref_type == 'tag' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Dispatch release-cache-warm.yml on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run release-cache-warm.yml --repo "$GITHUB_REPOSITORY" --ref main

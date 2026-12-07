@@ -110,7 +110,9 @@ the requested version change.
    commit** (`pr merge --merge`) whose second parent is the tagged commit;
    squash and rebase merges are refused. Only a tag run can sign or publish,
    and a dry run must be dispatched from a branch of this repository at the
-   workspace version. The preflight lists any published `v*` tag that is not
+   workspace version. These in-workflow checks guard against mistakes, not
+   against a writer who pushes a crafted tag: no tag ruleset restricts who can
+   push `v*` tags, and that is a decision left unchanged. The preflight lists any published `v*` tag that is not
    reachable from `main`.
 
    Why the tag is pushed before the merge: the installer, the updater and the
@@ -126,11 +128,15 @@ the requested version change.
    without retagging.
 
    The release run restores Rust build caches that
-   `.github/workflows/release-cache-warm.yml` saves from `main` every night
-   (a cache written on a tag is visible to that tag only). They are keyed per
-   target and lockfile, so the lockfile change of a release is a prefix hit
-   that rebuilds only what changed. Dispatch that workflow on `main` after a
-   toolchain bump.
+   `.github/workflows/release-cache-warm.yml` saves from `main` (a cache
+   written on a tag is visible to that tag only). There is no schedule:
+   the last job of a successful tag release, `Warm caches on main for the
+   next release`, dispatches that workflow on `main`, so the next release
+   restores per-target caches that are **as fresh as the last release**. A
+   lockfile change is a prefix hit that rebuilds only what changed. Dispatch
+   the workflow on `main` by hand after a toolchain bump. Set the repository
+   variable `WARM_PLATFORM_CACHES` to `off` to skip the macOS and Windows
+   warm-ups.
 
    To rehearse or to measure without tagging or publishing, dispatch the same
    workflow on a branch:

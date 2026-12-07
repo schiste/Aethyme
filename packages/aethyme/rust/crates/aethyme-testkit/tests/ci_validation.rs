@@ -1032,7 +1032,9 @@ fn release_builds_overlap_the_gates_and_publication_requires_them() {
         // Run-control scope is held by the suite dispatcher and the canceller only.
         if !line.trim_start().starts_with('#') && line.contains("actions: write") {
             assert!(
-                job == "suite:" || job == "cancel-on-failure:",
+                job == "suite:"
+                    || job == "cancel-on-failure:"
+                    || job == "warm-caches-for-next-release:",
                 "{job} must not hold actions: write"
             );
         }
@@ -2259,4 +2261,20 @@ fn oss_ci_installs_the_pinned_toolchain_not_stable() {
         1,
         "only the cargo-free parity job may install stable"
     );
+}
+
+/// Caches are warmed after a release, never on a schedule: platform builds run
+/// only when a release is cut, and a tag's own caches are invisible to the
+/// next release, so the release dispatches the warm-up on main.
+#[test]
+fn release_caches_are_warmed_after_a_release_not_on_a_schedule() {
+    let warm = workflow("release-cache-warm.yml");
+    assert_eq!(block(&warm, "on:"), ["  workflow_dispatch:"]);
+    let release = workflow("release.yml");
+    let job = block(&release, "  warm-caches-for-next-release:").join("\n");
+    assert!(job.contains("needs: [release]"));
+    assert!(job.contains("github.event_name == 'push' && github.ref_type == 'tag'"));
+    assert!(job.contains("gh workflow run release-cache-warm.yml"));
+    assert!(job.contains("--ref main"));
+    assert!(job.contains("actions: write"));
 }

@@ -2,9 +2,12 @@ name: Release cache warm-up
 
 # Saves the Rust build caches that a release run restores. A cache written on a
 # tag or a branch is visible to that ref alone, so only a run on the default
-# branch can warm a release: this one, nightly. No push or pull request starts
-# it (heavy CI runs only when a release is cut), and it runs no tests: it
-# compiles the same things the release run compiles, with the same cache keys.
+# branch can warm a release. release.yml dispatches this workflow on main as
+# its last job after a successful tag release, so the next release restores
+# caches that are as fresh as the last release; there is no schedule (platform
+# builds run only when a release is cut). Dispatch it on main by hand after a
+# toolchain bump. It runs no tests: it compiles the same things the release
+# run compiles, with the same cache keys.
 #
 #   release-<target>     release.yml `build` / `build-windows`, per target
 #   rust-fast-clippy     release.yml fast gate `clippy`
@@ -15,8 +18,6 @@ name: Release cache warm-up
 # Dispatch it on a branch to measure a cold run against a warm one: the cache
 # is then saved under that branch's ref.
 on:
-  schedule:
-    - cron: "41 2 * * *"
   workflow_dispatch:
 
 permissions:
@@ -103,10 +104,9 @@ jobs:
       - name: Compile the release contract test
         run: cargo test --locked -p aethyme-testkit --test release_contract --no-run
 
-  # macOS and Windows release targets. Platform builds are meant to run only
-  # when a release is cut; to stop this nightly cost, set the repository
-  # variable WARM_PLATFORM_CACHES to `off` (the release then builds these two
-  # platforms cold) or delete this job.
+  # macOS and Windows release targets. To stop warming them, set the
+  # repository variable WARM_PLATFORM_CACHES to `off` (the next release then
+  # builds these platforms cold) or delete this job.
   warm-release-platform:
     name: Warm release build (${{ matrix.target }})
     if: ${{ vars.WARM_PLATFORM_CACHES != 'off' }}

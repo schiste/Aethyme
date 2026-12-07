@@ -205,7 +205,8 @@ Windows smoke and the release-targets build run on request only. The Homebrew
 rehearsal is the one thing a push to `main` still starts: a single read-only
 Ubuntu job, only when the publication path changes; it never writes to the tap.
 
-`.github/workflows/release-cache-warm.yml` runs nightly on `main` and saves the
+`.github/workflows/release-cache-warm.yml` runs on `main` (dispatched by the
+last job of a successful release, or by hand; no schedule) and saves the
 Rust build caches that a release run restores (per-target release builds, the
 fast-gate builds and the workspace-suite build). It compiles and runs no tests.
 A cache saved on a tag or branch is visible to that ref alone, which is why
