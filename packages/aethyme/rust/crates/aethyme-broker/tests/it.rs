@@ -239,6 +239,8 @@ mod shared_edit_advice_cli;
 mod simulated_free_space_cli;
 #[path = "start_base_cli.rs"]
 mod start_base_cli;
+#[path = "start_reuse_cli.rs"]
+mod start_reuse_cli;
 #[path = "start_task_overlap_cli.rs"]
 mod start_task_overlap_cli;
 #[path = "status_compact_cli.rs"]

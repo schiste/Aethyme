@@ -2249,10 +2249,93 @@ fn artifact_use_refusal_message(
     )
 }
 
+/// `gc artifact-use reconcile-all [--apply]`: the whole-inventory pass.
+fn run_gc_artifact_use_reconcile_all(parsed: Parsed) -> Result<(), UsageError> {
+    let broker = open_broker(true)?;
+    let report = broker
+        .artifact_use_reconcile_all(parsed.apply)
+        .map_err(|error| {
+            UsageError::Message(format!("artifact-use reconciliation failed: {error}"))
+        })?;
+    if parsed.json {
+        out!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    let verb = if report.applied {
+        "removed"
+    } else {
+        "would remove"
+    };
+    out!(
+        "Artifact-use reconciliation ({}):",
+        if report.applied { "applied" } else { "plan" }
+    );
+    out!("  keys examined: {}", report.examined);
+    out!("  keys skipped, lock held: {}", report.kept_live);
+    out!("  markers {verb}: {}", report.markers_removed);
+    out!(
+        "  markers kept, producer present: {}",
+        report.kept_producer_alive
+    );
+    out!("  markers or keys kept, unproven: {}", report.kept_unproven);
+    if report.kept_volume_absent > 0 {
+        out!(
+            "  keys kept, checkout path missing and its volume not proven present: {}",
+            report.kept_volume_absent
+        );
+    }
+    out!(
+        "  layouts {verb} (lock files and marker directory): {}",
+        report.layout_removed
+    );
+    if report.kept_repair_unproven > 0 {
+        out!(
+            "  keys kept, lock file without a marker directory and the checkout not proven idle: {}",
+            report.kept_repair_unproven
+        );
+    }
+    if report.layout_repaired > 0 {
+        out!(
+            "  layouts {} (marker directory recreated): {}",
+            if report.applied {
+                "repaired"
+            } else {
+                "to repair"
+            },
+            report.layout_repaired
+        );
+    }
+    out!("  files {verb}: {}", report.files_removed);
+    if report.failed > 0 {
+        out!("  failed: {}", report.failed);
+    }
+    if report.capped {
+        out!("  stopped at its cap, deadline or pacer; run again to continue");
+    }
+    // Every marker, counted by what was decided about it.
+    for entry in &report.breakdown {
+        out!(
+            "  {:>6} {} marker(s) on a {:?} checkout: {:?} ({})",
+            entry.count,
+            entry.phase,
+            entry.checkout,
+            entry.action,
+            entry.reason
+        );
+    }
+    if !report.applied {
+        out!("  apply with: aethyme broker gc artifact-use reconcile-all --apply");
+    }
+    Ok(())
+}
+
 fn run_gc_artifact_use_reconcile(parsed: Parsed) -> Result<(), UsageError> {
+    if parsed.positional.len() == 2 && parsed.positional[1] == "reconcile-all" {
+        return run_gc_artifact_use_reconcile_all(parsed);
+    }
     if parsed.positional.len() != 4 || parsed.positional[1] != "reconcile" {
         return Err(UsageError::Message(
-            "usage: aethyme broker gc artifact-use reconcile <plan|apply> <exact-session-id> [--confirm <sha256>] [--json]".into(),
+            "usage: aethyme broker gc artifact-use reconcile <plan|apply> <exact-session-id> [--confirm <sha256>] [--json], or aethyme broker gc artifact-use reconcile-all [--apply] [--json]".into(),
         ));
     }
     let action = parsed.positional[2].as_str();

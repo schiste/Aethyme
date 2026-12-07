@@ -296,6 +296,10 @@ description: Use after repo-onboarding or Explore when moving from orientation i
   installation timestamp.
   Command and phase measurements describe recorded workloads, not a controlled
   before/after benchmark; use isolated Playground samples for that comparison.
+- For per-phase telemetry assertions, read the names from both
+  `phase_timings_ms` and `phase_counts`. When a phase has a timing and no
+  explicit count, infer one occurrence. When neither map has the phase,
+  infer zero. A count-only phase can be a counter or a sub-millisecond span.
 - For startup profiling, use Git Trace2 event logs to count actual Git
   subprocess starts and group repeated argv. Also sample the parent process:
   repeated child calls can coexist with costly parent-side parsing or database

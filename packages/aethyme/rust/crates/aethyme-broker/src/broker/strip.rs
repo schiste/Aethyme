@@ -250,12 +250,6 @@ pub(crate) struct CheckoutStripDay {
     pub cleaned_leftovers_retired: usize,
     pub checkouts_stripped: usize,
     pub directories_stripped: usize,
-    /// Of the retired checkouts, those that went through a recovery archive
-    /// that day, and the archives' bytes.
-    #[serde(default)]
-    pub checkouts_archived: usize,
-    #[serde(default)]
-    pub archive_bytes: u64,
     /// Idle open sessions stripped that day.
     #[serde(default)]
     pub idle_checkouts_stripped: usize,
@@ -2412,16 +2406,10 @@ impl Broker {
         day.cleaned_leftovers_retired = day
             .cleaned_leftovers_retired
             .saturating_add(report.retired_cleaned_leftovers);
-        day.checkouts_retired = day.checkouts_retired.saturating_add(
-            report.retired_clean + report.retired_archived + report.retired_operation_archived,
-        );
+        day.checkouts_retired = day.checkouts_retired.saturating_add(report.retired_clean);
         day.checkouts_stripped = day
             .checkouts_stripped
             .saturating_add(strip.checkouts_stripped);
-        day.checkouts_archived = day
-            .checkouts_archived
-            .saturating_add(report.retired_archived + report.retired_operation_archived);
-        day.archive_bytes = day.archive_bytes.saturating_add(report.archive_bytes);
         day.directories_stripped = day
             .directories_stripped
             .saturating_add(strip.directories_stripped)

@@ -20,6 +20,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+#[path = "artifact_use_inventory.rs"]
+pub(crate) mod inventory;
+
 const LEGACY_MARKER_SCHEMA_VERSION: u32 = 1;
 const STABLE_MARKER_SCHEMA_VERSION: u32 = 2;
 /// Names the inventory rule that lists a schema-1 marker whose only
@@ -44,7 +47,18 @@ const MAX_MARKERS_PER_CHECKOUT: usize = 256;
 const MAX_MARKER_BYTES: u64 = 16 * 1024;
 const ARTIFACT_LAYOUT_LOCK_WAIT: Duration = Duration::from_secs(1);
 const ARTIFACT_LAYOUT_LOCK_POLL: Duration = Duration::from_millis(10);
+/// How many times admission re-initializes a layout that a reconciler removed
+/// while it was opening it, before it asks the caller to retry.
+const LAYOUT_REINITIALIZE_ATTEMPTS: u32 = 4;
 static NEXT_MARKER_NONCE: AtomicU64 = AtomicU64::new(1);
+
+// Test seam: makes the process start identity capture fail, as it does when
+// the start token cannot be read.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_IDENTITY_CAPTURE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
 
 /// Immutable owned-process identity captured at the dispatch boundary. The
 /// start token is opaque and comparable only on the host that created the
@@ -331,11 +345,40 @@ impl ArtifactUseLocations {
     /// missing marker directory is retained as unknown evidence.
     fn initialize_layout(&self, wait: Duration) -> io::Result<bool> {
         let deadline = Instant::now() + wait;
+        let mut removed_retries = 0_u32;
         let layout_lock = loop {
             let file = super::open_lock_file_nofollow(&self.layout_lock_path)?;
-            super::verify_named_lock_file(&self.layout_lock_path, &file)?;
+            if let Err(error) = super::verify_named_lock_file(&self.layout_lock_path, &file) {
+                if layout_removed_underfoot(
+                    &error,
+                    &self.layout_lock_path,
+                    &file,
+                    &mut removed_retries,
+                ) {
+                    continue;
+                }
+                return Err(error);
+            }
             match super::ExclusiveFileLock::try_acquire(file)? {
-                Some(lock) => break lock,
+                Some(lock) => {
+                    // A reconciler unlinks the init lock last, while it holds
+                    // it. A waiter that wakes on that removed inode retries
+                    // against the path rather than being refused.
+                    match super::verify_named_lock_file(&self.layout_lock_path, &lock.file) {
+                        Ok(()) => break lock,
+                        Err(error)
+                            if layout_removed_underfoot(
+                                &error,
+                                &self.layout_lock_path,
+                                &lock.file,
+                                &mut removed_retries,
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
                 None if Instant::now() >= deadline => return Ok(false),
                 None => thread::sleep(
                     ARTIFACT_LAYOUT_LOCK_POLL
@@ -343,8 +386,6 @@ impl ArtifactUseLocations {
                 ),
             }
         };
-        super::verify_named_lock_file(&self.layout_lock_path, &layout_lock.file)?;
-
         self.require_unchanged()?;
         let lock_preexisted = path_exists(&self.lock_path)?;
         self.ensure_marker_dir_for_producer(lock_preexisted)?;
@@ -354,6 +395,74 @@ impl ArtifactUseLocations {
         self.require_unchanged()?;
         drop(layout_lock);
         Ok(true)
+    }
+
+    /// Initialize the layout, then take the checkout lock shared without
+    /// waiting. The lock file is opened without creating it: a layout removal
+    /// between initialization and this open makes the open fail `NotFound`,
+    /// and the layout is initialized again, so a producer never creates a lock
+    /// with no marker directory beside it. A lock removed after it was opened
+    /// fails the named-file check the same way and is retried.
+    fn acquire_shared_checkout_lock(
+        &self,
+        layout_wait: Duration,
+    ) -> io::Result<super::SharedFileLock> {
+        for _ in 0..LAYOUT_REINITIALIZE_ATTEMPTS {
+            if !self.initialize_layout(layout_wait)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "artifact-use layout is being initialized; retry producer admission",
+                ));
+            }
+            run_after_layout_initialized_hook();
+            let file = match super::open_existing_lock_file_nofollow(&self.lock_path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let lock = super::SharedFileLock::try_acquire(file)?.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "checkout artifact use is reserved; retry producer admission",
+                )
+            })?;
+            match super::verify_named_lock_file(&self.lock_path, &lock.file) {
+                Ok(()) => return Ok(lock),
+                Err(error) if lock_path_replaced(&self.lock_path, &lock.file, &error) => {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "artifact-use layout was removed while admission opened it; retry producer admission",
+        ))
+    }
+
+    /// Initialize the layout, then try the checkout lock exclusively without
+    /// waiting. `None` means the layout is busy, the lock is held, or the
+    /// layout was removed while this opened it: the caller reports contention
+    /// and tries again later. Opens the lock without creating it, for the
+    /// reason given on [`Self::acquire_shared_checkout_lock`].
+    fn try_exclusive_checkout_lock(&self) -> io::Result<Option<super::ExclusiveFileLock>> {
+        if !self.initialize_layout(Duration::ZERO)? {
+            return Ok(None);
+        }
+        run_after_layout_initialized_hook();
+        let file = match super::open_existing_lock_file_nofollow(&self.lock_path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let Some(lock) = super::ExclusiveFileLock::try_acquire(file)? else {
+            return Ok(None);
+        };
+        match super::verify_named_lock_file(&self.lock_path, &lock.file) {
+            Ok(()) => Ok(Some(lock)),
+            Err(error) if lock_path_replaced(&self.lock_path, &lock.file, &error) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// Persist the complete runtime-directory path and its entries before a
@@ -432,6 +541,78 @@ impl ArtifactUseLocations {
             }
             _ => (LEGACY_MARKER_SCHEMA_VERSION, None, None),
         }
+    }
+}
+
+// Test seam: runs once at the point a producer or reclaimer has finished
+// initializing the layout and not yet opened the checkout lock, so a test can
+// remove the layout in exactly that window.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_LAYOUT_INITIALIZED: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_after_layout_initialized_hook() {
+    AFTER_LAYOUT_INITIALIZED.with(|hook| {
+        if let Some(run) = hook.borrow_mut().as_mut() {
+            run();
+        }
+    });
+}
+
+#[cfg(not(test))]
+fn run_after_layout_initialized_hook() {}
+
+/// Whether a verification failure means the layout file was removed (or
+/// replaced) after it was opened, which a reconciler does under both locks.
+/// Bounded so a symlink or hard link planted at the path still ends in the
+/// original refusal.
+fn layout_removed_underfoot(
+    error: &io::Error,
+    path: &Path,
+    opened: &File,
+    retries: &mut u32,
+) -> bool {
+    if *retries >= LAYOUT_REINITIALIZE_ATTEMPTS * 2 || !lock_path_replaced(path, opened, error) {
+        return false;
+    }
+    *retries += 1;
+    true
+}
+
+/// Whether `error`, from `verify_named_lock_file(path, opened)`, means the
+/// lock file was replaced after it was opened, which is what a reconciler
+/// does under both locks: the path is now missing, or names another inode
+/// that is an ordinary single-link file. `InvalidInput` also reports a
+/// hard-linked or non-regular lock, which is a persistent fault and not a
+/// race: that stays a refusal.
+fn lock_path_replaced(path: &Path, opened: &File, error: &io::Error) -> bool {
+    match error.kind() {
+        io::ErrorKind::NotFound => true,
+        io::ErrorKind::InvalidInput => {
+            let named = match fs::symlink_metadata(path) {
+                Ok(named) => named,
+                Err(error) => return error.kind() == io::ErrorKind::NotFound,
+            };
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let Ok(opened) = opened.metadata() else {
+                    return false;
+                };
+                named.file_type().is_file()
+                    && named.nlink() == 1
+                    && (named.dev(), named.ino()) != (opened.dev(), opened.ino())
+            }
+            #[cfg(not(unix))]
+            {
+                drop((named, opened));
+                false
+            }
+        }
+        _ => false,
     }
 }
 
@@ -657,8 +838,76 @@ impl ArtifactUseProducer {
                 ));
             }
         };
+        #[cfg(test)]
+        if FAIL_IDENTITY_CAPTURE.with(std::cell::Cell::get) {
+            return Err(io::Error::other(
+                "injected process start identity capture failure",
+            ));
+        }
         self.marker.process = Some(ProcessStartIdentity::capture(pid, process_group)?);
         self.persist_marker()
+    }
+
+    /// Whether this producer holds a process identity for its marker: the
+    /// identity capture after dispatch succeeded.
+    pub(crate) fn has_process_identity(&self) -> bool {
+        self.marker.process.is_some()
+    }
+
+    /// Clear the marker of a child whose dispatch happened but whose process
+    /// identity could not be captured, after the caller killed and reaped it.
+    ///
+    /// Without an identity the marker file stays `pre_dispatch`, which no
+    /// reconciler may remove on the lock alone, so a failed capture used to
+    /// leak it. Here the caller proves the child is gone itself: it owns the
+    /// child, so a reaped child cannot be recycled into another process, and
+    /// its process group (the group the gate created for it, whose id is the
+    /// child's PID) must be confirmed absent. Refuses unless both hold;
+    /// anything else keeps the marker.
+    pub(crate) fn finish_reaped_without_identity(
+        &mut self,
+        child: &mut std::process::Child,
+    ) -> io::Result<()> {
+        if self.marker_removed || self.marker.process.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "artifact-use marker is settled or already has a process identity",
+            ));
+        }
+        if child.try_wait()?.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "artifact-use command child is not reaped",
+            ));
+        }
+        #[cfg(unix)]
+        {
+            let group = i32::try_from(child.id()).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "supervised child PID cannot be represented as a process group",
+                )
+            })?;
+            if group <= 1 || !crate::gates::gate_process_group_absent(group) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "artifact-use process group is present or could not be confirmed absent",
+                ));
+            }
+            self.remove_marker()?;
+            crate::phase_telemetry::add(
+                "artifact_use_marker_cleared_after_capture_failure",
+                Duration::ZERO,
+            );
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "artifact-use process settlement is unavailable on this platform",
+            ))
+        }
     }
 
     /// Clear a marker only when dispatch is known not to have occurred.
@@ -830,21 +1079,8 @@ fn begin_artifact_use_with_layout_wait(
         return Ok(ArtifactUseAdmission::ProtocolUnavailable);
     }
     let locations = ArtifactUseLocations::resolve(primary_root, checkout_root)?;
-    if !locations.initialize_layout(layout_wait)? {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "artifact-use layout is being initialized; retry producer admission",
-        ));
-    }
-    let file = super::open_lock_file_nofollow(&locations.lock_path)?;
-    let lock = super::SharedFileLock::try_acquire(file)?.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "checkout artifact use is reserved; retry producer admission",
-        )
-    })?;
+    let lock = locations.acquire_shared_checkout_lock(layout_wait)?;
     locations.require_unchanged()?;
-    super::verify_named_lock_file(&locations.lock_path, &lock.file)?;
 
     let nonce = next_nonce();
     let marker_path = locations.marker_dir.join(format!("{nonce}.json"));
@@ -925,21 +1161,8 @@ pub(crate) fn begin_artifact_use_scope(
         return Ok(ArtifactUseScopeAdmission::ProtocolUnavailable);
     }
     let locations = ArtifactUseLocations::resolve(primary_root, checkout_root)?;
-    if !locations.initialize_layout(ARTIFACT_LAYOUT_LOCK_WAIT)? {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "artifact-use layout is being initialized; retry producer admission",
-        ));
-    }
-    let file = super::open_lock_file_nofollow(&locations.lock_path)?;
-    let lock = super::SharedFileLock::try_acquire(file)?.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "checkout artifact use is reserved; retry producer admission",
-        )
-    })?;
+    let lock = locations.acquire_shared_checkout_lock(ARTIFACT_LAYOUT_LOCK_WAIT)?;
     locations.require_unchanged()?;
-    super::verify_named_lock_file(&locations.lock_path, &lock.file)?;
     Ok(ArtifactUseScopeAdmission::Admitted(ArtifactUseScope {
         _lock: lock,
     }))
@@ -956,40 +1179,79 @@ pub(crate) fn try_artifact_use_reclaimer_past_exited_producers(
     primary_root: &Path,
     checkout_root: &Path,
 ) -> io::Result<(ArtifactUseReclaimTry, usize)> {
+    let (attempt, passed, _) = reclaim_past_exited_producers(primary_root, checkout_root, None)?;
+    Ok((attempt, passed))
+}
+
+/// Like [`try_artifact_use_reclaimer_past_exited_producers`], and also past a
+/// `pre_dispatch` marker with no process identity whose file has not changed
+/// for `quiet_for`.
+///
+/// What proves it safe is the exclusive lock (no live producer holds the
+/// shared one) together with the caller's own process-use and open-file check
+/// under its claim; the marker itself proves nothing. A `pre_dispatch` marker
+/// can outlive a child that ran: (a) the broker is SIGKILLed between the
+/// spawn and persisting `running`, leaving an orphan child (the process-use
+/// check covers it; the quiet window only makes a live orphan unlikely), and
+/// (b) `ProcessStartIdentity::capture` fails, so the file stays `pre_dispatch`
+/// after a real dispatch. The gate now kills and reaps such a child itself and
+/// clears the marker (`finish_reaped_without_identity`); (b) remains the
+/// source of markers leaked before that, and of any a supervisor death leaves. The mtime is a
+/// heuristic: a forward clock jump, or a restore that keeps mtimes, can pass a
+/// marker early, and only the process-use check backs that up. A younger
+/// marker still blocks. Markers are never removed here. Returns the attempt,
+/// the markers passed as exited producers and the `pre_dispatch` markers
+/// passed.
+pub(crate) fn try_artifact_use_reclaimer_past_leaked_producers(
+    primary_root: &Path,
+    checkout_root: &Path,
+    quiet_for: Duration,
+) -> io::Result<(ArtifactUseReclaimTry, usize, usize)> {
+    reclaim_past_exited_producers(primary_root, checkout_root, Some(quiet_for))
+}
+
+fn reclaim_past_exited_producers(
+    primary_root: &Path,
+    checkout_root: &Path,
+    quiet_pre_dispatch_for: Option<Duration>,
+) -> io::Result<(ArtifactUseReclaimTry, usize, usize)> {
     if !cfg!(unix) {
         return Ok((
             ArtifactUseReclaimTry::Blocked(ArtifactUseReclaimBlock::ProtocolUnavailable),
             0,
-        ));
-    }
-    let locations = ArtifactUseLocations::resolve(primary_root, checkout_root)?;
-    if !locations.initialize_layout(Duration::ZERO)? {
-        return Ok((
-            ArtifactUseReclaimTry::Blocked(ArtifactUseReclaimBlock::Contended),
             0,
         ));
     }
-    let file = super::open_lock_file_nofollow(&locations.lock_path)?;
-    let Some(lock) = super::ExclusiveFileLock::try_acquire(file)? else {
+    let locations = ArtifactUseLocations::resolve(primary_root, checkout_root)?;
+    let Some(lock) = locations.try_exclusive_checkout_lock()? else {
         return Ok((
             ArtifactUseReclaimTry::Blocked(ArtifactUseReclaimBlock::Contended),
+            0,
             0,
         ));
     };
     locations.require_unchanged()?;
-    super::verify_named_lock_file(&locations.lock_path, &lock.file)?;
     let (markers, legacy_device_renumbered) = read_marker_inventory(&locations)?;
     locations.require_unchanged()?;
-    let total = markers.len();
-    let live: Vec<ArtifactUseMarker> = markers
-        .into_iter()
-        .filter(|marker| !producer_proved_exited(marker))
-        .collect();
-    let passed = total - live.len();
+    let mut passed_exited = 0_usize;
+    let mut passed_pre_dispatch = 0_usize;
+    let mut live: Vec<ArtifactUseMarker> = Vec::new();
+    for marker in markers {
+        if producer_proved_exited(&marker) {
+            passed_exited += 1;
+        } else if quiet_pre_dispatch_for
+            .is_some_and(|quiet| leaked_pre_dispatch_marker(&locations, &marker, quiet))
+        {
+            passed_pre_dispatch += 1;
+        } else {
+            live.push(marker);
+        }
+    }
     if live.is_empty() {
         Ok((
             ArtifactUseReclaimTry::Acquired(ArtifactUseReclaimer { _lock: lock }),
-            passed,
+            passed_exited,
+            passed_pre_dispatch,
         ))
     } else {
         Ok((
@@ -997,9 +1259,56 @@ pub(crate) fn try_artifact_use_reclaimer_past_exited_producers(
                 markers: live,
                 legacy_device_renumbered,
             }),
-            passed,
+            passed_exited,
+            passed_pre_dispatch,
         ))
     }
+}
+
+/// Whether `marker` is a `pre_dispatch` marker with no process identity whose
+/// file has not been modified for `quiet`. An unreadable or future mtime is
+/// not old: the marker blocks.
+fn leaked_pre_dispatch_marker(
+    locations: &ArtifactUseLocations,
+    marker: &ArtifactUseMarker,
+    quiet: Duration,
+) -> bool {
+    if marker.phase != ArtifactUsePhase::PreDispatch || marker.process.is_some() {
+        return false;
+    }
+    let path = locations.marker_dir.join(format!("{}.json", marker.nonce));
+    fs::symlink_metadata(&path)
+        .ok()
+        .filter(|metadata| metadata.file_type().is_file())
+        .and_then(|metadata| metadata.modified().ok())
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age >= quiet)
+}
+
+/// Write a `pre_dispatch` marker for `checkout` with no process identity,
+/// its file last modified `age` ago (tests only: a leaked or a young marker).
+#[cfg(test)]
+pub(crate) fn write_pre_dispatch_marker_for_test(
+    primary_root: &Path,
+    checkout_root: &Path,
+    nonce: &str,
+    age: Duration,
+) -> io::Result<PathBuf> {
+    let path = write_running_marker_for_test(primary_root, checkout_root, nonce, None)?;
+    let mut marker: ArtifactUseMarker =
+        serde_json::from_slice(&fs::read(&path)?).map_err(io::Error::other)?;
+    marker.phase = ArtifactUsePhase::PreDispatch;
+    fs::write(
+        &path,
+        serde_json::to_vec(&marker).map_err(io::Error::other)?,
+    )?;
+    let file = fs::OpenOptions::new().write(true).open(&path)?;
+    file.set_modified(
+        std::time::SystemTime::now()
+            .checked_sub(age)
+            .unwrap_or(std::time::UNIX_EPOCH),
+    )?;
+    Ok(path)
 }
 
 /// Write a `running` marker for `checkout` with `process` as its producer
@@ -2097,19 +2406,12 @@ pub(crate) fn try_artifact_use_reclaimer(
         ));
     }
     let locations = ArtifactUseLocations::resolve(primary_root, checkout_root)?;
-    if !locations.initialize_layout(Duration::ZERO)? {
-        return Ok(ArtifactUseReclaimTry::Blocked(
-            ArtifactUseReclaimBlock::Contended,
-        ));
-    }
-    let file = super::open_lock_file_nofollow(&locations.lock_path)?;
-    let Some(lock) = super::ExclusiveFileLock::try_acquire(file)? else {
+    let Some(lock) = locations.try_exclusive_checkout_lock()? else {
         return Ok(ArtifactUseReclaimTry::Blocked(
             ArtifactUseReclaimBlock::Contended,
         ));
     };
     locations.require_unchanged()?;
-    super::verify_named_lock_file(&locations.lock_path, &lock.file)?;
     let (markers, legacy_device_renumbered) = read_marker_inventory(&locations)?;
     locations.require_unchanged()?;
     for _ in 0..legacy_device_renumbered {
@@ -2491,6 +2793,34 @@ fn process_start_token(pid: i32) -> io::Result<(Option<u64>, &'static str)> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_missing_or_single_link_replacement_reads_as_a_replaced_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.lock");
+        fs::write(&path, b"").unwrap();
+        let opened = File::open(&path).unwrap();
+        let verify = |opened: &File| super::super::verify_named_lock_file(&path, opened);
+        // A hard-linked lock is a persistent fault, not a race.
+        let link = dir.path().join("alias");
+        fs::hard_link(&path, &link).unwrap();
+        let error = verify(&opened).unwrap_err();
+        assert!(!lock_path_replaced(&path, &opened, &error), "{error}");
+        fs::remove_file(&link).unwrap();
+        // Another single-link inode at the path: replaced.
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, b"").unwrap();
+        let error = verify(&opened).unwrap_err();
+        assert!(lock_path_replaced(&path, &opened, &error), "{error}");
+        // Missing: replaced.
+        fs::remove_file(&path).unwrap();
+        let error = verify(&opened).unwrap_err();
+        assert!(lock_path_replaced(&path, &opened, &error), "{error}");
+        // A directory (not a regular file) is a persistent fault too.
+        fs::create_dir(&path).unwrap();
+        let error = verify(&opened).unwrap_err();
+        assert!(!lock_path_replaced(&path, &opened, &error), "{error}");
+    }
     use std::process::{Command, Stdio};
 
     fn checkout(primary: &Path, name: &str) -> PathBuf {
@@ -2926,6 +3256,112 @@ mod tests {
             try_artifact_use_reclaimer(primary.path(), &checkout).unwrap(),
             ArtifactUseReclaimTry::Blocked(ArtifactUseReclaimBlock::UnknownProducer { .. })
         ));
+    }
+
+    /// A gate-like child: its own process group, so the group id is its PID.
+    #[cfg(unix)]
+    fn spawn_group_leader(script: &str) -> std::process::Child {
+        use std::os::unix::process::CommandExt;
+        std::process::Command::new("sh")
+            .args(["-c", script])
+            .process_group(0)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    fn wait_for_group_absent(group: i32) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !crate::gates::gate_process_group_absent(group) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reaped_child_without_identity_clears_its_marker() {
+        let primary = tempfile::tempdir().unwrap();
+        let checkout = checkout(primary.path(), "checkout");
+        let mut producer = begin(primary.path(), &checkout, 31, "gate:31:capture-failure");
+        let mut child = spawn_group_leader("sleep 60");
+        let group = child.id() as i32;
+        FAIL_IDENTITY_CAPTURE.with(|flag| flag.set(true));
+        let started = producer.mark_process_started(&child, group);
+        FAIL_IDENTITY_CAPTURE.with(|flag| flag.set(false));
+        assert!(started.is_err());
+        assert!(!producer.has_process_identity());
+        assert_eq!(
+            read_marker_file(&producer.marker_path).unwrap().phase,
+            ArtifactUsePhase::PreDispatch,
+            "the file stays pre_dispatch after the failed capture"
+        );
+        // The gate's own settlement: kill, reap, group absent.
+        // SAFETY: killpg takes plain integers; the group is this test\'s own child.
+        unsafe {
+            libc::killpg(group, libc::SIGKILL);
+        }
+        child.wait().unwrap();
+        wait_for_group_absent(group);
+
+        producer.finish_reaped_without_identity(&mut child).unwrap();
+        assert!(!producer.marker_path.exists());
+        assert!(
+            producer.finish_reaped_without_identity(&mut child).is_err(),
+            "a settled marker is not settled twice"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreaped_child_or_a_present_group_keeps_the_marker() {
+        let primary = tempfile::tempdir().unwrap();
+        let checkout = checkout(primary.path(), "checkout");
+        let mut producer = begin(primary.path(), &checkout, 32, "gate:32:capture-failure");
+
+        // Not reaped yet.
+        let mut live = spawn_group_leader("sleep 60");
+        let error = producer
+            .finish_reaped_without_identity(&mut live)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(producer.marker_path.is_file());
+        // SAFETY: killpg takes plain integers; the group is this test\'s own child.
+        unsafe {
+            libc::killpg(live.id() as i32, libc::SIGKILL);
+        }
+        live.wait().unwrap();
+
+        // The leader is reaped but a descendant keeps the group present.
+        let mut leader = spawn_group_leader("sleep 60 & exit 0");
+        let group = leader.id() as i32;
+        leader.wait().unwrap();
+        let error = producer
+            .finish_reaped_without_identity(&mut leader)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(producer.marker_path.is_file());
+        // SAFETY: killpg takes plain integers; the group is this test\'s own child.
+        unsafe {
+            libc::killpg(group, libc::SIGKILL);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_producer_with_an_identity_is_not_cleared_without_one() {
+        let primary = tempfile::tempdir().unwrap();
+        let checkout = checkout(primary.path(), "checkout");
+        let mut producer = begin(primary.path(), &checkout, 33, "gate:33:identified");
+        let mut child = spawn_group_leader("exit 0");
+        let group = child.id() as i32;
+        producer.mark_process_started(&child, group).unwrap();
+        child.wait().unwrap();
+        wait_for_group_absent(group);
+        assert!(producer.has_process_identity());
+        assert!(producer.finish_reaped_without_identity(&mut child).is_err());
+        assert!(producer.marker_path.is_file());
+        producer.finish_verified_quiescence(&mut child).unwrap();
     }
 
     #[test]

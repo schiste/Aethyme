@@ -205,11 +205,8 @@ fn every_keep_code_is_in_the_class_the_table_gives_it() {
                 "trash_refused",
                 "environments_unavailable",
                 "deadline",
-                "out_of_time",
-                "cut_short",
                 "volume_turn_error",
                 "volume_turn_unavailable",
-                "deferred_to_lane",
                 "sandboxed_context",
                 "snapshot_environment_denied",
             ],
@@ -229,6 +226,9 @@ fn every_keep_code_is_in_the_class_the_table_gives_it() {
                 "changed_after_archive",
                 "operation_archive_failed",
                 "orphan_cleanup_refused",
+                "out_of_time",
+                "cut_short",
+                "deferred_to_lane",
                 "changed_ignored",
                 "changed_uncommitted",
                 "changed_unclean_other",
@@ -459,6 +459,54 @@ fn report_only_mode_keeps_a_dirty_checkout_and_counts_it() {
     let enforced = run(&mut broker);
     assert_eq!(enforced.retired_clean, 1, "{enforced:#?}");
     assert!(gone(&worktree));
+}
+
+/// Retirement moves the checkout away and removes its artifact-use layout in
+/// the same step, once nothing is left in the marker directory.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn retirement_removes_the_artifact_use_layout_of_the_checkout_it_moved() {
+    let (_owner, _storage, mut broker) = fixture();
+    let (session, worktree) = closed(&mut broker, "layout with retirement", |_| {});
+    let runtime = broker
+        .main_root()
+        .join(".aethyme")
+        .join("run")
+        .join("artifact-use");
+    // A producer that finished leaves its layout behind, with a settled marker
+    // directory.
+    drop(
+        crate::file_lock::artifact_use::begin_artifact_use(
+            broker.main_root(),
+            &worktree,
+            session.id,
+            "test:finished-retirement-gate",
+        )
+        .unwrap(),
+    );
+    for entry in std::fs::read_dir(
+        std::fs::read_dir(&runtime)
+            .unwrap()
+            .find_map(|entry| {
+                let path = entry.unwrap().path();
+                path.to_string_lossy().ends_with(".markers").then_some(path)
+            })
+            .unwrap(),
+    )
+    .unwrap()
+    {
+        std::fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    assert!(std::fs::read_dir(&runtime).unwrap().count() > 0);
+
+    let report = run(&mut broker);
+    assert_eq!(report.retired_clean, 1, "{report:#?}");
+    assert!(gone(&worktree));
+    let left: Vec<_> = std::fs::read_dir(&runtime)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(left.is_empty(), "layout left behind: {left:?}");
 }
 
 /// The run's open-file observation can be minutes old: the move looks again.
@@ -1227,4 +1275,100 @@ fn a_snapshot_the_environment_refuses_still_blocks_removal() {
         "{report:#?}"
     );
     assert!(gone(&worktree));
+}
+
+/// The checkout's Git registration removed, as an interrupted removal
+/// leaves it: an orphan.
+fn orphan(worktree: &Path) {
+    let pointer = std::fs::read_to_string(worktree.join(".git")).unwrap();
+    let admin = PathBuf::from(pointer.trim().strip_prefix("gitdir:").unwrap().trim());
+    std::fs::remove_dir_all(&admin).unwrap();
+}
+
+/// An orphan (no Git registration) is snapshotted with the repository's Git
+/// directory standing in, removed through the trash and brought back by
+/// `start --reuse`, with the same rules as any other closed checkout.
+#[test]
+fn an_orphan_is_snapshotted_removed_and_restored_under_enforcement() {
+    let (_owner, _storage, mut broker) = fixture();
+    // Enforcement is switched on after the close: an inline retirement at
+    // close would otherwise take the checkout before it is an orphan.
+    let (session, worktree) = closed(&mut broker, "orphan", |worktree| {
+        std::fs::write(worktree.join("notes.txt"), "unsaved\n").unwrap();
+    });
+    enforce(&broker, true);
+    orphan(&worktree);
+    assert!(
+        broker
+            .is_orphaned_worktree_of_this_repository_checked(&worktree)
+            .unwrap()
+    );
+    let recorder = crate::phase_telemetry::Recorder::default();
+
+    let report = {
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+        run(&mut broker)
+    };
+
+    assert_eq!(report.retired_clean, 1, "{report:#?}");
+    assert_eq!(kept(&report, "orphan_cleanup_refused"), 0, "{report:#?}");
+    assert!(gone(&worktree));
+    assert!(is_cleaned(&broker, session.id));
+    let counts = recorder.totals().1;
+    assert_eq!(
+        counts.get("checkout_retirement_orphan_trashed").copied(),
+        Some(1),
+        "{counts:?}"
+    );
+    snapshot_head(broker.main_root(), session.id);
+
+    assert!(broker.recreate_retired_checkout(&worktree).unwrap());
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("notes.txt")).unwrap(),
+        "unsaved\n"
+    );
+}
+
+/// An orphan waits out the same deadline as a registered checkout (a
+/// transient keep holds for three days, then is overridden), and a live
+/// artifact producer stops it whatever its age.
+#[test]
+fn an_orphan_has_the_same_deadline_and_hard_stops() {
+    let (_owner, _storage, mut broker) = fixture();
+    let (session, worktree) = closed(&mut broker, "orphan deadline", |worktree| {
+        std::fs::write(worktree.join("work.txt"), "unsaved\n").unwrap();
+    });
+    enforce(&broker, true);
+    orphan(&worktree);
+    hold_lease(&mut broker, session.id);
+    closed_days_ago(&broker, session.id, 2);
+
+    let inside = run(&mut broker);
+    assert_eq!(kept(&inside, "lease_held"), 1, "{inside:#?}");
+    assert!(worktree.exists());
+
+    // Past the deadline, a live producer is still a hard stop.
+    closed_days_ago(&broker, session.id, 30);
+    broker.forget_keep(session.id);
+    {
+        let crate::file_lock::artifact_use::ArtifactUseScopeAdmission::Admitted(_producing) =
+            crate::file_lock::artifact_use::begin_artifact_use_scope(broker.main_root(), &worktree)
+                .unwrap()
+        else {
+            panic!("artifact-use scope admitted");
+        };
+        let stopped = run(&mut broker);
+        assert_eq!(kept(&stopped, "artifact_use_contended"), 1, "{stopped:#?}");
+        assert!(worktree.join("work.txt").exists());
+    }
+
+    broker.forget_keep(session.id);
+    let past = run(&mut broker);
+    assert_eq!(past.retired_forced, 1, "{past:#?}");
+    assert!(gone(&worktree));
+    assert!(broker.recreate_retired_checkout(&worktree).unwrap());
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("work.txt")).unwrap(),
+        "unsaved\n"
+    );
 }

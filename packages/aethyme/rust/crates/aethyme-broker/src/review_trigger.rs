@@ -683,7 +683,7 @@ impl ReviewTriggerPolicy {
         Ok(())
     }
 
-    fn schedule_for(&self, review_type: &str) -> &ReviewSchedule {
+    pub(crate) fn schedule_for(&self, review_type: &str) -> &ReviewSchedule {
         self.schedule
             .get(review_type)
             .unwrap_or(&self.default_schedule)

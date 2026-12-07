@@ -234,7 +234,7 @@ Usage:
       Resolve retained ambiguity explicitly. Assignment requires --session;
       unsupported or repository-mismatched events can only be ignored. The
       reason is stored as a SHA-256 digest, never as text.
-  aethyme broker start --task <text> [--short-name <name>] [--base <ref>|--stack-on <session-id>] [--pull-request <number>] [--path <repo-path>]... [--agent <name-and-email>] [--repo-name <name>] [--tab-name <name>] [--ai-provider <provider>] [--json]
+  aethyme broker start --task <text> [--short-name <name>] [--new] [--base <ref>|--stack-on <session-id>] [--pull-request <number>] [--path <repo-path>]... [--agent <name-and-email>] [--repo-name <name>] [--tab-name <name>] [--ai-provider <provider>] [--json]
       Create a broker-managed worktree + branch and register a session,
       atomically claiming every reviewed --path, but do not spawn a process.
       Prefer this over adopting the main
@@ -244,6 +244,10 @@ Usage:
       branch starts at that session's tip, its draft PR targets that branch,
       `sync` follows it, and when the parent PR merges the broker retargets
       this PR onto the default branch (or the nearest unmerged ancestor).
+      When exactly one stale or parked session of this tab, whose holder is
+      gone, has the same task, `start` continues it (restoring a parked
+      checkout, listing its uncommitted paths) and says so; --new always
+      creates a new session. Other matches only print a suggestion.
   aethyme broker start-agent --task <text> --cmd <command> [--short-name <name>] [--pull-request <number>] [--agent <identity>] [--repo-name <name>] [--tab-name <name>] [--ai-provider <provider>] [--json]
       Create a worktree + branch and spawn <command> in it (sh -c),
       logging to .aethyme/logs/.
@@ -972,6 +976,24 @@ Usage:
       Uncertain processes and unmatched historical identities remain blocked;
       stopped applies report removed, retained and unknown markers; this never
       removes the checkout or its broker records.
+  aethyme broker gc artifact-use reconcile-all [--apply] [--json]
+      Reconcile the whole artifact-use directory of this repository with
+      reality: markers and lock files left by retired or removed checkouts and
+      killed producers. A plan by default; --apply removes. A key whose lock is
+      held is skipped. A checkout is gone only when its path is missing and its
+      volume is proven present; a missing or unmounted volume keeps
+      everything. A marker is removed only when its checkout is gone or
+      replaced and its producer is proven gone (an unknown or unprovable
+      producer keeps it), or its checkout is live and its producer is proven
+      exited, or it is a pre-dispatch marker older than the park idle window
+      whose checkout no process uses and whose session is idle. A key's lock
+      files are removed when nothing is left in its marker directory and its
+      checkout is gone with no open session recording it, or when no marker
+      and no session names the key and it has not changed for the park idle
+      window; the second case can remove the empty layout of a checkout that
+      still exists, which its next use initializes again. The GC worker runs
+      the same pass hourly, at most 2,000 file removals per run, resuming
+      where the last run stopped.
   aethyme broker gc sweep [--json]
       Run the unattended build-artifact sweep now with its full budget
       (scaled up when disk is below the gate headroom), ignoring its daily
@@ -1706,6 +1728,8 @@ struct Parsed {
     check: bool,
     dispatch: bool,
     reuse: bool,
+    /// `start --new`: never reuse an idle or parked session of the same work.
+    new_session: bool,
     /// `start --adopt`: register an existing worktree (formerly `adopt`).
     adopt: bool,
     replace_stale: bool,
@@ -1882,6 +1906,7 @@ fn parse(args: &[String]) -> Result<Parsed, UsageError> {
         check: false,
         dispatch: false,
         reuse: false,
+        new_session: false,
         adopt: false,
         replace_stale: false,
         take_over: false,
@@ -1999,6 +2024,7 @@ fn parse(args: &[String]) -> Result<Parsed, UsageError> {
             "--check" => parsed.check = true,
             "--dispatch" => parsed.dispatch = true,
             "--reuse" => parsed.reuse = true,
+            "--new" => parsed.new_session = true,
             "--adopt" => parsed.adopt = true,
             "--all" => parsed.all = true,
             "--all-cleaned" => parsed.all_cleaned = true,

@@ -457,6 +457,7 @@ impl Broker {
             leases_refreshed: false,
             waiters,
             main_checkout,
+            session_churn: crate::session_churn::view(&self.store),
         };
         brief
             .phase_timings_ms
@@ -2113,6 +2114,7 @@ impl Broker {
             landed_session_retirement: None,
             capacity_removal: None,
             main_checkout: crate::main_checkout_sync::load_state(&self.store),
+            session_churn: crate::session_churn::view(&self.store),
         })
     }
 

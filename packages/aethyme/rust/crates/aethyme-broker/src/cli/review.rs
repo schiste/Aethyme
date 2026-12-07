@@ -406,48 +406,59 @@ pub(super) fn read_pull_request_snapshot(
     repository: &str,
     pull_request: i64,
 ) -> Option<crate::ProviderPullRequest> {
+    let (owner, name) = repository.split_once('/')?;
+    let query = "query AethymeReviewSnapshot($owner:String!,$repository:String!,$number:Int!) {
+        repository(owner:$owner,name:$repository) {
+            pullRequest(number:$number) {
+                headRefOid baseRefName baseRef { name target { oid } }
+                isDraft state isCrossRepository
+                reviews(first:1,states:[DISMISSED]) { totalCount }
+            }
+        }
+    }";
     let output = std::process::Command::new("gh")
         .current_dir(root)
         .args([
-            "pr",
-            "view",
-            &pull_request.to_string(),
-            "--repo",
-            repository,
-            "--json",
-            "headRefOid,baseRefOid,baseRefName,isDraft,state,isCrossRepository,reviews",
+            "api",
+            "graphql",
+            "-f",
+            &format!("query={query}"),
+            "-f",
+            &format!("owner={owner}"),
+            "-f",
+            &format!("repository={name}"),
+            "-F",
+            &format!("number={pull_request}"),
         ])
         .output()
         .ok()?;
     if !output.status.success() {
         return None;
     }
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    if response.get("errors").is_some() {
+        return None;
+    }
+    let json = &response["data"]["repository"]["pullRequest"];
+    let head_commit = json["headRefOid"].as_str()?;
+    let base_ref = json["baseRefName"].as_str()?;
+    let base_commit = json["baseRef"]["target"]["oid"]
+        .as_str()
+        .filter(|oid| {
+            json["baseRef"]["name"].as_str() == Some(base_ref)
+                && matches!(oid.len(), 40 | 64)
+                && oid
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
+        .map(String::from);
     // Dismissal is an event, and a snapshot can only show it as a count that
     // grew since the last look.
-    let dismissed_reviews = json["reviews"]
-        .as_array()
-        .map(|reviews| {
-            reviews
-                .iter()
-                .filter(|review| {
-                    review["state"]
-                        .as_str()
-                        .is_some_and(|state| state.eq_ignore_ascii_case("dismissed"))
-                })
-                .count() as i64
-        })
-        .unwrap_or(0);
+    let dismissed_reviews = json["reviews"]["totalCount"].as_i64()?;
     Some(crate::ProviderPullRequest {
-        head_commit: json["headRefOid"].as_str().unwrap_or_default().to_string(),
-        base_ref: json["baseRefName"].as_str().unwrap_or_default().to_string(),
-        // Absent rather than empty when the provider did not report one:
-        // `schedule` distinguishes "unproven" from "unchanged", and an empty
-        // string would compare unequal to itself across ticks anyway.
-        base_commit: json["baseRefOid"]
-            .as_str()
-            .filter(|oid| !oid.is_empty())
-            .map(String::from),
+        head_commit: head_commit.into(),
+        base_ref: base_ref.into(),
+        base_commit,
         is_draft: json["isDraft"].as_bool().unwrap_or(false),
         state: json["state"]
             .as_str()
@@ -506,7 +517,8 @@ pub(super) struct ProviderChange {
     pub(super) files: Vec<crate::ChangedFile>,
     /// Whether `files` is the whole change (`changedFiles` matches).
     pub(super) files_complete: bool,
-    /// The base commit, whose `.gitattributes` decides generated files.
+    /// The provider diff base, whose `.gitattributes` decides generated files.
+    /// Review freshness uses the live target from the independent snapshot.
     pub(super) base_commit: Option<String>,
 }
 
@@ -1161,20 +1173,21 @@ pub(super) fn run_review_run(parsed: Parsed) -> Result<serde_json::Value, UsageE
     facts.change = Some(change.clone());
     let eligible = crate::eligible_types(&trigger, &facts);
     let rule_actions = crate::rule_actions(&trigger, &facts, &eligible);
-    // The provider's answer first: on a sweep there is no local checkout of
-    // this pull request's base to resolve. Falling back to the local ref keeps
-    // an agent routing its own branch working without `gh`, and `None` --
-    // neither available -- makes a `head_and_base` dimension re-review rather
-    // than trust a base it cannot name (#172).
-    let base_commit = snapshot
-        .as_ref()
-        .and_then(|snapshot| snapshot.base_commit.clone())
-        .or_else(|| {
-            git_output(&change_root, &["rev-parse", &base])
-                .ok()
-                .map(|oid| oid.trim().to_string())
-                .filter(|oid| !oid.is_empty())
-        });
+    // A provider-driven run must never present a local tracking ref as the
+    // current target of the PR, nor use a snapshot of a different head.
+    // A local run without a provider observation
+    // can still schedule against the base it actually used to read the change.
+    let base_commit = match &snapshot {
+        Some(snapshot) if snapshot.head_commit == head => snapshot.base_commit.clone(),
+        None if !parsed.from_provider => git_output(&change_root, &["rev-parse", &base])
+            .ok()
+            .map(|oid| oid.trim().to_string())
+            .filter(|oid| !oid.is_empty()),
+        _ => None,
+    };
+    if base_commit.is_none() {
+        crate::phase_telemetry::add("review_run_base_unproven", std::time::Duration::ZERO);
+    }
     let decisions = crate::schedule(
         &trigger,
         &eligible,

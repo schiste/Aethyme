@@ -1304,6 +1304,7 @@ pub(super) fn run_push(parsed: Parsed) -> Result<(), UsageError> {
     }
     if let Some(size) = &report.pr_size
         && size.over_threshold
+        && size.level == crate::PrSizeLevel::Warning
     {
         out!(
             "  Warning: this change is large after review-policy exclusions ({} files, {} changed lines; [review] pr_size is {} \
@@ -1319,7 +1320,7 @@ pub(super) fn run_push(parsed: Parsed) -> Result<(), UsageError> {
         && !size.excluded.is_empty()
     {
         out!(
-            "  Full diff: {} files, {} changed lines; review policy excludes {} file(s) from its size advisory.",
+            "  Full diff: {} files, {} changed lines; review policy excludes {} file(s) from its PR-size count.",
             diff.files,
             diff.changed_lines,
             size.excluded.len()

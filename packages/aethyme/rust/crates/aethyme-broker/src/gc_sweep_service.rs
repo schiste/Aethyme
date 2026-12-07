@@ -3310,16 +3310,15 @@ fn refusing_or_stale_advice(
 }
 
 /// What `broker status` should say when the service runs but its passes
-/// have reclaimed nothing for [`UNRECLAIMED_PASSES_ADVICE_THRESHOLD`] passes
-/// while the last one saw reclaimable work: the cause it recorded and the
-/// command that acts on it. Files only (no launchctl).
-#[allow(dead_code)] // Phase 5 of the checkout lifecycle redesign deletes this.
+/// have reclaimed nothing, read from the plan's files (tests only: the
+/// status path loads the plan itself).
+#[cfg(test)]
 pub(crate) fn reclaim_advice(home: &Path, uuid: &str) -> Option<RepairAdvice> {
     let (plan, _) = load(home, uuid).ok()?;
     reclaim_advice_for_plan(&plan)
 }
 
-/// [`reclaim_advice`] for a plan already loaded.
+/// What `broker status` should say for a plan already loaded.
 fn reclaim_advice_for_plan(plan: &Plan) -> Option<RepairAdvice> {
     let receipt = read_last_pass(plan).ok().flatten()?;
     reclaim_advice_for(&receipt)

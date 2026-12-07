@@ -193,6 +193,16 @@ pub enum BrokerOpError {
         stage: String,
         budget: String,
     },
+    /// A Git trace proves the child was stopped before the pre-push hook
+    /// returned and before any update was sent.
+    #[error(
+        "coordinated git push {operation_id} for {repository} exceeded its {budget} budget in the pre-push hook; no update was sent"
+    )]
+    PrePushHookTimedOut {
+        operation_id: i64,
+        repository: String,
+        budget: String,
+    },
     /// A read-only operation got no answer within its budget. It changed
     /// nothing, so unlike a timed-out write it needs no reconciliation; the
     /// phase split says whether the broker or the provider spent the time
@@ -2011,6 +2021,12 @@ pub struct StatusView {
     /// why it was held. Omitted until an attempt has been recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub main_checkout: Option<crate::MainCheckoutStatus>,
+    /// Session churn (checkout lifecycle phase 6): per-day counts of new
+    /// starts, reuse hits, duplicate-candidate starts and no-work inline
+    /// retirements, with the time starts spent preparing checkouts. Omitted
+    /// until the first event.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_churn: Option<crate::SessionChurnView>,
 }
 
 /// How many refused reviews `broker status` carries.
@@ -2077,6 +2093,9 @@ pub struct StatusBrief {
     /// Same as the full view's `main_checkout`: one meta read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub main_checkout: Option<crate::MainCheckoutStatus>,
+    /// Same as the full view's `session_churn`: one meta read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_churn: Option<crate::SessionChurnView>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -3080,9 +3099,6 @@ fn push_checkout_retirement_advice(
                 progress.strip.idle_backlog, progress.strip.last_idle_checkouts_stripped
             ));
         }
-        if let Some(failure) = &progress.last_inspection_failure {
-            evidence.push(format!("last inspection retried: {failure}"));
-        }
         view.advice.push(StatusAdvice {
             id: "storage.closed-checkouts-backlog",
             severity: StatusAdviceSeverity::Notice,
@@ -3123,7 +3139,7 @@ fn push_checkout_retirement_advice(
         view.advice.push(StatusAdvice {
             id: "cleanup.retire-operation-in-progress",
             severity: StatusAdviceSeverity::Notice,
-            reason: "a merge, rebase, cherry-pick, revert or bisect is in progress in these closed checkouts, or their index holds unmerged entries; that state is neither in Git nor archived, so they are kept",
+            reason: "a merge, rebase, cherry-pick, revert or bisect is in progress in these closed checkouts, or their index holds unmerged entries; they are kept until the retirement deadline, when the snapshot's copy of that state lets them go",
             summary: format!(
                 "{} closed checkout(s) are kept with an operation in progress",
                 in_progress.len()
@@ -3132,21 +3148,6 @@ fn push_checkout_retirement_advice(
             queue_entry_id: None,
             evidence: unprovable_advice_evidence(in_progress),
             commands: Vec::new(),
-        });
-    }
-    if progress.abandoned_operations_archived > 0 {
-        view.advice.push(StatusAdvice {
-            id: "cleanup.retire-abandoned-operations-archived",
-            severity: StatusAdviceSeverity::Info,
-            reason: "closed checkouts whose merge, rebase, cherry-pick, revert or bisect was left in progress past [cleanup] abandoned_operation_after_hours were retired after their operation state, index, index-only objects and changed files were archived and verified; each archive's README.md says how to restore it. These archives expire by age like every recovery archive (by default 30 days, after 7 days named in broker status); keep one with `aethyme storage keep-archive <pool>/<archive>`",
-            summary: format!(
-                "{} closed checkout(s) with an abandoned Git operation archived and retired",
-                progress.abandoned_operations_archived
-            ),
-            session_id: None,
-            queue_entry_id: None,
-            evidence: Vec::new(),
-            commands: vec!["aethyme storage archives".into()],
         });
     }
     if progress.retired_pins > 0 {
@@ -3257,21 +3258,6 @@ fn push_checkout_retirement_advice(
             session_id: None,
             queue_entry_id: None,
             evidence,
-            commands: Vec::new(),
-        });
-    }
-    if progress.archive_denials_consecutive >= retire::ARCHIVE_DENIAL_ADVICE_AT {
-        view.advice.push(StatusAdvice {
-            id: "cleanup.retire-archive-denied",
-            severity: StatusAdviceSeverity::Warning,
-            reason: "creating a recovery archive was refused by its destination (a permission error creating the archive directory: a worker that inherited a sandbox, or a read-only archive volume); closed checkouts that need an archive wait, and archives are retried with a growing back-off",
-            summary: format!(
-                "{} archive attempt(s) in a row refused by the archive destination",
-                progress.archive_denials_consecutive
-            ),
-            session_id: None,
-            queue_entry_id: None,
-            evidence: Vec::new(),
             commands: Vec::new(),
         });
     }
@@ -3407,13 +3393,8 @@ fn push_retirement_lane_advice(
         session_id: None,
         queue_entry_id: None,
         evidence: vec![format!(
-            "last run: examined {}, inspections started {}, succeeded {}, failed {}, cut by deadline {}; ended {}",
-            lane.last_examined,
-            lane.last_inspections_started,
-            lane.last_inspections_succeeded,
-            lane.last_inspections_failed,
-            lane.last_inspections_cut_by_deadline,
-            lane.last_end_reason
+            "last run: examined {}; ended {}",
+            lane.last_examined, lane.last_end_reason
         )],
         commands: Vec::new(),
     });
@@ -4015,11 +3996,10 @@ mod leases;
 mod missing_checkout;
 mod owners;
 mod park;
-pub(crate) use park::{command_restores_parked_checkout, parked_checkout_in};
+pub(crate) use park::{PARK_IDLE_AFTER_MS, command_restores_parked_checkout, parked_checkout_in};
 mod remote_heads;
 mod retire;
 mod retire_deadline;
-mod retire_operation;
 mod scratch;
 mod snapshot;
 mod strip;

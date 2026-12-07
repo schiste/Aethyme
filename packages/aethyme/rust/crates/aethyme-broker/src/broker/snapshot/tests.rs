@@ -917,3 +917,458 @@ fn a_lap_gives_a_snapshot_half_of_what_is_left_at_most_the_cap() {
     );
     assert_eq!(lap_budget(Instant::now()), Duration::ZERO);
 }
+
+/// Failed snapshots leave a bounded sample of causes in the run's metric
+/// row: at most five `{cause, message}` entries, in order, and no message
+/// carries a path, an id or a file name.
+#[test]
+fn the_failure_sample_is_bounded_and_carries_no_path_or_id() {
+    let recorder = crate::phase_telemetry::Recorder::default();
+    {
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+        for attempt in 0..8 {
+            SnapshotError::Io(format!(
+                "cannot read /Users/someone/repo/file-{attempt}.txt: No space left (session 2659, commit 0123abcdef01)"
+            ))
+            .record_sample();
+        }
+        SnapshotError::SubmoduleUnsaved {
+            paths: vec!["secret/submodule".into()],
+        }
+        .record_sample();
+    }
+    let attachments = recorder.attachments();
+    let sample = attachments["checkout_snapshot_failure_sample"]
+        .as_array()
+        .expect("an array");
+    assert_eq!(sample.len(), 5, "{sample:?}");
+    for entry in sample {
+        assert_eq!(entry["cause"], "io", "{entry}");
+        let message = entry["message"].as_str().unwrap();
+        for leaked in ["/Users", "someone", "file-", "2659", "0123abcdef01"] {
+            assert!(!message.contains(leaked), "{message}");
+        }
+        assert!(message.contains("No space left"), "{message}");
+        assert!(message.chars().count() <= 120, "{message}");
+    }
+    // Path-carrying causes say how many, never which.
+    let named = SnapshotError::SubmoduleUnsaved {
+        paths: vec!["secret/submodule".into(), "other".into()],
+    }
+    .sample_message();
+    assert!(
+        !named.contains("secret") && !named.contains("other"),
+        "{named}"
+    );
+    // A recorded run with no recorder installed costs nothing and fails
+    // nothing.
+    SnapshotError::Deadline.record_sample();
+}
+
+/// `working_tree_hash_of` (index-seeded) against `GitRepo::working_tree_hash`
+/// (a fresh index from HEAD, every tracked file re-read), on one checkout.
+fn assert_hashes_agree(root: &Path, case: &str) -> String {
+    let seeded = working_tree_hash_of(root).unwrap();
+    let full = GitRepo::discover(root)
+        .unwrap()
+        .working_tree_hash()
+        .unwrap();
+    assert_eq!(seeded, full, "{case}");
+    seeded
+}
+
+#[test]
+fn the_index_seeded_hash_equals_the_full_hash_in_every_state() {
+    let fixture = init(true);
+    let root = &fixture.root;
+    git(root, &["config", "core.hooksPath", "/dev/null"]);
+    let clean = assert_hashes_agree(root, "clean");
+    assert_eq!(clean, git(root, &["rev-parse", "HEAD^{tree}"]));
+
+    // Tracked edit, unstaged.
+    write(root, "tracked.txt", "edited, and longer\n");
+    let edited = assert_hashes_agree(root, "unstaged edit");
+    assert_ne!(edited, clean);
+    // Staged, then edited again.
+    git(root, &["add", "tracked.txt"]);
+    write(root, "tracked.txt", "edited a third time\n");
+    assert_hashes_agree(root, "staged then edited");
+    git(root, &["checkout", "-q", "--", "tracked.txt"]);
+    git(root, &["reset", "-q", "--hard"]);
+    assert_eq!(assert_hashes_agree(root, "reset"), clean);
+
+    // Untracked files, one inside a new directory.
+    write(root, "new.txt", "new\n");
+    write(root, "newdir/inner.txt", "inner\n");
+    assert_ne!(assert_hashes_agree(root, "untracked"), clean);
+
+    // A staged addition and a staged removal, files kept.
+    git(root, &["add", "new.txt"]);
+    git(root, &["rm", "-q", "--cached", "dir/nested.txt"]);
+    assert_hashes_agree(root, "staged add and remove, files kept");
+    // Deletions: staged and unstaged.
+    std::fs::remove_file(root.join("new.txt")).unwrap();
+    std::fs::remove_file(root.join("dir/nested.txt")).unwrap();
+    assert_hashes_agree(root, "deleted after staging");
+    git(root, &["reset", "-q", "--hard"]);
+    std::fs::remove_file(root.join("tracked.txt")).unwrap();
+    assert_ne!(assert_hashes_agree(root, "unstaged deletion"), clean);
+    git(root, &["checkout", "-q", "--", "tracked.txt"]);
+
+    // Mode changes, unstaged and staged.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = root.join("tracked.txt");
+        let original = std::fs::metadata(&path).unwrap().permissions();
+        let mut executable = original.clone();
+        executable.set_mode(0o755);
+        std::fs::set_permissions(&path, executable).unwrap();
+        assert_ne!(assert_hashes_agree(root, "mode change"), clean);
+        git(root, &["add", "tracked.txt"]);
+        assert_hashes_agree(root, "staged mode change");
+        std::fs::set_permissions(&path, original).unwrap();
+        assert_hashes_agree(root, "staged mode change reverted on disk");
+        git(root, &["reset", "-q", "--hard"]);
+    }
+    // Untracked leftovers (newdir) remain part of the hash.
+    assert_ne!(assert_hashes_agree(root, "untracked leftovers"), clean);
+}
+
+/// A tracked, generated file that is gitignored and then staged as deleted
+/// while it stays on disk: the index's tracked set no longer has it, HEAD's does.
+fn staged_deleted_ignored(fixture: &Fixture) {
+    let root = &fixture.root;
+    write(root, "gen/out.txt", "generated\n");
+    git(root, &["add", "-f", "gen/out.txt"]);
+    git(root, &["commit", "-qm", "track generated"]);
+    write(root, ".gitignore", "gen/\n");
+    git(root, &["add", ".gitignore"]);
+    git(root, &["rm", "-q", "--cached", "gen/out.txt"]);
+    assert!(root.join("gen/out.txt").is_file());
+}
+
+/// An ignored file that is force-added: the index tracks it, HEAD does not.
+fn force_added_ignored(fixture: &Fixture) {
+    let root = &fixture.root;
+    write(root, ".gitignore", "gen/\n");
+    git(root, &["add", ".gitignore"]);
+    write(root, "gen/out.txt", "generated\n");
+    git(root, &["add", "-f", "gen/out.txt"]);
+}
+
+fn assert_snapshot_and_recheck_agree(fixture: &Fixture) {
+    let root = &fixture.root;
+    let first = take(root, 1);
+    assert_eq!(
+        working_tree_hash_of(root).unwrap(),
+        first.working_tree_hash,
+        "the recheck names the snapshot's tree"
+    );
+    let second = take(root, 1);
+    assert!(second.reused, "{second:?}");
+    assert_eq!(second.envelope, first.envelope);
+    // An edit after the snapshot is still a mismatch.
+    write(root, "tracked.txt", "edited after the snapshot\n");
+    assert_ne!(working_tree_hash_of(root).unwrap(), first.working_tree_hash);
+    let third = take(root, 1);
+    assert!(!third.reused);
+    assert_eq!(working_tree_hash_of(root).unwrap(), third.working_tree_hash);
+    // Restore verification recomputes the same definition.
+    let fresh = fresh_checkout(fixture, &third.head);
+    let report = restore_from_snapshot(&fresh, 1, soon()).unwrap();
+    assert!(report.verified && !report.base_moved, "{report:?}");
+    no_private_indexes(root);
+}
+
+#[test]
+fn the_recheck_hash_matches_the_snapshot_for_a_staged_deleted_ignored_file() {
+    let fixture = init(true);
+    staged_deleted_ignored(&fixture);
+    assert_snapshot_and_recheck_agree(&fixture);
+}
+
+#[test]
+fn the_recheck_hash_matches_the_snapshot_for_a_force_added_ignored_file() {
+    let fixture = init(true);
+    force_added_ignored(&fixture);
+    assert_snapshot_and_recheck_agree(&fixture);
+}
+
+#[test]
+fn the_recheck_hash_refuses_flagged_index_entries_like_the_snapshot() {
+    let fixture = init(true);
+    git(
+        &fixture.root,
+        &["update-index", "--assume-unchanged", "tracked.txt"],
+    );
+    assert!(matches!(
+        working_tree_hash_of(&fixture.root),
+        Err(SnapshotError::IndexFlags { .. })
+    ));
+}
+
+/// Runs `body` once on the normal path and once with the file system treated
+/// as untrusted, so the stat-stripped index copy is exercised everywhere.
+fn on_both_stat_paths(body: impl Fn()) {
+    body();
+    FORCE_UNTRUSTED_STAT.with(|flag| flag.set(true));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&body));
+    FORCE_UNTRUSTED_STAT.with(|flag| flag.set(false));
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+fn still_held(root: &Path, snapshot: &Snapshot) -> bool {
+    checkout_matches_snapshot(root, &snapshot.envelope, &snapshot.working_tree_hash).unwrap()
+}
+
+#[test]
+fn an_intent_to_add_file_is_held_and_an_edit_after_the_snapshot_is_seen() {
+    on_both_stat_paths(|| {
+        let fixture = init(true);
+        let root = &fixture.root;
+        write(root, "added.txt", "content\n");
+        git(root, &["add", "-N", "added.txt"]);
+        let snapshot = take(root, 1);
+        assert!(still_held(root, &snapshot));
+        assert_eq!(
+            working_tree_hash_of(root).unwrap(),
+            snapshot.working_tree_hash
+        );
+        let held = git(
+            root,
+            &["ls-tree", "-r", "--name-only", &snapshot.worktree_commit],
+        );
+        assert!(held.contains("added.txt"), "{held}");
+        write(root, "added.txt", "edited!\n");
+        assert!(!still_held(root, &snapshot));
+    });
+}
+
+#[test]
+fn an_unmerged_index_matches_its_snapshot_until_resolved_on_either_stat_path() {
+    on_both_stat_paths(|| {
+        let fixture = init(true);
+        let root = &fixture.root;
+        conflicted(&fixture);
+        let snapshot = take(root, 1);
+        assert!(snapshot.unmerged);
+        assert_eq!(
+            working_tree_hash_of(root).unwrap(),
+            snapshot.working_tree_hash
+        );
+        assert!(still_held(root, &snapshot));
+        // Resolving a conflict in the index (not only the file) is a change.
+        git(root, &["add", "tracked.txt"]);
+        assert!(!still_held(root, &snapshot));
+        write(root, "tracked.txt", "resolved differently!\n");
+        assert_ne!(
+            working_tree_hash_of(root).unwrap(),
+            snapshot.working_tree_hash
+        );
+    });
+}
+
+#[test]
+fn a_repository_config_cannot_blind_the_recheck_to_a_same_size_edit() {
+    let fixture = init(true);
+    let root = &fixture.root;
+    git(root, &["config", "core.trustctime", "false"]);
+    // An old modification time, so no entry is racily clean.
+    let old = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    let set_mtime = |path: &str| {
+        std::fs::File::options()
+            .write(true)
+            .open(root.join(path))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    };
+    set_mtime("tracked.txt");
+    git(root, &["update-index", "--really-refresh"]);
+    let snapshot = take(root, 1);
+    assert!(still_held(root, &snapshot));
+    // Git compares the inode change time at the file system's own granularity,
+    // and some Git builds compare whole seconds only: an edit in the same
+    // second as the refresh would leave nothing for the recheck to see, with
+    // or without the forced setting. Wait for the next second.
+    std::thread::sleep(Duration::from_millis(1100));
+    write(root, "tracked.txt", "BASELINE\n");
+    set_mtime("tracked.txt");
+    assert!(!still_held(root, &snapshot));
+}
+
+#[test]
+fn an_edit_inside_a_submodule_after_the_snapshot_is_refused() {
+    let fixture = init(true);
+    let sub_origin = tempfile::tempdir().unwrap();
+    let origin = sub_origin.path().canonicalize().unwrap();
+    git(&origin, &["init", "-q", "-b", "main"]);
+    write(&origin, "lib.txt", "lib\n");
+    git(&origin, &["add", "."]);
+    git(&origin, &["commit", "-qm", "lib"]);
+    git(
+        &fixture.root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            origin.to_str().unwrap(),
+            "vendor/lib",
+        ],
+    );
+    git(&fixture.root, &["commit", "-qm", "add submodule"]);
+    let snapshot = take(&fixture.root, 1);
+    assert!(still_held(&fixture.root, &snapshot));
+    write(&fixture.root, "vendor/lib/lib.txt", "dirty\n");
+    let error = checkout_matches_snapshot(
+        &fixture.root,
+        &snapshot.envelope,
+        &snapshot.working_tree_hash,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, SnapshotError::SubmoduleUnsaved { .. }),
+        "{error}"
+    );
+}
+
+#[test]
+fn staged_content_the_working_file_no_longer_shows_is_not_held() {
+    let fixture = init(true);
+    let root = &fixture.root;
+    let snapshot = take(root, 1);
+    assert!(still_held(root, &snapshot));
+    write(root, "tracked.txt", "staged Y\n");
+    git(root, &["add", "tracked.txt"]);
+    write(root, "tracked.txt", "baseline\n");
+    // The working tree is what it was; the index is not.
+    assert_eq!(
+        working_tree_hash_of(root).unwrap(),
+        snapshot.working_tree_hash
+    );
+    assert!(!still_held(root, &snapshot));
+    let again = take(root, 1);
+    assert!(!again.reused, "{again:?}");
+    assert!(still_held(root, &again));
+}
+
+#[test]
+fn a_racy_stamp_that_reads_back_later_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let copy = dir.path().join("index");
+    std::fs::write(&copy, b"x").unwrap();
+    stamp_racy(&copy, |path| std::fs::metadata(path)?.modified()).unwrap();
+    let later = std::time::UNIX_EPOCH + Duration::from_secs(5);
+    let error = stamp_racy(&copy, |_| Ok(later)).unwrap_err();
+    assert!(matches!(error, SnapshotError::Io(_)), "{error}");
+}
+
+#[test]
+fn a_checkout_with_nothing_tracked_hashes_instead_of_failing_add() {
+    let fixture = init(false);
+    let empty = Ctx::new(&fixture.root, None).unwrap().empty_tree().unwrap();
+    assert_eq!(working_tree_hash_of(&fixture.root).unwrap(), empty);
+    write(&fixture.root, "loose.txt", "loose\n");
+    assert_ne!(working_tree_hash_of(&fixture.root).unwrap(), empty);
+}
+
+#[test]
+fn the_index_seeded_hash_sees_an_edit_in_the_index_write_second() {
+    // Same size, modification time put back, and the file's mtime equal to
+    // the index file's (a racily clean entry). Git re-reads such an entry
+    // when the index copy keeps the original's timestamp.
+    let fixture = init(true);
+    let root = &fixture.root;
+    let clean = assert_hashes_agree(root, "clean");
+    let index = root.join(".git/index");
+    let stamp = std::fs::metadata(&index).unwrap().modified().unwrap();
+    write(root, "tracked.txt", "BASELINE\n");
+    std::fs::File::options()
+        .write(true)
+        .open(root.join("tracked.txt"))
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
+    let changed = assert_hashes_agree(root, "racy edit");
+    assert_ne!(changed, clean);
+}
+
+#[test]
+fn the_snapshot_index_copy_keeps_the_original_timestamp() {
+    let fixture = init(true);
+    let root = &fixture.root;
+    let ctx = Ctx::new(root, None).unwrap();
+    let real = root.join(".git/index");
+    let stamp = std::time::SystemTime::UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789);
+    std::fs::File::options()
+        .write(true)
+        .open(&real)
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
+    let original = std::fs::metadata(&real).unwrap().modified().unwrap();
+    let copy = ctx.private_index("snapshot-test");
+    copy_index_for_refresh(&ctx, &real, &copy).unwrap();
+    let kept = std::fs::metadata(&copy).unwrap().modified().unwrap();
+    assert_eq!(kept, original);
+    // And a snapshot taken from it still stores a racy edit's content.
+    write(root, "tracked.txt", "BASELINE\n");
+    let snapshot = take(root, 41);
+    assert_eq!(
+        git(
+            root,
+            &["show", &format!("{}:tracked.txt", snapshot.worktree_commit)]
+        ),
+        "BASELINE"
+    );
+}
+
+/// Manual benchmark: `AETHYME_SNAPSHOT_BENCH_REPO=<checkout> cargo test -p
+/// aethyme-broker --lib snapshot_speed_benchmark -- --ignored --nocapture`.
+/// Times the full hash against the index-seeded one, and a snapshot.
+#[test]
+#[ignore = "manual benchmark; needs AETHYME_SNAPSHOT_BENCH_REPO"]
+fn snapshot_speed_benchmark() {
+    let Some(repo) = std::env::var_os("AETHYME_SNAPSHOT_BENCH_REPO") else {
+        return;
+    };
+    let root = PathBuf::from(repo);
+    let timed = |label: &str, run: &dyn Fn() -> String| {
+        let started = Instant::now();
+        let value = run();
+        println!("{label}: {:?} ({value})", started.elapsed());
+        value
+    };
+    let full = || {
+        GitRepo::discover(&root)
+            .unwrap()
+            .working_tree_hash()
+            .unwrap()
+    };
+    let seeded = || working_tree_hash_of(&root).unwrap();
+    let a = timed("full hash        ", &full);
+    let b = timed("seeded hash      ", &seeded);
+    let c = timed("seeded hash again", &seeded);
+    assert_eq!(a, b);
+    assert_eq!(b, c);
+    let started = Instant::now();
+    let snapshot = snapshot_checkout_at(&root, &request(990_001), soon()).unwrap();
+    println!(
+        "snapshot (created): {:?} reused={}",
+        started.elapsed(),
+        snapshot.reused
+    );
+    let started = Instant::now();
+    let again = snapshot_checkout_at(&root, &request(990_001), soon()).unwrap();
+    println!(
+        "snapshot (again):   {:?} reused={}",
+        started.elapsed(),
+        again.reused
+    );
+    assert_eq!(snapshot.working_tree_hash, a);
+}

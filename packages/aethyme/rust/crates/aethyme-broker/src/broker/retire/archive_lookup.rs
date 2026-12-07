@@ -273,55 +273,6 @@ impl Broker {
         Ok(None)
     }
 
-    /// Record the archive `session_id` was retired through. A record that
-    /// cannot be read is preserved beside it first, then started afresh with
-    /// the entries that can be.
-    pub(super) fn record_session_archive(
-        &self,
-        session_id: i64,
-        archive: &Path,
-    ) -> Result<(), String> {
-        let archive = archive.to_string_lossy().into_owned();
-        let store = self.store_ref();
-        for _ in 0..32 {
-            let current = store
-                .meta_get(ARCHIVED_SESSIONS_KEY)
-                .map_err(|error| error.to_string())?;
-            let mut restarted = false;
-            let mut stored: std::collections::BTreeMap<i64, String> = match current.as_deref() {
-                None => Default::default(),
-                Some(text) => match serde_json::from_str(text) {
-                    Ok(stored) => stored,
-                    Err(_) => {
-                        preserve_unreadable_record(store, text)?;
-                        restarted = true;
-                        readable_entries(text)
-                    }
-                },
-            };
-            stored.insert(session_id, archive.clone());
-            while stored.len() > ARCHIVED_SESSIONS_MAX {
-                stored.pop_first();
-            }
-            let next = serde_json::to_string(&stored).map_err(|error| error.to_string())?;
-            if store
-                .meta_compare_and_set(ARCHIVED_SESSIONS_KEY, current.as_deref(), &next)
-                .map_err(|error| error.to_string())?
-            {
-                if restarted {
-                    crate::phase_telemetry::add(
-                        "checkout_retirement_archive_record_restarted",
-                        std::time::Duration::ZERO,
-                    );
-                }
-                return Ok(());
-            }
-        }
-        Err(format!(
-            "{ARCHIVED_SESSIONS_KEY} kept changing under concurrent writers"
-        ))
-    }
-
     /// The newest recovery archive written for `session_id`, if one is found.
     #[cfg(all(test, unix))]
     pub(crate) fn newest_recovery_archive(&self, session_id: i64) -> Option<PathBuf> {
@@ -343,11 +294,6 @@ impl Broker {
 /// Meta key: texts of [`ARCHIVED_SESSIONS_KEY`] that could not be read when
 /// the record started afresh (JSON: a list of [`UnreadableRecord`]).
 pub(super) const UNREADABLE_RECORDS_KEY: &str = "checkout_retirement.archived_sessions.unreadable";
-/// Preserved texts at most; with that many different ones the record is left
-/// as it is.
-pub(super) const UNREADABLE_RECORDS_MAX: usize = 4;
-/// The longest text preserved.
-const UNREADABLE_RECORD_MAX_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct UnreadableRecord {
@@ -395,62 +341,6 @@ fn entry_in(text: &str, session_id: i64) -> Result<Option<PathBuf>, ()> {
         Some((_, serde_json::Value::String(archive))) => Ok(Some(PathBuf::from(archive))),
         Some(_) => Err(()),
     }
-}
-
-fn readable_entries(text: &str) -> std::collections::BTreeMap<i64, String> {
-    record_entries(text)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|(id, value)| match value {
-            serde_json::Value::String(archive) => Some((id, archive)),
-            _ => None,
-        })
-        .collect()
-}
-
-/// Keep `text` beside the record before it is replaced. Every different text
-/// is kept; one more than [`UNREADABLE_RECORDS_MAX`] is refused.
-fn preserve_unreadable_record(store: &crate::BrokerStore, text: &str) -> Result<(), String> {
-    let refused = |reason: &str| {
-        crate::phase_telemetry::add(
-            "checkout_retirement_archive_record_preserve_refused",
-            std::time::Duration::ZERO,
-        );
-        Err(format!("the record cannot be read and {reason}"))
-    };
-    if text.len() > UNREADABLE_RECORD_MAX_BYTES {
-        return refused("is too long to preserve");
-    }
-    for _ in 0..32 {
-        let current = store
-            .meta_get(UNREADABLE_RECORDS_KEY)
-            .map_err(|error| error.to_string())?;
-        let mut preserved: Vec<UnreadableRecord> = match current.as_deref() {
-            None => Vec::new(),
-            Some(text) => match serde_json::from_str(text) {
-                Ok(preserved) => preserved,
-                Err(_) => return refused("neither can its preserved copies"),
-            },
-        };
-        preserved.retain(|record| record.text != text);
-        if preserved.len() >= UNREADABLE_RECORDS_MAX {
-            return refused("too many copies are preserved already");
-        }
-        preserved.push(UnreadableRecord {
-            at_ms: crate::clock::epoch_ms(),
-            text: text.to_string(),
-        });
-        let next = serde_json::to_string(&preserved).map_err(|error| error.to_string())?;
-        if store
-            .meta_compare_and_set(UNREADABLE_RECORDS_KEY, current.as_deref(), &next)
-            .map_err(|error| error.to_string())?
-        {
-            return Ok(());
-        }
-    }
-    Err(format!(
-        "{UNREADABLE_RECORDS_KEY} kept changing under concurrent writers"
-    ))
 }
 
 /// The finished archives of `session_id` in `roots` (a directory whose name

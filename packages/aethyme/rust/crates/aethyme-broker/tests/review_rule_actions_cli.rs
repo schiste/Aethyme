@@ -76,6 +76,10 @@ impl Fixture {
         std::fs::write(
             &gh,
             r#"#!/bin/sh
+if [ "$1" = "api" ] && [ "$2" = "graphql" ] && [ "${4#query=query AethymeReviewSnapshot}" != "$4" ]; then
+  printf '{"data":{"repository":{"pullRequest":{"headRefOid":"%s","baseRefName":"main","baseRef":{"name":"main","target":{"oid":"%s"}},"isDraft":%s,"state":"OPEN","isCrossRepository":%s,"reviews":{"totalCount":0}}}}}\n' "$FAKE_PR_HEAD" "$FAKE_PR_BASE" "false" "false"
+  exit 0
+fi
 if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
   case "$*" in
     *"--json headRefOid")
@@ -286,7 +290,7 @@ fn plan_shows_the_mention_for_a_large_change_only_and_never_promises_a_waiver() 
         "{refused}"
     );
 
-    let lines: String = (0..900).map(|line| format!("line {line}\n")).collect();
+    let lines: String = (0..1000).map(|line| format!("line {line}\n")).collect();
     std::fs::write(root.join("big.rs"), lines).unwrap();
     git(root, &["add", "-A"]);
     git(root, &["commit", "-qm", "large"]);
