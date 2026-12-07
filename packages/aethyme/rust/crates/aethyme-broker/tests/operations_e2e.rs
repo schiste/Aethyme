@@ -3968,7 +3968,7 @@ fn the_hook_before_the_lock_gets_git_s_arguments_stdin_and_the_session_environme
 #[cfg(unix)]
 #[test]
 fn a_lock_wait_does_not_shrink_the_push_process_budget() {
-    let mut fx = LaneFixture::new(&["proc-held", "proc-waiter"]);
+    let fx = LaneFixture::new(&["proc-held", "proc-waiter"]);
     force_wide_lane(&fx);
     let config = fx.repo().join(".aethyme/config.toml");
     let existing = std::fs::read_to_string(&config).unwrap_or_default();
