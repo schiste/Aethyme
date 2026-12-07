@@ -1,0 +1,218 @@
+name: Release cache warm-up
+
+# Saves the Rust build caches that a release run restores. A cache written on a
+# tag or a branch is visible to that ref alone, so only a run on the default
+# branch can warm a release: this one, nightly. No push or pull request starts
+# it (heavy CI runs only when a release is cut), and it runs no tests: it
+# compiles the same things the release run compiles, with the same cache keys.
+#
+#   release-<target>     release.yml `build` / `build-windows`, per target
+#   rust-fast-clippy     release.yml fast gate `clippy`
+#   rust-fast-guards     release.yml fast gate `guards`
+#   rust-tests           OSS CI's workspace-suite build (the suite release.yml
+#                        dispatches), with its incremental state
+#
+# Dispatch it on a branch to measure a cold run against a warm one: the cache
+# is then saved under that branch's ref.
+on:
+  schedule:
+    - cron: "41 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_NET_RETRY: "10"
+
+concurrency:
+  group: release-cache-warm-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  warm-release:
+    name: Warm release build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: macos-15
+            target: x86_64-apple-darwin
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: packages/aethyme/rust
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: Add the target to the pinned toolchain
+        run: rustup target add ${{ matrix.target }}
+
+      - name: Install musl toolchain
+        if: endsWith(matrix.target, '-musl')
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends musl-tools
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: packages/aethyme/rust
+          shared-key: release-${{ matrix.target }}
+          save-if: true
+
+      - name: Build release binaries
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: |
+          if [ "${{ matrix.target }}" = x86_64-pc-windows-msvc ]; then
+            cargo build --release --locked --target "${{ matrix.target }}" \
+              -p aethyme-cli --bin aethyme -p aethyme-engine --bin aethyme-engine-cli \
+              -p aethyme-graph-indexer --bin aethyme-graph-index
+          else
+            cargo build --release --locked --target "${{ matrix.target }}" \
+              -p aethyme-cli --bin aethyme -p aethyme-engine --bin aethyme-engine-cli
+          fi
+
+      - name: Build release manifest helpers
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          cargo build --release --locked --target "${{ matrix.target }}" \
+            -p aethyme-broker --example release_manifest --example homebrew_formula
+
+      # The release's `Verify release version contract` step runs the testkit
+      # release_contract test in the dev profile on every target; warm that
+      # build too, so the release run does not compile it.
+      - name: Compile the release contract test
+        run: cargo test --locked -p aethyme-testkit --test release_contract --no-run
+
+  warm-fast-gates:
+    name: Warm fast gate (${{ matrix.check }})
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [clippy, guards]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: packages/aethyme/rust
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: ./.github/actions/setup-rust-toolchain
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: packages/aethyme/rust
+          shared-key: rust-fast-${{ matrix.check }}
+          save-if: true
+
+      - name: Compile what the fast gate compiles
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.check }}" = clippy ]; then
+            cargo clippy --locked --workspace --all-targets -- -D warnings
+          else
+            cargo test --locked --quiet --workspace --no-run \
+              --test help_snapshots --test help_surface --test help_everywhere \
+              --test broker_discarded_results --test deprecated_spelling_callers \
+              --test docs_hygiene --test no_eval_tuning --test pr_template \
+              --test grammar_provenance --test gate_policy --test ci_validation
+          fi
+
+  # The workspace-suite build of OSS CI: its dependency cache and its
+  # incremental state (about 150 s of the 190 s build are the workspace crates).
+  warm-tests:
+    name: Warm workspace-suite build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: packages/aethyme/rust
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: ./.github/actions/setup-rust-toolchain
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: packages/aethyme/rust
+          shared-key: rust-tests
+          save-if: true
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-nextest@0.9.146
+
+      - name: Name the incremental cache generation
+        id: incr
+        run: |
+          echo "day=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore test-build incremental state
+        id: incr_restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: packages/aethyme/rust/target/debug/incremental
+          key: test-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-${{ steps.incr.outputs.day }}
+          restore-keys: |
+            test-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-
+
+      - name: Build the test archive incrementally
+        if: ${{ steps.incr_restore.outputs.cache-hit != 'true' }}
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          CARGO_INCREMENTAL: "1"
+        run: ../scripts/test-like-ci.sh --archive "$RUNNER_TEMP/rust-tests.tar.zst"
+
+      - name: Save test-build incremental state
+        if: ${{ success() && steps.incr_restore.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: packages/aethyme/rust/target/debug/incremental
+          key: test-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-${{ steps.incr.outputs.day }}
+
+      # After the incremental entry is saved: this step adds debug-info
+      # sessions to the incremental directory (see oss-ci.yml warm-rust-cache).
+      - name: Compile the workspace tests
+        run: |
+          cargo build --locked --workspace --bins
+          cargo nextest run --locked --workspace --no-run
+          cargo test --locked --workspace --examples --no-run

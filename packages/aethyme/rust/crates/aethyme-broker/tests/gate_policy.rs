@@ -198,6 +198,25 @@ const FAST_GUARD_SUITES: &[&str] = &[
     "gate_policy",
 ];
 
+/// A release fails on a guard suite within minutes only if the release run's
+/// fast gate runs every suite the local `fast-guards` gate does.
+#[test]
+fn release_fast_gate_runs_every_fast_guard_suite() {
+    let workflow = fs::read_to_string(repo_root().join(".github/workflows/release.yml"))
+        .expect("release.yml is readable");
+    let step = workflow
+        .split("- name: Run the guard suites")
+        .nth(1)
+        .and_then(|tail| tail.split("\n      - name:").next())
+        .expect("release.yml has a guard-suite step in its fast gate");
+    for suite in FAST_GUARD_SUITES {
+        assert!(
+            step.contains(&format!("--test {suite}")),
+            "release fast gate does not run {suite}"
+        );
+    }
+}
+
 /// `fast-guards` must run, and run first, on every diff that runs
 /// `cargo-test`. Gates run cheap-first and stop at the first failure, so a
 /// lower cost is what puts the seconds-long guards ahead of the ~10-minute

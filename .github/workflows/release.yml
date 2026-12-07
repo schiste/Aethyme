@@ -1,25 +1,69 @@
 name: Release binaries
 
+# One run does everything a release needs, in parallel, so a bad release fails
+# in minutes and a good one publishes as soon as its slowest part finishes:
+#
+#   fast-gates              rustfmt, clippy and the guard suites; a failure
+#                           cancels the whole run (~3-4 minutes)
+#   suite                   the workspace suite (OSS CI), dispatched on this
+#                           ref and awaited; a failure cancels the run
+#   build / build-windows   every platform archive, uploaded as run artifacts
+#   verify-release-source   the tagged commit is on main or heads a pull
+#                           request into main
+#   release                 needs all of the above; signs and attaches
+#   homebrew-tap            after every target is attached
+#
+# The tag is pushed on the release branch's head before the release pull
+# request merges: the cosign identity that the installer, the updater and the
+# tap verify is `release.yml@refs/tags/<tag>`, so signing has to happen in a
+# run the tag push starts. A merge commit then contains the tagged commit.
+#
+# `workflow_dispatch` is the dry run: the same jobs on a branch, with the tag
+# derived from the `version` input, and no signing, release or tap job. Use it
+# to measure or to rehearse before pushing the tag:
+#   gh workflow run release.yml --ref <branch> -f version=<workspace version>
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: >-
+          Dry run only (never tags, signs or publishes): the workspace version
+          to build, without the leading v.
+        required: true
+        type: string
 
 permissions:
   actions: read
   contents: read
 
+env:
+  # The tag every job names: the pushed tag, or v<version> for a dry run.
+  RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', inputs.version) }}
+  CARGO_NET_RETRY: "10"
+
 jobs:
-  # Recovery plan P1.2: a release is cut only from a commit that is on main and
-  # whose Aethyme Gates run passed. v0.7.25 was tagged one minute after main's
-  # gates failed; this job makes that impossible rather than a matter of care.
-  #
-  # The builds start beside this job instead of after it: they publish nothing
-  # (read-only token, no secrets, no id-token; their artifacts stay in the
-  # workflow run), so the gate wait overlaps them. Every job that publishes
-  # needs this one and requires its success.
-  verify-green-main:
-    name: Tagged commit passed Aethyme Gates on main
+  # Fast gates fail a bad release in a few minutes instead of after the
+  # 10-minute suite and the builds (0.8.231 failed twice late on a rustfmt
+  # diff, an unused `mut` that clippy reports, and a guard test). A failure
+  # cancels the whole run, including the suite it dispatched (that job cancels
+  # its child run when it is cancelled).
+  fast-gates:
+    name: Fast gate (${{ matrix.check }})
+    strategy:
+      fail-fast: true
+      matrix:
+        check: [fmt, clippy, guards]
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Only to cancel this run.
+    permissions:
+      actions: write
+      contents: read
+    defaults:
+      run:
+        working-directory: packages/aethyme/rust
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -27,18 +71,137 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Require a green gates run on the tagged commit
-        timeout-minutes: 32
+      - name: Set up Rust
+        uses: ./.github/actions/setup-rust-toolchain
+
+      - name: Check formatting
+        if: matrix.check == 'fmt'
+        run: cargo fmt --all -- --check
+
+      # Restore only: caches are written by release-cache-warm.yml on main.
+      - name: Cache Rust build
+        if: matrix.check != 'fmt'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: packages/aethyme/rust
+          shared-key: rust-fast-${{ matrix.check }}
+          save-if: false
+
+      # The flags of OSS CI's lint job.
+      - name: Run clippy
+        if: matrix.check == 'clippy'
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      # FAST_GUARD_SUITES in aethyme-broker/tests/gate_policy.rs, plus the CI
+      # schedule contracts that cover this workflow.
+      - name: Run the guard suites
+        if: matrix.check == 'guards'
+        run: |
+          cargo test --locked --quiet --workspace \
+            --test help_snapshots --test help_surface --test help_everywhere \
+            --test broker_discarded_results --test deprecated_spelling_callers \
+            --test docs_hygiene --test no_eval_tuning --test pr_template \
+            --test grammar_provenance --test gate_policy --test ci_validation
+
+      - name: Cancel the release run
+        if: ${{ failure() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHECK: ${{ matrix.check }}
+        run: |
+          echo "::error::fast gate $CHECK failed; cancelling the release run"
+          gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
+
+  # The workspace suite, started with the run and awaited. OSS CI stays the one
+  # definition of the suite; it runs on this ref as a dispatched run (the only
+  # event a workflow token may start). Its jobs, shards and timings are on that
+  # run's page, and a cancelled or failed job here takes it down with it.
+  suite:
+    name: Workspace suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Dispatch OSS CI and wait for it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          gh workflow run oss-ci.yml --repo "$GITHUB_REPOSITORY" --ref "$REF_NAME"
+          run_id=""
+          for _ in $(seq 1 30); do
+            run_id="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow oss-ci.yml \
+              --event workflow_dispatch --branch "$REF_NAME" --json databaseId,headSha,createdAt \
+              --jq "[.[] | select(.headSha == \"$GITHUB_SHA\" and .createdAt >= \"$started\")] | sort_by(.createdAt) | .[0].databaseId // empty")"
+            [ -n "$run_id" ] && break
+            sleep 4
+          done
+          [ -n "$run_id" ] || { echo "::error::the OSS CI run did not appear"; exit 1; }
+          echo "$run_id" > "$RUNNER_TEMP/suite-run-id"
+          echo "Suite: https://github.com/$GITHUB_REPOSITORY/actions/runs/$run_id" | tee -a "$GITHUB_STEP_SUMMARY"
+          gh run watch "$run_id" --repo "$GITHUB_REPOSITORY" --interval 10 --exit-status
+
+      - name: Cancel the suite run when this job does not finish it
+        if: ${{ always() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          [ -s "$RUNNER_TEMP/suite-run-id" ] || exit 0
+          run_id="$(cat "$RUNNER_TEMP/suite-run-id")"
+          status="$(gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --json status --jq .status)"
+          if [ "$status" != completed ]; then
+            gh run cancel "$run_id" --repo "$GITHUB_REPOSITORY"
+          fi
+
+  # A release is cut only from a commit that is on main or heads a pull request
+  # into main. The suite that gates it now runs in this very run, so this job no
+  # longer waits for an Aethyme Gates run (v0.7.25 was tagged one minute after
+  # main's gates failed; the release job needing `suite` makes that impossible).
+  verify-release-source:
+    name: Tagged commit is reviewed source
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Require a tagged commit on main or heading a pull request into main
+        if: ${{ github.ref_type == 'tag' }}
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          if ! git merge-base --is-ancestor "$SHA" origin/main; then
-            echo "tagged commit $SHA is not on main" >&2
-            exit 1
+          if git merge-base --is-ancestor "$SHA" origin/main; then
+            echo "tagged commit $SHA is on main"
+            exit 0
           fi
-          bash .github/scripts/wait-for-release-gates.sh
+          prs="$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/pulls" --jq '[.[] | select(.base.ref == "main")] | length')"
+          if [ "$prs" -ge 1 ]; then
+            echo "tagged commit $SHA heads a pull request into main"
+            exit 0
+          fi
+          echo "tagged commit $SHA is neither on main nor the head of a pull request into main" >&2
+          exit 1
+
+      - name: Require the dry-run version to be the workspace version
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          workspace="$(sed -n 's/^version = "\(.*\)"/\1/p' packages/aethyme/rust/Cargo.toml | head -n 1)"
+          test "$workspace" = "$INPUT_VERSION"
 
   build:
     name: Build (${{ matrix.target }})
@@ -104,6 +267,17 @@ jobs:
           fi
           arch -x86_64 /usr/bin/true
 
+      # Restore only: release-cache-warm.yml saves this key from main (a cache
+      # written on a tag or branch is visible to that ref alone). The key is
+      # per target and lockfile; a lockfile change is a prefix hit that
+      # rebuilds only what changed.
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: packages/aethyme/rust
+          shared-key: release-${{ matrix.target }}
+          save-if: false
+
       - name: Build release binaries
         env:
           # cc-rs compiles the C dependencies with musl-gcc for the musl target.
@@ -145,7 +319,7 @@ jobs:
       - name: Verify release version contract
         if: matrix.target != 'x86_64-unknown-linux-gnu'
         env:
-          AETHYME_RELEASE_TAG: ${{ github.ref_name }}
+          AETHYME_RELEASE_TAG: ${{ env.RELEASE_TAG }}
           AETHYME_RELEASE_COMMIT: ${{ github.sha }}
           AETHYME_RELEASE_BINARY_DIR: ${{ github.workspace }}/packages/aethyme/rust/target/${{ matrix.target }}/release
         run: cargo test --locked -p aethyme-testkit --test release_contract
@@ -153,7 +327,7 @@ jobs:
       - name: Verify release helper contract
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         env:
-          AETHYME_RELEASE_TAG: ${{ github.ref_name }}
+          AETHYME_RELEASE_TAG: ${{ env.RELEASE_TAG }}
           AETHYME_RELEASE_COMMIT: ${{ github.sha }}
           AETHYME_RELEASE_BINARY_DIR: ${{ github.workspace }}/packages/aethyme/rust/target/${{ matrix.target }}/release
           AETHYME_RELEASE_HELPER_BINARY_DIR: ${{ github.workspace }}/packages/aethyme/rust/target/${{ matrix.target }}/release/examples
@@ -161,7 +335,7 @@ jobs:
 
       - name: Verify embedded release versions
         env:
-          REF_NAME: ${{ github.ref_name }}
+          REF_NAME: ${{ env.RELEASE_TAG }}
           TARGET: ${{ matrix.target }}
         run: |
           # x86_64 macOS binaries run under Rosetta 2 on the Apple Silicon runner.
@@ -175,15 +349,15 @@ jobs:
       - name: Package archive
         env:
           # Tag names may contain shell metacharacters — never inline
-          # github.ref_name into run: commands.
-          REF_NAME: ${{ github.ref_name }}
+          # the tag into run: commands.
+          REF_NAME: ${{ env.RELEASE_TAG }}
         run: |
           tar -C "target/${{ matrix.target }}/release" -czf "aethyme-${REF_NAME}-${{ matrix.target }}.tar.gz" \
             aethyme aethyme-engine-cli
 
       - name: Smoke installed archive
         env:
-          REF_NAME: ${{ github.ref_name }}
+          REF_NAME: ${{ env.RELEASE_TAG }}
           TARGET: ${{ matrix.target }}
         run: |
           # x86_64 macOS binaries run under Rosetta 2 on the Apple Silicon
@@ -243,12 +417,23 @@ jobs:
           toolchain: stable
           targets: x86_64-pc-windows-msvc
 
+      # Restore only: release-cache-warm.yml saves this key from main (a cache
+      # written on a tag or branch is visible to that ref alone). The key is
+      # per target and lockfile; a lockfile change is a prefix hit that
+      # rebuilds only what changed.
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: packages/aethyme/rust
+          shared-key: release-x86_64-pc-windows-msvc
+          save-if: false
+
       - name: Build release binaries
         run: cargo build --release --locked --target x86_64-pc-windows-msvc -p aethyme-cli --bin aethyme -p aethyme-engine --bin aethyme-engine-cli -p aethyme-graph-indexer --bin aethyme-graph-index
 
       - name: Package and smoke installed zip
         env:
-          REF_NAME: ${{ github.ref_name }}
+          REF_NAME: ${{ env.RELEASE_TAG }}
         run: |
           $archive = "aethyme-$env:REF_NAME-x86_64-pc-windows-msvc.zip"
           Compress-Archive -Path "target/x86_64-pc-windows-msvc/release/aethyme.exe", "target/x86_64-pc-windows-msvc/release/aethyme-engine-cli.exe" -DestinationPath $archive -CompressionLevel Optimal
@@ -260,7 +445,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: aethyme-x86_64-pc-windows-msvc
-          path: packages/aethyme/rust/aethyme-${{ github.ref_name }}-x86_64-pc-windows-msvc.zip
+          path: packages/aethyme/rust/aethyme-${{ env.RELEASE_TAG }}-x86_64-pc-windows-msvc.zip
           if-no-files-found: error
 
   # The macOS workspace suite for the tag, after the release builds instead of
@@ -269,16 +454,16 @@ jobs:
   # (v0.8.185). Publication does not wait for it; it is no release gate.
   macos-tests:
     name: macOS tests
-    needs: [verify-green-main, build]
-    if: ${{ !cancelled() && needs.verify-green-main.result == 'success' }}
+    needs: [verify-release-source, build]
+    if: ${{ !cancelled() && needs.verify-release-source.result == 'success' && github.ref_type == 'tag' }}
     permissions:
       contents: read
     uses: ./.github/workflows/macos-tests.yml
 
   release:
     name: Attach to GitHub release
-    needs: [verify-green-main, build, build-windows]
-    if: ${{ success() && needs.verify-green-main.result == 'success' }}
+    needs: [verify-release-source, fast-gates, suite, build, build-windows]
+    if: ${{ success() && github.ref_type == 'tag' }}
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -334,7 +519,7 @@ jobs:
 
       - name: Build release manifest and checksums
         env:
-          REF_NAME: ${{ github.ref_name }}
+          REF_NAME: ${{ env.RELEASE_TAG }}
           AETHYME_RELEASE_HELPER_DIR: ${{ runner.temp }}/aethyme-release-helpers
         run: |
           source_sha="$(git rev-parse HEAD)"
@@ -378,7 +563,7 @@ jobs:
 
       - name: Sign release assets with retry-safe legacy Cosign
         env:
-          REF_NAME: ${{ github.ref_name }}
+          REF_NAME: ${{ env.RELEASE_TAG }}
           COSIGN_V2: ${{ runner.temp }}/cosign-v2.6.5/cosign
         run: |
           set -euo pipefail
@@ -409,7 +594,7 @@ jobs:
 
       - name: Create standard bundles and verify release assets
         env:
-          REF_NAME: ${{ github.ref_name }}
+          REF_NAME: ${{ env.RELEASE_TAG }}
           COSIGN_V3: ${{ runner.temp }}/cosign-v3.1.3/cosign
         run: |
           set -euo pipefail
@@ -442,7 +627,7 @@ jobs:
         # section when the release is breaking; the release version contract
         # checks the same renderer for the workspace version.
         env:
-          REF_NAME: ${{ github.ref_name }}
+          REF_NAME: ${{ env.RELEASE_TAG }}
         run: |
           cargo run --locked --manifest-path packages/aethyme/rust/Cargo.toml \
             -p aethyme-testkit --example release_notes -- \
@@ -458,7 +643,7 @@ jobs:
           files: dist/*
           body_path: ${{ runner.temp }}/release-notes.md
           generate_release_notes: true
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          prerelease: ${{ contains(env.RELEASE_TAG, '-') }}
 
   # Issue #253: keep the Homebrew tap in lock-step with each stable release.
   # homebrew-tap.yml verifies the signed manifest, regenerates the formula and
@@ -467,8 +652,8 @@ jobs:
   # get no formula: Homebrew exposes one current version.
   homebrew-tap:
     name: Homebrew tap
-    needs: [verify-green-main, release]
-    if: ${{ success() && needs.verify-green-main.result == 'success' && !contains(github.ref_name, '-') }}
+    needs: [release]
+    if: ${{ success() && github.ref_type == 'tag' && !contains(github.ref_name, '-') }}
     permissions:
       contents: read
     uses: ./.github/workflows/homebrew-tap.yml

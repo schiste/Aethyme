@@ -531,7 +531,7 @@ fn release_workflow_uses_ephemeral_checkouts_and_source_sha_contract() {
         .collect();
     assert_eq!(
         checkout_steps.len(),
-        4,
+        5,
         "review checkout coverage when it changes"
     );
     for step in checkout_steps {
@@ -543,7 +543,7 @@ fn release_workflow_uses_ephemeral_checkouts_and_source_sha_contract() {
 
     let contract_step = workflow_step_block(&workflow, "Verify release version contract");
     assert!(contract_step.contains("if: matrix.target != 'x86_64-unknown-linux-gnu'"));
-    assert!(contract_step.contains("AETHYME_RELEASE_TAG: ${{ github.ref_name }}"));
+    assert!(contract_step.contains("AETHYME_RELEASE_TAG: ${{ env.RELEASE_TAG }}"));
     assert!(contract_step.contains("AETHYME_RELEASE_COMMIT: ${{ github.sha }}"));
     assert!(contract_step.contains(
         "AETHYME_RELEASE_BINARY_DIR: ${{ github.workspace }}/packages/aethyme/rust/target/${{ matrix.target }}/release"
@@ -551,7 +551,7 @@ fn release_workflow_uses_ephemeral_checkouts_and_source_sha_contract() {
 
     let helper_contract_step = workflow_step_block(&workflow, "Verify release helper contract");
     assert!(helper_contract_step.contains("if: matrix.target == 'x86_64-unknown-linux-gnu'"));
-    assert!(helper_contract_step.contains("AETHYME_RELEASE_TAG: ${{ github.ref_name }}"));
+    assert!(helper_contract_step.contains("AETHYME_RELEASE_TAG: ${{ env.RELEASE_TAG }}"));
     assert!(helper_contract_step.contains("AETHYME_RELEASE_COMMIT: ${{ github.sha }}"));
     assert!(helper_contract_step.contains(
         "AETHYME_RELEASE_BINARY_DIR: ${{ github.workspace }}/packages/aethyme/rust/target/${{ matrix.target }}/release"
@@ -644,7 +644,7 @@ fn release_workflow_renders_the_homebrew_formula_from_the_manifest() {
     assert!(workflow.contains("--tag \"$REF_NAME\""));
     assert!(workflow.contains("--source-sha \"$source_sha\""));
     assert!(workflow.contains("--output \"$GITHUB_WORKSPACE/dist/aethyme.rb\""));
-    assert!(workflow.contains("prerelease: ${{ contains(github.ref_name, '-') }}"));
+    assert!(workflow.contains("prerelease: ${{ contains(env.RELEASE_TAG, '-') }}"));
 }
 
 #[test]
@@ -899,7 +899,7 @@ fn homebrew_tap_workflow_publishes_from_the_signed_manifest() {
     // the retry path and, on main, the rehearsal.
     assert!(release.contains("uses: ./.github/workflows/homebrew-tap.yml"));
     assert!(release.contains(
-        "if: ${{ success() && needs.verify-green-main.result == 'success' && !contains(github.ref_name, '-') }}"
+        "if: ${{ success() && github.ref_type == 'tag' && !contains(github.ref_name, '-') }}"
     ));
     assert!(!release.contains("git push origin HEAD:main"));
     for trigger in ["workflow_call:", "workflow_dispatch:", "push:"] {
@@ -1392,7 +1392,7 @@ fn windows_release_builds_and_smokes_the_native_zip() {
         "x86_64-pc-windows-msvc",
         "Compress-Archive",
         "windows-release-smoke.ps1",
-        "needs: [verify-green-main, build, build-windows]",
+        "needs: [verify-release-source, fast-gates, suite, build, build-windows]",
         "windows_count",
         "test \"$windows_count\" = \"1\"",
         "Sign release assets with retry-safe legacy Cosign",
@@ -1429,107 +1429,4 @@ fn windows_release_builds_and_smokes_the_native_zip() {
             "Windows smoke is missing {fragment}"
         );
     }
-}
-
-#[cfg(unix)]
-#[test]
-fn release_gate_waits_for_success_and_rejects_failures() {
-    use std::os::unix::fs::PermissionsExt;
-    let fixture = tempfile::tempdir().unwrap();
-    let gh = fixture.path().join("gh");
-    std::fs::write(&gh, r##"#!/usr/bin/env bash
-case "$2" in
-  */runs/7/artifacts*) echo '{"artifacts":[{"name":"full-suite","expired":false}]}'; exit 0 ;;
-  */runs/8/artifacts*) echo '{"artifacts":[]}'; exit 0 ;;
-  */runs/11/artifacts*) echo '{"artifacts":[{"name":"full-suite","expired":false},{"name":"tested-by-run-5","expired":false}]}'; exit 0 ;;
-  */runs/12/artifacts*) echo '{"artifacts":[{"name":"full-suite","expired":false},{"name":"tested-by-run-6","expired":false}]}'; exit 0 ;;
-  */runs/14/artifacts*) echo '{"artifacts":[{"name":"full-suite","expired":false},{"name":"tested-by-run-5","expired":true}]}'; exit 0 ;;
-  */runs/13/artifacts*) echo '{"artifacts":[{"name":"full-suite","expired":false},{"name":"tested-by-run-5","expired":true},{"name":"tested-by-run-5","expired":false}]}'; exit 0 ;;
-  */actions/runs/6) echo '{"path":".github/workflows/oss-ci.yml","event":"push","status":"completed","conclusion":"success"}'; exit 0 ;;
-  */actions/runs/5/jobs*) echo '{"total_count":5,"jobs":[{"name":"Rust workspace tests (build)","conclusion":"success"},{"name":"Rust workspace tests (shard 1/1)","conclusion":"success"},{"name":"Rust workspace tests","conclusion":"success"},{"name":"Rust examples and doctests","conclusion":"success"},{"name":"Record the tested tree","conclusion":"success"}]}'; exit 0 ;;
-  */actions/runs/5) echo "{\"path\":\".github/workflows/oss-ci.yml\",\"event\":\"$CITED_EVENT\",\"status\":\"completed\",\"conclusion\":\"success\",\"head_sha\":\"1111111111111111111111111111111111111111\",\"repository\":{\"full_name\":\"owner/repo\"},\"head_repository\":{\"full_name\":\"owner/repo\"}}"; exit 0 ;;
-  */git/commits/*) echo '{"tree":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}'; exit 0 ;;
-esac
-case "$CASE" in
-  reused_verified|reused_refused) echo '{"workflow_runs":[{"id":11,"status":"completed","conclusion":"success"}]}' ;;
-  refused_then_verified) echo '{"workflow_runs":[{"id":12,"status":"completed","conclusion":"success"},{"id":11,"status":"completed","conclusion":"success"}]}' ;;
-  expired_citation) echo '{"workflow_runs":[{"id":14,"status":"completed","conclusion":"success"}]}' ;;
-  rerun_duplicate) echo '{"workflow_runs":[{"id":13,"status":"completed","conclusion":"success"}]}' ;;
-  pending) if test -e "$STATE"; then echo '{"workflow_runs":[{"id":7,"status":"completed","conclusion":"success"}]}'; else touch "$STATE"; echo '{"workflow_runs":[{"id":7,"status":"in_progress","conclusion":null}]}'; fi ;;
-  changed_only) echo '{"workflow_runs":[{"id":8,"status":"completed","conclusion":"success"}]}' ;;
-  full_after_changed) echo '{"workflow_runs":[{"id":8,"status":"completed","conclusion":"success"},{"id":7,"status":"completed","conclusion":"success"}]}' ;;
-  failed) echo '{"workflow_runs":[{"id":9,"status":"completed","conclusion":"failure"}]}' ;;
-  missing) echo '{"workflow_runs":[]}' ;;
-  api_error) exit 1 ;;
-esac
-"##).unwrap();
-    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let script =
-        aethyme_testkit::paths::repo_root().join(".github/scripts/wait-for-release-gates.sh");
-    for (case, wait, succeeds, expected) in [
-        ("pending", "3", true, "passed the full suite on"),
-        // A gates run that cited a branch run's suite qualifies only after
-        // that run is verified again here.
-        ("reused_verified", "0", true, "suite in run 5"),
-        // A refused citation disqualifies only that gates run.
-        (
-            "refused_then_verified",
-            "0",
-            true,
-            "(run 11, suite in run 5)",
-        ),
-        // A re-run attempt that uploaded the same name twice still verifies.
-        ("rerun_duplicate", "0", true, "(run 13, suite in run 5)"),
-        // A citation that expired cannot be checked, so it never qualifies.
-        ("expired_citation", "3", false, "record expired"),
-        ("reused_refused", "3", false, "failed verification"),
-        ("full_after_changed", "0", true, "passed the full suite on"),
-        ("changed_only", "3", false, "without the full suite"),
-        ("failed", "3", false, "completed without success"),
-        ("missing", "0", false, "Timed out"),
-        ("api_error", "0", false, "Timed out"),
-    ] {
-        let output = Command::new("bash")
-            .arg(&script)
-            .env(
-                "PATH",
-                format!(
-                    "{}:{}",
-                    fixture.path().display(),
-                    std::env::var("PATH").unwrap()
-                ),
-            )
-            .env("GITHUB_REPOSITORY", "owner/repo")
-            .env("SHA", "2222222222222222222222222222222222222222")
-            .env("AETHYME_GATE_WAIT_SECONDS", wait)
-            .env("AETHYME_GATE_POLL_SECONDS", "1")
-            .env("CASE", case)
-            .env(
-                "CITED_EVENT",
-                if case == "reused_refused" {
-                    "pull_request"
-                } else {
-                    "workflow_dispatch"
-                },
-            )
-            .env("STATE", fixture.path().join("state"))
-            .output()
-            .unwrap();
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(output.status.success(), succeeds, "{case}: {text}");
-        assert!(text.contains(expected), "{case}: {text}");
-    }
-    let invalid = Command::new("bash")
-        .arg(&script)
-        .env("GITHUB_REPOSITORY", "owner/repo")
-        .env("SHA", "abc123")
-        .env("AETHYME_GATE_POLL_SECONDS", "0")
-        .output()
-        .unwrap();
-    assert!(!invalid.status.success());
-    assert!(String::from_utf8_lossy(&invalid.stderr).contains("invalid gate polling duration"));
 }
