@@ -649,6 +649,10 @@ const CONFIG_KNOWN_KEYS: &[(&str, &[&str])] = &[
     ("node", &["compile_cache"]),
     ("session", &["guidance"]),
     (
+        "session_freshen",
+        &["mode", "behind_threshold_commits", "behind_threshold_hours"],
+    ),
+    (
         "remote_branches",
         &["delete_merged", "scan_per_run", "max_deletions_per_run"],
     ),
@@ -2066,6 +2070,8 @@ mod config_key_tests {
             unknown(
                 "[main_checkout]\nauto_sync = true\nallow_filters = false\n\
                  sync_interval_minutes = 5\nbehind_threshold_commits = 10\n\
+                 behind_threshold_hours = 2\n\
+                 [session_freshen]\nmode = \"auto\"\nbehind_threshold_commits = 10\n\
                  behind_threshold_hours = 2\n\
                  [coordination]\nhooks_outside_lock = true\npre_push_hook_budget_seconds = 600\n\
                  session_hooks_hold_repository_lock = false\nmeasure_pr_merge_ref = false\n\

@@ -293,6 +293,7 @@ mod schema;
 mod session_abandonment;
 mod session_auto_close;
 mod session_churn;
+mod session_freshen;
 mod session_push;
 mod session_rescue;
 mod session_scratch;
@@ -720,6 +721,7 @@ pub use session_abandonment::{
     decide as decide_abandonment, survey as survey_abandonment,
 };
 pub use session_churn::{ChurnDay, SessionChurnView};
+pub use session_freshen::{FreshenOutcome, FreshenReport};
 pub use session_push::{
     SESSION_PUSH_POLICY_KEY, SessionPullRequest, SessionPushPlan, SessionPushReport,
     SessionPushState, UncommittedCounts,

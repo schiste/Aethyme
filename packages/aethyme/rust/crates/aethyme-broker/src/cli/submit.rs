@@ -451,6 +451,35 @@ pub(super) fn run_submit(parsed: Parsed, coordinator: Option<i64>) -> Result<(),
         "broker_open": open_ms, "contract_preflight": preflight_ms,
     }}));
     preflight?;
+    // A stale session branch is caught up with the default branch before it
+    // is verified. Only a conflict refuses; see `session_freshen`.
+    let freshened = if parsed.read_only_snapshot {
+        None
+    } else {
+        let outcome =
+            broker.freshen_session_branch(session, crate::session_freshen::FreshenStage::Submit);
+        if let Some(reason) = outcome.refusal {
+            if parsed.json {
+                out!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "submitted": false,
+                        "freshened": outcome.report,
+                    }))?
+                );
+            }
+            return Err(UsageError::Exit {
+                message: format!("{reason}"),
+                code: crate::exit_status::REFUSED,
+            });
+        }
+        if !parsed.json
+            && let Some(notice) = &outcome.report.notice
+        {
+            out!("{notice}");
+        }
+        Some(outcome.report)
+    };
     // Preflight (dogfood feedback 2026-07-14): show exactly what
     // will be submitted before anything runs — and warn about
     // uncommitted work, which never integrates.
@@ -546,6 +575,7 @@ pub(super) fn run_submit(parsed: Parsed, coordinator: Option<i64>) -> Result<(),
             out!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
+                    "freshened": freshened,
                     "queued_batch": batch,
                     "landed": false,
                     "next_action": if session == batch.coordinator {
@@ -579,15 +609,24 @@ pub(super) fn run_submit(parsed: Parsed, coordinator: Option<i64>) -> Result<(),
     }
     if parsed.json {
         match capture {
-            None => out!("{}", serde_json::to_string_pretty(&outcome)?),
+            None => out!(
+                "{}",
+                serde_json::to_string_pretty(&with_freshened(
+                    serde_json::to_value(&outcome)?,
+                    &freshened
+                ))?
+            ),
             Some(capture) => {
                 let report = capture.finish(&broker);
                 out!(
                     "{}",
-                    serde_json::to_string_pretty(&crate::collaboration_submit::WithCapture {
-                        outcome: &outcome,
-                        collaboration_capture: &report,
-                    })?
+                    serde_json::to_string_pretty(&with_freshened(
+                        serde_json::to_value(&crate::collaboration_submit::WithCapture {
+                            outcome: &outcome,
+                            collaboration_capture: &report,
+                        })?,
+                        &freshened
+                    ))?
                 );
             }
         }
@@ -888,6 +927,19 @@ fn prepare_next_line(command: &str) -> String {
     )
 }
 
+/// `report` with what freshening did, under `freshened`.
+fn with_freshened(
+    mut report: serde_json::Value,
+    freshened: &Option<crate::FreshenReport>,
+) -> serde_json::Value {
+    if let (Some(freshened), Some(object)) = (freshened, report.as_object_mut())
+        && let Ok(value) = serde_json::to_value(freshened)
+    {
+        object.insert("freshened".into(), value);
+    }
+    report
+}
+
 /// `report` with `preparation_next_action` when there is one.
 fn with_prepare_next(mut report: serde_json::Value, next: Option<&str>) -> serde_json::Value {
     if let (Some(next), Some(object)) = (next, report.as_object_mut()) {
@@ -1147,6 +1199,9 @@ pub(super) fn run_push(parsed: Parsed) -> Result<(), UsageError> {
     }
     if let Some(next) = &prepare_next {
         out!("{}", prepare_next_line(next));
+    }
+    if let Some(notice) = report.freshened.as_ref().and_then(|f| f.notice.as_ref()) {
+        out!("{notice}");
     }
     let previous = report
         .previous_remote_oid
@@ -1774,6 +1829,7 @@ mod review_on_push_tests {
             pr_watch_note: None,
             pr_size: None,
             review_run: None,
+            freshened: None,
             phase_timings_ms: Default::default(),
             repository: "acme/product".into(),
         }

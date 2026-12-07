@@ -365,6 +365,9 @@ pub struct SessionPushReport {
     /// it did not run or failed. The push itself succeeded either way.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review_run: Option<serde_json::Value>,
+    /// What freshening did before the push (see `session_freshen`): whether the
+    /// branch was stale, what caught it up, or why that was skipped.
+    pub freshened: Option<crate::FreshenReport>,
     /// Internal phase timings for command telemetry.
     #[serde(skip)]
     pub phase_timings_ms: std::collections::BTreeMap<String, u64>,
@@ -782,7 +785,10 @@ pub(crate) fn push_authorized(
     push_authorized_by(policy_text(repo, default)?.as_deref())
 }
 
-fn policy_text(repo: &GitRepo, default: &TrackedDefault) -> Result<Option<String>, BrokerOpError> {
+pub(crate) fn policy_text(
+    repo: &GitRepo,
+    default: &TrackedDefault,
+) -> Result<Option<String>, BrokerOpError> {
     repo.config_at_resolved_commit_checked(&default.commit, "config")?
         .map(|text| text.toml_text().map(|text| text.into_owned()))
         .transpose()
@@ -920,6 +926,17 @@ impl Broker {
         open_pr: bool,
     ) -> Result<SessionPushReport, BrokerOpError> {
         let push_started = std::time::Instant::now();
+        // Freshen before any push work starts. Only a conflict stops here.
+        let freshen =
+            self.freshen_session_branch(session_id, crate::session_freshen::FreshenStage::Push);
+        if let Some(reason) = freshen.refusal {
+            let error = refused(reason);
+            if open_pr {
+                self.record_failed_session_pr_push(session_id, push_started.elapsed(), &error);
+            }
+            return Err(error);
+        }
+        let freshened = freshen.report;
         let result = (|| {
             let tip = match self.push_session_attempt(session_id, open_pr, None)? {
                 PushAttempt::Pushed(report) => return Ok(*report),
@@ -947,7 +964,10 @@ impl Broker {
         if open_pr && let Err(error) = &result {
             self.record_failed_session_pr_push(session_id, push_started.elapsed(), error);
         }
-        result
+        result.map(|mut report| {
+            report.freshened = Some(freshened);
+            report
+        })
     }
 
     fn record_failed_session_pr_push(
@@ -1674,6 +1694,7 @@ impl Broker {
             default_branch_fetch_skipped_unmoved: skipped_unmoved,
             pr_size,
             review_run: None,
+            freshened: None,
             phase_timings_ms,
             repository: target.display_slug.clone(),
         })))
@@ -1743,7 +1764,10 @@ impl Broker {
 
     /// How old the last recorded default-branch fetch is, when `push` may
     /// compare against the tracking ref it left instead of fetching again.
-    fn reusable_default_branch_fetch_age_ms(&self, default: &TrackedDefault) -> Option<i64> {
+    pub(crate) fn reusable_default_branch_fetch_age_ms(
+        &self,
+        default: &TrackedDefault,
+    ) -> Option<i64> {
         if !push_fetch_reuse_enabled() {
             return None;
         }

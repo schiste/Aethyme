@@ -4209,6 +4209,21 @@ wait), and the metric adds the object
 `preparation_cache_measurement_progress` with the `entries` and `bytes` seen
 by the walk, answered or interrupted.
 
+Since 2026-12-07 `broker push` and `broker submit` freshen a stale session
+branch first (`session_freshen.rs`). Spans: `push_freshen_check` and
+`submit_freshen_check` (config, worktree state, fetch and drift measurement)
+and `push_freshen_rebase` and `submit_freshen_rebase` (the catch-up itself,
+which also records `sync_session`). Counters in `phase_counts`:
+`session_freshen_applied`, `session_freshen_skipped_dirty` (uncommitted
+changes or an operation in progress), `session_freshen_refused_conflict` and
+`session_freshen_failed` (fetch, measurement or catch-up failed; the command
+continued). `broker push --json` and `broker submit --json` carry
+`freshened` (`stage`, `status`, `before_behind`, `after_behind`, `reason`,
+`skipped_reason`, `strategy`, `conflicts`, `notice`); config is
+`[session_freshen]` (`mode`, `behind_threshold_commits`,
+`behind_threshold_hours`). A published branch is merged, never rebased, so no
+lease push follows.
+
 Successful `broker push` command metrics add `push_preflight`, `push_git`,
 `push_pr_and_watch`, `push_default_branch`, `push_overlap`, and
 `push_finalization` to `phase_timings_ms`. These are wall-clock milliseconds

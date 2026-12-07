@@ -243,6 +243,17 @@ impl crate::Broker {
         session_id: i64,
         unstack: bool,
     ) -> Result<SessionSyncReport, BrokerOpError> {
+        self.sync_session_fetching(session_id, unstack, true)
+    }
+
+    /// [`Self::sync_session_with`]; `fetch: false` trusts a default-branch
+    /// tracking ref the caller has just proven fresh (session freshening).
+    pub(crate) fn sync_session_fetching(
+        &mut self,
+        session_id: i64,
+        unstack: bool,
+        fetch: bool,
+    ) -> Result<SessionSyncReport, BrokerOpError> {
         let _span = crate::phase_telemetry::span("sync_session");
         let session = self.store().session(session_id)?;
         if session.status.is_closed() {
@@ -255,7 +266,7 @@ impl crate::Broker {
             == crate::vcs::VcsBackend::JjColocated
             && Path::new(&session.worktree_path).join(".jj").exists()
         {
-            return self.sync_jj_session(session, unstack);
+            return self.sync_jj_session(session, unstack, fetch);
         }
         let path = Path::new(&session.worktree_path);
         let worktree = GitRepo::discover(path).map_err(|error| {
@@ -318,9 +329,12 @@ impl crate::Broker {
             _ => repository_default,
         };
         let main_root = self.main_root().to_path_buf();
-        let fetch_note = self
-            .fetch_default_branch(session_id, &default, None, &main_root)
-            .err();
+        let fetch_note = if fetch {
+            self.fetch_default_branch(session_id, &default, None, &main_root)
+                .err()
+        } else {
+            None
+        };
         let default_commit = self
             .repo_handle()
             .resolve_ref(&default.tracking_ref)
@@ -424,6 +438,7 @@ impl crate::Broker {
         &mut self,
         session: Session,
         unstack: bool,
+        fetch: bool,
     ) -> Result<SessionSyncReport, BrokerOpError> {
         let started = std::time::Instant::now();
         let repository_root = self.main_root().to_path_buf();
@@ -472,15 +487,18 @@ impl crate::Broker {
             _ => repository_default,
         };
         let base_before = self.repo_handle().resolve_ref(&default.tracking_ref);
-        let fetch_note = self
-            .fetch_default_branch_using(
+        let fetch_note = if fetch {
+            self.fetch_default_branch_using(
                 session_id,
                 &default,
                 None,
                 &repository_root,
                 crate::vcs::VcsBackend::JjColocated,
             )
-            .err();
+            .err()
+        } else {
+            None
+        };
         crate::vcs::run_jj(path, &["git", "import"]).map_err(sync_refused)?;
         let default_commit = self
             .repo_handle()

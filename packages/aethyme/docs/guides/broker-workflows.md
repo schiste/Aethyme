@@ -1230,6 +1230,30 @@ ship, still parses, is ignored, and `broker status` reports one
   and names `aethyme broker push --session <id>` as the next step.
   Run it before resuming a reused session and whenever `push` reports the
   branch is behind.
+- **`broker push` and `broker submit` freshen a stale branch first.** When the
+  session branch is more than 10 first-parent commits, or has missed a
+  default-branch commit for more than 2 hours, they fetch the default branch
+  (reusing a push fetch made in the last 60 seconds) and catch the branch up
+  with the same machinery as `broker sync` (git and colocated jj), then
+  publish or verify. Like `sync`, an unpublished branch is rebased and a
+  published one gets the default branch merged into it, so a published branch
+  is only fast-forwarded and never force-pushed. Only a conflict refuses: the
+  error names the conflicted paths and the `broker sync --session <id>`
+  command (with the manual or jj steps) to resolve it, and nothing is
+  published. Everything else skips with a notice and the command continues as
+  before: uncommitted changes or an operation in progress, a stacked session
+  (use `broker sync`), a failed fetch or any other failure. `--json` reports
+  `freshened` (`status`, `before_behind`, `after_behind`, `reason`,
+  `skipped_reason`, `strategy`, `conflicts`, `notice`). Configure it in the
+  default branch's `.aethyme/config.toml` (committed, so a session cannot turn
+  it off for itself):
+
+  ```toml
+  [session_freshen]
+  mode = "auto"                 # or "off"
+  behind_threshold_commits = 10 # freshen when more than this many behind
+  behind_threshold_hours = 2    # ...or behind at all for more than this long
+  ```
 - **`broker status` shows `session.behind-main`** per live session: `info`
   while the branch still merges cleanly, `warning` when it would conflict. It
   uses only fetched refs and the verdict cached by the last push or status,
