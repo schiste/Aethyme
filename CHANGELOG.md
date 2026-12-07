@@ -4,6 +4,44 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.231] - 2026-12-07
+
+0.8.230 was tagged but its binaries were never published: the tagged commit failed Aethyme Gates (see Fixed). Upgrading from 0.8.229 brings everything listed under 0.8.230 as well.
+
+### Added
+
+- **`[review] pr_size` has a `level`: `warning` (default), `error` or `off`** (#2176).
+  - **`warning`:** `broker push --pr` publishes and then warns when either limit is exceeded, as before.
+  - **`error`:** `broker push --pr` refreshes the default branch, measures the change and refuses before publishing when it is over either limit or cannot be measured.
+  - **`off`:** no warning; oversized changes are still classified `large` for review routing.
+  - Generated agent guidance states the configured level's behavior.
+- **Broker audit events record who acted.** Coordinated Git and GitHub writes carry attribution fields in the audit log; additive, documented in `cross-process-consumers.md` (#2191).
+- **Merge evidence for coordinated merges.** A repository can require gate and review records for the exact merge candidate. The policy is read from the committed base, and the provider refs are checked again after the write lane is acquired. See `guides/merge-acceptance.md` (#2212).
+
+### Changed
+
+- **Default `[review] pr_size` limits are 14 files and 999 changed lines** (were 30 files and 800 lines). Repositories that set their own limits keep them (#2176).
+- **A malformed `[review]` table now refuses `broker push --pr`.** The refusal names `.aethyme/config.toml` and states that nothing was pushed (#2176).
+
+### Fixed
+
+- **Session pushes in repositories using `extensions.relativeWorktrees` no longer serialize behind each other.** That extension forced every push onto the wide repository lane, so each session's pre-push hook ran while holding the repository lock. It now takes the narrow lane and the hook runs outside the lock. The `git push` itself also gets a fresh time budget once the lanes are held, so time spent waiting for the lock no longer eats into it (new counter `push_process_budget_restarted`). Two concurrent pushes with 20 s hooks: the slower finished in 42.6 s before, 22.4 s after (#2225).
+
+- **Aethyme Gates is green on main again.** The `gh` test shims answer the GraphQL PR-ref read that #2212 introduced, and the merge-acceptance guide carries its `Last Updated` line. This failure blocked publishing 0.8.230 (#2221).
+
+### Dependencies
+
+- `blake3` 1.8.7 → 1.8.9 and `zstd` patch update (#2169).
+- CI actions: `taiki-e/install-action` 2.90.8 → 2.90.11 and `EmbarkStudios/cargo-deny-action` update (#2168). The `cargo-deny-action` update broke the lint job and is pinned back; `serde_json` is updated for RUSTSEC-2026-0649 and RUSTSEC-2026-0650 (#2222).
+
+### Build and release
+
+- **Heavy CI runs only when a release is cut.** Aethyme Gates now runs on `v*` tags (always the full suite) and on manual dispatch; OSS CI and the release-target builds run on dispatch only. Merges to main no longer start them. Pull requests still run the cross-process contract check, and the release workflow still waits for a green full-suite Gates run on the tagged commit (#2223).
+
+### Documentation
+
+- Release attribution when sampling is documented (#2192).
+
 ## [0.8.230] - 2026-12-06
 
 ### Fixed
