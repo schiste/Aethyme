@@ -4008,17 +4008,9 @@ impl Broker {
         // (the busiest repository: 60 s refusals behind a 219 s hook). Inside
         // the push it also spent the push's 60 s deadline, and a slow hook
         // timed the transfer out as `outcome_unknown`.
-        //
-        // This holds on the repository-wide lane too: a repository whose
-        // configuration cannot prove a narrow footprint still ran its hook
-        // inside the push, under the lane, and every other push queued behind
-        // it. The guard is the same on either lane: the hook runs against the
-        // pinned SHAs, `matches_prechecked` re-reads every ref once the lanes
-        // are held, and the transfer only runs `--no-verify` after that check.
-        // Only the per-branch hook lane needs a narrow scope, because a wide
-        // push has no branch key to serialise on.
         let session_push_hook_default = hooks_eligible
             && session_branch_hooks
+            && resource_scope.is_some()
             && git_scopes::pre_push_hook_installed(cwd, admission, &repository) == Some(true);
         // JJ does not run Git pre-push hooks. Run the exact Git dry-run
         // before taking the lane and compare its push plan again under lock.
@@ -4107,12 +4099,6 @@ impl Broker {
             };
             if session_push_hook_default {
                 crate::phase_telemetry::add("push_hook_outside_lock_default", Duration::ZERO);
-                if resource_scope.is_none() {
-                    crate::phase_telemetry::add(
-                        "push_hook_outside_lock_default_wide_lane",
-                        Duration::ZERO,
-                    );
-                }
             }
             if resource_scope.is_some() {
                 let _lane_span = push_stage_span(push_stages, "push_git_hook_lane_wait");
@@ -5107,7 +5093,8 @@ impl Broker {
         // process (its hook and its transfer) with what the lock wait left
         // killed pushes mid-hook right after a long wait. Refusing a push
         // whose queue wait ran out stays in the `admission.check` above.
-        let process_deadline = if push_stages {
+        let process_budget_restarted = push_stages && admission.budget.is_some();
+        let process_deadline = if process_budget_restarted {
             crate::phase_telemetry::add("push_process_budget_restarted", Duration::ZERO);
             AdmissionDeadline::start_with_budget(admission.budget)
         } else {
@@ -5116,7 +5103,11 @@ impl Broker {
         // `provider_wait_ms` is measured on the deadline that bounded the
         // process: from its own start for a restarted one, after preparation
         // for the shared one.
-        let provider_wait_baseline_ms = if push_stages { 0 } else { preparation_ms };
+        let provider_wait_baseline_ms = if process_budget_restarted {
+            0
+        } else {
+            preparation_ms
+        };
         let process_span = push_stage_span(push_stages, "push_git_process");
         let process_started = std::time::Instant::now();
         let provider_output = {

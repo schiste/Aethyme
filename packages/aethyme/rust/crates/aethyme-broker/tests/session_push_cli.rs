@@ -823,6 +823,11 @@ fn a_relative_worktrees_extension_does_not_widen_a_session_push() {
     fixture.authorize(true);
     let (session, worktree) = fixture.session_with_commit();
     git(&fixture.repo, &["config", "--unset", "core.sshCommand"]);
+    // Git only honours an extension in a version 1 repository.
+    git(
+        &fixture.repo,
+        &["config", "core.repositoryformatversion", "1"],
+    );
     git(
         &fixture.repo,
         &["config", "extensions.relativeWorktrees", "true"],
