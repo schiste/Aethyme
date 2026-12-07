@@ -9,6 +9,11 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+    # cargo-deny-action bb119f76 (2026-12) runs cargo inside its container,
+    # which honours rust-toolchain.toml and fails because 1.96.0 is not
+    # installed there. Re-enable once a release proves it passes on oss-ci.
+    ignore:
+      - dependency-name: "EmbarkStudios/cargo-deny-action"
   - package-ecosystem: cargo
     directory: /packages/aethyme/rust
     schedule:
