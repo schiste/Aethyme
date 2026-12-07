@@ -810,6 +810,54 @@ fn a_worktree_config_extension_does_not_widen_a_session_push() {
     assert_eq!(timing["narrow_lane"], "taken");
 }
 
+/// `extensions.relativeWorktrees` (Git's `worktree add --relative-paths`)
+/// only changes how linked worktrees and the common directory point at each
+/// other. It writes no ref and reroutes no transport, so a repository that
+/// uses it keeps its session pushes on the narrow lane, and with that the
+/// pre-push hook outside the lanes. The lane key is the common directory's
+/// device and inode, which the relative link resolves to as the absolute one
+/// did.
+#[test]
+fn a_relative_worktrees_extension_does_not_widen_a_session_push() {
+    let fixture = Fixture::new();
+    fixture.authorize(true);
+    let (session, worktree) = fixture.session_with_commit();
+    git(&fixture.repo, &["config", "--unset", "core.sshCommand"]);
+    // Git only honours an extension in a version 1 repository.
+    git(
+        &fixture.repo,
+        &["config", "core.repositoryformatversion", "1"],
+    );
+    git(
+        &fixture.repo,
+        &["config", "extensions.relativeWorktrees", "true"],
+    );
+    git(&fixture.repo, &["worktree", "repair", "--relative-paths"]);
+    let link = std::fs::read_to_string(worktree.join(".git")).unwrap();
+    let target = link.trim().strip_prefix("gitdir:").unwrap().trim();
+    assert!(
+        !Path::new(target).is_absolute(),
+        "the fixture must use a relative worktree link: {link}"
+    );
+
+    let report = json(&fixture.push(session, &[]));
+    let head = git_output(&worktree, &["rev-parse", "HEAD"]);
+    let branch = report["branch"].as_str().unwrap().to_string();
+    assert_eq!(report["pushed_oid"], head);
+    assert_eq!(
+        fixture.remote_branch(&branch).as_deref(),
+        Some(head.as_str())
+    );
+    let (command, timing) = last_session_push(&fixture);
+    assert_eq!(command[2], "--no-follow-tags", "{command:?}");
+    let lock_key = timing["lock_key"].as_str().unwrap();
+    assert!(
+        lock_key.ends_with(&format!("::git-ref/refs/heads/{branch}")),
+        "{lock_key}"
+    );
+    assert_eq!(timing["narrow_lane"], "taken");
+}
+
 /// A session push kept on the repository-wide lane journals why, with a
 /// stable reason code, instead of silently using the old spelling.
 #[test]

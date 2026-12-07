@@ -3878,6 +3878,158 @@ fn a_remote_that_moves_after_the_hook_refuses_the_unverified_push() {
     );
 }
 
+/// A custom SSH command is one of the configurations whose push footprint the
+/// broker cannot prove, so the push runs on the repository-wide lane.
+#[cfg(unix)]
+fn force_wide_lane(fx: &LaneFixture) {
+    git(fx.repo(), &["config", "core.sshCommand", "ssh"]);
+}
+
+/// A repository whose configuration cannot prove a narrow footprint (here a
+/// `reference-transaction` hook, which a pre-push that fetches could fire
+/// outside any lane) keeps its pre-push hook inside the push, under the
+/// repository-wide lane: a repository-wide write waits for it.
+#[cfg(unix)]
+#[test]
+fn a_wide_lane_session_push_keeps_its_hook_under_the_lock() {
+    let mut fx = LaneFixture::new(&["wide-hook-held", "wide-writer"]);
+    let hooks = fx.hooks();
+    write_executable(&hooks.join("reference-transaction"), "#!/bin/sh\nexit 0\n");
+    let gate = HookGate::install(&hooks, "pre-push", "wide-hook-held");
+    let held_branch = fx.branch(0);
+    let held_sha = fx.commit_plain(0, "held\n");
+    let pushing = fx.spawn(fx.strict_push(0, &held_sha, &held_branch));
+    gate.wait_started();
+
+    let wide = fx.try_now(request(fx.sessions[1], &["branch", "wide-during-hook"]));
+    gate.release();
+    let held = pushing.join().unwrap().expect("held push completes");
+
+    assert_lock_busy(wide, "a repository-wide write behind a wide-lane push hook");
+    assert!(held.ok());
+    let timing: serde_json::Value =
+        serde_json::from_str(held.operation.details_json.as_deref().unwrap()).unwrap();
+    assert_eq!(timing["coordination_timing"]["hooks_outside_lock"], false);
+    assert_eq!(timing["coordination_timing"]["narrow_lane"], "unavailable");
+}
+
+/// The hook run before the lock is handed what Git would hand the push's own
+/// hook: the remote name and URL as arguments, one stdin line per ref update
+/// with the remote's current value, and the broker's session environment. The
+/// local ref field is the pinned SHA, as it is for the push's own hook.
+#[cfg(unix)]
+#[test]
+fn the_hook_before_the_lock_gets_git_s_arguments_stdin_and_the_session_environment() {
+    let mut fx = LaneFixture::new(&["hook-protocol"]);
+    let record = fx.repo().join(".aethyme/hook-record");
+    write_executable(
+        &fx.hooks().join("pre-push"),
+        &format!(
+            "#!/bin/sh\n{{ printf 'args=%s %s\\n' \"$1\" \"$2\"; \
+             printf 'session=%s\\n' \"$AETHYME_BROKER_SESSION_ID\"; \
+             while read a b c d; do printf 'stdin=%s %s %s %s\\n' \"$a\" \"$b\" \"$c\" \"$d\"; done; \
+             }} >> {record}\nexit 0\n",
+            record = shell_path(&record),
+        ),
+    );
+    let branch = fx.branch(0);
+    let sha = fx.commit_plain(0, "protocol\n");
+    let report = fx.try_now(fx.strict_push(0, &sha, &branch)).unwrap();
+    assert!(report.ok());
+    let recorded = std::fs::read_to_string(&record).unwrap();
+    let lines: Vec<&str> = recorded.lines().collect();
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("args="))
+            .count(),
+        1,
+        "the hook runs once, not again inside the push: {recorded}"
+    );
+    assert!(
+        lines.contains(&format!("args=origin {}", fx.remote.display()).as_str()),
+        "{recorded}"
+    );
+    assert!(
+        lines.contains(&format!("session={}", fx.sessions[0]).as_str()),
+        "{recorded}"
+    );
+    let zero = "0".repeat(40);
+    assert!(
+        lines.contains(&format!("stdin={sha} {sha} refs/heads/{branch} {zero}").as_str()),
+        "{recorded}"
+    );
+}
+
+/// The queue wait and the git process have budgets of their own. A push that
+/// waited behind another for most of its queue budget used to be killed
+/// mid-hook (`environment_failure`) because the process ran on what the wait
+/// had left; it now gets its whole budget once it holds the lock.
+#[cfg(unix)]
+#[test]
+fn a_lock_wait_does_not_shrink_the_push_process_budget() {
+    let mut fx = LaneFixture::new(&["proc-held", "proc-waiter"]);
+    force_wide_lane(&fx);
+    let config = fx.repo().join(".aethyme/config.toml");
+    let existing = std::fs::read_to_string(&config).unwrap_or_default();
+    std::fs::write(
+        &config,
+        format!("{existing}\n[coordination]\nhooks_outside_lock = false\n"),
+    )
+    .unwrap();
+    let hooks = fx.hooks();
+    let started = hooks.join("held.started");
+    let release = hooks.join("held.release");
+    write_executable(
+        &hooks.join("pre-push"),
+        &format!(
+            "#!/bin/sh\ncase \"$PWD\" in\n  *proc-held*) : > {started}; i=0; \
+             while [ ! -f {release} ] && [ \"$i\" -lt 1200 ]; do sleep 0.05; i=$((i+1)); done ;;\n  \
+             *proc-waiter*) sleep 4 ;;\nesac\nexit 0\n",
+            started = shell_path(&started),
+            release = shell_path(&release),
+        ),
+    );
+    let held_sha = fx.commit_plain(0, "held\n");
+    let held_branch = fx.branch(0);
+    let waiter_sha = fx.commit_plain(1, "waiter\n");
+    let waiter_branch = fx.branch(1);
+    let pushing = fx.spawn(fx.strict_push(0, &held_sha, &held_branch));
+    let wait_for = Instant::now() + Duration::from_secs(120);
+    while !started.exists() {
+        assert!(Instant::now() < wait_for, "the held hook never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let waiter = fx.strict_push(1, &waiter_sha, &waiter_branch);
+    let waiting = std::thread::spawn({
+        let repo = fx.repo().to_path_buf();
+        move || {
+            let mut broker = common::open_fixture_repository_path_broker(&repo)
+                .unwrap()
+                .into_broker();
+            broker.run_coordinated_operation_with_wait(waiter, QueueWait::Seconds(6))
+        }
+    });
+    // Three seconds of the waiter's six go on the queue; its four-second hook
+    // then needs more than the three that remain, and fits the full six.
+    std::thread::sleep(Duration::from_secs(3));
+    std::fs::write(&release, "").unwrap();
+    let held = pushing.join().unwrap().expect("held push completes");
+    let waited = waiting
+        .join()
+        .unwrap()
+        .expect("the waiter keeps its whole process budget after the wait");
+    assert!(held.ok());
+    assert!(waited.ok());
+    assert_eq!(
+        git_output(
+            &fx.remote,
+            &["rev-parse", &format!("refs/heads/{waiter_branch}")]
+        ),
+        waiter_sha
+    );
+}
+
 /// A hook slower than the push's whole queue budget used to time the push
 /// out as `outcome_unknown`. It now has a budget of its own, so the push
 /// succeeds and leaves nothing for an operator to reconcile.

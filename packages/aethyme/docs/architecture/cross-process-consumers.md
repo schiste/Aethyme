@@ -1941,6 +1941,12 @@ no push (the hook stays inside the push, under the lanes);
   `push_git_hook_dry_run` (the hook run) and `push_git_remote_read_before_lock`;
   count `push_hook_outside_lock_default` when the default chose this path.
   `coordination_timing.hooks_outside_lock` is `true` for such pushes.
+- The git process of a push has a budget of its own. The caller's queue budget
+  (60 s for `broker push`) bounds the wait for the lanes; once the push holds
+  them and the budget is finite, `push_git_process` starts a fresh deadline of the same length, so a long
+  wait no longer shortens the hook and transfer. Count
+  `push_process_budget_restarted` once per push that did so. The journaled
+  `provider_wait_ms` of a timed-out push is measured on that process deadline.
 
 A coordinated push stopped at its deadline is settled without an operator when
 the evidence proves it:
