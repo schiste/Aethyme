@@ -228,6 +228,23 @@ impl crate::Broker {
         (drift, note, Some(refresh))
     }
 
+    /// How `branch` catches up: merge when it is published, rebase otherwise.
+    /// Published means a remote-tracking ref exists, or the broker recorded
+    /// pushing it (a pruned tracking ref must never lead to a rebase that then
+    /// needs a force push).
+    pub(crate) fn session_catch_up(&self, session_id: i64, remote: &str, branch: &str) -> CatchUp {
+        let recorded = self
+            .store_ref()
+            .meta_get(&crate::session_push::pushed_oid_key(session_id))
+            .ok()
+            .flatten()
+            .is_some();
+        if recorded {
+            return CatchUp::Merge;
+        }
+        CatchUp::for_branch(self.repo_handle(), remote, branch)
+    }
+
     /// Bring a live session up to the freshly fetched default branch when it
     /// is safe; see the module documentation.
     pub fn sync_session(&mut self, session_id: i64) -> Result<SessionSyncReport, BrokerOpError> {
@@ -347,7 +364,7 @@ impl crate::Broker {
         let catch_up = if force_merge {
             CatchUp::Merge
         } else {
-            CatchUp::for_branch(self.repo_handle(), &default.remote, &session.branch)
+            self.session_catch_up(session_id, &default.remote, &session.branch)
         };
         let drift =
             crate::main_drift::measure(&worktree, &default_ref, &default_commit, &before, catch_up)
@@ -520,11 +537,7 @@ impl crate::Broker {
         let catch_up = if force_merge {
             crate::main_drift::CatchUp::Merge
         } else {
-            crate::main_drift::CatchUp::for_branch(
-                self.repo_handle(),
-                &default.remote,
-                &session.branch,
-            )
+            self.session_catch_up(session_id, &default.remote, &session.branch)
         };
         let drift =
             crate::main_drift::measure(&worktree, &default_ref, &default_commit, &before, catch_up)

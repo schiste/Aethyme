@@ -70,12 +70,18 @@ struct Fixture {
     remote: PathBuf,
     bin: PathBuf,
     lands: std::cell::Cell<u32>,
+    jj_config: PathBuf,
 }
 
 impl Fixture {
     /// A verify-only repository with the push lane enabled and `extra` config
     /// committed on the default branch, pushed to a bare remote.
     fn new(extra: &str) -> Self {
+        Self::build(extra, true)
+    }
+
+    /// `push_enabled: false` leaves `push_session_branches` off.
+    fn build(extra: &str, push_enabled: bool) -> Self {
         let tmp = tempfile::Builder::new()
             .prefix("freshen path's ")
             .tempdir()
@@ -111,7 +117,7 @@ impl Fixture {
         std::fs::write(
             repo.join(".aethyme/config.toml"),
             format!(
-                "{vcs}[promote]\nmode = \"verify-only\"\n\n[delivery]\npush_session_branches = true\n\n{extra}"
+                "{vcs}[promote]\nmode = \"verify-only\"\n\n[delivery]\npush_session_branches = {push_enabled}\n\n{extra}"
             ),
         )
         .unwrap();
@@ -127,12 +133,14 @@ impl Fixture {
             &repo,
             &["config", "core.sshCommand", &format!("sh '{quoted_ssh}'")],
         );
+        let tmp_path = tmp.path().to_path_buf();
         let fixture = Self {
             tmp,
             repo,
             remote,
             bin,
             lands: std::cell::Cell::new(0),
+            jj_config: tmp_path.join("jj-config"),
         };
         fixture.git_env(&["push", "-qu", "origin", "main"]);
         git(
@@ -213,6 +221,15 @@ impl Fixture {
             command.env(key, value);
         }
         command.output().unwrap()
+    }
+
+    /// The jj user config location for jj-backed runs (a no-op for git).
+    fn jj_env(&self) -> Vec<(&'static str, &Path)> {
+        vec![("XDG_CONFIG_HOME", self.jj_config_dir())]
+    }
+
+    fn jj_config_dir(&self) -> &Path {
+        self.jj_config.as_path()
     }
 
     fn run(&self, args: &[&str]) -> Output {
@@ -361,6 +378,15 @@ fn a_conflict_refuses_names_the_paths_and_publishes_nothing() {
         "{text}"
     );
     assert!(text.contains("nothing was published"), "{text}");
+    // `--json` prints one object carrying `freshened`, like submit does.
+    let printed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(printed["pushed"], false, "{text}");
+    assert_eq!(printed["freshened"]["status"], "refused_conflict", "{text}");
+    assert_eq!(
+        printed["freshened"]["conflicts"],
+        serde_json::json!(["tracked.txt"]),
+        "{text}"
+    );
     assert_eq!(remote_branch(&fixture, &branch), "", "nothing pushed");
     assert_eq!(head(&worktree), before, "nothing changed locally");
     assert!(git_output(&worktree, &["status", "--porcelain"]).is_empty());
@@ -502,6 +528,153 @@ fn a_default_branch_fetch_inside_the_reuse_window_is_not_repeated() {
 }
 
 #[test]
+fn an_unauthorized_push_leaves_a_stale_branch_untouched() {
+    let fixture = Fixture::build("", false);
+    let (session, worktree) = fixture.session_changing("tracked.txt", "session\n");
+    fixture.land(11, "other.txt", None);
+    let before = head(&worktree);
+
+    let output = fixture.push(session);
+
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert_eq!(
+        head(&worktree),
+        before,
+        "a refused push never rewrites the branch"
+    );
+}
+
+#[test]
+fn a_detached_head_is_not_freshened_in_the_branchs_place() {
+    let fixture = Fixture::new("");
+    let (session, worktree) = fixture.session_changing("tracked.txt", "session\n");
+    fixture.land(11, "other.txt", None);
+    let before = head(&worktree);
+    let branch = git_output(&worktree, &["branch", "--show-current"]);
+    git(&worktree, &["checkout", "-q", "--detach"]);
+
+    let pushed = json(&fixture.push(session));
+
+    assert_eq!(
+        pushed["freshened"]["skipped_reason"], "branch_mismatch",
+        "{pushed}"
+    );
+    assert_eq!(
+        git_output(&worktree, &["rev-parse", &format!("refs/heads/{branch}")]),
+        before,
+        "the session branch was not rewritten"
+    );
+    assert_eq!(head(&worktree), before);
+}
+
+#[test]
+fn a_published_branch_with_a_pruned_tracking_ref_is_merged_not_rebased() {
+    let fixture = Fixture::new("");
+    let (session, worktree) = fixture.session_changing("tracked.txt", "session\n");
+    let first = json(&fixture.push(session));
+    let published = first["pushed_oid"].as_str().unwrap().to_string();
+    let branch = git_output(&worktree, &["branch", "--show-current"]);
+    git(
+        &fixture.repo,
+        &["update-ref", "-d", &format!("refs/remotes/origin/{branch}")],
+    );
+    fixture.land(11, "other.txt", None);
+
+    let pushed = json(&fixture.run_with(
+        &fixture.repo,
+        &["push", "--session", &session.to_string(), "--json"],
+        &[("AETHYME_PUSH_FETCH_REUSE", Path::new("off"))],
+    ));
+
+    assert_eq!(pushed["freshened"]["strategy"], "merge", "{pushed}");
+    let after = head(&worktree);
+    assert!(
+        is_ancestor(&worktree, &published, &after),
+        "published history is kept"
+    );
+    assert_eq!(remote_branch(&fixture, &branch), after);
+}
+
+/// An earlier commit conflicts with the default branch while the tips merge
+/// cleanly (the second commit reverts the first).
+fn session_with_a_reverted_conflict(fixture: &Fixture) -> (i64, PathBuf) {
+    let started = json(&fixture.run_with(
+        &fixture.repo,
+        &["start", "--task", "work", "--short-name", "work", "--json"],
+        &fixture.jj_env(),
+    ));
+    let id = started["id"].as_i64().unwrap();
+    let worktree = PathBuf::from(started["worktree_path"].as_str().unwrap());
+    for (body, message) in [("session\n", "feat: change"), ("base\n", "revert: change")] {
+        std::fs::write(worktree.join("tracked.txt"), body).unwrap();
+        git(&worktree, &["add", "tracked.txt"]);
+        git(&worktree, &["commit", "-qm", message]);
+    }
+    (id, worktree)
+}
+
+#[test]
+fn a_git_rebase_that_fails_midway_is_restored_and_the_push_goes_on_unfreshened() {
+    let fixture = Fixture::new("");
+    let (session, worktree) = session_with_a_reverted_conflict(&fixture);
+    fixture.land(11, "tracked.txt", None);
+    let before = head(&worktree);
+    let branch = git_output(&worktree, &["branch", "--show-current"]);
+
+    let pushed = json(&fixture.push(session));
+
+    assert_eq!(pushed["freshened"]["status"], "failed", "{pushed}");
+    assert_eq!(
+        pushed["freshened"]["skipped_reason"], "sync_failed",
+        "{pushed}"
+    );
+    assert_eq!(head(&worktree), before, "the worktree was restored");
+    assert!(git_output(&worktree, &["status", "--porcelain"]).is_empty());
+    assert_eq!(git_output(&worktree, &["branch", "--show-current"]), branch);
+    assert_eq!(pushed["pushed_oid"], before, "{pushed}");
+}
+
+#[test]
+fn a_jj_rebase_that_conflicts_midway_is_undone_and_refused() {
+    let Some(jj) = std::env::var_os("AETHYME_TEST_REAL_JJ") else {
+        return;
+    };
+    let fixture = Fixture::new("[vcs]\nbackend = 'jj'\n");
+    std::os::unix::fs::symlink(std::fs::canonicalize(jj).unwrap(), fixture.bin.join("jj")).unwrap();
+    git(&fixture.repo, &["config", "user.name", "Fixture"]);
+    git(
+        &fixture.repo,
+        &["config", "user.email", "fixture@example.invalid"],
+    );
+    let (session, worktree) = session_with_a_reverted_conflict(&fixture);
+    fixture.land(11, "tracked.txt", None);
+    let before = head(&worktree);
+    let branch = git_output(&worktree, &["branch", "--show-current"]);
+    let branch_ref = format!("refs/heads/{branch}");
+    let branch_before = git_output(&worktree, &["rev-parse", &branch_ref]);
+
+    let output = fixture.run_with(
+        &fixture.repo,
+        &["push", "--session", &session.to_string(), "--json"],
+        &fixture.jj_env(),
+    );
+
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let printed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        printed["freshened"]["status"], "refused_conflict",
+        "{printed}"
+    );
+    assert_eq!(head(&worktree), before, "{printed}");
+    assert_eq!(
+        git_output(&worktree, &["rev-parse", &branch_ref]),
+        branch_before
+    );
+    assert_eq!(remote_branch(&fixture, &branch), "", "nothing pushed");
+    assert!(git_output(&worktree, &["status", "--porcelain"]).is_empty());
+}
+
+#[test]
 fn a_stacked_session_is_skipped_with_a_notice() {
     let fixture = Fixture::new("");
     let (parent, _parent_worktree) = fixture.session_changing("tracked.txt", "parent\n");
@@ -572,6 +745,7 @@ fn submit_refuses_on_a_conflict_before_verifying_anything() {
     let printed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(printed["submitted"], false, "{text}");
     assert_eq!(head(&worktree), before);
+    assert!(git_output(&worktree, &["status", "--porcelain"]).is_empty());
 }
 
 // Set AETHYME_TEST_REAL_JJ to an absolute executable path to exercise the

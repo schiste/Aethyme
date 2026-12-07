@@ -177,6 +177,10 @@ impl FreshenReport {
         }
     }
 
+    pub(crate) fn not_run(stage: FreshenStage, reason: &str) -> Self {
+        Self::new(stage).skip(reason, None)
+    }
+
     fn skip(mut self, reason: &str, notice: Option<String>) -> Self {
         self.skipped_reason = Some(reason.to_string());
         self.notice = notice;
@@ -189,10 +193,86 @@ impl FreshenReport {
     }
 }
 
+/// The parts of a sync report a conflict refusal needs.
+struct SessionSyncStub {
+    conflicts: Vec<String>,
+    manual_commands: Vec<String>,
+}
+
+/// Paths conflicted in any commit the catch-up rewrote (the commits between
+/// the default branch and `@`), or `None` when there are none.
+fn jj_rewritten_conflicts(
+    path: &Path,
+    default: &crate::session_push::TrackedDefault,
+) -> Option<Vec<String>> {
+    let base = format!("{}@{}", default.branch, default.remote);
+    let revset = format!("conflicts() & ({base}..@)");
+    let ids = crate::vcs::run_jj(
+        path,
+        &[
+            "log",
+            "-r",
+            &revset,
+            "--no-graph",
+            "-T",
+            "change_id ++ \"\\n\"",
+        ],
+    )
+    .ok()?;
+    let mut paths = Vec::new();
+    let mut any = false;
+    for id in ids.lines().map(str::trim).filter(|id| !id.is_empty()) {
+        any = true;
+        if let Ok(listed) = crate::vcs::run_jj(
+            path,
+            &[
+                "log",
+                "-r",
+                id,
+                "--no-graph",
+                "-T",
+                "json(self.conflicted_files().map(|file| file.path()))",
+            ],
+        ) && let Ok(files) = crate::vcs::parse_conflicted_file_paths_json(&listed)
+        {
+            paths.extend(files);
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    any.then_some(paths)
+}
+
 /// The report, and the refusal text when a conflict stopped the command.
 pub struct FreshenOutcome {
     pub report: FreshenReport,
     pub refusal: Option<String>,
+}
+
+thread_local! {
+    /// The report of the last freshening that refused on a conflict, so the
+    /// CLI can print it as JSON next to the refusal.
+    static LAST_REFUSAL: std::cell::RefCell<Option<FreshenReport>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Take the report of this thread's last conflict refusal, if any.
+pub(crate) fn take_refusal_report() -> Option<FreshenReport> {
+    LAST_REFUSAL.with(|slot| slot.borrow_mut().take())
+}
+
+/// How long a second invocation waits for the session's catch-up lock.
+const FRESHEN_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// What a catch-up did, judged by the branch head rather than the sync
+/// result: a head that moved is applied even when a later step failed, and a
+/// failure that left the head alone is a clean failure.
+fn status_by_head(sync_ok: bool, head_moved: bool) -> &'static str {
+    match (sync_ok, head_moved) {
+        (_, true) => "applied",
+        (true, false) => "current",
+        (false, false) => "failed",
+    }
 }
 
 fn counter(name: &'static str) {
@@ -200,6 +280,26 @@ fn counter(name: &'static str) {
 }
 
 impl Broker {
+    /// Hold the per-session catch-up lock, waiting a bounded time for another
+    /// invocation to finish. `None` when it stayed busy or could not be taken:
+    /// the caller then proceeds as it did before freshening existed.
+    pub(crate) fn session_freshen_lock(
+        &self,
+        session_id: i64,
+    ) -> Option<crate::file_lock::ExclusiveFileLock> {
+        let _span = crate::phase_telemetry::span("session_freshen_lock_wait");
+        let started = std::time::Instant::now();
+        loop {
+            match crate::file_lock::try_acquire_session_freshen_lock(self.main_root(), session_id) {
+                Ok(Some(lock)) => return Some(lock),
+                Ok(None) if started.elapsed() < FRESHEN_LOCK_WAIT => {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Ok(None) | Err(_) => return None,
+            }
+        }
+    }
+
     /// Freshen `session_id`'s branch when it is stale; see the module docs.
     /// Never errors: a conflict is `refusal`, everything else is a report.
     pub(crate) fn freshen_session_branch(
@@ -208,6 +308,9 @@ impl Broker {
         stage: FreshenStage,
     ) -> FreshenOutcome {
         let (report, refusal) = self.freshen_inner(session_id, stage, FreshenReport::new(stage));
+        if refusal.is_some() {
+            LAST_REFUSAL.with(|slot| *slot.borrow_mut() = Some(report.clone()));
+        }
         FreshenOutcome { report, refusal }
     }
 
@@ -247,10 +350,33 @@ impl Broker {
                 None,
             );
         }
+        if crate::session_push::branch_refusal(&session.branch, &default.branch).is_some() {
+            return (report.skip("not_session_branch", None), None);
+        }
         let path = Path::new(&session.worktree_path);
         let Ok(worktree) = GitRepo::discover(path) else {
             return (report.skip("worktree_unreadable", None), None);
         };
+        let main_root = self.main_root().to_path_buf();
+        let jj = crate::vcs::VcsBackend::detect(&main_root)
+            .is_ok_and(|backend| backend == crate::vcs::VcsBackend::JjColocated)
+            && path.join(".jj").exists();
+        // Git publishes refs/heads/<branch>; only rewrite it while the worktree
+        // has that branch checked out (a detached HEAD or another branch would
+        // be measured and rebased in its place). A jj workspace keeps HEAD
+        // detached by design.
+        if !jj && worktree.current_branch().ok().as_deref() != Some(session.branch.as_str()) {
+            return (
+                report.skip(
+                    "branch_mismatch",
+                    Some(format!(
+                        "not freshened: the session worktree does not have {} checked out",
+                        session.branch
+                    )),
+                ),
+                None,
+            );
+        }
         if let Some(operation) = crate::git::worktree_operation_in_progress(path) {
             counter("session_freshen_skipped_dirty");
             return (
@@ -290,10 +416,6 @@ impl Broker {
                 );
             }
         }
-        let main_root = self.main_root().to_path_buf();
-        let jj = crate::vcs::VcsBackend::detect(&main_root)
-            .is_ok_and(|backend| backend == crate::vcs::VcsBackend::JjColocated)
-            && path.join(".jj").exists();
         // A recorded successful fetch inside the push reuse window stands for
         // a fresh one; anything older fetches before the staleness decision.
         if self
@@ -348,7 +470,7 @@ impl Broker {
 
         let _rebase = crate::phase_telemetry::span(stage.rebase_span());
         let default_ref = format!("{}/{}", default.remote, default.branch);
-        let catch_up = CatchUp::for_branch(self.repo_handle(), &default.remote, &session.branch);
+        let catch_up = self.session_catch_up(session_id, &default.remote, &session.branch);
         let conflict_text = |conflicts: &[String], manual: &[String]| {
             let mut text = format!(
                 "session {session_id} is {behind} commit(s) behind {default_ref} (over the {why} \
@@ -379,42 +501,141 @@ impl Broker {
             report.notice = Some(text.clone());
             return (report, Some(text));
         }
-        match self.sync_session_fetching(session_id, false, false) {
-            Ok(synced) if synced.outcome == SyncOutcome::Conflict => {
+        // A jj rebase records conflicts instead of failing, in any rewritten
+        // commit, so remember the operation to return to.
+        let jj_op = if jj {
+            crate::vcs::run_jj(
+                path,
+                &[
+                    "--ignore-working-copy",
+                    "op",
+                    "log",
+                    "--limit",
+                    "1",
+                    "--no-graph",
+                    "-T",
+                    "id",
+                ],
+            )
+            .ok()
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty())
+        } else {
+            None
+        };
+        let synced = self.sync_session_fetching(session_id, false, false);
+        let new_head = worktree.head_commit().ok();
+        let moved = new_head.as_deref().is_some_and(|new| new != head);
+        // The sync only looks at `@`; a conflict recorded in an earlier
+        // rewritten commit (whose tip still merges cleanly) is found here.
+        let jj_conflicts = if jj && synced.is_ok() {
+            jj_rewritten_conflicts(path, &default)
+        } else {
+            None
+        };
+        match synced {
+            Ok(synced) if synced.outcome == SyncOutcome::Conflict || jj_conflicts.is_some() => {
                 counter("session_freshen_refused_conflict");
                 report.status = "refused_conflict";
-                report.conflicts = synced.conflicts.clone();
-                let text = conflict_text(&synced.conflicts, &synced.manual_commands);
+                report.conflicts = if synced.conflicts.is_empty() {
+                    jj_conflicts.clone().unwrap_or_default()
+                } else {
+                    synced.conflicts.clone()
+                };
+                let synced = SessionSyncStub {
+                    conflicts: report.conflicts.clone(),
+                    manual_commands: synced.manual_commands.clone(),
+                };
+                let restored = match (&jj_op, jj) {
+                    (Some(op), true) => {
+                        self.restore_jj_session(path, &worktree, &session, op, &head)
+                    }
+                    _ => Ok(()),
+                };
+                let mut text = conflict_text(&synced.conflicts, &synced.manual_commands);
+                match restored {
+                    Ok(()) if moved || jj => {
+                        text.push_str("\n  the session was restored to where it was")
+                    }
+                    Ok(()) => {}
+                    Err(error) => text.push_str(&format!(
+                        "\n  warning: restoring the session failed ({error}); inspect it with \
+                         `aethyme broker status --session {session_id}`"
+                    )),
+                }
                 report.notice = Some(text.clone());
                 (report, Some(text))
             }
-            Ok(synced) => {
-                counter("session_freshen_applied");
-                report.status = "applied";
-                report.strategy = Some(synced.strategy);
-                if let Ok(new_head) = worktree.head_commit()
-                    && let Ok((after, _)) =
-                        worktree.first_parent_missing(&new_head, &default_commit)
-                {
-                    report.after_behind = Some(after);
-                }
-                report.notice = Some(format!(
-                    "freshened session {session_id}: {} {default_ref} ({behind} commit(s) \
-                     behind, over the {why} threshold)",
-                    match synced.strategy {
-                        SyncStrategy::Merge => "merged into the branch:",
-                        _ => "rebased onto",
+            result => match status_by_head(result.is_ok(), moved) {
+                "applied" => {
+                    counter("session_freshen_applied");
+                    report.status = "applied";
+                    if let Some(new_head) = &new_head
+                        && let Ok((after, _)) =
+                            worktree.first_parent_missing(new_head, &default_commit)
+                    {
+                        report.after_behind = Some(after);
                     }
-                ));
-                (report, None)
-            }
-            Err(error) => {
-                counter("session_freshen_failed");
-                (
-                    report.fail("sync_failed", format!("warning: not freshened, {error}")),
-                    None,
-                )
-            }
+                    report.notice = Some(match result {
+                        Ok(synced) => {
+                            report.strategy = Some(synced.strategy);
+                            format!(
+                                "freshened session {session_id}: {} {default_ref} ({behind} \
+                                 commit(s) behind, over the {why} threshold)",
+                                match synced.strategy {
+                                    SyncStrategy::Merge => "merged into the branch:",
+                                    _ => "rebased onto",
+                                }
+                            )
+                        }
+                        // The head moved even though a later step failed: say so.
+                        Err(error) => format!(
+                            "freshened session {session_id} onto {default_ref}, but a later \
+                             step failed: {error}"
+                        ),
+                    });
+                    (report, None)
+                }
+                "current" => {
+                    report.status = "current";
+                    report.skipped_reason = Some("no_change".into());
+                    (report, None)
+                }
+                _ => {
+                    counter("session_freshen_failed");
+                    let error = result.err().map(|e| e.to_string()).unwrap_or_default();
+                    (
+                        report.fail("sync_failed", format!("warning: not freshened, {error}")),
+                        None,
+                    )
+                }
+            },
+        }
+    }
+
+    /// Undo a jj catch-up that left conflicts: restore the operation taken
+    /// before it, then put the session branch back where it was.
+    fn restore_jj_session(
+        &mut self,
+        path: &Path,
+        worktree: &GitRepo,
+        session: &crate::Session,
+        op: &str,
+        head: &str,
+    ) -> Result<(), String> {
+        crate::vcs::run_jj(path, &["op", "restore", op])?;
+        let branch_ref = format!("refs/heads/{}", session.branch);
+        if let Some(current) = worktree.resolve_ref(&branch_ref)
+            && current != head
+        {
+            worktree
+                .reattach_rebased_session_branch(&session.branch, &current, head)
+                .map_err(|error| error.to_string())?;
+        }
+        match worktree.head_commit() {
+            Ok(now) if now == head => Ok(()),
+            Ok(now) => Err(format!("HEAD is {now}, expected {head}")),
+            Err(error) => Err(error.to_string()),
         }
     }
 }
@@ -422,6 +643,14 @@ impl Broker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_outcome_follows_the_head_not_the_sync_result() {
+        assert_eq!(status_by_head(true, true), "applied");
+        assert_eq!(status_by_head(false, true), "applied");
+        assert_eq!(status_by_head(true, false), "current");
+        assert_eq!(status_by_head(false, false), "failed");
+    }
 
     #[test]
     fn defaults_are_ten_commits_and_two_hours() {

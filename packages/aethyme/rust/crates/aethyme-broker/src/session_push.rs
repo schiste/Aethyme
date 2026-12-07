@@ -102,7 +102,7 @@ impl SessionPullRequestPolicy {
 const SESSION_BRANCH_PREFIX: &str = "agent/";
 
 /// `meta` key recording the last oid this broker pushed for one session.
-fn pushed_oid_key(session_id: i64) -> String {
+pub(crate) fn pushed_oid_key(session_id: i64) -> String {
     format!("session_push.{session_id}.oid")
 }
 
@@ -603,6 +603,16 @@ fn journal_records_push(details: &str, branch_ref: &str, oid: &str) -> bool {
             })
 }
 
+/// Why a push does not freshen: a read-only snapshot never rewrites a branch,
+/// and a push its own checks would refuse leaves the branch untouched.
+fn freshen_not_run_reason(freshen: bool, admitted: bool) -> Option<&'static str> {
+    match (freshen, admitted) {
+        (true, true) => None,
+        (true, false) => Some("push_not_admitted"),
+        (false, _) => Some("read_only"),
+    }
+}
+
 /// The refusal for a remote tip this session neither contains nor pushed.
 fn foreign_remote_tip_refusal(
     session_id: i64,
@@ -747,7 +757,7 @@ fn push_failure_output(
 }
 
 /// Why `branch` may not be published by `broker push`, if it may not.
-fn branch_refusal(branch: &str, default_branch: &str) -> Option<String> {
+pub(crate) fn branch_refusal(branch: &str, default_branch: &str) -> Option<String> {
     let Some(name) = branch.strip_prefix(SESSION_BRANCH_PREFIX) else {
         return Some(format!(
             "{branch:?} is not a session branch; broker push publishes only \
@@ -795,7 +805,7 @@ pub(crate) fn policy_text(
         .map_err(|error| crate::GitError::from(error).into())
 }
 
-fn push_authorized_by(text: Option<&str>) -> Result<bool, BrokerOpError> {
+pub(crate) fn push_authorized_by(text: Option<&str>) -> Result<bool, BrokerOpError> {
     let Some(text) = text else {
         return Ok(false);
     };
@@ -925,18 +935,46 @@ impl Broker {
         session_id: i64,
         open_pr: bool,
     ) -> Result<SessionPushReport, BrokerOpError> {
+        self.push_session_with(session_id, open_pr, true)
+    }
+
+    /// [`Self::push_session`]; `freshen: false` never rewrites the branch
+    /// first (a read-only snapshot open).
+    pub fn push_session_with(
+        &mut self,
+        session_id: i64,
+        open_pr: bool,
+        freshen: bool,
+    ) -> Result<SessionPushReport, BrokerOpError> {
+        use crate::session_freshen::{FreshenReport, FreshenStage};
         let push_started = std::time::Instant::now();
-        // Freshen before any push work starts. Only a conflict stops here.
-        let freshen =
-            self.freshen_session_branch(session_id, crate::session_freshen::FreshenStage::Push);
-        if let Some(reason) = freshen.refusal {
-            let error = refused(reason);
-            if open_pr {
-                self.record_failed_session_pr_push(session_id, push_started.elapsed(), &error);
+        // One catch-up at a time per session, held through the push. Freshen
+        // only a branch this push would be allowed to publish: an unauthorized
+        // push or a non-session branch is refused untouched.
+        let _freshen_lock = if freshen {
+            self.session_freshen_lock(session_id)
+        } else {
+            None
+        };
+        let admitted = freshen && self.push_admission_allows_freshen(session_id);
+        let freshened = match freshen_not_run_reason(freshen, admitted) {
+            None => {
+                let outcome = self.freshen_session_branch(session_id, FreshenStage::Push);
+                if let Some(reason) = outcome.refusal {
+                    let error = refused(reason);
+                    if open_pr {
+                        self.record_failed_session_pr_push(
+                            session_id,
+                            push_started.elapsed(),
+                            &error,
+                        );
+                    }
+                    return Err(error);
+                }
+                outcome.report
             }
-            return Err(error);
-        }
-        let freshened = freshen.report;
+            Some(reason) => FreshenReport::not_run(FreshenStage::Push, reason),
+        };
         let result = (|| {
             let tip = match self.push_session_attempt(session_id, open_pr, None)? {
                 PushAttempt::Pushed(report) => return Ok(*report),
@@ -968,6 +1006,28 @@ impl Broker {
             report.freshened = Some(freshened);
             report
         })
+    }
+
+    /// Whether `broker push` would pass its own branch and authorization
+    /// checks, so freshening never rewrites a branch the push then refuses.
+    fn push_admission_allows_freshen(&mut self, session_id: i64) -> bool {
+        let Ok(session) = self.store().session(session_id) else {
+            return false;
+        };
+        if session.status.is_closed() || !Path::new(&session.worktree_path).is_dir() {
+            return false;
+        }
+        let repo = self.repo_handle();
+        let Some(default) = tracked_default(repo) else {
+            return false;
+        };
+        if branch_refusal(&session.branch, &default.branch).is_some() {
+            return false;
+        }
+        matches!(
+            policy_text(repo, &default).and_then(|text| push_authorized_by(text.as_deref())),
+            Ok(true)
+        )
     }
 
     fn record_failed_session_pr_push(
@@ -2221,6 +2281,17 @@ fn measure_pr_size(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_read_only_or_unadmitted_push_is_never_freshened() {
+        assert_eq!(freshen_not_run_reason(true, true), None);
+        assert_eq!(
+            freshen_not_run_reason(true, false),
+            Some("push_not_admitted")
+        );
+        assert_eq!(freshen_not_run_reason(false, true), Some("read_only"));
+        assert_eq!(freshen_not_run_reason(false, false), Some("read_only"));
+    }
+
     use super::*;
 
     #[test]

@@ -790,6 +790,30 @@ pub(crate) fn try_acquire_session_operation_guard(
     }
 }
 
+/// Try to take the exclusive per-session lock that keeps two `push`, `submit`
+/// or `sync` invocations from catching the same session branch up at once
+/// (one would abort the other's rebase). It is a different file from the shared
+/// retirement fence above, so holding it never blocks that fence.
+pub(crate) fn try_acquire_session_freshen_lock(
+    main_root: &Path,
+    session_id: i64,
+) -> io::Result<Option<ExclusiveFileLock>> {
+    if session_id <= 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "session freshen lock requires a positive session ID",
+        ));
+    }
+    let name = format!("session-freshen-{session_id}.lock");
+    let path = repository_runtime_lock_path(main_root, &name)?;
+    let file = open_lock_file_nofollow(&path)?;
+    let Some(lock) = ExclusiveFileLock::try_acquire(file)? else {
+        return Ok(None);
+    };
+    verify_named_lock_file(&path, &lock.file)?;
+    Ok(Some(lock))
+}
+
 /// Whether this host supports the nonblocking per-session advisory lock used
 /// by the guarded expiry protocol. Descendants are protected separately by
 /// durable producer/process witnesses rather than inheriting this descriptor.
@@ -1820,6 +1844,33 @@ pub(crate) mod artifact_use;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_catch_up_of_one_session_waits_instead_of_taking_the_lock() {
+        let repository = tempfile::tempdir().unwrap();
+        let first = try_acquire_session_freshen_lock(repository.path(), 7)
+            .unwrap()
+            .expect("the first invocation takes the lock");
+        assert!(
+            try_acquire_session_freshen_lock(repository.path(), 7)
+                .unwrap()
+                .is_none(),
+            "a concurrent catch-up of the same session must not run beside the first"
+        );
+        assert!(
+            try_acquire_session_freshen_lock(repository.path(), 8)
+                .unwrap()
+                .is_some(),
+            "another session is independent"
+        );
+        drop(first);
+        assert!(
+            try_acquire_session_freshen_lock(repository.path(), 7)
+                .unwrap()
+                .is_some(),
+            "the lock is released when the first catch-up ends"
+        );
+    }
 
     #[test]
     fn try_lifecycle_claim_returns_none_without_waiting_when_busy() {

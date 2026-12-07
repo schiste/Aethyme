@@ -453,6 +453,12 @@ pub(super) fn run_submit(parsed: Parsed, coordinator: Option<i64>) -> Result<(),
     preflight?;
     // A stale session branch is caught up with the default branch before it
     // is verified. Only a conflict refuses; see `session_freshen`.
+    // One catch-up at a time per session, held through the submission.
+    let _freshen_lock = if parsed.read_only_snapshot {
+        None
+    } else {
+        broker.session_freshen_lock(session)
+    };
     let freshened = if parsed.read_only_snapshot {
         None
     } else {
@@ -1011,6 +1017,12 @@ pub(super) fn run_sync(parsed: Parsed) -> Result<(), UsageError> {
         "sync requires --session <id> or --all".into(),
     ))?;
     let mut broker = open_broker(parsed.read_only_snapshot)?;
+    // Do not move a branch another push or submit is catching up.
+    let _freshen_lock = if parsed.read_only_snapshot {
+        None
+    } else {
+        broker.session_freshen_lock(session)
+    };
     let report = broker.sync_session_with(session, parsed.unstack)?;
     let conflict = report.outcome == crate::SyncOutcome::Conflict;
     let prepare_next = stripped_next_action(&broker, session);
@@ -1161,22 +1173,42 @@ pub(super) fn run_push(parsed: Parsed) -> Result<(), UsageError> {
     let mut broker = open_broker(parsed.read_only_snapshot)?;
     let open_ms = open_started.elapsed().as_millis() as u64;
     let push_started = std::time::Instant::now();
-    let mut report = match broker.push_session(session, parsed.open_pr) {
-        Ok(report) => report,
-        Err(crate::BrokerOpError::CoordinatedOperationBlocked { recovery, .. }) => {
-            return Err(UsageError::Exit {
-                message: recovery.to_string(),
-                code: crate::exit_status::OUTCOME_UNKNOWN,
-            });
-        }
-        Err(crate::BrokerOpError::InvalidCoordinatedOperation { reason }) => {
-            return Err(crate::BrokerOpError::InvalidCoordinatedOperation {
-                reason: crate::session_push::with_pre_push_path_hint(&reason),
+    let mut report =
+        match broker.push_session_with(session, parsed.open_pr, !parsed.read_only_snapshot) {
+            Ok(report) => report,
+            Err(crate::BrokerOpError::CoordinatedOperationBlocked { recovery, .. }) => {
+                return Err(UsageError::Exit {
+                    message: recovery.to_string(),
+                    code: crate::exit_status::OUTCOME_UNKNOWN,
+                });
             }
-            .into());
-        }
-        Err(error) => return Err(error.into()),
-    };
+            Err(crate::BrokerOpError::InvalidCoordinatedOperation { reason }) => {
+                return Err(crate::BrokerOpError::InvalidCoordinatedOperation {
+                    reason: crate::session_push::with_pre_push_path_hint(&reason),
+                }
+                .into());
+            }
+            Err(error) => {
+                // A conflict refusal from freshening is printed like submit's:
+                // one JSON object carrying `freshened`.
+                if parsed.json
+                    && let Some(freshened) = crate::session_freshen::take_refusal_report()
+                {
+                    out!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "pushed": false,
+                            "freshened": freshened,
+                            "error": error.to_string(),
+                        }))?
+                    );
+                    return Err(UsageError::SilentExit(
+                        crate::exit_status::for_broker_error(&error),
+                    ));
+                }
+                return Err(error.into());
+            }
+        };
     let push_ms = push_started.elapsed().as_millis() as u64;
     let review_started = std::time::Instant::now();
     report.review_run = review_on_push(broker.main_root(), &report);

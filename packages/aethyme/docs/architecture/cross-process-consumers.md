@@ -4221,8 +4221,8 @@ continued). `broker push --json` and `broker submit --json` carry
 `freshened` (`stage`, `status`, `before_behind`, `after_behind`, `reason`,
 `skipped_reason`, `strategy`, `conflicts`, `notice`); config is
 `[session_freshen]` (`mode`, `behind_threshold_commits`,
-`behind_threshold_hours`). A published branch is merged, never rebased, so no
-lease push follows.
+`behind_threshold_hours`). A published branch (a remote-tracking ref, or a push the broker recorded) is merged, never rebased, so no
+lease push follows. A separate per-session lock (`session-freshen-<id>.lock`, span `session_freshen_lock_wait`) serializes catch-ups; `broker push --json` on a conflict prints `pushed: false` with `freshened` and `error`; skipped reasons also include `branch_mismatch`, `not_session_branch`, `push_not_admitted` and `read_only`.
 
 Successful `broker push` command metrics add `push_preflight`, `push_git`,
 `push_pr_and_watch`, `push_default_branch`, `push_overlap`, and

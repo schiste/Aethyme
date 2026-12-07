@@ -1242,7 +1242,20 @@ ship, still parses, is ignored, and `broker status` reports one
   command (with the manual or jj steps) to resolve it, and nothing is
   published. Everything else skips with a notice and the command continues as
   before: uncommitted changes or an operation in progress, a stacked session
-  (use `broker sync`), a failed fetch or any other failure. `--json` reports
+  (use `broker sync`), a worktree that does not have the session branch
+  checked out (`branch_mismatch`, on git), a push the repository policy would
+  refuse (an unauthorized push or a non-session branch is never rewritten), a
+  failed fetch or any other failure. "Published" means a remote-tracking ref
+  exists or the broker recorded pushing the branch, so a pruned tracking ref
+  never turns the merge into a rebase and a force push. A colocated jj
+  catch-up that records a conflict in any rewritten commit is undone with
+  `jj op restore` and refused; a git rebase that fails midway is aborted and the
+  push continues unfreshened. One catch-up runs at a time per session (a
+  per-session lock held through the push or submit). A read-only snapshot open
+  never freshens. On a conflict `broker push --json` prints one object with
+  `pushed: false`, `freshened` and `error`, like `submit`. Expect the cost: on a
+  busy repository a session more than 2 hours behind gets a merge commit
+  (published branch) or a rebase (unpublished) on most pushes and submits. `--json` reports
   `freshened` (`status`, `before_behind`, `after_behind`, `reason`,
   `skipped_reason`, `strategy`, `conflicts`, `notice`). Configure it in the
   default branch's `.aethyme/config.toml` (committed, so a session cannot turn
