@@ -101,10 +101,17 @@ impl Fixture {
         std::fs::write(repo.join("tracked.txt"), "base\n").unwrap();
         std::fs::write(repo.join("other.txt"), "other\n").unwrap();
         std::fs::create_dir_all(repo.join(".aethyme")).unwrap();
+        // `auto` picks the jj backend whenever a jj executable is on PATH, so
+        // the git-path cases pin git and only the jj case opts into jj.
+        let vcs = if extra.contains("[vcs]") {
+            ""
+        } else {
+            "[vcs]\nbackend = \"git\"\n\n"
+        };
         std::fs::write(
             repo.join(".aethyme/config.toml"),
             format!(
-                "[promote]\nmode = \"verify-only\"\n\n[delivery]\npush_session_branches = true\n\n{extra}"
+                "{vcs}[promote]\nmode = \"verify-only\"\n\n[delivery]\npush_session_branches = true\n\n{extra}"
             ),
         )
         .unwrap();
@@ -480,7 +487,6 @@ fn a_default_branch_fetch_inside_the_reuse_window_is_not_repeated() {
     let fixture = Fixture::new("");
     let (session, worktree) = fixture.session_changing("tracked.txt", "session\n");
     json(&fixture.push(session));
-    let tracking = git_output(&fixture.repo, &["rev-parse", "origin/main"]);
     fixture.land(11, "other.txt", None);
     std::fs::write(worktree.join("extra.txt"), "more\n").unwrap();
     git(&worktree, &["add", "extra.txt"]);
@@ -490,11 +496,8 @@ fn a_default_branch_fetch_inside_the_reuse_window_is_not_repeated() {
     let pushed = json(&fixture.push(session));
 
     assert_eq!(pushed["freshened"]["status"], "current", "{pushed}");
-    assert_eq!(
-        git_output(&fixture.repo, &["rev-parse", "origin/main"]),
-        tracking,
-        "no extra fetch inside the reuse window"
-    );
+    // The 11 landed commits were not fetched before the staleness decision.
+    assert_eq!(pushed["freshened"]["before_behind"], 0, "{pushed}");
     assert_eq!(pushed["pushed_oid"], before, "{pushed}");
 }
 
@@ -564,6 +567,10 @@ fn submit_refuses_on_a_conflict_before_verifying_anything() {
     );
     assert!(text.contains("tracked.txt"), "{text}");
     assert!(text.contains("refused_conflict"), "{text}");
+    // Only the freshening refusal prints `submitted: false`; a rejection by the
+    // submission itself does not.
+    let printed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(printed["submitted"], false, "{text}");
     assert_eq!(head(&worktree), before);
 }
 
