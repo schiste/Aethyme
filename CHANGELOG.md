@@ -4,6 +4,19 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [Unreleased]
+
+### Added
+
+- **A native host janitor replaces the `disk-janitor` shell script.**
+  - **The problem:** the script ran its full cleanup (about 6 minutes) every 30 minutes, and unlinked old files inside extracted Cargo crates, which leaves a `.cargo-ok` marker over a gutted crate that Cargo never re-extracts.
+  - **The change:** `aethyme storage janitor plan|run|status` applies the same validated tiers (by free space on `/`: 25 GB and 10 GB) to `~/Library/Caches`, idle Claude Code scratchpads, task output, Xcode DerivedData, Cargo downloads and package-manager caches. A scheduled tick costs one `statvfs` unless space is low or the daily routine is due. Cargo sources and DerivedData go only as whole directories.
+  - **Never Aethyme's data:** `~/Library/Caches/Aethyme`, the `ae<uid>` alias container, session scratch containers and live session scratch directories are kept.
+  - **Bounded:** one heartbeat lock per host, a time budget per pass, every child process bounded, no link ever followed, recency re-read before each removal.
+  - **Receipt and policy:** `<host state>/host-janitor/receipt.json` (at most 64 KiB) and the optional `<host state>/janitor.toml`.
+  - **Service:** the opt-in LaunchAgent `com.aethyme.host-janitor` (`storage janitor service plan|install|activate|deactivate|uninstall|refresh`), pinned to the installer-managed runtime and rebound by `aethyme update`. It reports a remaining `com.aeptus.disk-janitor` agent with the commands that remove it.
+  - **Telemetry:** spans `host_janitor_*`, recorded in the receipt as `phase_timings_ms`. Guide: `docs/guides/host-janitor.md`.
+
 ## [0.8.230] - 2026-12-06
 
 ### Fixed

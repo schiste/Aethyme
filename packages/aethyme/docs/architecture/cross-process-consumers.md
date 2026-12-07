@@ -651,6 +651,40 @@ before removing. Counters
 found) and `storage_ledger_foreign_archive_entry` (one per foreign entry a
 worker walk measured outside the children); span `storage_archives_foreign_scan`.
 
+## Host janitor (`aethyme storage janitor`, 2026-12-07)
+
+Operator surfaces: `storage janitor plan|run|status [--json]`
+(`aethyme.host-janitor-pass/v1`, `aethyme.host-janitor-status/v1`) and
+`storage janitor service plan|install|status|activate|deactivate|uninstall|refresh`
+(`aethyme.host-janitor-service-plan/v1`,
+`aethyme.host-janitor-service-control/v1`). The LaunchAgent
+`com.aethyme.host-janitor` runs `storage janitor run --scheduled --json` with
+`AETHYME_HOST_JANITOR_GENERATION` (a tick refuses unless it matches the
+installed plan and runs from its pinned router). Files: `<host
+state>/janitor.toml` (policy), `<host state>/host-janitor/receipt.json`
+(`aethyme.host-janitor-receipt/v1`, at most 64 KiB, atomic replace),
+`<host state>/host-janitor/janitor.lock` (the storage worker's lock record and
+takeover rules), `~/Library/Application
+Support/Aethyme/host-janitor-service/` (`plan.json`, `control.json`) and
+`~/Library/LaunchAgents/com.aethyme.host-janitor.plist`. The storage ledger
+classifies `janitor.toml`, `host-janitor` and `host-janitor-service` as
+coordination. `aethyme update` refreshes an installed service (outcome in the
+update's GC service outcomes; a failed refresh keeps the old bundle).
+
+No repository records the janitor's command metrics, so each pass installs
+its own recorder and writes the span totals into the pass report and receipt
+as `phase_timings_ms`. Spans: `host_janitor_pass` (the pass),
+`host_janitor_tick` (the cadence decision), `host_janitor_discover` (all
+rules' walks), `host_janitor_scratch_discover`, `host_janitor_process_cwds`
+(the bounded `lsof`), `host_janitor_remove` (one candidate),
+`host_janitor_tool_gc`, `host_janitor_top_consumers`, `host_janitor_notify`,
+and `host_janitor_service_refresh_for_update`; child processes add their
+usual spans. Counters: `host_janitor_tick_idle`,
+`host_janitor_budget_exhausted`, `host_janitor_kept_aethyme_owned`,
+`host_janitor_kept_live_cwd`, `host_janitor_refused_at_removal`. Attachment
+`host_janitor_pass` (`tier`, `decision`, `candidates`, `kept`,
+`bytes_reclaimed`, `budget_exhausted`).
+
 ## Build output of kept worktrees
 
 `broker finish --json` adds `cleanup.artifact_bytes_reclaimed`: bytes of
