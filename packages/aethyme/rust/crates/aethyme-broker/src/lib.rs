@@ -132,6 +132,7 @@ mod graph_integrity;
 mod homebrew;
 pub mod hooks;
 mod host_boot;
+pub(crate) mod host_janitor;
 mod host_operations;
 mod host_state;
 pub mod init;

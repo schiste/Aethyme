@@ -1846,8 +1846,9 @@ fn activate_payload_with_completion(
     Ok((final_bundle, rollback_bundle, gc_service_refresh))
 }
 
-/// Refresh the macOS GC sweep services bound to this installation; never
-/// fails the update. Returns the bundles cleanup must keep and each outcome.
+/// Refresh the macOS GC sweep services and the host janitor service bound to
+/// this installation; never fails the update. Returns the bundles cleanup
+/// must keep and each outcome.
 #[cfg(target_os = "macos")]
 fn refresh_gc_services(
     receipt: &InstallReceipt,
@@ -1855,12 +1856,20 @@ fn refresh_gc_services(
 ) -> (Vec<std::ffi::OsString>, Vec<serde_json::Value>) {
     let refresh =
         crate::gc_sweep_service::refresh_for_update(&receipt.managed_root, &bundle.join("aethyme"));
-    let outcomes = refresh
+    let mut outcomes: Vec<serde_json::Value> = refresh
         .outcomes
         .iter()
         .filter_map(|outcome| serde_json::to_value(outcome).ok())
         .collect();
-    (refresh.protected_bundles, outcomes)
+    let mut protected = refresh.protected_bundles;
+    // The machine-wide host janitor service is pinned the same way.
+    let (janitor_protected, janitor_outcome) = crate::host_janitor::service::refresh_for_update(
+        &receipt.managed_root,
+        &bundle.join("aethyme"),
+    );
+    protected.extend(janitor_protected);
+    outcomes.extend(janitor_outcome);
+    (protected, outcomes)
 }
 
 #[cfg(not(target_os = "macos"))]

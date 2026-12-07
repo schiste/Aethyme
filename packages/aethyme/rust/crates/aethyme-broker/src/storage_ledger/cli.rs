@@ -22,6 +22,10 @@ const USAGE: &str = "aethyme storage — what Aethyme stores on this host, and i
                             a directory other than the host state and cache
   storage archives [--json] recovery archives: landed or not, created,
                             expires, kept
+  storage janitor plan|run|status|service ...
+                            the host janitor: tiered cleanup of regenerable
+                            caches and idle agent scratch outside Aethyme's
+                            own data (`storage janitor --help`)
   storage keep-archive <id> [--unkeep | --dismiss]
                             exempt an archive from expiry by age (a marker
                             beside it), or lift that; --dismiss lets an
@@ -32,6 +36,9 @@ Budgets: defaults, overridden by <host state>/storage.toml [budget].
 ";
 
 pub fn run(args: &[String]) -> u8 {
+    if args.first().map(String::as_str) == Some("janitor") {
+        return crate::host_janitor::cli(&args[1..]);
+    }
     let json_output = args.iter().any(|arg| arg == "--json");
     if args.iter().any(|arg| arg == "-h" || arg == "--help") {
         print!("{USAGE}");
