@@ -1101,9 +1101,43 @@ pub(crate) fn move_worktree_to_trash(
         pool,
         worktree,
         session_id,
-        false,
+        TrashMove::Checkout,
         record_pending,
     )
+}
+
+/// [`move_worktree_to_trash`] for an orphaned checkout: its Git registration
+/// is gone, so none is looked up, locked against or removed; everything else
+/// (the pool, the start reservation, environments, the identity row and the
+/// exclusive rename) is the same.
+pub(crate) fn move_orphan_worktree_to_trash(
+    repo: &crate::git::GitRepo,
+    common_dir: &Path,
+    pool: &Path,
+    worktree: &Path,
+    session_id: i64,
+    record_pending: &mut dyn FnMut(&Path, &str, TrashRow) -> Result<(), String>,
+) -> Result<TrashedCheckout, String> {
+    move_worktree_to_trash_as(
+        repo,
+        common_dir,
+        pool,
+        worktree,
+        session_id,
+        TrashMove::Orphan,
+        record_pending,
+    )
+}
+
+/// What [`move_worktree_to_trash_as`] moves.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrashMove {
+    /// The session's registered checkout.
+    Checkout,
+    /// A checkout whose registration is gone.
+    Orphan,
+    /// A submit verification slot.
+    Verification,
 }
 
 /// [`move_worktree_to_trash`] for a broker-created worktree that is not the
@@ -1125,7 +1159,7 @@ pub(crate) fn move_verification_worktree_to_trash(
         pool,
         worktree,
         session_id,
-        true,
+        TrashMove::Verification,
         record_pending,
     )
 }
@@ -1136,9 +1170,10 @@ fn move_worktree_to_trash_as(
     pool: &Path,
     worktree: &Path,
     session_id: i64,
-    verification: bool,
+    kind: TrashMove,
     record_pending: &mut dyn FnMut(&Path, &str, TrashRow) -> Result<(), String>,
 ) -> Result<TrashedCheckout, String> {
+    let verification = kind == TrashMove::Verification;
     let _span = crate::phase_telemetry::span("checkout_trash_move");
     if worktree.parent() != Some(pool) {
         return Err(format!(
@@ -1155,17 +1190,23 @@ fn move_worktree_to_trash_as(
     if let Ok(main_root) = repo.main_root() {
         crate::start_reservation::refuse_if_start_in_progress(&main_root, worktree)?;
     }
-    let admin = registration_of(repo, common_dir, worktree)?;
-    match std::fs::read_to_string(admin.join("locked")) {
-        Ok(reason) if reason.trim() == crate::git::BROKER_WORKTREE_LOCK_REASON => {}
-        Ok(reason) => {
-            return Err(format!(
-                "the worktree is locked ({}); its lock is somebody else's protection",
-                reason.trim()
-            ));
+    let admin = if kind == TrashMove::Orphan {
+        None
+    } else {
+        Some(registration_of(repo, common_dir, worktree)?)
+    };
+    if let Some(admin) = &admin {
+        match std::fs::read_to_string(admin.join("locked")) {
+            Ok(reason) if reason.trim() == crate::git::BROKER_WORKTREE_LOCK_REASON => {}
+            Ok(reason) => {
+                return Err(format!(
+                    "the worktree is locked ({}); its lock is somebody else's protection",
+                    reason.trim()
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("cannot read the worktree lock: {error}")),
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("cannot read the worktree lock: {error}")),
     }
     let trash = open_trash(pool)?;
     let source = fstatat_nofollow(trash.pool.as_raw_fd(), &name)
@@ -1213,13 +1254,17 @@ fn move_worktree_to_trash_as(
     .map_err(|error| format!("cannot move the checkout into the trash: {error}"))?;
     crate::phase_telemetry::add("checkout_trashed", Duration::ZERO);
     crate::git::forget_cached_worktree_registration(worktree);
-    let registration_removed = match std::fs::remove_dir_all(&admin) {
-        Ok(()) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-        Err(_) => {
-            crate::phase_telemetry::add("checkout_trash_registration_left", Duration::ZERO);
-            false
-        }
+    let registration_removed = match &admin {
+        // An orphan has none to remove.
+        None => true,
+        Some(admin) => match std::fs::remove_dir_all(admin) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => {
+                crate::phase_telemetry::add("checkout_trash_registration_left", Duration::ZERO);
+                false
+            }
+        },
     };
     row.pending = false;
     Ok(TrashedCheckout {

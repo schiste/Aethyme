@@ -1301,8 +1301,45 @@ fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
     }
 }
 
+/// Why `broker start` reused a session instead of creating one.
+pub(super) struct AutoReuse {
+    candidate: crate::StartReuseCandidate,
+    /// The command that forces a new session for the same task.
+    force_new: String,
+}
+
+impl AutoReuse {
+    fn why(&self) -> String {
+        self.candidate.describe()
+    }
+
+    fn json(&self, dirty_paths: &[String], restore_status: &str) -> serde_json::Value {
+        serde_json::json!({
+            "dirty_paths": dirty_paths,
+            "restore_status": restore_status,
+            "reused": true,
+            "session_id": self.candidate.session_id,
+            "reason": self.candidate.reason.as_str(),
+            "pull_request": self.candidate.pull_request,
+            "owner": self.candidate.owner,
+            "parked": self.candidate.parked,
+            "why": self.why(),
+            "force_new": self.force_new,
+        })
+    }
+}
+
 /// `broker adopt`.
 pub(super) fn run_adopt(parsed: Parsed) -> Result<(), UsageError> {
+    run_adopt_with(parsed, None)
+}
+
+/// [`run_adopt`], also reporting that a plain `start` chose to reuse.
+pub(super) fn run_adopt_with(
+    parsed: Parsed,
+    auto_reuse: Option<&AutoReuse>,
+) -> Result<(), UsageError> {
+    let reuse_started = std::time::Instant::now();
     let context = session_context(&parsed)?;
     let path = parsed
         .positional
@@ -1387,6 +1424,62 @@ pub(super) fn run_adopt(parsed: Parsed) -> Result<(), UsageError> {
         agent_identity.as_deref(),
         context,
     )?;
+    if auto_reuse.is_some() {
+        // The reuse's own checkout preparation (a parked checkout's restore
+        // and the base refresh), as the start's allocation is for a new one.
+        crate::session_churn::record(
+            broker.store_ref(),
+            crate::session_churn::ChurnEvent::StartReuseHit,
+        );
+        crate::session_churn::record_prepare(broker.store_ref(), reuse_started.elapsed());
+    }
+    let restore_status: String = match &checkout_restored {
+        None => "the checkout was present; nothing was restored".into(),
+        Some(restored) => match &restored.snapshot {
+            Some(snapshot) => format!("restored from its snapshot: {}", snapshot.status),
+            None => format!(
+                "recreated on branch {} at {}",
+                restored.branch,
+                short_commit(&restored.head)
+            ),
+        },
+    };
+    let reuse_dirty_paths: Vec<String> = if auto_reuse.is_some() {
+        crate::GitRepo::discover(std::path::Path::new(&report.session.worktree_path))
+            .and_then(|repo| repo.dirty_paths())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if let Some(auto) = auto_reuse {
+        // On stderr so `--json` stays parseable: what an agent must know
+        // before it builds on a session it did not just create.
+        eprintln!(
+            "note: `start` reused session {} ({}); pass --new to create a new session instead",
+            report.session.id,
+            auto.why()
+        );
+        eprintln!("note: checkout restore: {restore_status}");
+        if reuse_dirty_paths.is_empty() {
+            eprintln!("note: the reused checkout has no uncommitted paths");
+        } else {
+            eprintln!(
+                "WARNING: the reused checkout has {} uncommitted path(s) from the earlier work: {}{}",
+                reuse_dirty_paths.len(),
+                reuse_dirty_paths
+                    .iter()
+                    .take(10)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                if reuse_dirty_paths.len() > 10 {
+                    ", ..."
+                } else {
+                    ""
+                }
+            );
+        }
+    }
     telemetry::set_metric_session(report.session.id);
     bind_caller_as_holder(broker.store(), report.session.id);
     let tab_rename = crate::chau7_mcp::rename_session_tab_if_applicable(
@@ -1457,6 +1550,16 @@ pub(super) fn run_adopt(parsed: Parsed) -> Result<(), UsageError> {
             object.insert("restore".into(), serde_json::to_value(restored)?);
             text = serde_json::to_string_pretty(&value)?;
         }
+        if let Some(auto) = auto_reuse
+            && let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&text)
+            && let Some(object) = value.as_object_mut()
+        {
+            object.insert(
+                "start_reuse".into(),
+                auto.json(&reuse_dirty_paths, &restore_status),
+            );
+            text = serde_json::to_string_pretty(&value)?;
+        }
         out!("{}", text);
     } else {
         if let Some(restored) = &checkout_restored {
@@ -1471,12 +1574,23 @@ pub(super) fn run_adopt(parsed: Parsed) -> Result<(), UsageError> {
                 session.worktree_path,
                 session.branch
             ),
-            crate::AdoptOutcome::Reused => out!(
-                "Reusing session {} — worktree {} on branch {}",
-                session.id,
-                session.worktree_path,
-                session.branch
-            ),
+            crate::AdoptOutcome::Reused => {
+                out!(
+                    "Reusing session {} — worktree {} on branch {}",
+                    session.id,
+                    session.worktree_path,
+                    session.branch
+                );
+                if let Some(auto) = auto_reuse {
+                    out!(
+                        "Reused session {} instead of creating a new one: {}. \
+                         To start a new session anyway: {}",
+                        session.id,
+                        auto.why(),
+                        auto.force_new
+                    );
+                }
+            }
             crate::AdoptOutcome::Replaced => out!(
                 "Replaced the prior session with session {} on the existing worktree — {} on branch {}",
                 session.id,
@@ -1663,10 +1777,51 @@ fn record_start_render_timings(
     telemetry::set_command_metric_details(serde_json::json!({"phase_timings_ms": phases}));
 }
 
+/// The reuse decision for a `start`, from the caller's identity and the
+/// existing sessions.
+fn plan_start_reuse(
+    broker: &mut Broker,
+    task: &str,
+    agent_identity: Option<&str>,
+    tab_flag: Option<&String>,
+) -> crate::StartReusePlan {
+    use crate::session_holder::{AGENT_PID_ENV, Caller, ProcessTable, caller_in};
+    let table = ProcessTable::snapshot();
+    let caller = match &table {
+        Some(table) => caller_in(table, std::env::var(AGENT_PID_ENV).ok().as_deref()),
+        None => Caller::Unidentified,
+    };
+    let tab_name = session_context_value(
+        tab_flag,
+        &["AETHYME_SESSION_TAB_NAME", "AETHYME_CHAU7_TAB_NAME"],
+    );
+    broker.plan_start_reuse(&crate::StartReuseRequest {
+        task,
+        pull_request: None,
+        agent_identity,
+        tab_name: tab_name.as_deref(),
+        caller: &caller,
+        table: table.as_ref(),
+    })
+}
+
+/// The suggestion a start prints when it created a session although
+/// existing ones of the caller match the same work.
+fn reuse_suggestion_json(plan: &crate::StartReusePlan, forced_new: bool) -> serde_json::Value {
+    serde_json::json!({
+        "reused": false,
+        "forced_new": forced_new,
+        "duplicate_candidates": plan.duplicate_candidates,
+        "reason": plan.suggestion_reason,
+        "suggestions": plan.suggestions,
+    })
+}
+
 pub(super) fn run_start(parsed: Parsed) -> Result<(), UsageError> {
     let command_started = std::time::Instant::now();
     Broker::reject_integration_based_review_task(parsed.pull_request)?;
     let context = session_context(&parsed)?;
+    let reuse_parsed = parsed.clone();
     let task = parsed
         .task
         .ok_or(UsageError::Message("start requires --task".into()))?;
@@ -1697,14 +1852,59 @@ pub(super) fn run_start(parsed: Parsed) -> Result<(), UsageError> {
         .as_ref()
         .map(|plan| plan.parent_tip.clone())
         .or_else(|| parsed.base.clone());
-    let allocation_started = std::time::Instant::now();
-    let allocation = broker.start_worktree_with_planned_paths_and_context_timed(
+    // Checkout lifecycle phase 6: continue the caller's own idle or parked
+    // session for the same work instead of creating another. `--new`, an
+    // explicit base and a stacked start always create.
+    let reuse_plan = plan_start_reuse(
+        &mut broker,
         &task,
-        &parsed.planned_paths,
         agent_identity.as_deref(),
-        context,
-        explicit_base.as_deref(),
+        parsed.tab_name.as_ref(),
     );
+    if !parsed.new_session
+        && explicit_base.is_none()
+        && let Some(candidate) = reuse_plan.reuse.clone()
+    {
+        let auto = AutoReuse {
+            force_new: format!(
+                "aethyme broker start --new --task {}",
+                serde_json::to_string(&task).unwrap_or_else(|_| "\"...\"".into())
+            ),
+            candidate,
+        };
+        let mut adopt = reuse_parsed;
+        adopt.reuse = true;
+        adopt.positional = vec![auto.candidate.worktree_path.clone()];
+        adopt.task = Some(task.clone());
+        let reused_id = auto.candidate.session_id;
+        drop(broker);
+        match run_adopt_with(adopt, Some(&auto)) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                let reason = match &error {
+                    UsageError::Message(message) | UsageError::Exit { message, .. } => {
+                        message.clone()
+                    }
+                    _ => "the reuse was refused".to_string(),
+                };
+                eprintln!(
+                    "note: could not reuse session {reused_id} ({reason}); starting a new session instead"
+                );
+                broker = open_broker(parsed.read_only_snapshot)?;
+            }
+        }
+    }
+    let allocation_started = std::time::Instant::now();
+    let allocation = {
+        let _span = crate::phase_telemetry::span("session_start_checkout_prepare");
+        broker.start_worktree_with_planned_paths_and_context_timed(
+            &task,
+            &parsed.planned_paths,
+            agent_identity.as_deref(),
+            context,
+            explicit_base.as_deref(),
+        )
+    };
     let allocation_ms = u64::try_from(allocation_started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let crate::broker::TimedStartReport {
         report,
@@ -1722,6 +1922,20 @@ pub(super) fn run_start(parsed: Parsed) -> Result<(), UsageError> {
     };
     phase_timings_ms.insert("broker_open".into(), open_ms);
     phase_timings_ms.insert("session_allocation".into(), allocation_ms);
+    {
+        use crate::session_churn::{ChurnEvent, record, record_prepare};
+        record(broker.store_ref(), ChurnEvent::StartNew);
+        record_prepare(
+            broker.store_ref(),
+            std::time::Duration::from_millis(allocation_ms),
+        );
+        if reuse_plan.duplicate_candidates > 0 {
+            record(broker.store_ref(), ChurnEvent::StartDuplicateCandidate);
+        }
+        if !reuse_plan.suggestions.is_empty() {
+            record(broker.store_ref(), ChurnEvent::StartReuseSuggested);
+        }
+    }
     let stack = match &stack_plan {
         Some(plan) => Some(broker.record_session_stack(report.session.id, plan)?),
         None => None,
@@ -1804,14 +2018,21 @@ pub(super) fn run_start(parsed: Parsed) -> Result<(), UsageError> {
             Some(&phase_timings_ms),
             Some(&scratch),
         )?;
-        match (&stack, &stack_plan) {
-            (Some(stack), Some(plan)) => {
+        let reuse_note = (reuse_plan.duplicate_candidates > 0 || parsed.new_session)
+            .then(|| reuse_suggestion_json(&reuse_plan, parsed.new_session));
+        match (&stack, &stack_plan, reuse_note) {
+            (None, _, None) => out!("{rendered}"),
+            (stack, plan, reuse_note) => {
                 let mut value: serde_json::Value = serde_json::from_str(&rendered)?;
-                value["stack"] = serde_json::to_value(stack)?;
-                value["stack"]["parent_pushed"] = serde_json::json!(plan.parent_pushed);
+                if let (Some(stack), Some(plan)) = (stack, plan) {
+                    value["stack"] = serde_json::to_value(stack)?;
+                    value["stack"]["parent_pushed"] = serde_json::json!(plan.parent_pushed);
+                }
+                if let Some(note) = reuse_note {
+                    value["start_reuse"] = note;
+                }
                 out!("{}", serde_json::to_string_pretty(&value)?);
             }
-            _ => out!("{rendered}"),
         }
     } else {
         record_start_response_timings(&mut phase_timings_ms, command_started, response_started);
@@ -1875,6 +2096,21 @@ pub(super) fn run_start(parsed: Parsed) -> Result<(), UsageError> {
             out!("{line}");
         }
         render_duplicate_work(session.id, &broker.duplicate_work_for(session));
+        if let Some(reason) = reuse_plan.suggestion_reason
+            && !parsed.new_session
+        {
+            for candidate in &reuse_plan.suggestions {
+                out!(
+                    "suggestion: session {} ({}) looks like the same work ({}); {reason}, so a \
+                     new session was created. To continue it instead: cd {} && aethyme broker \
+                     start --reuse --task \"...\"",
+                    candidate.session_id,
+                    candidate.status.as_str(),
+                    candidate.describe(),
+                    candidate.worktree_path
+                );
+            }
+        }
         // Transcript archiving on by default: while the first-run wait runs,
         // say so where a person starting work will read it.
         for line in crate::transcripts::start_notice_lines() {

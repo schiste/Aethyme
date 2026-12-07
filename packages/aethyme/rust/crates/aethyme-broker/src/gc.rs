@@ -10230,6 +10230,9 @@ impl Broker {
         self.run_gate_log_retention_lane();
         // Aged gate result rows of closed sessions and their logs: once an hour.
         self.run_gate_row_expiry_lane();
+        // Artifact-use locks and markers left behind by retired or removed
+        // checkouts and killed producers: once an hour, capped per run.
+        self.run_artifact_use_reconcile_lane();
         let artifact_pending = self.artifact_sweep_backlog_pending()?
             && crate::AutoCleanupPolicy::artifact_sweep_allowed(self.main_root());
         let checkout_cleanup_pending = self.auto_checkout_cleanup_recovery_requested()?;

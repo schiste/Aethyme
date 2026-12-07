@@ -1,6 +1,6 @@
 exit: 0
 --- stdout
-  aethyme broker start --task <text> [--short-name <name>] [--base <ref>|--stack-on <session-id>] [--pull-request <number>] [--path <repo-path>]... [--agent <name-and-email>] [--repo-name <name>] [--tab-name <name>] [--ai-provider <provider>] [--json]
+  aethyme broker start --task <text> [--short-name <name>] [--new] [--base <ref>|--stack-on <session-id>] [--pull-request <number>] [--path <repo-path>]... [--agent <name-and-email>] [--repo-name <name>] [--tab-name <name>] [--ai-provider <provider>] [--json]
       Create a broker-managed worktree + branch and register a session,
       atomically claiming every reviewed --path, but do not spawn a process.
       Prefer this over adopting the main
@@ -10,6 +10,10 @@ exit: 0
       branch starts at that session's tip, its draft PR targets that branch,
       `sync` follows it, and when the parent PR merges the broker retargets
       this PR onto the default branch (or the nearest unmerged ancestor).
+      When exactly one stale or parked session of this tab, whose holder is
+      gone, has the same task, `start` continues it (restoring a parked
+      checkout, listing its uncommitted paths) and says so; --new always
+      creates a new session. Other matches only print a suggestion.
   aethyme broker start --task <text> --cmd <command> [--short-name <name>] [--pull-request <number>] [--agent <identity>] [--repo-name <name>] [--tab-name <name>] [--ai-provider <provider>] [--json]
       Create a worktree + branch and spawn <command> in it (sh -c),
       logging to .aethyme/logs/.

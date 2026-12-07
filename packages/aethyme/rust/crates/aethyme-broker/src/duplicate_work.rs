@@ -276,6 +276,238 @@ impl Broker {
     }
 }
 
+/// A `start` request, as far as reuse planning needs it.
+pub struct StartReuseRequest<'a> {
+    pub task: &'a str,
+    /// A pull request named with `--pr`, when the caller gave one.
+    pub pull_request: Option<i64>,
+    pub agent_identity: Option<&'a str>,
+    pub tab_name: Option<&'a str>,
+    pub caller: &'a crate::session_holder::Caller,
+    /// The process table the holder checks use. `None` when it could not be
+    /// taken: a session with a recorded holder is then never reused.
+    pub table: Option<&'a crate::session_holder::ProcessTable>,
+}
+
+/// An existing idle or parked session that a new start could reuse.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct StartReuseCandidate {
+    pub session_id: i64,
+    pub worktree_path: String,
+    pub status: SessionStatus,
+    /// The session's checkout is parked: reuse restores it.
+    pub parked: bool,
+    pub reason: DuplicateWorkReason,
+    pub pull_request: Option<i64>,
+    /// How the caller relates to it: `holder` (the caller is its recorded
+    /// holder), `tab` (same tab name) or `agent_identity` (the shared
+    /// identity string only: never ownership). `None` when unrelated.
+    pub owner: Option<&'static str>,
+    /// The match is strong enough to reuse on: the same normalized task, or
+    /// the pull request the caller named explicitly. A PR number merely
+    /// written in a task, or a shared file path, is not.
+    pub strong: bool,
+    /// The recorded holder is proven gone (process and start time).
+    pub holder_gone: bool,
+}
+
+impl StartReuseCandidate {
+    /// Whether a plain `start` may continue this session on its own: the
+    /// caller owns it by tab, its holder is proven gone, it is stale or
+    /// parked (not merely idle: a live agent may be waiting), and the match
+    /// is strong.
+    pub(crate) fn reusable(&self) -> bool {
+        self.strong
+            && self.holder_gone
+            && self.owner == Some("tab")
+            && (self.parked || self.status == SessionStatus::Stale)
+    }
+
+    /// Why this session is the one to continue, in words.
+    pub fn describe(&self) -> String {
+        let why = match (self.reason, self.pull_request) {
+            (DuplicateWorkReason::SameTask, _) => "its task is the same".to_string(),
+            (_, Some(pr)) => format!("it works on PR #{pr}"),
+            (reason, None) => reason.describe(None),
+        };
+        let owner = match self.owner {
+            Some("holder") => "held by this agent",
+            Some("tab") => "from this tab",
+            Some(_) => "of the same agent identity",
+            None => "owned by someone else",
+        };
+        format!(
+            "{why}, it is {}{}, and it is {owner}",
+            self.status.as_str(),
+            if self.parked {
+                " with a parked checkout"
+            } else {
+                ""
+            }
+        )
+    }
+}
+
+/// What `broker start` should do about existing sessions.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StartReusePlan {
+    /// Exactly one session this caller owns matches strongly: continue it.
+    pub reuse: Option<StartReuseCandidate>,
+    /// Sessions this caller owns that match, when that is not enough to
+    /// reuse (several, or a weak match): printed as a suggestion only.
+    pub suggestions: Vec<StartReuseCandidate>,
+    pub suggestion_reason: Option<&'static str>,
+    /// Idle or parked sessions of anyone that match the new task, PR or
+    /// branch: what `session_start_duplicate_candidate` counts.
+    pub duplicate_candidates: usize,
+}
+
+/// The recorded holder of a session, as it bears on reusing it.
+enum HolderRelation {
+    /// The caller itself.
+    Caller,
+    /// No holder was ever recorded.
+    Unbound,
+    /// The recorded holder is no longer running.
+    Gone,
+    /// A different agent is running that session.
+    Live,
+    /// Its holder cannot be judged (no process table, unreadable record).
+    Unknown,
+}
+
+fn holder_relation(
+    store: &crate::BrokerStore,
+    session_id: i64,
+    request: &StartReuseRequest<'_>,
+) -> HolderRelation {
+    let Ok(latest) = store.latest_session_holder_event(session_id) else {
+        return HolderRelation::Unknown;
+    };
+    let Some(event) = latest else {
+        return HolderRelation::Unbound;
+    };
+    let Some(holder) = event
+        .payload_json
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<crate::session_holder::AgentProcess>(text).ok())
+    else {
+        return HolderRelation::Unknown;
+    };
+    if matches!(request.caller, crate::session_holder::Caller::Agent(agent) if *agent == holder) {
+        return HolderRelation::Caller;
+    }
+    match request.table {
+        Some(table) if table.is_alive(&holder) => HolderRelation::Live,
+        Some(_) => HolderRelation::Gone,
+        None => HolderRelation::Unknown,
+    }
+}
+
+impl Broker {
+    /// Decide whether a `start` without `--new` continues an existing
+    /// session. Reuse needs exactly one idle or parked session of this
+    /// session of this caller's tab that is stale or parked, whose recorded
+    /// holder is proven gone, with the same task (or an explicitly named
+    /// PR). Idle sessions, ones the caller itself holds (a subagent or fork
+    /// of the same agent shares its holder), unbound ones and anything held
+    /// by a live agent are suggestions at most.
+    pub fn plan_start_reuse(&mut self, request: &StartReuseRequest<'_>) -> StartReusePlan {
+        let _span = crate::phase_telemetry::span("start_reuse_plan");
+        let prs_by_head = self.cached_open_prs_by_head();
+        let (task_paths, task_words) = task_evidence(request.task);
+        let mut task_prs = pr_numbers_in_task(request.task);
+        task_prs.extend(request.pull_request);
+        let mine = Target {
+            branch: String::new(),
+            own_pr: None,
+            task_prs,
+            task_paths,
+            task_words,
+        };
+        let main_root = self.main_root().to_string_lossy().into_owned();
+        let agents = self
+            .agents_where(crate::clock::epoch_ms(), |other| {
+                other.worktree_path != main_root
+                    && compare(&mine, &duplicate_target(other, &prs_by_head)).is_some()
+            })
+            .unwrap_or_default();
+        let mut plan = StartReusePlan::default();
+        let mut owned = Vec::new();
+        for agent in &agents {
+            let session = &agent.session;
+            let parked = self.parked_checkout(session.id).is_some();
+            let waiting = parked
+                || matches!(
+                    agent.derived_status,
+                    SessionStatus::Idle | SessionStatus::Stale
+                );
+            if agent.derived_status.is_closed() || !waiting {
+                continue;
+            }
+            let Some((reason, pull_request)) =
+                compare(&mine, &duplicate_target(session, &prs_by_head))
+            else {
+                continue;
+            };
+            plan.duplicate_candidates += 1;
+            let relation = holder_relation(self.store_ref(), session.id, request);
+            let tab_match = request
+                .tab_name
+                .is_some_and(|tab| session.tab_name.as_deref() == Some(tab));
+            let owner = if matches!(relation, HolderRelation::Caller) {
+                Some("holder")
+            } else if tab_match {
+                Some("tab")
+            } else if request
+                .agent_identity
+                .is_some_and(|identity| session.agent_identity.as_deref() == Some(identity))
+            {
+                Some("agent_identity")
+            } else {
+                None
+            };
+            // A session another live agent runs, or whose holder cannot be
+            // judged, is never touched by a plain start, not even to suggest.
+            let free = matches!(
+                relation,
+                HolderRelation::Caller | HolderRelation::Unbound | HolderRelation::Gone
+            );
+            if owner.is_none() || !free {
+                continue;
+            }
+            let theirs = duplicate_target(session, &prs_by_head);
+            let explicit_pr = request
+                .pull_request
+                .is_some_and(|pr| theirs.own_pr == Some(pr) || theirs.task_prs.contains(&pr));
+            owned.push(StartReuseCandidate {
+                session_id: session.id,
+                worktree_path: session.worktree_path.clone(),
+                status: agent.derived_status,
+                parked,
+                reason,
+                pull_request,
+                owner,
+                strong: reason == DuplicateWorkReason::SameTask || explicit_pr,
+                holder_gone: matches!(relation, HolderRelation::Gone),
+            });
+        }
+        if owned.len() == 1 && owned[0].reusable() {
+            plan.reuse = owned.pop();
+        } else if !owned.is_empty() {
+            plan.suggestion_reason = Some(if owned.len() > 1 {
+                "more than one of your sessions matches"
+            } else {
+                "it cannot be continued automatically: only a stale or parked session \
+                 whose holder is gone, from this tab, with the same task or an explicit \
+                 PR, is"
+            });
+            plan.suggestions = owned;
+        }
+        plan
+    }
+}
+
 /// Sessions in `agents` that look like the same work as `session`.
 fn duplicates_among(
     session: &Session,

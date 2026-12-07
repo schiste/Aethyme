@@ -709,6 +709,7 @@ impl SubmitCapture {
         wait: bool,
         open: &mut OpenStore<'_>,
     ) -> SubmitCaptureReport {
+        let _span = crate::phase_telemetry::span("submit_collaboration_capture");
         let mut report = self.run_capture(base_ref, head, wait, open);
         report.ignored_settings = self.ignored.clone();
         report

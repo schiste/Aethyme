@@ -2687,6 +2687,10 @@ pub(crate) fn run_snapshot_git(
         "core.untrackedCache=false",
         "-c",
         "core.ignoreStat=false",
+        "-c",
+        "core.trustctime=true",
+        "-c",
+        "core.checkStat=default",
     ];
     isolated.extend_from_slice(args);
     let args = isolated.as_slice();
@@ -3824,12 +3828,17 @@ pub(crate) enum SeedFallback {
     TimestampNotKept,
     /// An entry is assume-unchanged or skip-worktree.
     EntryFlags,
-    /// The index names another tree than HEAD (staged changes).
+    /// The index still names another tree than HEAD after staged entries
+    /// were put back (unmerged entries, or too many differences).
     IndexNotHead,
     /// An attribute or setting converts content between files and Git.
     ContentConversion,
     /// A Git command failed or printed something unexpected.
     GitFailed,
+    /// The checkout's file system is not known to keep a real inode change
+    /// time and inode number (exFAT, FAT, SMB, NFS and the like synthesize
+    /// or do not maintain them), so stat data cannot vouch for content.
+    FsUntrusted,
 }
 
 impl SeedFallback {
@@ -3843,6 +3852,7 @@ impl SeedFallback {
             Self::IndexNotHead => "tree_hash_seed_fallback_index_not_head",
             Self::ContentConversion => "tree_hash_seed_fallback_content_conversion",
             Self::GitFailed => "tree_hash_seed_fallback_git_failed",
+            Self::FsUntrusted => "tree_hash_seed_fs_untrusted",
         }
     }
 }
@@ -3851,7 +3861,10 @@ impl SeedFallback {
 /// modification time, so Git's racy-clean rule judges the copy's entries
 /// against the moment the original was written. A copy taken while the
 /// index was being rewritten is refused.
-fn copy_index_with_its_timestamp(index: &Path, destination: &Path) -> Result<(), SeedFallback> {
+pub(crate) fn copy_index_with_its_timestamp(
+    index: &Path,
+    destination: &Path,
+) -> Result<(), SeedFallback> {
     let before = std::fs::metadata(index).map_err(|_| SeedFallback::Unreadable)?;
     let modified = before.modified().map_err(|_| SeedFallback::Unreadable)?;
     let bytes = std::fs::read(index).map_err(|_| SeedFallback::Unreadable)?;
@@ -3879,6 +3892,145 @@ fn copy_index_with_its_timestamp(index: &Path, destination: &Path) -> Result<(),
     Ok(())
 }
 
+/// Whether the file system holding `path` keeps a real inode change time and
+/// inode number, which the seeded hash relies on to notice a same-size edit
+/// whose modification time was put back. Only file systems known to do so
+/// say yes: APFS and HFS+ on macOS; ext2/3/4, xfs, btrfs, zfs and tmpfs on
+/// Linux. exFAT, FAT, SMB, NFS, FUSE and anything unknown, and any error,
+/// say no. One `statfs` call, cheap enough not to cache.
+pub(crate) fn filesystem_keeps_ctime_and_inode(path: &Path) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let mut stat = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+        // SAFETY: `c_path` is NUL terminated and `stat` is writable storage of
+        // the type statfs fills; it is read only after a successful call.
+        if unsafe { libc::statfs(c_path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+            return false;
+        }
+        // SAFETY: the successful call initialized the structure.
+        let stat = unsafe { stat.assume_init() };
+        #[cfg(target_os = "macos")]
+        {
+            let name: Vec<u8> = stat
+                .f_fstypename
+                .iter()
+                .take_while(|byte| **byte != 0)
+                .map(|byte| *byte as u8)
+                .collect();
+            matches!(name.as_slice(), b"apfs" | b"hfs")
+        }
+        #[cfg(target_os = "linux")]
+        {
+            const KNOWN: [i64; 5] = [
+                0xEF53,      // ext2, ext3, ext4
+                0x5846_5342, // xfs
+                0x9123_683E, // btrfs
+                0x2FC1_2FC1, // zfs
+                0x0102_1994, // tmpfs
+            ];
+            // `f_type` is i64 on glibc x86_64 but a narrower or unsigned type on
+            // other Linux targets, so the cast stays.
+            #[allow(clippy::unnecessary_cast)]
+            let kind = stat.f_type as i64;
+            KNOWN.contains(&kind)
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        std::mem::drop(path);
+        false
+    }
+}
+
+/// A Git command run against the seeded index.
+type SeededGit<'a> = dyn Fn(&[&str], &mut bool) -> Result<Vec<u8>, SeedFallback> + 'a;
+
+/// The most staged-vs-HEAD differences the seeded hash will repair; more
+/// than this is rare enough that the full hash is the simpler answer.
+const SEED_STAGED_REPAIR_LIMIT: usize = 2_000;
+
+/// Put every index entry that differs from HEAD back to HEAD's version in the
+/// seeded index. An index that has staged edits, additions or removals is
+/// then equal to `read-tree HEAD` apart from stat data, which is exactly what
+/// the full hash starts from. Unmerged entries, too many differences, or an
+/// unexpected listing decline (the caller's `write-tree` check still proves
+/// the outcome).
+fn repair_staged_entries(git: &SeededGit<'_>, quiescent: &mut bool) -> Result<(), SeedFallback> {
+    let listed = git(
+        &[
+            "diff-index",
+            "--cached",
+            "--raw",
+            "--no-renames",
+            "--no-abbrev",
+            "-z",
+            "HEAD",
+            "--",
+        ],
+        quiescent,
+    )?;
+    if listed.is_empty() {
+        return Ok(());
+    }
+    // `-z` output: ":<old mode> <new mode> <old sha> <new sha> <status>" NUL
+    // <path> NUL, repeated.
+    let mut restore: Vec<String> = Vec::new();
+    let mut remove: Vec<Vec<u8>> = Vec::new();
+    let mut fields = listed.split(|byte| *byte == 0).filter(|f| !f.is_empty());
+    while let Some(meta) = fields.next() {
+        let path = fields.next().ok_or(SeedFallback::GitFailed)?;
+        let meta = std::str::from_utf8(meta).map_err(|_| SeedFallback::GitFailed)?;
+        let mut parts = meta
+            .strip_prefix(':')
+            .ok_or(SeedFallback::GitFailed)?
+            .split(' ');
+        let (Some(old_mode), Some(_), Some(old_sha), Some(_), Some(status)) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            return Err(SeedFallback::GitFailed);
+        };
+        match status {
+            "A" => remove.push(path.to_vec()),
+            "M" | "T" | "D" => {
+                let path = std::str::from_utf8(path).map_err(|_| SeedFallback::GitFailed)?;
+                restore.push(format!("{old_mode},{old_sha},{path}"));
+            }
+            // Unmerged or anything unknown: the full hash.
+            _ => return Err(SeedFallback::IndexNotHead),
+        }
+        if restore.len() + remove.len() > SEED_STAGED_REPAIR_LIMIT {
+            return Err(SeedFallback::IndexNotHead);
+        }
+    }
+    // Removals first, so a file/directory swap does not collide.
+    for chunk in remove.chunks(200) {
+        let paths = chunk
+            .iter()
+            .map(|path| std::str::from_utf8(path).map_err(|_| SeedFallback::GitFailed))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut args: Vec<&str> = vec!["update-index", "--force-remove", "--"];
+        args.extend(paths);
+        git(&args, quiescent)?;
+    }
+    for chunk in restore.chunks(200) {
+        let mut args: Vec<&str> = vec!["update-index", "--add", "--replace"];
+        for entry in chunk {
+            args.push("--cacheinfo");
+            args.push(entry);
+        }
+        git(&args, quiescent)?;
+    }
+    Ok(())
+}
+
 /// Whether any tracked path has an attribute that makes Git convert content
 /// on its way in or out (`text`, `eol`, `crlf`, `filter`, `ident`,
 /// `working-tree-encoding`): set, or set to a value. Unspecified and unset
@@ -3890,34 +4042,52 @@ fn attributes_convert_content(
     paths: &[u8],
 ) -> Result<bool, SeedFallback> {
     let _span = crate::phase_telemetry::span("tree_hash_seed_attributes");
+    let args = [
+        "check-attr",
+        "--stdin",
+        "-z",
+        "text",
+        "eol",
+        "crlf",
+        "filter",
+        "ident",
+        "working-tree-encoding",
+    ];
     let mut command = git_command();
     command
-        .args([
-            "check-attr",
-            "--stdin",
-            "-z",
-            "text",
-            "eol",
-            "crlf",
-            "filter",
-            "ident",
-            "working-tree-encoding",
-        ])
+        .args(args)
         .current_dir(root)
         .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_INDEX_FILE", index_file)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-    let mut child = command.spawn().map_err(|_| SeedFallback::GitFailed)?;
-    let mut stdin = child.stdin.take().ok_or(SeedFallback::GitFailed)?;
-    let input = paths.to_vec();
-    let writer = std::thread::spawn(move || stdin.write_all(&input));
-    let output = child
-        .wait_with_output()
+        .env("GIT_INDEX_FILE", index_file);
+    // Bounded like every other Git call of the hash: the paths come from a
+    // file (the bounded runner feeds stdin from one), and a stalled child
+    // ends at the git deadline instead of holding a lifecycle claim. A
+    // timeout is `GitFailed`, which the caller answers with the full hash.
+    let mut input = tempfile::tempfile().map_err(|_| SeedFallback::GitFailed)?;
+    input
+        .write_all(paths)
+        .and_then(|()| input.seek(SeekFrom::Start(0)).map(|_| ()))
         .map_err(|_| SeedFallback::GitFailed)?;
-    let written = writer.join().map_err(|_| SeedFallback::GitFailed)?;
-    if written.is_err() || !output.status.success() {
+    let args_display = args.join(" ");
+    let started = Instant::now();
+    let deadline = effective_git_deadline(&args_display, git_timeout(), started)
+        .map_err(|_| SeedFallback::GitFailed)?;
+    let budget =
+        remaining_git_budget(&args_display, deadline).map_err(|_| SeedFallback::GitFailed)?;
+    let output = match crate::bounded_output::output_with_input_limited(
+        &mut command,
+        input,
+        budget,
+        MAX_WORKING_TREE_HASH_OUTPUT_BYTES,
+    ) {
+        Ok(crate::bounded_output::LimitedOutput::Completed(output)) => output,
+        Ok(_) => {
+            note_git_timeout();
+            return Err(SeedFallback::GitFailed);
+        }
+        Err(_) => return Err(SeedFallback::GitFailed),
+    };
+    if !output.status.success() {
         return Err(SeedFallback::GitFailed);
     }
     // `-z` output: <path> NUL <attribute> NUL <value> NUL, repeated.
@@ -8458,6 +8628,10 @@ impl GitRepo {
     /// checkout the broker itself just created from a commit and that only
     /// the broker has touched since (a submit verification slot).
     ///
+    /// Not only for broker-made slots: `snapshot::working_tree_hash_of` uses
+    /// it for any checkout (the snapshot reuse check, the recheck under the
+    /// lifecycle claim and the restore verification).
+    ///
     /// The full hash re-reads every tracked file because its private index
     /// starts from `read-tree HEAD`, with no stat data. This one starts the
     /// private index from a copy of the checkout's own index, with the copy's
@@ -8467,8 +8641,9 @@ impl GitRepo {
     /// `git status` would. Git compares mtime, ctime, size, inode and owner;
     /// stat checking, trusting ctime and the default stat check are forced,
     /// and fsmonitor and the untracked cache are disabled. It answers only when it can prove
-    /// the seeded index equals a fresh `read-tree HEAD` apart from stat data,
-    /// and that no attribute or setting converts content between the files
+    /// the seeded index equals a fresh `read-tree HEAD` apart from stat data
+    /// (staged differences are put back to HEAD's version first, so only
+    /// those entries are re-read), and that no attribute or setting converts content between the files
     /// and Git (where a fresh checkout can re-hash to a different tree than
     /// the commit's): every other case, and any error, takes the full hash.
     /// Each outcome is counted (`tree_hash_seeded`,
@@ -8499,6 +8674,9 @@ impl GitRepo {
     ) -> Result<String, SeedFallback> {
         if std::env::var_os(TREE_HASH_SEED_ENV).is_some_and(|value| value == "off") {
             return Err(SeedFallback::SwitchedOff);
+        }
+        if !filesystem_keeps_ctime_and_inode(&self.root) {
+            return Err(SeedFallback::FsUntrusted);
         }
         let _span = crate::phase_telemetry::span("tree_hash_seeded_total");
         let index_dir = self
@@ -8551,6 +8729,14 @@ impl GitRepo {
                 }
             };
             copy_index_with_its_timestamp(&index, tmp)?;
+        }
+        // Entries that differ from HEAD (staged edits, additions, removals)
+        // are put back to HEAD's version, so only they lose their stat data
+        // and every other entry keeps its; the `write-tree` check below then
+        // proves the seeded index names exactly HEAD's tree.
+        {
+            let _span = crate::phase_telemetry::span("tree_hash_seed_staged_repair");
+            repair_staged_entries(&git, writers_quiescent)?;
         }
         let checks = crate::phase_telemetry::span("tree_hash_seed_checks");
         // Entry flags: an assume-unchanged (lowercase tag) or skip-worktree
@@ -15759,12 +15945,158 @@ mod seeded_tree_hash_tests {
     }
 
     #[test]
-    fn staged_content_falls_back_to_the_full_hash() {
+    fn staged_content_is_put_back_and_matches_the_full_hash() {
         let slot = Slot::new(None);
+        let fresh = slot.full();
         std::fs::write(slot.path("a.txt"), "staged\n").unwrap();
         git(slot.slot.root(), &["add", "a.txt"]);
+        // Staged edit, then the working file edited again.
+        std::fs::write(slot.path("a.txt"), "staged and then more\n").unwrap();
+        assert_ne!(slot.assert_seeded_matches("staged then edited"), fresh);
+        // Staged edit, working file back to HEAD's content.
         std::fs::write(slot.path("a.txt"), "alpha\n").unwrap();
-        slot.assert_falls_back(SeedFallback::IndexNotHead);
+        assert_eq!(slot.assert_seeded_matches("staged then reverted"), fresh);
+    }
+
+    #[test]
+    fn staged_additions_removals_renames_and_modes_match_the_full_hash() {
+        let slot = Slot::new(None);
+        let root = slot.slot.root();
+
+        // A new file, staged.
+        std::fs::write(slot.path("dir/added.txt"), "added\n").unwrap();
+        git(root, &["add", "dir/added.txt"]);
+        slot.assert_seeded_matches("staged addition");
+        // ... and then deleted from the working tree.
+        std::fs::remove_file(slot.path("dir/added.txt")).unwrap();
+        slot.assert_seeded_matches("staged addition, file deleted");
+
+        // Removed from the index but kept on disk (becomes untracked).
+        git(root, &["rm", "-q", "--cached", "dir/b.txt"]);
+        slot.assert_seeded_matches("staged removal, file kept");
+        // Removed from both.
+        std::fs::remove_file(slot.path("dir/b.txt")).unwrap();
+        slot.assert_seeded_matches("staged removal, file deleted");
+
+        // A staged rename with an edit.
+        git(root, &["mv", "a.txt", "renamed.txt"]);
+        std::fs::write(slot.path("renamed.txt"), "alpha, renamed and edited\n").unwrap();
+        slot.assert_seeded_matches("staged rename");
+
+        // Staged mode change.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(slot.path("crlf.txt"))
+                .unwrap()
+                .permissions();
+            let mut changed = mode.clone();
+            changed.set_mode(0o755);
+            std::fs::set_permissions(slot.path("crlf.txt"), changed).unwrap();
+            git(root, &["add", "crlf.txt"]);
+            slot.assert_seeded_matches("staged mode change");
+            std::fs::set_permissions(slot.path("crlf.txt"), mode).unwrap();
+            slot.assert_seeded_matches("staged mode change, reverted on disk");
+        }
+    }
+
+    #[test]
+    fn ignored_files_staged_or_unstaged_match_the_full_hash() {
+        let slot = Slot::new(None);
+        let root = slot.slot.root();
+        let exclude = super::run_git(root, &["rev-parse", "--git-path", "info/exclude"]).unwrap();
+        let exclude = root.join(exclude.trim());
+        std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+        std::fs::write(&exclude, "*.log\n").unwrap();
+        // Force-added ignored file: the full hash leaves it out.
+        std::fs::write(slot.path("forced.log"), "forced\n").unwrap();
+        git(root, &["add", "-f", "forced.log"]);
+        slot.assert_seeded_matches("force-added ignored file");
+        // A tracked file that became ignored and left the index.
+        std::fs::write(slot.path("dir/tracked.log"), "tracked\n").unwrap();
+        git(root, &["add", "-f", "dir/tracked.log"]);
+        git(root, &["commit", "-qm", "track a log"]);
+        git(root, &["rm", "-q", "--cached", "dir/tracked.log"]);
+        slot.assert_seeded_matches("ignored file removed from the index");
+    }
+
+    #[test]
+    fn intent_to_add_and_type_changes_match_the_full_hash() {
+        let slot = Slot::new(None);
+        let root = slot.slot.root();
+        std::fs::write(slot.path("dir/intent.txt"), "intent\n").unwrap();
+        git(root, &["add", "-N", "dir/intent.txt"]);
+        slot.assert_seeded_matches("intent to add");
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(slot.path("a.txt")).unwrap();
+            std::os::unix::fs::symlink("dir/b.txt", slot.path("a.txt")).unwrap();
+            slot.assert_seeded_matches("file replaced by a symlink");
+            git(root, &["add", "a.txt"]);
+            slot.assert_seeded_matches("staged type change");
+        }
+    }
+
+    #[test]
+    fn an_unmerged_index_falls_back_to_the_full_hash() {
+        let slot = Slot::new(None);
+        let root = slot.slot.root();
+        git(root, &["checkout", "-q", "-b", "side"]);
+        std::fs::write(slot.path("a.txt"), "side\n").unwrap();
+        git(root, &["commit", "-qam", "side"]);
+        git(root, &["checkout", "-q", "-b", "other", "HEAD~1"]);
+        std::fs::write(slot.path("a.txt"), "other\n").unwrap();
+        git(root, &["commit", "-qam", "other"]);
+        let merge = super::run_isolated_graph_git(root, &["merge", "side"]);
+        assert!(merge.is_err(), "the merge must conflict");
+        let seeded = slot.seeded();
+        assert!(seeded.is_err(), "{seeded:?}");
+        let public = slot
+            .slot
+            .working_tree_hash_observation_for_fresh_checkout()
+            .result
+            .unwrap();
+        assert_eq!(public, slot.full());
+    }
+
+    #[test]
+    fn an_expired_deadline_makes_the_attribute_check_fall_back() {
+        let slot = Slot::new(None);
+        let index = slot.slot.root().join(
+            super::run_git(slot.slot.root(), &["rev-parse", "--git-path", "index"])
+                .unwrap()
+                .trim(),
+        );
+        let paths = b"a.txt\0";
+        let index = index.to_string_lossy().into_owned();
+        assert_eq!(
+            super::attributes_convert_content(slot.slot.root(), &index, paths),
+            Ok(false)
+        );
+        let past = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap();
+        let _deadline = super::limit_git_until(past);
+        assert_eq!(
+            super::attributes_convert_content(slot.slot.root(), &index, paths),
+            Err(SeedFallback::GitFailed)
+        );
+    }
+
+    #[test]
+    fn only_file_systems_with_real_ctime_and_inode_are_trusted() {
+        assert!(!super::filesystem_keeps_ctime_and_inode(Path::new(
+            "/nonexistent/aethyme/path"
+        )));
+        #[cfg(target_os = "macos")]
+        {
+            // The system volume is APFS.
+            assert!(super::filesystem_keeps_ctime_and_inode(Path::new("/usr")));
+        }
+        assert_eq!(
+            SeedFallback::FsUntrusted.counter(),
+            "tree_hash_seed_fs_untrusted"
+        );
     }
 
     #[test]

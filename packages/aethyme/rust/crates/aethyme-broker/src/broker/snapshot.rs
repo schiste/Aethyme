@@ -36,7 +36,17 @@ use std::time::{Duration, Instant};
 
 use crate::git::{GitError, GitRepo, SnapshotGitCall, run_snapshot_git};
 
-use super::retire_operation::OPERATION_MARKERS;
+/// The markers whose presence says a merge, rebase, cherry-pick, revert or
+/// bisect is in progress.
+const OPERATION_MARKERS: [&str; 7] = [
+    "MERGE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "BISECT_LOG",
+    "rebase-merge",
+    "rebase-apply",
+    "sequencer",
+];
 
 /// Namespace of the snapshot refs.
 pub(crate) const SNAPSHOT_REF_PREFIX: &str = "refs/aethyme/snapshots/";
@@ -173,6 +183,68 @@ impl SnapshotError {
             // Not a failure: nothing was tried.
             Self::Sandboxed => "checkout_snapshot_skipped_sandboxed",
         }
+    }
+}
+
+/// Entries of `checkout_snapshot_failure_sample` kept per recorded run.
+const FAILURE_SAMPLE_MAX: usize = 5;
+/// Characters of a sampled failure message.
+const FAILURE_SAMPLE_MESSAGE_MAX: usize = 120;
+
+impl SnapshotError {
+    /// A short message for the failure sample: no path, no id and no file
+    /// name. The variants that name paths say only how many; a Git or I/O
+    /// detail is reduced word by word (a word holding a path separator, a
+    /// run of three or more digits or a long hexadecimal id is replaced).
+    fn sample_message(&self) -> String {
+        let count = |paths: &[String], what: &str| format!("{} {what}", paths.len());
+        let detail = match self {
+            Self::SubmoduleUnsaved { paths } => return count(paths, "submodule path(s) not saved"),
+            Self::NestedRepository { paths } => {
+                return count(paths, "untracked nested repository path(s)");
+            }
+            Self::IndexFlags { paths } => return count(paths, "flagged index path(s)"),
+            Self::TooLarge { largest, .. } => {
+                return format!(
+                    "untracked content above the cap ({} largest named)",
+                    largest.len()
+                );
+            }
+            Self::Deadline => return "ran out of time".into(),
+            Self::Sandboxed => return "sandboxed".into(),
+            Self::Git(detail) | Self::Io(detail) | Self::EnvironmentDenied(detail) => detail,
+        };
+        let words = detail
+            .split_whitespace()
+            .map(|word| {
+                let digits = word
+                    .as_bytes()
+                    .windows(3)
+                    .any(|window| window.iter().all(u8::is_ascii_digit));
+                let hex = word.len() >= 7 && word.bytes().all(|byte| byte.is_ascii_hexdigit());
+                if word.contains('/') || word.contains('\\') {
+                    "<path>"
+                } else if hex || digits {
+                    "<n>"
+                } else {
+                    word
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        words.chars().take(FAILURE_SAMPLE_MESSAGE_MAX).collect()
+    }
+
+    /// Add this failure to the run's bounded sample
+    /// (`checkout_snapshot_failure_sample`: at most five `{cause, message}`
+    /// entries), so a counter such as `checkout_snapshot_failed_io` comes with
+    /// a cause.
+    fn record_sample(&self) {
+        crate::phase_telemetry::attach_bounded_sample(
+            "checkout_snapshot_failure_sample",
+            serde_json::json!({"cause": self.cause(), "message": self.sample_message()}),
+            FAILURE_SAMPLE_MAX,
+        );
     }
 }
 
@@ -392,6 +464,12 @@ impl<'a> Ctx<'a> {
                 .trim()
                 .to_string(),
         )
+    }
+
+    /// Raw stdout when the command succeeds, `None` when it exits non-zero.
+    fn probe_bytes(&self, args: &[&str]) -> Result<Option<Vec<u8>>, SnapshotError> {
+        let output = self.call(args, None, None, false, &[])?;
+        Ok(output.status.success().then_some(output.stdout))
     }
 
     /// `Some(stdout)` when the command succeeds, `None` when it exits
@@ -766,32 +844,171 @@ fn pin_parents(ctx: &Ctx<'_>, pins: &[String]) -> Result<Vec<String>, SnapshotEr
     Ok(chain.into_iter().collect())
 }
 
-/// The `working_tree_hash` of `folder`. A checkout whose HEAD tree is empty
-/// (the base of an unborn snapshot) cannot take `add -u -- .`, so the same
-/// tree is built without it: with nothing tracked there is nothing to update.
+/// What `working_state_of` measured: the checkout's real-index tree (`None`
+/// for an unmerged index, which has no tree) and the full `working_tree_hash`.
+struct WorkingState {
+    index_tree: Option<String>,
+    /// `ls-files --stage -z` of the copy before it is refreshed: what an
+    /// unmerged index is compared by.
+    stage: Vec<u8>,
+    full_tree: String,
+}
+
+/// The `working_tree_hash` of `folder`: exactly the value `snapshot_checkout_at`
+/// records, computed by the same helpers (`working_state_index`,
+/// `working_state_trees`) so the two cannot drift apart. The tracked set is
+/// the checkout's index (staged deletions and force-added ignored files
+/// included), not HEAD's, which is why this is NOT the tree
+/// `GitRepo::working_tree_hash` names when the index differs from HEAD for
+/// ignored paths. Assume-unchanged and skip-worktree entries refuse
+/// (`SnapshotError::IndexFlags`) and so do unsaved submodules
+/// (`SnapshotError::SubmoduleUnsaved`), as the snapshot does.
 pub(super) fn working_tree_hash_of(folder: &Path) -> Result<String, SnapshotError> {
+    Ok(working_state_of(folder)?.full_tree)
+}
+
+/// Whether `folder` is still the state the snapshot `envelope` holds: the
+/// same full tree as `recorded_hash`, and the same staged content. The full
+/// tree alone cannot see staged content that the working file no longer shows
+/// (a blob staged and then edited back), which a removal would lose, so the
+/// real index's tree is also compared with the tree of the snapshot's index
+/// commit. An unmerged index has no tree: its stage listing is compared with
+/// that of the index the snapshot stored (`git-state/index`).
+pub(super) fn checkout_matches_snapshot(
+    folder: &Path,
+    envelope: &str,
+    recorded_hash: &str,
+) -> Result<bool, SnapshotError> {
+    let state = working_state_of(folder)?;
+    if state.full_tree != recorded_hash {
+        return Ok(false);
+    }
     let ctx = Ctx::new(folder, None)?;
-    let head_tree = ctx.probe(&["rev-parse", "--verify", "--quiet", "HEAD^{tree}"])?;
-    if head_tree.is_some() && head_tree != Some(ctx.empty_tree()?) {
-        return Ok(GitRepo::discover(folder)?.working_tree_hash()?);
+    let Some(index_tree) = state.index_tree else {
+        let _span = crate::phase_telemetry::span("checkout_snapshot_hash_stored_index");
+        let stored = ctx.private_index("snapshot-stored");
+        let Some(blob) =
+            ctx.probe_bytes(&["cat-file", "blob", &format!("{envelope}:git-state/index")])?
+        else {
+            return Ok(false);
+        };
+        std::fs::write(&stored, blob)?;
+        let held = ctx.bytes(&["ls-files", "--stage", "-z"], Some(&stored), None, true)?;
+        return Ok(held == state.stage);
+    };
+    let Some(work) = ctx.probe(&["rev-parse", "--verify", "--quiet", &format!("{envelope}^1")])?
+    else {
+        return Ok(false);
+    };
+    let held = ctx.probe(&[
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        &format!("{work}^2^{{tree}}"),
+    ])?;
+    Ok(held.as_deref() == Some(index_tree.as_str()))
+}
+
+fn working_state_of(folder: &Path) -> Result<WorkingState, SnapshotError> {
+    let _span = crate::phase_telemetry::span("checkout_snapshot_hash");
+    let ctx = Ctx::new(folder, None)?;
+    let born = ctx
+        .probe(&["rev-parse", "--verify", "--quiet", "HEAD^{tree}"])?
+        .is_some();
+    let real_index = crate::git::checked_worktree_git_dir(folder)?.map(|dir| dir.join("index"));
+    let index = working_state_index(&ctx, real_index.as_deref(), born.then_some("HEAD"))?;
+    // Every check runs against the private copy, the one `add -u` refreshes,
+    // so nothing can change between a check and the copy.
+    let flagged =
+        flagged_index_entries(&ctx.bytes(&["ls-files", "-v", "-z"], Some(&index), None, true)?);
+    if !flagged.is_empty() {
+        return Err(SnapshotError::IndexFlags {
+            paths: flagged.into_iter().take(PATHS_NAMED).collect(),
+        });
     }
-    let index = ctx.private_index("snapshot-hash");
-    if head_tree.is_some() {
-        ctx.bytes(&["read-tree", "HEAD"], Some(&index), None, true)?;
+    let stage = ctx.bytes(&["ls-files", "--stage", "-z"], Some(&index), None, true)?;
+    let unsaved = unsaved_submodules(&ctx, &stage)?;
+    if !unsaved.is_empty() {
+        return Err(SnapshotError::SubmoduleUnsaved { paths: unsaved });
     }
-    let listed = ctx.bytes(
-        &["ls-files", "--others", "--exclude-standard", "-z"],
-        Some(&index),
-        None,
-        true,
-    )?;
-    let pathspecs = crate::git::untracked_hash_pathspecs(&listed)?;
-    if !pathspecs.is_empty() {
+    let unmerged = !ctx
+        .bytes(&["ls-files", "-u", "-z"], Some(&index), None, true)?
+        .is_empty();
+    let index_tree = if unmerged {
+        None
+    } else {
+        Some(ctx.text(&["write-tree"], Some(&index))?)
+    };
+    let pathspecs = {
+        let _span = crate::phase_telemetry::span("checkout_snapshot_hash_untracked_list");
+        let listed = ctx.bytes(
+            &["ls-files", "--others", "--exclude-standard", "-z"],
+            Some(&index),
+            None,
+            true,
+        )?;
+        crate::git::untracked_hash_pathspecs(&listed)?
+    };
+    let (_, full_tree) = working_state_trees(&ctx, &index, &pathspecs, |_| Ok(()))?;
+    Ok(WorkingState {
+        index_tree,
+        stage,
+        full_tree,
+    })
+}
+
+/// The private index both the snapshot's full tree and `working_tree_hash_of`
+/// start from: a copy of the checkout's real index (its tracked set, newly
+/// staged files included), or `base`'s tree when there is no index file.
+fn working_state_index(
+    ctx: &Ctx<'_>,
+    real: Option<&Path>,
+    base: Option<&str>,
+) -> Result<PathBuf, SnapshotError> {
+    let _span = crate::phase_telemetry::span("checkout_snapshot_hash_index_copy");
+    let index = ctx.private_index("snapshot-tree");
+    match real {
+        Some(real) if real.is_file() => copy_index_for_refresh(ctx, real, &index)?,
+        _ => {
+            if let Some(base) = base {
+                ctx.bytes(&["read-tree", base], Some(&index), None, true)?;
+            }
+        }
+    }
+    Ok(index)
+}
+
+/// Refresh `index` with `add -u`, hand the tracked tree to `with_tracked`
+/// (the snapshot commits it as W), then add the untracked files and return
+/// `(with_tracked's value, full tree)`. The single definition of the
+/// `working_tree_hash`.
+fn working_state_trees<T>(
+    ctx: &Ctx<'_>,
+    index: &Path,
+    pathspecs: &[u8],
+    with_tracked: impl FnOnce(&str) -> Result<T, SnapshotError>,
+) -> Result<(T, String), SnapshotError> {
+    {
+        let _span = crate::phase_telemetry::span("checkout_snapshot_hash_refresh");
+        // With nothing tracked there is nothing to update, and `add -u -- .`
+        // then exits 128 (pathspec '.' did not match any file known to git).
+        let tracked = ctx.bytes(&["ls-files", "-z"], Some(index), None, true)?;
+        if !tracked.is_empty() {
+            ctx.bytes(&["add", "-u", "--", "."], Some(index), None, true)?;
+        }
+    }
+    let tracked_tree = ctx.text(&["write-tree"], Some(index))?;
+    let value = with_tracked(&tracked_tree)?;
+    let full = if pathspecs.is_empty() {
+        tracked_tree
+    } else {
+        let _span = crate::phase_telemetry::span("checkout_snapshot_hash_untracked");
         let file = ctx.private_index("snapshot-pathspec");
-        std::fs::write(&file, &pathspecs)?;
-        add_pathspecs(&ctx, &index, &file)?;
-    }
-    ctx.text(&["write-tree"], Some(&index))
+        std::fs::write(&file, pathspecs)?;
+        add_pathspecs(ctx, index, &file)?;
+        ctx.text(&["write-tree"], Some(index))?
+    };
+    Ok((value, full))
 }
 
 fn describe_existing(
@@ -915,7 +1132,7 @@ pub(crate) fn snapshot_checkout_at(
     if let (Some(old), Some(head), false, false) = (&existing, &head, unborn, orphan)
         && let Some((mut snapshot, _)) = describe_existing(&ctx, old)?
         && snapshot.head == *head
-        && snapshot.working_tree_hash == working_tree_hash_of(folder)?
+        && checkout_matches_snapshot(folder, &snapshot.envelope, &snapshot.working_tree_hash)?
     {
         crate::phase_telemetry::add("checkout_snapshot_reused", Duration::ZERO);
         snapshot.reused = true;
@@ -1047,49 +1264,30 @@ pub(crate) fn snapshot_checkout_at(
         (commit, pathspecs)
     };
 
-    // W: the tracked working state, and the full tree the hash names.
+    // W: the tracked working state, and the full tree the hash names, built
+    // by the helpers `working_tree_hash_of` uses.
     let (worktree_commit, full_tree) = {
         let _span = crate::phase_telemetry::span("checkout_snapshot_tree");
         let index = match listing_index {
             Some(index) => index,
-            None => {
-                // The tracked set of a stash is the index's (newly staged
-                // files included), refreshed with `add -u`; an unmerged
-                // index is resolved to the working files' content by it.
-                let index = ctx.private_index("snapshot-tree");
-                match &real_index {
-                    Some(real) if real.is_file() => {
-                        std::fs::copy(real, &index)?;
-                    }
-                    _ if !unborn => {
-                        ctx.bytes(&["read-tree", &head], Some(&index), None, true)?;
-                    }
-                    _ => {}
-                }
-                index
+            None => working_state_index(
+                &ctx,
+                real_index.as_deref(),
+                (!unborn).then_some(head.as_str()),
+            )?,
+        };
+        working_state_trees(&ctx, &index, &pathspecs, |tracked_tree| {
+            let mut parents = vec![head.as_str(), index_commit.as_str()];
+            if let Some(untracked) = &untracked_commit {
+                parents.push(untracked);
             }
-        };
-        ctx.bytes(&["add", "-u", "--", "."], Some(&index), None, true)?;
-        let tracked_tree = ctx.text(&["write-tree"], Some(&index))?;
-        let mut parents = vec![head.as_str(), index_commit.as_str()];
-        if let Some(untracked) = &untracked_commit {
-            parents.push(untracked);
-        }
-        let branch_text = branch.as_deref().unwrap_or("(no branch)");
-        let commit = ctx.commit(
-            &tracked_tree,
-            &parents,
-            &format!("WIP on {branch_text}: aethyme checkout snapshot"),
-        )?;
-        let full = if pathspecs.is_empty() {
-            tracked_tree
-        } else {
-            let file = ctx.private_index("snapshot-pathspec");
-            std::fs::write(&file, &pathspecs)?;
-            add_pathspecs(&ctx, &index, &file)?;
-            ctx.text(&["write-tree"], Some(&index))?
-        };
-        (commit, full)
+            let branch_text = branch.as_deref().unwrap_or("(no branch)");
+            ctx.commit(
+                tracked_tree,
+                &parents,
+                &format!("WIP on {branch_text}: aethyme checkout snapshot"),
+            )
+        })?
     };
 
     // E: the envelope.
@@ -1168,6 +1366,65 @@ pub(crate) fn snapshot_checkout_at(
         unborn,
         unmerged,
     })
+}
+
+/// Copy the checkout's index to `copy` for `add -u` to refresh, keeping its
+/// stat data valid. The copy takes the original's modification time: Git
+/// judges an entry racily clean (and re-reads it) when its mtime is not older
+/// than the index file's, and a copy stamped "now" would make an edit made in
+/// the second the original was written pass for unchanged. When the time
+/// cannot be kept, or the file system does not keep a real inode change time
+/// (`filesystem_keeps_ctime_and_inode`; counted as
+/// `checkout_snapshot_index_copy_fs_untrusted` and
+/// `checkout_snapshot_index_copy_stat_lost`), the plain copy is stamped one
+/// second after the epoch instead: every entry is then racily clean and is
+/// re-read. The plain copy keeps every entry (intent-to-add and unmerged ones
+/// included), which a tree read back into a fresh index would lose. A zero
+/// timestamp would mean "never racy", hence not zero.
+fn copy_index_for_refresh(ctx: &Ctx<'_>, real: &Path, copy: &Path) -> Result<(), SnapshotError> {
+    if !index_stat_data_trusted(ctx.folder) {
+        crate::phase_telemetry::add("checkout_snapshot_index_copy_fs_untrusted", Duration::ZERO);
+    } else if crate::git::copy_index_with_its_timestamp(real, copy).is_ok() {
+        return Ok(());
+    } else {
+        crate::phase_telemetry::add("checkout_snapshot_index_copy_stat_lost", Duration::ZERO);
+    }
+    std::fs::copy(real, copy)?;
+    stamp_racy(copy, |path| std::fs::metadata(path)?.modified())
+}
+
+/// Stamp `copy` one second after the epoch and read it back through
+/// `modified_of`: a stamp that reads back later would let Git trust entries it
+/// must re-read, so it fails closed, as `copy_index_with_its_timestamp` does.
+fn stamp_racy(
+    copy: &Path,
+    modified_of: impl Fn(&Path) -> std::io::Result<std::time::SystemTime>,
+) -> Result<(), SnapshotError> {
+    let stamp = std::time::UNIX_EPOCH + Duration::from_secs(1);
+    std::fs::File::options()
+        .write(true)
+        .open(copy)?
+        .set_modified(stamp)?;
+    if modified_of(copy)? > stamp {
+        return Err(SnapshotError::Io(
+            "the index copy's racy timestamp was not kept".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+thread_local! {
+    /// Test hook: treat the file system as untrusted on this thread.
+    #[cfg(test)]
+    static FORCE_UNTRUSTED_STAT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn index_stat_data_trusted(folder: &Path) -> bool {
+    #[cfg(test)]
+    if FORCE_UNTRUSTED_STAT.with(std::cell::Cell::get) {
+        return false;
+    }
+    crate::git::filesystem_keeps_ctime_and_inode(folder)
 }
 
 fn add_pathspecs(ctx: &Ctx<'_>, index: &Path, pathspec_file: &Path) -> Result<(), SnapshotError> {
@@ -1357,6 +1614,7 @@ impl super::Broker {
         let result = snapshot_checkout_at(worktree, &request, deadline);
         if let Err(error) = &result {
             crate::phase_telemetry::add(error.counter(), Duration::ZERO);
+            error.record_sample();
         }
         result
     }

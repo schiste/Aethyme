@@ -62,8 +62,7 @@ impl VcsBackend {
             lock.lock().map_err(|error| error.to_string())?;
         }
         if repository_root.join(".jj").exists() {
-            let status =
-                run_jj_in_canonical_checkout(repository_root, &["git", "colocation", "status"])?;
+            let status = jj_colocation_status(repository_root)?;
             if colocation_status_is_enabled(&status) {
                 return Ok(());
             }
@@ -73,8 +72,7 @@ impl VcsBackend {
                 ));
             }
             run_jj_in_canonical_checkout(repository_root, &["git", "colocation", "enable"])?;
-            let status =
-                run_jj_in_canonical_checkout(repository_root, &["git", "colocation", "status"])?;
+            let status = jj_colocation_status(repository_root)?;
             return colocation_status_is_enabled(&status)
                 .then_some(())
                 .ok_or_else(|| format!("JJ colocation enable did not take effect: {status}"));
@@ -83,8 +81,7 @@ impl VcsBackend {
         if !repository_root.join(".jj").exists() {
             return Err("`jj git init --colocate` succeeded without creating .jj".into());
         }
-        let status =
-            run_jj_in_canonical_checkout(repository_root, &["git", "colocation", "status"])?;
+        let status = jj_colocation_status(repository_root)?;
         colocation_status_is_enabled(&status)
             .then_some(())
             .ok_or_else(|| format!("JJ initialization did not produce colocation: {status}"))
@@ -159,6 +156,15 @@ impl VcsBackend {
             .ok_or_else(|| format!("spawned JJ workspace has no agent/<slug> branch: {branch}"))?;
         self.forget_workspace(repository_root, name)
     }
+}
+
+fn jj_colocation_status(repository_root: &Path) -> Result<String, String> {
+    // This probe reads only the repository layout. Snapshotting the canonical
+    // checkout here needlessly scans it on every broker start.
+    run_jj_in_canonical_checkout(
+        repository_root,
+        &["--ignore-working-copy", "git", "colocation", "status"],
+    )
 }
 
 fn colocation_status_is_enabled(status: &str) -> bool {

@@ -1454,6 +1454,158 @@ fn invalid_pr_open_as_refuses_before_pushing_the_session_branch() {
     assert!(fixture.gh_log().is_empty());
 }
 
+const FIFTY_LINES_COUNT: usize = 50;
+fn fifty_lines() -> String {
+    "x\n".repeat(FIFTY_LINES_COUNT)
+}
+
+impl Fixture {
+    fn set_pr_size(&self, level: Option<&str>) {
+        let level = level.map_or(String::new(), |level| format!(", level = \"{level}\""));
+        self.set_config_raw(&format!(
+            "[delivery]\npush_session_branches = true\n[review]\n\
+             pr_size = {{ max_files = 5, max_changed_lines = 45{level} }}\n"
+        ));
+    }
+
+    fn branch_of(&self, session: i64) -> String {
+        self.broker().store().session(session).unwrap().branch
+    }
+}
+
+#[test]
+fn pr_size_error_mode_refuses_an_oversized_change_and_pushes_nothing() {
+    let fixture = Fixture::new();
+    fixture.set_pr_size(Some("error"));
+    let (session, worktree) = fixture.session_with_commit();
+    fixture.commit(&worktree, "big.txt", &fifty_lines(), "feat: too big");
+    let branch = fixture.branch_of(session);
+
+    let refused = fixture.push(session, &["--pr"]);
+
+    assert!(!refused.status.success());
+    let message = json_error::message(&refused);
+    assert!(
+        message.contains("exceeds the [review] pr_size error limit"),
+        "{message}"
+    );
+    assert!(message.contains("Nothing was pushed"), "{message}");
+    assert_eq!(fixture.remote_branch(&branch), None, "{message}");
+    assert!(fixture.gh_log().is_empty());
+}
+
+#[test]
+fn pr_size_error_mode_pushes_a_change_within_the_limits() {
+    let fixture = Fixture::new();
+    fixture.set_pr_size(Some("error"));
+    let (session, _) = fixture.session_with_commit();
+    let branch = fixture.branch_of(session);
+
+    let report = json(&fixture.push(session, &["--pr"]));
+
+    assert_eq!(report["pr"]["number"], 7, "{report}");
+    assert!(fixture.remote_branch(&branch).is_some());
+    assert_eq!(report["pr_size"]["level"], "error", "{report}");
+    assert_eq!(report["pr_size"]["over_threshold"], false, "{report}");
+}
+
+#[test]
+fn pr_size_error_mode_refuses_a_change_it_cannot_measure() {
+    let fixture = Fixture::new();
+    fixture.set_pr_size(Some("error"));
+    let (session, worktree) = fixture.session_with_commit();
+    let branch = fixture.branch_of(session);
+    // A branch with no merge base against the default branch has no
+    // `base...head` diff to measure.
+    git(&worktree, &["checkout", "-q", "--orphan", "unrelated"]);
+    git(&worktree, &["rm", "-rfq", "."]);
+    fixture.commit(&worktree, "orphan.txt", "x\n", "feat: unrelated history");
+    git(&worktree, &["checkout", "-q", "-B", &branch]);
+
+    let refused = fixture.push(session, &["--pr"]);
+
+    assert!(!refused.status.success(), "{}", stderr(&refused));
+    let message = json_error::message(&refused);
+    assert!(
+        message.contains("could not measure [review] pr_size"),
+        "{message}"
+    );
+    assert!(message.contains("nothing was pushed"), "{message}");
+    assert_eq!(fixture.remote_branch(&branch), None, "{message}");
+}
+
+#[test]
+fn pr_size_warning_mode_still_pushes_an_oversized_change_and_reports_it() {
+    for level in [Some("warning"), None] {
+        let fixture = Fixture::new();
+        fixture.set_pr_size(level);
+        let (session, worktree) = fixture.session_with_commit();
+        fixture.commit(&worktree, "big.txt", &fifty_lines(), "feat: too big");
+        let branch = fixture.branch_of(session);
+
+        let report = json(&fixture.push(session, &["--pr"]));
+
+        assert!(fixture.remote_branch(&branch).is_some(), "{level:?}");
+        assert_eq!(report["pr_size"]["level"], "warning", "{report}");
+        assert_eq!(report["pr_size"]["over_threshold"], true, "{report}");
+
+        let text_fixture = Fixture::new();
+        text_fixture.set_pr_size(level);
+        let (session, worktree) = text_fixture.session_with_commit();
+        text_fixture.commit(&worktree, "big.txt", &fifty_lines(), "feat: too big");
+        let id = session.to_string();
+        let output = text_fixture.run(&["push", "--session", &id, "--pr"]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("Warning: this change is large"), "{stdout}");
+    }
+}
+
+#[test]
+fn pr_size_off_mode_prints_no_warning_but_keeps_the_large_finding() {
+    let fixture = Fixture::new();
+    fixture.set_pr_size(Some("off"));
+    let (session, worktree) = fixture.session_with_commit();
+    fixture.commit(&worktree, "big.txt", &fifty_lines(), "feat: too big");
+    let id = session.to_string();
+
+    let output = fixture.run(&["push", "--session", &id, "--pr"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stdout.contains("Warning: this change is large"),
+        "{stdout}"
+    );
+
+    let report = json(&fixture.push(session, &["--pr"]));
+    assert_eq!(report["pr_size"]["level"], "off", "{report}");
+    assert_eq!(report["pr_size"]["over_threshold"], true, "{report}");
+}
+
+#[test]
+fn a_malformed_review_table_refuses_pr_push_naming_the_file_and_pushing_nothing() {
+    for pr_size in [
+        "{ max_files = 5 }",
+        "{ max_files = 5, max_changed_lines = 45, level = \"fatal\" }",
+    ] {
+        let fixture = Fixture::new();
+        fixture.set_config_raw(&format!(
+            "[delivery]\npush_session_branches = true\n[review]\npr_size = {pr_size}\n"
+        ));
+        let (session, _) = fixture.session_with_commit();
+        let branch = fixture.branch_of(session);
+
+        let refused = fixture.push(session, &["--pr"]);
+
+        assert!(!refused.status.success(), "accepted: {pr_size}");
+        let message = json_error::message(&refused);
+        assert!(message.contains(".aethyme/config.toml"), "{message}");
+        assert!(message.contains("nothing was pushed"), "{message}");
+        assert_eq!(fixture.remote_branch(&branch), None, "{pr_size}");
+        assert!(fixture.gh_log().is_empty(), "{pr_size}");
+    }
+}
+
 /// A repository with a PR template gets that template, filled from the
 /// commit's sections and carrying its contract decision; a CI that skips
 /// drafts gets a note saying checks wait for `pr ready`.

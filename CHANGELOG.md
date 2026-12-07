@@ -4,6 +4,295 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.230] - 2026-12-06
+
+### Fixed
+
+- **The artifact-use reconciler paces every removal.** A removal that the lock-free plan did not foresee is refused when nothing was planned for it, for example when a checkout is retired or a producer dies between the plan and taking the locks. The pass stops at that key and resumes there on the next run. Counter: `artifact_use_reconcile_unplanned_removal_refused` (#2219).
+- **A lock left with no marker directory is repaired only with proof that the checkout is idle.**
+  - **The rule:** the directory is recreated only when the process snapshot shows the checkout clear, or when every owning session has been idle for 3 days (or is closed) and the snapshot does not show it in use.
+  - **What is not evidence:** a lock file's mtime is set when the file is created and never changes.
+  - **Otherwise:** the key is kept, with counter `artifact_use_reconcile_kept_repair_unproven` (#2219).
+
+### Added
+
+- **Spans:** `artifact_use_reconcile_plan` and `artifact_use_reconcile_gather`.
+- **Docs:** the reconciler's rules are stated in one place in `cross-process-consumers.md` (#2219).
+
+### Build and release
+
+- **No CI change in this release:** the per-release CI rule is waived for the cleanup work.
+
+## [0.8.229] - 2026-12-06
+
+### Added
+
+- **Leftover artifact-use locks and markers are reconciled with reality.**
+  - **The cause:** each checkout gets `<key>.lock`, `<key>.init.lock` and `<key>.markers/` under `.aethyme/run/artifact-use/`, and nothing ever removed them.
+  - **The effect:** the busiest repository held 11,745 sets (about 35,000 files) and 602 markers. Most of the markers belonged to deleted checkouts or to producers that had exited. Leaked `pre_dispatch` markers blocked parking and retirement for good.
+  - **The change:** a whole-inventory reconciler. The GC worker runs it hourly, at most 2,000 files per run, paced, and resuming where it stopped. It is also available as `aethyme broker gc artifact-use reconcile-all` (a plan unless `--apply`).
+  - **Its rules:**
+    - a key whose lock is held is in use and is kept;
+    - a checkout whose volume cannot be proven present is kept;
+    - a marker is removed only if its producer is proven gone, or its checkout is gone;
+    - a `pre_dispatch` marker on an existing checkout is removed only if it is more than 3 days old, its session is idle, and a process scan finds nothing using the checkout;
+    - a layout is removed only when its checkout is gone and nothing names it;
+    - a lock left with no marker directory is repaired.
+  - **Retirement and cleanup** now remove the layout of the checkout they remove.
+  - **Planned on the busiest repository:** 602 markers and 10,978 layouts (33,536 files) to remove; 453 keys kept because their volume could not be proven (#2216).
+- **Producer admission re-opens the lock without creating it** and re-initializes if the layout was removed underneath, so a removal can never leave a lock without a marker directory (#2216).
+
+### Fixed
+
+- **A gate whose process identity cannot be captured no longer leaks its marker.** The gate kills and reaps its child, confirms the process group is gone, then clears the `pre_dispatch` marker. Before this, the marker stayed for good and blocked parking and retirement (#2217).
+
+### Added (telemetry)
+
+- **Counters and spans:** `artifact_use_reconcile_*` counters and spans, `artifact_use_layout_removed_at_retirement`, and `artifact_use_marker_cleared_after_capture_failure`.
+- All are documented in `cross-process-consumers.md` (#2216, #2217).
+
+### Build and release
+
+- **No CI change in this release:** the per-release CI rule is waived for the cleanup work.
+- **0.8.228 on the busiest repository:** `checkout_busy` park refusals went from 9 of 15 examinations to 0, and 3 checkouts were parked in the first hour.
+
+## [0.8.228] - 2026-12-05
+
+### Fixed
+
+- **A leaked lock marker no longer stalls the park lane.**
+  - **The cause:** parking refused `checkout_busy` when a checkout's artifact-use reclaimer was blocked. On the busiest repository, the two oldest idle sessions each carried one leaked `pre_dispatch` marker with no process recorded, and nothing could ever prove such a marker's producer gone.
+  - **The effect:** the refusal came only after the ~7 s park snapshot and was retried every run. Because candidates go oldest first, it ended the pass each time: 9 of 15 examinations on 0.8.226.
+  - **The change:** for parks only, a `pre_dispatch` marker with no process that is older than the 3-day idle window no longer blocks once the exclusive lock is held. The proof is the exclusive lock (no live producer holds the shared one) plus the park's process-use check under the claim. Markers are never removed, and idle-strip, retire, cleanup and lease callers are unchanged.
+  - **Check before the snapshot:** the same check now runs before the snapshot, so a blocked checkout costs no snapshot time.
+  - **New lasting refusal:** a marker whose producer is not proven gone is the new refusal `checkout_unknown_producer`. It is backed off for 2 h, or less if the session's activity moves. `checkout_busy` now means a lock held right now and stays transient (#2209).
+
+### Added
+
+- **Counters:**
+  - `checkout_park_artifact_use_pre_dispatch_passed`;
+  - `checkout_park_refused_checkout_unknown_producer` and its hard-stop counter;
+  - `checkout_park_checkout_busy_error`.
+- **Spans:** `checkout_park_artifact_use_precheck` and `checkout_park_artifact_use_claim`.
+- All are documented in `cross-process-consumers.md` (#2209).
+
+### Build and release
+
+- **No CI change in this release:** the per-release CI rule is waived for the cleanup work.
+- **0.8.226 on the busiest repository:** 4 checkouts parked (1 dirty), and 0 park snapshots failed on their deadline (11 of 11 had failed before).
+
+## [0.8.227] - 2026-12-05
+
+**Breaking:** A pre-push hook timeout now returns exit code 6 when the broker proves that no update was sent. See [Upgrading to v0.8.227](UPGRADING.md#v08227).
+
+### Fixed
+
+- A pre-push hook timeout with proof that no update was sent is reported as an environment failure. An uncertain remote write still returns exit code 5 and requires reconciliation (#2202).
+
+### Performance
+
+- The read-only Jujutsu colocation probe skips working-copy snapshotting. Its median dropped from 197.5 ms to 37.6 ms on a 2,000-file fixture (#2202).
+- Submit capture reuses verified, published blobs across both snapshots. In five paired runs on a 605-path fixture, median snapshot retention fell from 83.5 s to 41.0 s, with identical snapshot IDs (#2202).
+
+### Added
+
+- The `submit_collaboration_capture` phase records time spent retaining collaboration snapshots separately from gate execution (#2202).
+
+## [0.8.226] - 2026-12-05
+
+### Fixed
+
+- **Parking no longer fails every snapshot on its deadline.**
+  - **The cause:** the park snapshot got half of what remained of a per-checkout deadline of 20 s or less, itself taken from the park pass's share of the run (about 10 s).
+  - **The effect:** on the busiest repository, where worktrees sit on an external SSD, every park snapshot stopped at about 7.4 s: 11 of 11 failed on their deadline and nothing was parked. The checkout was judged again every lap with the same budget.
+  - **The change:** the snapshot gets its own fresh budget of 60 s after the verdict, as the move already gets 30 s.
+  - **Bounded cost:** a pass ends after the first snapshot that needed more than the old share, and the lane continues on the next run. This runs only in the background artifact worker.
+  - **No stall:** a snapshot that still fails on its 60 s deadline is a new lasting refusal, `snapshot_deadline`. Its session is backed off for 2 h, or less if its activity moves, and the pass goes on to the next candidate, so one slow checkout cannot stall the lane (#2206).
+
+### Added
+
+- **New counters:**
+  - `checkout_park_pass_stopped_after_snapshot`;
+  - `checkout_park_snapshot_deadline_backed_off`;
+  - `checkout_park_refused_snapshot_deadline` and its hard-stop counter.
+- **New values:**
+  - `checkout_park_snapshot_pass_share` (the share the old rule would have granted);
+  - `checkout_park_snapshot_past_deadline`.
+- All are documented in `cross-process-consumers.md` (#2206).
+
+### Build and release
+
+- **No CI change in this release:** the per-release CI rule is waived for the cleanup work.
+- **0.8.225 on the busiest repository:** the `operation_running` park refusals went from 26 of 35 examinations to 0. 8 records were overridden. The snapshot deadline then became the only refusal.
+
+## [0.8.225] - 2026-12-05
+
+### Changed
+
+- **Idle checkouts are parked past stale operation records.**
+  - **The cause:** parking refused whenever the session had an unresolved broker operation record. These records never expire on their own:
+    - a guarded command left `running` or `starting` (an agent tool call killed mid-command, about 0.5% of guarded commands), which is ignored only after 24 h of quiet;
+    - an `outcome_unknown` receipt;
+    - a coordinated operation left `prepared`, `running` or `outcome_unknown`.
+  - **The effect:** on the busiest repository this was the most common park refusal: 26 of 35 examinations in the first hour of 0.8.224, and 2,106 over the repository's life. 11 sessions idle for 3 days or more were held this way.
+  - **The change:** once a session has been idle for the whole park window, an unresolved or unreadable operation record no longer refuses, as retirement already does after its deadline. Parking still refuses while any unresolved coordinated write, or the session's recorded process, has an owner that is not proven gone.
+  - **Unchanged:** process-use, open-file, gate, worktree-state, lifecycle-claim and snapshot checks. Operation records are not modified, and a parked session restores from its snapshot (#2204).
+
+### Fixed
+
+- **The recheck before a removal fails closed when its index stamp does not hold.** The snapshot recheck stamps its private index copy so that Git re-reads every file. It now reads that stamp back and refuses if the file system kept a later time (#2203).
+- **A checkout with no tracked files no longer fails the recheck.** `git add -u` exited 128 on an empty index; the step is now skipped when nothing is tracked (#2203).
+- **A timing-sensitive test is stable on Linux.** `a_repository_config_cannot_blind_the_recheck_to_a_same_size_edit` edited a file in the same second as the index refresh, which Git on the Linux runner often cannot see. The test now waits past the second boundary (#2203).
+
+### Added
+
+- **New counters and spans:**
+  - counters `checkout_park_operation_unresolved_overridden`, `checkout_park_operation_unknown_overridden` and `checkout_park_operation_owner_alive_kept`;
+  - span `checkout_park_operation_owner`;
+  - span `checkout_snapshot_hash_stored_index`.
+  - All are documented in `cross-process-consumers.md` (#2203, #2204).
+
+### Build and release
+
+- **No CI change in this release:** the per-release CI rule is waived for the cleanup work.
+- **0.8.224 on the busiest repository, first 203 commands:**
+  - recheck mismatches went from 27 of 40 to 0 of 8;
+  - recheck time went from p50 62 s to p50 3.2 s;
+  - snapshot reuse went from 0 to 11;
+  - 9 checkouts were retired, 6 of them forced.
+
+## [0.8.224] - 2026-12-05
+
+### Fixed
+
+- **Retirement no longer keeps the same checkouts forever as "changed".**
+  - **The cause:** the snapshot recorded a tree built from the checkout's own index (as `git stash` does), but the recheck before removal, the snapshot reuse check and restore verification hashed a tree built from HEAD's file list.
+  - **When they differed:** on a checkout whose index had drifted from HEAD with ignored paths, such as a generated file that HEAD tracks, staged as deleted, still on disk and gitignored, or a force-added ignored file.
+  - **The effect:** every lap ended with `checkout_retirement_recheck_mismatch` after a full re-hash (p50 62 s, max 133 s on the busiest repository), and the checkout was kept. 27 of 40 rechecks in 35 minutes failed this way. The snapshot was never reused either.
+  - **The change:** snapshot creation and the recheck now build their tree through the same helpers, so they cannot drift.
+  - **Benchmark** on an affected checkout: 17.1 s → 1.9 s cold, 0.14 s warm, and the result now equals the recorded hash (#2200).
+- **The recheck before a removal is stricter.**
+  - **Index copy on untrusted file systems:** stat data is never trusted there. The copy keeps every entry, intent-to-add and unmerged entries included, and is stamped so Git re-reads every file.
+  - **Forced Git settings:** `core.trustctime=true` and `core.checkStat=default`, so no repository or user setting can hide a same-size edit.
+  - **Submodules:** uncommitted edits inside a submodule are refused, as the snapshot refuses them.
+  - **Staged state:** the real index is compared with the snapshot's index commit, so a staged change that the working file no longer shows is not lost and a stale snapshot is not reused. An unmerged index is compared by its stage listing.
+  - **Index flags:** assume-unchanged and skip-worktree entries are refused (#2200).
+
+### Changed
+
+- **Idle checkouts with unsaved work are parked by default.**
+  - **The switch:** `checkout_park.dirty_enabled` now defaults to `true`. Set it to `false` for report-only parking.
+  - **Which checkouts:** dirty parking applies only to a session idle long enough whose snapshot succeeded, and a reused session restores the checkout from that snapshot.
+  - **Evidence:** on the busiest repository the report-only counter `checkout_park_would_park_dirty` had never fired. Parking refuses earlier, mostly for a running Git operation (#2199).
+
+### Added
+
+- **New spans and counter:**
+  - spans `checkout_snapshot_hash`, `checkout_snapshot_hash_index_copy`, `_refresh`, `_untracked_list` and `_untracked`;
+  - counter `checkout_snapshot_index_copy_fs_untrusted`.
+  - These replace the `checkout_snapshot_tree_*` inner spans. The recheck no longer emits `tree_hash_seeded*`. All of this is documented in `cross-process-consumers.md` (#2200).
+
+### Build and release
+
+- **No CI change in this release:** the per-release CI rule is waived for the cleanup work.
+- **CI cache (#2184):** post-change runs built the test archive in 91 to 257 s (median about 174 s, against about 210 s before); still being measured.
+
+## [0.8.223] - 2026-12-05
+
+### Changed
+
+- **Snapshots of large checkouts are about 7× faster.**
+  - **The cost:** the working-tree hash, taken for the snapshot's reuse check and again under the lifecycle claim before a removal, re-hashed every tracked file. Its index came from `read-tree HEAD`, which carries no stat data.
+  - **The effect:** on the busiest repository (worktrees on an external SSD), 34 of 73 snapshots in a few hours ran out of time. Each failure is a hard stop, so those checkouts could not be retired or parked.
+  - **The change:** the hash now starts from a copy of the real index that keeps its timestamp. Entries that differ from HEAD are reset to HEAD's version, so only changed files are read again.
+  - **Fallback to the full hash:** used for flagged entries, content-converting attributes, unmerged entries, more than 2,000 staged differences, and file systems without real ctime and inode numbers. Only APFS, HFS, ext2/3/4, XFS, Btrfs, ZFS and tmpfs are trusted.
+  - **Bounded check:** `git check-attr` now runs under the Git deadline.
+  - **Benchmark** on a 13,000-file clone on the external SSD: 58.6 s → 21.1 s cold, 15.8 s → about 2 s warm (#2197).
+- **`broker start` continues your own abandoned session.** A plain `start` reuses an existing session only when all of the following hold:
+  - its holder process is proven gone;
+  - it is stale or parked;
+  - it has the caller's tab name;
+  - it carries the same task;
+  - it is the only candidate.
+  - **Restore:** a parked checkout is restored from its snapshot.
+  - **Report:** the output names the session, why it was chosen, its uncommitted paths and its restore status.
+  - **Other matches,** including sibling subagents' sessions, idle sessions and PR mentions, only print a suggestion.
+  - **Opting out:** `--new` always creates a new session (#2195).
+- **Retirement and `finish` follow-ups (#2196).**
+  - **Report-only verdicts:** `would_force`, `would_remove_dirty` and `would_park_dirty` are dropped as soon as their switch is on, instead of waiting out their back-off.
+  - **Artifact-use markers:** a marker passes only when its producer is proven gone. An unproven marker is a transient keep in retirement and a refusal in `finish cleanup`.
+  - **`finish` fallback:** `finish` no longer falls back to `git worktree remove` when the trash preparation refused the move. The refusals are reflog pins that could not be written, or an operation in progress.
+
+### Added
+
+- **Session churn telemetry** in `broker status --json` (`session_churn`, per day for 7 days): new starts, reuse hits, duplicate candidates, suggestions, and checkout preparation time. The automatic no-work close lane now retires its checkout inline (`session_close_no_work_inline_retired`) (#2195).
+- **New spans and counters:**
+  - spans `checkout_snapshot_tree_index_copy`, `_tree_refresh`, `_tree_untracked` and `tree_hash_seed_staged_repair`;
+  - counters `checkout_snapshot_index_copy_stat_lost`, `tree_hash_seed_fs_untrusted`, `checkout_retirement_keep_discarded_switch`, `checkout_park_refusal_discarded_switch`, `cleanup_artifact_use_unproven` and `finish_retire_preparation_refused`.
+  - All are documented in `cross-process-consumers.md` (#2195, #2196, #2197).
+
+### Build and release
+
+- **CI cache (#2184):** post-change PR runs built the test archive in 91, 116, 123, 142, 174, 186, 214, 216 and 257 s. The pre-change range was 180 to 254 s, and 101 to 117 s on a hit. The median moved from about 210 s to 174 s; still measured.
+- **Forced retirement on the busiest repository (0.8.221–0.8.222):** worktree folders fell from 489 to 427, and from 724 at the start of this work.
+
+## [0.8.222] - 2026-12-05
+
+### Removed
+
+- **Retirement paths that the snapshot replaced.** About 3,500 lines go. What is removed:
+  - the retirement recovery-archive path;
+  - `retire_operation.rs`, the abandoned-operation archive;
+  - `ArchiveDenialBackoff`;
+  - the plan-based long judgement;
+  - the regenerable-ignored refusals;
+  - tombstone writing and the archive-record writer;
+  - the lane's orphan resume;
+  - dead keep codes and counters.
+
+  What stays: existing recovery archives and tombstones restore exactly as before, and the archive bound and the 30-day archive expiry are unchanged (#2193).
+
+### Changed
+
+- **Orphan checkouts go through the snapshot path.** An orphan is a folder whose Git worktree registration is gone. It now passes through the same retirement decision as other checkouts: hard stops, the 3-day deadline, a snapshot taken with the repository's common directory, a second snapshot under the lifecycle claim whose hash must match, and then a move to the trash. Ownership must be proven: the folder's `.git` must name this repository's common directory, and the folder must sit at the session's recorded path inside a broker-owned pool. This replaces the old `orphan_cleanup_refused` keep (#2193).
+- **`finish cleanup` no longer refuses on an artifact-use marker whose producer does not hold its lock.** A live producer (`Contended`) still stops it (#2193).
+- **Discard events are written only on success.** The event recorded when a dirty parked session is closed with an explicit discard is written only after the close or cleanup succeeds (#2193).
+- **A failed snapshot restore deletes only a branch it created itself.** A branch that existed before the restore is never touched (#2193).
+
+### Added
+
+- **Attachment `checkout_snapshot_failure_sample`:** up to 5 `{cause, message}` entries per run, with no paths or identifiers. On the busiest repository, 0.8.221 recorded 136 snapshot I/O failures and 83 deadlines with no recorded cause (#2193).
+
+### Build and release
+
+- **CI cache measurement (#2184, shipped in 0.8.220).** Post-change PR runs built the test archive in 142, 186 and 257 s, against 101 to 117 s on a hit and 180 to 254 s on a miss before the change. The evidence is mixed so far, and measurement continues over the next runs.
+- **Forced retirement on the busiest repository, 0.8.221, within its first hours:**
+  - 29 forced retirements, all of them checkouts closed 3.5 to 33 days earlier with an operation left marked in progress; every folder is gone;
+  - worktree folders fell from 528 to 489;
+  - closed sessions still holding a checkout record fell from 501 to 461.
+
+## [0.8.221] - 2026-12-04
+
+### Changed
+
+- **Forced checkout retirement is on.** A closed session's checkout that is still refused 3 days after close is now snapshotted and removed. A dirty closed checkout is also removed once its snapshot exists.
+  - **Hard stops are never overridden:** a live process using the checkout, a live artifact producer, a foreign worktree lock, or any snapshot refusal.
+  - **Restore:** `start --reuse` restores the snapshot.
+  - **Opt-out:** `checkout_retirement.force_enabled = false` in the broker meta restores report-only.
+  - **Report-only readout under 0.8.219** on the busiest repository, with the unsandboxed GC sweep service running:
+    - 43 removals would have been forced, all of sessions closed 30 to 39 days earlier. 41 of them were held by an operation marked in progress, whose state the snapshot records.
+    - 10 dirty checkouts were held, each covered by a snapshot.
+    - Kept checkouts had fallen from 371 to 30 once old keeps were judged again (#2186).
+
+### Build and release
+
+- **CI:** the test-build incremental cache change shipped in 0.8.220 (#2184) is measured on this release's runs. The first post-change PR run built the test archive in 142 s with a 15 s restore, against 180 to 254 s on the earlier misses.
+- **Busiest repository under 0.8.219:**
+  - worktree folders: 724 → 528;
+  - kept checkouts: 371 → 30;
+  - recovery-prerequisite refs: 12,701 → 10,001;
+  - snapshot refs: 386.
+
 ## [0.8.220] - 2026-12-04
 
 ### Fixed

@@ -26,6 +26,7 @@ pub mod analysis_view;
 mod archive_cleanup;
 mod artifact_catalog;
 mod artifact_claim;
+mod artifact_use_reconcile;
 mod atomic_file;
 pub mod attribution;
 pub mod audit;
@@ -165,6 +166,7 @@ mod sandbox_context;
 pub mod mcp;
 mod measurement;
 mod merge;
+mod merge_acceptance;
 mod merge_chain;
 mod node_compile_cache;
 mod object_store;
@@ -290,6 +292,7 @@ mod rule_comments;
 mod schema;
 mod session_abandonment;
 mod session_auto_close;
+mod session_churn;
 mod session_push;
 mod session_rescue;
 mod session_scratch;
@@ -357,8 +360,8 @@ pub use broker::{
 pub use change_classification::{
     CHANGE_CLASSIFICATION_SCHEMA_VERSION, ChangeClassification, ChangeClassificationError,
     ChangeClassificationPolicy, ChangeInputs, ChangeSize, ChangedFile, ContractSurface,
-    DEFAULT_PR_SIZE, DEFAULT_TRIVIAL, PrSizeReport, RiskSignals, SIGNAL_NAMES, SizeBounds,
-    SizeTier, classify as classify_change, linguist_generated_paths, parse_numstat_z,
+    DEFAULT_PR_SIZE, DEFAULT_TRIVIAL, PrSizeLevel, PrSizeReport, RiskSignals, SIGNAL_NAMES,
+    SizeBounds, SizeTier, classify as classify_change, linguist_generated_paths, parse_numstat_z,
     pr_size_report, summary_line as change_summary_line,
 };
 pub use cleanup_audit::{
@@ -390,7 +393,10 @@ pub use delivery::{
     DELIVERY_OUTBOX_SCHEMA_VERSION, DeliveryClaimReport, DeliveryCompletion, DeliveryEnvelope,
     DeliveryError, DeliveryOutboxItem, DeliveryPolicy, DeliveryStatus, DeliverySubscription,
 };
-pub use duplicate_work::{DuplicateWork, DuplicateWorkReason, pr_numbers_in_task};
+pub use duplicate_work::{
+    DuplicateWork, DuplicateWorkReason, StartReuseCandidate, StartReusePlan, StartReuseRequest,
+    pr_numbers_in_task,
+};
 pub use enrollment_publication::{EnrollmentPublication, EnrollmentPublicationRequest};
 pub use error::BrokerError;
 pub use exposures::{
@@ -713,6 +719,7 @@ pub use session_abandonment::{
     AbandonmentDecision, AbandonmentVerdict, SessionActivity, abandoned as abandoned_sessions,
     decide as decide_abandonment, survey as survey_abandonment,
 };
+pub use session_churn::{ChurnDay, SessionChurnView};
 pub use session_push::{
     SESSION_PUSH_POLICY_KEY, SessionPullRequest, SessionPushPlan, SessionPushReport,
     SessionPushState, UncommittedCounts,
