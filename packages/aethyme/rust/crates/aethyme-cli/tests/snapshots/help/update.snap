@@ -1,6 +1,6 @@
 exit: 0
 --- stdout
-aethyme update — explicit paired-binary updates (never runs in the background)
+aethyme update — paired-binary updates (installer-managed installs also update automatically)
 
 Usage:
   aethyme update check [--json] [--refresh]
@@ -19,6 +19,9 @@ the release version, and the pair is switched together or not at all.
 The release manifest is cached for 6h; --refresh bypasses the cache, and
 AETHYME_UPDATE_CACHE_TTL_SECONDS=0 disables it. Only the answer is cached:
 the plan is recomputed every run, so a reinstall shows up immediately.
+
+Installer-managed installs update themselves in the background at most once
+per 10 minutes per host; AETHYME_AUTO_UPDATE=off disables that.
 
 Homebrew installs are updated with `brew upgrade aethyme`.
 After either binary update, run `aethyme upgrade plan` in each enrolled repository.

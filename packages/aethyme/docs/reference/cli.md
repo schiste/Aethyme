@@ -175,8 +175,29 @@ range excludes the local schema. The updater does not scan the filesystem for
 other repositories; back up every broker database that must remain rollback
 safe before a compatibility-changing release.
 
-Neither `--help`, normal broker commands, nor any background process performs
-an update check.
+`--help` and normal broker commands never perform an update check. The two
+background triggers below do.
+
+### Automatic updates
+
+An installer-managed install (one with an installer receipt) replaces its
+router and engine pair by itself when a newer stable release is published:
+
+- Triggers: the `SessionStart` hook and the launchd GC sweep tick (every 15
+  minutes), each starting a detached `aethyme update __auto` and returning at
+  once.
+- Rate limit: at most one check per host per 10 minutes
+  (`AETHYME_AUTO_UPDATE_INTERVAL_SECONDS`, floor 60), claimed under an
+  exclusive file lock. The check bypasses the six-hour manifest cache.
+- The apply is `aethyme update apply`: signature-verified when cosign is on
+  PATH, SHA-256 checked, smoke-tested, switched atomically with rollback. A
+  running process keeps the build it loaded.
+- Opt out with `AETHYME_AUTO_UPDATE=off` (also `0`, `false`, `no`). Builds from
+  a checkout, `cargo install`, Homebrew and unmanaged archives never
+  self-update.
+- Telemetry: spans `self_update_decide`, `self_update_check`,
+  `self_update_applied` in `.aethyme/logs/command-metrics.jsonl`.
+
 
 ## Repository Upgrade Commands
 

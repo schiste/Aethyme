@@ -379,6 +379,9 @@ pub(crate) fn session_start_warnings_with_build(
         Some(warning) => warnings.push(warning),
         None => prime_release_cache(now_unix_ms),
     }
+    // An installer-managed pair then updates itself in the background; the
+    // notice above stays accurate for every machine that cannot.
+    crate::auto_update::maybe_start_background();
     warnings
 }
 

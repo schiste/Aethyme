@@ -48,8 +48,10 @@ curl -fsSL https://github.com/schiste/Aethyme/releases/latest/download/install.s
 For a signature-verified install, download `install.sh`, read it, and run it
 with `--verify-signature` (needs Cosign 3). Review updates explicitly with
 `aethyme update check`, `aethyme update plan` and
-`aethyme update execute --confirm <manifest-sha256>`; nothing updates in the
-background. A failed download, validation, staged smoke test, or activation
+`aethyme update execute --confirm <manifest-sha256>`. An installer-managed
+install also updates itself within about ten minutes of a release becoming
+visible (see "Automatic updates" in the CLI reference); set
+`AETHYME_AUTO_UPDATE=off` to turn that off. A failed download, validation, staged smoke test, or activation
 check restores the prior installer-managed bundle automatically. There is no
 user-facing command to manually switch back to that bundle; do not claim a
 manual rollback path unless a reviewed procedure has been exercised.
