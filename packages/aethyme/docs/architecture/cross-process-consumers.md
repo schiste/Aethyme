@@ -3111,6 +3111,43 @@ loss. New span `install_slot_reacquire`; new counters (zero timing)
 `install_slot_renewal_failed` keeps counting each failed renewal, and
 `install_slot.renewal_failures` counts renewals that left no slot held.
 
+### Step snapshots (`restore`)
+
+A `repository_shared` step may set `restore = "clone"` or `restore = "seed"`
+(default `none`, omitted from the serialized configuration so existing
+preparation digests and trusted policies are unchanged; every output must be a
+directory with a trailing `/`). After a clean run (no declared output existed
+before the command) on a volume that clones, the broker publishes a snapshot
+of the outputs by copy-on-write clone under
+`<store>/step-snapshots/<key>/` (`manifest.json` plus `data/<output>`), inside
+the repository's package store: same lease, same cap, same whole-store
+rotation. The key is the SHA-256 of the step definition (`command`,
+`offline_command`, `inputs`, `outputs`, `restore`, caches), the contents of its
+declared inputs, every runtime's verified probe output, the OS and the
+architecture; an unverified runtime forms no key. The next session with the
+same key clones the snapshot into its checkout (outputs published by rename
+from a sibling temporary, all or none, never over an existing output, never
+through a symlinked parent) and, for `clone`, does not run the command; for
+`seed` the command still runs over the cloned tree. The newest two snapshots
+of each step are kept; unpublished temporaries older than an hour are
+removed. Output contract (additive): step timing outcome `restored`
+(`preparation_steps`, the record); spans `prepare_step_restore` (key, look-up
+and clone), `prepare_step_snapshot_write` (clone into the store, manifest,
+publish, prune); counters (zero timing unless noted) `prepare_step_restore_hit`,
+`prepare_step_restore_clone` (the clone's duration), `prepare_step_restore_miss`,
+`prepare_step_snapshot_written` (duration), `prepare_step_snapshot_already_present`,
+`prepare_step_snapshot_pruned`, `prepare_step_snapshot_write_failed`;
+`phase_values_ms.prepare_step_restore_miss_reason` keyed by `absent`,
+`outputs_present`, `invalid`, `clone_failed`, `clone_unsupported`,
+`unverified_runtime` or `no_key`; and the bounded attachment
+`prepare_step_restores` (up to 8 entries: `step`, `mode`, `outcome` `hit` or
+`miss`, `reason`, `key` as its first 12 hex digits, `clone_ms`). No path or
+session id appears in a name or field. A snapshot is a clone, so nothing a
+session writes later reaches it. `clone` is only correct for outputs that are
+complete and relocatable (they hold no absolute path of their checkout); a
+tree that embeds its own path (pnpm's `.bin` shims, a Python virtualenv) is
+`seed`, or stays `none`.
+
 ### Shared package-manager content caches
 
 A `repository_shared` preparation step may opt into `shared_package_caches`

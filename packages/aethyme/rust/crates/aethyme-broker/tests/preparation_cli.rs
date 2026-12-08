@@ -1445,3 +1445,251 @@ max_concurrent = 2
         });
     assert!(downgraded, "{metrics}");
 }
+
+/// A repository whose one installing step opts in to `restore`. The step
+/// appends a line to `counter` each time its command runs and writes a tree.
+fn restore_fixture(mode: &str, counter: &Path) -> tempfile::TempDir {
+    let temp = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    git(temp.path(), &["init", "-q", "-b", "main"]);
+    std::fs::create_dir_all(temp.path().join(".aethyme")).unwrap();
+    std::fs::write(
+        temp.path().join(".gitignore"),
+        "/.aethyme/broker.db*\n/.aethyme/run/\n/.aethyme/logs/\n/node_modules/\n",
+    )
+    .unwrap();
+    std::fs::write(temp.path().join("package-lock.json"), "lock one\n").unwrap();
+    std::fs::write(
+        temp.path().join(".aethyme/prepare.toml"),
+        format!(
+            r#"schema_version = 1
+
+[[steps]]
+name = "installs"
+command = ["sh", "-c", "echo ran >> '{}' && mkdir -p node_modules/pkg && head -c 300000 /dev/zero > node_modules/pkg/lib.bin && ln -sfn pkg/lib.bin node_modules/link"]
+inputs = ["package-lock.json"]
+outputs = ["node_modules/"]
+cache = "repository_shared"
+restore = "{mode}"
+"#,
+            counter.display()
+        ),
+    )
+    .unwrap();
+    git(temp.path(), &["add", "."]);
+    git(temp.path(), &["commit", "-qm", "fixture"]);
+    temp
+}
+
+fn prepare_new_session(
+    repo: &Path,
+    state: &Path,
+    task: &str,
+) -> (std::path::PathBuf, serde_json::Value) {
+    let started = success_json(run(repo, state, &["start", "--task", task, "--json"]));
+    let session = started["id"].as_i64().unwrap().to_string();
+    let worktree = std::path::PathBuf::from(started["worktree_path"].as_str().unwrap());
+    let prepared = success_json(run(
+        repo,
+        state,
+        &["submit", "prepare", "--session", &session, "--json"],
+    ));
+    assert_eq!(prepared["state"], "current", "{prepared}");
+    (worktree, last_prepare_metric(repo))
+}
+
+/// How many times a span ran in a metrics row. A row leaves one occurrence
+/// beside a timing implicit, so a counter that was also timed has no entry.
+fn phase_count(metric: &serde_json::Value, name: &str) -> u64 {
+    metric["phase_counts"][name]
+        .as_u64()
+        .unwrap_or_else(|| u64::from(metric["phase_timings_ms"][name].is_u64()))
+}
+
+fn command_runs(counter: &Path) -> usize {
+    std::fs::read_to_string(counter).map_or(0, |text| text.lines().count())
+}
+
+#[test]
+fn a_second_session_with_the_same_inputs_restores_by_clone_and_a_changed_lock_installs() {
+    let scratch = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    let counter = scratch.path().join("runs");
+    let repo = restore_fixture("clone", &counter);
+    let state = tempfile::tempdir().unwrap();
+
+    let (first, metric) = prepare_new_session(repo.path(), state.path(), "first");
+    assert_eq!(command_runs(&counter), 1);
+    assert_eq!(step_summary(&metric)[0].4, "ok", "{metric}");
+    if metric["prepare_dependency_sharing"]["import_method"] != "clone" {
+        // No copy-on-write on this volume: snapshots are not taken, which
+        // the next assertions would read as a failure.
+        assert_eq!(phase_count(&metric, "prepare_step_restore_miss"), 1);
+        return;
+    }
+    assert_eq!(
+        phase_count(&metric, "prepare_step_snapshot_written"),
+        1,
+        "{metric}"
+    );
+    assert_eq!(metric["prepare_step_restores"][0]["reason"], "absent");
+
+    let (second, metric) = prepare_new_session(repo.path(), state.path(), "second");
+    assert_eq!(command_runs(&counter), 1, "the command must not run again");
+    assert_eq!(step_summary(&metric)[0].4, "restored", "{metric}");
+    assert_eq!(
+        phase_count(&metric, "prepare_step_restore_hit"),
+        1,
+        "{metric}"
+    );
+    assert_eq!(metric["prepare_step_restores"][0]["outcome"], "hit");
+    assert_eq!(
+        std::fs::read(second.join("node_modules/pkg/lib.bin"))
+            .unwrap()
+            .len(),
+        300_000
+    );
+    assert_eq!(
+        std::fs::read_link(second.join("node_modules/link")).unwrap(),
+        Path::new("pkg/lib.bin")
+    );
+    // The two checkouts are independent after the clone.
+    std::fs::write(second.join("node_modules/pkg/lib.bin"), b"edited").unwrap();
+    assert_eq!(
+        std::fs::read(first.join("node_modules/pkg/lib.bin"))
+            .unwrap()
+            .len(),
+        300_000
+    );
+
+    // Different inputs never see the snapshot: the command runs.
+    let started = success_json(run(
+        repo.path(),
+        state.path(),
+        &["start", "--task", "third", "--json"],
+    ));
+    let third = std::path::PathBuf::from(started["worktree_path"].as_str().unwrap());
+    std::fs::write(third.join("package-lock.json"), "lock two\n").unwrap();
+    let session = started["id"].as_i64().unwrap().to_string();
+    success_json(run(
+        repo.path(),
+        state.path(),
+        &["submit", "prepare", "--session", &session, "--json"],
+    ));
+    let metric = last_prepare_metric(repo.path());
+    assert_eq!(
+        command_runs(&counter),
+        2,
+        "a changed lockfile installs again"
+    );
+    assert_eq!(step_summary(&metric)[0].4, "ok", "{metric}");
+    assert_eq!(metric["prepare_step_restores"][0]["reason"], "absent");
+}
+
+#[test]
+fn seed_mode_clones_the_snapshot_and_still_runs_the_command() {
+    let scratch = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    let counter = scratch.path().join("runs");
+    let repo = restore_fixture("seed", &counter);
+    let state = tempfile::tempdir().unwrap();
+    let (_first, metric) = prepare_new_session(repo.path(), state.path(), "first");
+    if metric["prepare_dependency_sharing"]["import_method"] != "clone" {
+        return;
+    }
+    let (second, metric) = prepare_new_session(repo.path(), state.path(), "second");
+    // The command ran again, over the cloned tree.
+    assert_eq!(
+        metric["prepare_step_restores"][0]["outcome"], "hit",
+        "{metric}"
+    );
+    assert_eq!(command_runs(&counter), 2, "seed still runs the command");
+    assert_eq!(step_summary(&metric)[0].4, "ok", "{metric}");
+    assert_eq!(
+        std::fs::read(second.join("node_modules/pkg/lib.bin"))
+            .unwrap()
+            .len(),
+        300_000
+    );
+}
+
+/// A repository with a real pnpm project (about 100,000 files, 1.1 GB, like
+/// the busiest repository's `node_modules/`) whose one
+/// step is the frozen install Mockup's `prepare.toml` declares.
+fn pnpm_fixture(mode: &str) -> tempfile::TempDir {
+    let temp = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    git(temp.path(), &["init", "-q", "-b", "main"]);
+    std::fs::create_dir_all(temp.path().join(".aethyme")).unwrap();
+    std::fs::write(
+        temp.path().join(".gitignore"),
+        "/.aethyme/broker.db*\n/.aethyme/run/\n/.aethyme/logs/\n/node_modules/\n",
+    )
+    .unwrap();
+    std::fs::write(
+        temp.path().join("package.json"),
+        r#"{"name":"bench","private":true,"version":"1.0.0","devDependencies":{"typescript":"5.9.3","eslint":"9.39.1","vite":"7.2.4","vitest":"4.0.14","react":"19.2.0","react-dom":"19.2.0","@types/node":"24.10.1","prettier":"3.6.2","next":"15.5.6","webpack":"5.102.1","@mui/material":"7.3.5","@mui/icons-material":"7.3.5","@emotion/react":"11.14.0","@emotion/styled":"11.14.1","aws-sdk":"2.1692.0","@aws-sdk/client-s3":"3.930.0","@aws-sdk/client-dynamodb":"3.930.0","googleapis":"164.1.0","@babel/core":"7.28.5","storybook":"9.1.15","@storybook/react-vite":"9.1.15","lodash":"4.17.21","rxjs":"7.8.2","date-fns":"4.1.0","@tanstack/react-query":"5.90.9","zod":"4.1.12","tailwindcss":"4.1.17","jest":"30.2.0","@types/react":"19.2.3","@typescript-eslint/eslint-plugin":"8.46.4","sass":"1.94.0","puppeteer-core":"24.29.1"}}"#,
+    )
+    .unwrap();
+    let lock = Command::new("pnpm")
+        .args(["install", "--lockfile-only", "--ignore-scripts"])
+        .current_dir(temp.path())
+        .output()
+        .unwrap();
+    assert!(
+        lock.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lock.stderr)
+    );
+    std::fs::write(
+        temp.path().join(".aethyme/prepare.toml"),
+        format!(
+            r#"schema_version = 1
+
+[[steps]]
+name = "javascript-dependencies"
+command = ["bash", "-c", "export CI=1; exec pnpm install --frozen-lockfile --prod=false --prefer-offline --ignore-scripts --store-dir \"$AETHYME_PREPARE_CACHE_DIR/pnpm-store\" --reporter=append-only >&2"]
+inputs = ["package.json", "pnpm-lock.yaml"]
+outputs = ["node_modules/"]
+cache = "repository_shared"
+restore = "{mode}"
+"#
+        ),
+    )
+    .unwrap();
+    git(temp.path(), &["add", "."]);
+    git(temp.path(), &["commit", "-qm", "fixture"]);
+    temp
+}
+
+/// Named benchmark `shared-prepare-cache-pnpm`: the first session prepares a
+/// real pnpm project, the second has the same lockfile. Prints each
+/// preparation's wall time and its step outcome. Run with
+/// `cargo test -p aethyme-broker --test preparation_cli benchmark_ -- --ignored --nocapture`.
+#[test]
+#[ignore = "benchmark: needs pnpm and the network"]
+fn benchmark_two_sessions_with_the_same_lockfile_on_a_real_pnpm_project() {
+    for mode in ["none", "seed"] {
+        let repo = pnpm_fixture(mode);
+        let state = tempfile::tempdir().unwrap();
+        let mut rows = Vec::new();
+        for task in ["first", "second", "third"] {
+            let started = std::time::Instant::now();
+            let (worktree, metric) = prepare_new_session(repo.path(), state.path(), task);
+            let wall = started.elapsed();
+            let tsc = Command::new(worktree.join("node_modules/.bin/tsc"))
+                .arg("--version")
+                .output()
+                .unwrap();
+            assert!(
+                tsc.status.success(),
+                "{task} under restore={mode}: node_modules unusable"
+            );
+            rows.push(format!(
+                "restore={mode} session={task} prepare_wall_ms={} metric_ms={} step={:?} restore={} steps={}",
+                wall.as_millis(),
+                metric["duration_ms"],
+                step_summary(&metric)[0].4,
+                metric["prepare_step_restores"],
+                metric["preparation_steps"][0]["duration_ms"],
+            ));
+        }
+        println!("{}", rows.join("\n"));
+    }
+}

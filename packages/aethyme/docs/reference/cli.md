@@ -1171,6 +1171,17 @@ worktree outputs such as `node_modules/`, `.venv/`, and `target/` per worktree.
 Before starting a command, the broker creates each selected alias directory if
 needed and refuses symlink or non-directory leaves under the bound cache root.
 
+A `repository_shared` step whose outputs are whole directories may add
+`restore = "clone"` or `restore = "seed"` to reuse another session's identical
+result. After a clean run the broker clones the outputs into the package
+store under a key made of the step definition, the contents of its `inputs`,
+the runtimes' probe output and the platform; a later session with the same key
+clones them back in seconds. `clone` skips the command (use it for relocatable
+outputs); `seed` clones, then still runs the command, which repairs what embeds
+a checkout path (pnpm `node_modules/`, virtualenvs) and is cheap over an
+already installed tree. Different inputs always run the command, and an output
+that already exists is never replaced. The step reports outcome `restored`.
+
 The prepare report and `submit prepare status --json` carry `package_store`:
 the store `path`, `scope`, `key` (`repository`, `os`, `arch`), the `runtimes`
 the preparation digest keyed on (resolved executable, size, modification
