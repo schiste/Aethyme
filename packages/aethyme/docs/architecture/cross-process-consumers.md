@@ -6042,6 +6042,20 @@ while the session's own view is still fresh and no notes await delivery. Peer
 lease and scope changes remain visible at these boundaries. An ambiguous
 registration, due own-view check or unread note takes the full hook route.
 
+`primary_checkout_edit_warned` and `primary_checkout_commit_warned` count the
+pre-tool warnings that tell an agent it is editing, or running `git commit`,
+`git merge` or `git rebase` on the default branch, in a repository's primary
+checkout instead of a session worktree. Each is recorded once per tool call
+that produced the warning (counts only appear in command metrics when hook
+output measurement is on, like every hook phase). `hook_primary_checkout_sessions`
+times the one session-table read that tells a session adopted on the primary
+checkout (silent) from a stray edit; it is absent when nothing was found.
+Classification itself is filesystem-only (`.git` directory versus file, the
+`.aethyme` directory, `.git/HEAD`, `.git/refs/remotes/origin/HEAD`, root
+`.gitignore` and `.git/info/exclude`): no subprocess and no database read. The
+hook output is an `additionalContext` envelope, never a `permissionDecision`;
+no new event, field or manifest matcher is introduced.
+
 ### Exact batch verification
 
 `broker submit batch <base> <session=head>... --session <coordinator> --json`
