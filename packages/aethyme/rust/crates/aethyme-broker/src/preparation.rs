@@ -46,6 +46,8 @@ pub(crate) mod rotation_debt;
 pub(crate) mod rotation_journal;
 #[path = "preparation_step_output.rs"]
 pub(crate) mod step_output;
+#[path = "preparation_step_snapshot.rs"]
+pub(crate) mod step_snapshot;
 
 pub const PREPARATION_CONFIG_RELPATH: &str = ".aethyme/prepare.toml";
 pub const PREPARATION_SCHEMA_VERSION: u32 = 1;
@@ -261,6 +263,29 @@ struct ManagedPreparationCachePlan {
 pub struct RuntimeProbe {
     pub name: String,
     pub command: Vec<String>,
+}
+
+/// How a step reuses the outputs an earlier session's identical preparation
+/// left in the repository's package store (see `preparation_step_snapshot`).
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PreparationRestore {
+    /// Every session runs the step. The default.
+    #[default]
+    None,
+    /// Clone the outputs from a snapshot and skip the command. For outputs
+    /// that are complete and relocatable.
+    Clone,
+    /// Clone the outputs from a snapshot, then still run the command over
+    /// them. For outputs that embed their own path, which the command's own
+    /// frozen install repairs.
+    Seed,
+}
+
+impl PreparationRestore {
+    fn is_none(&self) -> bool {
+        *self == Self::None
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -983,6 +1008,12 @@ pub struct PreparationStep {
     /// variable; package-manager environment variables are never overridden.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shared_package_caches: Vec<PreparationPackageCache>,
+    /// Reuse another session's identical outputs by clone. Needs
+    /// `cache = "repository_shared"` and outputs that are whole directories
+    /// (a trailing `/`). Omitted from the serialized configuration when
+    /// unset, which keeps existing preparation digests.
+    #[serde(default, skip_serializing_if = "PreparationRestore::is_none")]
+    pub restore: PreparationRestore,
     #[serde(default)]
     pub required_for_hooks: bool,
 }
@@ -2862,6 +2893,7 @@ impl Broker {
             session_id,
         );
         let mut step_log = String::new();
+        let mut restored_without_command = false;
         for (index, step) in config.steps.iter().enumerate() {
             if resumed_steps.contains(&step.name) {
                 step_timings.push(PreparationStepTiming::ran(
@@ -2876,6 +2908,124 @@ impl Broker {
                 eprintln!(
                     "preparation step {:?} finished before the interrupted run stopped and its \
                      outputs verify: not run again",
+                    step.name
+                );
+                continue;
+            }
+            // A step that opted in reuses an earlier session's identical
+            // outputs by clone: `clone` skips the command, `seed` still runs
+            // it over the cloned tree.
+            let restore_started = Instant::now();
+            let mut snapshot_key: Option<String> = None;
+            let mut outputs_preexisted = true;
+            if step.restore != PreparationRestore::None
+                && let Some(report) = package_store_report.as_ref()
+            {
+                let store = report.path.clone();
+                let import_method = report.import_method;
+                outputs_preexisted = step.outputs.iter().any(|output| {
+                    fs::symlink_metadata(root.join(output.trim_end_matches(['/', '\\']))).is_ok()
+                });
+                renew_cache_lease_best_effort(&mut coordinator, &mut grant);
+                let attempt = if import_method != package_store::PackageImportMethod::Clone {
+                    Err(step_snapshot::MissReason::CloneUnsupported)
+                } else {
+                    step_snapshot::step_key(&root, step, &probes).map(|key| {
+                        let _span = crate::phase_telemetry::span("prepare_step_restore");
+                        let outcome = step_snapshot::restore(&store, &key, step, &root);
+                        (key, outcome)
+                    })
+                };
+                let mut entry = serde_json::json!({
+                    "step": step.name,
+                    "mode": step.restore,
+                });
+                match attempt {
+                    Ok((key, step_snapshot::RestoreOutcome::Restored { elapsed })) => {
+                        crate::phase_telemetry::add("prepare_step_restore_hit", Duration::ZERO);
+                        crate::phase_telemetry::add("prepare_step_restore_clone", elapsed);
+                        entry["outcome"] = "hit".into();
+                        entry["key"] = serde_json::json!(&key[..12]);
+                        entry["clone_ms"] = u64::try_from(elapsed.as_millis())
+                            .unwrap_or(u64::MAX)
+                            .into();
+                        outputs_preexisted = true;
+                        if step.restore == PreparationRestore::Clone {
+                            restored_without_command = true;
+                        }
+                        snapshot_key = Some(key);
+                    }
+                    Ok((key, step_snapshot::RestoreOutcome::Miss(reason))) => {
+                        entry["outcome"] = "miss".into();
+                        entry["reason"] = reason.as_str().into();
+                        entry["key"] = serde_json::json!(&key[..12]);
+                        crate::phase_telemetry::add("prepare_step_restore_miss", Duration::ZERO);
+                        crate::phase_telemetry::add_keyed(
+                            "prepare_step_restore_miss_reason",
+                            reason.as_str(),
+                            Duration::ZERO,
+                        );
+                        snapshot_key = Some(key);
+                    }
+                    Err(reason) => {
+                        entry["outcome"] = "miss".into();
+                        entry["reason"] = reason.as_str().into();
+                        crate::phase_telemetry::add("prepare_step_restore_miss", Duration::ZERO);
+                        crate::phase_telemetry::add_keyed(
+                            "prepare_step_restore_miss_reason",
+                            reason.as_str(),
+                            Duration::ZERO,
+                        );
+                    }
+                }
+                crate::phase_telemetry::attach_bounded_sample("prepare_step_restores", entry, 8);
+                renew_cache_lease_best_effort(&mut coordinator, &mut grant);
+            }
+            if restored_without_command {
+                restored_without_command = false;
+                let restored_in = restore_started.elapsed();
+                step_timings.push(PreparationStepTiming::ran(
+                    index,
+                    step,
+                    offline,
+                    restored_in,
+                    "restored",
+                ));
+                record.steps = preparation_step_timings(&config.steps, &step_timings);
+                attach_preparation_steps(&record.steps);
+                results.push(PreparationStepResult {
+                    name: step.name.clone(),
+                    exit_code: Some(0),
+                    succeeded: true,
+                    duration_ms: u64::try_from(restored_in.as_millis()).unwrap_or(u64::MAX),
+                    volume_bytes_allocated: None,
+                });
+                match missing_step_outputs(&root, step) {
+                    Ok(absent) if absent.is_empty() => {}
+                    _ => {
+                        record.state = PreparationState::Failed;
+                        record.failed_step = Some(step.name.clone());
+                        record.completed_at = Some(now_ms());
+                        best_effort_failed_preparation_cleanup(
+                            || write_record(&state_path, &record),
+                            || release_grant(&mut coordinator, &mut grant),
+                        );
+                        return Err(PreparationError::MissingOutputs {
+                            step: step.name.clone(),
+                            paths: step.outputs.join(", "),
+                        }
+                        .into());
+                    }
+                }
+                if let Err(error) = self.write_preparation_outcome(session_id, &state_path, &record)
+                {
+                    crate::warn_unrecorded(
+                        "record a finished preparation step",
+                        Err::<(), _>(error),
+                    );
+                }
+                eprintln!(
+                    "preparation step {:?} restored from a shared snapshot: command not run",
                     step.name
                 );
                 continue;
@@ -3181,6 +3331,45 @@ impl Broker {
                 }
                 .into());
             }
+            // Leave a snapshot for the next session with the same inputs,
+            // only from a run that started with no outputs: a command run
+            // over stale outputs may have left more than it produces.
+            if let (Some(key), Some(report)) =
+                (snapshot_key.as_ref(), package_store_report.as_ref())
+                && !outputs_preexisted
+            {
+                renew_cache_lease_best_effort(&mut coordinator, &mut grant);
+                let _span = crate::phase_telemetry::span("prepare_step_snapshot_write");
+                let written = step_snapshot::write(&report.path, key, step, &root);
+                renew_cache_lease_best_effort(&mut coordinator, &mut grant);
+                match written {
+                    Ok(step_snapshot::WriteOutcome::Written { elapsed, pruned }) => {
+                        crate::phase_telemetry::add("prepare_step_snapshot_written", elapsed);
+                        if pruned > 0 {
+                            crate::phase_telemetry::add(
+                                "prepare_step_snapshot_pruned",
+                                Duration::ZERO,
+                            );
+                        }
+                    }
+                    Ok(step_snapshot::WriteOutcome::AlreadyPresent) => {
+                        crate::phase_telemetry::add(
+                            "prepare_step_snapshot_already_present",
+                            Duration::ZERO,
+                        );
+                    }
+                    Err(error) => {
+                        crate::phase_telemetry::add(
+                            "prepare_step_snapshot_write_failed",
+                            Duration::ZERO,
+                        );
+                        eprintln!(
+                            "warning: aethyme could not snapshot step {:?} for other sessions; they install it themselves: {error}",
+                            step.name
+                        );
+                    }
+                }
+            }
             // Record the finished step: a run interrupted from here on
             // resumes after it (or, after the last step, is accepted)
             // instead of installing again. Best effort.
@@ -3426,6 +3615,24 @@ fn validate_config(config: &PreparationConfig) -> Result<(), PreparationError> {
                 "step {:?} must declare at least one output",
                 step.name
             )));
+        }
+        if step.restore != PreparationRestore::None {
+            if step.cache != PreparationCachePolicy::RepositoryShared {
+                return Err(invalid_config(format!(
+                    "step {:?} restore requires cache = \"repository_shared\"",
+                    step.name
+                )));
+            }
+            if let Some(output) = step
+                .outputs
+                .iter()
+                .find(|output| !output.ends_with(['/', '\\']))
+            {
+                return Err(invalid_config(format!(
+                    "step {:?} restore needs every output to be a directory with a trailing \"/\"; {output:?} is not",
+                    step.name
+                )));
+            }
         }
         if let Some(command) = &step.offline_command {
             validate_name_and_command("offline step", &step.name, command)?;
@@ -4434,6 +4641,25 @@ fn preparation_source_digest_with(
     }
     check_liveness_deadline(deadline)?;
     Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Renew the shared-cache lease around a clone that can take many seconds
+/// (its lifetime is 30 s and no heartbeat runs outside a step's command). A
+/// failure changes nothing: the lease is then judged where it always was.
+fn renew_cache_lease_best_effort(
+    coordinator: &mut Option<HostResourceCoordinator>,
+    grant: &mut Option<crate::HostResourceGrant>,
+) {
+    if let (Some(coordinator), Some(grant)) = (coordinator.as_mut(), grant.as_mut())
+        && let Ok(lease) = coordinator.renew(
+            &grant.lease.lease_id,
+            grant.lease.generation,
+            &grant.ownership_token,
+            PREPARATION_LEASE_TTL_SECONDS,
+        )
+    {
+        grant.lease = lease;
+    }
 }
 
 fn check_liveness_deadline(deadline: Option<Instant>) -> Result<(), PreparationError> {
@@ -8615,6 +8841,7 @@ mod tests {
             outputs: Vec::new(),
             cache,
             shared_package_caches: Vec::new(),
+            restore: PreparationRestore::None,
             required_for_hooks: false,
         };
         let steps = [
@@ -9091,6 +9318,7 @@ mod tests {
                 outputs: vec!["vendor/".into()],
                 cache: PreparationCachePolicy::WorktreeLocal,
                 shared_package_caches: Vec::new(),
+                restore: PreparationRestore::None,
                 required_for_hooks: true,
             }],
             shared_cache: None,
@@ -10856,6 +11084,7 @@ cache = "repository_shared"
             outputs: vec![".venv/".into()],
             cache: PreparationCachePolicy::WorktreeLocal,
             shared_package_caches: Vec::new(),
+            restore: PreparationRestore::None,
             required_for_hooks: false,
         });
         let profile = overflowing.managed_storage.as_mut().unwrap();
