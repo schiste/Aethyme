@@ -44,7 +44,16 @@ pub(crate) const INSTALL_CAP_FILE: &str = "preparation.toml";
 /// The most installs any default or configuration admits at once.
 pub(crate) const INSTALL_CAP_MAX: u32 = 64;
 /// Lease lifetime; the preparation heartbeat renews it while steps run.
-pub(crate) const INSTALL_SLOT_TTL_SECONDS: u64 = 30;
+///
+/// Five minutes, not 30 seconds: the heartbeat renews every ten, but on a
+/// loaded host (many preparations at once, a stalled disk, a busy host-resource
+/// database) one renewal can slip past a 30-second lifetime. The lease is then
+/// quarantined, every later renewal fails, and the install carries on holding a
+/// slot the pool no longer counts as its own (574 failed renewals in 35
+/// preparations on the busiest repository over one week, all in load storms).
+/// A holder that dies is reclaimed by its process id, not by the lifetime, so a
+/// longer lifetime strands nothing.
+pub(crate) const INSTALL_SLOT_TTL_SECONDS: u64 = 300;
 /// Set in every preparation step's environment to the lease id of the slot
 /// the step runs under, so a nested preparation reuses it.
 pub(crate) const PARENT_SLOT_ENV: &str = "AETHYME_PREPARE_INSTALL_SLOT";
@@ -250,19 +259,34 @@ pub(crate) struct InstallSlot {
     /// Absent for a slot borrowed from a parent preparation.
     coordinator: Option<HostResourceCoordinator>,
     grant: Option<HostResourceGrant>,
+    /// What a lost lease is asked for again with.
+    request: Option<InstallSlotRequest>,
+    warned: bool,
+}
+
+/// The facts a replacement slot request is built from.
+#[derive(Clone)]
+struct InstallSlotRequest {
+    repository: String,
+    session_id: i64,
+    worktree: std::path::PathBuf,
+    limit: u32,
 }
 
 impl InstallSlot {
     /// Renew the lease; the preparation heartbeat calls this while steps run.
-    /// A failure is reported, counted and otherwise ignored: an install that
-    /// already started is never stopped for its slot (admitting one install
-    /// too many later is the accepted cost). Returns whether it renewed.
+    /// A lease the pool already gave up on (expired and quarantined, which
+    /// cannot be renewed again) is released and asked for afresh without
+    /// waiting, so the install holds a counted slot again. A failure is
+    /// reported, counted and otherwise ignored: an install that already
+    /// started is never stopped for its slot (admitting one install too many
+    /// later is the accepted cost). Returns whether the slot is held.
     pub(crate) fn renew_best_effort(&mut self) -> bool {
         let (Some(coordinator), Some(grant)) = (self.coordinator.as_mut(), self.grant.as_mut())
         else {
             return true;
         };
-        match coordinator.renew(
+        let error = match coordinator.renew(
             &grant.lease.lease_id,
             grant.lease.generation,
             &grant.ownership_token,
@@ -270,13 +294,55 @@ impl InstallSlot {
         ) {
             Ok(lease) => {
                 grant.lease = lease;
+                return true;
+            }
+            Err(error) => error,
+        };
+        crate::phase_telemetry::add("install_slot_renewal_failed", Duration::ZERO);
+        if self.reacquire() {
+            return true;
+        }
+        if !self.warned {
+            self.warned = true;
+            eprintln!(
+                "warning: aethyme could not renew the preparation install slot; the install continues: {error}"
+            );
+        }
+        false
+    }
+
+    /// Replace a lost lease with a new one, if the pool admits it now.
+    fn reacquire(&mut self) -> bool {
+        let _span = crate::phase_telemetry::span("install_slot_reacquire");
+        let (Some(coordinator), Some(grant), Some(request)) = (
+            self.coordinator.as_mut(),
+            self.grant.as_ref(),
+            self.request.clone(),
+        ) else {
+            return false;
+        };
+        // The lost lease still counts against the pool while this process
+        // lives, so give its unit back first.
+        let _ = coordinator.release(
+            &grant.lease.lease_id,
+            grant.lease.generation,
+            &grant.ownership_token,
+        );
+        let replacement = install_slot_request(
+            &request.repository,
+            request.session_id,
+            &request.worktree,
+            request.limit,
+        );
+        match coordinator.acquire_with_wait(&replacement, Duration::ZERO, |_| {}) {
+            Ok(replacement) => {
+                crate::phase_telemetry::add("install_slot_reacquired", Duration::ZERO);
+                self.grant = Some(replacement);
+                self.warned = false;
                 true
             }
-            Err(error) => {
-                crate::phase_telemetry::add("install_slot_renewal_failed", Duration::ZERO);
-                eprintln!(
-                    "warning: aethyme could not renew the preparation install slot; the install continues: {error}"
-                );
+            Err(_) => {
+                crate::phase_telemetry::add("install_slot_reacquire_refused", Duration::ZERO);
                 false
             }
         }
@@ -464,6 +530,8 @@ pub(crate) fn acquire_install_slot(
             InstallSlot {
                 coordinator: None,
                 grant: None,
+                request: None,
+                warned: false,
             },
             InstallSlotReport {
                 limit,
@@ -523,6 +591,13 @@ pub(crate) fn acquire_install_slot(
                     InstallSlot {
                         coordinator: Some(coordinator),
                         grant: Some(grant),
+                        request: Some(InstallSlotRequest {
+                            repository: repository.to_owned(),
+                            session_id,
+                            worktree: worktree.to_path_buf(),
+                            limit,
+                        }),
+                        warned: false,
                     },
                     InstallSlotReport {
                         limit,
@@ -721,22 +796,9 @@ mod tests {
         slot.release();
     }
 
-    #[test]
-    fn a_failed_renewal_does_not_stop_the_install() {
-        let host = tempfile::tempdir().unwrap();
-        let db = host.path().join("host-resources.sqlite3");
-        let (mut slot, _) = acquire_install_slot(
-            &db,
-            Some(host.path()),
-            "repository-a",
-            1,
-            &host.path().join("checkout"),
-            Duration::ZERO,
-            None,
-        )
-        .unwrap();
+    fn lose_lease(db: &Path, slot: &InstallSlot) {
         let grant = slot.grant.clone().unwrap();
-        HostResourceCoordinator::open(&db)
+        HostResourceCoordinator::open(db)
             .unwrap()
             .release(
                 &grant.lease.lease_id,
@@ -744,7 +806,72 @@ mod tests {
                 &grant.ownership_token,
             )
             .unwrap();
+    }
+
+    fn acquire_for(
+        host: &Path,
+        db: &Path,
+        repository: &str,
+        session: i64,
+    ) -> Result<(InstallSlot, InstallSlotReport), InstallSlotRefusal> {
+        acquire_install_slot(
+            db,
+            Some(host),
+            repository,
+            session,
+            &host.join("checkout"),
+            Duration::ZERO,
+            None,
+        )
+    }
+
+    #[test]
+    fn a_failed_renewal_does_not_stop_the_install() {
+        let host = tempfile::tempdir().unwrap();
+        std::fs::write(
+            host.path().join(INSTALL_CAP_FILE),
+            "[installs]\nmax_concurrent = 1\n",
+        )
+        .unwrap();
+        let db = host.path().join("host-resources.sqlite3");
+        let (mut slot, _) = acquire_for(host.path(), &db, "repository-a", 1).unwrap();
+        lose_lease(&db, &slot);
+        // Another install takes the only unit: nothing can replace the lost
+        // lease, and the install still carries on.
+        let (_other, _) = acquire_for(host.path(), &db, "repository-b", 2).unwrap();
         assert!(!slot.renew_best_effort());
         assert!(!slot.renew_best_effort());
+    }
+
+    #[test]
+    fn a_lost_lease_is_replaced_by_a_counted_slot() {
+        let host = tempfile::tempdir().unwrap();
+        std::fs::write(
+            host.path().join(INSTALL_CAP_FILE),
+            "[installs]\nmax_concurrent = 1\n",
+        )
+        .unwrap();
+        let db = host.path().join("host-resources.sqlite3");
+        let (mut slot, _) = acquire_for(host.path(), &db, "repository-a", 1).unwrap();
+        let lost = slot.lease_id().unwrap().to_owned();
+        lose_lease(&db, &slot);
+        assert!(slot.renew_best_effort(), "the slot is held again");
+        assert_ne!(slot.lease_id().unwrap(), lost);
+        // The new lease is counted: at limit 1 nobody else is admitted.
+        let refusal = match acquire_for(host.path(), &db, "repository-b", 2) {
+            Ok(_) => panic!("the replacement must occupy the only slot"),
+            Err(refusal) => refusal,
+        };
+        assert!(refusal.timed_out, "{refusal:?}");
+        assert!(slot.renew_best_effort(), "and it renews normally");
+    }
+
+    #[test]
+    fn a_slot_outlives_a_heartbeat_that_stalls_for_minutes() {
+        // The heartbeat renews every ten seconds; a loaded host has stalled
+        // it past 30 seconds, which quarantined the lease for good.
+        let request = install_slot_request("repository-a", 1, Path::new("/checkout"), 4);
+        assert!(request.ttl_seconds >= 120, "{}", request.ttl_seconds);
+        assert_eq!(request.ttl_seconds, INSTALL_SLOT_TTL_SECONDS);
     }
 }

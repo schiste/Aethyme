@@ -3098,6 +3098,19 @@ are running ...", with exit 6 (environment); a refusal waiting cannot resolve
 exits as refused. Renaming the pool, the file or the key breaks hosts that set
 or read them.
 
+Changed 2026-12-08 (install-slot lifetime and recovery). The install slot's
+lease lifetime is 300 seconds, not 30: under load the ten-second heartbeat
+slipped past 30 seconds, the lease was quarantined, and every later renewal
+failed (574 `install_slot_renewal_failed` in 35 preparations on the busiest
+repository in one week). A dead holder is still reclaimed by its process id.
+A renewal that fails now releases the lost lease and asks for a new slot
+without waiting, so a running install keeps a counted slot; if the pool
+admits none, the install continues as before. The warning prints once per
+loss. New span `install_slot_reacquire`; new counters (zero timing)
+`install_slot_reacquired` and `install_slot_reacquire_refused`;
+`install_slot_renewal_failed` keeps counting each failed renewal, and
+`install_slot.renewal_failures` counts renewals that left no slot held.
+
 ### Shared package-manager content caches
 
 A `repository_shared` preparation step may opt into `shared_package_caches`
