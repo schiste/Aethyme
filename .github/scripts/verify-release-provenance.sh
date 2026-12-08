@@ -11,7 +11,7 @@
 #     merged (a merged one must have been merged with a merge commit whose
 #     second parent is the tagged commit), and (c) changes nothing but the
 #     release files: relative to its base (the merge base with main, or the
-#     merge commit's first parent) only the allowed paths differ, and in
+#     merge base of the merge commit's first parent and the tagged commit) only the allowed paths differ, and in
 #     Cargo.toml and Cargo.lock only workspace-crate `version = ` lines; or
 #   * it is on main and no pull request claims it.
 # Fixes land on main first; the release branch is then re-prepared on main.
@@ -62,24 +62,25 @@ if [ "$state" = merged ]; then
   # shellcheck disable=SC2086
   set -- $parents
   [ "$#" = 3 ] && [ "$3" = "$SHA" ] || fail "release pull requests merge with a merge commit whose second parent is the tagged commit; $merge_sha is not one"
-  base="$(git rev-parse "$merge_sha^1")"
+  base="$(git merge-base "$merge_sha^1" "$SHA" || true)"
+  [ -n "$base" ] || fail "$SHA shares no history with the first parent of $merge_sha"
 else
   base="$(git merge-base origin/main "$SHA" || true)"
   [ -n "$base" ] || fail "$SHA shares no history with main"
 fi
 
-changed="$(git diff --name-only "$base" "$SHA")"
+changed="$(git diff --no-renames --name-only "$base" "$SHA")"
 while IFS= read -r path; do
   [ -n "$path" ] || continue
   printf '%s\n' "$ALLOWED" | grep -qxF -- "$path" || fail "release branch changes $path, which is not a release file; land it on main first"
 done <<<"$changed"
 
-if git diff --name-only "$base" "$SHA" | grep -qx 'packages/aethyme/rust/Cargo.toml'; then
-  bad="$(git diff -U0 "$base" "$SHA" -- packages/aethyme/rust/Cargo.toml | grep '^[-+]' | grep -v '^\(+++\|---\)' | grep -v '^[-+]version = "[^"]*"$' || true)"
+if git diff --no-renames --name-only "$base" "$SHA" | grep -qx 'packages/aethyme/rust/Cargo.toml'; then
+  bad="$(git diff --no-renames -U0 "$base" "$SHA" -- packages/aethyme/rust/Cargo.toml | grep '^[-+]' | grep -v '^\(+++\|---\)' | grep -v '^[-+]version = "[^"]*"$' || true)"
   [ -z "$bad" ] || fail "Cargo.toml changes more than the version line: $bad"
 fi
-if git diff --name-only "$base" "$SHA" | grep -qx 'packages/aethyme/rust/Cargo.lock'; then
-  git diff -U1 "$base" "$SHA" -- packages/aethyme/rust/Cargo.lock | awk '
+if git diff --no-renames --name-only "$base" "$SHA" | grep -qx 'packages/aethyme/rust/Cargo.lock'; then
+  git diff --no-renames -U1 "$base" "$SHA" -- packages/aethyme/rust/Cargo.lock | awk '
     /^(diff|index|---|\+\+\+)/ { next }
     /^@@/ { name = ""; next }
     { c = substr($0, 1, 1); t = substr($0, 2)

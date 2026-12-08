@@ -218,7 +218,10 @@ jobs:
               --test help_snapshots --test help_surface --test help_everywhere \
               --test broker_discarded_results --test deprecated_spelling_callers \
               --test docs_hygiene --test no_eval_tuning --test pr_template \
-              --test grammar_provenance --test gate_policy --test ci_validation
+              --test grammar_provenance --test gate_policy --test ci_validation \
+              --test pilot_report
+            # The contract gate shares this cache and runs the checker.
+            cargo build --locked -p aethyme-contract-check
           fi
 
   # The workspace-suite build of OSS CI: its dependency cache and its

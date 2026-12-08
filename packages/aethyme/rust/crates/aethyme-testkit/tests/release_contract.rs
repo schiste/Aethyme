@@ -37,6 +37,33 @@ fn workflow_step_block<'a>(workflow: &'a str, name: &str) -> &'a str {
     &tail[..end]
 }
 
+/// release.yml followed by the shared build action, re-indented by two spaces
+/// so its steps sit at the depth of a job's steps and the step helpers work on
+/// both. The build steps live in the action; the workflow only calls it.
+fn release_with_build_steps() -> String {
+    let root = aethyme_testkit::paths::repo_root();
+    let workflow = std::fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
+    let action =
+        std::fs::read_to_string(root.join(".github/actions/build-release-target/action.yml"))
+            .unwrap();
+    let steps = action
+        .split("\n  steps:\n")
+        .nth(1)
+        .expect("the build action has steps");
+    let indented: String = steps
+        .lines()
+        .map(|line| {
+            if line.is_empty() {
+                String::new()
+            } else {
+                format!("  {line}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("{workflow}\n{indented}\n")
+}
+
 fn workflow_step_script(workflow: &str, name: &str) -> String {
     let block = workflow_step_block(workflow, name);
     let marker = "        run: |\n";
@@ -390,10 +417,7 @@ fn the_graph_engine_pin_moves_with_the_release_version() {
 
 #[test]
 fn release_workflow_smokes_the_installed_archive_contract() {
-    let workflow = std::fs::read_to_string(
-        aethyme_testkit::paths::repo_root().join(".github/workflows/release.yml"),
-    )
-    .unwrap();
+    let workflow = release_with_build_steps();
     let smoke = workflow
         .split("- name: Smoke installed archive")
         .nth(1)
@@ -420,10 +444,7 @@ fn release_workflow_smokes_the_installed_archive_contract() {
 /// x86_64 and to run as x86_64 (under Rosetta 2), not merely to build.
 #[test]
 fn release_workflow_cross_compiles_intel_macos_on_apple_silicon() {
-    let workflow = std::fs::read_to_string(
-        aethyme_testkit::paths::repo_root().join(".github/workflows/release.yml"),
-    )
-    .unwrap();
+    let workflow = release_with_build_steps();
 
     let arm_runner = "          - os: macos-15\n            target: aarch64-apple-darwin\n";
     assert!(workflow.contains(arm_runner), "aarch64 macOS runner moved");
@@ -443,14 +464,14 @@ fn release_workflow_cross_compiles_intel_macos_on_apple_silicon() {
     }
 
     let add_target = workflow_step_block(&workflow, "Add the target to the pinned toolchain");
-    assert!(add_target.contains("run: rustup target add ${{ matrix.target }}"));
+    assert!(add_target.contains("run: rustup target add ${{ inputs.target }}"));
     assert!(
         !add_target.contains("if:"),
         "the cross target must be added to the pinned toolchain on every runner"
     );
 
     let rosetta = workflow_step_block(&workflow, "Ensure Rosetta 2 for the x86_64 macOS binaries");
-    assert!(rosetta.contains("if: matrix.target == 'x86_64-apple-darwin'"));
+    assert!(rosetta.contains("if: inputs.target == 'x86_64-apple-darwin'"));
     assert!(rosetta.contains("softwareupdate --install-rosetta --agree-to-license"));
     assert!(
         workflow.find("- name: Ensure Rosetta 2").unwrap()
@@ -471,7 +492,7 @@ fn release_workflow_cross_compiles_intel_macos_on_apple_silicon() {
         "Smoke installed archive",
     ] {
         assert!(
-            workflow_step_block(&workflow, step).contains("TARGET: ${{ matrix.target }}"),
+            workflow_step_block(&workflow, step).contains("TARGET: ${{ inputs.target }}"),
             "{step} must know the target it runs"
         );
         let script = workflow_step_script(&workflow, step);
@@ -521,17 +542,14 @@ fn release_targets_exercises_native_linux_arm64_runtime_contract() {
 
 #[test]
 fn release_workflow_uses_ephemeral_checkouts_and_source_sha_contract() {
-    let workflow = std::fs::read_to_string(
-        aethyme_testkit::paths::repo_root().join(".github/workflows/release.yml"),
-    )
-    .unwrap();
+    let workflow = release_with_build_steps();
     let checkout_steps: Vec<_> = workflow
         .split("\n      - ")
         .filter(|step| step.contains("uses: actions/checkout@"))
         .collect();
     assert_eq!(
         checkout_steps.len(),
-        6,
+        8,
         "review checkout coverage when it changes"
     );
     for step in checkout_steps {
@@ -542,30 +560,30 @@ fn release_workflow_uses_ephemeral_checkouts_and_source_sha_contract() {
     }
 
     let contract_step = workflow_step_block(&workflow, "Verify release version contract");
-    assert!(contract_step.contains("if: matrix.target != 'x86_64-unknown-linux-gnu'"));
-    assert!(contract_step.contains("AETHYME_RELEASE_TAG: ${{ env.RELEASE_TAG }}"));
+    assert!(contract_step.contains("if: inputs.target != 'x86_64-unknown-linux-gnu'"));
+    assert!(contract_step.contains("AETHYME_RELEASE_TAG: ${{ inputs.tag }}"));
     assert!(contract_step.contains("AETHYME_RELEASE_COMMIT: ${{ github.sha }}"));
     assert!(contract_step.contains(
-        "AETHYME_RELEASE_BINARY_DIR: ${{ github.workspace }}/packages/aethyme/rust/target/${{ matrix.target }}/release"
+        "AETHYME_RELEASE_BINARY_DIR: ${{ github.workspace }}/packages/aethyme/rust/target/${{ inputs.target }}/release"
     ));
 
     let helper_contract_step = workflow_step_block(&workflow, "Verify release helper contract");
-    assert!(helper_contract_step.contains("if: matrix.target == 'x86_64-unknown-linux-gnu'"));
-    assert!(helper_contract_step.contains("AETHYME_RELEASE_TAG: ${{ env.RELEASE_TAG }}"));
+    assert!(helper_contract_step.contains("if: inputs.target == 'x86_64-unknown-linux-gnu'"));
+    assert!(helper_contract_step.contains("AETHYME_RELEASE_TAG: ${{ inputs.tag }}"));
     assert!(helper_contract_step.contains("AETHYME_RELEASE_COMMIT: ${{ github.sha }}"));
     assert!(helper_contract_step.contains(
-        "AETHYME_RELEASE_BINARY_DIR: ${{ github.workspace }}/packages/aethyme/rust/target/${{ matrix.target }}/release"
+        "AETHYME_RELEASE_BINARY_DIR: ${{ github.workspace }}/packages/aethyme/rust/target/${{ inputs.target }}/release"
     ));
     assert!(helper_contract_step.contains(
-        "AETHYME_RELEASE_HELPER_BINARY_DIR: ${{ github.workspace }}/packages/aethyme/rust/target/${{ matrix.target }}/release/examples"
+        "AETHYME_RELEASE_HELPER_BINARY_DIR: ${{ github.workspace }}/packages/aethyme/rust/target/${{ inputs.target }}/release/examples"
     ));
     assert!(
         workflow_step_block(&workflow, "Build release manifest helpers")
-            .contains("if: matrix.target == 'x86_64-unknown-linux-gnu'")
+            .contains("if: inputs.target == 'x86_64-unknown-linux-gnu'")
     );
 
     let matrix_release_build = workflow
-        .find("cargo build --release --locked --target \"${{ matrix.target }}\"")
+        .find("cargo build --release --locked --target \"${{ inputs.target }}\"")
         .expect("release binaries must be built for the matrix target");
     let helper_build_step_position = workflow
         .find("- name: Build release manifest helpers")
@@ -585,14 +603,11 @@ fn release_workflow_uses_ephemeral_checkouts_and_source_sha_contract() {
 
 #[test]
 fn release_workflow_renders_the_homebrew_formula_from_the_manifest() {
-    let workflow = std::fs::read_to_string(
-        aethyme_testkit::paths::repo_root().join(".github/workflows/release.yml"),
-    )
-    .unwrap();
+    let workflow = release_with_build_steps();
     let helper_build = workflow_step_script(&workflow, "Build release manifest helpers");
     assert!(
         workflow_step_block(&workflow, "Build release manifest helpers")
-            .contains("if: matrix.target == 'x86_64-unknown-linux-gnu'")
+            .contains("if: inputs.target == 'x86_64-unknown-linux-gnu'")
     );
     assert!(
         helper_build
@@ -617,10 +632,10 @@ fn release_workflow_renders_the_homebrew_formula_from_the_manifest() {
     assert!(download_helpers.contains("test ! -e dist/homebrew_formula"));
 
     let upload_helpers = workflow_step_block(&workflow, "Upload release helper artifact");
-    assert!(upload_helpers.contains("if: matrix.target == 'x86_64-unknown-linux-gnu'"));
+    assert!(upload_helpers.contains("if: inputs.target == 'x86_64-unknown-linux-gnu'"));
     assert!(upload_helpers.contains("name: release-helpers-${{ github.sha }}"));
     assert!(upload_helpers.contains(
-        "path: packages/aethyme/rust/target/${{ matrix.target }}/release-helpers.tar.gz"
+        "path: packages/aethyme/rust/target/${{ inputs.target }}/release-helpers.tar.gz"
     ));
     assert!(!upload_helpers.contains("name: aethyme-release-helpers-"));
 
@@ -635,7 +650,7 @@ fn release_workflow_renders_the_homebrew_formula_from_the_manifest() {
     assert!(manifest_position < formula_position);
     assert!(workflow.contains("name: release-helpers-${{ github.sha }}"));
     assert!(!workflow.contains("name: aethyme-release-helpers-"));
-    assert!(workflow.contains("files: dist/*"));
+    assert!(workflow.contains("files: publish/*"));
     assert!(!build_manifest.contains("cargo run"));
     assert!(workflow.contains("*-*) release_channel=preview"));
     assert!(workflow.contains("--channel \"$release_channel\""));
@@ -1326,24 +1341,39 @@ fn release_workflow_renders_its_body_from_changelog_and_upgrading() {
         aethyme_testkit::paths::repo_root().join(".github/workflows/release.yml"),
     )
     .unwrap();
+    // Rendered once, in the fast gate's guards leg, and uploaded; neither
+    // publishing job compiles anything.
     let render = workflow
         .find("-p aethyme-testkit --example release_notes")
         .expect("release workflow must render the body with the release_notes example");
-    let publish = workflow.find("- name: Create or update release").unwrap();
-    assert!(
-        render < publish,
-        "the body must be rendered before publishing"
+    assert_eq!(
+        workflow
+            .matches("-p aethyme-testkit --example release_notes")
+            .count(),
+        1,
+        "the body is rendered once"
     );
+    let first_publish = workflow
+        .find("- name: Create the release with the macOS assets")
+        .unwrap();
+    let full_publish = workflow.find("- name: Create or update release").unwrap();
+    assert!(render < first_publish && first_publish < full_publish);
     for fragment in [
         "--repo \"$GITHUB_WORKSPACE\"",
         "--tag \"$REF_NAME\"",
         "--output \"$RUNNER_TEMP/release-notes.md\"",
-        "body_path: ${{ runner.temp }}/release-notes.md",
+        "name: release-notes",
+        "body_path: ${{ runner.temp }}/release-notes/release-notes.md",
     ] {
         assert!(
             workflow.contains(fragment),
             "release workflow is missing {fragment}"
         );
+    }
+    for publisher in ["  release-macos:", "  release:"] {
+        let job = &workflow[workflow.find(publisher).unwrap()..];
+        let job = job[1..].split("\n  # ").next().unwrap();
+        assert!(!job.contains("cargo "), "{publisher} must not compile");
     }
     assert!(
         !workflow.contains("upgrading-to-"),
@@ -1392,7 +1422,7 @@ fn windows_release_builds_and_smokes_the_native_zip() {
         "x86_64-pc-windows-msvc",
         "Compress-Archive",
         "windows-release-smoke.ps1",
-        "needs: [verify-release-source, fast-gates, cosign-installer-smoke, suite, build, build-windows]",
+        "needs: [verify-release-source, fast-gates, cosign-installer-smoke, suite, build-macos, build, build-windows, release-macos]",
         "windows_count",
         "test \"$windows_count\" = \"1\"",
         "Sign release assets with retry-safe legacy Cosign",
@@ -1441,6 +1471,7 @@ fn release_provenance_gate_runs_twice_and_only_for_tag_pushes() {
     .unwrap();
     for name in [
         "Require release-branch provenance for the tagged commit",
+        "Re-verify release-branch provenance before signing the macOS assets",
         "Re-verify release-branch provenance before signing",
     ] {
         let step = workflow_step_block(&workflow, name);
@@ -1454,6 +1485,11 @@ fn release_provenance_gate_runs_twice_and_only_for_tag_pushes() {
         .find("Sign release assets with retry-safe legacy Cosign")
         .unwrap();
     assert!(recheck < sign);
+    let macos_recheck = workflow
+        .find("Re-verify release-branch provenance before signing the macOS assets")
+        .unwrap();
+    let macos_sign = workflow.find("Sign and verify the macOS archives").unwrap();
+    assert!(macos_recheck < macos_sign);
     let dry = workflow_step_block(
         &workflow,
         "Require a dry run from a branch of this repository at the workspace version",
@@ -1708,6 +1744,45 @@ mod provenance {
         let squash = commit(p, "squash release");
         let (accepted, err) = run(p, &sha, "v0.9.1", &merged(&squash));
         assert!(!accepted && err.contains("merge commit"), "{err}");
+    }
+
+    /// Main keeps moving while the release pull request is open: what main
+    /// gained after the branch point is not a release-branch change.
+    #[test]
+    fn a_merged_release_ignores_what_main_gained_after_the_branch_point() {
+        let (dir, sha) = valid_release();
+        let p = dir.path();
+        git(p, &["checkout", "-q", "main"]);
+        write(p, "src/landed_meanwhile.rs", "fn landed() {}\n");
+        commit(p, "another pull request lands on main");
+        git(p, &["merge", "-q", "--no-ff", "-m", "Merge release", &sha]);
+        let merge = git(p, &["rev-parse", "HEAD"]);
+        git(p, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        let merged = pr(&sha, "owner/repo", BRANCH, "closed", true).replace(
+            "\"merge_commit_sha\":null",
+            &format!("\"merge_commit_sha\":\"{merge}\""),
+        );
+        let (accepted, err) = run(p, &sha, "v0.9.1", &merged);
+        assert!(accepted, "valid release refused after main moved: {err}");
+    }
+
+    /// `git diff` pairs a deleted file with an added one; the allowlist must
+    /// still see the deletion.
+    #[test]
+    fn a_source_file_renamed_onto_an_allowed_path_is_refused() {
+        let dir = fixture();
+        let p = dir.path();
+        git(p, &["checkout", "-q", "main"]);
+        write(p, "src/guard.rs", "fn guard() { check(); }\n");
+        commit(p, "add guard");
+        git(p, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(p, &["checkout", "-q", "-b", "renamer"]);
+        bump(p);
+        git(p, &["mv", "src/guard.rs", "UPGRADING.md"]);
+        let sha = commit(p, "bump and rename");
+        let ok = pr(&sha, "owner/repo", BRANCH, "open", false);
+        let (accepted, err) = run(p, &sha, "v0.9.1", &ok);
+        assert!(!accepted && err.contains("src/guard.rs"), "{err}");
     }
 
     #[test]

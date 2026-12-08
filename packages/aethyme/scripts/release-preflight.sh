@@ -64,8 +64,11 @@ fi
 # Every local guard suite must run in the release fast gate.
 suites="$(sed -n '/^const FAST_GUARD_SUITES/,/^];/p' packages/aethyme/rust/crates/aethyme-broker/tests/gate_policy.rs | sed -n 's/^ *"\(.*\)",/\1/p')"
 [ -n "$suites" ] || fail "could not read FAST_GUARD_SUITES"
+# Only the guard step counts: another step naming a suite is no fast gate.
+guard_step="$(awk '/^      - name: Run the guard suites$/ { on = 1; next } on && /^      - name:/ { exit } on' .github/workflows/release.yml)"
+[ -n "$guard_step" ] || fail "release.yml has no 'Run the guard suites' step"
 for suite in $suites ci_validation pilot_report; do
-  grep -q -- "--test $suite" .github/workflows/release.yml || fail "release.yml fast gate lacks --test $suite"
+  grep -q -- "--test $suite" <<<"$guard_step" || fail "release.yml's guard step lacks --test $suite"
 done
 
 [ "$status" -eq 0 ] && echo "preflight: ok"

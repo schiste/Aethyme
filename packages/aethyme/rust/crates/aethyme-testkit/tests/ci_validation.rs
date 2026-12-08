@@ -932,7 +932,7 @@ fn macos_nightly_warms_the_release_test_cache() {
 #[test]
 fn release_builds_overlap_the_gates_and_publication_requires_them() {
     let release = workflow("release.yml");
-    for job in ["  build:", "  build-windows:"] {
+    for job in ["  build-macos:", "  build:", "  build-windows:"] {
         let body = block(&release, job);
         assert!(
             !body
@@ -962,13 +962,64 @@ fn release_builds_overlap_the_gates_and_publication_requires_them() {
         ["  actions: read", "  contents: read"]
     );
 
+    // Two-phase publication: macOS first, from the gates and the two darwin
+    // builds alone; the full release attaches the rest and the signed manifest
+    // once every target is built and the macOS release exists.
+    let publish_if =
+        &"    if: ${{ success() && github.event_name == 'push' && github.ref_type == 'tag' }}";
+    let macos_release = block(&release, "  release-macos:");
+    assert!(macos_release.contains(
+        &"    needs: [verify-release-source, fast-gates, cosign-installer-smoke, suite, build-macos]"
+    ));
+    assert!(macos_release.contains(publish_if));
+    assert!(
+        !macos_release.iter().any(|line| line.contains("needs:")
+            && (line.contains("build,")
+                || line.contains("build-windows")
+                || line.contains(", build]"))),
+        "the macOS release must not wait for the Linux or Windows builds"
+    );
     let attach = block(&release, "  release:");
     assert!(attach.contains(
-        &"    needs: [verify-release-source, fast-gates, cosign-installer-smoke, suite, build, build-windows]"
+        &"    needs: [verify-release-source, fast-gates, cosign-installer-smoke, suite, build-macos, build, build-windows, release-macos]"
     ));
-    assert!(attach.contains(
-        &"    if: ${{ success() && github.event_name == 'push' && github.ref_type == 'tag' }}"
-    ));
+    assert!(attach.contains(publish_if));
+    // The five-target requirement of the signed manifest is unchanged.
+    assert!(
+        attach
+            .iter()
+            .any(|line| line.contains("test \"$tar_count\" = \"5\""))
+    );
+    // The darwin builds are their own job (so publishing macOS can need them
+    // without needing Linux), and the Linux builds hold no darwin target.
+    let darwin_build = block(&release, "  build-macos:").join("\n");
+    assert!(darwin_build.contains("target: aarch64-apple-darwin"));
+    assert!(darwin_build.contains("target: x86_64-apple-darwin"));
+    assert!(!darwin_build.contains("linux") && !darwin_build.contains("windows"));
+    let linux_build = block(&release, "  build:").join("\n");
+    assert!(!linux_build.contains("apple-darwin"));
+    // Every heavy job has a timeout, and no job asks for a larger runner.
+    for job in [
+        "  build-macos:",
+        "  build:",
+        "  build-windows:",
+        "  release-macos:",
+        "  release:",
+    ] {
+        assert!(
+            block(&release, job)
+                .iter()
+                .any(|line| line.trim_start().starts_with("timeout-minutes:")),
+            "{job} needs a timeout"
+        );
+    }
+    for line in release.lines().filter(|line| line.contains("runs-on:")) {
+        for paid in [
+            "xlarge", "-large", "-4-core", "-8-core", "-16-core", "-cores", "larger",
+        ] {
+            assert!(!line.contains(paid), "paid or larger runner: {line}");
+        }
+    }
 
     // The gates themselves start with the run and publish nothing.
     for job in [
@@ -990,7 +1041,10 @@ fn release_builds_overlap_the_gates_and_publication_requires_them() {
     assert!(fast.contains("fail-fast: true"));
     assert!(!fast.contains("actions: write") && !fast.contains("gh run cancel"));
     let cancel = block(&release, "  cancel-on-failure:").join("\n");
-    assert!(cancel.contains("needs: [fast-gates, cosign-installer-smoke]"));
+    // ANY failure cancels the run: gates, suite, provenance and every build.
+    assert!(cancel.contains(
+        "needs: [fast-gates, cosign-installer-smoke, suite, verify-release-source, build-macos, build, build-windows]"
+    ));
     assert!(cancel.contains("if: ${{ failure() }}"));
     assert!(cancel.contains("actions: write"));
     assert!(cancel.contains("gh run cancel \"$GITHUB_RUN_ID\""));
@@ -999,6 +1053,17 @@ fn release_builds_overlap_the_gates_and_publication_requires_them() {
     let suite = block(&release, "  suite:").join("\n");
     assert!(suite.contains("gh workflow run oss-ci.yml"));
     assert!(suite.contains("gh run cancel \"$run_id\""));
+    // The run it waits for and cancels must be on the tagged commit.
+    assert!(suite.contains("--json headSha --jq .headSha"));
+    assert!(suite.contains("\"$head_sha\" != \"$GITHUB_SHA\""));
+    // The gates of .aethyme/gates.toml that Aethyme Gates no longer runs for a
+    // release run beside the others, at no cost in wall time.
+    assert!(fast.contains("check: [fmt, clippy, guards, contract, eval]"));
+    assert!(fast.contains(
+        "-p aethyme-contract-check -- --base \"$BASE\" --committed --commit-messages --merged-pr"
+    ));
+    assert!(fast.contains("PYTHONPATH=src .venv/bin/python -m pytest -q tests"));
+    assert!(fast.contains("pytest==9.1.1"));
 
     let tap = block(&release, "  homebrew-tap:");
     assert!(tap.contains(&"    needs: [release]"));
@@ -1025,7 +1090,7 @@ fn release_builds_overlap_the_gates_and_publication_requires_them() {
                 || line.contains("secrets."))
         {
             assert!(
-                job == "release:" || job == "homebrew-tap:",
+                job == "release-macos:" || job == "release:" || job == "homebrew-tap:",
                 "{job} must not publish"
             );
         }
@@ -1071,14 +1136,14 @@ fn macos_tests_run_the_workspace_suite_per_release() {
         call,
         [
             "    name: macOS tests",
-            "    needs: [verify-release-source, build]",
-            "    if: ${{ !cancelled() && needs.verify-release-source.result == 'success' && github.ref_type == 'tag' }}",
+            "    needs: [verify-release-source, suite, build-macos]",
+            "    if: ${{ !cancelled() && needs.verify-release-source.result == 'success' && needs.suite.result == 'success' && github.ref_type == 'tag' }}",
             "    permissions:",
             "      contents: read",
             "    uses: ./.github/workflows/macos-tests.yml",
         ]
     );
-    for job in ["  release:", "  homebrew-tap:"] {
+    for job in ["  release-macos:", "  release:", "  homebrew-tap:"] {
         assert!(
             !block(&release, job)
                 .iter()

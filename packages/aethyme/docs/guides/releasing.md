@@ -1,6 +1,6 @@
 # Releasing Aethyme
 
-Last Updated: 2026-12-07
+Last Updated: 2026-12-08
 
 This is the maintainer contract for choosing and publishing Aethyme versions.
 
@@ -86,22 +86,33 @@ the requested version change.
 
    | Job | What it does |
    | --- | --- |
-   | `Fast gate (fmt)`, `(clippy)`, `(guards)` | rustfmt, clippy with `-D warnings`, and the `FAST_GUARD_SUITES` plus `ci_validation`. A failure cancels the whole run, including the suite, so a bad release stops in about 3-4 minutes. |
-   | `Workspace suite` | Dispatches `oss-ci.yml` on the tag and waits for it; cancels it if it is itself cancelled. The suite is OSS CI's: lint, product path, performance controls, the build and ten shards, examples and doctests. |
-   | `Build (<target>)`, `Build (x86_64-pc-windows-msvc)` | Every platform archive, smoke-tested and uploaded as a run artifact. |
+   | `Fast gate (fmt)`, `(clippy)`, `(guards)`, `(contract)`, `(eval)` | rustfmt, clippy with `-D warnings`, the `FAST_GUARD_SUITES` plus `ci_validation` and `pilot_report`, and the `cross-process-contract` and `pytest-aethyme-eval` gates of `.aethyme/gates.toml` (Aethyme Gates no longer runs for a release). The guards leg also renders the release notes once. A bad release stops in about 3-4 minutes. |
+   | `Verify the release signing installer` | Installs both pinned Cosign versions. |
+   | `Workspace suite` | Dispatches `oss-ci.yml` on the tag, checks that the run it found is on the tagged commit, and waits for it; cancels it if it is itself cancelled. |
    | `Tagged commit is reviewed source` | Provenance, below. |
-   | `Attach to GitHub release` | Needs every job above. Builds the manifest, signs and attaches. |
+   | `Build (aarch64-apple-darwin)`, `(x86_64-apple-darwin)` | The darwin archives (`build-macos`), smoke-tested and uploaded as run artifacts. |
+   | `Build (<linux target>)`, `Build (x86_64-pc-windows-msvc)` | The Linux and Windows archives (`build`, `build-windows`). |
+   | `Cancel the release run` | Any failed job above, including a build, cancels the whole run. |
+   | `Publish the macOS release` | **Phase one.** Needs the gates, the suite, provenance and the two darwin builds only. Re-verifies provenance, signs each darwin archive (per-asset cosign bundle), and creates the GitHub release with the darwin archives, their `.sigstore.json` bundles, `SHA256SUMS.macos` and the release notes. Target: a signed macOS binary in under 10 minutes. |
+   | `Attach the remaining targets and the manifest` | **Phase two.** Needs every job above. Checks the published darwin bytes against the run artifacts, builds and signs the all-targets manifest (five tarballs, unchanged: self-update reads it), and attaches everything not already on the release. |
    | `Homebrew tap` | After every target is attached. |
-   | `macOS tests` | After the builds; not a gate. |
+   | `macOS tests` | After the gates, the suite and the darwin builds; not a gate. |
+
+   Everything runs on free GitHub-hosted runners; never switch a job to a
+   paid or larger runner. A failure after phase one leaves a release with only
+   the macOS assets until the failed job is re-run by id; the manifest, and
+   with it self-update and the tap, appears only with phase two.
 
    Provenance (`.github/scripts/verify-release-provenance.sh`, run before
-   anything is signed and again in the attach job right before signing): the
+   anything is signed and again in each publishing job right before signing): the
    tag is the workspace version at the tagged commit, and the commit is either
    on `main` with no pull request claiming it, or the head of an open or
    merged pull request into `main` from a branch of this repository (not a
    fork) named `agent/prepare-release-v*`. Its content is limited: relative to
    its base (the merge base with `main`; for a merged pull request the merge
-   commit's first parent) only these paths may differ: `Cargo.toml` and
+   base of the merge commit's first parent and the tagged commit, so what
+   `main` gained after the branch point does not count; renames are not
+   detected, a deleted source file stays a deletion) only these paths may differ: `Cargo.toml` and
    `Cargo.lock` under `packages/aethyme/rust/` (workspace-crate `version = `
    lines only), `CHANGELOG.md`, `UPGRADING.md`, `.aethyme/engine-version`, the
    generated onboarding and act-starter JSON, `AGENTS.md`, `CLAUDE.md` and the
@@ -124,7 +135,7 @@ the requested version change.
    request. Then re-prepare the release branch on top of the new `main`
    (bump, render, preflight), delete the old tag locally and remotely, and tag
    the new head: provenance forbids anything but release files on the release
-   branch. A runner-cancelled build or a failed attach can be re-run by job id
+   branch. A runner-cancelled build or a failed publishing job can be re-run by job id
    without retagging.
 
    The release run restores Rust build caches that
@@ -149,8 +160,8 @@ the requested version change.
    and every supported archive.
 
    The macOS workspace suite for the tag runs inside the same "Release
-   binaries" run, as the `macOS tests` job group that starts once the release
-   builds finish. Read its verdict from the job named `macOS tests / macOS
+   binaries" run, as the `macOS tests` job group that starts once the gates,
+   the suite and the darwin builds are done. Read its verdict from the job named `macOS tests / macOS
    tests`: `gh run list --workflow release.yml --branch vX.Y.Z --json
    databaseId`, then `gh run view <id> --json jobs`. It is not a release gate:
    the release is attached, and the tap updated, without waiting for it.

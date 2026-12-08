@@ -1,17 +1,28 @@
 name: Release binaries
 
 # One run does everything a release needs, in parallel, so a bad release fails
-# in minutes and a good one publishes as soon as its slowest part finishes:
+# in minutes and a good one publishes macOS first, as soon as it is safe:
 #
-#   fast-gates              rustfmt, clippy and the guard suites; a failure
-#                           cancels the whole run (~3-4 minutes)
+#   fast-gates              rustfmt, clippy, the guard suites, the contract
+#                           and eval gates that Aethyme Gates no longer runs
+#                           for a release (~3-4 minutes)
+#   cosign-installer-smoke  the signing installers work
 #   suite                   the workspace suite (OSS CI), dispatched on this
-#                           ref and awaited; a failure cancels the run
-#   build / build-windows   every platform archive, uploaded as run artifacts
+#                           ref and awaited
 #   verify-release-source   the tagged commit is on main or heads a pull
 #                           request into main
-#   release                 needs all of the above; signs and attaches
+#   cancel-on-failure       ANY failure above, or in a build, cancels the run
+#   build-macos             the two darwin archives (free macOS runners)
+#   build / build-windows   the Linux and Windows archives
+#   release-macos           needs the gates, the suite and build-macos only:
+#                           signs and publishes the GitHub release with the
+#                           darwin archives and their per-asset cosign bundles
+#   release                 needs everything: attaches the other targets and
+#                           the signed all-targets manifest (self-update reads
+#                           the manifest, which keeps its five-target check)
 #   homebrew-tap            after every target is attached
+#
+# Every job runs on a free GitHub-hosted runner, never a paid or larger one.
 #
 # The tag is pushed on the release branch's head before the release pull
 # request merges: the cosign identity that the installer, the updater and the
@@ -54,7 +65,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        check: [fmt, clippy, guards]
+        check: [fmt, clippy, guards, contract, eval]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -70,6 +81,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Rust
+        if: matrix.check != 'eval'
         uses: ./.github/actions/setup-rust-toolchain
 
       - name: Check formatting
@@ -78,11 +90,12 @@ jobs:
 
       # Restore only: caches are written by release-cache-warm.yml on main.
       - name: Cache Rust build
-        if: matrix.check != 'fmt'
+        if: matrix.check == 'clippy' || matrix.check == 'guards' || matrix.check == 'contract'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: packages/aethyme/rust
-          shared-key: rust-fast-${{ matrix.check }}
+          # The contract checker compiles the broker like the guard suites do.
+          shared-key: rust-fast-${{ matrix.check == 'contract' && 'guards' || matrix.check }}
           save-if: false
 
       # The flags of OSS CI's lint job.
@@ -103,11 +116,54 @@ jobs:
             --test grammar_provenance --test gate_policy --test ci_validation \
             --test pilot_report
 
-  # Cancels the whole run, including the suite it dispatched, when a fast gate
-  # fails. Its own job so the gates themselves hold no write scope.
+      # The body of the GitHub release, rendered once here (the guards leg has
+      # the testkit compiled) so the publishing jobs need no cargo.
+      - name: Render release notes
+        if: matrix.check == 'guards'
+        env:
+          REF_NAME: ${{ env.RELEASE_TAG }}
+        run: |
+          cargo run --locked -p aethyme-testkit --example release_notes -- \
+            --repo "$GITHUB_WORKSPACE" \
+            --tag "$REF_NAME" \
+            --output "$RUNNER_TEMP/release-notes.md"
+
+      - name: Upload release notes
+        if: matrix.check == 'guards'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/release-notes.md
+          if-no-files-found: error
+
+      # The `cross-process-contract` gate of .aethyme/gates.toml: Aethyme Gates
+      # no longer runs for a release. The base is the tagged commit's merge
+      # base with main.
+      - name: Run the cross-process contract gate
+        if: matrix.check == 'contract'
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AETHYME_BROKER_DB: ${{ runner.temp }}/aethyme-broker-contract-check.db
+        run: |
+          BASE="$(git merge-base origin/main "$GITHUB_SHA")"
+          cargo run --locked --quiet --manifest-path packages/aethyme/rust/Cargo.toml -p aethyme-contract-check -- --base "$BASE" --committed --commit-messages --merged-pr
+
+      # The `pytest-aethyme-eval` gate of .aethyme/gates.toml, same pin.
+      - name: Run the eval package tests
+        if: matrix.check == 'eval'
+        working-directory: packages/aethyme-eval
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --quiet --disable-pip-version-check pytest==9.1.1
+          PYTHONPATH=src .venv/bin/python -m pytest -q tests
+
+  # Cancels the whole run, including the suite it dispatched, when ANY job
+  # fails: a gate, the suite, the provenance check or a build. Its own job so
+  # the gates themselves hold no write scope.
   cancel-on-failure:
     name: Cancel the release run
-    needs: [fast-gates, cosign-installer-smoke]
+    needs: [fast-gates, cosign-installer-smoke, suite, verify-release-source, build-macos, build, build-windows]
     if: ${{ failure() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -119,7 +175,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          echo "::error::a fast gate failed; cancelling the release run"
+          echo "::error::a release job failed; cancelling the release run"
           gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
 
   # The release signing installer, checked in seconds instead of in Aethyme
@@ -199,6 +255,13 @@ jobs:
             gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --json status >/dev/null 2>&1 && break
             sleep 2
           done
+          # Only a run on this very commit counts; never record (and later
+          # cancel) a run that belongs to something else.
+          head_sha="$(gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --json headSha --jq .headSha)"
+          if [ "$head_sha" != "$GITHUB_SHA" ]; then
+            echo "::error::OSS CI run $run_id is on $head_sha, not on $GITHUB_SHA"
+            exit 1
+          fi
           echo "$run_id" > "$RUNNER_TEMP/suite-run-id"
           echo "Suite: https://github.com/$GITHUB_REPOSITORY/actions/runs/$run_id" | tee -a "$GITHUB_STEP_SUMMARY"
           # Poll rather than `gh run watch`: its jobs call 404s for a moment
@@ -232,6 +295,7 @@ jobs:
   verify-release-source:
     name: Tagged commit is reviewed source
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: read
@@ -267,7 +331,10 @@ jobs:
           workspace="$(sed -n 's/^version = "\(.*\)"/\1/p' packages/aethyme/rust/Cargo.toml | head -n 1)"
           test "$workspace" = "$INPUT_VERSION"
 
-  build:
+  # The darwin archives, in their own job so that publishing macOS waits for
+  # these two builds and not for the Linux and Windows ones. The steps are the
+  # shared build-release-target action.
+  build-macos:
     name: Build (${{ matrix.target }})
     strategy:
       matrix:
@@ -281,10 +348,30 @@ jobs:
           # Rosetta 2 with `arch -x86_64`, so they still exercise x86_64 code.
           - os: macos-15
             target: x86_64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Build, verify, package and upload the archive
+        uses: ./.github/actions/build-release-target
+        with:
+          target: ${{ matrix.target }}
+          tag: ${{ env.RELEASE_TAG }}
+
+  build:
+    name: Build (${{ matrix.target }})
+    strategy:
+      matrix:
+        include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
           # Native arm64 runner rather than cross-compiling: the smoke step
-          # below then exercises the archive on the platform it ships for.
+          # then exercises the archive on the platform it ships for.
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
           # Static musl build for Alpine and other non-glibc distributions.
@@ -293,9 +380,7 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
     runs-on: ${{ matrix.os }}
-    defaults:
-      run:
-        working-directory: packages/aethyme/rust
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -303,168 +388,16 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+      - name: Build, verify, package and upload the archive
+        uses: ./.github/actions/build-release-target
         with:
-          toolchain: stable
-          targets: ${{ matrix.target }}
-
-      - name: Add the target to the pinned toolchain
-        # rust-toolchain.toml pins the channel, so inside the checkout cargo
-        # runs that toolchain, not the `stable` one set up above. A target
-        # that is not the runner's host (musl, x86_64 macOS on Apple Silicon)
-        # must be added to the pinned toolchain, or std is missing:
-        # "can't find crate for `core`" (v0.8.5).
-        run: rustup target add ${{ matrix.target }}
-
-      - name: Install musl toolchain
-        if: endsWith(matrix.target, '-musl')
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends musl-tools
-
-      - name: Ensure Rosetta 2 for the x86_64 macOS binaries
-        if: matrix.target == 'x86_64-apple-darwin'
-        run: |
-          if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
-            sudo softwareupdate --install-rosetta --agree-to-license
-          fi
-          arch -x86_64 /usr/bin/true
-
-      # Restore only: release-cache-warm.yml saves this key from main (a cache
-      # written on a tag or branch is visible to that ref alone). The key is
-      # per target and lockfile; a lockfile change is a prefix hit that
-      # rebuilds only what changed.
-      - name: Cache Rust build
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: packages/aethyme/rust
-          shared-key: release-${{ matrix.target }}
-          save-if: false
-
-      - name: Build release binaries
-        env:
-          # cc-rs compiles the C dependencies with musl-gcc for the musl target.
-          CC_x86_64_unknown_linux_musl: musl-gcc
-        run: |
-          cargo build --release --locked --target "${{ matrix.target }}" \
-            -p aethyme-cli --bin aethyme -p aethyme-engine --bin aethyme-engine-cli
-
-      - name: Build release manifest helpers
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
-        run: |
-          cargo build --release --locked --target "${{ matrix.target }}" \
-            -p aethyme-broker --example release_manifest --example homebrew_formula
-          helper_stage_dir="$RUNNER_TEMP/aethyme-release-helpers"
-          mkdir -p "$helper_stage_dir"
-          cp "target/${{ matrix.target }}/release/examples/release_manifest" "$helper_stage_dir/"
-          cp "target/${{ matrix.target }}/release/examples/homebrew_formula" "$helper_stage_dir/"
-          printf '%s\n' "$GITHUB_SHA" > "$helper_stage_dir/source.sha"
-          (
-            cd "$helper_stage_dir"
-            sha256sum release_manifest homebrew_formula > SHA256SUMS
-          )
-          tar -czf "target/${{ matrix.target }}/release-helpers.tar.gz" -C "$helper_stage_dir" \
-            release_manifest homebrew_formula source.sha SHA256SUMS
-
-      - name: Verify macOS binary architecture
-        if: endsWith(matrix.target, '-apple-darwin')
-        run: |
-          case "${{ matrix.target }}" in
-            x86_64-apple-darwin) expected=x86_64 ;;
-            aarch64-apple-darwin) expected=arm64 ;;
-          esac
-          for binary in aethyme aethyme-engine-cli; do
-            archs="$(lipo -archs "target/${{ matrix.target }}/release/$binary")"
-            echo "$binary: $archs"
-            test "$archs" = "$expected"
-          done
-
-      - name: Verify release version contract
-        if: matrix.target != 'x86_64-unknown-linux-gnu'
-        env:
-          AETHYME_RELEASE_TAG: ${{ env.RELEASE_TAG }}
-          AETHYME_RELEASE_COMMIT: ${{ github.sha }}
-          AETHYME_RELEASE_BINARY_DIR: ${{ github.workspace }}/packages/aethyme/rust/target/${{ matrix.target }}/release
-        run: cargo test --locked -p aethyme-testkit --test release_contract
-
-      - name: Verify release helper contract
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
-        env:
-          AETHYME_RELEASE_TAG: ${{ env.RELEASE_TAG }}
-          AETHYME_RELEASE_COMMIT: ${{ github.sha }}
-          AETHYME_RELEASE_BINARY_DIR: ${{ github.workspace }}/packages/aethyme/rust/target/${{ matrix.target }}/release
-          AETHYME_RELEASE_HELPER_BINARY_DIR: ${{ github.workspace }}/packages/aethyme/rust/target/${{ matrix.target }}/release/examples
-        run: cargo test --locked -p aethyme-testkit --test release_contract
-
-      - name: Verify embedded release versions
-        env:
-          REF_NAME: ${{ env.RELEASE_TAG }}
-          TARGET: ${{ matrix.target }}
-        run: |
-          # x86_64 macOS binaries run under Rosetta 2 on the Apple Silicon runner.
-          run_target() { if [ "$TARGET" = x86_64-apple-darwin ]; then arch -x86_64 "$@"; else "$@"; fi; }
-          expected="${REF_NAME#v}"
-          router_version="$(run_target ./target/${{ matrix.target }}/release/aethyme --version | awk '{print $2}')"
-          engine_version="$(run_target ./target/${{ matrix.target }}/release/aethyme-engine-cli --version | awk '{print $2}')"
-          test "$router_version" = "$expected"
-          test "$engine_version" = "$expected"
-
-      - name: Package archive
-        env:
-          # Tag names may contain shell metacharacters — never inline
-          # the tag into run: commands.
-          REF_NAME: ${{ env.RELEASE_TAG }}
-        run: |
-          tar -C "target/${{ matrix.target }}/release" -czf "aethyme-${REF_NAME}-${{ matrix.target }}.tar.gz" \
-            aethyme aethyme-engine-cli
-
-      - name: Smoke installed archive
-        env:
-          REF_NAME: ${{ env.RELEASE_TAG }}
-          TARGET: ${{ matrix.target }}
-        run: |
-          # x86_64 macOS binaries run under Rosetta 2 on the Apple Silicon
-          # runner; `arch -x86_64` fails rather than falling back to arm64.
-          run_target() { if [ "$TARGET" = x86_64-apple-darwin ]; then arch -x86_64 "$@"; else "$@"; fi; }
-          smoke_root="$(mktemp -d)"
-          trap 'rm -rf "$smoke_root"' EXIT
-          tar -xzf "aethyme-${REF_NAME}-${{ matrix.target }}.tar.gz" -C "$smoke_root"
-          run_target "$smoke_root/aethyme" --version
-          run_target "$smoke_root/aethyme-engine-cli" --version
-          run_target "$smoke_root/aethyme" broker quick-test
-          graph_repo="$smoke_root/graph-refresh"
-          git init --quiet --initial-branch=main "$graph_repo"
-          mkdir -p "$graph_repo/.aethyme"
-          printf '[graph]\nauthority="committed_fragments"\nrepository="release-smoke"\n' > "$graph_repo/.aethyme/config.toml"
-          printf '%s\n' "${REF_NAME#v}" > "$graph_repo/.aethyme/engine-version"
-          printf 'def release_smoke():\n    return True\n' > "$graph_repo/app.py"
-          git -C "$graph_repo" -c user.name='Aethyme Release' -c user.email='release@example.invalid' add -A
-          git -C "$graph_repo" -c user.name='Aethyme Release' -c user.email='release@example.invalid' commit --quiet -m fixture
-          run_target "$smoke_root/aethyme" graph status --repo "$graph_repo" --json
-          plan_sha="$(run_target "$smoke_root/aethyme" graph refresh plan --repo "$graph_repo" --json | sed -n 's/.*"plan_sha256": "\([0-9a-f]*\)".*/\1/p')"
-          test "${#plan_sha}" = 64
-          run_target "$smoke_root/aethyme" graph refresh execute --repo "$graph_repo" --confirm "$plan_sha"
-          test -f "$graph_repo/.aethyme/graph_store.redb"
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: aethyme-${{ matrix.target }}
-          path: packages/aethyme/rust/aethyme-*-${{ matrix.target }}.tar.gz
-          if-no-files-found: error
-
-      - name: Upload release helper artifact
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: release-helpers-${{ github.sha }}
-          path: packages/aethyme/rust/target/${{ matrix.target }}/release-helpers.tar.gz
-          if-no-files-found: error
+          target: ${{ matrix.target }}
+          tag: ${{ env.RELEASE_TAG }}
 
   build-windows:
     name: Build (x86_64-pc-windows-msvc)
     runs-on: windows-latest
+    timeout-minutes: 40
     defaults:
       run:
         working-directory: packages/aethyme/rust
@@ -518,17 +451,24 @@ jobs:
   # (v0.8.185). Publication does not wait for it; it is no release gate.
   macos-tests:
     name: macOS tests
-    needs: [verify-release-source, build]
-    if: ${{ !cancelled() && needs.verify-release-source.result == 'success' && github.ref_type == 'tag' }}
+    needs: [verify-release-source, suite, build-macos]
+    if: ${{ !cancelled() && needs.verify-release-source.result == 'success' && needs.suite.result == 'success' && github.ref_type == 'tag' }}
     permissions:
       contents: read
     uses: ./.github/workflows/macos-tests.yml
 
-  release:
-    name: Attach to GitHub release
-    needs: [verify-release-source, fast-gates, cosign-installer-smoke, suite, build, build-windows]
+  # Phase one of publication: the signed macOS release, as soon as the gates,
+  # the suite, the provenance check and the two darwin builds are done. The
+  # Linux and Windows builds are not waited for. It creates the GitHub release
+  # with the darwin archives, a per-asset cosign bundle for each (the manifest
+  # that self-update reads is signed by `release`, once every target exists),
+  # and their checksums.
+  release-macos:
+    name: Publish the macOS release
+    needs: [verify-release-source, fast-gates, cosign-installer-smoke, suite, build-macos]
     if: ${{ success() && github.event_name == 'push' && github.ref_type == 'tag' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       actions: read
       contents: write
@@ -541,10 +481,97 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+      - name: Download the macOS archives and release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --pattern 'aethyme-*-apple-darwin' --dir dist-macos
+          find dist-macos -mindepth 2 -type f -name '*.tar.gz' -exec mv {} dist-macos/ \;
+          find dist-macos -mindepth 1 -type d -empty -delete
+          test "$(find dist-macos -maxdepth 1 -type f -name '*.tar.gz' | wc -l | tr -d ' ')" = "2"
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name release-notes --dir "$RUNNER_TEMP/release-notes"
+          test -s "$RUNNER_TEMP/release-notes/release-notes.md"
+
+      # The pull request can change between the first job and here: check its
+      # state again right before anything is signed.
+      - name: Re-verify release-branch provenance before signing the macOS assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          TAG: ${{ github.ref_name }}
+        run: bash .github/scripts/verify-release-provenance.sh
+
+      - name: Install the legacy Cosign signer
+        timeout-minutes: 4
+        uses: ./.github/actions/install-cosign
         with:
-          toolchain: stable
+          version: v2.6.5
+
+      - name: Install the standard-bundle converter and verifier
+        timeout-minutes: 4
+        uses: ./.github/actions/install-cosign
+        with:
+          version: v3.1.3
+
+      - name: Sign and verify the macOS archives
+        env:
+          REF_NAME: ${{ env.RELEASE_TAG }}
+          COSIGN_V2: ${{ runner.temp }}/cosign-v2.6.5/cosign
+          COSIGN_V3: ${{ runner.temp }}/cosign-v3.1.3/cosign
+        run: |
+          set -euo pipefail
+          signature_dir="$RUNNER_TEMP/aethyme-macos-signatures"
+          mkdir -p "$signature_dir" publish-macos
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            archive="dist-macos/aethyme-${REF_NAME}-${target}.tar.gz"
+            test -f "$archive"
+            "$COSIGN_V2" sign-blob --yes --new-bundle-format=false --use-signing-config=false \
+              --bundle "$signature_dir/${target}.legacy.json" \
+              "$archive"
+            "$COSIGN_V3" bundle create \
+              --artifact "$archive" \
+              --bundle "$signature_dir/${target}.legacy.json" \
+              --out "$archive.sigstore.json"
+            "$COSIGN_V3" verify-blob \
+              --bundle "$archive.sigstore.json" \
+              --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/tags/${REF_NAME}" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              "$archive"
+          done
+          (cd dist-macos && sha256sum -- *.tar.gz > SHA256SUMS.macos && sha256sum --check SHA256SUMS.macos)
+          mv dist-macos/* publish-macos/
+
+      - name: Create the release with the macOS assets
+        # Third-party action with a write-scoped token: pinned to a full
+        # commit SHA rather than a movable tag.
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
+        with:
+          files: publish-macos/*
+          body_path: ${{ runner.temp }}/release-notes/release-notes.md
+          generate_release_notes: true
+          prerelease: ${{ contains(env.RELEASE_TAG, '-') }}
+
+  # Phase two: the other targets and the signed all-targets manifest, once
+  # every build is done and the macOS release exists. The manifest still lists
+  # all five tarballs, so self-update and the Homebrew formula are unchanged.
+  release:
+    name: Attach the remaining targets and the manifest
+    needs: [verify-release-source, fast-gates, cosign-installer-smoke, suite, build-macos, build, build-windows, release-macos]
+    if: ${{ success() && github.event_name == 'push' && github.ref_type == 'tag' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: write
+      id-token: write
+      pull-requests: read
+    steps:
+      - name: Checkout release source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Download artifacts
         env:
@@ -696,26 +723,45 @@ jobs:
             --certificate-oidc-issuer https://token.actions.githubusercontent.com \
             "$zip"
 
-      - name: Render release notes
-        # The body is the tag's CHANGELOG.md entry plus its UPGRADING.md
-        # section when the release is breaking; the release version contract
-        # checks the same renderer for the workspace version.
+      - name: Download release notes
         env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name release-notes --dir "$RUNNER_TEMP/release-notes"
+          test -s "$RUNNER_TEMP/release-notes/release-notes.md"
+
+      # The darwin archives are already on the release, signed by release-macos
+      # from the same run artifacts. Prove the published bytes are the ones the
+      # manifest lists, then attach only what is not published yet (replacing a
+      # published asset would briefly remove a download).
+      - name: Verify the published macOS assets and stage the rest
+        env:
+          GH_TOKEN: ${{ github.token }}
           REF_NAME: ${{ env.RELEASE_TAG }}
         run: |
-          cargo run --locked --manifest-path packages/aethyme/rust/Cargo.toml \
-            -p aethyme-testkit --example release_notes -- \
-            --repo "$GITHUB_WORKSPACE" \
-            --tag "$REF_NAME" \
-            --output "$RUNNER_TEMP/release-notes.md"
+          set -euo pipefail
+          mkdir -p published-macos publish
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            archive="aethyme-${REF_NAME}-${target}.tar.gz"
+            gh release download "$REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern "$archive" --dir published-macos
+            cmp "published-macos/$archive" "dist/$archive"
+            gh release download "$REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern "$archive.sigstore.json" --dir published-macos
+          done
+          for file in dist/*; do
+            case "$(basename "$file")" in
+              *-apple-darwin.tar.gz) ;;
+              *) cp "$file" publish/ ;;
+            esac
+          done
 
       - name: Create or update release
         # Third-party action with a write-scoped token: pinned to a full
         # commit SHA rather than a movable tag.
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
         with:
-          files: dist/*
-          body_path: ${{ runner.temp }}/release-notes.md
+          files: publish/*
+          body_path: ${{ runner.temp }}/release-notes/release-notes.md
           generate_release_notes: true
           prerelease: ${{ contains(env.RELEASE_TAG, '-') }}
 
