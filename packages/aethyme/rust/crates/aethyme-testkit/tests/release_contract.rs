@@ -1363,7 +1363,7 @@ fn release_workflow_renders_its_body_from_changelog_and_upgrading() {
         "--tag \"$REF_NAME\"",
         "--output \"$RUNNER_TEMP/release-notes.md\"",
         "name: release-notes",
-        "--notes-file \"$RUNNER_TEMP/release-notes/release-notes.md\"",
+        "-F body=@\"$RUNNER_TEMP/release-notes/release-notes.md\"",
     ] {
         assert!(
             workflow.contains(fragment),
@@ -1374,16 +1374,32 @@ fn release_workflow_renders_its_body_from_changelog_and_upgrading() {
     let macos_job = &workflow[workflow.find("  release-macos:").unwrap()..];
     let macos_job = macos_job[1..].split("\n  # ").next().unwrap();
     let create = workflow_step_block(&workflow, "Create the draft release with the macOS assets");
-    assert!(create.contains("--draft"));
-    assert!(create.contains("--verify-tag"));
+    assert!(create.contains("-F draft=true"));
+    // The draft names its tag and the tagged commit, and the tag is read back
+    // by id: 0.8.234's `gh release create --draft` produced a draft listed as
+    // `untagged-...` on `main` that no lookup by tag found.
+    assert!(create.contains("-f tag_name=\"$REF_NAME\" -f target_commitish=\"$GITHUB_SHA\""));
+    assert!(
+        create
+            .matches("ensure_draft_tag \"$id\" \"$REF_NAME\"")
+            .count()
+            == 2
+    );
+    // Every edit of a draft names its tag: a draft edited without one was
+    // listed as `untagged-...` afterwards (0.8.234).
+    for patch in create.split("gh api --method PATCH").skip(1) {
+        let call = patch.split(">/dev/null").next().unwrap();
+        assert!(call.contains("tag_name=\"$REF_NAME\""), "{call}");
+    }
     // Not the latest release until phase two attaches the manifest and the
     // installer that `releases/latest/download/...` serves.
-    assert!(create.contains("--latest=false"));
+    assert!(create.contains("-f make_latest=false"));
     assert!(
         create.contains("for file in publish-macos/*.tar.gz publish-macos/SHA256SUMS.macos; do")
     );
     assert!(
-        workflow_step_block(&workflow, "Publish the macOS release").contains("make_latest=false")
+        workflow_step_block(&workflow, "Publish the macOS release")
+            .contains("-f make_latest=false -f tag_name=\"$REF_NAME\"")
     );
     let full = &workflow[workflow.find("  release:\n").unwrap()..];
     let full = full.split("\n  # ").next().unwrap();
@@ -1400,7 +1416,7 @@ fn release_workflow_renders_its_body_from_changelog_and_upgrading() {
         .find("- name: Check the full macOS asset set is on the release")
         .unwrap();
     let publish = macos_job.find("- name: Publish the macOS release").unwrap();
-    assert!(macos_job.find("--draft").unwrap() < check && check < publish);
+    assert!(macos_job.find("-F draft=true").unwrap() < check && check < publish);
     assert!(
         !macos_job[publish..][1..].contains("\n      - name:"),
         "publishing must be the last step of release-macos"
@@ -1653,6 +1669,13 @@ fn find_release_requires_at_most_one_release_per_tag() {
         "v1.0.1",
     );
     assert!(!ok && err.contains("2 releases"), "{err}");
+    // A draft GitHub lists as `untagged-...` is found by its name (0.8.234);
+    // a published release is not matched by name alone.
+    let untagged = r#"[{"id":7,"tag_name":"untagged-5f015ddf82d08066f204","name":"v1.0.2","draft":true},{"id":8,"tag_name":"v0.9.0","name":"v1.0.3","draft":false}]"#;
+    let (ok, out, _) = find(untagged, "v1.0.2");
+    assert!(ok && out.contains("\"id\": 7"), "{out}");
+    let (ok, out, _) = find(untagged, "v1.0.3");
+    assert!(ok && out.trim().is_empty(), "{out}");
     // A tag with jq syntax in it is data, not program text.
     let (ok, out, _) = find(pages, "v1\" or true or \"");
     assert!(ok && out.trim().is_empty(), "{out}");
