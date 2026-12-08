@@ -7240,3 +7240,19 @@ command that ended `refused`, `failed`, `environment_failure` or
   `exit_status::fallback_reason_for_exit`, `cli::telemetry::set_outcome_reason`.
   Tests: `exit_status::tests::reasons_come_from_variant_names_never_field_values`
   and `outcome_reason_cli::a_refusal_records_its_typed_reason_and_a_success_records_none`.
+
+## Finish: bounded submission plan for the unsubmitted-commit count (2026-12-08)
+
+`finish` counted unsubmitted commits by building a submission plan against the
+integration branch. Local promotion is retired, so that branch is a frozen ref:
+on Mockup it was 29,377 commits behind the default branch, the plan walked and
+patch-hashed all of them (`git log -p --no-walk --stdin`), and the span
+`head_delivery_unsubmitted_count` totalled 20,000 s over 1,060 finishes (median
+71 s, 4 runs of 600 s that hit the git deadline). The plan is now built only
+when both directions between integration and HEAD are at most
+`HEAD_DELIVERY_PLAN_WALK_BOUND` (1,024) commits; otherwise the plain
+`diff_base..HEAD` count answers.
+
+- Counter `head_delivery_plan_skipped_unbounded`: one per finish that skipped
+  the plan for being over the bound. Span `head_delivery_unsubmitted_count`
+  is unchanged and now shows the remaining cost.
