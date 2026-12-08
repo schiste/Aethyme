@@ -665,12 +665,18 @@ jobs:
           source .github/scripts/release-lib.sh
           release="$(bash .github/scripts/find-release.sh "$REF_NAME")"
           if [ -z "$release" ]; then
-            case "$REF_NAME" in *-*) prerelease=--prerelease ;; *) prerelease= ;; esac
-            # shellcheck disable=SC2086
-            gh release create "$REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --latest=false --verify-tag \
-              --title "$REF_NAME" --notes-file "$RUNNER_TEMP/release-notes/release-notes.md" \
-              --generate-notes $prerelease
-            release="$(bash .github/scripts/find-release.sh "$REF_NAME")"
+            case "$REF_NAME" in *-*) prerelease=true ;; *) prerelease=false ;; esac
+            # Created through the API with the tag and the tagged commit named
+            # explicitly, and read back by id: 0.8.234's `gh release create
+            # --draft` produced a draft listed as `untagged-...` on `main`,
+            # which no lookup by tag could find.
+            created="$(gh api --method POST "repos/$GITHUB_REPOSITORY/releases" \
+              -f tag_name="$REF_NAME" -f target_commitish="$GITHUB_SHA" -f name="$REF_NAME" \
+              -F body=@"$RUNNER_TEMP/release-notes/release-notes.md" \
+              -F draft=true -F prerelease="$prerelease" -f make_latest=false)"
+            id="$(jq -r .id <<<"$created")"
+            ensure_draft_tag "$id" "$REF_NAME"
+            release="$(find_release_settled "$REF_NAME")"
           fi
           test -n "$release"
           id="$(jq -r .id <<<"$release")"
@@ -687,9 +693,11 @@ jobs:
             echo "release $REF_NAME is already published with these macOS assets"
             exit 0
           fi
+          ensure_draft_tag "$id" "$REF_NAME"
           # A reused draft: fresh body, no stale or extra assets, and only the
           # assets that differ are uploaded again.
-          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -F body=@"$RUNNER_TEMP/release-notes/release-notes.md" >/dev/null
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -F body=@"$RUNNER_TEMP/release-notes/release-notes.md" \
+            -f tag_name="$REF_NAME" -f target_commitish="$GITHUB_SHA" >/dev/null
           while IFS=$'\t' read -r asset_id name; do
             [ -n "$asset_id" ] || continue
             if ! asset_matches "$release" "publish-macos/$name"; then
@@ -712,7 +720,7 @@ jobs:
         run: |
           set -euo pipefail
           source .github/scripts/release-lib.sh
-          release="$(bash .github/scripts/find-release.sh "$REF_NAME")"
+          release="$(find_release_settled "$REF_NAME" "$(find publish-macos -maxdepth 1 -type f | wc -l | tr -d ' ')")"
           test -n "$release"
           expected="$(for file in publish-macos/*; do basename "$file"; done | sort)"
           actual="$(jq -r '.assets[].name' <<<"$release" | sort)"
@@ -741,7 +749,7 @@ jobs:
           fi
           # Not the latest release yet: phase two makes it latest once the
           # manifest and the installer are attached.
-          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$(jq -r .id <<<"$release")" -F draft=false -f make_latest=false >/dev/null
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$(jq -r .id <<<"$release")" -F draft=false -f make_latest=false -f tag_name="$REF_NAME" >/dev/null
 
   # Phase two: the other targets and the signed all-targets manifest, once
   # every build is done and the macOS release exists. The manifest still lists
