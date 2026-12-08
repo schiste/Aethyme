@@ -8,7 +8,7 @@
 set -euo pipefail
 tag="${1:?tag}"
 : "${GITHUB_REPOSITORY:?}"
-matches="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" | jq -s --arg tag "$tag" '[.[][] | select(.tag_name == $tag)]')"
+matches="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s --arg tag "$tag" '[.[][] | select(.tag_name == $tag)]')"
 count="$(jq length <<<"$matches")"
 if [ "$count" -gt 1 ]; then
   echo "find-release: $count releases (drafts included) carry the tag $tag; delete the extra ones" >&2

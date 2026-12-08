@@ -1380,6 +1380,9 @@ fn release_workflow_renders_its_body_from_changelog_and_upgrading() {
     // installer that `releases/latest/download/...` serves.
     assert!(create.contains("--latest=false"));
     assert!(
+        create.contains("for file in publish-macos/*.tar.gz publish-macos/SHA256SUMS.macos; do")
+    );
+    assert!(
         workflow_step_block(&workflow, "Publish the macOS release").contains("make_latest=false")
     );
     let full = &workflow[workflow.find("  release:\n").unwrap()..];
@@ -1548,9 +1551,10 @@ fn release_archives_are_reproducible() {
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::write(bin.join("aethyme"), "router\n").unwrap();
     std::fs::write(bin.join("aethyme-engine-cli"), "engine\n").unwrap();
-    let pack = |out: &str, epoch: &str| {
+    let pack_in = |out: &str, epoch: &str, tz: &str| {
         let out = work.path().join(out);
         let result = Command::new("bash")
+            .env("TZ", tz)
             .arg(&script)
             .arg(&bin)
             .arg(&out)
@@ -1565,12 +1569,26 @@ fn release_archives_are_reproducible() {
         );
         std::fs::read(out).unwrap()
     };
+    let pack = |out: &str, epoch: &str| pack_in(out, epoch, "UTC");
     let first = pack("one.tar.gz", "1700000000");
     // New file times and a later wall clock must not change a byte.
     std::thread::sleep(std::time::Duration::from_millis(2100));
     std::fs::write(bin.join("aethyme"), "router\n").unwrap();
     let second = pack("two.tar.gz", "1700000000");
     assert_eq!(first, second, "the archive is not reproducible");
+    // The runner's time zone must not matter either (`touch -t` reads local
+    // time).
+    for tz in ["Asia/Tokyo", "America/Los_Angeles"] {
+        assert_eq!(
+            first,
+            pack_in(
+                &format!("{}.tar.gz", tz.replace('/', "-")),
+                "1700000000",
+                tz
+            ),
+            "the archive depends on TZ={tz}"
+        );
+    }
     assert_ne!(first, pack("three.tar.gz", "1700000001"));
 
     let listing = Command::new("tar")
@@ -1638,6 +1656,60 @@ fn find_release_requires_at_most_one_release_per_tag() {
     // A tag with jq syntax in it is data, not program text.
     let (ok, out, _) = find(pages, "v1\" or true or \"");
     assert!(ok && out.trim().is_empty(), "{out}");
+}
+
+/// The digest comparison fails closed for archives and compares bundles by
+/// size when the API reports no digest.
+#[cfg(unix)]
+#[test]
+fn asset_matches_fails_closed_for_archives_without_a_digest() {
+    let root = aethyme_testkit::paths::repo_root();
+    let lib = root.join(".github/scripts/release-lib.sh");
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(work.path().join("a.tar.gz"), "archive\n").unwrap();
+    std::fs::write(work.path().join("a.tar.gz.sigstore.json"), "bundle\n").unwrap();
+    let digest = {
+        let out = Command::new("shasum")
+            .args(["-a", "256"])
+            .arg(work.path().join("a.tar.gz"))
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    let check = |release: &str, file: &str| {
+        let script = format!(
+            "source '{}'; asset_matches \"$RELEASE\" '{}'",
+            lib.display(),
+            work.path().join(file).display()
+        );
+        let out = Command::new("bash")
+            .args(["-c", &script])
+            .env("RELEASE", release)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let with_digest =
+        format!(r#"{{"assets":[{{"name":"a.tar.gz","size":8,"digest":"sha256:{digest}"}}]}}"#);
+    assert!(check(&with_digest, "a.tar.gz").0);
+    let wrong = r#"{"assets":[{"name":"a.tar.gz","size":8,"digest":"sha256:00"}]}"#;
+    assert!(!check(wrong, "a.tar.gz").0);
+    // No digest: an archive is a mismatch, whatever its size.
+    let no_digest =
+        r#"{"assets":[{"name":"a.tar.gz","size":8},{"name":"a.tar.gz.sigstore.json","size":7}]}"#;
+    let (matched, err) = check(no_digest, "a.tar.gz");
+    assert!(!matched && err.contains("no digest"), "{err}");
+    // A bundle without a digest is compared by size.
+    assert!(check(no_digest, "a.tar.gz.sigstore.json").0);
+    let wrong_size = r#"{"assets":[{"name":"a.tar.gz.sigstore.json","size":99}]}"#;
+    assert!(!check(wrong_size, "a.tar.gz.sigstore.json").0);
 }
 
 #[cfg(unix)]
@@ -1973,6 +2045,58 @@ mod provenance {
         let other = pr(&"0".repeat(40), "owner/repo", "feature/x", "closed", true);
         let (accepted, err) = run(p, &sha, "v0.9.1", &other);
         assert!(!accepted && err.contains("associated"), "{err}");
+    }
+
+    /// `git rev-list` output longer than a pipe buffer: a `grep -q` after it
+    /// exits at the first match and rev-list dies of SIGPIPE, which pipefail
+    /// reads as "not found", so the tip of a long history was refused.
+    #[test]
+    fn the_tip_of_a_long_main_history_is_accepted() {
+        use std::io::Write;
+        let dir = fixture();
+        let p = dir.path();
+        git(p, &["checkout", "-q", "main"]);
+        let mut stream = String::new();
+        for n in 0..6000 {
+            let from = if n == 0 {
+                "from refs/heads/main^0\n"
+            } else {
+                ""
+            };
+            stream.push_str(&format!(
+                "commit refs/heads/main\ncommitter t <t@example.invalid> {} +0000\ndata 1\nc\n{from}\n",
+                1_700_000_000 + n
+            ));
+        }
+        let mut child = Command::new("git")
+            .args(["fast-import", "--quiet"])
+            .current_dir(p)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stream.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        git(p, &["reset", "-q", "--hard", "main"]);
+        write(
+            p,
+            "packages/aethyme/rust/Cargo.toml",
+            &TOML.replace("0.9.0", "0.9.1"),
+        );
+        let sha = commit(p, "bump on a long main");
+        git(p, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        assert!(
+            git(p, &["rev-list", "--first-parent", "--count", "HEAD"])
+                .parse::<u32>()
+                .unwrap()
+                > 5000
+        );
+        let (accepted, err) = run(p, &sha, "v0.9.1", "[]");
+        assert!(accepted, "the tip of main was refused: {err}");
     }
 
     #[test]

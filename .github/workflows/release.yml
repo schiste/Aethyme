@@ -677,7 +677,8 @@ jobs:
           if [ "$(jq -r .draft <<<"$release")" != true ]; then
             # Already published (a rerun after success): the macOS assets must
             # be the ones this run built, or the manifest would not match them.
-            for file in publish-macos/*; do
+            for file in publish-macos/*.tar.gz publish-macos/SHA256SUMS.macos; do
+              # Bundles are not compared: a re-signed bundle never matches.
               asset_matches "$release" "$file" || {
                 echo "::error::release $REF_NAME is already published with a different $(basename "$file"); rerun the failed jobs only, not the whole run"
                 exit 1

@@ -51,7 +51,9 @@ if [ -z "$match" ]; then
   # release pull request, say) is not reviewed source. And a commit that any
   # pull request is associated with is refused here: it either is the release
   # branch head (handled above, with its content checks) or it is not.
-  if git rev-list --first-parent origin/main | grep -qxF -- "$SHA"; then
+  # No `grep -q` here: it exits at the first match, rev-list then dies of
+  # SIGPIPE, and pipefail turns that into "not found" on a long history.
+  if git rev-list --first-parent origin/main | grep -xF -- "$SHA" >/dev/null; then
     associated="$(jq 'length' <<<"$pulls")"
     [ "$associated" = 0 ] || fail "$SHA is on main but $associated pull request(s) are associated with it and none is an open or merged release pull request from this repository headed by it"
     echo "release provenance: $SHA is on main"

@@ -22,7 +22,8 @@ done
 # BSD date takes seconds with -r, GNU date with -d @.
 stamp="$(date -u -r "$epoch" +%Y%m%d%H%M.%S 2>/dev/null || date -u -d "@$epoch" +%Y%m%d%H%M.%S)"
 for file in "$@"; do
-  touch -t "$stamp" "$stage/$file"
+  # `touch -t` reads the stamp in local time; the stamp is UTC.
+  TZ=UTC0 touch -t "$stamp" "$stage/$file"
 done
 
 # No AppleDouble (`._*`) or extended-attribute entries from macOS tar.
