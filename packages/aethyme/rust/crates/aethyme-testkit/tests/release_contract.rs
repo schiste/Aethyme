@@ -1354,7 +1354,7 @@ fn release_workflow_renders_its_body_from_changelog_and_upgrading() {
         "the body is rendered once"
     );
     let first_publish = workflow
-        .find("- name: Create the release with the macOS assets")
+        .find("- name: Create the draft release with the macOS assets")
         .unwrap();
     let full_publish = workflow.find("- name: Create or update release").unwrap();
     assert!(render < first_publish && first_publish < full_publish);
@@ -1363,13 +1363,33 @@ fn release_workflow_renders_its_body_from_changelog_and_upgrading() {
         "--tag \"$REF_NAME\"",
         "--output \"$RUNNER_TEMP/release-notes.md\"",
         "name: release-notes",
-        "body_path: ${{ runner.temp }}/release-notes/release-notes.md",
+        "--notes-file \"$RUNNER_TEMP/release-notes/release-notes.md\"",
     ] {
         assert!(
             workflow.contains(fragment),
             "release workflow is missing {fragment}"
         );
     }
+    // Phase one is atomic: a draft until its very last step.
+    let macos_job = &workflow[workflow.find("  release-macos:").unwrap()..];
+    let macos_job = macos_job[1..].split("\n  # ").next().unwrap();
+    let create = workflow_step_block(&workflow, "Create the draft release with the macOS assets");
+    assert!(create.contains("--draft"));
+    assert!(create.contains("--verify-tag"));
+    let check = macos_job
+        .find("- name: Check the full macOS asset set is on the draft")
+        .unwrap();
+    let publish = macos_job.find("- name: Publish the macOS release").unwrap();
+    assert!(macos_job.find("--draft").unwrap() < check && check < publish);
+    assert!(
+        !macos_job[publish..][1..].contains("\n      - name:"),
+        "publishing must be the last step of release-macos"
+    );
+    assert!(workflow_step_block(&workflow, "Publish the macOS release").contains("draft=false"));
+    assert!(
+        !macos_job.contains("softprops"),
+        "release-macos must not publish through an action that sets draft state itself"
+    );
     for publisher in ["  release-macos:", "  release:"] {
         let job = &workflow[workflow.find(publisher).unwrap()..];
         let job = job[1..].split("\n  # ").next().unwrap();

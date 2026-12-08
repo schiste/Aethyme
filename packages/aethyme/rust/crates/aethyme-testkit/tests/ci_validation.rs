@@ -1554,7 +1554,7 @@ fn workflow_only_changes_run_this_contract() {
         .find(|gate| gate.contains("name = \"workflow-contract\""))
         .unwrap();
     assert!(gate.contains("--test ci_validation"));
-    assert!(gate.contains("triggers = [\".github/workflows/**\"]"));
+    assert!(gate.contains("triggers = [\".github/workflows/**\", \".github/actions/**\"]"));
 }
 
 /// `--print-selection` reports what `--changed` would test, which is what the
