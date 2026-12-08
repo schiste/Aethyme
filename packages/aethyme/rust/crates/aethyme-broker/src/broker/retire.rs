@@ -9180,9 +9180,10 @@ mod tests {
             report.closed_stop, "not_reached_lane_process",
             "{report:#?}"
         );
-        if super::retirement_run_has_other_work(&report) {
-            return;
-        }
+        assert!(
+            !super::retirement_run_has_other_work(&report),
+            "the fixture run must have no other work: {report:#?}"
+        );
         let due: i64 = broker
             .store_ref()
             .meta_get(CHECKOUT_RETIREMENT_DUE_KEY)
