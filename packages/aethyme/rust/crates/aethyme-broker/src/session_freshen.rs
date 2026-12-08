@@ -369,7 +369,7 @@ impl Broker {
         let check = crate::phase_telemetry::span(stage.check_span());
         // A recorded operation from an earlier catch-up on this thread must
         // never be taken for this one's.
-        let _ = crate::session_sync::take_jj_catch_up_op();
+        crate::session_sync::clear_jj_catch_up_op();
         let Ok(session) = self.store().session(session_id) else {
             return (report.skip("session_unavailable", None), None);
         };

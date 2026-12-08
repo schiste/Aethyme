@@ -50,6 +50,11 @@ pub(crate) fn take_jj_catch_up_op() -> Option<MarkedJjOp> {
     LAST_JJ_CATCH_UP_OP.with(|slot| slot.borrow_mut().take())
 }
 
+/// Forget any operation recorded by an earlier catch-up on this thread.
+pub(crate) fn clear_jj_catch_up_op() {
+    LAST_JJ_CATCH_UP_OP.with(|slot| *slot.borrow_mut() = None);
+}
+
 /// Whether a strategy makes a jj operation to undo. A merge is made through
 /// Git, so no jj operation of it exists (jj only imports it later).
 pub(crate) fn strategy_makes_jj_op(strategy: SyncStrategy) -> bool {
