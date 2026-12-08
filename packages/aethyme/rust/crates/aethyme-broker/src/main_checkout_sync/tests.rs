@@ -75,6 +75,9 @@ fn config_defaults_and_overrides() {
             behind_threshold_commits: 5,
             behind_threshold_hours: 2,
             allow_filters: false,
+            stuck_hold_hours: 24,
+            stuck_behind_commits: 500,
+            regenerable_outputs: Vec::new(),
         }
     );
     assert_eq!(
@@ -182,34 +185,34 @@ fn advice_fires_past_the_commit_or_age_threshold() {
     let now = 1_000 * hour;
     let overlap = Some(SyncReason::LocalChangesOverlap);
     assert_eq!(
-        behind_verdict(&record(50, Some(now), overlap), config, now),
+        behind_verdict(&record(50, Some(now), overlap), &config, now),
         None
     );
     assert_eq!(
-        behind_verdict(&record(51, Some(now), overlap), config, now),
+        behind_verdict(&record(51, Some(now), overlap), &config, now),
         Some("local_changes_overlap")
     );
     assert_eq!(
-        behind_verdict(&record(3, Some(now - 23 * hour), overlap), config, now),
+        behind_verdict(&record(3, Some(now - 23 * hour), overlap), &config, now),
         None
     );
     assert_eq!(
-        behind_verdict(&record(3, Some(now - 25 * hour), overlap), config, now),
+        behind_verdict(&record(3, Some(now - 25 * hour), overlap), &config, now),
         Some("local_changes_overlap")
     );
     assert_eq!(
-        behind_verdict(&record(0, Some(now - 100 * hour), None), config, now),
+        behind_verdict(&record(0, Some(now - 100 * hour), None), &config, now),
         None,
         "a current checkout is never behind"
     );
     let tight = SyncConfig {
         behind_threshold_commits: 2,
-        ..config
+        ..config.clone()
     };
     assert_eq!(
         behind_verdict(
             &record(3, Some(now), Some(SyncReason::LocalCommits)),
-            tight,
+            &tight,
             now
         ),
         Some("local_commits")
@@ -217,18 +220,18 @@ fn advice_fires_past_the_commit_or_age_threshold() {
     let mut failing = record(0, Some(now), None);
     failing.fetch_failures = 3;
     failing.last_fetch_at = Some(now - 30 * hour);
-    assert_eq!(behind_verdict(&failing, config, now), Some("fetch_failed"));
+    assert_eq!(behind_verdict(&failing, &config, now), Some("fetch_failed"));
     failing.last_fetch_at = Some(now - hour);
-    assert_eq!(behind_verdict(&failing, config, now), None);
+    assert_eq!(behind_verdict(&failing, &config, now), None);
     failing.last_fetch_at = None;
     failing.fetch_failing_since = Some(now - hour);
     assert_eq!(
-        behind_verdict(&failing, config, now),
+        behind_verdict(&failing, &config, now),
         None,
         "one failed fetch is not an alarm"
     );
     failing.fetch_failing_since = Some(now - 25 * hour);
-    assert_eq!(behind_verdict(&failing, config, now), Some("fetch_failed"));
+    assert_eq!(behind_verdict(&failing, &config, now), Some("fetch_failed"));
 }
 
 #[test]
@@ -566,7 +569,7 @@ fn behind_repository(
 }
 
 fn dirty_options() -> AttemptOptions {
-    AttemptOptions::foreground(SyncConfig::default(), true)
+    AttemptOptions::foreground(&SyncConfig::default(), true)
 }
 
 fn head(root: &Path) -> String {
@@ -802,7 +805,7 @@ fn a_large_jump_advances_in_bounded_steps() {
         max_steps: 2,
         ..dirty_options()
     };
-    let first = attempt(&checkout, root, options);
+    let first = attempt(&checkout, root, options.clone());
     assert!(
         matches!(&first.outcome, SyncOutcome::Advanced { to: reached, commits: 2, .. } if *reached == chain[1]),
         "{first:?}"
@@ -877,9 +880,9 @@ fn status_moves_only_a_clean_checkout() {
     let root = tmp.path();
     std::fs::write(root.join("notes.txt"), "local\n").unwrap();
     let checkout = GitRepo::discover(root).unwrap();
-    let read_only = AttemptOptions::foreground(SyncConfig::default(), false);
+    let read_only = AttemptOptions::foreground(&SyncConfig::default(), false);
 
-    let attempt_dirty = attempt(&checkout, root, read_only);
+    let attempt_dirty = attempt(&checkout, root, read_only.clone());
     match &attempt_dirty.outcome {
         SyncOutcome::Held(hold) => assert_eq!(hold.reason, SyncReason::DeferredToBackground),
         other => panic!("{other:?}"),
@@ -1284,7 +1287,7 @@ fn replaced_generated_files_are_put_back_when_the_tree_update_refuses() {
     let root = tmp.path();
     std::fs::write(root.join(TEMPLATE_PATH), &template).unwrap();
     let checkout = GitRepo::discover(root).unwrap();
-    let judged = judge_generated(&checkout, root, &to, &[TEMPLATE_PATH.to_string()]);
+    let judged = judge_generated(&checkout, root, &to, &[TEMPLATE_PATH.to_string()], &[]);
     assert_eq!(judged.replace.len(), 1, "{judged:?}");
     // An edit the preflight did not see makes Git refuse the tree update.
     std::fs::write(root.join("src.txt"), "local\n").unwrap();
@@ -1340,4 +1343,390 @@ fn old_and_excess_backup_sets_are_pruned() {
     assert!(left.contains("not-a-set"));
     assert!(left.contains(&now.to_string()));
     assert!(!left.contains(&(now - 2 * BACKUP_RETENTION_MS).to_string()));
+}
+
+fn held_with(reason: SyncReason, behind: Option<u64>) -> Attempt {
+    Attempt {
+        outcome: SyncOutcome::Held(Hold {
+            reason,
+            message: "held".into(),
+            command: "git status".into(),
+            paths: Vec::new(),
+        }),
+        observed: Observed {
+            behind,
+            ..Observed::default()
+        },
+        overlap_check: None,
+        fast_forward: None,
+    }
+}
+
+#[test]
+fn behind_since_marks_the_first_fall_behind_and_clears_only_when_current() {
+    let state = apply_attempt(
+        MainCheckoutStatus::default(),
+        &held_with(SyncReason::LocalChangesOverlap, Some(7)),
+        "broker.worker",
+        100,
+    );
+    assert_eq!(state.behind_since, Some(100));
+    let state = apply_attempt(
+        state,
+        &held_with(SyncReason::LocalCommits, Some(9)),
+        "broker.worker",
+        200,
+    );
+    assert_eq!(
+        state.behind_since,
+        Some(100),
+        "a new hold reason does not restart the clock"
+    );
+    // An early hold (a live session) never reaches the upstream, so it
+    // cannot say how far behind the checkout is; it says nothing about
+    // whether the checkout is current.
+    let state = apply_attempt(
+        state,
+        &held_with(SyncReason::LiveSession, None),
+        "broker.worker",
+        300,
+    );
+    assert_eq!(
+        state.behind_since,
+        Some(100),
+        "an attempt that could not measure keeps the clock"
+    );
+    let current = Attempt {
+        outcome: SyncOutcome::Current,
+        observed: Observed {
+            behind: Some(0),
+            ..Observed::default()
+        },
+        overlap_check: None,
+        fast_forward: None,
+    };
+    let state = apply_attempt(state, &current, "broker.worker", 400);
+    assert_eq!(state.behind_since, None, "current clears it");
+    let state = apply_attempt(
+        state,
+        &held_with(SyncReason::LocalChangesOverlap, Some(2)),
+        "broker.worker",
+        500,
+    );
+    assert_eq!(
+        state.behind_since,
+        Some(500),
+        "falling behind again restarts it"
+    );
+}
+
+#[test]
+fn a_hold_recorded_before_the_checkout_was_moved_by_hand_reads_current() {
+    let (tmp, _from, to) =
+        behind_repository(&[("src.txt", "base\n")], &[("src.txt", "upstream\n")]);
+    let root = tmp.path();
+    std::fs::write(root.join("src.txt"), "local\n").unwrap();
+    let checkout = GitRepo::discover(root).unwrap();
+    let held = attempt(&checkout, root, dirty_options());
+    held_paths(&held);
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(&dir);
+    save_state(
+        &store,
+        &apply_attempt(MainCheckoutStatus::default(), &held, "broker.worker", 1_000),
+    );
+
+    let same = load_current_state(&store, root, 2_000).unwrap();
+    assert_eq!(same.last_result.as_deref(), Some("held"));
+    assert_eq!(same.behind, Some(1), "an unmoved HEAD keeps the record");
+
+    git(root, &["reset", "-q", "--hard", &to]);
+    let fresh = load_current_state(&store, root, 3_000).unwrap();
+    assert_eq!(fresh.last_result.as_deref(), Some("current"));
+    assert_eq!(fresh.behind, Some(0));
+    assert_eq!(fresh.head.as_deref(), Some(to.as_str()));
+    assert_eq!(fresh.reason, None);
+    assert!(fresh.blocking_paths.is_empty());
+    assert_eq!(fresh.behind_since, None);
+    assert_eq!(fresh.last_sync_at, Some(3_000));
+    assert_eq!(
+        load_state(&store).unwrap().last_result.as_deref(),
+        Some("current"),
+        "the truth is recorded, so the next reader starts from it"
+    );
+}
+
+const HOUR_MS: i64 = 3_600_000;
+
+fn held_record(reason: SyncReason, behind: u64, held_hours: i64, now: i64) -> MainCheckoutStatus {
+    MainCheckoutStatus {
+        branch: Some("main".into()),
+        upstream_ref: Some("origin/main".into()),
+        head: Some("0123456789abcdef".into()),
+        behind: Some(behind),
+        ahead: Some(0),
+        last_result: Some("held".into()),
+        reason: Some(reason),
+        blocking_paths: strings(&["design/manifest.json", "docs/a.index.json"]),
+        behind_since: Some(now - held_hours * HOUR_MS),
+        last_sync_at: Some(now - held_hours * HOUR_MS),
+        last_attempt_at: Some(now),
+        ..MainCheckoutStatus::default()
+    }
+}
+
+fn advice_for(state: &MainCheckoutStatus, now: i64) -> Option<crate::StatusAdvice> {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(&dir);
+    save_state(&store, state);
+    behind_advice(&store, dir.path(), now)
+}
+
+#[test]
+fn a_long_hold_or_a_long_way_behind_raises_the_advice_to_blocked() {
+    let now = 1_000 * HOUR_MS;
+    let warning = advice_for(
+        &held_record(SyncReason::LocalChangesOverlap, 60, 2, now),
+        now,
+    )
+    .unwrap();
+    assert_eq!(warning.severity, crate::StatusAdviceSeverity::Warning);
+
+    let blocked = advice_for(
+        &held_record(SyncReason::LocalChangesOverlap, 60, 30, now),
+        now,
+    )
+    .unwrap();
+    assert_eq!(blocked.id, ADVICE_ID);
+    assert_eq!(blocked.severity, crate::StatusAdviceSeverity::Blocked);
+    for needle in [
+        "stuck",
+        "local_changes_overlap",
+        "30 h",
+        "design/manifest.json",
+    ] {
+        assert!(
+            blocked.summary.contains(needle),
+            "{needle}: {}",
+            blocked.summary
+        );
+    }
+    let commands = blocked.commands.join("\n");
+    assert!(
+        commands.contains("stash push --include-untracked"),
+        "{commands}"
+    );
+    assert!(
+        commands.contains("merge --ff-only 'origin/main'")
+            || commands.contains("merge --ff-only origin/main"),
+        "{commands}"
+    );
+    assert!(
+        blocked
+            .evidence
+            .iter()
+            .any(|line| line.contains("regenerable_outputs")),
+        "{:?}",
+        blocked.evidence
+    );
+
+    let far = advice_for(&held_record(SyncReason::LocalCommits, 600, 1, now), now).unwrap();
+    assert_eq!(far.severity, crate::StatusAdviceSeverity::Blocked);
+    let commands = far.commands.join("\n");
+    assert!(
+        commands.contains("main-checkout-rescue-0123456"),
+        "{commands}"
+    );
+    assert!(commands.contains("checkout -B"), "{commands}");
+
+    for deliberate in [SyncReason::Disabled, SyncReason::NotOnDefaultBranch] {
+        let advice = advice_for(&held_record(deliberate, 600, 100, now), now).unwrap();
+        assert_eq!(
+            advice.severity,
+            crate::StatusAdviceSeverity::Warning,
+            "{deliberate:?} is a chosen state, not a stuck one"
+        );
+    }
+}
+
+#[test]
+fn an_agent_is_told_when_the_checkout_is_stuck() {
+    let now = 1_000 * HOUR_MS;
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(&dir);
+    save_state(
+        &store,
+        &held_record(SyncReason::LocalChangesOverlap, 60, 2, now),
+    );
+    assert_eq!(stuck_notice(&store, dir.path(), now), None);
+
+    save_state(
+        &store,
+        &held_record(SyncReason::LocalChangesOverlap, 60, 30, now),
+    );
+    let notice = stuck_notice(&store, dir.path(), now).expect("stuck");
+    assert_eq!(notice["reason"], "local_changes_overlap");
+    let rendered = crate::agent_hook::render_repository_information(&serde_json::json!({
+        "count": 1,
+        "unavailable_source_count": 0,
+        "recorded_stale_sessions": 0,
+        "main_checkout_stuck": notice,
+    }))
+    .expect("a stuck checkout is always rendered");
+    assert!(rendered.contains("BLOCKED"), "{rendered}");
+    assert!(rendered.contains("local_changes_overlap"), "{rendered}");
+    assert!(rendered.contains("main-checkout.behind"), "{rendered}");
+}
+
+#[test]
+fn the_stuck_thresholds_and_regenerable_outputs_are_configurable() {
+    let table: toml::Value = toml::from_str(
+        "stuck_hold_hours = 6\nstuck_behind_commits = 100\nregenerable_outputs = [\"design/**\", \"docs/*.index.*\"]\n",
+    )
+    .unwrap();
+    let (config, problem) = parse_config(Some(&table));
+    assert_eq!(problem, None);
+    assert_eq!(config.stuck_hold_hours, 6);
+    assert_eq!(config.stuck_behind_commits, 100);
+    assert_eq!(
+        config.regenerable_outputs,
+        strings(&["design/**", "docs/*.index.*"])
+    );
+
+    let wrong: toml::Value =
+        toml::from_str("stuck_hold_hours = 0\nregenerable_outputs = \"design/**\"\n").unwrap();
+    let (config, problem) = parse_config(Some(&wrong));
+    assert_eq!(config.stuck_hold_hours, 24);
+    assert!(config.regenerable_outputs.is_empty());
+    let problem = problem.unwrap();
+    assert!(problem.contains("stuck_hold_hours"), "{problem}");
+    assert!(problem.contains("regenerable_outputs"), "{problem}");
+}
+
+fn declared(globs: &[&str]) -> AttemptOptions {
+    AttemptOptions {
+        regenerable_outputs: strings(globs),
+        ..dirty_options()
+    }
+}
+
+#[test]
+fn a_declared_regenerable_output_is_backed_up_and_reset_instead_of_holding() {
+    let (tmp, from, to) = behind_repository(
+        &[("design/out.json", "v1\n"), ("src.txt", "base\n")],
+        &[("design/out.json", "v3\n")],
+    );
+    let root = tmp.path();
+    std::fs::write(root.join("design/out.json"), "regenerated locally\n").unwrap();
+    std::fs::write(root.join("README.md"), "local edit\n").unwrap();
+    let checkout = GitRepo::discover(root).unwrap();
+
+    let undeclared = attempt(&checkout, root, dirty_options());
+    assert_eq!(held_paths(&undeclared), vec!["design/out.json".to_string()]);
+    assert_eq!(head(root), from);
+
+    let elsewhere = attempt(&checkout, root, declared(&["other/**"]));
+    assert_eq!(held_paths(&elsewhere), vec!["design/out.json".to_string()]);
+
+    let moved = attempt(&checkout, root, declared(&["design/**"]));
+    moved_to(&moved, &to);
+    assert_eq!(
+        std::fs::read_to_string(root.join("design/out.json")).unwrap(),
+        "v3\n"
+    );
+    assert_eq!(
+        std::fs::read(root.join("README.md")).unwrap(),
+        b"local edit\n"
+    );
+    let saved = backups(root);
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    assert_eq!(
+        std::fs::read_to_string(&saved[0]).unwrap(),
+        "regenerated locally\n",
+        "the local bytes are kept in the backup set"
+    );
+}
+
+#[test]
+fn staged_untracked_and_undeclared_changes_still_hold_beside_declared_outputs() {
+    // Staged: the declaration covers unstaged modifications only.
+    let (tmp, from, _to) = behind_repository(
+        &[("design/out.json", "v1\n")],
+        &[("design/out.json", "v3\n")],
+    );
+    let root = tmp.path();
+    std::fs::write(root.join("design/out.json"), "staged\n").unwrap();
+    git(root, &["add", "design/out.json"]);
+    let checkout = GitRepo::discover(root).unwrap();
+    let held = attempt(&checkout, root, declared(&["design/**"]));
+    assert_eq!(held_paths(&held), vec!["design/out.json".to_string()]);
+    assert_eq!(head(root), from);
+    assert!(backups(root).is_empty());
+
+    // Untracked: a file in the update's way is never regenerable output.
+    let (tmp, from, _to) = behind_repository(
+        &[("design/keep.json", "k\n")],
+        &[("design/new.json", "u\n")],
+    );
+    let root = tmp.path();
+    std::fs::write(root.join("design/new.json"), "mine\n").unwrap();
+    let checkout = GitRepo::discover(root).unwrap();
+    let held = attempt(&checkout, root, declared(&["design/**"]));
+    assert_eq!(held_paths(&held), vec!["design/new.json".to_string()]);
+    assert_eq!(head(root), from);
+
+    // A modified file outside the declared globs holds the whole move.
+    let (tmp, from, _to) = behind_repository(
+        &[("design/out.json", "v1\n"), ("src.txt", "base\n")],
+        &[("design/out.json", "v3\n"), ("src.txt", "upstream\n")],
+    );
+    let root = tmp.path();
+    std::fs::write(root.join("design/out.json"), "regen\n").unwrap();
+    std::fs::write(root.join("src.txt"), "local\n").unwrap();
+    let checkout = GitRepo::discover(root).unwrap();
+    let held = attempt(&checkout, root, declared(&["design/**"]));
+    assert_eq!(held_paths(&held), vec!["src.txt".to_string()]);
+    assert_eq!(head(root), from);
+    assert!(backups(root).is_empty());
+    assert_eq!(
+        std::fs::read_to_string(root.join("design/out.json")).unwrap(),
+        "regen\n",
+        "nothing is reset while the move is held"
+    );
+}
+
+#[test]
+fn nothing_under_the_aethyme_directory_is_declarable_as_regenerable() {
+    let (tmp, from, _to) = behind_repository(
+        &[(".aethyme/overrides/agents.json", "{\"a\":1}\n")],
+        &[(".aethyme/overrides/agents.json", "{\"a\":2}\n")],
+    );
+    let root = tmp.path();
+    std::fs::write(root.join(".aethyme/overrides/agents.json"), "{\"a\":9}\n").unwrap();
+    let checkout = GitRepo::discover(root).unwrap();
+    let held = attempt(&checkout, root, declared(&["**"]));
+    assert_eq!(
+        held_paths(&held),
+        vec![".aethyme/overrides/agents.json".to_string()]
+    );
+    assert_eq!(head(root), from);
+}
+
+#[test]
+fn a_hold_recorded_before_head_was_read_is_returned_as_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(&dir);
+    let state = apply_attempt(
+        MainCheckoutStatus::default(),
+        &held_with(SyncReason::NotOnDefaultBranch, None),
+        "broker.status",
+        100,
+    );
+    assert_eq!(state.head, None);
+    save_state(&store, &state);
+    assert_eq!(
+        load_current_state(&store, dir.path(), 200),
+        Some(state),
+        "no recorded head means nothing to compare, never a missing state"
+    );
 }

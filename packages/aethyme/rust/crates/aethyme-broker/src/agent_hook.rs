@@ -683,13 +683,26 @@ pub(crate) fn session_coordination(
             .recorded_stale_session_count(session_id)
             .ok()
     };
-    let information = serde_json::json!({
+    // A primary checkout that is held and far behind (advice
+    // `main-checkout.behind` at severity `blocked`) reaches agents here, not
+    // only `status`.
+    let main_checkout_stuck = {
+        let _span = crate::phase_telemetry::span("coordination_main_checkout_stuck");
+        crate::main_checkout_sync::stuck_notice(broker.store_ref(), broker.main_root(), now_ms())
+    };
+    if main_checkout_stuck.is_some() {
+        warnings_by_kind.insert("main_checkout_stuck", 1);
+    }
+    let mut information = serde_json::json!({
         "count": warnings_by_kind.values().sum::<usize>(),
         "warnings_by_kind": warnings_by_kind,
         "recorded_stale_sessions": stale,
         "unavailable_source_count": report.unavailable.len(),
         "recovery_checks": "not_inspected",
     });
+    if let Some(stuck) = main_checkout_stuck {
+        information["main_checkout_stuck"] = stuck;
+    }
     let waiters = session_id.map_or_else(Vec::new, |id| {
         let _span = crate::phase_telemetry::span("coordination_waiters");
         crate::waiters::current_session_waiters(broker.main_root(), now_ms(), id)
@@ -712,9 +725,15 @@ pub(crate) fn render_repository_information(view: &serde_json::Value) -> Option<
         return None;
     }
     let stale = stale.map_or_else(|| "unknown".to_string(), |count| count.to_string());
-    Some(format!(
+    let mut text = format!(
         "Repository information: {stale} recorded stale session(s), {warnings} other coordination warning(s), {unavailable} unavailable warning source(s)."
-    ))
+    );
+    if let Some(reason) = view["main_checkout_stuck"]["reason"].as_str() {
+        text.push_str(&format!(
+            " BLOCKED: the main checkout is stuck ({reason}) and no longer follows its default branch, so reading it shows stale code; read in your session worktree, and ask the owner to run the recovery commands in `aethyme broker status --json` (advice main-checkout.behind)."
+        ));
+    }
+    Some(text)
 }
 
 fn own_view_update(broker: &Broker, session: &Session, force: bool) -> Option<String> {

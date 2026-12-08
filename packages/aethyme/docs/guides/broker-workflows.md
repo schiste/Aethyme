@@ -1409,7 +1409,26 @@ sync_interval_minutes = 15     # 0: no background attempts
 behind_threshold_commits = 50
 behind_threshold_hours = 24
 allow_filters = false          # true: let clean/smudge filters run
+stuck_hold_hours = 24          # held and behind this long: advice becomes blocked
+stuck_behind_commits = 500     # ...or held and this many commits behind
+regenerable_outputs = []       # owner policy: globs of tracked generated files
 ```
+
+A hold that lasts more than `stuck_hold_hours`, or leaves the checkout more
+than `stuck_behind_commits` behind, raises `main-checkout.behind` from
+`warning` to `blocked`: the summary names the reason, how long it has lasted,
+the blocking paths and the recovery commands, and agents see it in the hook's
+repository information, not only in `status`. `status` also compares the
+recorded state with the checkout's real HEAD, so a checkout you moved by hand
+reads `current` at once.
+
+`regenerable_outputs` is owner policy for files your own tooling rewrites
+(design-system manifests, generated indexes). An unstaged modification of a
+tracked file matching one of these globs (`*` one segment, `**` any number;
+never under `.aethyme/`) no longer holds the fast-forward: it is copied to
+`.aethyme/run/main-checkout-replaced/<epoch-ms>/<path>`, reset to its
+committed content, and the checkout moves. Staged changes, untracked files in
+the way, and any other modified file still hold it.
 
 ## Finish With A Durable Handoff
 

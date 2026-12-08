@@ -409,7 +409,8 @@ impl Broker {
         );
         // Recorded by the last main-checkout sync attempt: one meta read.
         let phase_started = std::time::Instant::now();
-        let main_checkout = crate::main_checkout_sync::load_state(&self.store);
+        let main_checkout =
+            crate::main_checkout_sync::load_current_state(&self.store, &self.main_root, now_ms);
         advice.extend(crate::main_checkout_sync::status_advice(
             &self.store,
             &self.main_root,
@@ -2113,7 +2114,11 @@ impl Broker {
             waiters: crate::waiters::current_waiters(&self.main_root, now_ms),
             landed_session_retirement: None,
             capacity_removal: None,
-            main_checkout: crate::main_checkout_sync::load_state(&self.store),
+            main_checkout: crate::main_checkout_sync::load_current_state(
+                &self.store,
+                &self.main_root,
+                now_ms,
+            ),
             session_churn: crate::session_churn::view(&self.store),
         })
     }
