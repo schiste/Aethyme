@@ -4,6 +4,52 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.235] - 2026-12-08
+
+0.8.232, 0.8.233 and 0.8.234 were tagged but never published: their release runs stopped at the guards fast gate, at the workspace suite, and at publishing the macOS draft (see Fixed). Upgrading from 0.8.231 brings everything below.
+
+### Added
+
+- **`broker push` and `broker submit` catch up a stale session branch first** (#2226).
+  - **When:** the branch is further behind the default branch than `[session_freshen]` allows (`behind_threshold_commits`, `behind_threshold_hours`). The default `mode` is `auto`; set `mode = "off"` to turn it off.
+  - **How:** an unpublished branch is rebased. A branch that is already published (it has a remote-tracking ref, or the broker recorded a push of it) is merged instead, never rebased, so no force push follows.
+  - **When it doesn't:** it is skipped when the worktree has uncommitted changes or an operation in progress, when HEAD is not on the session branch, and when the session lock stays busy for 30 s.
+  - **On a conflict:** the catch-up is undone and the command refuses with the conflicting files. In a jj repository, only the session's own rebase or merge operation is reverted (`jj op revert`), so other workspaces' work is kept.
+  - **New outputs:**
+    - `broker push --json` and `broker submit --json` carry a `freshened` object.
+    - New spans: `push_freshen_check`, `submit_freshen_check`, `push_freshen_rebase`, `submit_freshen_rebase` and `session_freshen_lock_wait`.
+    - New counters: `session_freshen_applied`, `_skipped_dirty`, `_refused_conflict`, `_failed` and `_lock_timeout`.
+    - All are documented in `cross-process-consumers.md`.
+  - **`broker sync`:** `--session` refuses while a catch-up holds the session lock, and `--all` reports such a session as skipped.
+
+### Fixed
+
+- **The guard on discarded results passes again.** #2226 cleared a thread-local slot with a discarded `let _ =` binding, one above the `broker_discarded_results` baseline. It now calls a dedicated clear function (#2231).
+- **Freshening no longer adds a default-branch fetch to every push** (#2233). Freshening now reads the remote default branch first and fetches only when it moved, under the same rules push uses to skip an unmoved fetch. A fetch it makes counts as push's own, so push neither fetches twice nor reports a reused fetch age. New counter `default_branch_fetch_shared_with_freshening` and span `freshen_default_branch_unmoved_check`.
+- **`broker submit --json` keeps its field order with collaboration off** (#2233). Adding `freshened` had re-sorted the legacy submit object; the legacy fields now come first, then `freshened`, then `collaboration_capture`.
+- **The macOS release draft stays attached to its tag** (#2235). The draft is created through the API with its tag and commit, every edit names the tag, and lookups retry while GitHub's release list catches up; 0.8.234's draft was listed as `untagged-...` and its publish step could not find it.
+
+### Build and release
+
+- **One parallel release run that fails fast and publishes macOS first** (#2229). The `v*` tag now goes on the release branch head.
+  - **Parallel start:** the tag push starts `release.yml`, which runs these together:
+    - fast gates: rustfmt, clippy, the guard suites, the cross-process contract check and the aethyme-eval tests;
+    - the full workspace suite, dispatched as OSS CI on the tagged commit;
+    - a provenance check;
+    - all platform builds.
+  - **Fail fast:** each job has its own canceller, so the first failure cancels the whole run. A formatting or lint mistake now stops a release in about 3-4 minutes instead of after the full suite.
+  - **Phase one:** the macOS release is published once the gates, the suite, provenance and the two darwin builds pass. It goes up as a draft and is made public only when every macOS file is present. It is not marked latest.
+  - **Phase two:** Linux, Windows and the signed all-targets manifest are attached next, and the release becomes latest, so `install.sh` and `aethyme self-update` pick it up only when it is complete. The Homebrew tap updates last.
+  - **Provenance:** a tagged commit must be either:
+    - the head of an `agent/prepare-release-v*` pull request whose changes are limited to version, changelog and generated files; or
+    - a first-parent commit on `main` with no pull request associated with it.
+    A merged release pull request must have been merged with a merge commit.
+  - **Archives:** release archives are now byte-reproducible.
+  - **Build cache:** `release-cache-warm.yml` warms the build caches on `main` after each successful release. Set `WARM_PLATFORM_CACHES=off` to skip the platform builds.
+  - **Preflight:** `packages/aethyme/scripts/release-preflight.sh` checks formatting, workflow syntax and the guard-suite list in seconds, before anything is pushed.
+  - **Removed:** `wait-for-release-gates.sh` and the separate Aethyme Gates run on tags.
+  - **Dry run:** a cold-cache dry run had the macOS aarch64 build ready in about 8 minutes, against 32-35 minutes for the previous pipeline.
+
 ## [0.8.231] - 2026-12-07
 
 0.8.230 was tagged but its binaries were never published: the tagged commit failed Aethyme Gates (see Fixed). Upgrading from 0.8.229 brings everything listed under 0.8.230 as well.
