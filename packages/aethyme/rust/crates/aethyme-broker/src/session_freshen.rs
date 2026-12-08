@@ -269,6 +269,25 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+thread_local! {
+    /// The tracking ref this command's freshening fetched, so the push that
+    /// follows does not fetch it again (see [`fetched_by_freshening`]).
+    static FETCHED_BY_FRESHENING: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Whether freshening, earlier in this same command, fetched `tracking_ref`.
+/// That fetch is the push's own: it counts as the fetch the push would make,
+/// so the push neither repeats it nor reports a reused one.
+pub(crate) fn fetched_by_freshening(tracking_ref: &str) -> bool {
+    FETCHED_BY_FRESHENING.with(|slot| slot.borrow().as_deref() == Some(tracking_ref))
+}
+
+/// Forget a fetch an earlier command on this thread freshened with.
+pub(crate) fn forget_freshening_fetch() {
+    FETCHED_BY_FRESHENING.with(|slot| *slot.borrow_mut() = None);
+}
+
 /// Take the report of this thread's last conflict refusal, if any.
 pub(crate) fn take_refusal_report() -> Option<FreshenReport> {
     LAST_REFUSAL.with(|slot| slot.borrow_mut().take())
@@ -343,6 +362,43 @@ impl Broker {
         }
     }
 
+    /// Whether a read of the remote default branch shows it at the commit the
+    /// tracking ref holds, so fetching would change nothing. Records the proof
+    /// like `push` does, and only where `push` would trust such a read (the
+    /// fetch and push endpoints are one). `Ok(false)` whenever it cannot be
+    /// told; `Err` when the remote cannot be read at all, as a fetch would fail.
+    fn default_branch_proven_unmoved(
+        &mut self,
+        default: &crate::session_push::TrackedDefault,
+    ) -> Result<bool, String> {
+        if !crate::session_push::push_fetch_skip_unmoved_enabled()
+            || !crate::session_push::fetch_and_push_share_endpoint(
+                self.repo_handle(),
+                &default.remote,
+            )
+        {
+            return Ok(false);
+        }
+        let _span = crate::phase_telemetry::span("freshen_default_branch_unmoved_check");
+        let Some(tracking) = self.repo_handle().resolve_ref(&default.tracking_ref) else {
+            return Ok(false);
+        };
+        let remote_ref = format!("refs/heads/{}", default.branch);
+        let started_at_ms = crate::clock::epoch_ms();
+        let seen = self
+            .repo_handle()
+            .remote_fetch_ref_oids(&default.remote, std::slice::from_ref(&remote_ref))
+            .map_err(|error| format!("cannot read the remote default branch ({error})"))?;
+        let unmoved = seen
+            .get(&remote_ref)
+            .and_then(|oid| oid.as_deref())
+            .is_some_and(|remote| remote.eq_ignore_ascii_case(&tracking));
+        if unmoved {
+            self.record_default_branch_unmoved(default, started_at_ms);
+        }
+        Ok(unmoved)
+    }
+
     /// Freshen `session_id`'s branch when it is stale; see the module docs.
     /// Never errors: a conflict is `refusal`, everything else is a report.
     pub(crate) fn freshen_session_branch(
@@ -353,6 +409,7 @@ impl Broker {
         // A stale refusal from an earlier call on this thread must not leak
         // into this one.
         LAST_REFUSAL.with(|slot| *slot.borrow_mut() = None);
+        forget_freshening_fetch();
         let (report, refusal) = self.freshen_inner(session_id, stage, FreshenReport::new(stage));
         if refusal.is_some() {
             LAST_REFUSAL.with(|slot| *slot.borrow_mut() = Some(report.clone()));
@@ -466,11 +523,28 @@ impl Broker {
             }
         }
         // A recorded successful fetch inside the push reuse window stands for
-        // a fresh one; anything older fetches before the staleness decision.
-        if self
+        // a fresh one. Otherwise a read of the remote default branch that
+        // finds it where the tracking ref already is proves a fetch would
+        // change nothing (what `push` does under its lock); only a branch that
+        // moved is fetched, before the staleness decision.
+        let needs_fetch = if self
             .reusable_default_branch_fetch_age_ms(&default)
-            .is_none()
+            .is_some()
         {
+            false
+        } else {
+            match self.default_branch_proven_unmoved(&default) {
+                Ok(unmoved) => !unmoved,
+                Err(note) => {
+                    counter("session_freshen_failed");
+                    return (
+                        report.fail("fetch_failed", format!("warning: not freshened, {note}")),
+                        None,
+                    );
+                }
+            }
+        };
+        if needs_fetch {
             let backend = if jj {
                 crate::vcs::VcsBackend::JjColocated
             } else {
@@ -485,6 +559,8 @@ impl Broker {
                     None,
                 );
             }
+            FETCHED_BY_FRESHENING
+                .with(|slot| *slot.borrow_mut() = Some(default.tracking_ref.clone()));
         }
         let Some(default_commit) = self.repo_handle().resolve_ref(&default.tracking_ref) else {
             return (report.skip("default_branch_not_fetched", None), None);
@@ -766,6 +842,17 @@ mod tests {
         let repo = tmp.path().join("repo");
         let ws2 = tmp.path().join("ws2");
         std::fs::create_dir_all(&repo).unwrap();
+        // The code under test runs `jj` from PATH, and CI deliberately keeps
+        // the pinned jj off PATH, so expose AETHYME_TEST_REAL_JJ as `jj`.
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::os::unix::fs::symlink(std::fs::canonicalize(&jj).unwrap(), bin.join("jj")).unwrap();
+        let mut path_dirs = vec![bin];
+        path_dirs.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        // SAFETY: only adds a directory in front of the existing PATH entries.
+        unsafe { std::env::set_var("PATH", std::env::join_paths(path_dirs).unwrap()) };
         let run = |cwd: &Path, args: &[&str]| -> String {
             let output = std::process::Command::new(&jj)
                 .args(args)

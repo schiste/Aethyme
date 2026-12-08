@@ -4219,13 +4219,17 @@ Since 2026-12-07 `broker push` and `broker submit` freshen a stale session
 branch first (`session_freshen.rs`). Spans: `push_freshen_check` and
 `submit_freshen_check` (config, worktree state, fetch and drift measurement)
 and `push_freshen_rebase` and `submit_freshen_rebase` (the catch-up itself,
-which also records `sync_session`). Counters in `phase_counts`:
+which also records `sync_session`) and, since 2026-12-08,
+`freshen_default_branch_unmoved_check` (the read of the remote default branch
+that lets freshening skip a fetch that would change nothing). Counters in `phase_counts`:
 `session_freshen_applied`, `session_freshen_skipped_dirty` (uncommitted
 changes or an operation in progress), `session_freshen_refused_conflict` and
 `session_freshen_failed` (fetch, measurement or catch-up failed; the command
 continued). `broker push --json` and `broker submit --json` carry
 `freshened` (`stage`, `status`, `before_behind`, `after_behind`, `reason`,
-`skipped_reason`, `strategy`, `conflicts`, `notice`); config is
+`skipped_reason`, `strategy`, `conflicts`, `notice`); since 2026-12-08 the
+submit report's legacy fields keep their order and `freshened` follows them
+(before `collaboration_capture`); config is
 `[session_freshen]` (`mode`, `behind_threshold_commits`,
 `behind_threshold_hours`). A published branch (a remote-tracking ref, or a push the broker recorded) is merged, never rebased, so no
 lease push follows. A separate per-session lock (`session-freshen-<id>.lock`, span `session_freshen_lock_wait`) serializes catch-ups; `broker push --json` on a conflict prints `pushed: false` with `freshened` and `error`; skipped reasons also include `branch_mismatch`, `not_session_branch`, `push_not_admitted`, `read_only` and `locked` (the session lock stayed busy, counter `session_freshen_lock_timeout`; the lock wait is 30 s, shortened by `AETHYME_FRESHEN_LOCK_WAIT_MS`). `broker sync --session` refuses while the lock is busy and `broker sync --all` reports a busy session as skipped in `failures`. A jj catch-up that newly conflicts any rewritten commit (conflicts already in the history do not count) is undone by reverting only the rebase or merge operation the sync made (`jj op revert`), never `jj op restore`, which would reset every colocated workspace's view; the head and the session bookmark are then checked against their pre-catch-up positions.
@@ -4238,8 +4242,11 @@ The JSON push report itself is unchanged. Since 2026-11-12 push metrics may
 also carry the span `default_branch_unmoved_check` (comparing the remote
 default branch the push read with the local tracking ref) and the counters
 `default_branch_fetch_skipped_unmoved` (the fetch was skipped because the
-default branch had not moved) and `default_branch_fetch_reused` (a recent
-fetch was reused) in `phase_counts`. Since 2026-11-13 each push attempt also
+default branch had not moved), `default_branch_fetch_reused` (a recent
+fetch was reused) and, since 2026-12-08, `default_branch_fetch_shared_with_freshening`
+(the push's own freshening had just fetched the default branch in the same
+command, so the push did not fetch again and reports no fetch age) in
+`phase_counts`. Since 2026-11-13 each push attempt also
 counts, in `phase_counts`, how it chose to send the session branch, before
 Git runs: `push_plain_fast_forward` (the remote branch is absent or an
 ancestor of HEAD, so a plain push), `push_lease_recorded` (a rewritten branch
