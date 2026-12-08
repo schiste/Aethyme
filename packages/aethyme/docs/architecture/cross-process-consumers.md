@@ -7207,3 +7207,36 @@ Changed 2026-12-06 (whole-inventory artifact-use reconcile). `.aethyme/run/artif
 - Spans: `artifact_use_reconcile`, `artifact_use_reconcile_list`, `artifact_use_reconcile_world`, `artifact_use_reconcile_prescan`, `artifact_use_reconcile_plan` (the lock-free plan of one key's removals), `artifact_use_reconcile_gather` (a key's lock-free process proofs), `artifact_use_reconcile_process_snapshot` (the single open-file snapshot), `artifact_use_layout_release` (the hook). Counters: `artifact_use_reconcile_examined` (keys), `_kept_live` (keys with a held lock), `_kept_producer_alive` (markers), `_kept_unproven` (markers or keys), `_kept_volume_absent`, `_kept_repair_unproven`, `_markers_removed`, `_layout_removed`, `_layout_repaired`, `_unplanned_removal_refused`, `_failed`, `_pass_failed`, `artifact_use_reconcile_skipped_not_due`, `artifact_use_layout_removed_at_retirement`, `artifact_use_layout_release_failed`. Attachment `artifact_use_reconcile` carries the pass summary (without the per-marker verdicts). Plan counts for `markers_removed`, `layout_removed` and `layout_repaired` are what an apply would do. The strict per-session `gc artifact-use reconcile` lane is unchanged.
 
 Changed 2026-12-06 (gate identity-capture failure no longer leaks its marker). When a gate's child was dispatched but `ProcessStartIdentity::capture` failed, the marker file stayed `pre_dispatch` and `finish_verified_quiescence` refused to remove it. The gate now kills the child's process group, reaps the child (`Child::wait`) and confirms the group absent, then clears the marker through `ArtifactUseProducer::finish_reaped_without_identity(&mut Child)`, which refuses unless the child is reaped and its group (the child's PID, as the gate creates it) is confirmed absent. Anything else keeps the marker as before. Counter: `artifact_use_marker_cleared_after_capture_failure` (one event per marker cleared this way). A producer that did capture an identity still settles through `finish_verified_quiescence`.
+
+## Countable failure reasons in command metrics (2026-12-08)
+
+Contract decision: `introduce`. `.aethyme/logs/command-metrics.jsonl` rows for a
+command that ended `refused`, `failed`, `environment_failure` or
+`outcome_unknown` carry a new additive string field, `outcome_reason`. A
+`succeeded` or `interrupted` row never has it (an interrupted row keeps its
+`interrupted` object). Readers that do not know the field ignore it.
+
+- **Derivation.** Never from message text, paths, ids or task text. A typed
+  `BrokerOpError` that reaches the CLI through `?` (one conversion point in
+  `UsageError::from`) records the snake-case name of its variant, one wrapped
+  enum level deep: `AdoptMainCheckoutRefused` is `adopt_main_checkout_refused`,
+  `Git(TimedOut {..})` is `git_timed_out`, `Preparation(HostResource(..))` is
+  `preparation_host_resource`. Only type identifiers are read, so the set is
+  bounded by the error enums and no field value can reach a row. The first
+  reason set during a command wins. This covers every command that fails with
+  a typed error: `start`, `push`, `submit`, `finish`, `sync`, `commit`,
+  `prepare`, `gh`, `git` and `exec`.
+- **Submission results** that are not errors set a fixed code:
+  `submission_conflict`, `gate_failed`, `gate_environment_failure`,
+  `gate_verification_deferred`.
+- **Fallback** when no typed error classified the exit (an untyped message, a
+  `SilentExit`): the exit class, `usage` (2), `refused_unclassified` (3),
+  `verification_failed` (4), `outcome_unknown_unclassified` (5),
+  `environment_unclassified` (6), `failed_unclassified` (anything else). A
+  rising `*_unclassified` count names the next error to type.
+- **Counting.** `jq -r 'select(.outcome!="succeeded") | [.command,.outcome,.outcome_reason]|@tsv'`
+  then `sort | uniq -c`.
+- Code: `exit_status::reason_for_broker_error`,
+  `exit_status::fallback_reason_for_exit`, `cli::telemetry::set_outcome_reason`.
+  Tests: `exit_status::tests::reasons_come_from_variant_names_never_field_values`
+  and `outcome_reason_cli::a_refusal_records_its_typed_reason_and_a_success_records_none`.

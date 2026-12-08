@@ -1295,6 +1295,7 @@ fn run_resolved_with_mode_inner(args: &[String], mode: CompatibilityMode) -> u8 
     maybe_fast_forward_main_checkout(args, &mode);
     // Only a refusal of this command may attach its structured action.
     crate::session_auto_close::clear_refusal_action();
+    telemetry::clear_outcome_reason();
     let (code, record_outcome, error) = match run_inner(args, &mode) {
         Ok(()) => (0, true, None),
         Err(UsageError::Help) => {
@@ -1561,12 +1562,14 @@ impl<E: std::fmt::Display + 'static> From<E> for UsageError {
     fn from(err: E) -> Self {
         // `?` funnels every error through here, so this is the one place a
         // typed broker error can keep its class as an exit code.
-        let code = (&err as &dyn std::any::Any)
-            .downcast_ref::<crate::BrokerOpError>()
-            .map_or(
-                crate::exit_status::FAILED,
-                crate::exit_status::for_broker_error,
-            );
+        let typed = (&err as &dyn std::any::Any).downcast_ref::<crate::BrokerOpError>();
+        if let Some(error) = typed {
+            telemetry::set_outcome_reason(crate::exit_status::reason_for_broker_error(error));
+        }
+        let code = typed.map_or(
+            crate::exit_status::FAILED,
+            crate::exit_status::for_broker_error,
+        );
         if code == crate::exit_status::FAILED {
             UsageError::Message(err.to_string())
         } else {
