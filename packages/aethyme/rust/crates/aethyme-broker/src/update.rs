@@ -901,15 +901,21 @@ fn parse_execute_options(args: &[String]) -> Result<(String, bool, SignatureMode
     Ok((confirmation, json, signature.unwrap_or(SignatureMode::Auto)))
 }
 
-/// `update apply`: plan and execute in one command, the supported upgrade
-/// path (`aethyme self-update`). The plan is printed first and executed with
-/// its own manifest digest, so everything `execute` checks still applies.
-/// The detached half of automatic updates: ask the release feed now (the
-/// manifest cache is bypassed; `auto_update` already rate-limited this call),
-/// and install through the same verified path as `update apply` when the
-/// installer-managed pair is behind. A pair that is current, or ahead, is a
-/// quiet success.
+/// The detached half of automatic updates: ask the official release feed now
+/// (the manifest cache is bypassed; `auto_update` already rate-limited this
+/// call), and install through the same path as `update apply` when the
+/// installer-managed pair is behind. Unlike a manual apply, nothing here fails
+/// open: a release-source override is refused and the manifest signature is
+/// required, so an unattended install never runs on checksums alone.
 fn run_auto_apply() -> Result<(), String> {
+    use crate::auto_update as auto;
+    let release_override = std::env::var(auto::RELEASE_SOURCE_OVERRIDE_VARIABLE).ok();
+    if let Err(refusal) =
+        auto::check_auto_apply(release_override.as_deref(), cosign_on_path().is_some())
+    {
+        crate::phase_telemetry::add(refusal.counter(), Duration::ZERO);
+        return Err(refusal.message().into());
+    }
     let (plan, _fetch) = {
         let _span = crate::phase_telemetry::span("self_update_check");
         resolve_update_plan(UpdateChannel::Stable, true, None)?
@@ -919,9 +925,18 @@ fn run_auto_apply() -> Result<(), String> {
     }
     persist_update_plan(&plan)?;
     let _span = crate::phase_telemetry::span("self_update_applied");
-    execute_confirmed_update_with(&plan.manifest_sha256, SignatureMode::Auto).map(|_| ())
+    execute_confirmed_update_with(&plan.manifest_sha256, auto::AUTO_SIGNATURE_MODE)
+        .map(|_| ())
+        .inspect_err(|error| {
+            if auto::is_unverified_refusal(error) {
+                crate::phase_telemetry::add(auto::Refusal::Unverified.counter(), Duration::ZERO);
+            }
+        })
 }
 
+/// `update apply`: plan and execute in one command, the supported upgrade
+/// path (`aethyme self-update`). The plan is printed first and executed with
+/// its own manifest digest, so everything `execute` checks still applies.
 fn run_apply(args: &[String]) -> Result<(), String> {
     if args
         .iter()

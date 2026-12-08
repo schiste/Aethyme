@@ -189,14 +189,20 @@ router and engine pair by itself when a newer stable release is published:
 - Rate limit: at most one check per host per 10 minutes
   (`AETHYME_AUTO_UPDATE_INTERVAL_SECONDS`, floor 60), claimed under an
   exclusive file lock. The check bypasses the six-hour manifest cache.
-- The apply is `aethyme update apply`: signature-verified when cosign is on
-  PATH, SHA-256 checked, smoke-tested, switched atomically with rollback. A
-  running process keeps the build it loaded.
+- The apply is `aethyme update apply` with a required signature: the
+  release manifest's Sigstore signature must verify (cosign on PATH), or
+  nothing is installed. The archive is SHA-256 checked, smoke-tested and
+  switched atomically with rollback. A running process keeps the build it
+  loaded.
+- Only the official release source is used: with `AETHYME_RELEASE_BASE_URL`
+  set, automatic updates do nothing (use `aethyme update apply` for that).
 - Opt out with `AETHYME_AUTO_UPDATE=off` (also `0`, `false`, `no`). Builds from
   a checkout, `cargo install`, Homebrew and unmanaged archives never
   self-update.
 - Telemetry: spans `self_update_decide`, `self_update_check`,
-  `self_update_applied` in `.aethyme/logs/command-metrics.jsonl`.
+  `self_update_applied`, and reason counters such as
+  `self_update_refused_unverified` and `self_update_refused_release_override`,
+  in `.aethyme/logs/command-metrics.jsonl`.
 
 
 ## Repository Upgrade Commands

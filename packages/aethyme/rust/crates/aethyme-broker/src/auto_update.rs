@@ -32,7 +32,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::update::InstallationMethod;
+use crate::update::{InstallationMethod, SignatureMode};
 
 /// Set to `off`, `0`, `false` or `no` to disable automatic updates.
 pub const OPT_OUT_ENVIRONMENT_VARIABLE: &str = "AETHYME_AUTO_UPDATE";
@@ -41,6 +41,12 @@ pub const OPT_OUT_ENVIRONMENT_VARIABLE: &str = "AETHYME_AUTO_UPDATE";
 pub const INTERVAL_ENVIRONMENT_VARIABLE: &str = "AETHYME_AUTO_UPDATE_INTERVAL_SECONDS";
 pub const DEFAULT_INTERVAL_SECONDS: i64 = 10 * 60;
 pub const MINIMUM_INTERVAL_SECONDS: i64 = 60;
+/// Any value here points the updater at a non-official release source, which
+/// an unattended update must never follow.
+pub const RELEASE_SOURCE_OVERRIDE_VARIABLE: &str = "AETHYME_RELEASE_BASE_URL";
+/// The automatic path requires a verified manifest signature. `Auto` would
+/// install on checksums alone when cosign is missing.
+pub const AUTO_SIGNATURE_MODE: SignatureMode = SignatureMode::Require;
 const CLAIM_FILENAME: &str = "auto-update.claim";
 const CLAIM_SUBDIRECTORY: &str = "update-manifests";
 
@@ -48,6 +54,8 @@ const CLAIM_SUBDIRECTORY: &str = "update-manifests";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Skip {
     OptedOut,
+    /// A release-source override is set; only the official source is trusted.
+    ReleaseSourceOverride,
     /// Not installer-managed: a development build, Homebrew, or an unmanaged
     /// archive. The installer's receipt is the only proof an atomic pair swap
     /// is possible.
@@ -62,6 +70,73 @@ pub enum Started {
     Spawned,
     Skipped(Skip),
     SpawnFailed,
+}
+
+impl Skip {
+    fn counter(self) -> &'static str {
+        match self {
+            Skip::OptedOut => "self_update_skipped_opt_out",
+            Skip::ReleaseSourceOverride => "self_update_skipped_release_override",
+            Skip::NotInstallerManaged => "self_update_skipped_not_managed",
+            Skip::RateLimited => "self_update_skipped_rate_limited",
+        }
+    }
+}
+
+/// Why the detached apply refused to install.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    ReleaseSourceOverride,
+    /// The manifest signature could not be verified (cosign missing, no
+    /// bundle, or an invalid signature).
+    Unverified,
+}
+
+impl Refusal {
+    pub fn counter(self) -> &'static str {
+        match self {
+            Refusal::ReleaseSourceOverride => "self_update_refused_release_override",
+            Refusal::Unverified => "self_update_refused_unverified",
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Refusal::ReleaseSourceOverride => {
+                "automatic update ignores a release-source override; run `aethyme update apply` to use it"
+            }
+            Refusal::Unverified => {
+                "automatic update requires a verified release signature (cosign on PATH); nothing was installed"
+            }
+        }
+    }
+}
+
+pub fn release_source_overridden(value: Option<&str>) -> bool {
+    value.is_some_and(|value| !value.trim().is_empty())
+}
+
+/// What the detached apply checks before it touches the network.
+pub fn check_auto_apply(
+    release_override: Option<&str>,
+    cosign_present: bool,
+) -> Result<(), Refusal> {
+    if release_source_overridden(release_override) {
+        return Err(Refusal::ReleaseSourceOverride);
+    }
+    if !cosign_present {
+        return Err(Refusal::Unverified);
+    }
+    Ok(())
+}
+
+/// Whether an apply error is the signature check refusing, as opposed to a
+/// download or install failure, so it is counted as a refusal.
+pub fn is_unverified_refusal(error: &str) -> bool {
+    error.contains("--require-signature needs cosign")
+        || error.contains("signature bundle")
+        || error.contains("signature verification failed")
+        || error.contains("run cosign")
 }
 
 pub fn opted_out(value: Option<&str>) -> bool {
@@ -117,11 +192,15 @@ pub fn claim_check(directory: &Path, now_unix_ms: i64, interval_seconds: i64) ->
 /// The policy, with the environment, the installation and the claim injected.
 pub fn decide(
     opt_out: Option<&str>,
+    release_override: Option<&str>,
     method: InstallationMethod,
     claim: impl FnOnce() -> bool,
 ) -> Result<(), Skip> {
     if opted_out(opt_out) {
         return Err(Skip::OptedOut);
+    }
+    if release_source_overridden(release_override) {
+        return Err(Skip::ReleaseSourceOverride);
     }
     if method != InstallationMethod::Installer {
         return Err(Skip::NotInstallerManaged);
@@ -151,6 +230,9 @@ pub fn maybe_start_background() -> Started {
     let interval = interval_seconds(std::env::var(INTERVAL_ENVIRONMENT_VARIABLE).ok().as_deref());
     let decision = decide(
         std::env::var(OPT_OUT_ENVIRONMENT_VARIABLE).ok().as_deref(),
+        std::env::var(RELEASE_SOURCE_OVERRIDE_VARIABLE)
+            .ok()
+            .as_deref(),
         method,
         || {
             crate::host_state::default_host_cache_dir().is_some_and(|root| {
@@ -159,6 +241,7 @@ pub fn maybe_start_background() -> Started {
         },
     );
     if let Err(skip) = decision {
+        crate::phase_telemetry::add(skip.counter(), std::time::Duration::ZERO);
         return Started::Skipped(skip);
     }
     use std::os::unix::process::CommandExt;
@@ -239,7 +322,7 @@ mod tests {
         assert!(!opted_out(Some("on")));
         assert!(!opted_out(Some("")));
         let mut claimed = false;
-        let result = decide(Some("off"), InstallationMethod::Installer, || {
+        let result = decide(Some("off"), None, InstallationMethod::Installer, || {
             claimed = true;
             true
         });
@@ -256,7 +339,7 @@ mod tests {
             InstallationMethod::Homebrew,
         ] {
             let mut claimed = false;
-            let result = decide(None, method, || {
+            let result = decide(None, None, method, || {
                 claimed = true;
                 true
             });
@@ -267,10 +350,51 @@ mod tests {
 
     #[test]
     fn managed_install_proceeds_only_with_a_claim() {
-        assert_eq!(decide(None, InstallationMethod::Installer, || true), Ok(()));
         assert_eq!(
-            decide(None, InstallationMethod::Installer, || false),
+            decide(None, None, InstallationMethod::Installer, || true),
+            Ok(())
+        );
+        assert_eq!(
+            decide(None, None, InstallationMethod::Installer, || false),
             Err(Skip::RateLimited)
         );
+    }
+
+    #[test]
+    fn the_automatic_path_requires_a_verified_signature() {
+        assert_eq!(AUTO_SIGNATURE_MODE, SignatureMode::Require);
+        assert_eq!(check_auto_apply(None, false), Err(Refusal::Unverified));
+        assert_eq!(check_auto_apply(None, true), Ok(()));
+        assert_eq!(
+            Refusal::Unverified.counter(),
+            "self_update_refused_unverified"
+        );
+        for error in [
+            "--require-signature needs cosign on PATH",
+            "download the release manifest signature bundle: 404",
+            "release manifest signature verification failed (pass --no-verify-signature to skip): x",
+        ] {
+            assert!(is_unverified_refusal(error), "{error}");
+        }
+        assert!(!is_unverified_refusal(
+            "download the release archive: timeout"
+        ));
+    }
+
+    #[test]
+    fn a_release_source_override_is_refused_and_skipped() {
+        let source = Some("http://127.0.0.1:9/fake");
+        assert_eq!(
+            check_auto_apply(source, true),
+            Err(Refusal::ReleaseSourceOverride)
+        );
+        assert_eq!(check_auto_apply(Some("  "), true), Ok(()));
+        let mut claimed = false;
+        let result = decide(None, source, InstallationMethod::Installer, || {
+            claimed = true;
+            true
+        });
+        assert_eq!(result, Err(Skip::ReleaseSourceOverride));
+        assert!(!claimed, "an override must not even take a claim");
     }
 }
