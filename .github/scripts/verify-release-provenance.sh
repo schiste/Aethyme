@@ -13,7 +13,8 @@
 #     release files: relative to its base (the merge base with main, or the
 #     merge base of the merge commit's first parent and the tagged commit) only the allowed paths differ, and in
 #     Cargo.toml and Cargo.lock only workspace-crate `version = ` lines; or
-#   * it is on main and no pull request claims it.
+#   * it is on the first-parent history of main and no pull request at all is
+#     associated with it.
 # Fixes land on main first; the release branch is then re-prepared on main.
 set -euo pipefail
 : "${GITHUB_REPOSITORY:?}" "${SHA:?}" "${TAG:?}"
@@ -45,13 +46,18 @@ match="$(jq -r --arg sha "$SHA" --arg repo "$GITHUB_REPOSITORY" '
   | "\(if .merged_at != null then "merged" else "open" end) \(.merge_commit_sha // "-")"' <<<"$pulls")"
 
 if [ -z "$match" ]; then
-  if git merge-base --is-ancestor "$SHA" origin/main; then
-    claimed="$(jq -r --arg sha "$SHA" '[.[] | select(.head.sha == $sha)] | length' <<<"$pulls")"
-    [ "$claimed" = 0 ] || fail "$SHA is on main but heads a pull request that is not an open or merged release pull request from this repository"
+  # On main means on its first-parent history: a commit that main only
+  # contains through a merged branch (an unreviewed intermediate commit of a
+  # release pull request, say) is not reviewed source. And a commit that any
+  # pull request is associated with is refused here: it either is the release
+  # branch head (handled above, with its content checks) or it is not.
+  if git rev-list --first-parent origin/main | grep -qxF -- "$SHA"; then
+    associated="$(jq 'length' <<<"$pulls")"
+    [ "$associated" = 0 ] || fail "$SHA is on main but $associated pull request(s) are associated with it and none is an open or merged release pull request from this repository headed by it"
     echo "release provenance: $SHA is on main"
     exit 0
   fi
-  fail "$SHA is not on main and is not the head of an open or merged agent/prepare-release-v* pull request into main from this repository"
+  fail "$SHA is not on the first-parent history of main and is not the head of an open or merged agent/prepare-release-v* pull request into main from this repository"
 fi
 
 state="${match%% *}"

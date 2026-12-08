@@ -1376,8 +1376,25 @@ fn release_workflow_renders_its_body_from_changelog_and_upgrading() {
     let create = workflow_step_block(&workflow, "Create the draft release with the macOS assets");
     assert!(create.contains("--draft"));
     assert!(create.contains("--verify-tag"));
+    // Not the latest release until phase two attaches the manifest and the
+    // installer that `releases/latest/download/...` serves.
+    assert!(create.contains("--latest=false"));
+    assert!(
+        workflow_step_block(&workflow, "Publish the macOS release").contains("make_latest=false")
+    );
+    let full = &workflow[workflow.find("  release:\n").unwrap()..];
+    let full = full.split("\n  # ").next().unwrap();
+    assert!(full.contains("make_latest: ${{ !contains(env.RELEASE_TAG, '-') }}"));
+    for (job, group) in [
+        ("  release-macos:\n", "release-macos-${{ github.ref }}"),
+        ("  release:\n", "release-${{ github.ref }}"),
+    ] {
+        let body = &workflow[workflow.find(job).unwrap()..];
+        let body = body.split("\n  # ").next().unwrap();
+        assert!(body.contains(&format!("group: {group}\n      cancel-in-progress: false")));
+    }
     let check = macos_job
-        .find("- name: Check the full macOS asset set is on the draft")
+        .find("- name: Check the full macOS asset set is on the release")
         .unwrap();
     let publish = macos_job.find("- name: Publish the macOS release").unwrap();
     assert!(macos_job.find("--draft").unwrap() < check && check < publish);
@@ -1516,6 +1533,111 @@ fn release_provenance_gate_runs_twice_and_only_for_tag_pushes() {
     );
     assert!(dry.contains("test \"$REF_TYPE\" = branch"));
     assert!(dry.contains("test \"$IS_FORK\" != true"));
+}
+
+/// Rebuilding the same inputs gives the same archive bytes, so a rerun's
+/// archive can be compared with a published one. Runs the real packager (the
+/// system tar: bsdtar on macOS, GNU tar on Linux).
+#[cfg(unix)]
+#[test]
+fn release_archives_are_reproducible() {
+    let root = aethyme_testkit::paths::repo_root();
+    let script = root.join(".github/scripts/package-release-archive.sh");
+    let work = tempfile::tempdir().unwrap();
+    let bin = work.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("aethyme"), "router\n").unwrap();
+    std::fs::write(bin.join("aethyme-engine-cli"), "engine\n").unwrap();
+    let pack = |out: &str, epoch: &str| {
+        let out = work.path().join(out);
+        let result = Command::new("bash")
+            .arg(&script)
+            .arg(&bin)
+            .arg(&out)
+            .arg(epoch)
+            .args(["aethyme", "aethyme-engine-cli"])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "packager failed: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        std::fs::read(out).unwrap()
+    };
+    let first = pack("one.tar.gz", "1700000000");
+    // New file times and a later wall clock must not change a byte.
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    std::fs::write(bin.join("aethyme"), "router\n").unwrap();
+    let second = pack("two.tar.gz", "1700000000");
+    assert_eq!(first, second, "the archive is not reproducible");
+    assert_ne!(first, pack("three.tar.gz", "1700000001"));
+
+    let listing = Command::new("tar")
+        .args(["-tvzf"])
+        .arg(work.path().join("one.tar.gz"))
+        .output()
+        .unwrap();
+    let listing = String::from_utf8_lossy(&listing.stdout);
+    assert_eq!(listing.lines().count(), 2, "{listing}");
+    assert!(listing.contains("aethyme-engine-cli") && !listing.contains("._"));
+    // The workflow action packages through this script.
+    let action =
+        std::fs::read_to_string(root.join(".github/actions/build-release-target/action.yml"))
+            .unwrap();
+    assert!(action.contains("package-release-archive.sh"));
+    assert!(!action.contains("tar -C"));
+}
+
+/// Two releases (drafts included) for one tag are an error, never "already
+/// published"; the tag reaches jq as data.
+#[cfg(unix)]
+#[test]
+fn find_release_requires_at_most_one_release_per_tag() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = aethyme_testkit::paths::repo_root();
+    let script = root.join(".github/scripts/find-release.sh");
+    let bin = tempfile::tempdir().unwrap();
+    let gh = bin.path().join("gh");
+    std::fs::write(&gh, "#!/bin/sh\ncat \"$FAKE_RELEASES\"\n").unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let find = |pages: &str, tag: &str| {
+        let file = bin.path().join("releases.json");
+        std::fs::write(&file, pages).unwrap();
+        let out = Command::new("bash")
+            .arg(&script)
+            .arg(tag)
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    bin.path().display(),
+                    std::env::var("PATH").unwrap()
+                ),
+            )
+            .env("FAKE_RELEASES", &file)
+            .env("GITHUB_REPOSITORY", "owner/repo")
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let pages = r#"[{"id":1,"tag_name":"v1.0.0","draft":false}][{"id":2,"tag_name":"v1.0.1","draft":true}]"#;
+    let (ok, out, _) = find(pages, "v1.0.1");
+    assert!(ok && out.contains("\"id\": 2"), "{out}");
+    let (ok, out, _) = find(pages, "v9.9.9");
+    assert!(ok && out.trim().is_empty(), "{out}");
+    let (ok, _, err) = find(
+        r#"[{"id":1,"tag_name":"v1.0.1","draft":true}][{"id":2,"tag_name":"v1.0.1","draft":true}]"#,
+        "v1.0.1",
+    );
+    assert!(!ok && err.contains("2 releases"), "{err}");
+    // A tag with jq syntax in it is data, not program text.
+    let (ok, out, _) = find(pages, "v1\" or true or \"");
+    assert!(ok && out.trim().is_empty(), "{out}");
 }
 
 #[cfg(unix)]
@@ -1803,6 +1925,54 @@ mod provenance {
         let ok = pr(&sha, "owner/repo", BRANCH, "open", false);
         let (accepted, err) = run(p, &sha, "v0.9.1", &ok);
         assert!(!accepted && err.contains("src/guard.rs"), "{err}");
+    }
+
+    /// An intermediate commit of a merged release branch ("bump + evil", then
+    /// "revert per review") is in main's history, but not on its first-parent
+    /// line: it is not reviewed source.
+    #[test]
+    fn an_unreviewed_intermediate_commit_of_a_merged_release_is_refused() {
+        let dir = fixture();
+        let p = dir.path();
+        bump(p);
+        write(p, "src/evil.rs", "fn evil() {}\n");
+        let intermediate = commit(p, "bump and unreviewed code");
+        std::fs::remove_file(p.join("src/evil.rs")).unwrap();
+        let head = commit(p, "revert per review");
+        git(p, &["checkout", "-q", "main"]);
+        git(p, &["merge", "-q", "--no-ff", "-m", "Merge release", &head]);
+        let merge = git(p, &["rev-parse", "HEAD"]);
+        git(p, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        let merged = pr(&head, "owner/repo", BRANCH, "closed", true).replace(
+            "\"merge_commit_sha\":null",
+            &format!("\"merge_commit_sha\":\"{merge}\""),
+        );
+        let (accepted, err) = run(p, &head, "v0.9.1", &merged);
+        assert!(accepted, "the reviewed head was refused: {err}");
+        let (accepted, err) = run(p, &intermediate, "v0.9.1", &merged);
+        assert!(
+            !accepted && err.contains("first-parent"),
+            "an unreviewed intermediate commit was accepted: {err}"
+        );
+    }
+
+    /// A commit on main's first-parent line that any pull request is
+    /// associated with is not the plain "on main" case.
+    #[test]
+    fn a_main_commit_with_an_associated_pull_request_is_refused() {
+        let dir = fixture();
+        let p = dir.path();
+        git(p, &["checkout", "-q", "main"]);
+        write(
+            p,
+            "packages/aethyme/rust/Cargo.toml",
+            &TOML.replace("0.9.0", "0.9.1"),
+        );
+        let sha = commit(p, "bump on main");
+        git(p, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        let other = pr(&"0".repeat(40), "owner/repo", "feature/x", "closed", true);
+        let (accepted, err) = run(p, &sha, "v0.9.1", &other);
+        assert!(!accepted && err.contains("associated"), "{err}");
     }
 
     #[test]

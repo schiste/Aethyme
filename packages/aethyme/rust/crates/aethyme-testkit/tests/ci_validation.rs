@@ -1040,14 +1040,40 @@ fn release_builds_overlap_the_gates_and_publication_requires_them() {
     let fast = block(&release, "  fast-gates:").join("\n");
     assert!(fast.contains("fail-fast: true"));
     assert!(!fast.contains("actions: write") && !fast.contains("gh run cancel"));
-    let cancel = block(&release, "  cancel-on-failure:").join("\n");
-    // ANY failure cancels the run: gates, suite, provenance and every build.
-    assert!(cancel.contains(
-        "needs: [fast-gates, cosign-installer-smoke, suite, verify-release-source, build-macos, build, build-windows]"
-    ));
-    assert!(cancel.contains("if: ${{ failure() }}"));
-    assert!(cancel.contains("actions: write"));
-    assert!(cancel.contains("gh run cancel \"$GITHUB_RUN_ID\""));
+    // Fail fast: one canceller per watched job, each needing only that job, so
+    // the first failure cancels the run at once instead of after the slowest
+    // job. A single canceller needing everything would wait for all of them.
+    for watched in [
+        "fast-gates",
+        "cosign-installer-smoke",
+        "suite",
+        "verify-release-source",
+        "build-macos",
+        "build",
+        "build-windows",
+    ] {
+        let cancel = block(&release, &format!("  cancel-after-{watched}:")).join("\n");
+        assert!(
+            cancel.contains(&format!("needs: [{watched}]\n"))
+                || cancel.contains(&format!("needs: [{watched}]")),
+            "cancel-after-{watched} must need only {watched}"
+        );
+        assert!(cancel.contains("if: ${{ failure() }}"));
+        assert!(cancel.contains("actions: write"));
+        assert!(cancel.contains("gh run cancel \"$GITHUB_RUN_ID\""));
+        assert_eq!(
+            cancel.matches("needs:").count(),
+            1,
+            "cancel-after-{watched} must have a single needs line"
+        );
+        assert!(
+            !cancel
+                .lines()
+                .any(|line| line.contains("needs:") && line.contains(',')),
+            "cancel-after-{watched} must not wait for several jobs"
+        );
+    }
+    assert!(!release.contains("cancel-on-failure:"));
     assert!(fast.contains("cargo fmt --all -- --check"));
     assert!(fast.contains("cargo clippy --locked --workspace --all-targets -- -D warnings"));
     let suite = block(&release, "  suite:").join("\n");
@@ -1098,7 +1124,7 @@ fn release_builds_overlap_the_gates_and_publication_requires_them() {
         if !line.trim_start().starts_with('#') && line.contains("actions: write") {
             assert!(
                 job == "suite:"
-                    || job == "cancel-on-failure:"
+                    || job.starts_with("cancel-after-")
                     || job == "warm-caches-for-next-release:",
                 "{job} must not hold actions: write"
             );
@@ -1136,8 +1162,8 @@ fn macos_tests_run_the_workspace_suite_per_release() {
         call,
         [
             "    name: macOS tests",
-            "    needs: [verify-release-source, suite, build-macos]",
-            "    if: ${{ !cancelled() && needs.verify-release-source.result == 'success' && needs.suite.result == 'success' && github.ref_type == 'tag' }}",
+            "    needs: [verify-release-source, fast-gates, suite, build-macos]",
+            "    if: ${{ !cancelled() && needs.verify-release-source.result == 'success' && needs.fast-gates.result == 'success' && needs.suite.result == 'success' && github.ref_type == 'tag' }}",
             "    permissions:",
             "      contents: read",
             "    uses: ./.github/workflows/macos-tests.yml",

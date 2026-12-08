@@ -146,8 +146,13 @@ runs:
       shell: bash
       working-directory: packages/aethyme/rust
       run: |
-        tar -C "target/${{ inputs.target }}/release" -czf "aethyme-${REF_NAME}-${{ inputs.target }}.tar.gz" \
-          aethyme aethyme-engine-cli
+        # Reproducible bytes (fixed mtime from the tagged commit, numeric
+        # owner 0:0, `gzip -n`), so a rebuilt archive equals a published one.
+        epoch="$(git log -1 --format=%ct "$GITHUB_SHA")"
+        bash "$GITHUB_WORKSPACE/.github/scripts/package-release-archive.sh" \
+          "target/${{ inputs.target }}/release" \
+          "aethyme-${REF_NAME}-${{ inputs.target }}.tar.gz" \
+          "$epoch" aethyme aethyme-engine-cli
 
     - name: Smoke installed archive
       env:

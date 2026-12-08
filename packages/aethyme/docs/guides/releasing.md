@@ -92,16 +92,20 @@ the requested version change.
    | `Tagged commit is reviewed source` | Provenance, below. |
    | `Build (aarch64-apple-darwin)`, `(x86_64-apple-darwin)` | The darwin archives (`build-macos`), smoke-tested and uploaded as run artifacts. |
    | `Build (<linux target>)`, `Build (x86_64-pc-windows-msvc)` | The Linux and Windows archives (`build`, `build-windows`). |
-   | `Cancel the release run` | Any failed job above, including a build, cancels the whole run. |
-   | `Publish the macOS release` | **Phase one.** Needs the gates, the suite, provenance and the two darwin builds only. Re-verifies provenance, signs each darwin archive (per-asset cosign bundle), and creates the GitHub release with the darwin archives, their `.sigstore.json` bundles, `SHA256SUMS.macos` and the release notes. Target: a signed macOS binary in under 10 minutes. |
-   | `Attach the remaining targets and the manifest` | **Phase two.** Needs every job above. Checks the published darwin bytes against the run artifacts, builds and signs the all-targets manifest (five tarballs, unchanged: self-update reads it), and attaches everything not already on the release. |
+   | `Cancel the release run (<job> failed)` | One small canceller per gate, suite, provenance check and build, each needing only its job, so the first failure cancels the whole run at once. |
+   | `Publish the macOS release` | **Phase one.** Needs the gates, the suite, provenance and the two darwin builds only. Re-verifies provenance, signs each darwin archive (per-asset cosign bundle), and creates the GitHub release as a draft and not as the latest release (`install.sh` and self-update read `releases/latest`, which needs the manifest and installer that only phase two attaches), uploads the darwin archives, their `.sigstore.json` bundles and `SHA256SUMS.macos`, checks the exact asset set, and only then publishes, as its last step. A run cancelled earlier leaves a draft that a rerun finishes. Target: a signed macOS binary in under 10 minutes. |
+   | `Attach the remaining targets and the manifest` | **Phase two.** Needs every job above. Checks the published darwin bytes against the run artifacts, builds and signs the all-targets manifest (five tarballs, unchanged: self-update reads it), attaches everything not already on the release, and makes the release the latest one. |
    | `Homebrew tap` | After every target is attached. |
    | `macOS tests` | After the gates, the suite and the darwin builds; not a gate. |
 
    Everything runs on free GitHub-hosted runners; never switch a job to a
-   paid or larger runner. A failure after phase one leaves a release with only
-   the macOS assets until the failed job is re-run by id; the manifest, and
-   with it self-update and the tap, appears only with phase two.
+   paid or larger runner. A failure after phase one leaves a published but not
+   latest release with only the macOS assets until the failed job is re-run by
+   id (rerun the failed jobs, not the whole run: archives are reproducible, but
+   the binaries are rebuilt); the manifest, the latest marker, self-update and
+   the tap come only with phase two. Provenance accepts a commit on `main`
+   only on its first-parent history and only with no pull request associated
+   with it.
 
    Provenance (`.github/scripts/verify-release-provenance.sh`, run before
    anything is signed and again in each publishing job right before signing): the

@@ -11,7 +11,8 @@ name: Release binaries
 #                           ref and awaited
 #   verify-release-source   the tagged commit is on main or heads a pull
 #                           request into main
-#   cancel-on-failure       ANY failure above, or in a build, cancels the run
+#   cancel-after-<job>      one canceller per job above and per build: the first
+#                           failure cancels the run at once
 #   build-macos             the two darwin archives (free macOS runners)
 #   build / build-windows   the Linux and Windows archives
 #   release-macos           needs the gates, the suite and build-macos only:
@@ -158,12 +159,13 @@ jobs:
           .venv/bin/python -m pip install --quiet --disable-pip-version-check pytest==9.1.1
           PYTHONPATH=src .venv/bin/python -m pytest -q tests
 
-  # Cancels the whole run, including the suite it dispatched, when ANY job
-  # fails: a gate, the suite, the provenance check or a build. Its own job so
-  # the gates themselves hold no write scope.
-  cancel-on-failure:
-    name: Cancel the release run
-    needs: [fast-gates, cosign-installer-smoke, suite, verify-release-source, build-macos, build, build-windows]
+  # Fail fast: one small canceller per watched job, each starting the moment
+  # its job fails (a single canceller needing every job would wait for the
+  # slowest). Each cancels the whole run, including the suite it dispatched.
+  # Their own jobs, so the watched jobs hold no write scope.
+  cancel-after-fast-gates:
+    name: Cancel the release run (a fast gate failed)
+    needs: [fast-gates]
     if: ${{ failure() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -175,7 +177,109 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          echo "::error::a release job failed; cancelling the release run"
+          echo "::error::a fast gate failed; cancelling the release run"
+          gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
+
+  cancel-after-cosign-installer-smoke:
+    name: Cancel the release run (the signing installer smoke failed)
+    needs: [cosign-installer-smoke]
+    if: ${{ failure() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Cancel
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "::error::the signing installer smoke failed; cancelling the release run"
+          gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
+
+  cancel-after-suite:
+    name: Cancel the release run (the suite failed)
+    needs: [suite]
+    if: ${{ failure() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Cancel
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "::error::the suite failed; cancelling the release run"
+          gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
+
+  cancel-after-verify-release-source:
+    name: Cancel the release run (the provenance check failed)
+    needs: [verify-release-source]
+    if: ${{ failure() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Cancel
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "::error::the provenance check failed; cancelling the release run"
+          gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
+
+  cancel-after-build-macos:
+    name: Cancel the release run (a macOS build failed)
+    needs: [build-macos]
+    if: ${{ failure() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Cancel
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "::error::a macOS build failed; cancelling the release run"
+          gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
+
+  cancel-after-build:
+    name: Cancel the release run (a Linux build failed)
+    needs: [build]
+    if: ${{ failure() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Cancel
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "::error::a Linux build failed; cancelling the release run"
+          gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
+
+  cancel-after-build-windows:
+    name: Cancel the release run (the Windows build failed)
+    needs: [build-windows]
+    if: ${{ failure() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Cancel
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "::error::the Windows build failed; cancelling the release run"
           gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
 
   # The release signing installer, checked in seconds instead of in Aethyme
@@ -451,8 +555,8 @@ jobs:
   # (v0.8.185). Publication does not wait for it; it is no release gate.
   macos-tests:
     name: macOS tests
-    needs: [verify-release-source, suite, build-macos]
-    if: ${{ !cancelled() && needs.verify-release-source.result == 'success' && needs.suite.result == 'success' && github.ref_type == 'tag' }}
+    needs: [verify-release-source, fast-gates, suite, build-macos]
+    if: ${{ !cancelled() && needs.verify-release-source.result == 'success' && needs.fast-gates.result == 'success' && needs.suite.result == 'success' && github.ref_type == 'tag' }}
     permissions:
       contents: read
     uses: ./.github/workflows/macos-tests.yml
@@ -467,6 +571,10 @@ jobs:
     name: Publish the macOS release
     needs: [verify-release-source, fast-gates, cosign-installer-smoke, suite, build-macos]
     if: ${{ success() && github.event_name == 'push' && github.ref_type == 'tag' }}
+    # Two runs for one tag never edit its draft at once.
+    concurrency:
+      group: release-macos-${{ github.ref }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -542,55 +650,81 @@ jobs:
           (cd dist-macos && sha256sum -- *.tar.gz > SHA256SUMS.macos && sha256sum --check SHA256SUMS.macos)
           mv dist-macos/* publish-macos/
 
-      # Atomic phase one: the release is created as a DRAFT (or the tag's
-      # existing draft is reused on a rerun), every asset is uploaded, the full
-      # set is checked, and only then is it published, as the last step. A run
-      # cancelled before that leaves a draft, never a partial public release.
+      # Atomic phase one: the release is created as a DRAFT and not as the
+      # latest release (install.sh and self-update read `releases/latest`,
+      # which needs the manifest that only phase two attaches). Every asset is
+      # uploaded, the full set is checked, and only then is it published, as
+      # the last step. A run cancelled before that leaves a draft, never a
+      # partial public release; a rerun finishes the draft.
       - name: Create the draft release with the macOS assets
         env:
           GH_TOKEN: ${{ github.token }}
           REF_NAME: ${{ env.RELEASE_TAG }}
         run: |
           set -euo pipefail
-          existing="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.tag_name == \"$REF_NAME\") | \"\\(.id) \\(.draft)\"")"
-          if [ -z "$existing" ]; then
+          source .github/scripts/release-lib.sh
+          release="$(bash .github/scripts/find-release.sh "$REF_NAME")"
+          if [ -z "$release" ]; then
             case "$REF_NAME" in *-*) prerelease=--prerelease ;; *) prerelease= ;; esac
             # shellcheck disable=SC2086
-            gh release create "$REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            gh release create "$REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --latest=false --verify-tag \
               --title "$REF_NAME" --notes-file "$RUNNER_TEMP/release-notes/release-notes.md" \
               --generate-notes $prerelease
-          elif [ "${existing#* }" != true ]; then
-            echo "release $REF_NAME is already published; nothing to create"
+            release="$(bash .github/scripts/find-release.sh "$REF_NAME")"
+          fi
+          test -n "$release"
+          id="$(jq -r .id <<<"$release")"
+          if [ "$(jq -r .draft <<<"$release")" != true ]; then
+            # Already published (a rerun after success): the macOS assets must
+            # be the ones this run built, or the manifest would not match them.
+            for file in publish-macos/*; do
+              asset_matches "$release" "$file" || {
+                echo "::error::release $REF_NAME is already published with a different $(basename "$file"); rerun the failed jobs only, not the whole run"
+                exit 1
+              }
+            done
+            echo "release $REF_NAME is already published with these macOS assets"
             exit 0
           fi
-          # Upload through the API by release id: a draft cannot be addressed by
-          # tag. An asset left by a cancelled attempt is replaced.
-          release="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.tag_name == \"$REF_NAME\")")"
-          id="$(jq -r .id <<<"$release")"
-          test -n "$id"
-          for file in publish-macos/*; do
-            name="$(basename "$file")"
-            old="$(jq -r --arg n "$name" '.assets[] | select(.name == $n) | .id' <<<"$release")"
-            if [ -n "$old" ]; then
-              gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$old" >/dev/null
+          # A reused draft: fresh body, no stale or extra assets, and only the
+          # assets that differ are uploaded again.
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -F body=@"$RUNNER_TEMP/release-notes/release-notes.md" >/dev/null
+          while IFS=$'\t' read -r asset_id name; do
+            [ -n "$asset_id" ] || continue
+            if ! asset_matches "$release" "publish-macos/$name"; then
+              gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" >/dev/null
             fi
+          done < <(jq -r '.assets[] | "\(.id)\t\(.name)"' <<<"$release")
+          release="$(bash .github/scripts/find-release.sh "$REF_NAME")"
+          for file in publish-macos/*; do
+            asset_matches "$release" "$file" && continue
+            name="$(basename "$file")"
+            # Upload by release id: a draft cannot be addressed by tag.
             gh api --method POST "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$id/assets?name=$name" \
               -H "Content-Type: application/octet-stream" --input "$file" >/dev/null
           done
 
-      - name: Check the full macOS asset set is on the draft
+      - name: Check the full macOS asset set is on the release
         env:
           GH_TOKEN: ${{ github.token }}
           REF_NAME: ${{ env.RELEASE_TAG }}
         run: |
           set -euo pipefail
-          assets="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.tag_name == \"$REF_NAME\") | .assets[].name")"
+          source .github/scripts/release-lib.sh
+          release="$(bash .github/scripts/find-release.sh "$REF_NAME")"
+          test -n "$release"
+          expected="$(for file in publish-macos/*; do basename "$file"; done | sort)"
+          actual="$(jq -r '.assets[].name' <<<"$release" | sort)"
+          [ "$expected" = "$actual" ] || { echo "::error::the release assets are not exactly the macOS set"; printf 'expected:\n%s\nactual:\n%s\n' "$expected" "$actual"; exit 1; }
           for target in aarch64-apple-darwin x86_64-apple-darwin; do
             for name in "aethyme-${REF_NAME}-${target}.tar.gz" "aethyme-${REF_NAME}-${target}.tar.gz.sigstore.json"; do
-              grep -qxF -- "$name" <<<"$assets" || { echo "::error::release asset $name is missing"; exit 1; }
+              grep -qxF -- "$name" <<<"$actual" || { echo "::error::release asset $name is missing"; exit 1; }
             done
           done
-          grep -qxF SHA256SUMS.macos <<<"$assets" || { echo "::error::release asset SHA256SUMS.macos is missing"; exit 1; }
+          grep -qxF SHA256SUMS.macos <<<"$actual" || { echo "::error::release asset SHA256SUMS.macos is missing"; exit 1; }
+          for file in publish-macos/*; do
+            asset_matches "$release" "$file" || { echo "::error::$(basename "$file") on the release differs from the one built"; exit 1; }
+          done
 
       - name: Publish the macOS release
         env:
@@ -598,9 +732,15 @@ jobs:
           REF_NAME: ${{ env.RELEASE_TAG }}
         run: |
           set -euo pipefail
-          id="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.tag_name == \"$REF_NAME\") | .id")"
-          test -n "$id"
-          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -F draft=false >/dev/null
+          release="$(bash .github/scripts/find-release.sh "$REF_NAME")"
+          test -n "$release"
+          if [ "$(jq -r .draft <<<"$release")" != true ]; then
+            echo "release $REF_NAME is already published"
+            exit 0
+          fi
+          # Not the latest release yet: phase two makes it latest once the
+          # manifest and the installer are attached.
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$(jq -r .id <<<"$release")" -F draft=false -f make_latest=false >/dev/null
 
   # Phase two: the other targets and the signed all-targets manifest, once
   # every build is done and the macOS release exists. The manifest still lists
@@ -609,6 +749,9 @@ jobs:
     name: Attach the remaining targets and the manifest
     needs: [verify-release-source, fast-gates, cosign-installer-smoke, suite, build-macos, build, build-windows, release-macos]
     if: ${{ success() && github.event_name == 'push' && github.ref_type == 'tag' }}
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -793,15 +936,20 @@ jobs:
           set -euo pipefail
           mkdir -p published-macos publish
           # Asset ids from the API: `gh release download` cannot see a draft.
+          release="$(bash .github/scripts/find-release.sh "$REF_NAME")"
+          test -n "$release"
           fetch() {
-            id="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.tag_name == \"$REF_NAME\") | .assets[] | select(.name == \"$1\") | .id")"
+            id="$(jq -r --arg n "$1" '[.assets[] | select(.name == $n) | .id] | first // empty' <<<"$release")"
             test -n "$id"
             gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "published-macos/$1"
           }
           for target in aarch64-apple-darwin x86_64-apple-darwin; do
             archive="aethyme-${REF_NAME}-${target}.tar.gz"
             fetch "$archive"
-            cmp "published-macos/$archive" "dist/$archive"
+            cmp "published-macos/$archive" "dist/$archive" || {
+              echo "::error::$archive on the release differs from the one built in this run; rerun the failed jobs only, not the whole run"
+              exit 1
+            }
             fetch "$archive.sigstore.json"
           done
           for file in dist/*; do
@@ -819,6 +967,9 @@ jobs:
           files: publish/*
           body_path: ${{ runner.temp }}/release-notes/release-notes.md
           generate_release_notes: true
+          # Now that the manifest and installer are attached, this is the
+          # latest release (not for a preview).
+          make_latest: ${{ !contains(env.RELEASE_TAG, '-') }}
           prerelease: ${{ contains(env.RELEASE_TAG, '-') }}
 
   # Issue #253: keep the Homebrew tap in lock-step with each stable release.
