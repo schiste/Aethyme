@@ -319,7 +319,7 @@ cost = 1
 timeout_seconds = 600
 # Outwaits the longest holder of rust-workspace-v3; see `fast-guards`.
 resource_wait_seconds = 7500
-triggers = [".github/workflows/**"]
+triggers = [".github/workflows/**", ".github/actions/**"]
 
 [gate.managed_cache]
 key = "rust-workspace-v3"

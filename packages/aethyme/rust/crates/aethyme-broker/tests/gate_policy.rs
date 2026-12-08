@@ -177,8 +177,9 @@ fn routine_rust_changes_select_fast_guards_and_main_runs_workspace_tests() {
         );
     }
     let workflow = fs::read_to_string(root.join(".github/workflows/aethyme-gates.yml")).unwrap();
-    // Heavy suites run when a release is tagged (or on dispatch), not on merges.
-    assert!(workflow.contains("tags: [\"v*\"]"));
+    // Heavy suites run by dispatch (a release's suite is the OSS CI run that
+    // release.yml dispatches), not on merges or tags.
+    assert!(!workflow.contains("tags: [\"v*\"]"));
     assert!(!workflow.contains("branches: [\"main\", \"master\"]"));
     assert!(workflow.contains("cargo-test-shard:"));
     assert!(workflow.contains("cargo-test-examples-doctests:"));
@@ -199,6 +200,25 @@ const FAST_GUARD_SUITES: &[&str] = &[
     "grammar_provenance",
     "gate_policy",
 ];
+
+/// A release fails on a guard suite within minutes only if the release run's
+/// fast gate runs every suite the local `fast-guards` gate does.
+#[test]
+fn release_fast_gate_runs_every_fast_guard_suite() {
+    let workflow = fs::read_to_string(repo_root().join(".github/workflows/release.yml"))
+        .expect("release.yml is readable");
+    let step = workflow
+        .split("- name: Run the guard suites")
+        .nth(1)
+        .and_then(|tail| tail.split("\n      - name:").next())
+        .expect("release.yml has a guard-suite step in its fast gate");
+    for suite in FAST_GUARD_SUITES {
+        assert!(
+            step.contains(&format!("--test {suite}")),
+            "release fast gate does not run {suite}"
+        );
+    }
+}
 
 /// `fast-guards` must run, and run first, on every diff that runs
 /// `cargo-test`. Gates run cheap-first and stop at the first failure, so a

@@ -2,7 +2,7 @@
 """Refresh the module times the pre-push selection budgets with.
 
 Usage:
-    gh run download <full Aethyme Gates run> --pattern 'rust-tests-junit-shard-*' --dir DIR
+    gh run download <dispatched full Aethyme Gates run> --pattern 'rust-tests-junit-shard-*' --dir DIR
     python3 .github/scripts/refresh-prepush-tests.py --junit-dir DIR --run <run id>
 
 Rewrites `modules`, `slow_tests` (over 5 s), `source.junit_run`,

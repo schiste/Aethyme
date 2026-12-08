@@ -195,14 +195,22 @@ autofix, the deployed SessionStart hook, indexing, and the explore chain.
 ## Where CI Runs
 
 Heavy tests run only when a release is cut, not on a merge to `main` and not on
-pull requests. Pushing a `v*` tag starts Aethyme Gates, which runs the full
-workspace suite, examples and doctests on the tagged commit and records the
-`full-suite` artifact that `release.yml` requires. Nothing merging to `main`
-starts it. OSS CI (lint, the product path, the broker performance controls and
-the whole suite), Windows smoke and the release-targets build run on request
-only. The Homebrew rehearsal is the one thing a push to `main` still starts: a
-single read-only Ubuntu job, only when the publication path changes; it never
-writes to the tap.
+pull requests. Pushing a `v*` tag starts `release.yml`, which runs, in
+parallel, the fast gates (rustfmt, clippy, the `FAST_GUARD_SUITES` guards and
+`ci_validation`; a failure cancels the run), the workspace suite (it dispatches
+OSS CI on the tag and waits for it) and every platform build; the attach job
+needs all of them. Nothing merging to `main` starts it. Aethyme Gates, OSS CI
+(lint, the product path, the broker performance controls and the whole suite),
+Windows smoke and the release-targets build run on request only. The Homebrew
+rehearsal is the one thing a push to `main` still starts: a single read-only
+Ubuntu job, only when the publication path changes; it never writes to the tap.
+
+`.github/workflows/release-cache-warm.yml` runs on `main` (dispatched by the
+last job of a successful release, or by hand; no schedule) and saves the
+Rust build caches that a release run restores (per-target release builds, the
+fast-gate builds and the workspace-suite build). It compiles and runs no tests.
+A cache saved on a tag or branch is visible to that ref alone, which is why
+only a `main` run can warm a release.
 
 Pull requests run one check, the cross-process contract check, because it reads
 the PR body and its verdict is only useful before the merge.

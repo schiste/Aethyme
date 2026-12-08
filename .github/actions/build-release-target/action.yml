@@ -1,0 +1,200 @@
+name: Build one release target
+description: >-
+  Build, verify, package, smoke and upload the release archive for one target
+  (shared by the macOS and the Linux build jobs of release.yml). Publishes
+  nothing: the archive goes to the workflow run as an artifact.
+inputs:
+  target:
+    description: Rust target triple
+    required: true
+  tag:
+    description: The release tag, or v<version> for a dry run
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Set up Rust
+      uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+      with:
+        toolchain: stable
+        targets: ${{ inputs.target }}
+
+    - name: Add the target to the pinned toolchain
+      # rust-toolchain.toml pins the channel, so inside the checkout cargo
+      # runs that toolchain, not the `stable` one set up above. A target
+      # that is not the runner's host (musl, x86_64 macOS on Apple Silicon)
+      # must be added to the pinned toolchain, or std is missing:
+      # "can't find crate for `core`" (v0.8.5).
+      shell: bash
+      working-directory: packages/aethyme/rust
+      run: rustup target add ${{ inputs.target }}
+
+    - name: Install musl toolchain
+      if: endsWith(inputs.target, '-musl')
+      shell: bash
+      working-directory: packages/aethyme/rust
+      run: |
+        sudo apt-get update
+        sudo apt-get install --yes --no-install-recommends musl-tools
+
+    - name: Ensure Rosetta 2 for the x86_64 macOS binaries
+      if: inputs.target == 'x86_64-apple-darwin'
+      shell: bash
+      working-directory: packages/aethyme/rust
+      run: |
+        if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+          sudo softwareupdate --install-rosetta --agree-to-license
+        fi
+        arch -x86_64 /usr/bin/true
+
+    # Restore only: release-cache-warm.yml saves this key from main (a cache
+    # written on a tag or branch is visible to that ref alone). The key is
+    # per target and lockfile; a lockfile change is a prefix hit that
+    # rebuilds only what changed.
+    - name: Cache Rust build
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      with:
+        workspaces: packages/aethyme/rust
+        shared-key: release-${{ inputs.target }}
+        save-if: false
+
+    - name: Build release binaries
+      env:
+        # cc-rs compiles the C dependencies with musl-gcc for the musl target.
+        CC_x86_64_unknown_linux_musl: musl-gcc
+      shell: bash
+      working-directory: packages/aethyme/rust
+      run: |
+        cargo build --release --locked --target "${{ inputs.target }}" \
+          -p aethyme-cli --bin aethyme -p aethyme-engine --bin aethyme-engine-cli
+
+    - name: Build release manifest helpers
+      if: inputs.target == 'x86_64-unknown-linux-gnu'
+      shell: bash
+      working-directory: packages/aethyme/rust
+      run: |
+        cargo build --release --locked --target "${{ inputs.target }}" \
+          -p aethyme-broker --example release_manifest --example homebrew_formula
+        helper_stage_dir="$RUNNER_TEMP/aethyme-release-helpers"
+        mkdir -p "$helper_stage_dir"
+        cp "target/${{ inputs.target }}/release/examples/release_manifest" "$helper_stage_dir/"
+        cp "target/${{ inputs.target }}/release/examples/homebrew_formula" "$helper_stage_dir/"
+        printf '%s\n' "$GITHUB_SHA" > "$helper_stage_dir/source.sha"
+        (
+          cd "$helper_stage_dir"
+          sha256sum release_manifest homebrew_formula > SHA256SUMS
+        )
+        tar -czf "target/${{ inputs.target }}/release-helpers.tar.gz" -C "$helper_stage_dir" \
+          release_manifest homebrew_formula source.sha SHA256SUMS
+
+    - name: Verify macOS binary architecture
+      if: endsWith(inputs.target, '-apple-darwin')
+      shell: bash
+      working-directory: packages/aethyme/rust
+      run: |
+        case "${{ inputs.target }}" in
+          x86_64-apple-darwin) expected=x86_64 ;;
+          aarch64-apple-darwin) expected=arm64 ;;
+        esac
+        for binary in aethyme aethyme-engine-cli; do
+          archs="$(lipo -archs "target/${{ inputs.target }}/release/$binary")"
+          echo "$binary: $archs"
+          test "$archs" = "$expected"
+        done
+
+    - name: Verify release version contract
+      if: inputs.target != 'x86_64-unknown-linux-gnu'
+      env:
+        AETHYME_RELEASE_TAG: ${{ inputs.tag }}
+        AETHYME_RELEASE_COMMIT: ${{ github.sha }}
+        AETHYME_RELEASE_BINARY_DIR: ${{ github.workspace }}/packages/aethyme/rust/target/${{ inputs.target }}/release
+      shell: bash
+      working-directory: packages/aethyme/rust
+      run: cargo test --locked -p aethyme-testkit --test release_contract
+
+    - name: Verify release helper contract
+      if: inputs.target == 'x86_64-unknown-linux-gnu'
+      env:
+        AETHYME_RELEASE_TAG: ${{ inputs.tag }}
+        AETHYME_RELEASE_COMMIT: ${{ github.sha }}
+        AETHYME_RELEASE_BINARY_DIR: ${{ github.workspace }}/packages/aethyme/rust/target/${{ inputs.target }}/release
+        AETHYME_RELEASE_HELPER_BINARY_DIR: ${{ github.workspace }}/packages/aethyme/rust/target/${{ inputs.target }}/release/examples
+      shell: bash
+      working-directory: packages/aethyme/rust
+      run: cargo test --locked -p aethyme-testkit --test release_contract
+
+    - name: Verify embedded release versions
+      env:
+        REF_NAME: ${{ inputs.tag }}
+        TARGET: ${{ inputs.target }}
+      shell: bash
+      working-directory: packages/aethyme/rust
+      run: |
+        # x86_64 macOS binaries run under Rosetta 2 on the Apple Silicon runner.
+        run_target() { if [ "$TARGET" = x86_64-apple-darwin ]; then arch -x86_64 "$@"; else "$@"; fi; }
+        expected="${REF_NAME#v}"
+        router_version="$(run_target ./target/${{ inputs.target }}/release/aethyme --version | awk '{print $2}')"
+        engine_version="$(run_target ./target/${{ inputs.target }}/release/aethyme-engine-cli --version | awk '{print $2}')"
+        test "$router_version" = "$expected"
+        test "$engine_version" = "$expected"
+
+    - name: Package archive
+      env:
+        # Tag names may contain shell metacharacters — never inline
+        # the tag into run: commands.
+        REF_NAME: ${{ inputs.tag }}
+      shell: bash
+      working-directory: packages/aethyme/rust
+      run: |
+        # Reproducible bytes (fixed mtime from the tagged commit, numeric
+        # owner 0:0, `gzip -n`), so a rebuilt archive equals a published one.
+        epoch="$(git log -1 --format=%ct "$GITHUB_SHA")"
+        bash "$GITHUB_WORKSPACE/.github/scripts/package-release-archive.sh" \
+          "target/${{ inputs.target }}/release" \
+          "aethyme-${REF_NAME}-${{ inputs.target }}.tar.gz" \
+          "$epoch" aethyme aethyme-engine-cli
+
+    - name: Smoke installed archive
+      env:
+        REF_NAME: ${{ inputs.tag }}
+        TARGET: ${{ inputs.target }}
+      shell: bash
+      working-directory: packages/aethyme/rust
+      run: |
+        # x86_64 macOS binaries run under Rosetta 2 on the Apple Silicon
+        # runner; `arch -x86_64` fails rather than falling back to arm64.
+        run_target() { if [ "$TARGET" = x86_64-apple-darwin ]; then arch -x86_64 "$@"; else "$@"; fi; }
+        smoke_root="$(mktemp -d)"
+        trap 'rm -rf "$smoke_root"' EXIT
+        tar -xzf "aethyme-${REF_NAME}-${{ inputs.target }}.tar.gz" -C "$smoke_root"
+        run_target "$smoke_root/aethyme" --version
+        run_target "$smoke_root/aethyme-engine-cli" --version
+        run_target "$smoke_root/aethyme" broker quick-test
+        graph_repo="$smoke_root/graph-refresh"
+        git init --quiet --initial-branch=main "$graph_repo"
+        mkdir -p "$graph_repo/.aethyme"
+        printf '[graph]\nauthority="committed_fragments"\nrepository="release-smoke"\n' > "$graph_repo/.aethyme/config.toml"
+        printf '%s\n' "${REF_NAME#v}" > "$graph_repo/.aethyme/engine-version"
+        printf 'def release_smoke():\n    return True\n' > "$graph_repo/app.py"
+        git -C "$graph_repo" -c user.name='Aethyme Release' -c user.email='release@example.invalid' add -A
+        git -C "$graph_repo" -c user.name='Aethyme Release' -c user.email='release@example.invalid' commit --quiet -m fixture
+        run_target "$smoke_root/aethyme" graph status --repo "$graph_repo" --json
+        plan_sha="$(run_target "$smoke_root/aethyme" graph refresh plan --repo "$graph_repo" --json | sed -n 's/.*"plan_sha256": "\([0-9a-f]*\)".*/\1/p')"
+        test "${#plan_sha}" = 64
+        run_target "$smoke_root/aethyme" graph refresh execute --repo "$graph_repo" --confirm "$plan_sha"
+        test -f "$graph_repo/.aethyme/graph_store.redb"
+
+    - name: Upload artifact
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      with:
+        name: aethyme-${{ inputs.target }}
+        path: packages/aethyme/rust/aethyme-*-${{ inputs.target }}.tar.gz
+        if-no-files-found: error
+
+    - name: Upload release helper artifact
+      if: inputs.target == 'x86_64-unknown-linux-gnu'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      with:
+        name: release-helpers-${{ github.sha }}
+        path: packages/aethyme/rust/target/${{ inputs.target }}/release-helpers.tar.gz
+        if-no-files-found: error

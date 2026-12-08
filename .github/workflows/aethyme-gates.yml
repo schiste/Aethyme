@@ -1,9 +1,10 @@
 name: Aethyme Gates
 
-# Heavy tests run only when a release is cut, never on a merge to main: a push of
-# a `v*` tag runs the full workspace suite on the tagged commit and records it
-# (`full-suite`) for release.yml's verify-green-main job. Dispatch this workflow
-# for any other commit. Submission gates select focused tests locally.
+# Heavy tests run only when a release is cut, never on a merge to main, and a
+# release's suite is the OSS CI run that release.yml dispatches and awaits, in
+# parallel with the release builds. This workflow therefore runs by dispatch
+# only: certify any commit by hand. Submission gates select focused tests
+# locally.
 #
 # Convergence lane: gates.toml is the single definition of "verified" —
 # this workflow runs the gates, via the runner, that the broker runs before
@@ -25,13 +26,10 @@ name: Aethyme Gates
 # No untrusted event data (`github.event.*`) is interpolated into any
 # `run:` block here — every step is a fixed command.
 
-# The tag push is the release's own trigger: the same push starts release.yml,
-# whose verify-green-main job waits for this run by head_sha. There is no push
-# to main trigger. The scope is always full here (see "Choose the test scope"),
-# so a tag push never depends on a before-SHA diff.
+# Dispatch only: no tag and no push to main trigger. The scope is always full
+# here (see "Choose the test scope"), so a run never depends on a before-SHA
+# diff.
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
@@ -572,7 +570,8 @@ jobs:
             *) echo "unknown test scope '$SCOPE'" >&2; exit 1 ;;
           esac
 
-      # A release tag requires this record (wait-for-release-gates.sh).
+      # The record of a full workspace run on this commit (consumed by the
+      # prepush-selection refresh).
       - name: Record a passing full suite
         if: ${{ needs.tested-tree.outputs.scope == 'full' }}
         env:
@@ -594,9 +593,8 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
-      # Names the run the record relies on where the release can read it
-      # without downloading: wait-for-release-gates.sh verifies that run
-      # again before a release builds.
+      # Names the run the record relies on where a reader can see it without
+      # downloading.
       - name: Name the run that tested this tree
         if: ${{ needs.tested-tree.outputs.scope == 'full' && needs.tested-tree.outputs.run != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
