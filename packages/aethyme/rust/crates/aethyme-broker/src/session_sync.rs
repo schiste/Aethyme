@@ -29,6 +29,89 @@ use crate::main_drift::CatchUp;
 use crate::session_push::{TrackedDefault, tracked_default};
 use crate::{BrokerOpError, DefaultBranchDrift, Session, SessionStartBase};
 
+/// A jj operation a catch-up made, with the marker it carries, so it can be
+/// told from every other operation in the shared operation log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MarkedJjOp {
+    pub id: String,
+    pub marker: String,
+}
+
+thread_local! {
+    /// The jj operation that this thread's last jj rebase catch-up created,
+    /// so a caller can undo exactly that operation without touching what
+    /// other workspaces did meanwhile.
+    static LAST_JJ_CATCH_UP_OP: std::cell::RefCell<Option<MarkedJjOp>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Take the jj operation the last catch-up on this thread made.
+pub(crate) fn take_jj_catch_up_op() -> Option<MarkedJjOp> {
+    LAST_JJ_CATCH_UP_OP.with(|slot| slot.borrow_mut().take())
+}
+
+/// Whether a strategy makes a jj operation to undo. A merge is made through
+/// Git, so no jj operation of it exists (jj only imports it later).
+pub(crate) fn strategy_makes_jj_op(strategy: SyncStrategy) -> bool {
+    matches!(strategy, SyncStrategy::Rebase)
+}
+
+/// A marker unique to one catch-up, set as the operation's username.
+pub(crate) fn new_jj_marker() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    format!("aethyme-freshen-{}-{nanos}", std::process::id())
+}
+
+/// The newest rebase operation carrying `marker`, read without snapshotting
+/// the working copy so no operation of ours is interleaved. An operation of
+/// anyone else, however recent, never matches.
+pub(crate) fn find_marked_jj_op(path: &Path, marker: &str) -> Option<String> {
+    let listed = crate::vcs::run_jj(
+        path,
+        &[
+            "--ignore-working-copy",
+            "op",
+            "log",
+            "--limit",
+            "30",
+            "--no-graph",
+            "-T",
+            "id ++ \"\\t\" ++ user ++ \"\\t\" ++ description.first_line() ++ \"\\n\"",
+        ],
+    )
+    .ok()?;
+    listed.lines().find_map(|line| {
+        let mut fields = line.splitn(3, '\t');
+        let (id, user, description) = (fields.next()?, fields.next()?, fields.next()?);
+        (user.contains(marker) && description.starts_with("rebase")).then(|| id.to_string())
+    })
+}
+
+/// Check that `op` is the marked rebase operation before it is reverted.
+pub(crate) fn verify_marked_jj_op(path: &Path, op: &str, marker: &str) -> Result<(), String> {
+    let shown = crate::vcs::run_jj(
+        path,
+        &[
+            "--ignore-working-copy",
+            "op",
+            "show",
+            op,
+            "--no-op-diff",
+            "-T",
+            "user ++ \"\\t\" ++ description.first_line()",
+        ],
+    )?;
+    if shown.contains(marker) && shown.contains("\trebase") {
+        Ok(())
+    } else {
+        Err(format!(
+            "jj operation {op} is not this catch-up's rebase; it was not reverted"
+        ))
+    }
+}
+
 /// How `broker sync` brought a session up to the default branch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -228,6 +311,23 @@ impl crate::Broker {
         (drift, note, Some(refresh))
     }
 
+    /// How `branch` catches up: merge when it is published, rebase otherwise.
+    /// Published means a remote-tracking ref exists, or the broker recorded
+    /// pushing it (a pruned tracking ref must never lead to a rebase that then
+    /// needs a force push).
+    pub(crate) fn session_catch_up(&self, session_id: i64, remote: &str, branch: &str) -> CatchUp {
+        let recorded = self
+            .store_ref()
+            .meta_get(&crate::session_push::pushed_oid_key(session_id))
+            .ok()
+            .flatten()
+            .is_some();
+        if recorded {
+            return CatchUp::Merge;
+        }
+        CatchUp::for_branch(self.repo_handle(), remote, branch)
+    }
+
     /// Bring a live session up to the freshly fetched default branch when it
     /// is safe; see the module documentation.
     pub fn sync_session(&mut self, session_id: i64) -> Result<SessionSyncReport, BrokerOpError> {
@@ -243,6 +343,17 @@ impl crate::Broker {
         session_id: i64,
         unstack: bool,
     ) -> Result<SessionSyncReport, BrokerOpError> {
+        self.sync_session_fetching(session_id, unstack, true)
+    }
+
+    /// [`Self::sync_session_with`]; `fetch: false` trusts a default-branch
+    /// tracking ref the caller has just proven fresh (session freshening).
+    pub(crate) fn sync_session_fetching(
+        &mut self,
+        session_id: i64,
+        unstack: bool,
+        fetch: bool,
+    ) -> Result<SessionSyncReport, BrokerOpError> {
         let _span = crate::phase_telemetry::span("sync_session");
         let session = self.store().session(session_id)?;
         if session.status.is_closed() {
@@ -255,7 +366,7 @@ impl crate::Broker {
             == crate::vcs::VcsBackend::JjColocated
             && Path::new(&session.worktree_path).join(".jj").exists()
         {
-            return self.sync_jj_session(session, unstack);
+            return self.sync_jj_session(session, unstack, fetch);
         }
         let path = Path::new(&session.worktree_path);
         let worktree = GitRepo::discover(path).map_err(|error| {
@@ -318,9 +429,12 @@ impl crate::Broker {
             _ => repository_default,
         };
         let main_root = self.main_root().to_path_buf();
-        let fetch_note = self
-            .fetch_default_branch(session_id, &default, None, &main_root)
-            .err();
+        let fetch_note = if fetch {
+            self.fetch_default_branch(session_id, &default, None, &main_root)
+                .err()
+        } else {
+            None
+        };
         let default_commit = self
             .repo_handle()
             .resolve_ref(&default.tracking_ref)
@@ -333,7 +447,7 @@ impl crate::Broker {
         let catch_up = if force_merge {
             CatchUp::Merge
         } else {
-            CatchUp::for_branch(self.repo_handle(), &default.remote, &session.branch)
+            self.session_catch_up(session_id, &default.remote, &session.branch)
         };
         let drift =
             crate::main_drift::measure(&worktree, &default_ref, &default_commit, &before, catch_up)
@@ -424,7 +538,9 @@ impl crate::Broker {
         &mut self,
         session: Session,
         unstack: bool,
+        fetch: bool,
     ) -> Result<SessionSyncReport, BrokerOpError> {
+        LAST_JJ_CATCH_UP_OP.with(|slot| *slot.borrow_mut() = None);
         let started = std::time::Instant::now();
         let repository_root = self.main_root().to_path_buf();
         let session_id = session.id;
@@ -472,15 +588,18 @@ impl crate::Broker {
             _ => repository_default,
         };
         let base_before = self.repo_handle().resolve_ref(&default.tracking_ref);
-        let fetch_note = self
-            .fetch_default_branch_using(
+        let fetch_note = if fetch {
+            self.fetch_default_branch_using(
                 session_id,
                 &default,
                 None,
                 &repository_root,
                 crate::vcs::VcsBackend::JjColocated,
             )
-            .err();
+            .err()
+        } else {
+            None
+        };
         crate::vcs::run_jj(path, &["git", "import"]).map_err(sync_refused)?;
         let default_commit = self
             .repo_handle()
@@ -502,11 +621,7 @@ impl crate::Broker {
         let catch_up = if force_merge {
             crate::main_drift::CatchUp::Merge
         } else {
-            crate::main_drift::CatchUp::for_branch(
-                self.repo_handle(),
-                &default.remote,
-                &session.branch,
-            )
+            self.session_catch_up(session_id, &default.remote, &session.branch)
         };
         let drift =
             crate::main_drift::measure(&worktree, &default_ref, &default_commit, &before, catch_up)
@@ -548,11 +663,22 @@ impl crate::Broker {
             }
         };
         let merge_conflicts = strategy == SyncStrategy::Merge && drift.would_conflict;
+        let jj_marker = new_jj_marker();
         let result = match strategy {
             SyncStrategy::None => Ok(()),
-            SyncStrategy::Rebase => {
-                crate::vcs::run_jj(path, &["rebase", "-s", &source, "-d", &base_target]).map(|_| ())
-            }
+            SyncStrategy::Rebase => crate::vcs::run_jj(
+                path,
+                &[
+                    "--config",
+                    &format!("operation.username={jj_marker}"),
+                    "rebase",
+                    "-s",
+                    &source,
+                    "-d",
+                    &base_target,
+                ],
+            )
+            .map(|_| ()),
             SyncStrategy::Merge if merge_conflicts => Ok(()),
             SyncStrategy::Merge => merge_jj_worktree(
                 &worktree,
@@ -561,6 +687,20 @@ impl crate::Broker {
                 &format!("Merge {default_ref} into {}", session.branch),
             ),
         };
+        // Remember the rebase operation, selected by its marker so another
+        // workspace's operation landing meanwhile is never taken for it, even
+        // when a later step fails.
+        if result.is_ok()
+            && strategy_makes_jj_op(strategy)
+            && let Some(id) = find_marked_jj_op(path, &jj_marker)
+        {
+            LAST_JJ_CATCH_UP_OP.with(|slot| {
+                *slot.borrow_mut() = Some(MarkedJjOp {
+                    id,
+                    marker: jj_marker.clone(),
+                })
+            });
+        }
         let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
         if let Err(error) = result {
             let mut event = crate::audit::NewBrokerEvent::new(
@@ -932,6 +1072,13 @@ fn shell_quote(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_rebase_makes_a_jj_operation_to_undo() {
+        assert!(super::strategy_makes_jj_op(SyncStrategy::Rebase));
+        assert!(!super::strategy_makes_jj_op(SyncStrategy::Merge));
+        assert!(!super::strategy_makes_jj_op(SyncStrategy::None));
+    }
+
     use super::*;
 
     #[test]

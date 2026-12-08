@@ -9774,6 +9774,29 @@ impl GitRepo {
         parse_commit_count(&count)
     }
 
+    /// First-parent commits of `target` that `head` does not contain, and the
+    /// committer time (seconds) of the oldest one.
+    pub(crate) fn first_parent_missing(
+        &self,
+        head: &str,
+        target: &str,
+    ) -> Result<(u64, Option<i64>), GitError> {
+        let out = run_git(
+            &self.root,
+            &[
+                "log",
+                "--first-parent",
+                "--format=%ct",
+                &format!("{head}..{target}"),
+            ],
+        )?;
+        let times: Vec<i64> = out
+            .lines()
+            .filter_map(|line| line.trim().parse().ok())
+            .collect();
+        Ok((times.len() as u64, times.iter().copied().min()))
+    }
+
     /// Commits unique to each side of a pair of revisions, respectively.
     pub(crate) fn symmetric_commit_counts(
         &self,

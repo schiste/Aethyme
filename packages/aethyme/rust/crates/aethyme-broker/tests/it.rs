@@ -223,6 +223,8 @@ mod service_transport;
 mod service_worker;
 #[path = "session_abandonment.rs"]
 mod session_abandonment;
+#[path = "session_freshen_cli.rs"]
+mod session_freshen_cli;
 #[path = "session_guidance_cli.rs"]
 mod session_guidance_cli;
 #[path = "session_holder_cli.rs"]
