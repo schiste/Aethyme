@@ -624,22 +624,22 @@ pub(super) fn run_submit(parsed: Parsed, coordinator: Option<i64>) -> Result<(),
         match capture {
             None => out!(
                 "{}",
-                serde_json::to_string_pretty(&with_freshened(
-                    serde_json::to_value(&outcome)?,
-                    &freshened
-                ))?
+                serde_json::to_string_pretty(&WithFreshened {
+                    outcome: &outcome,
+                    freshened: &freshened,
+                })?
             ),
             Some(capture) => {
                 let report = capture.finish(&broker);
                 out!(
                     "{}",
-                    serde_json::to_string_pretty(&with_freshened(
-                        serde_json::to_value(&crate::collaboration_submit::WithCapture {
+                    serde_json::to_string_pretty(&crate::collaboration_submit::WithCapture {
+                        outcome: &WithFreshened {
                             outcome: &outcome,
-                            collaboration_capture: &report,
-                        })?,
-                        &freshened
-                    ))?
+                            freshened: &freshened,
+                        },
+                        collaboration_capture: &report,
+                    })?
                 );
             }
         }
@@ -940,17 +940,15 @@ fn prepare_next_line(command: &str) -> String {
     )
 }
 
-/// `report` with what freshening did, under `freshened`.
-fn with_freshened(
-    mut report: serde_json::Value,
-    freshened: &Option<crate::FreshenReport>,
-) -> serde_json::Value {
-    if let (Some(freshened), Some(object)) = (freshened, report.as_object_mut())
-        && let Ok(value) = serde_json::to_value(freshened)
-    {
-        object.insert("freshened".into(), value);
-    }
-    report
+/// `outcome` with what freshening did, under `freshened`. Flattened rather
+/// than inserted into a JSON value, which would sort the outcome's keys: the
+/// legacy fields keep their order and `freshened` follows them.
+#[derive(serde::Serialize)]
+struct WithFreshened<'a, T: serde::Serialize> {
+    #[serde(flatten)]
+    outcome: &'a T,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    freshened: &'a Option<crate::FreshenReport>,
 }
 
 /// `report` with `preparation_next_action` when there is one.

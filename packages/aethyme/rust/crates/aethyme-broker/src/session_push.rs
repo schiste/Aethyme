@@ -159,7 +159,7 @@ pub(crate) const PUSH_FETCH_SKIP_UNMOVED_ENV: &str = "AETHYME_PUSH_FETCH_SKIP_UN
 
 /// Whether `push` may skip the default-branch fetch on proof that the remote
 /// default branch is where the tracking ref already is; read once.
-fn push_fetch_skip_unmoved_enabled() -> bool {
+pub(crate) fn push_fetch_skip_unmoved_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         !matches!(
@@ -176,7 +176,7 @@ fn push_fetch_skip_unmoved_enabled() -> bool {
 /// rewrites, before any redaction) does what the push read stand for what the
 /// fetch would bring. A `pushurl` that differs, several push URLs, or a URL
 /// Git cannot report all mean "not the same".
-fn fetch_and_push_share_endpoint(repo: &GitRepo, remote: &str) -> bool {
+pub(crate) fn fetch_and_push_share_endpoint(repo: &GitRepo, remote: &str) -> bool {
     let Ok(fetch_url) = repo.remote_url(remote) else {
         return false;
     };
@@ -974,7 +974,10 @@ impl Broker {
                 }
                 outcome.report
             }
-            Some(reason) => FreshenReport::not_run(FreshenStage::Push, reason),
+            Some(reason) => {
+                crate::session_freshen::forget_freshening_fetch();
+                FreshenReport::not_run(FreshenStage::Push, reason)
+            }
         };
         let result = (|| {
             let tip = match self.push_session_attempt(session_id, open_pr, None)? {
@@ -1569,7 +1572,9 @@ impl Broker {
         // proved it moved, a fetch any broker command made within the last
         // minute is reused, except with `--pr`, whose size measurement should
         // see the current default branch.
-        let proof = if observe_default {
+        let fetched_by_freshening =
+            crate::session_freshen::fetched_by_freshening(&default.tracking_ref);
+        let proof = if observe_default && !fetched_by_freshening {
             let _span = crate::phase_telemetry::span("default_branch_unmoved_check");
             let tracking_oid = self.repo_handle().resolve_ref(&default.tracking_ref);
             default_branch_proof(
@@ -1581,6 +1586,15 @@ impl Broker {
             DefaultBranchProof::Unavailable
         };
         let reused_fetch_age_ms = match proof {
+            // Freshening fetched moments ago in this command: that is this
+            // push's fetch, so it is neither repeated nor reported as reused.
+            _ if fetched_by_freshening => {
+                crate::phase_telemetry::add(
+                    "default_branch_fetch_shared_with_freshening",
+                    std::time::Duration::ZERO,
+                );
+                None
+            }
             DefaultBranchProof::Unmoved { read_started_at_ms } => {
                 crate::phase_telemetry::add(
                     "default_branch_fetch_skipped_unmoved",
@@ -1607,18 +1621,19 @@ impl Broker {
             }
         };
         let skipped_unmoved = matches!(proof, DefaultBranchProof::Unmoved { .. });
-        let (default_branch, default_branch_note, _) = if reused_fetch_age_ms.is_some() {
-            self.measure_default_branch(session_id, &session.branch, &default, &head, None)
-        } else {
-            self.fetch_and_measure_default_branch(
-                session_id,
-                &session.branch,
-                &default,
-                Some(&target),
-                &head,
-                &main_root,
-            )
-        };
+        let (default_branch, default_branch_note, _) =
+            if fetched_by_freshening || reused_fetch_age_ms.is_some() {
+                self.measure_default_branch(session_id, &session.branch, &default, &head, None)
+            } else {
+                self.fetch_and_measure_default_branch(
+                    session_id,
+                    &session.branch,
+                    &default,
+                    Some(&target),
+                    &head,
+                    &main_root,
+                )
+            };
 
         phase_timings_ms.insert(
             "push_default_branch".into(),
@@ -1812,7 +1827,11 @@ impl Broker {
 
     /// Record that the tracking ref was proven current at `proven_at_ms`, as
     /// a fetch started then would have: see [`record_after_unmoved_proof`].
-    fn record_default_branch_unmoved(&mut self, default: &TrackedDefault, proven_at_ms: i64) {
+    pub(crate) fn record_default_branch_unmoved(
+        &mut self,
+        default: &TrackedDefault,
+        proven_at_ms: i64,
+    ) {
         let key = default_branch_fetch_key(&default.tracking_ref);
         let recorded = self.store_ref().meta_get(&key).ok().flatten();
         if let Some(record) = record_after_unmoved_proof(recorded.as_deref(), proven_at_ms) {
