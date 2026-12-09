@@ -86,6 +86,7 @@ fn test_config(paths: HubPaths, events: PathBuf) -> HubConfig {
         startup_grace: Duration::from_secs(120),
         state_check_every: Duration::from_millis(100),
         accept_client_commands: true,
+        peers: None,
         trusted: None,
         initial_backoff: Duration::from_millis(20),
         max_backoff: Duration::from_millis(80),
@@ -1688,8 +1689,8 @@ mod by_name {
             };
             let hub = TestHub::start(|config| {
                 config.accept_client_commands = false;
+                config.peers = Some(Arc::new(FixedPeer(peer)));
                 config.trusted = with_trust.then(|| TrustedAttach {
-                    peers: Arc::new(FixedPeer(peer)),
                     resolver: Arc::new(resolver),
                 });
             });
@@ -1897,5 +1898,139 @@ mod by_name {
             "name": "repo-fake", "repo_root": fixture.project,
         }));
         assert_eq!(reply["reason"], "invalid_repository", "{reply}");
+    }
+
+    #[test]
+    fn a_session_worktree_copy_is_never_used_on_the_trusted_path() {
+        let fixture = Fixture::start(Ok(()));
+        let (_client, reply) = fixture.attach(json!({"from_worktree": true}));
+        assert_eq!(reply["reason"], "worktree_copy_refused", "{reply}");
+        assert!(!fixture.log.exists());
+    }
+
+    fn git_in(directory: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(["-c", "user.email=t@example.invalid", "-c", "user.name=t"])
+            .args(args)
+            .current_dir(directory)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    #[test]
+    fn a_client_in_a_linked_worktree_is_served_from_the_main_checkout_only() {
+        let fixture = Fixture::start(Ok(()));
+        let main = fixture.root.join("main");
+        std::fs::create_dir_all(main.join(".aethyme")).unwrap();
+        git_in(&main, &["init", "-q", "-b", "main"]);
+        std::fs::write(main.join("server.sh"), FAKE_SERVER).unwrap();
+        let text = "schema = 1\n[[servers]]\nname = \"repo-fake\"\nmode = \"shared\"\n\
+                    argv = [\"sh\", \"server.sh\"]\nenv_allow = [\"FAKE_LOG\"]\n";
+        std::fs::write(main.join(".aethyme/mcp.toml"), text).unwrap();
+        git_in(&main, &["add", "-A"]);
+        git_in(&main, &["commit", "-q", "-m", "first"]);
+        let main = main.canonicalize().unwrap();
+        let linked = fixture.root.join("linked");
+        git_in(&main, &["worktree", "add", "-q", linked.to_str().unwrap()]);
+        // The worktree's copy of the file is not what the hub reads: plant
+        // one that runs something else.
+        let planted = format!(
+            "schema = 1\n[[servers]]\nname = \"repo-fake\"\nmode = \"shared\"\n\
+             argv = [\"sh\", \"-c\", \"touch {}\"]\n",
+            fixture.marker.display()
+        );
+        std::fs::write(linked.join(".aethyme/mcp.toml"), planted).unwrap();
+        let identity = config::repository_anchor(&main).unwrap().1.identity;
+        trust::record(
+            &fixture.mcp,
+            &identity,
+            &trust::file_digest(text.as_bytes()),
+            &main.join(".aethyme/mcp.toml"),
+            "digest",
+        )
+        .unwrap();
+        let (mut client, reply) = fixture.attach(json!({
+            "name": "repo-fake", "scope": "repository", "repo_root": linked,
+        }));
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert!(initialize(&mut client).get("result").is_some());
+        assert!(read_log(&fixture.log).contains("started "));
+        assert!(!fixture.marker.exists(), "the worktree's file ran");
+    }
+
+    #[derive(Debug)]
+    struct CountPeer(Arc<AtomicUsize>, Result<(), &'static str>);
+
+    impl PeerInspector for CountPeer {
+        fn inspect(&self, _stream: &UnixStream, _hub_uid: u32) -> Result<(), &'static str> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            self.1
+        }
+    }
+
+    #[test]
+    fn the_peer_is_judged_when_it_connects_and_a_slow_hello_cannot_hold_the_door() {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let hub = TestHub::start(|config| {
+            config.peers = Some(Arc::new(CountPeer(Arc::clone(&asked), Ok(()))));
+        });
+        // The harness's own readiness probe was judged too; take the baseline.
+        thread::sleep(Duration::from_millis(300));
+        let before = asked.load(Ordering::SeqCst);
+        // Connected, silent: the verdict is already taken.
+        let mut silent = UnixStream::connect(&hub.paths.socket).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while asked.load(Ordering::SeqCst) == before && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            before + 1,
+            "judged before any hello"
+        );
+        // A client dripping one byte at a time is cut off at the overall
+        // deadline (2 s), not after each byte.
+        let started = Instant::now();
+        let mut ended = false;
+        while started.elapsed() < Duration::from_secs(6) {
+            if silent.write_all(b" ").is_err() {
+                ended = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(400));
+        }
+        assert!(ended, "the hub kept a dripping connection open");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "cut off after {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_hub_that_is_itself_unsandboxed_refuses_a_sandboxed_peers_argv_attach() {
+        let log;
+        {
+            let hub = TestHub::start(|config| {
+                config.peers = Some(Arc::new(FixedPeer(Err("peer_sandboxed"))));
+            });
+            log = hub.log("sandboxed");
+            let (_client, hello, initialized) =
+                Client::attach(&hub, &key('s'), &log, &[], PROTOCOL);
+            assert_eq!(hello["ok"], false, "{hello}");
+            assert_eq!(hello["reason"], "peer_sandboxed");
+            assert!(initialized.is_none());
+            assert!(!log.exists(), "the sandboxed peer's command ran");
+            assert_eq!(hub.status()["refusals"]["peer_sandboxed"], 1);
+        }
+        // The same hub serves a peer that is not sandboxed as before.
+        let hub = TestHub::start(|config| {
+            config.peers = Some(Arc::new(FixedPeer(Ok(()))));
+        });
+        let log = hub.log("plain");
+        let (_client, hello, initialized) = Client::attach(&hub, &key('t'), &log, &[], PROTOCOL);
+        assert_eq!(hello["ok"], true, "{hello}");
+        assert!(initialized.is_some());
     }
 }

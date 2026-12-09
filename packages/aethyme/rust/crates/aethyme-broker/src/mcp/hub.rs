@@ -79,7 +79,7 @@ use sha2::{Digest, Sha256};
 
 use super::config::HttpAuth;
 use super::http;
-use super::hub_trust::{ByName, Resolved, TrustedAttach};
+use super::hub_trust::{ByName, PeerInspector, Resolved, TrustedAttach};
 use super::jsonrpc::{self, Kind, read_message};
 use super::listen::{self, Listeners};
 use super::mux::{Action, ClientId, HUB_INITIALIZE_ID, INVALID_REQUEST, Route, Router};
@@ -90,7 +90,9 @@ use crate::service::transport;
 const CRASH_WINDOW: Duration = Duration::from_secs(300);
 const CRASHES_UNHEALTHY: usize = 5;
 pub(crate) const UNHEALTHY_FOR: Duration = Duration::from_secs(600);
+/// The whole hello (not each read) must arrive within this long.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_HELLO_BYTES: usize = 8 * 1024 * 1024;
 const FIRST_MESSAGE_TIMEOUT: Duration = Duration::from_secs(60);
 const STOP_GRACE: Duration = Duration::from_secs(5);
 const LOG_LIMIT: u64 = 8 * 1024 * 1024;
@@ -161,6 +163,13 @@ pub struct HubConfig {
     /// false and refuses every attach: a sandboxed client could otherwise
     /// have it run any command with the user's full privileges.
     pub accept_client_commands: bool,
+    /// Who may attach: when set, the peer of every connection is checked the
+    /// moment it is accepted (before its hello is read) and an attach from a
+    /// peer that is not this user's, or is sandboxed, or cannot be
+    /// identified, is refused. A hub that runs outside every sandbox (the
+    /// launchd agent, or any hub started unsandboxed) sets it: it must not
+    /// serve a sandboxed process the way it serves the user's own agents.
+    pub peers: Option<Arc<dyn PeerInspector>>,
     /// Resolve trusted configuration by name (`attach_by_name`) for peers
     /// that pass the peer check. `None`: such attaches are refused
     /// (`by_name_unsupported`).
@@ -200,6 +209,7 @@ impl HubConfig {
             startup_grace: Duration::from_secs(60),
             state_check_every: Duration::from_secs(10),
             accept_client_commands: true,
+            peers: None,
             trusted: None,
             initial_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(60),
@@ -1272,19 +1282,69 @@ impl Drop for ConnectionSlot<'_> {
     }
 }
 
+/// The hello line within `deadline` overall: every read gets only the time
+/// that is left, so a client dripping bytes cannot hold a connection (or
+/// anything waiting behind it) open.
+fn read_hello(
+    stream: &UnixStream,
+    reader: &mut BufReader<UnixStream>,
+    deadline: Instant,
+) -> io::Result<Option<Vec<u8>>> {
+    use std::io::BufRead;
+    let mut line = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::from(io::ErrorKind::TimedOut));
+        }
+        stream.set_read_timeout(Some(left))?;
+        let available = match reader.fill_buf() {
+            Ok(available) => available,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if available.is_empty() {
+            return Ok((!line.is_empty()).then_some(line));
+        }
+        if let Some(position) = available.iter().position(|byte| *byte == b'\n') {
+            line.extend_from_slice(&available[..position]);
+            reader.consume(position + 1);
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            return Ok(Some(line));
+        }
+        let length = available.len();
+        line.extend_from_slice(available);
+        reader.consume(length);
+        if line.len() > MAX_HELLO_BYTES {
+            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        }
+    }
+}
+
 fn handle_connection(hub: &Arc<Hub>, mut stream: UnixStream) {
     let open = hub.connections.fetch_add(1, Ordering::AcqRel) + 1;
     let _slot = ConnectionSlot(&hub.connections);
-    if stream.set_read_timeout(Some(HELLO_TIMEOUT)).is_err() {
-        return;
-    }
+    let deadline = Instant::now() + HELLO_TIMEOUT;
+    // The peer is judged first, while it is certainly the process that
+    // connected, and before it can delay anything by being slow to speak.
+    let peer: Result<(), &'static str> = match &hub.config.peers {
+        Some(peers) => peers.inspect(&stream, transport::owner()),
+        None => Ok(()),
+    };
     let Ok(read_half) = stream.try_clone() else {
         return;
     };
     let mut reader = BufReader::new(read_half);
-    let Ok(Some(line)) = read_message(&mut reader) else {
+    let Ok(Some(line)) = read_hello(&stream, &mut reader, deadline) else {
         return;
     };
+    // The deadline covered the hello; later reads wait as long as a client
+    // takes between messages.
+    if stream.set_read_timeout(None).is_err() {
+        return;
+    }
     let Ok(hello) = serde_json::from_slice::<Value>(&line) else {
         return;
     };
@@ -1305,8 +1365,8 @@ fn handle_connection(hub: &Arc<Hub>, mut stream: UnixStream) {
                 stream.write_all(&jsonrpc::encode(&status(hub))),
             );
         }
-        Some("attach") => attach(hub, stream, reader, &hello),
-        Some("attach_by_name") => attach_by_name(hub, stream, reader, &hello),
+        Some("attach") => attach(hub, stream, reader, &hello, peer),
+        Some("attach_by_name") => attach_by_name(hub, stream, reader, &hello, peer),
         _ => {}
     }
 }
@@ -1487,8 +1547,20 @@ fn new_upstream(hub: &Arc<Hub>, key: &str, spec: Spec) -> Arc<Upstream> {
     })
 }
 
-fn attach(hub: &Arc<Hub>, mut stream: UnixStream, reader: BufReader<UnixStream>, hello: &Value) {
+fn attach(
+    hub: &Arc<Hub>,
+    mut stream: UnixStream,
+    reader: BufReader<UnixStream>,
+    hello: &Value,
+    peer: Result<(), &'static str>,
+) {
     let name = hello.get("name").and_then(Value::as_str).unwrap_or("");
+    // A hub outside every sandbox runs a client's argv only for a peer that
+    // is not sandboxed itself (and never when it accepts no commands).
+    if let Err(code) = peer {
+        hub.refuse_attach(&mut stream, name, code);
+        return;
+    }
     if hello.get("build").and_then(Value::as_str) != Some(build_identity().as_str()) {
         hub.refuse_attach(&mut stream, name, "build_mismatch");
         return;
@@ -1512,17 +1584,18 @@ fn attach_by_name(
     mut stream: UnixStream,
     reader: BufReader<UnixStream>,
     hello: &Value,
+    peer: Result<(), &'static str>,
 ) {
     let name = hello.get("name").and_then(Value::as_str).unwrap_or("");
+    // The peer first: a refused peer learns nothing about the configuration.
+    if let Err(code) = peer {
+        hub.refuse_attach(&mut stream, name, code);
+        return;
+    }
     let Some(trusted) = &hub.config.trusted else {
         hub.refuse_attach(&mut stream, name, "by_name_unsupported");
         return;
     };
-    // The peer first: a refused peer learns nothing about the configuration.
-    if let Err(code) = trusted.peers.inspect(&stream, transport::owner()) {
-        hub.refuse_attach(&mut stream, name, code);
-        return;
-    }
     if hello.get("build").and_then(Value::as_str) != Some(build_identity().as_str()) {
         hub.refuse_attach(&mut stream, name, "build_mismatch");
         return;
