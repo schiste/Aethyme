@@ -569,3 +569,162 @@ fn pre_tool_use_latency_with_several_live_sessions() {
          {cold:?}, then {warm:?} per call (all include process spawn)"
     );
 }
+
+fn bash(command: &str, cwd: &Path) -> serde_json::Value {
+    serde_json::json!({
+        "tool_name": "Bash",
+        "tool_input": {"command": command},
+        "cwd": cwd.to_string_lossy(),
+    })
+}
+
+/// The primary checkout needs `.aethyme` (created by the first broker use) to
+/// count as enrolled.
+fn enrolled() -> (Fixture, PathBuf) {
+    let fixture = Fixture::new();
+    let (_id, tree) = fixture.start("some work", "some-work");
+    (fixture, tree)
+}
+
+#[test]
+fn an_edit_in_the_primary_checkout_names_the_file_and_the_way_out() {
+    let (fixture, _tree) = enrolled();
+    let said = context(&fixture.hook(
+        &fixture.repo,
+        "PreToolUse",
+        &edit(&fixture.repo.join("shared.txt")),
+    ));
+    assert!(said.contains("`shared.txt`"), "{said}");
+    assert!(said.contains("PRIMARY checkout"), "{said}");
+    assert!(
+        said.contains("aethyme broker start --task \"<task>\" --short-name \"<short name>\""),
+        "{said}"
+    );
+    assert!(said.contains("--reuse"), "{said}");
+}
+
+#[test]
+fn edits_in_a_session_worktree_aethyme_files_and_ignored_scratch_stay_silent() {
+    let (fixture, tree) = enrolled();
+    for target in [
+        tree.join("shared.txt"),
+        fixture.repo.join(".aethyme/run/x.json"),
+        fixture.repo.join(".aethyme/notes.md"),
+    ] {
+        let said = fixture.hook(&fixture.repo, "PreToolUse", &edit(&target));
+        assert!(said.is_empty(), "{target:?}: {said}");
+    }
+    // The hook run from inside the session worktree, editing its own files.
+    assert!(
+        fixture
+            .hook(&tree, "PreToolUse", &edit(&tree.join("mine.txt")))
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_session_adopted_on_the_primary_checkout_is_not_warned() {
+    let (fixture, _tree) = enrolled();
+    fixture.run(&[
+        "broker",
+        "start",
+        "--adopt",
+        "--allow-main-checkout",
+        "--task",
+        "in place",
+        "--short-name",
+        "in-place",
+        "--json",
+    ]);
+    let edited = fixture.hook(
+        &fixture.repo,
+        "PreToolUse",
+        &edit(&fixture.repo.join("shared.txt")),
+    );
+    assert!(edited.is_empty(), "{edited}");
+    let committed = fixture.hook(
+        &fixture.repo,
+        "PreToolUse",
+        &bash("git commit -m x", &fixture.repo),
+    );
+    assert!(committed.is_empty(), "{committed}");
+}
+
+#[test]
+fn a_commit_on_the_primary_default_branch_gets_the_strong_warning() {
+    let (fixture, _tree) = enrolled();
+    let said = context(&fixture.hook(
+        &fixture.repo,
+        "PreToolUse",
+        &bash("git add -A && git commit -m x", &fixture.repo),
+    ));
+    assert!(said.contains("WARNING"), "{said}");
+    assert!(said.contains("`git commit`"), "{said}");
+    assert!(said.contains("local_commits"), "{said}");
+    assert!(said.contains("cherry-pick"), "{said}");
+    assert!(said.contains("aethyme broker start --task"), "{said}");
+}
+
+#[test]
+fn commits_elsewhere_and_other_git_commands_stay_silent() {
+    let (fixture, tree) = enrolled();
+    for (command, cwd) in [
+        ("git commit -m x", &tree),
+        ("git status", &fixture.repo),
+        ("git log --oneline", &fixture.repo),
+    ] {
+        let said = fixture.hook(cwd, "PreToolUse", &bash(command, cwd));
+        assert!(said.is_empty(), "{command}: {said}");
+    }
+    // Not on the default branch: nothing to hold the main-checkout sync.
+    git(&fixture.repo, &["checkout", "-q", "-b", "topic"]);
+    let said = fixture.hook(
+        &fixture.repo,
+        "PreToolUse",
+        &bash("git commit -m x", &fixture.repo),
+    );
+    assert!(said.is_empty(), "{said}");
+}
+
+#[test]
+fn a_repository_that_is_not_enrolled_is_silent() {
+    let fixture = Fixture::new();
+    // No broker command has run, so there is no `.aethyme` directory.
+    let said = fixture.hook(
+        &fixture.repo,
+        "PreToolUse",
+        &edit(&fixture.repo.join("shared.txt")),
+    );
+    assert!(said.is_empty(), "{said}");
+}
+
+#[test]
+fn primary_checkout_warnings_are_counted_when_hook_metrics_are_on() {
+    // Run from a session worktree: the target and the command, not the hook's
+    // own directory, decide what is the primary checkout.
+    let (fixture, tree) = enrolled();
+    let run = |payload: serde_json::Value| {
+        let mut child = fixture
+            .command(&tree)
+            .args(["hook", "PreToolUse", "--repo"])
+            .arg(&tree)
+            .env("AETHYME_MEASURE_OUTPUT", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap();
+    };
+    run(edit(&fixture.repo.join("shared.txt")));
+    run(bash("git commit -m x", &fixture.repo));
+    let log =
+        std::fs::read_to_string(fixture.repo.join(".aethyme/logs/command-metrics.jsonl")).unwrap();
+    assert!(log.contains("primary_checkout_edit_warned"), "{log}");
+    assert!(log.contains("primary_checkout_commit_warned"), "{log}");
+}
