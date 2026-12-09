@@ -836,6 +836,8 @@ fn run_update_cli_inner(args: &[String]) -> Result<(), String> {
             render_execution(&report, json)
         }
         Some("apply") => run_apply(&args[1..]),
+        // Started detached by `auto_update::maybe_start_background`; not in help.
+        Some("__auto") => run_auto_apply(),
         Some("bootstrap") => run_bootstrap(&args[1..]),
         Some(other) => Err(format!(
             "unsupported update subcommand {other:?}; use check, plan, execute, or apply"
@@ -897,6 +899,39 @@ fn parse_execute_options(args: &[String]) -> Result<(String, bool, SignatureMode
     let confirmation = confirmation.ok_or("update execute requires --confirm <manifest-sha256>")?;
     validate_digest(&confirmation, "confirmation")?;
     Ok((confirmation, json, signature.unwrap_or(SignatureMode::Auto)))
+}
+
+/// The detached half of automatic updates: ask the official release feed now
+/// (the manifest cache is bypassed; `auto_update` already rate-limited this
+/// call), and install through the same path as `update apply` when the
+/// installer-managed pair is behind. Unlike a manual apply, nothing here fails
+/// open: a release-source override is refused and the manifest signature is
+/// required, so an unattended install never runs on checksums alone.
+fn run_auto_apply() -> Result<(), String> {
+    use crate::auto_update as auto;
+    let release_override = std::env::var(auto::RELEASE_SOURCE_OVERRIDE_VARIABLE).ok();
+    if let Err(refusal) =
+        auto::check_auto_apply(release_override.as_deref(), cosign_on_path().is_some())
+    {
+        crate::phase_telemetry::add(refusal.counter(), Duration::ZERO);
+        return Err(refusal.message().into());
+    }
+    let (plan, _fetch) = {
+        let _span = crate::phase_telemetry::span("self_update_check");
+        resolve_update_plan(UpdateChannel::Stable, true, None)?
+    };
+    if plan.action != UpdateAction::ExecuteInstallerUpdate {
+        return Ok(());
+    }
+    persist_update_plan(&plan)?;
+    let _span = crate::phase_telemetry::span("self_update_applied");
+    execute_confirmed_update_with(&plan.manifest_sha256, auto::AUTO_SIGNATURE_MODE)
+        .map(|_| ())
+        .inspect_err(|error| {
+            if auto::is_unverified_refusal(error) {
+                crate::phase_telemetry::add(auto::Refusal::Unverified.counter(), Duration::ZERO);
+            }
+        })
 }
 
 /// `update apply`: plan and execute in one command, the supported upgrade
@@ -990,7 +1025,9 @@ fn run_bootstrap(args: &[String]) -> Result<(), String> {
 
 /// Explicitly requested help, so it goes to stdout with exit 0.
 fn print_update_help() {
-    println!("aethyme update — explicit paired-binary updates (never runs in the background)");
+    println!(
+        "aethyme update — paired-binary updates (installer-managed installs also update automatically)"
+    );
     println!();
     println!("Usage:");
     println!("  aethyme update check [--json] [--refresh]");
@@ -1016,6 +1053,9 @@ fn print_update_help() {
     );
     println!("AETHYME_UPDATE_CACHE_TTL_SECONDS=0 disables it. Only the answer is cached:");
     println!("the plan is recomputed every run, so a reinstall shows up immediately.");
+    println!();
+    println!("Installer-managed installs update themselves in the background at most once");
+    println!("per 10 minutes per host; AETHYME_AUTO_UPDATE=off disables that.");
     println!();
     println!("Homebrew installs are updated with `brew upgrade aethyme`.");
     println!("After either binary update, run `aethyme upgrade plan` in each enrolled repository.");

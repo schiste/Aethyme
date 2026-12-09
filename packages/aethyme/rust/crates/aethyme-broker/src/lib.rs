@@ -111,6 +111,7 @@ pub use gate_debris::{
 };
 pub mod agent_supervisor;
 mod auto_cleanup;
+mod auto_update;
 pub mod environments;
 pub mod execution_resources;
 pub mod execution_snapshot;

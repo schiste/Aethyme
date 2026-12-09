@@ -1685,7 +1685,14 @@ pub(super) fn run_gc(parsed: Parsed) -> Result<(), UsageError> {
             ));
         }
         if action == "sweep" {
-            preflight_managed_gc_tick(&parsed)?
+            let tick = preflight_managed_gc_tick(&parsed)?;
+            if tick.is_some() {
+                // The launchd tick is the one periodic, broker-owned process
+                // on the host: it keeps releases flowing to machines with no
+                // agent sessions starting. Detached and rate limited.
+                crate::auto_update::maybe_start_background();
+            }
+            tick
         } else {
             None
         }
