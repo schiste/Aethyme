@@ -205,13 +205,13 @@ const FAST_GUARD_SUITES: &[&str] = &[
 /// fast gate runs every suite the local `fast-guards` gate does.
 #[test]
 fn release_fast_gate_runs_every_fast_guard_suite() {
-    let workflow = fs::read_to_string(repo_root().join(".github/workflows/release.yml"))
-        .expect("release.yml is readable");
+    let workflow = fs::read_to_string(repo_root().join(".github/workflows/release-fast-gates.yml"))
+        .expect("release-fast-gates.yml is readable");
     let step = workflow
         .split("- name: Run the guard suites")
         .nth(1)
         .and_then(|tail| tail.split("\n      - name:").next())
-        .expect("release.yml has a guard-suite step in its fast gate");
+        .expect("release-fast-gates.yml has a guard-suite step");
     for suite in FAST_GUARD_SUITES {
         assert!(
             step.contains(&format!("--test {suite}")),
