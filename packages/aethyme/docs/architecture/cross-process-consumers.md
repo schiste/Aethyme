@@ -177,7 +177,10 @@ registry, and `status --json` adds `port` per upstream and
 `last_listen_ms` / `http_sessions_ended` per key. Entries gain
 `require_argv`, `http_path`, `http_auth` and `http_unauthenticated`.
 Readiness of a private HTTP server is timed by the phase span
-`mcp_http_listen_wait`; each re-check after the two macOS listener
+`mcp_http_listen_wait`; on macOS each listener check adds the spans
+`mcp_listener_pcblist_read` (the `net.inet.tcp.pcblist_n` sysctl),
+`mcp_listener_netstat_fallback` (when the sysctl shows nothing) and
+`mcp_listener_lsof_user_view` (when `netstat` prints nothing too); each re-check after the two macOS listener
 snapshots raced (the group held more listeners than `netstat` showed) adds
 one `mcp_http_listen_transient_retry` count (at most five per wait; the
 hub's own watcher re-checks the same way, and its count lands only where a
