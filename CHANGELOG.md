@@ -4,6 +4,30 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.236] - 2026-12-09
+
+Fixes from analysing a week of Aethyme usage on the busiest repository: cleanup churn, slow `status`/`exec`, dependency preparation, start/finish time, binaries that lagged releases by days, and main checkouts that stayed stuck.
+
+### Added
+
+- **Signature-verified automatic updates** (#2239). Managed installs check for a newer release at most once per rate-limit window and apply it only when its signature verifies (`SignatureMode::Require`); an unverified release or a release override is refused, never applied. Opt out in the config. Counters `self_update_refused_unverified`, `self_update_skipped_release_override`, `self_update_refused_release_override`, `self_update_skipped_opt_out`, `self_update_skipped_not_managed`, `self_update_skipped_rate_limited`; spans `self_update_decide`, `self_update_check`, `self_update_applied`.
+- **Agents are warned when they edit or commit in the main checkout** (#2240). The agent hook warns at the edit or commit instead of after the sync is held. Counters `primary_checkout_edit_warned`, `primary_checkout_commit_warned`.
+- **Stuck main checkouts escalate** (#2246). A checkout held longer than `[main_checkout] stuck_hold_hours` (default 24) or more than `stuck_behind_commits` behind (default 500) is reported as `blocked`, with the reason, duration, the files in the way and the recovery commands, and agents are told at prompt boundaries (`main_checkout_stuck`). `regenerable_outputs` names generated files whose local edits are backed up and reset instead of holding the sync. `status` re-measures from already fetched refs when HEAD moved since the last attempt (span `main_checkout_state_refresh`).
+- **`aethyme broker advanced main-checkout rescue`** (#2247). A dry run by default; `--apply` saves every local commit, staged, unstaged and untracked change into a `rescue/main-checkout-<date>-<head7>` branch, verifies it against the worktree, writes a verified bundle under `.git/aethyme-rescue/`, resets to the fetched upstream and removes only untracked files the snapshot provably holds. It never pushes, never deletes ignored files and never touches `.aethyme/` runtime state; it refuses off the default branch, with a live session, or during a merge or rebase. Spans `main_checkout_rescue_snapshot`, `_verify`, `_bundle`, `_reset`, `_clean`.
+- **Commands record why they failed** (#2245): `outcome_reason` in `command-metrics.jsonl`.
+
+### Fixed
+
+- **Less cleanup churn** (#2238). Laps owned by a lane no longer count as busy (`checkout_retirement_next_run_lane_owned`), and trash catch-up backs off while busy (`checkout_trash_catchup_busy_backoff`).
+- **Cheaper `status` and `exec`** (#2241). `broker advanced exec` returns the command's exit code and records spawn errors (`exec_command_spawn_error`); blockers canonicalise paths lazily; `status` records spans; `grant_stale` resolves only pending requests and leaves resolved history alone.
+- **Dependency install slots no longer expire mid-install** (#2242): a 300 s slot TTL, non-fatal renewal and re-acquire.
+- **Upgrade plans stop reporting false customized-policy blockers** (#2244) when the policy file is the unedited generated one.
+- **Faster `finish`** (#2245): the head delivery-plan walk is bounded at 1024 commits (`head_delivery_plan_skipped_unbounded`).
+
+### Build and release
+
+- **The macOS arm64 release no longer waits for the Intel macOS build** (#2248). Phase one ("Publish the macOS release") now needs only `build-macos-aarch64`; `build-macos-x86_64` is its own job with its own fail-fast canceller, and its archive is signed with the same cosign identity and attached in phase two, before the release is marked latest. On 0.8.235 the arm64 build did not start until 604 s into the run (it queued for a free macOS runner while the Intel build held one) and phase one published at 1,753 s; phase one now needs a single macOS runner.
+
 ## [0.8.235] - 2026-12-08
 
 0.8.232, 0.8.233 and 0.8.234 were tagged but never published: their release runs stopped at the guards fast gate, at the workspace suite, and at publishing the macOS draft (see Fixed). Upgrading from 0.8.231 brings everything below.
