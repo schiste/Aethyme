@@ -53,9 +53,11 @@ Usage:
   aethyme mcp hub service install|uninstall|status [--json]
       macOS only, explicit and per user: install writes
       ~/Library/LaunchAgents/dev.aethyme.mcp-hub.plist and loads it. That
-      hub runs outside any agent's sandbox, so it refuses every attach (it
-      must never run a command a client sends) and `connect` does not use
-      it yet. uninstall removes it. status shows the unit, launchd and hub.
+      hub runs outside any agent's sandbox, so it never runs a command a
+      client sends: `connect` names the server, and the hub refuses
+      sandboxed peers, reads trusted configuration itself and runs only a
+      trusted entry. `connect` uses it when it is installed and current.
+      uninstall removes it. status shows the unit, launchd and hub.
 
 Managed servers (host file only: managed = true, match_packages,
 match_executables, repair = auto|report, args = caller|pinned, base_args):

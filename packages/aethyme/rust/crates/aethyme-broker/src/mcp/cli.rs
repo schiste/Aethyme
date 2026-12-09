@@ -76,9 +76,11 @@ Usage:
   aethyme mcp hub service install|uninstall|status [--json]
       macOS only, explicit and per user: install writes
       ~/Library/LaunchAgents/dev.aethyme.mcp-hub.plist and loads it. That
-      hub runs outside any agent's sandbox, so it refuses every attach (it
-      must never run a command a client sends) and `connect` does not use
-      it yet. uninstall removes it. status shows the unit, launchd and hub.
+      hub runs outside any agent's sandbox, so it never runs a command a
+      client sends: `connect` names the server, and the hub refuses
+      sandboxed peers, reads trusted configuration itself and runs only a
+      trusted entry. `connect` uses it when it is installed and current.
+      uninstall removes it. status shows the unit, launchd and hub.
 ";
 
 fn json_requested(args: &[String]) -> bool {
@@ -989,8 +991,12 @@ fn run_hub(args: &[String]) -> u8 {
         );
     }
     let mut config = super::hub::HubConfig::production(std::path::Path::new(directory));
-    // Outside every sandbox: never run what a client sends.
+    // Outside every sandbox: never run what a client sends. Clients attach
+    // by name instead, and the hub resolves trusted configuration itself.
     config.accept_client_commands = !launchd;
+    if launchd {
+        config.trusted = Some(super::hub_trust::TrustedAttach::production());
+    }
     match super::hub::serve(config) {
         Ok(()) => exit_status::SUCCESS,
         Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {

@@ -299,10 +299,32 @@ confirmation or `--yes --digest` matching the printed digest.
 `aethyme mcp hub service install|uninstall|status [--json]` (macOS only,
 explicit, per user) writes and loads `~/Library/LaunchAgents/dev.aethyme.mcp-hub.plist`
 (`hub serve <dir> --launchd`, no schedule, not started at load, restarted
-by launchd after a non-zero exit). Trust model: a hub runs the argv, cwd
-and environment clients send with its own privileges, so a hub outside the
-sandbox would be a sandbox escape; the `--launchd` hub therefore refuses
-every attach (`client_commands_refused`) and `connect` does not use it yet.
+by launchd after a non-zero exit). Trust model: a hub outside the sandbox
+must never run an argv, cwd or environment a client sent, or a sandboxed
+agent could run any command as the user. The `--launchd` hub therefore
+refuses every such attach (`client_commands_refused`). `connect` instead
+sends `attach_by_name` (the entry name, the scope it expects, and the
+checkout it works in, never a command) when the unit is installed and
+current, and the hub: (1) refuses a peer that is not its own user
+(`peer_uid_mismatch`), cannot be identified (`peer_unidentified`) or is
+sandboxed (`peer_sandboxed`), reading the peer's audit token with
+`LOCAL_PEERTOKEN` and asking `sandbox_check`; a missing or failing sandbox
+probe refuses too (`sandbox_check_unavailable`, `sandbox_check_failed`);
+(2) loads the entry itself from `<host state>/mcp/services.toml` and the
+named checkout's `.aethyme/mcp.toml`; (3) runs only a trusted entry (host
+entries, or repository files whose digest `aethyme mcp trust` recorded in
+`<host state>/mcp/trusted-repositories.json`) and refuses anything else with
+`untrusted_server_entry`, including a file edited after it was trusted;
+(4) resolves argv, cwd and environment from the entry and its own
+environment and recomputes the key. Refusals also include `unknown_entry`,
+`invalid_entry`, `config_scope_mismatch`, `invalid_repository`,
+`entry_not_shared`, `client_features_required` and `trust_store_unsafe` (the
+state directory or files belong to another user or are group or world
+writable). A refusal makes `connect` run its own private server, as always.
+Entries without a `cwd` run in the checkout root (or `HOME`), and
+`env_allow` names are read from the hub's environment, not the agent's. The
+trusted files sit in the owner's host state directory, outside every agent
+workspace and the paths agent sandboxes open for writing.
 `status --json` is `aethyme.mcp-hub-service/v1`. A hub whose socket (or
 state directory) disappears stops its upstreams and exits within 10 seconds.
 

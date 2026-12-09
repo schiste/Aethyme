@@ -7,14 +7,15 @@
 //! instead, so it never inherits an agent's sandbox and can read the
 //! Keychain.
 //!
-//! Trust model: a hub runs the argv, cwd and environment an attaching
-//! client sends, with the hub's own privileges. Outside every sandbox that
-//! would let a sandboxed agent run any command as the user, so the unit
-//! starts `hub serve <dir> --launchd`, which refuses every attach
-//! (`client_commands_refused`) until a hub can load and verify trusted
-//! configuration itself. Consequently `connect` does not route through this
-//! agent yet and starts the hub the old way; installing it is harmless but
-//! not yet useful. See [`super::hub`].
+//! Trust model: a hub never runs the argv, cwd or environment a client
+//! sends. Outside every sandbox that would let a sandboxed agent run any
+//! command as the user, so the unit starts `hub serve <dir> --launchd`,
+//! which refuses such attaches (`client_commands_refused`). `connect`
+//! instead names the server (`attach_by_name`); the hub refuses sandboxed or
+//! foreign peers, loads the configuration itself, runs only a trusted entry
+//! and recomputes the key. See [`super::hub_trust`]. `connect` uses this
+//! agent only when it is installed and current, and starts the hub through
+//! `launchctl kickstart`; otherwise it starts a hub with `hub launch`.
 //!
 //! Nothing here installs itself: `aethyme mcp hub service install` writes
 //! `~/Library/LaunchAgents/dev.aethyme.mcp-hub.plist` and bootstraps it,
@@ -143,7 +144,10 @@ fn domain(plan: &Plan) -> String {
 /// environment is not compared: it is whatever the installing caller had,
 /// and every agent's differs.
 fn unit_is_current(plan: &Plan) -> io::Result<bool> {
-    Ok(read_unit(plan)?.is_some_and(|unit| unit.contains(&program_block(plan).unwrap_or_default())))
+    Ok(
+        read_unit(plan)?
+            .is_some_and(|unit| unit.contains(&program_block(plan).unwrap_or_default())),
+    )
 }
 
 /// Whether the unit file on disk is exactly what `plan` renders.
@@ -285,6 +289,47 @@ pub(crate) fn uninstall_with(plan: &Plan, run: Runner<'_>) -> io::Result<bool> {
     Ok(was_loaded || existed)
 }
 
+/// Whether an installed unit starts this binary on `directory`, read from the
+/// unit file alone (no `launchctl`). `connect` asks this on every attach, so
+/// it must stay cheap; whether launchd has the job loaded is learned only
+/// when nobody answers on the socket and `kickstart` is tried.
+#[cfg(target_os = "macos")]
+pub(crate) fn service_ready(directory: &Path) -> bool {
+    let _span = crate::phase_telemetry::span("mcp_hub_service_ready");
+    current_plan(directory)
+        .and_then(|plan| unit_is_current(&plan))
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn service_ready(_directory: &Path) -> bool {
+    false
+}
+
+/// Start the launchd agent's hub: `launchctl kickstart`, which refuses when
+/// the job is not bootstrapped. Whether the hub then answers is up to the
+/// caller's wait.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn kickstart_with(plan: &Plan, run: Runner<'_>) -> bool {
+    let _span = crate::phase_telemetry::span("mcp_hub_service_kickstart");
+    matches!(
+        run(&["kickstart".to_string(), target(plan)]),
+        Ok(Observation::Success)
+    )
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn start(directory: &Path) -> bool {
+    current_plan(directory)
+        .map(|plan| kickstart_with(&plan, &crate::scheduled_service::launchd::launchctl))
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn start(_directory: &Path) -> bool {
+    false
+}
+
 fn current_plan(directory: &Path) -> io::Result<Plan> {
     // SAFETY: getuid takes no arguments and cannot fail.
     let uid = unsafe { libc::getuid() };
@@ -303,7 +348,8 @@ fn current_plan(directory: &Path) -> io::Result<Plan> {
 
 #[cfg(target_os = "macos")]
 fn directory_for_cli() -> io::Result<PathBuf> {
-    super::hub_client::hub_directory().ok_or_else(|| invalid("the host state directory is unusable"))
+    super::hub_client::hub_directory()
+        .ok_or_else(|| invalid("the host state directory is unusable"))
 }
 
 /// `aethyme mcp hub service install|uninstall|status [--json]`.
@@ -329,12 +375,19 @@ pub fn run(args: &[String]) -> u8 {
         match action.map(String::as_str) {
             Some("install") => match install_with(&plan, run) {
                 Ok(unchanged) => {
-                    let note = if unchanged { "already installed" } else { "installed" };
+                    let note = if unchanged {
+                        "already installed"
+                    } else {
+                        "installed"
+                    };
                     if json_output {
-                        println!("{}", json!({"schema": SCHEMA, "label": LABEL, "result": note, "unit_path": plan.unit_path}));
+                        println!(
+                            "{}",
+                            json!({"schema": SCHEMA, "label": LABEL, "result": note, "unit_path": plan.unit_path})
+                        );
                     } else {
                         println!(
-                            "mcp hub service: {note} ({}); the hub starts on the next shared `connect`",
+                            "mcp hub service: {note} ({}); the next shared `connect` starts the hub through launchd",
                             plan.unit_path.display()
                         );
                     }
@@ -346,7 +399,10 @@ pub fn run(args: &[String]) -> u8 {
                 Ok(existed) => {
                     let note = if existed { "removed" } else { "not installed" };
                     if json_output {
-                        println!("{}", json!({"schema": SCHEMA, "label": LABEL, "result": note}));
+                        println!(
+                            "{}",
+                            json!({"schema": SCHEMA, "label": LABEL, "result": note})
+                        );
                     } else {
                         println!("mcp hub service: {note}");
                     }
@@ -367,16 +423,21 @@ pub fn run(args: &[String]) -> u8 {
                         };
                         println!(
                             "mcp hub service: {}, {}, {loaded}; hub {}",
-                            if status.installed { "installed" } else { "not installed" },
+                            if status.installed {
+                                "installed"
+                            } else {
+                                "not installed"
+                            },
                             if status.installed && !status.current {
                                 "from another build or environment (connect ignores it; run install again)"
                             } else {
                                 "current"
                             },
-                            hub.as_ref().map_or("not running".to_string(), |hub| format!(
-                                "running (pid {})",
-                                hub.get("pid").and_then(Value::as_u64).unwrap_or(0)
-                            )),
+                            hub.as_ref()
+                                .map_or("not running".to_string(), |hub| format!(
+                                    "running (pid {})",
+                                    hub.get("pid").and_then(Value::as_u64).unwrap_or(0)
+                                )),
                         );
                     }
                     exit_status::SUCCESS
@@ -485,7 +546,16 @@ mod tests {
         let directory = &fixture.plan.directory;
         assert!(plan(Path::new("/var/root"), 0, exe, directory, &[]).is_err());
         assert!(plan(Path::new("home"), 501, exe, directory, &[]).is_err());
-        assert!(plan(&fixture.plan.home, 501, Path::new("aethyme"), directory, &[]).is_err());
+        assert!(
+            plan(
+                &fixture.plan.home,
+                501,
+                Path::new("aethyme"),
+                directory,
+                &[]
+            )
+            .is_err()
+        );
         assert!(plan(&fixture.plan.home, 501, exe, Path::new("hub"), &[]).is_err());
     }
 
@@ -503,8 +573,15 @@ mod tests {
             render_unit(&fixture.plan).unwrap()
         );
         let calls = fixture.calls();
-        assert!(calls.iter().any(|call| call.starts_with("bootstrap gui/501 ")));
-        assert!(!calls.iter().any(|call| call.starts_with("bootout")), "{calls:?}");
+        assert!(
+            calls
+                .iter()
+                .any(|call| call.starts_with("bootstrap gui/501 "))
+        );
+        assert!(
+            !calls.iter().any(|call| call.starts_with("bootout")),
+            "{calls:?}"
+        );
         // Installed and loaded: nothing to do.
         fixture.calls.borrow_mut().clear();
         assert!(install_with(&fixture.plan, &fixture.runner(true)).unwrap());
@@ -546,7 +623,12 @@ mod tests {
         install_with(&fixture.plan, &fixture.runner(false)).unwrap();
         fixture.calls.borrow_mut().clear();
         assert!(uninstall_with(&fixture.plan, &fixture.runner(true)).unwrap());
-        assert!(fixture.calls().iter().any(|call| call.starts_with("bootout")));
+        assert!(
+            fixture
+                .calls()
+                .iter()
+                .any(|call| call.starts_with("bootout"))
+        );
         assert!(!fixture.plan.unit_path.exists());
     }
 
@@ -563,6 +645,21 @@ mod tests {
         // Installing again from that caller rewrites the unit.
         fixture.calls.borrow_mut().clear();
         assert!(!install_with(&other, &fixture.runner(true)).unwrap());
-        assert!(fs::read_to_string(&other.unit_path).unwrap().contains("/opt/other/bin"));
+        assert!(
+            fs::read_to_string(&other.unit_path)
+                .unwrap()
+                .contains("/opt/other/bin")
+        );
+    }
+
+    #[test]
+    fn kickstart_asks_launchd_for_this_job_and_reports_a_refusal() {
+        let fixture = Fixture::new();
+        assert!(kickstart_with(&fixture.plan, &fixture.runner(true)));
+        assert_eq!(fixture.calls(), ["kickstart gui/501/dev.aethyme.mcp-hub"]);
+        let refuse = |_: &[String]| -> io::Result<Observation> { Ok(Observation::Refused) };
+        assert!(!kickstart_with(&fixture.plan, &refuse));
+        let unknown = |_: &[String]| -> io::Result<Observation> { Ok(Observation::Unknown) };
+        assert!(!kickstart_with(&fixture.plan, &unknown));
     }
 }

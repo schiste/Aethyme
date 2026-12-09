@@ -24,6 +24,8 @@
 //! - [`envfile`]: `KEY=VALUE` files read without a shell.
 //! - [`telemetry`]: phase timings, outcomes and remembered resolutions under
 //!   `<host state>/mcp/`.
+//! - [`hub_trust`]: how a hub outside every sandbox (the launchd agent)
+//!   resolves trusted configuration itself and refuses sandboxed peers.
 //! - [`jsonrpc`], [`mux`], [`hub`] and [`hub_client`]: the shared hub for
 //!   `mode = "shared"` stdio servers: framing, multiplexing rules, the hub
 //!   process, and `connect`'s side of it.
@@ -41,6 +43,7 @@ pub mod http;
 pub mod hub;
 pub mod hub_client;
 pub mod hub_service;
+pub mod hub_trust;
 pub mod identity;
 pub mod jsonrpc;
 pub mod key;
