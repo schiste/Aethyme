@@ -189,6 +189,30 @@ fn warn_broken_hooks_path(repo: &Path) {
     }
 }
 
+/// A broken agent MCP config does not fail verification: it lives in the
+/// user's home, not in the repository. Read-only.
+fn warn_broken_mcp_configs(repo: &Path) {
+    for finding in aethyme_broker::mcp_config_hygiene::inspect_for_repository(repo) {
+        let owner = finding
+            .owner
+            .as_deref()
+            .map(|owner| format!(" ({owner})"))
+            .unwrap_or_default();
+        eprintln!(
+            "warning: MCP server {} in {} [{}]: {} {} {}{owner}",
+            finding.server,
+            finding.config_file,
+            finding.scope,
+            finding.field,
+            finding.path,
+            finding.problem()
+        );
+        eprintln!(
+            "  fix: point the entry at a stable checkout, then restart the agents that loaded it (Codex has no MCP reload)"
+        );
+    }
+}
+
 fn verify_repository(repo: &Path) -> u8 {
     if let Err(error) = crate::repository_upgrade::verify_current_marker(
         repo,
@@ -205,6 +229,7 @@ fn verify_repository(repo: &Path) -> u8 {
     if verified != 0 {
         return verified;
     }
+    warn_broken_mcp_configs(repo);
     in_repo(repo, || {
         aethyme_broker::cli::run_resolved(&["certify".to_string()])
     })
@@ -433,6 +458,7 @@ fn verify_local_repository(repo: &Path) -> u8 {
             return 1;
         }
     }
+    warn_broken_mcp_configs(repo);
     in_repo(repo, || {
         aethyme_broker::cli::run_resolved(&["certify".to_string()])
     })

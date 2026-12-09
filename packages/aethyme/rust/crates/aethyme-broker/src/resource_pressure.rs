@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
 use std::time::Duration;
 
+use crate::mcp_processes::{self, BrokerEvidence, McpReport, ProcRow, ReclaimOptions};
 use crate::session_holder::{AgentProcess, ProcessTable};
 
 pub(crate) const SESSION_LIMIT: usize = 200;
@@ -46,6 +47,10 @@ pub(crate) struct Report {
     omitted_groups: usize,
     memory_observation: &'static str,
     groups: Vec<Group>,
+    /// MCP server processes and their browser children, attributed to the
+    /// agent process that owns them. Additive to the v1 schema; `null` when
+    /// the process table could not be read.
+    mcp: Option<McpReport>,
     /// Shared preparation-cache rotation recoveries recorded on this host
     /// (#1236); empty when none is recorded.
     pub(crate) preparation_rotation_recovery: Vec<crate::RotationRecoveryRecord>,
@@ -146,7 +151,29 @@ impl MemorySnapshot {
         })
     }
 
+    fn proc_rows(&self) -> Vec<ProcRow> {
+        self.rows
+            .iter()
+            .filter_map(|(&pid, &(ppid, rss_bytes))| {
+                let identity = self.identities.process(pid)?;
+                Some(ProcRow {
+                    pid,
+                    ppid,
+                    rss_bytes,
+                    started: identity.started,
+                    command: identity.command,
+                })
+            })
+            .collect()
+    }
+
     fn capture() -> Option<Self> {
+        let mut snapshot = Self::capture_rows()?;
+        snapshot.footprints = physical_footprints(snapshot.rows.keys().copied());
+        Some(snapshot)
+    }
+
+    fn capture_rows() -> Option<Self> {
         let output = crate::bounded_output::output_limited(
             Command::new(crate::system_programs::ps()).args([
                 "-A",
@@ -164,9 +191,7 @@ impl MemorySnapshot {
         if !output.status.success() {
             return None;
         }
-        let mut snapshot = Self::parse(std::str::from_utf8(&output.stdout).ok()?)?;
-        snapshot.footprints = physical_footprints(snapshot.rows.keys().copied());
-        Some(snapshot)
+        Self::parse(std::str::from_utf8(&output.stdout).ok()?)
     }
 
     /// Footprint total per root, or `None` for a root with any process whose
@@ -235,13 +260,30 @@ impl Report {
             omitted_groups: 0,
             memory_observation: "session_inventory_over_budget",
             groups: Vec::new(),
+            mcp: None,
             preparation_rotation_recovery: Vec::new(),
         }
     }
 
-    pub(crate) fn capture(owners: Vec<Owner>) -> Self {
+    /// Attribution only: with the session inventory over budget there is no
+    /// broker evidence to protect active agents, so a reclaim is refused.
+    pub(crate) fn attach_mcp_without_broker_evidence(&mut self) {
+        self.mcp = MemorySnapshot::capture_rows()
+            .map(|snapshot| mcp_processes::build(&snapshot.proc_rows()));
+    }
+
+    pub(crate) fn capture(owners: Vec<Owner>, reclaim: Option<ReclaimOptions>) -> Self {
         let snapshot = MemorySnapshot::capture();
-        Self::from_snapshot(owners, snapshot.as_ref())
+        let evidence = broker_evidence(&owners, snapshot.as_ref());
+        let mut report = Self::from_snapshot(owners, snapshot.as_ref());
+        if let Some(snapshot) = snapshot.as_ref() {
+            let mut mcp = mcp_processes::build(&snapshot.proc_rows());
+            if let Some(options) = reclaim {
+                mcp_processes::reclaim(&mut mcp, options, &evidence, &mut mcp_processes::SystemHost);
+            }
+            report.mcp = Some(mcp);
+        }
+        report
     }
 
     fn from_snapshot(owners: Vec<Owner>, snapshot: Option<&MemorySnapshot>) -> Self {
@@ -350,9 +392,43 @@ impl Report {
                 "unavailable_or_incomplete_swap_unmeasured"
             },
             groups,
+            mcp: None,
             preparation_rotation_recovery: Vec::new(),
         }
     }
+}
+
+/// What the broker records about each agent pid whose recorded identity still
+/// matches the live process; a pid whose identity differs lends no evidence.
+fn broker_evidence(
+    owners: &[Owner],
+    snapshot: Option<&MemorySnapshot>,
+) -> BTreeMap<i64, BrokerEvidence> {
+    let mut evidence: BTreeMap<i64, BrokerEvidence> = BTreeMap::new();
+    let Some(snapshot) = snapshot else {
+        return evidence;
+    };
+    for owner in owners {
+        let Some(holder) = owner.holder.as_ref() else {
+            continue;
+        };
+        if snapshot.identities.process(holder.pid).as_ref() != Some(holder) {
+            continue;
+        }
+        let entry = evidence.entry(holder.pid).or_default();
+        entry.active_owner |= !owner.inactive;
+        entry.min_idle_ms = Some(
+            entry
+                .min_idle_ms
+                .map_or(owner.idle_ms, |seen| seen.min(owner.idle_ms)),
+        );
+    }
+    evidence
+}
+
+/// The process table as plain rows, for MCP attribution.
+pub(crate) fn capture_proc_rows() -> Option<Vec<ProcRow>> {
+    MemorySnapshot::capture_rows().map(|snapshot| snapshot.proc_rows())
 }
 
 #[cfg(test)]

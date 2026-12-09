@@ -3067,6 +3067,7 @@ impl Broker {
             }
             RetireOutcome::Kept(_) => {}
             RetireOutcome::RetiredClean | RetireOutcome::RetiredForced => {
+                self.warn_mcp_config_references(session_id);
                 self.forget_keep(session_id);
                 if finish_keep.is_some() {
                     crate::warn_unrecorded(
@@ -3084,6 +3085,31 @@ impl Broker {
             }
         }
         Ok(outcome)
+    }
+
+    /// Warn, once per retired checkout, about every MCP config entry that
+    /// pointed into it. Retirement already happened and is never blocked by
+    /// this: the entry is what the user must repair, and agents that loaded
+    /// it must be restarted (Codex has no MCP reload).
+    fn warn_mcp_config_references(&self, session_id: i64) {
+        let Ok(session) = self.store_ref().session(session_id) else {
+            return;
+        };
+        let worktree = PathBuf::from(&session.worktree_path);
+        let references = self
+            .mcp_config_findings()
+            .into_iter()
+            .filter(|finding| Path::new(&finding.path).starts_with(&worktree));
+        for finding in references {
+            crate::phase_telemetry::add(
+                "checkout_retirement_mcp_config_reference",
+                std::time::Duration::ZERO,
+            );
+            eprintln!(
+                "warning: retired session {session_id}'s checkout, which MCP server {} in {} still references ({} {}); repair that entry and restart the agents that loaded it",
+                finding.server, finding.config_file, finding.field, finding.path
+            );
+        }
     }
 
     /// Whether the tombstone at `path` has done its job: the archive it

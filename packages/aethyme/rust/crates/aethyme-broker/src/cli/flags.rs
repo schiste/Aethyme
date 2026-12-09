@@ -45,6 +45,7 @@ pub(super) const VALUE_FLAGS: &[&str] = &[
     "--grant-out",
     "--head",
     "--id",
+    "--idle-hours",
     "--keep-days",
     "--key",
     "--kind",
@@ -364,7 +365,7 @@ pub(super) const FLAG_RULES: &[(&str, &[&str])] = &[
     ),
     ("resources plan", &["--wait", "--grant-out"]),
     ("resources explain", &["--wait", "--grant-out"]),
-    ("resources pressure", &[]),
+    ("resources pressure", &["--reclaim-mcp", "--idle-hours", "--apply"]),
     ("resources acquire", &["--wait", "--grant-out"]),
     ("resources run", &["--wait", "--cleanup-command", "--"]),
     (
