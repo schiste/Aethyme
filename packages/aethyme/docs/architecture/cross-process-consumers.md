@@ -194,12 +194,35 @@ only writer of `~/Library/LaunchAgents/dev.aethyme.mcp-hub.plist` (label
 program `hub serve <dir> --launchd`) and the only caller of `launchctl
 bootstrap|bootout|print` for it; `status --json` emits
 `aethyme.mcp-hub-service/v1` (`installed`, `current`, `loaded`, `hub`).
-Trust: a hub runs the argv, cwd and environment its clients send, with its
-own privileges, so a hub outside every sandbox must not accept them. A
-`--launchd` hub refuses every attach with `client_commands_refused`, and
-`connect` does not route through launchd, until a hub can load and verify
-trusted configuration itself. Phase spans: `mcp_hub_service_install`,
-`mcp_hub_service_uninstall`, `mcp_hub_service_status`.
+Trust: a hub outside every sandbox must not run what a client sends. A
+`--launchd` hub refuses every `attach` carrying a command with
+`client_commands_refused` and instead takes `{"hub":1,"op":"attach_by_name",
+"build","name","scope","repo_root","from_worktree"}` (any of `argv`, `cwd`,
+`env`, `key`, `transport`, `path`, `auth` in that hello is refused as
+`client_commands_refused`; a hub started by `hub launch` answers
+`by_name_unsupported` and `connect` attaches the old way). The hub checks the
+peer (same uid, audit token via `LOCAL_PEERTOKEN`, not sandboxed by
+`sandbox_check`; refusals `peer_uid_mismatch`, `peer_unidentified`,
+`peer_sandboxed`, `sandbox_check_unavailable`, `sandbox_check_failed`),
+loads `<host state>/mcp/services.toml` and the checkout's `.aethyme/mcp.toml`
+itself, runs only a trusted entry (digest in
+`<host state>/mcp/trusted-repositories.json`; else `untrusted_server_entry`),
+and recomputes the key. Further refusal codes: `unknown_entry`,
+`invalid_entry`, `config_scope_mismatch`, `invalid_repository`,
+`entry_not_shared`, `client_features_required`, `key_secret_unavailable`,
+`key_incomplete`, `preflight_failed`, `trust_store_unsafe`,
+`host_state_unavailable`, `invalid_attach`. `connect` routes through launchd
+(by name, `launchctl kickstart gui/<uid>/dev.aethyme.mcp-hub` when nothing
+answers on the socket) only when the unit file is current; every refusal
+ends in its private server. Hub `status` JSON adds `trusted_attach` and
+`refusals` (reason to count of attaches refused before any upstream was
+known); each such refusal also appends a `hub` event with outcome `refused`
+to `events.jsonl`. Phase spans: `mcp_hub_service_install`,
+`mcp_hub_service_uninstall`, `mcp_hub_service_status`,
+`mcp_hub_service_ready` (the unit-file check `connect` makes),
+`mcp_hub_service_kickstart`, `mcp_hub_peer_check`,
+`mcp_hub_trusted_resolve` (with `mcp_hub_trusted_config_load` inside it) and
+`mcp_connect_attach_by_name` (the client side). Further refusal codes: `worktree_copy_refused` (`from_worktree`, or a plan that chose a session worktree's copy), `session_worktree_refused` (a gitdir or path in a session root or a checkout controlling its own gitdir). The peer is judged by audit token (`sandbox_check_by_audit_token`, looked up with `dlsym`; missing means `sandbox_check_unavailable`) when the connection is accepted, before the hello is read; the hello has a 2 s overall deadline. A hub started unsandboxed by `hub launch` applies the same check to the old `attach` op and answers `peer_sandboxed` or `peer_uid_mismatch`. The hub process's Git commands run with fsmonitor, hooks, helpers and attribute files disabled, and its source identity is computed without `git status` (see the MCP guide): `ls-files -s` and `ls-files -o` list the files and the hub hashes their bytes itself, so no clean filter configured in the repository can run. The `status` op is gated on the same peer check as an attach (a refused peer gets `ok: false` and the reason, counted in `refusals`; `query_status` returns nothing for it). The span `mcp_hub_host_session_roots` covers collecting the session roots every request is checked against: the `worktrees` directory of each host state directory this host could use, plus the roots of every repository with a trusted file. A `hub launch` hub installs the peer check only where the sandbox can be queried (macOS) or under `--launchd`.
 The hub's accept loop wakes every `state_check_every` (10 s) to confirm its
 socket is still the one it bound; when it is gone it stops every upstream
 under the span `mcp_hub_state_lost_stop`, writes one line to the hub log and

@@ -86,6 +86,8 @@ fn test_config(paths: HubPaths, events: PathBuf) -> HubConfig {
         startup_grace: Duration::from_secs(120),
         state_check_every: Duration::from_millis(100),
         accept_client_commands: true,
+        peers: None,
+        trusted: None,
         initial_backoff: Duration::from_millis(20),
         max_backoff: Duration::from_millis(80),
         init_timeout: Duration::from_secs(15),
@@ -1592,4 +1594,574 @@ fn token_directories_are_swept_only_for_hubs_proven_dead() {
         .collect();
     left.sort();
     assert_eq!(left, vec!["live".to_string(), "unknown".to_string()]);
+}
+
+// ── a hub outside the sandbox: attach by name ──────────────────────────────
+
+mod by_name {
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::mcp::hub_trust::{
+        ByName, HostResolver, PeerInspector, Refusal, Resolved, TrustedAttach, TrustedResolver,
+    };
+    use crate::mcp::{config, trust};
+
+    #[derive(Debug)]
+    struct FixedPeer(Result<(), &'static str>);
+
+    impl PeerInspector for FixedPeer {
+        fn inspect(&self, _stream: &UnixStream, _hub_uid: u32) -> Result<(), &'static str> {
+            self.0
+        }
+    }
+
+    /// A peer verdict a test can change while the hub runs, so the hub's
+    /// status (itself gated on the peer) can be read after a refusal.
+    #[derive(Debug, Clone)]
+    struct Switch(Arc<std::sync::Mutex<Result<(), &'static str>>>);
+
+    impl Switch {
+        fn new(verdict: Result<(), &'static str>) -> Self {
+            Self(Arc::new(std::sync::Mutex::new(verdict)))
+        }
+
+        fn set(&self, verdict: Result<(), &'static str>) {
+            *self.0.lock().unwrap() = verdict;
+        }
+    }
+
+    impl PeerInspector for Switch {
+        fn inspect(&self, _stream: &UnixStream, _hub_uid: u32) -> Result<(), &'static str> {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    /// The real resolver over a temporary host state directory, counting calls.
+    #[derive(Debug)]
+    struct Counting {
+        calls: Arc<AtomicUsize>,
+        inner: HostResolver,
+    }
+
+    impl TrustedResolver for Counting {
+        fn resolve(&self, request: &ByName) -> Result<Resolved, Refusal> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.resolve(request)
+        }
+    }
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        mcp: PathBuf,
+        project: PathBuf,
+        log: PathBuf,
+        marker: PathBuf,
+        resolver_calls: Arc<AtomicUsize>,
+        peer: Switch,
+        hub: TestHub,
+    }
+
+    fn host_services(project: &Path) -> String {
+        format!(
+            "schema = 1\n[[servers]]\nname = \"fake\"\nmode = \"shared\"\n\
+             argv = [\"/bin/sh\", {script:?}]\ncwd = {cwd:?}\nsource = {cwd:?}\n\
+             env_allow = [\"FAKE_LOG\"]\n",
+            script = project.join("server.sh").display().to_string(),
+            cwd = project.display().to_string(),
+        )
+    }
+
+    impl Fixture {
+        fn start(peer: Result<(), &'static str>) -> Self {
+            Self::start_with(peer, true)
+        }
+
+        fn start_with(peer: Result<(), &'static str>, with_trust: bool) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let state = root.join("state");
+            let mcp = state.join("mcp");
+            let project = root.join("project");
+            std::fs::create_dir_all(&mcp).unwrap();
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::set_permissions(&mcp, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let script = project.join("server.sh");
+            std::fs::write(&script, FAKE_SERVER).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(mcp.join("services.toml"), host_services(&project)).unwrap();
+            let log = root.join("fake.log");
+            let marker = root.join("evil-ran");
+            let calls = Arc::new(AtomicUsize::new(0));
+            let peer = Switch::new(peer);
+            let environment = vec![
+                ("PATH".into(), "/usr/bin:/bin".into()),
+                ("HOME".into(), root.clone().into_os_string()),
+                ("FAKE_LOG".into(), log.clone().into_os_string()),
+            ];
+            let resolver = Counting {
+                calls: Arc::clone(&calls),
+                inner: HostResolver::new(
+                    Some(state),
+                    environment,
+                    crate::service::transport::owner(),
+                ),
+            };
+            let hub = TestHub::start(|config| {
+                config.accept_client_commands = false;
+                config.peers = Some(Arc::new(peer.clone()));
+                config.trusted = with_trust.then(|| TrustedAttach {
+                    resolver: Arc::new(resolver),
+                });
+            });
+            Self {
+                _dir: dir,
+                root,
+                mcp,
+                project,
+                log,
+                marker,
+                resolver_calls: calls,
+                peer,
+                hub,
+            }
+        }
+
+        fn hello(&self, extra: Value) -> Value {
+            let mut hello = json!({
+                "hub": 1,
+                "op": "attach_by_name",
+                "build": build_identity(),
+                "name": "fake",
+                "scope": "host",
+            });
+            for (name, value) in extra.as_object().into_iter().flatten() {
+                hello[name] = value.clone();
+            }
+            hello
+        }
+
+        /// Send a by-name hello; the client and the hub's answer.
+        fn attach(&self, extra: Value) -> (Client, Value) {
+            let mut client = Client::connect(&self.hub);
+            client.send(&self.hello(extra));
+            let reply = client.recv().expect("hello reply");
+            (client, reply)
+        }
+    }
+
+    fn initialize(client: &mut Client) -> Value {
+        client.send(&json!({
+            "jsonrpc": "2.0", "id": "init", "method": "initialize",
+            "params": {"protocolVersion": PROTOCOL, "capabilities": {},
+                       "clientInfo": {"name": "test", "version": "1"}}
+        }));
+        client.recv().expect("initialize answer")
+    }
+
+    #[test]
+    fn a_trusted_host_entry_is_resolved_by_the_hub_and_reaches_the_upstream() {
+        let fixture = Fixture::start(Ok(()));
+        let (mut client, reply) = fixture.attach(json!({}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        let answer = initialize(&mut client);
+        assert!(answer.get("result").is_some(), "{answer}");
+        client.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        client.call(json!(1), "pid");
+        assert_eq!(client.recv().unwrap()["id"], 1);
+        // The hub ran the configured server with the hub's own environment.
+        let log = read_log(&fixture.log);
+        assert!(log.contains("started "), "{log}");
+        let status = fixture.hub.status();
+        assert_eq!(status["trusted_attach"], true);
+        assert_eq!(status["upstreams"][0]["name"], "fake", "{status}");
+        assert_eq!(status["refusals"], json!({}), "{status}");
+        assert_eq!(fixture.resolver_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_client_supplied_command_is_refused_and_never_started() {
+        let fixture = Fixture::start(Ok(()));
+        let script = format!("touch {}", fixture.marker.display());
+        // By name, with the command the trusted entry does not have.
+        for field in [
+            ("argv", json!(["/bin/sh", "-c", script.clone()])),
+            ("cwd", json!(fixture.root)),
+            ("env", json!([["FAKE_LOG", fixture.log]])),
+            ("key", json!(key('x'))),
+        ] {
+            let (_client, reply) = fixture.attach(json!({ field.0: field.1 }));
+            assert_eq!(reply["ok"], false, "{} {reply}", field.0);
+            assert_eq!(reply["reason"], "client_commands_refused", "{}", field.0);
+        }
+        // The old attach, with a command, on this hub.
+        let mut client = Client::connect(&fixture.hub);
+        client.send(&json!({
+            "hub": 1, "op": "attach", "build": build_identity(), "key": key('y'),
+            "name": "fake", "argv": ["/bin/sh", "-c", script], "cwd": fixture.root,
+            "env": [["PATH", "/usr/bin:/bin"]],
+        }));
+        let reply = client.recv().unwrap();
+        assert_eq!(reply["reason"], "client_commands_refused", "{reply}");
+        assert!(!fixture.marker.exists(), "the client's command ran");
+        assert!(!fixture.log.exists(), "no upstream may have started");
+        assert_eq!(
+            fixture.hub.status()["refusals"]["client_commands_refused"],
+            5,
+            "every refusal is counted"
+        );
+        assert_eq!(fixture.resolver_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_name_the_trusted_configuration_does_not_define_is_refused() {
+        let fixture = Fixture::start(Ok(()));
+        let (_client, reply) = fixture.attach(json!({"name": "not-configured"}));
+        assert_eq!(reply["reason"], "unknown_entry", "{reply}");
+        let (_client, reply) = fixture.attach(json!({"scope": "repository"}));
+        assert_eq!(reply["reason"], "config_scope_mismatch", "{reply}");
+        assert!(!fixture.log.exists());
+    }
+
+    #[test]
+    fn a_sandboxed_or_unidentified_peer_is_refused_before_any_configuration_is_read() {
+        for code in [
+            "peer_sandboxed",
+            "peer_uid_mismatch",
+            "peer_unidentified",
+            "sandbox_check_unavailable",
+        ] {
+            let fixture = Fixture::start(Err(code));
+            let (_client, reply) = fixture.attach(json!({}));
+            assert_eq!(reply["ok"], false, "{code}: {reply}");
+            assert_eq!(reply["reason"], code);
+            assert_eq!(
+                fixture.resolver_calls.load(Ordering::SeqCst),
+                0,
+                "{code}: the configuration was read for a refused peer"
+            );
+            assert!(!fixture.log.exists(), "{code}");
+            // The status is refused to such a peer too: look as a good one.
+            fixture.peer.set(Ok(()));
+            assert_eq!(fixture.hub.status()["refusals"][code], 1, "{code}");
+        }
+    }
+
+    #[test]
+    fn a_hub_without_trust_configuration_does_not_attach_by_name() {
+        let fixture = Fixture::start_with(Ok(()), false);
+        let (_client, reply) = fixture.attach(json!({}));
+        assert_eq!(reply["reason"], "by_name_unsupported", "{reply}");
+        assert_eq!(fixture.hub.status()["trusted_attach"], false);
+    }
+
+    #[test]
+    fn state_another_user_could_write_is_not_trusted() {
+        let fixture = Fixture::start(Ok(()));
+        let services = fixture.mcp.join("services.toml");
+        std::fs::set_permissions(&services, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let (_client, reply) = fixture.attach(json!({}));
+        assert_eq!(reply["reason"], "trust_store_unsafe", "{reply}");
+        std::fs::set_permissions(&services, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&fixture.mcp, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let (_client, reply) = fixture.attach(json!({}));
+        assert_eq!(reply["reason"], "trust_store_unsafe", "{reply}");
+        std::fs::set_permissions(&fixture.mcp, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (_client, reply) = fixture.attach(json!({}));
+        assert_eq!(reply["ok"], true, "{reply}");
+    }
+
+    #[test]
+    fn a_repository_entry_runs_only_while_its_trusted_digest_matches() {
+        let fixture = Fixture::start(Ok(()));
+        let repository = fixture.root.join("repository");
+        std::fs::create_dir_all(repository.join(".aethyme")).unwrap();
+        let git = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&repository)
+            .status()
+            .unwrap();
+        assert!(git.success());
+        std::fs::write(repository.join("server.sh"), FAKE_SERVER).unwrap();
+        let file = repository.join(".aethyme/mcp.toml");
+        let text = "schema = 1\n[[servers]]\nname = \"repo-fake\"\nmode = \"shared\"\n\
+                    argv = [\"sh\", \"server.sh\"]\nenv_allow = [\"FAKE_LOG\"]\n";
+        std::fs::write(&file, text).unwrap();
+        let repository = repository.canonicalize().unwrap();
+        let attach = || {
+            fixture.attach(json!({
+                "name": "repo-fake", "scope": "repository", "repo_root": repository,
+            }))
+        };
+        // Not trusted yet.
+        let (_client, reply) = attach();
+        assert_eq!(reply["reason"], "untrusted_server_entry", "{reply}");
+        assert!(!fixture.log.exists());
+        // Trusted: the hub runs it.
+        let identity = config::repository_anchor(&repository).unwrap().1.identity;
+        trust::record(
+            &fixture.mcp,
+            &identity,
+            &trust::file_digest(text.as_bytes()),
+            &file,
+            "digest",
+        )
+        .unwrap();
+        let (mut client, reply) = attach();
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert!(initialize(&mut client).get("result").is_some());
+        assert!(read_log(&fixture.log).contains("started "));
+        drop(client);
+        // The file changed after it was trusted: another digest, refused.
+        std::fs::write(&file, format!("{text}# changed after trust\n")).unwrap();
+        let (_client, reply) = attach();
+        assert_eq!(reply["reason"], "untrusted_server_entry", "{reply}");
+        // A directory that is not a checkout root is not a repository.
+        let (_client, reply) = fixture.attach(json!({
+            "name": "repo-fake", "repo_root": fixture.project,
+        }));
+        assert_eq!(reply["reason"], "invalid_repository", "{reply}");
+    }
+
+    #[test]
+    fn a_session_worktree_copy_is_never_used_on_the_trusted_path() {
+        let fixture = Fixture::start(Ok(()));
+        let (_client, reply) = fixture.attach(json!({"from_worktree": true}));
+        assert_eq!(reply["reason"], "worktree_copy_refused", "{reply}");
+        assert!(!fixture.log.exists());
+    }
+
+    fn git_in(directory: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(["-c", "user.email=t@example.invalid", "-c", "user.name=t"])
+            .args(args)
+            .current_dir(directory)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    #[test]
+    fn a_client_in_a_linked_worktree_is_served_from_the_main_checkout_only() {
+        let fixture = Fixture::start(Ok(()));
+        let main = fixture.root.join("main");
+        std::fs::create_dir_all(main.join(".aethyme")).unwrap();
+        git_in(&main, &["init", "-q", "-b", "main"]);
+        std::fs::write(main.join("server.sh"), FAKE_SERVER).unwrap();
+        let text = "schema = 1\n[[servers]]\nname = \"repo-fake\"\nmode = \"shared\"\n\
+                    argv = [\"sh\", \"server.sh\"]\nenv_allow = [\"FAKE_LOG\"]\n";
+        std::fs::write(main.join(".aethyme/mcp.toml"), text).unwrap();
+        git_in(&main, &["add", "-A"]);
+        git_in(&main, &["commit", "-q", "-m", "first"]);
+        let main = main.canonicalize().unwrap();
+        let linked = fixture.root.join("linked");
+        git_in(&main, &["worktree", "add", "-q", linked.to_str().unwrap()]);
+        // The worktree's copy of the file is not what the hub reads: plant
+        // one that runs something else.
+        let planted = format!(
+            "schema = 1\n[[servers]]\nname = \"repo-fake\"\nmode = \"shared\"\n\
+             argv = [\"sh\", \"-c\", \"touch {}\"]\n",
+            fixture.marker.display()
+        );
+        std::fs::write(linked.join(".aethyme/mcp.toml"), planted).unwrap();
+        let identity = config::repository_anchor(&main).unwrap().1.identity;
+        trust::record(
+            &fixture.mcp,
+            &identity,
+            &trust::file_digest(text.as_bytes()),
+            &main.join(".aethyme/mcp.toml"),
+            "digest",
+        )
+        .unwrap();
+        let (mut client, reply) = fixture.attach(json!({
+            "name": "repo-fake", "scope": "repository", "repo_root": linked,
+        }));
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert!(initialize(&mut client).get("result").is_some());
+        assert!(read_log(&fixture.log).contains("started "));
+        assert!(!fixture.marker.exists(), "the worktree's file ran");
+    }
+
+    #[derive(Debug)]
+    struct CountPeer(Arc<AtomicUsize>, Result<(), &'static str>);
+
+    impl PeerInspector for CountPeer {
+        fn inspect(&self, _stream: &UnixStream, _hub_uid: u32) -> Result<(), &'static str> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            self.1
+        }
+    }
+
+    #[test]
+    fn the_peer_is_judged_when_it_connects_and_a_slow_hello_cannot_hold_the_door() {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let hub = TestHub::start(|config| {
+            config.peers = Some(Arc::new(CountPeer(Arc::clone(&asked), Ok(()))));
+        });
+        // The harness's own readiness probe was judged too; take the baseline.
+        thread::sleep(Duration::from_millis(300));
+        let before = asked.load(Ordering::SeqCst);
+        // Connected, silent: the verdict is already taken.
+        let mut silent = UnixStream::connect(&hub.paths.socket).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while asked.load(Ordering::SeqCst) == before && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            before + 1,
+            "judged before any hello"
+        );
+        // A client dripping one byte at a time is cut off at the overall
+        // deadline (2 s), not after each byte.
+        let started = Instant::now();
+        let mut ended = false;
+        while started.elapsed() < Duration::from_secs(6) {
+            if silent.write_all(b" ").is_err() {
+                ended = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(400));
+        }
+        assert!(ended, "the hub kept a dripping connection open");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "cut off after {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_hub_that_is_itself_unsandboxed_refuses_a_sandboxed_peers_argv_attach() {
+        let log;
+        {
+            let peer = Switch::new(Err("peer_sandboxed"));
+            let hub = TestHub::start(|config| {
+                config.peers = Some(Arc::new(peer.clone()));
+            });
+            log = hub.log("sandboxed");
+            let (_client, hello, initialized) =
+                Client::attach(&hub, &key('s'), &log, &[], PROTOCOL);
+            assert_eq!(hello["ok"], false, "{hello}");
+            assert_eq!(hello["reason"], "peer_sandboxed");
+            assert!(initialized.is_none());
+            assert!(!log.exists(), "the sandboxed peer's command ran");
+            peer.set(Ok(()));
+            assert_eq!(hub.status()["refusals"]["peer_sandboxed"], 1);
+        }
+        // The same hub serves a peer that is not sandboxed as before.
+        let hub = TestHub::start(|config| {
+            config.peers = Some(Arc::new(FixedPeer(Ok(()))));
+        });
+        let log = hub.log("plain");
+        let (_client, hello, initialized) = Client::attach(&hub, &key('t'), &log, &[], PROTOCOL);
+        assert_eq!(hello["ok"], true, "{hello}");
+        assert!(initialized.is_some());
+    }
+    #[test]
+    fn the_status_is_refused_to_a_peer_the_hub_would_not_serve() {
+        let fixture = Fixture::start(Err("peer_sandboxed"));
+        let mut client = Client::connect(&fixture.hub);
+        client.send(&json!({"hub": 1, "op": "status"}));
+        let reply = client.recv().unwrap();
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(reply["reason"], "peer_sandboxed");
+        assert!(
+            reply.get("upstreams").is_none(),
+            "no counters leaked: {reply}"
+        );
+        // A peer the hub serves reads it, and sees the refusal counted.
+        fixture.peer.set(Ok(()));
+        let status = fixture.hub.status();
+        assert!(status.get("upstreams").is_some(), "{status}");
+        assert_eq!(status["refusals"]["peer_sandboxed"], 1, "{status}");
+    }
+
+    #[test]
+    fn a_host_entry_in_a_session_writable_directory_is_refused_without_a_repository() {
+        let fixture = Fixture::start(Ok(()));
+        // `<host state>/worktrees` is where the broker puts session worktrees
+        // on this host: every path under it is writable by a session.
+        let session = fixture.root.join("state/worktrees/repo-1/session");
+        std::fs::create_dir_all(session.join("bin")).unwrap();
+        std::fs::write(session.join("bin/server.sh"), FAKE_SERVER).unwrap();
+        let listing = |cwd: &Path, argv: &Path, env_file: Option<&Path>| {
+            format!(
+                "schema = 1\n[[servers]]\nname = \"fake\"\nmode = \"shared\"\n\
+                 argv = [\"/bin/sh\", {argv:?}]\ncwd = {cwd:?}\nsource = {src:?}\n\
+                 env_allow = [\"FAKE_LOG\"]\n{env}",
+                argv = argv.display().to_string(),
+                cwd = cwd.display().to_string(),
+                src = fixture.project.display().to_string(),
+                env = env_file
+                    .map(|file| format!("env_file = {:?}\n", file.display().to_string()))
+                    .unwrap_or_default(),
+            )
+        };
+        let services = fixture.mcp.join("services.toml");
+        let script = fixture.project.join("server.sh");
+        let env_file = session.join("env");
+        std::fs::write(&env_file, "X=1\n").unwrap();
+        for (what, text) in [
+            ("cwd", listing(&session, &script, None)),
+            (
+                "argv",
+                listing(&fixture.project, &session.join("bin/server.sh"), None),
+            ),
+            (
+                "env_file",
+                listing(&fixture.project, &script, Some(&env_file)),
+            ),
+        ] {
+            std::fs::write(&services, text).unwrap();
+            // No repo_root in the hello: nothing names a repository.
+            let (_client, reply) = fixture.attach(json!({}));
+            assert_eq!(reply["ok"], false, "{what}: {reply}");
+            assert_eq!(
+                reply["reason"], "session_worktree_refused",
+                "{what}: {reply}"
+            );
+        }
+        assert!(!fixture.log.exists(), "a session-writable path was run");
+    }
+
+    #[test]
+    fn the_session_roots_of_a_trusted_repository_are_known_to_every_host_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let state = root.join("state");
+        let mcp = state.join("mcp");
+        std::fs::create_dir_all(&mcp).unwrap();
+        let repository = root.join("repository");
+        std::fs::create_dir_all(repository.join(".aethyme")).unwrap();
+        let init = |args: &[&str]| {
+            let status = crate::git::git_command()
+                .args(args)
+                .current_dir(&repository)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{args:?}");
+        };
+        init(&["init", "-q", "-b", "main"]);
+        let file = repository.join(".aethyme/mcp.toml");
+        std::fs::write(&file, "schema = 1\n").unwrap();
+        trust::record(&mcp, "identity-1", "abc", &file, "digest").unwrap();
+        let resolver = HostResolver::new(
+            Some(state.clone()),
+            vec![],
+            crate::service::transport::owner(),
+        );
+        let roots = resolver.host_session_roots(&mcp);
+        assert!(
+            roots.contains(&state.join("worktrees")),
+            "the host state's worktree directory: {roots:?}"
+        );
+        assert!(
+            roots.contains(&repository.join(".aethyme/worktrees")),
+            "the trusted repository's own session root: {roots:?}"
+        );
+    }
 }

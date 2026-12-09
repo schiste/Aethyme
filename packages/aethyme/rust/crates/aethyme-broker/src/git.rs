@@ -1310,6 +1310,46 @@ pub fn git_output_trust() -> &'static GitOutputTrust {
     &git_program().trust
 }
 
+static HARDENED_GIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    static HARDENED_GIT_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn thread_hardened() -> bool {
+    HARDENED_GIT_THREAD.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+fn thread_hardened() -> bool {
+    false
+}
+
+/// Test hook: harden Git on this thread only, for the closure.
+#[cfg(test)]
+pub(crate) fn with_hardened_git_for_test<R>(f: impl FnOnce() -> R) -> R {
+    let before = HARDENED_GIT_THREAD.with(|cell| cell.replace(true));
+    let result = f();
+    HARDENED_GIT_THREAD.with(|cell| cell.set(before));
+    result
+}
+
+/// Whether Git commands in this process run hardened (see [`git_command`]).
+/// Callers that can avoid a command Git hardening cannot make safe (one that
+/// runs clean filters, `status`) use this to take another route.
+pub(crate) fn git_is_hardened() -> bool {
+    HARDENED_GIT.load(std::sync::atomic::Ordering::Relaxed) || thread_hardened()
+}
+
+/// From now on every Git command this process spawns runs with repository
+/// fsmonitor, hooks and helpers disabled (see [`git_command`]). For a
+/// long-lived process that reads checkouts it does not own.
+pub(crate) fn harden_git_for_this_process() {
+    HARDENED_GIT.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// A [`Command`] for the `git` this process proved, rather than the one the
 /// ambient PATH happens to offer.
 ///
@@ -1323,6 +1363,38 @@ pub fn git_output_trust() -> &'static GitOutputTrust {
 /// call site answers it again.
 pub(crate) fn git_command() -> Command {
     let mut command = Command::new(&git_program().program);
+    if git_is_hardened() {
+        // A process that reads repositories an unsandboxed hub does not
+        // control: no repository-configured fsmonitor, hook, pager or
+        // external helper runs, and system and global configuration are not
+        // read. Command-line `-c` outranks the repository's own config.
+        let hooks_off = format!("core.hooksPath={NO_HOOKS_PATH}");
+        command
+            .args([
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                &hooks_off,
+                "-c",
+                "core.untrackedCache=false",
+                "-c",
+                "core.pager=cat",
+                "-c",
+                "core.sshCommand=false",
+                "-c",
+                "protocol.ext.allow=never",
+                "-c",
+                "core.attributesFile=/dev/null",
+            ])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_EXTERNAL_DIFF", "")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR");
+    }
     if graph_verification_git_enabled() {
         configure_isolated_graph_git_command(&mut command);
     } else if DROP_INHERITED_GIT_ENVIRONMENT.with(std::cell::Cell::get) {
@@ -4953,6 +5025,16 @@ impl GitRepo {
     /// two checkouts holding the same files answer the same bytes.
     pub(crate) fn index_entries_under(&self, pathspec: &str) -> Result<Vec<u8>, GitError> {
         run_git_bytes(&self.root, &["ls-files", "-s", "-z", "--", pathspec])
+    }
+
+    /// Untracked, not ignored files under `pathspec`, from
+    /// `git ls-files -o --exclude-standard -z`. Unlike `status` it never runs
+    /// a clean filter or any other repository-configured driver.
+    pub(crate) fn untracked_files_under(&self, pathspec: &str) -> Result<Vec<u8>, GitError> {
+        run_git_bytes(
+            &self.root,
+            &["ls-files", "-o", "--exclude-standard", "-z", "--", pathspec],
+        )
     }
 
     /// Working-tree changes under `pathspec` (untracked files included), from

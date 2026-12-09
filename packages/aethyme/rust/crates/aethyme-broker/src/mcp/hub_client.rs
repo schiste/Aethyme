@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::config::HttpAuth;
+use super::config::{HttpAuth, Scope};
 use super::http::{BridgeOptions, Ended};
 use super::hub::{HubPaths, build_identity};
 use super::jsonrpc::{self, read_message};
@@ -49,6 +49,37 @@ pub enum Attach {
         consumed: Vec<u8>,
         input: BufReader<Stdin>,
     },
+}
+
+/// How `connect` names a server to a hub that resolves configuration itself
+/// (the launchd hub): a name, the scope it expects and the checkout it works
+/// in. Never a command: that hub refuses those.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ByNameRoute {
+    pub name: String,
+    pub scope: Scope,
+    pub repo_root: Option<PathBuf>,
+    pub from_worktree: bool,
+}
+
+impl ByNameRoute {
+    fn hello(&self) -> Value {
+        let mut hello = json!({
+            "hub": 1,
+            "op": "attach_by_name",
+            "build": build_identity(),
+            "name": self.name,
+            "scope": match self.scope {
+                Scope::Host => "host",
+                Scope::Repository => "repository",
+            },
+            "from_worktree": self.from_worktree,
+        });
+        if let Some(root) = &self.repo_root {
+            hello["repo_root"] = json!(root);
+        }
+        hello
+    }
 }
 
 /// `<host state>/mcp/hub`, canonical.
@@ -168,8 +199,10 @@ fn connect_or_start(paths: &HubPaths, deadline: Instant) -> Result<UnixStream, S
         .map_err(|_| "hub_executable_unknown".to_string())?;
     // `hub launch` starts the hub in its own session and exits at once, so
     // the hub is never a child of this process (which may exec a server).
-    // An installed launchd agent is deliberately not used here: a hub
-    // outside the agent's sandbox must not run commands a client sends.
+    // This starts a hub that takes commands from its clients, so it runs in
+    // this agent's environment. The launchd agent is used only by name (see
+    // `open_by_name`): a hub outside the agent's sandbox must not run
+    // commands a client sends.
     let mut launcher = Command::new(&executable);
     launcher
         .args(["mcp", "hub", "launch"])
@@ -210,25 +243,112 @@ fn exchange(stream: &mut UnixStream, line: &Value, timeout: Duration) -> io::Res
     Ok(serde_json::from_slice(&reply).ok())
 }
 
-/// The hub's status, when one of this build is running. Never starts one.
+/// The hub's status, when one of this build is running and willing to give
+/// it: a hub refuses the status of a peer it would not serve (`ok: false`).
+/// Never starts a hub.
 pub fn query_status() -> Option<Value> {
     let directory = hub_directory()?;
     let paths = HubPaths::new(&directory);
     let mut stream = UnixStream::connect(&paths.socket).ok()?;
-    exchange(
+    let reply = exchange(
         &mut stream,
         &json!({"hub": 1, "op": "status"}),
         Duration::from_secs(2),
     )
-    .ok()?
+    .ok()??;
+    (reply.get("ok") != Some(&Value::Bool(false))).then_some(reply)
+}
+
+/// Send `hello` on `stream` and read the hub's answer: the stream (and its
+/// reader) once the hub accepted, or why not.
+fn send_hello(
+    mut stream: UnixStream,
+    hello: &Value,
+    deadline: Instant,
+) -> Result<(UnixStream, BufReader<UnixStream>), String> {
+    let mut hub_reader = stream
+        .try_clone()
+        .map(BufReader::new)
+        .map_err(|_| "hub_socket_unusable")?;
+    let accepted = stream
+        .set_read_timeout(Some(remaining(deadline)))
+        .and_then(|()| stream.write_all(&jsonrpc::encode(hello)))
+        .and_then(|()| read_message(&mut hub_reader));
+    let reply: Option<Value> = match accepted {
+        Ok(Some(line)) => serde_json::from_slice(&line).ok(),
+        _ => None,
+    };
+    match reply {
+        Some(reply) if reply.get("ok") == Some(&Value::Bool(true)) => Ok((stream, hub_reader)),
+        Some(reply) => Err(reply
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("refused")
+            .to_string()),
+        None => Err("hub_no_answer".into()),
+    }
+}
+
+/// How an attach by name ended without a session.
+enum ByNameFailure {
+    /// The socket is held by a hub that takes commands (or there is no
+    /// launchd hub to start): attach the old way.
+    Unsupported,
+    /// Refused or unreachable: run the server privately.
+    Refused(String),
+}
+
+/// Attach by name to the launchd hub, starting it through launchd when
+/// nobody answers. Only a hub run by this user is spoken to, and it is sent
+/// no command.
+fn open_by_name(
+    paths: &HubPaths,
+    route: &ByNameRoute,
+    deadline: Instant,
+) -> Result<(UnixStream, BufReader<UnixStream>), ByNameFailure> {
+    let _span = crate::phase_telemetry::span("mcp_connect_attach_by_name");
+    let stream = match UnixStream::connect(&paths.socket) {
+        Ok(stream) => stream,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            if !super::hub_service::start(&paths.directory) {
+                return Err(ByNameFailure::Unsupported);
+            }
+            wait_for_socket(paths, deadline).map_err(ByNameFailure::Refused)?
+        }
+        Err(error) => {
+            return Err(ByNameFailure::Refused(format!(
+                "hub_unreachable:{:?}",
+                error.kind()
+            )));
+        }
+    };
+    if super::hub::peer_uid(&stream).ok() != Some(transport::owner()) {
+        return Err(ByNameFailure::Refused("hub_peer_mismatch".into()));
+    }
+    send_hello(stream, &route.hello(), deadline).map_err(|reason| {
+        if reason == "by_name_unsupported" {
+            ByNameFailure::Unsupported
+        } else {
+            ByNameFailure::Refused(reason)
+        }
+    })
 }
 
 /// Find or start the hub and send the attach hello (`http_path` for an
-/// HTTP server); the stream once the hub accepted, or why not.
+/// HTTP server); the stream once the hub accepted, or why not. With a
+/// `route` and an installed, current launchd agent the hub is asked by name
+/// first (it resolves trusted configuration itself); a hub that takes
+/// commands instead is attached to as before.
 fn open_attach(
     plan: &Plan,
     budget: Duration,
     http: Option<(&str, &HttpAuth)>,
+    route: Option<&ByNameRoute>,
 ) -> Result<(UnixStream, BufReader<UnixStream>), String> {
     let deadline = Instant::now() + budget;
     let directory = hub_directory().ok_or("hub_directory_unusable")?;
@@ -240,6 +360,15 @@ fn open_attach(
     if let Some(reason) = super::hub::unhealthy_reason(&directory, &plan.key) {
         return Err(format!("unhealthy:{reason}"));
     }
+    if let Some(route) = route
+        && super::hub_service::service_ready(&directory)
+    {
+        match open_by_name(&paths, route, deadline) {
+            Ok(opened) => return Ok(opened),
+            Err(ByNameFailure::Refused(reason)) => return Err(reason),
+            Err(ByNameFailure::Unsupported) => {}
+        }
+    }
     let mut environment = Vec::new();
     for (name, value) in &plan.environment.0 {
         match (name.to_str(), value.to_str()) {
@@ -247,7 +376,7 @@ fn open_attach(
             _ => return Err("non_utf8_environment".into()),
         }
     }
-    let mut stream = connect_or_start(&paths, deadline)?;
+    let stream = connect_or_start(&paths, deadline)?;
     // Argv and environment go only to a hub run by this user.
     if super::hub::peer_uid(&stream).ok() != Some(transport::owner()) {
         return Err("hub_peer_mismatch".into());
@@ -267,27 +396,7 @@ fn open_attach(
         hello["path"] = json!(path);
         hello["auth"] = json!(auth);
     }
-    let mut hub_reader = stream
-        .try_clone()
-        .map(BufReader::new)
-        .map_err(|_| "hub_socket_unusable")?;
-    let accepted = stream
-        .set_read_timeout(Some(remaining(deadline)))
-        .and_then(|()| stream.write_all(&jsonrpc::encode(&hello)))
-        .and_then(|()| read_message(&mut hub_reader));
-    let reply: Option<Value> = match accepted {
-        Ok(Some(line)) => serde_json::from_slice(&line).ok(),
-        _ => None,
-    };
-    match reply {
-        Some(reply) if reply.get("ok") == Some(&Value::Bool(true)) => Ok((stream, hub_reader)),
-        Some(reply) => Err(reply
-            .get("reason")
-            .and_then(Value::as_str)
-            .unwrap_or("refused")
-            .to_string()),
-        None => Err("hub_no_answer".into()),
-    }
+    send_hello(stream, &hello, deadline)
 }
 
 /// How an HTTP attach ended.
@@ -302,8 +411,14 @@ pub enum HttpAttach {
 /// stdio to it, as one HTTP session of its own. The hub connection stays
 /// open meanwhile (it keeps the server up); if the hub closes it, the
 /// server is gone and this process ends.
-pub fn attach_http(plan: &Plan, http_path: &str, auth: &HttpAuth, budget: Duration) -> HttpAttach {
-    let (stream, mut hub_reader) = match open_attach(plan, budget, Some((http_path, auth))) {
+pub fn attach_http(
+    plan: &Plan,
+    http_path: &str,
+    auth: &HttpAuth,
+    budget: Duration,
+    route: Option<&ByNameRoute>,
+) -> HttpAttach {
+    let (stream, mut hub_reader) = match open_attach(plan, budget, Some((http_path, auth)), route) {
         Ok(opened) => opened,
         Err(reason) => return HttpAttach::Private(reason),
     };
@@ -373,8 +488,8 @@ pub fn attach_http(plan: &Plan, http_path: &str, auth: &HttpAuth, budget: Durati
 }
 
 /// Attach this agent to the hub for `plan` and bridge until it leaves.
-pub fn attach(plan: &Plan, budget: Duration) -> Attach {
-    let (mut stream, mut hub_reader) = match open_attach(plan, budget, None) {
+pub fn attach(plan: &Plan, budget: Duration, route: Option<&ByNameRoute>) -> Attach {
+    let (mut stream, mut hub_reader) = match open_attach(plan, budget, None, route) {
         Ok(opened) => opened,
         Err(reason) => return Attach::Private(reason),
     };
@@ -499,5 +614,43 @@ pub fn replay_private(plan: &Plan, consumed: &[u8], mut input: BufReader<Stdin>)
             .and_then(|code| u8::try_from(code).ok())
             .unwrap_or(crate::exit_status::FAILED),
         Err(_) => crate::exit_status::FAILED,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp::hub_trust::ByName;
+
+    #[test]
+    fn the_by_name_hello_names_a_server_and_carries_no_command() {
+        let route = ByNameRoute {
+            name: "mordor".into(),
+            scope: Scope::Repository,
+            repo_root: Some(PathBuf::from("/work/repo")),
+            from_worktree: true,
+        };
+        let hello = route.hello();
+        let fields: Vec<&str> = hello
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        for forbidden in ["argv", "cwd", "env", "key", "path", "auth", "transport"] {
+            assert!(!fields.contains(&forbidden), "{forbidden} in {hello}");
+        }
+        // The hub's parser takes exactly what the client sends.
+        let parsed = ByName::from_hello(&hello).unwrap();
+        assert_eq!(parsed.name, "mordor");
+        assert_eq!(parsed.scope, Some(Scope::Repository));
+        assert_eq!(parsed.repo_root, Some(PathBuf::from("/work/repo")));
+        assert!(parsed.from_worktree);
+        let bare = ByNameRoute {
+            repo_root: None,
+            scope: Scope::Host,
+            ..route
+        };
+        assert!(bare.hello().get("repo_root").is_none());
     }
 }

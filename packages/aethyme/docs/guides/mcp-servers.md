@@ -349,11 +349,67 @@ agent to the host's hub instead of starting its own server:
   every 10 seconds it only checks that its socket still exists, and when the
   state directory (or socket) is gone it stops its upstreams and exits.
 - On macOS, `aethyme mcp hub service install` (explicit, never automatic)
-  writes a launchd agent for a hub that runs outside every agent's sandbox.
-  A hub runs the commands its clients send with its own privileges, so that
-  hub refuses all attaches (`client_commands_refused`) and `connect` does
-  not use it until the hub loads and verifies trusted configuration
-  itself. `uninstall` removes it and `status` shows it.
+  writes a launchd agent for a hub that runs outside every agent's sandbox,
+  so it can read the Keychain and outlives any agent. Such a hub must never
+  run a command a client sends (a sandboxed agent could then run anything as
+  you), so `connect` sends only the entry name, the scope it expects and
+  the checkout it works in. The hub then:
+  1. refuses any peer that is not your user, cannot be identified, or is
+     sandboxed (it asks the kernel for the peer's audit token and runs
+     `sandbox_check` on it; if that probe is missing or fails it refuses);
+  2. reads the entry itself, from `<host state>/mcp/services.toml` and that
+     checkout's `.aethyme/mcp.toml`;
+  3. runs it only when it is trusted: a host entry, or a repository file
+     whose digest you recorded with `aethyme mcp trust` (a file edited after
+     that is refused as `untrusted_server_entry`);
+  4. resolves argv, cwd and environment itself and recomputes the key.
+
+  The trusted state is `<host state>/mcp/services.toml` and
+  `<host state>/mcp/trusted-repositories.json`, in your host state
+  directory (`~/Library/Application Support/Aethyme` on macOS), which agent
+  workspaces and sandboxes do not write to; the hub also refuses it
+  (`trust_store_unsafe`) unless the directory and files are yours and not
+  group or world writable. Entries without a `cwd` run in the checkout root
+  (or `HOME`), and `env_allow` variables come from the hub's environment
+  (taken when you ran `install`), so prefer `env_file` or the Keychain for
+  credentials. Any refusal makes `connect` start its private server, as it
+  does without the agent. `uninstall` removes it and `status` shows it.
+
+  Hardening that follows from the hub running outside the sandbox: the
+  directory the client names only *identifies* a repository. The hub never
+  runs Git in it (a sandboxed agent controls that worktree's `.git` and its
+  configuration): it follows the worktree's `gitdir:` link only to a main
+  checkout's `worktrees/<name>` directory that links back, and everything it
+  reads and runs (the repository file, the trusted digest, the working
+  directory, the source identity) is in that main checkout. A client's
+  `from_worktree` is refused (`worktree_copy_refused`), the hub never runs a
+  session worktree's copy, and it refuses an entry whose cwd, env file,
+  source or a path in argv resolves, symlinks followed, into a session
+  worktree root (`session_worktree_refused`); that check applies to host
+  entries too, against every session root known on the host (each host state
+  directory's `worktrees` directory and the roots of every repository with a
+  trusted file), not only the named repository's. Every Git command the hub
+  runs ignores a repository's fsmonitor, hooks, helpers and attribute files.
+  Because no `-c` option turns off a clean filter that a sandbox could
+  configure in the shared `.git/config` and enable in `.git/info/attributes`,
+  the hub does not run `git status` at all: it lists the index and the
+  untracked files (`ls-files`, which runs no driver) and hashes the bytes
+  itself, so a source's identity cannot trigger a filter. The peer is judged by
+  its audit token (pid version included) the moment it connects, before it
+  sends anything, and a hello must arrive within 2 seconds in total. The
+  `status` request is answered only to a peer the hub would serve. Where the
+  sandbox cannot be queried (not macOS), a `hub launch` hub has no peer
+  check and the launchd hub refuses every peer. Any hub
+  started unsandboxed (also one `connect` started with `hub launch`) applies
+  the same peer check to ordinary attaches and refuses sandboxed peers; those
+  peers fall back to a private server.
+
+  Caveat: broker worktrees can live under the same volume as the host state
+  directory. An agent sandbox profile must therefore allow writes only to
+  its own worktree, never to `<host state>/mcp/`. The hub refuses a request
+  (`trust_store_unsafe`) when `<host state>/mcp` is inside the session
+  worktree roots of the repository the client names; it cannot know the
+  roots of repositories nobody named, so this protects only that case.
 - Upstreams receive the entry's environment (the env file included). Two
   entries with different env files, flavours or sources have different keys
   and never share.

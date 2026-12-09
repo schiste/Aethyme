@@ -75,6 +75,66 @@ fn detect() -> bool {
     false
 }
 
+/// Test hook: the real self probe, which [`current_process_sandboxed`] does
+/// not run under test.
+#[cfg(test)]
+pub(crate) fn probe_self_for_test() -> bool {
+    detect()
+}
+
+/// An audit token (`audit_token_t`): eight 32-bit values naming one process
+/// incarnation, pid version included, so a recycled pid is another token.
+pub(crate) type AuditToken = [u32; 8];
+
+/// Whether the process an audit token names runs under a sandbox profile, as
+/// `sandbox_check_by_audit_token(token, NULL, SANDBOX_FILTER_NONE)` answers.
+/// Unlike a bare pid the token cannot be satisfied by a process that reused
+/// the pid. `Err` carries a stable code when the probe is missing or fails:
+/// callers that guard something must treat that as "unknown" and refuse.
+///
+/// The symbol is looked up at run time (`dlsym`) so a system without it
+/// reports `sandbox_check_unavailable` instead of failing to start.
+#[cfg(target_os = "macos")]
+pub(crate) fn token_sandboxed(token: &AuditToken) -> Result<bool, &'static str> {
+    #[repr(C)]
+    struct RawToken {
+        val: [u32; 8],
+    }
+    type SandboxCheck =
+        unsafe extern "C" fn(RawToken, *const libc::c_char, libc::c_int, ...) -> libc::c_int;
+    /// `SANDBOX_FILTER_NONE` of `<sandbox.h>`.
+    const SANDBOX_FILTER_NONE: libc::c_int = 0;
+    // SAFETY: `dlsym` is given the default handle and a NUL-terminated name.
+    let symbol =
+        unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"sandbox_check_by_audit_token".as_ptr()) };
+    if symbol.is_null() {
+        return Err("sandbox_check_unavailable");
+    }
+    // SAFETY: the symbol is libsystem_sandbox's `sandbox_check_by_audit_token`,
+    // declared in `<sandbox.h>` as taking an `audit_token_t` by value (a
+    // struct of eight `unsigned int`) and then the variadic arguments.
+    let check: SandboxCheck = unsafe { std::mem::transmute(symbol) };
+    // SAFETY: the token is a plain value; a null operation with the no-filter
+    // type takes no further arguments.
+    match unsafe {
+        check(
+            RawToken { val: *token },
+            std::ptr::null(),
+            SANDBOX_FILTER_NONE,
+        )
+    } {
+        0 => Ok(false),
+        -1 => Err("sandbox_check_failed"),
+        _ => Ok(true),
+    }
+}
+
+/// Only macOS can be asked.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn token_sandboxed(_token: &AuditToken) -> Result<bool, &'static str> {
+    Err("sandbox_check_unavailable")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
