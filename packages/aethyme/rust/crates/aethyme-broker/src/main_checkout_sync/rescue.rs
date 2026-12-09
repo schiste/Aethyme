@@ -1444,7 +1444,14 @@ fn recovery_commands(main_root: &Path, inspection: &Inspection, bundle: &Path) -
 
 /// The human form of a report.
 pub(crate) fn render_text(report: &RescueReport) -> String {
-    use std::fmt::Write as _;
+    // Appends one formatted line. Writing into a String cannot fail, so this
+    // keeps the render free of discarded `fmt::Result`s.
+    macro_rules! emit {
+        ($t:ident, $($arg:tt)*) => {{
+            $t.push_str(&format!($($arg)*));
+            $t.push('\n');
+        }};
+    }
     let mut text = String::new();
     let verb = match report.outcome {
         "planned" => "Plan (nothing was changed; add --apply to execute)",
@@ -1452,10 +1459,10 @@ pub(crate) fn render_text(report: &RescueReport) -> String {
         "interrupted" => "Interrupted",
         _ => "Refused",
     };
-    let _ = writeln!(text, "main-checkout rescue: {verb}");
-    let _ = writeln!(text, "  checkout: {}", report.checkout);
+    emit!(text, "main-checkout rescue: {verb}");
+    emit!(text, "  checkout: {}", report.checkout);
     if let (Some(branch), Some(upstream)) = (&report.branch, &report.upstream_ref) {
-        let _ = writeln!(
+        emit!(
             text,
             "  {branch} is {} behind and {} ahead of {upstream}",
             report.behind.unwrap_or(0),
@@ -1463,7 +1470,7 @@ pub(crate) fn render_text(report: &RescueReport) -> String {
         );
     }
     if let Some(refusal) = &report.refusal {
-        let _ = writeln!(text, "  refused ({}): {}", refusal.reason, refusal.message);
+        emit!(text, "  refused ({}): {}", refusal.reason, refusal.message);
     }
     let sections = [
         ("local commits", &report.saves.local_commits),
@@ -1472,7 +1479,7 @@ pub(crate) fn render_text(report: &RescueReport) -> String {
         ("untracked", &report.saves.untracked),
     ];
     if report.head.is_some() {
-        let _ = writeln!(
+        emit!(
             text,
             "  {}:",
             if report.mode == "plan" {
@@ -1482,16 +1489,16 @@ pub(crate) fn render_text(report: &RescueReport) -> String {
             }
         );
         for (label, listed) in sections {
-            let _ = writeln!(text, "    {label}: {}", listed.count);
+            emit!(text, "    {label}: {}", listed.count);
             for path in &listed.paths {
-                let _ = writeln!(text, "      {path}");
+                emit!(text, "      {path}");
             }
             if listed.omitted > 0 {
-                let _ = writeln!(text, "      ... and {} more", listed.omitted);
+                emit!(text, "      ... and {} more", listed.omitted);
             }
         }
         if report.runtime_state_untouched > 0 {
-            let _ = writeln!(
+            emit!(
                 text,
                 "    untouched: {} untracked entr{} under .aethyme/",
                 report.runtime_state_untouched,
@@ -1503,7 +1510,7 @@ pub(crate) fn render_text(report: &RescueReport) -> String {
             );
         }
         if let (Some(from), Some(to)) = (&report.head, &report.upstream_head) {
-            let _ = writeln!(
+            emit!(
                 text,
                 "  {} to {to} (from {from})",
                 if report.moved_to.is_some() {
@@ -1515,28 +1522,29 @@ pub(crate) fn render_text(report: &RescueReport) -> String {
         }
     }
     if let Some(reference) = &report.rescue.reference {
-        let _ = writeln!(text, "  rescue ref: {reference}");
+        emit!(text, "  rescue ref: {reference}");
     }
     if let Some(bundle) = &report.rescue.bundle {
-        let _ = writeln!(text, "  bundle: {bundle}");
+        emit!(text, "  bundle: {bundle}");
     }
     if report.outcome == "rescued" {
-        let _ = writeln!(
+        emit!(
             text,
             "  removed {} untracked file(s) the snapshot holds exactly; kept {}",
-            report.removed_untracked, report.kept_untracked.count
+            report.removed_untracked,
+            report.kept_untracked.count
         );
         for path in &report.kept_untracked.paths {
-            let _ = writeln!(text, "    kept: {path}");
+            emit!(text, "    kept: {path}");
         }
     }
     for note in &report.notes {
-        let _ = writeln!(text, "  note: {note}");
+        emit!(text, "  note: {note}");
     }
     if !report.recovery.is_empty() {
-        let _ = writeln!(text, "  to get anything back:");
+        emit!(text, "  to get anything back:");
         for command in &report.recovery {
-            let _ = writeln!(text, "    {command}");
+            emit!(text, "    {command}");
         }
     }
     text
