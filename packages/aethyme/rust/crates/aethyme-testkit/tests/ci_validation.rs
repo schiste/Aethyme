@@ -1058,7 +1058,26 @@ fn release_builds_overlap_the_gates_and_publication_requires_them() {
     }
     // A failed fast gate takes the whole run down, including the suite, from a
     // job of its own: the gates hold no write scope.
-    let fast = block(&release, "  fast-gates:").join("\n");
+    // The gates' steps live in release-fast-gates.yml, which release.yml calls
+    // as its `fast-gates` job and a branch dispatch runs before the tag.
+    let call = block(&release, "  fast-gates:").join("\n");
+    assert!(call.contains("uses: ./.github/workflows/release-fast-gates.yml"));
+    assert!(!call.contains("actions: write") && !call.contains("secrets"));
+    let gates_file = workflow("release-fast-gates.yml");
+    assert_eq!(
+        block(&gates_file, "on:")
+            .iter()
+            .filter(|line| line.starts_with("  w"))
+            .collect::<Vec<_>>(),
+        [&"  workflow_call:", &"  workflow_dispatch:"],
+        "the fast gates are callable and dispatchable on a branch, nothing else"
+    );
+    assert_eq!(block(&gates_file, "permissions:"), ["  contents: read"]);
+    assert!(
+        gates_file.contains("save-if: false") && !gates_file.contains("save-if: true"),
+        "the fast gates restore caches and never write them"
+    );
+    let fast = block(&gates_file, "  fast-gates:").join("\n");
     assert!(fast.contains("fail-fast: true"));
     assert!(!fast.contains("actions: write") && !fast.contains("gh run cancel"));
     // Fail fast: one canceller per watched job, each needing only that job, so

@@ -3,9 +3,10 @@ name: Release binaries
 # One run does everything a release needs, in parallel, so a bad release fails
 # in minutes and a good one publishes macOS arm64 first, as soon as it is safe:
 #
-#   fast-gates              rustfmt, clippy, the guard suites, the contract
-#                           and eval gates that Aethyme Gates no longer runs
-#                           for a release (~3-4 minutes)
+#   fast-gates              release-fast-gates.yml: rustfmt, clippy, the guard
+#                           suites, the contract and eval gates that Aethyme
+#                           Gates no longer runs for a release (~3-4 minutes);
+#                           dispatch it on the release branch before the tag
 #   cosign-installer-smoke  the signing installers work
 #   suite                   the workspace suite (OSS CI), dispatched on this
 #                           ref and awaited
@@ -61,108 +62,16 @@ env:
   CARGO_NET_RETRY: "10"
 
 jobs:
-  # Fast gates fail a bad release in a few minutes instead of after the
-  # 10-minute suite and the builds (0.8.231 failed twice late on a rustfmt
-  # diff, an unused `mut` that clippy reports, and a guard test). A failure
-  # cancels the whole run, including the suite it dispatched (that job cancels
-  # its child run when it is cancelled).
+  # The fast gates live in release-fast-gates.yml, which a branch dispatch
+  # also runs before the tag exists. A failure cancels the whole run,
+  # including the suite it dispatched (that job cancels its child run when it
+  # is cancelled).
   fast-gates:
-    name: Fast gate (${{ matrix.check }})
-    strategy:
-      fail-fast: true
-      matrix:
-        check: [fmt, clippy, guards, contract, eval]
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    uses: ./.github/workflows/release-fast-gates.yml
+    with:
+      tag: ${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', inputs.version) }}
     permissions:
       contents: read
-    defaults:
-      run:
-        working-directory: packages/aethyme/rust
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Set up Rust
-        if: matrix.check != 'eval'
-        uses: ./.github/actions/setup-rust-toolchain
-
-      - name: Check formatting
-        if: matrix.check == 'fmt'
-        run: cargo fmt --all -- --check
-
-      # Restore only: caches are written by release-cache-warm.yml on main.
-      - name: Cache Rust build
-        if: matrix.check == 'clippy' || matrix.check == 'guards' || matrix.check == 'contract'
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: packages/aethyme/rust
-          # The contract checker compiles the broker like the guard suites do.
-          shared-key: rust-fast-${{ matrix.check == 'contract' && 'guards' || matrix.check }}
-          save-if: false
-
-      # The flags of OSS CI's lint job.
-      - name: Run clippy
-        if: matrix.check == 'clippy'
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
-
-      # FAST_GUARD_SUITES in aethyme-broker/tests/gate_policy.rs, plus the CI
-      # schedule contracts that cover this workflow and the pilot report half of
-      # the script-contract gate (its installer half runs in the suite).
-      - name: Run the guard suites
-        if: matrix.check == 'guards'
-        run: |
-          cargo test --locked --quiet --workspace \
-            --test help_snapshots --test help_surface --test help_everywhere \
-            --test broker_discarded_results --test deprecated_spelling_callers \
-            --test docs_hygiene --test no_eval_tuning --test pr_template \
-            --test grammar_provenance --test gate_policy --test ci_validation \
-            --test pilot_report
-
-      # The body of the GitHub release, rendered once here (the guards leg has
-      # the testkit compiled) so the publishing jobs need no cargo.
-      - name: Render release notes
-        if: matrix.check == 'guards'
-        env:
-          REF_NAME: ${{ env.RELEASE_TAG }}
-        run: |
-          cargo run --locked -p aethyme-testkit --example release_notes -- \
-            --repo "$GITHUB_WORKSPACE" \
-            --tag "$REF_NAME" \
-            --output "$RUNNER_TEMP/release-notes.md"
-
-      - name: Upload release notes
-        if: matrix.check == 'guards'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: release-notes
-          path: ${{ runner.temp }}/release-notes.md
-          if-no-files-found: error
-
-      # The `cross-process-contract` gate of .aethyme/gates.toml: Aethyme Gates
-      # no longer runs for a release. The base is the tagged commit's merge
-      # base with main.
-      - name: Run the cross-process contract gate
-        if: matrix.check == 'contract'
-        working-directory: .
-        env:
-          GH_TOKEN: ${{ github.token }}
-          AETHYME_BROKER_DB: ${{ runner.temp }}/aethyme-broker-contract-check.db
-        run: |
-          BASE="$(git merge-base origin/main "$GITHUB_SHA")"
-          cargo run --locked --quiet --manifest-path packages/aethyme/rust/Cargo.toml -p aethyme-contract-check -- --base "$BASE" --committed --commit-messages --merged-pr
-
-      # The `pytest-aethyme-eval` gate of .aethyme/gates.toml, same pin.
-      - name: Run the eval package tests
-        if: matrix.check == 'eval'
-        working-directory: packages/aethyme-eval
-        run: |
-          python3 -m venv .venv
-          .venv/bin/python -m pip install --quiet --disable-pip-version-check pytest==9.1.1
-          PYTHONPATH=src .venv/bin/python -m pytest -q tests
 
   # Fail fast: one small canceller per watched job, each starting the moment
   # its job fails (a single canceller needing every job would wait for the

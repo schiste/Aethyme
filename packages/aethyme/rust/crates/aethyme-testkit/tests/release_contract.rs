@@ -61,7 +61,10 @@ fn release_with_build_steps() -> String {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    format!("{workflow}\n{indented}\n")
+    // The fast gates are a called workflow; its checkout follows the same rules.
+    let gates =
+        std::fs::read_to_string(root.join(".github/workflows/release-fast-gates.yml")).unwrap();
+    format!("{workflow}\n{gates}\n{indented}\n")
 }
 
 fn workflow_step_script(workflow: &str, name: &str) -> String {
@@ -1376,28 +1379,42 @@ fn release_workflow_renders_its_body_from_changelog_and_upgrading() {
         aethyme_testkit::paths::repo_root().join(".github/workflows/release.yml"),
     )
     .unwrap();
-    // Rendered once, in the fast gate's guards leg, and uploaded; neither
+    // Rendered once, in the guards leg of the fast gates (release-fast-gates.yml,
+    // which release.yml calls as its `fast-gates` job), and uploaded; neither
     // publishing job compiles anything.
-    let render = workflow
-        .find("-p aethyme-testkit --example release_notes")
-        .expect("release workflow must render the body with the release_notes example");
+    let gates = std::fs::read_to_string(
+        aethyme_testkit::paths::repo_root().join(".github/workflows/release-fast-gates.yml"),
+    )
+    .unwrap();
+    assert!(
+        gates.contains("-p aethyme-testkit --example release_notes"),
+        "the fast gates must render the body with the release_notes example"
+    );
     assert_eq!(
-        workflow
+        gates
             .matches("-p aethyme-testkit --example release_notes")
             .count(),
         1,
         "the body is rendered once"
     );
-    let first_publish = workflow
-        .find("- name: Create the draft release with the macOS assets")
-        .unwrap();
-    let full_publish = workflow.find("- name: Create or update release").unwrap();
-    assert!(render < first_publish && first_publish < full_publish);
+    assert!(
+        !workflow.contains("--example release_notes"),
+        "release.yml downloads the rendered body; it never renders it"
+    );
+    assert!(workflow.contains("uses: ./.github/workflows/release-fast-gates.yml"));
     for fragment in [
         "--repo \"$GITHUB_WORKSPACE\"",
         "--tag \"$REF_NAME\"",
         "--output \"$RUNNER_TEMP/release-notes.md\"",
         "name: release-notes",
+    ] {
+        assert!(
+            gates.contains(fragment),
+            "fast gates workflow is missing {fragment}"
+        );
+    }
+    for fragment in [
+        "--name release-notes",
         "-F body=@\"$RUNNER_TEMP/release-notes/release-notes.md\"",
     ] {
         assert!(

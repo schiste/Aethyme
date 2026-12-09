@@ -72,13 +72,25 @@ the requested version change.
    `packages/aethyme/scripts/release-preflight.sh` in the release worktree. It
    needs no compilation: `cargo fmt --check` (a formatter, not a build), YAML
    parsing of every workflow, `bash -n` of the workflow scripts, and a check
-   that the release run's guard step names every `FAST_GUARD_SUITES` entry.
+   that `release-fast-gates.yml`'s guard step names every `FAST_GUARD_SUITES` entry.
    0.8.231 failed twice on a rustfmt diff and an unused `mut` that the
    preflight and the fast gates below catch in seconds or minutes.
 5. Push the release series with `aethyme broker push --session <id> --pr`. The
    pull request merges on GitHub whenever its required check passes; the
    release does not wait for it.
-6. Create and push the matching annotated tag on the **release branch head**
+
+   Then run the fast gates on the release branch **before the tag**, so a gate
+   failure costs a branch fix and not a version number (0.8.236 failed its
+   guards gate 173 s after the tag push and was re-cut as 0.8.237):
+   `gh workflow run release-fast-gates.yml --ref <release branch> -f version=<workspace version>`
+   (an agent runs it through `aethyme broker advanced gh`). It is the same
+   file the tag run calls as its `fast-gates` job (`release.yml` uses
+   `./.github/workflows/release-fast-gates.yml`), so the commands cannot drift.
+   Find the run with `gh run list --workflow release-fast-gates.yml --branch
+   <release branch> --event workflow_dispatch --limit 1 --json
+   databaseId,headSha,status,conclusion` (check `headSha` is the branch head),
+   wait with `gh run watch <id>`, and tag only when `conclusion` is `success`.
+6. Once the pre-tag gates passed, create and push the matching annotated tag on the **release branch head**
    (the commit with the generated files), through the coordinated Git lane.
    Do not wait for the merge and do not run the suite on the branch first:
    the tag push starts `release.yml`, and that one run does everything in
@@ -86,7 +98,7 @@ the requested version change.
 
    | Job | What it does |
    | --- | --- |
-   | `Fast gate (fmt)`, `(clippy)`, `(guards)`, `(contract)`, `(eval)` | rustfmt, clippy with `-D warnings`, the `FAST_GUARD_SUITES` plus `ci_validation` and `pilot_report`, and the `cross-process-contract` and `pytest-aethyme-eval` gates of `.aethyme/gates.toml` (Aethyme Gates no longer runs for a release). The guards leg also renders the release notes once. A bad release stops in about 3-4 minutes. |
+   | `fast-gates / Fast gate (fmt)`, `(clippy)`, `(guards)`, `(contract)`, `(eval)` (the reusable `release-fast-gates.yml`, also dispatchable on a branch) | rustfmt, clippy with `-D warnings`, the `FAST_GUARD_SUITES` plus `ci_validation` and `pilot_report`, and the `cross-process-contract` and `pytest-aethyme-eval` gates of `.aethyme/gates.toml` (Aethyme Gates no longer runs for a release). The guards leg also renders the release notes once. A bad release stops in about 3-4 minutes. |
    | `Verify the release signing installer` | Installs both pinned Cosign versions. |
    | `Workspace suite` | Dispatches `oss-ci.yml` on the tag, checks that the run it found is on the tagged commit, and waits for it; cancels it if it is itself cancelled. |
    | `Tagged commit is reviewed source` | Provenance, below. |
