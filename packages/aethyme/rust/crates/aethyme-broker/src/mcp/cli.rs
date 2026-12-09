@@ -1012,7 +1012,10 @@ fn run_hub(args: &[String]) -> u8 {
     // unsandboxed `connect` started) must not serve a sandboxed peer: the
     // check runs on every attach. A hub started inside a sandbox shares it
     // with its clients and cannot do that check meaningfully.
-    if launchd || !crate::sandbox_context::current_process_sandboxed() {
+    if super::hub_trust::hub_checks_peers(
+        launchd,
+        crate::sandbox_context::current_process_sandboxed(),
+    ) {
         config.peers = Some(std::sync::Arc::new(super::hub_trust::SystemPeers));
     }
     // Every Git command this process runs (repository discovery, source

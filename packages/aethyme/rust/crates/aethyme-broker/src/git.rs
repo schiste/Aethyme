@@ -1336,6 +1336,13 @@ pub(crate) fn with_hardened_git_for_test<R>(f: impl FnOnce() -> R) -> R {
     result
 }
 
+/// Whether Git commands in this process run hardened (see [`git_command`]).
+/// Callers that can avoid a command Git hardening cannot make safe (one that
+/// runs clean filters, `status`) use this to take another route.
+pub(crate) fn git_is_hardened() -> bool {
+    HARDENED_GIT.load(std::sync::atomic::Ordering::Relaxed) || thread_hardened()
+}
+
 /// From now on every Git command this process spawns runs with repository
 /// fsmonitor, hooks and helpers disabled (see [`git_command`]). For a
 /// long-lived process that reads checkouts it does not own.
@@ -1356,7 +1363,7 @@ pub(crate) fn harden_git_for_this_process() {
 /// call site answers it again.
 pub(crate) fn git_command() -> Command {
     let mut command = Command::new(&git_program().program);
-    if HARDENED_GIT.load(std::sync::atomic::Ordering::Relaxed) || thread_hardened() {
+    if git_is_hardened() {
         // A process that reads repositories an unsandboxed hub does not
         // control: no repository-configured fsmonitor, hook, pager or
         // external helper runs, and system and global configuration are not
@@ -1376,8 +1383,11 @@ pub(crate) fn git_command() -> Command {
                 "core.sshCommand=false",
                 "-c",
                 "protocol.ext.allow=never",
+                "-c",
+                "core.attributesFile=/dev/null",
             ])
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_ATTR_NOSYSTEM", "1")
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_EXTERNAL_DIFF", "")
@@ -5015,6 +5025,16 @@ impl GitRepo {
     /// two checkouts holding the same files answer the same bytes.
     pub(crate) fn index_entries_under(&self, pathspec: &str) -> Result<Vec<u8>, GitError> {
         run_git_bytes(&self.root, &["ls-files", "-s", "-z", "--", pathspec])
+    }
+
+    /// Untracked, not ignored files under `pathspec`, from
+    /// `git ls-files -o --exclude-standard -z`. Unlike `status` it never runs
+    /// a clean filter or any other repository-configured driver.
+    pub(crate) fn untracked_files_under(&self, pathspec: &str) -> Result<Vec<u8>, GitError> {
+        run_git_bytes(
+            &self.root,
+            &["ls-files", "-o", "--exclude-standard", "-z", "--", pathspec],
+        )
     }
 
     /// Working-tree changes under `pathspec` (untracked files included), from

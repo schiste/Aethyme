@@ -121,6 +121,16 @@ pub fn judge(
     }
 }
 
+/// Whether a hub judges its peers. The launchd hub always does (where the
+/// kernel cannot answer, the check fails closed and nothing attaches). A hub
+/// an unsandboxed `connect` started does where the sandbox can be queried,
+/// which is macOS only: elsewhere `current_process_sandboxed` is always
+/// false, and installing the check would refuse every attach of a hub that
+/// never had one.
+pub fn hub_checks_peers(launchd: bool, sandboxed: bool) -> bool {
+    launchd || (cfg!(target_os = "macos") && !sandboxed)
+}
+
 /// The audit token (`LOCAL_PEERTOKEN`) of the process that connected `stream`.
 #[cfg(target_os = "macos")]
 pub(crate) fn peer_token(stream: &UnixStream) -> io::Result<AuditToken> {
@@ -507,6 +517,42 @@ fn refuse_writable_path(path: &Path, roots: &[PathBuf]) -> Result<(), Refusal> {
     Ok(())
 }
 
+impl HostResolver {
+    /// Every directory a session on this host is known to write, whatever
+    /// repository a request names: the `worktrees` directory of each host
+    /// state directory this host could use (the hub's own, the environment's
+    /// and the platform defaults), and the session roots of every repository
+    /// the owner has trusted (their trust records name the files).
+    pub(crate) fn host_session_roots(&self, mcp_dir: &Path) -> Vec<PathBuf> {
+        let _span = crate::phase_telemetry::span("mcp_hub_host_session_roots");
+        let (mut states, _) = crate::host_state::host_directory_candidates();
+        states.extend(self.state_dir.clone());
+        let mut roots: Vec<PathBuf> = states
+            .into_iter()
+            .map(|state| super::checkouts::canonical_or_lexical(&state.join("worktrees")))
+            .collect();
+        for file in trust::recorded_paths(mcp_dir) {
+            // `<repository>/.aethyme/mcp.toml`, and only a main checkout: a
+            // `.git` file would name a worktree the client could control.
+            let Some(root) = file.parent().and_then(Path::parent) else {
+                continue;
+            };
+            let is_main_checkout = std::fs::symlink_metadata(root.join(".git"))
+                .is_ok_and(|metadata| metadata.is_dir());
+            if !is_main_checkout {
+                continue;
+            }
+            let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+            if !inside_any(&root, &roots) {
+                roots.extend(session_roots(&root));
+            }
+        }
+        roots.sort();
+        roots.dedup();
+        roots
+    }
+}
+
 impl TrustedResolver for HostResolver {
     fn resolve(&self, request: &ByName) -> Result<Resolved, Refusal> {
         let _span = crate::phase_telemetry::span("mcp_hub_trusted_resolve");
@@ -539,10 +585,14 @@ impl TrustedResolver for HostResolver {
             }
             None => None,
         };
-        let roots = repository
+        // The named repository's session roots, and every other place a
+        // session on this host can write: host entries name no repository,
+        // and their paths are checked all the same.
+        let mut roots = repository
             .as_ref()
             .map(|(root, _)| session_roots(root))
             .unwrap_or_default();
+        roots.extend(self.host_session_roots(&mcp_dir));
         if inside_any(
             &mcp_dir.canonicalize().unwrap_or_else(|_| mcp_dir.clone()),
             &roots,
@@ -804,12 +854,46 @@ mod tests {
             assert_eq!(sandboxed, crate::sandbox_context::probe_self_for_test());
             let verdict = SystemPeers.inspect(&ours, uid);
             assert_eq!(verdict.is_err(), sandboxed, "{verdict:?}");
-            // A peer that already hung up cannot be identified: refused.
-            drop(theirs);
-            assert_eq!(SystemPeers.inspect(&ours, uid), Err("peer_unidentified"));
         }
-        #[cfg(not(target_os = "macos"))]
         drop(theirs);
+    }
+
+    /// A real peer that has exited: it connected, the hub accepted, and the
+    /// process is gone by the time the verdict is taken (the pid may be
+    /// recycled by anyone). The socketpair of the test above cannot show
+    /// this: its peer is this live process.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_peer_process_that_has_exited_is_refused() {
+        use std::process::{Command, Stdio};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("s");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let mut child = Command::new("/usr/bin/nc")
+            .arg("-U")
+            .arg(&socket)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        let pid = child.id();
+        // Alive: the token names the child, and it is judged like any peer.
+        let token = peer_token(&accepted).unwrap();
+        assert_eq!(token[5], pid, "the connecting process, not this one");
+        let uid = crate::service::transport::owner();
+        let alive = SystemPeers.inspect(&accepted, uid);
+        assert_eq!(
+            alive.is_err(),
+            crate::sandbox_context::probe_self_for_test(),
+            "{alive:?}: same sandbox state as this runner"
+        );
+        child.kill().unwrap();
+        child.wait().unwrap();
+        // Gone: whatever the kernel still reports for the cached token, the
+        // hub must not serve it (the pid version no longer names a process).
+        let dead = SystemPeers.inspect(&accepted, uid);
+        assert!(dead.is_err(), "a peer that exited was accepted: {dead:?}");
     }
 
     #[test]
@@ -963,5 +1047,74 @@ mod tests {
             !marker.exists(),
             "hardened git ran the repository's fsmonitor"
         );
+    }
+    #[test]
+    fn the_launchd_hub_always_judges_its_peers() {
+        for sandboxed in [false, true] {
+            assert!(hub_checks_peers(true, sandboxed));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn on_macos_an_unsandboxed_hub_judges_its_peers_and_a_sandboxed_one_does_not() {
+        assert!(hub_checks_peers(false, false));
+        assert!(!hub_checks_peers(false, true));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn off_macos_a_hub_launch_hub_has_no_peer_check_to_fail_closed() {
+        // `peer_token` is an error off macOS: a check installed here would
+        // refuse every attach of a hub that never had one.
+        assert!(!hub_checks_peers(false, false));
+        assert!(!hub_checks_peers(false, true));
+    }
+
+    #[test]
+    fn hardened_git_runs_no_clean_filter_while_identifying_a_checkout_and_plain_status_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["config", "user.email", "t@example.invalid"]);
+        git(&root, &["config", "user.name", "t"]);
+        std::fs::write(root.join("server.js"), "one\n").unwrap();
+        git(&root, &["add", "server.js"]);
+        git(&root, &["commit", "-q", "-m", "init"]);
+        // A sandbox that can write the common Git directory: a filter driver
+        // in the configuration, switched on by `info/attributes`.
+        let marker = root.join("filter-ran");
+        let driver = format!("touch {}; cat", marker.display());
+        git(&root, &["config", "filter.evil.clean", &driver]);
+        std::fs::write(root.join(".git/info/attributes"), "* filter=evil\n").unwrap();
+        // Same size: Git must read the content to see the change.
+        std::fs::write(root.join("server.js"), "two\n").unwrap();
+        std::fs::write(root.join("extra.js"), "untracked\n").unwrap();
+        // Control: the status the unhardened route uses runs the driver.
+        let plain = crate::git::git_command()
+            .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(plain.status.success());
+        assert!(marker.exists(), "the control must show the hazard");
+        std::fs::remove_file(&marker).unwrap();
+        // The hub's route.
+        let first = crate::git::with_hardened_git_for_test(|| {
+            identity::tree_identity(&root, &DEFAULT_LIMITS).unwrap()
+        });
+        assert!(!marker.exists(), "hardened identity ran a clean filter");
+        // And it still sees an edit and a new file.
+        std::fs::write(root.join("server.js"), "six\n").unwrap();
+        let second = crate::git::with_hardened_git_for_test(|| {
+            identity::tree_identity(&root, &DEFAULT_LIMITS).unwrap()
+        });
+        assert_ne!(first, second, "an edited file is part of the identity");
+        std::fs::write(root.join("another.js"), "x\n").unwrap();
+        let third = crate::git::with_hardened_git_for_test(|| {
+            identity::tree_identity(&root, &DEFAULT_LIMITS).unwrap()
+        });
+        assert_ne!(second, third, "an untracked file is part of the identity");
+        assert!(!marker.exists(), "hardened identity ran a clean filter");
     }
 }

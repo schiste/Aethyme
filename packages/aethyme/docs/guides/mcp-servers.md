@@ -385,10 +385,21 @@ agent to the host's hub instead of starting its own server:
   `from_worktree` is refused (`worktree_copy_refused`), the hub never runs a
   session worktree's copy, and it refuses an entry whose cwd, env file,
   source or a path in argv resolves, symlinks followed, into a session
-  worktree root (`session_worktree_refused`). Every Git command the hub runs
-  ignores a repository's fsmonitor, hooks and helpers. The peer is judged by
+  worktree root (`session_worktree_refused`); that check applies to host
+  entries too, against every session root known on the host (each host state
+  directory's `worktrees` directory and the roots of every repository with a
+  trusted file), not only the named repository's. Every Git command the hub
+  runs ignores a repository's fsmonitor, hooks, helpers and attribute files.
+  Because no `-c` option turns off a clean filter that a sandbox could
+  configure in the shared `.git/config` and enable in `.git/info/attributes`,
+  the hub does not run `git status` at all: it lists the index and the
+  untracked files (`ls-files`, which runs no driver) and hashes the bytes
+  itself, so a source's identity cannot trigger a filter. The peer is judged by
   its audit token (pid version included) the moment it connects, before it
-  sends anything, and a hello must arrive within 2 seconds in total. Any hub
+  sends anything, and a hello must arrive within 2 seconds in total. The
+  `status` request is answered only to a peer the hub would serve. Where the
+  sandbox cannot be queried (not macOS), a `hub launch` hub has no peer
+  check and the launchd hub refuses every peer. Any hub
   started unsandboxed (also one `connect` started with `hub launch`) applies
   the same peer check to ordinary attaches and refuses sandboxed peers; those
   peers fall back to a private server.
