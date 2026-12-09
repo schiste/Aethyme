@@ -485,6 +485,7 @@ pub(super) const FLAG_RULES: &[(&str, &[&str])] = &[
     ("advisories metrics", &[]),
     ("exposures plan", &[]),
     ("exposures apply", &["--session", "--confirm"]),
+    ("main-checkout rescue", &["--apply", "--fetch"]),
     (
         "note send",
         &[

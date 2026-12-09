@@ -2518,39 +2518,26 @@ fn stuck_verdict(state: &MainCheckoutStatus, config: &SyncConfig, now_ms: i64) -
     (held_ms > config.stuck_hold_ms() || behind > config.stuck_behind_commits).then_some(held_ms)
 }
 
-/// The recovery commands for a stuck checkout, one reason at a time. Every
-/// step keeps the work: commits go to a rescue branch, local changes to a
-/// stash, and only then does the branch move.
-fn stuck_recovery_commands(state: &MainCheckoutStatus, quoted_root: &str) -> Vec<String> {
-    let upstream = state.upstream_ref.as_deref().unwrap_or("origin/main");
-    let quoted_upstream = crate::broker::shell_quote(upstream);
-    let branch = state.branch.as_deref().unwrap_or("main");
-    let quoted_branch = crate::broker::shell_quote(branch);
-    let stash = format!(
-        "git -C {quoted_root} stash push --include-untracked -m main-checkout-recovery   # keeps every local change; `git stash list` shows it"
-    );
+/// The recovery commands for a stuck checkout. For the holds that only a
+/// person's local work causes (local changes in the update's way, commits of
+/// its own) one command does the whole recovery: it saves every commit and
+/// local change to a rescue branch and bundle, then moves the checkout. It
+/// plans first and changes nothing without `--apply`; it works from any
+/// worktree of the repository.
+fn stuck_recovery_commands(state: &MainCheckoutStatus) -> Vec<String> {
     match state.reason {
-        Some(SyncReason::LocalChangesOverlap) => vec![
-            stash,
-            format!("git -C {quoted_root} merge --ff-only {quoted_upstream}"),
+        Some(SyncReason::LocalChangesOverlap | SyncReason::LocalCommits) => vec![
+            format!("{RESCUE_COMMAND}   # plan: what would be saved and moved; changes nothing"),
+            format!(
+                "{RESCUE_COMMAND} --apply   # saves every commit and local change to a rescue branch and a bundle, then moves the checkout to its upstream"
+            ),
         ],
-        Some(SyncReason::LocalCommits) => {
-            let head = state.head.as_deref().unwrap_or("HEAD");
-            let rescue = crate::broker::shell_quote(&format!(
-                "main-checkout-rescue-{}",
-                head.chars().take(7).collect::<String>()
-            ));
-            vec![
-                format!(
-                    "git -C {quoted_root} branch {rescue} HEAD   # keeps the local commits on a branch"
-                ),
-                stash,
-                format!("git -C {quoted_root} checkout -B {quoted_branch} {quoted_upstream}"),
-            ]
-        }
         _ => Vec::new(),
     }
 }
+
+/// The rescue command, as advice prints it.
+pub(crate) const RESCUE_COMMAND: &str = "aethyme broker advanced main-checkout rescue";
 
 fn human_age(ms: i64) -> String {
     let minutes = ms.max(0) / 60_000;
@@ -2708,7 +2695,7 @@ fn behind_advice(
         _ => {}
     }
     if stuck.is_some() {
-        commands.extend(stuck_recovery_commands(&state, &quoted_root));
+        commands.extend(stuck_recovery_commands(&state));
         if reason == "local_changes_overlap" && !state.blocking_paths.is_empty() {
             evidence.push(format!(
                 "if these paths are regenerable output, declare them as owner policy instead: [main_checkout] regenerable_outputs = [{}] in .aethyme/config.toml",
@@ -3001,6 +2988,8 @@ fn judge_maintenance_hold(
     }
     Ok(files)
 }
+
+pub(crate) mod rescue;
 
 #[cfg(test)]
 mod tests;

@@ -1513,14 +1513,14 @@ fn a_long_hold_or_a_long_way_behind_raises_the_advice_to_blocked() {
     }
     let commands = blocked.commands.join("\n");
     assert!(
-        commands.contains("stash push --include-untracked"),
+        commands.contains("aethyme broker advanced main-checkout rescue --apply"),
         "{commands}"
     );
     assert!(
-        commands.contains("merge --ff-only 'origin/main'")
-            || commands.contains("merge --ff-only origin/main"),
+        commands.contains("aethyme broker advanced main-checkout rescue   # plan"),
         "{commands}"
     );
+    assert!(!commands.contains("stash push"), "{commands}");
     assert!(
         blocked
             .evidence
@@ -1534,10 +1534,10 @@ fn a_long_hold_or_a_long_way_behind_raises_the_advice_to_blocked() {
     assert_eq!(far.severity, crate::StatusAdviceSeverity::Blocked);
     let commands = far.commands.join("\n");
     assert!(
-        commands.contains("main-checkout-rescue-0123456"),
+        commands.contains("aethyme broker advanced main-checkout rescue --apply"),
         "{commands}"
     );
-    assert!(commands.contains("checkout -B"), "{commands}");
+    assert!(!commands.contains("checkout -B"), "{commands}");
 
     for deliberate in [SyncReason::Disabled, SyncReason::NotOnDefaultBranch] {
         let advice = advice_for(&held_record(deliberate, 600, 100, now), now).unwrap();
