@@ -56,6 +56,41 @@ Usage:
       hub runs outside any agent's sandbox, so it refuses every attach (it
       must never run a command a client sends) and `connect` does not use
       it yet. uninstall removes it. status shows the unit, launchd and hub.
+aethyme mcp front-door start|status|stop [--port <n>] [--json]
+      One fixed loopback HTTP endpoint (default 127.0.0.1:47290) for every
+      shared server: agents use `url = http://127.0.0.1:<port>/mcp/<name>`
+      with the host bearer token and no per-agent process. `start` is
+      idempotent and detached (run it on demand, for example from a login
+      item); `status` shows the pid, port, counters and each server; `stop`
+      sends SIGTERM to the verified front door. Binds loopback only, refuses
+      requests without or with a wrong token, any Origin header and a Host
+      that is not the endpoint, and serves only mode = "shared" entries of
+      the host's services.toml (a client never chooses a command).
+  aethyme mcp front-door serve [--port <n>]
+      Internal: the foreground server `start` launches.
+  aethyme mcp front-door token path|rotate [--json]
+      `path` prints the 0600 token file (<host state>/mcp/front-door.token);
+      `rotate` replaces the token: a running front door uses the new one at
+      once, clients must be given it (`export AETHYME_MCP_TOKEN=$(cat <path>)`
+      for env-based entries, or `aethyme mcp repair --front-door --apply` for
+      entries that carry it literally).
+aethyme mcp repair --front-door [--check|--apply] [--server <entry>]...
+                     [--repo-entry] [--replace-plugin-playwright]
+                     [--literal-token] [--port <n>] [--agent codex|claude]
+                     [--codex-config <path>] [--claude-config <path>]
+                     [--claude-settings <path>] [--json]
+      Point agent entries at the front door (`aethyme mcp front-door`): each
+      --server <entry> (opt in one at a time, for example mordor_staging)
+      becomes a URL entry with the host bearer token. --repo-entry keeps the
+      entry it replaces as <entry>-repo, a stdio server per agent for tools
+      that act on the agent's checkout. --replace-plugin-playwright adds the
+      user entry `playwright` and disables the marketplace plugin's.
+      --check (the default) prints the exact diff of every file, with
+      credentials masked, and writes nothing; --apply backs each file up
+      (0600, <host state>/mcp/repair-backups/) and writes only what the diff
+      shows. Without --literal-token the entries read $AETHYME_MCP_TOKEN
+      (export it where the agent starts); with it the token is written into
+      the agent's file.
 
 Managed servers (host file only: managed = true, match_packages,
 match_executables, repair = auto|report, args = caller|pinned, base_args):

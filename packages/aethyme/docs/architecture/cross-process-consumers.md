@@ -205,6 +205,33 @@ socket is still the one it bound; when it is gone it stops every upstream
 under the span `mcp_hub_state_lost_stop`, writes one line to the hub log and
 exits.
 
+`aethyme mcp front-door serve` (started detached by `front-door start`) is a
+loopback HTTP server, default `127.0.0.1:47290`, whose consumers are agents
+configured by `aethyme mcp repair --front-door` (Codex `url` plus
+`bearer_token_env_var`/`http_headers`, Claude `{"type": "http"}`). Files under
+`<host state>/mcp/`: `front-door.token` (0600, 64 hex digits, read on every
+request), `front-door.json` (pid, port, start time; removed at exit),
+`front-door/serve.log` and `front-door/upstream-<key>.log` (capped at 8 MiB,
+reopened fresh at the next start). The authenticated `GET /front-door/status`
+answers `aethyme.mcp-front-door-status/v1` (pid, port, uptime, sessions,
+counters `requests`, `auth_refused`, `refused`, `sessions_opened`,
+`sessions_closed`, `proxied`, `upstream_errors`, and per server `kind`,
+`upstream_running`, `upstream_authenticated`). Spans, recorded where a phase
+recorder is installed: `mcp_front_door_route` (one request),
+`mcp_front_door_resolve` (the trusted resolver), `mcp_front_door_session_open`
+(hub attach plus `initialize`), `mcp_front_door_upstream_start`,
+`mcp_front_door_upstream_stop`, `mcp_front_door_command`,
+`mcp_front_door_token_rotate`, `mcp_front_door_wiring`; counts
+`mcp_front_door_auth_refused` and `mcp_front_door_request_refused`. The
+long-running process has no recorder, so it also writes `events.jsonl` lines
+with `command = "front-door"` and `name` the server (or `-`): outcomes
+`session_opened` (phase `session_open`), `session_refused`, `upstream_started`
+(phase `upstream_start`), `upstream_failed`, `upstream_stopped` (phase `stop`),
+`auth_refused` and `request_refused` (the last two at most one per reason per
+10 s). `repair --front-door` writes one `command = "repair-front-door"` line
+(phase `total`). No path, token, header value or request body is recorded, and
+no span name carries a server name.
+
 Managed servers add two more external consumers. `aethyme mcp intercept
 install` creates symlinks named after launchers (`npx`, `npm`, `pnpm`,
 `pnpx`, `bunx`, `yarn`) and managed executables that point at the `aethyme`

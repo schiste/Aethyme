@@ -265,6 +265,10 @@ aethyme mcp intercept status [--json]
 aethyme mcp intercept uninstall [--json]
 aethyme mcp repair [--check|--apply] [--auto] [--agent codex|claude] [--codex-config <path>] [--claude-config <path>] [--json]
 aethyme mcp bypass [--json]
+aethyme mcp front-door start|status|stop [--port <n>] [--json]
+aethyme mcp front-door serve [--port <n>]
+aethyme mcp front-door token path|rotate [--json]
+aethyme mcp repair --front-door [--check|--apply] [--server <entry>]... [--repo-entry] [--replace-plugin-playwright] [--literal-token] [--port <n>] [--agent codex|claude] [--codex-config <path>] [--claude-config <path>] [--claude-settings <path>] [--json]
 ```
 
 Opt-in. Entries are declared in `<host state>/mcp/services.toml` and, per
@@ -305,6 +309,22 @@ sandbox would be a sandbox escape; the `--launchd` hub therefore refuses
 every attach (`client_commands_refused`) and `connect` does not use it yet.
 `status --json` is `aethyme.mcp-hub-service/v1`. A hub whose socket (or
 state directory) disappears stops its upstreams and exits within 10 seconds.
+
+`aethyme mcp front-door` is one fixed loopback HTTP endpoint (default
+`127.0.0.1:47290`, streamable HTTP, `/mcp/<server>`) in front of every
+`mode = "shared"` entry of the host's `services.toml`, so agents use a plain
+URL entry and no per-agent bridge stays alive. It requires a per-user bearer
+token (`<host state>/mcp/front-door.token`, 0600, compared in constant time;
+`token rotate` applies at once), refuses non-loopback binds, requests with
+an `Origin` header or a foreign `Host`, and never lets a client choose a
+command. `start` is idempotent and detached; `status --json` is
+`aethyme.mcp-front-door/v1` (the live status is
+`aethyme.mcp-front-door-status/v1`); `stop` sends SIGTERM to the pid the
+front door reported over its authenticated status endpoint.
+`repair --front-door` renders the matching agent entries (see the MCP guide):
+`--check` (the default) prints the exact diff with credentials masked,
+`--apply` backs each file up first. `--json` is
+`aethyme.mcp-front-door-wiring/v1`.
 
 Managed servers: host entries with `managed = true`, `match_packages`,
 `match_executables`, `repair = "auto"|"report"` and `args =

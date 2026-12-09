@@ -1,6 +1,6 @@
 # MCP servers without launcher chains
 
-Last Updated: 2026-11-16
+Last Updated: 2026-12-09
 
 Every agent session starts its own MCP servers over stdio. When a server is
 started through a package-manager launcher (`pnpm exec`, `npm exec`, `npx`),
@@ -494,6 +494,87 @@ the same way:
 - **Origin.** The bridge never sends an `Origin` header. Servers should
   reject requests that carry one (a browser page on a rebinding DNS name
   could otherwise reach a loopback port); that check is the server's job.
+
+## The front door
+
+Bridges (`aethyme mcp connect`) still leave one small process per agent per
+server. The front door removes them: one fixed loopback endpoint serves every
+`mode = "shared"` entry of the host's `services.toml`, and agents use a plain
+URL entry.
+
+```text
+aethyme mcp front-door start        # idempotent, detached; run it on demand
+aethyme mcp front-door status       # pid, port, counters, each server
+aethyme mcp front-door token path   # the 0600 token file
+aethyme mcp front-door token rotate # applies at once; give clients the new value
+```
+
+**Endpoint.** `http://127.0.0.1:47290/mcp/<server>` (streamable HTTP; `_` and
+`-` in the name are the same, so `mordor_staging` finds `mordor-staging`).
+Only the host file is served, only shared entries, and a client supplies a
+name, never a command, argument or environment.
+
+**Authentication.** Every request needs `Authorization: Bearer <token>` with
+the per-user token in `<host state>/mcp/front-door.token` (created 0600 on
+first start; a file that is loose, not yours, a symlink or not 64 hex digits
+makes every request fail closed). The comparison is constant time. Before the
+token is looked at, a request with an `Origin` header (a browser page) or a
+`Host` that is not the endpoint (DNS rebinding) is refused; without the token
+even an unknown server name is 401, so names are not an oracle. The listener
+refuses to bind anything but a loopback address.
+
+**Sessions.** A stdio server is reached through the hub's multiplexer: the
+front door issues its own `Mcp-Session-Id` at `initialize`, one HTTP session is
+one hub client of the single upstream, and the id works only on its own path.
+There is no server-initiated stream for these (`GET` is 405). A lost upstream
+answers the waiting request with a retryable JSON-RPC error and ends the
+session; the client's next request gets 404 and it initializes again. An HTTP
+server (Playwright with `--isolated`) is run by the front door itself, on an
+ephemeral loopback port it alone passes on, owned by its process group
+(verified), stopped after 15 idle minutes and started again by the next
+request; the upstream's own session ids pass through, so each HTTP session is
+one browser context.
+
+**Residual risk.** Playwright has no token option. Its ephemeral port is not
+advertised and the host token is never forwarded to it, but a local process
+that scans loopback ports could still talk to it. `front-door status` shows
+`upstream_authenticated: false` for such a server; a server that supports a
+bearer (`http_auth = "bearer_env:..."` or `"bearer_file:..."`) gets its own
+per-start token on top of the host token. The front door is also not started
+by launchd yet: when it is down, URL entries fail closed (no stdio fallback)
+until `front-door start`.
+
+### Wiring the agents
+
+`aethyme mcp repair --front-door` renders the entries; it is opt-in per
+server and never silent. `--check` (the default) prints the exact diff of each
+file with every credential masked; `--apply` backs each file up (0600, under
+`<host state>/mcp/repair-backups/`) and writes only that diff, with the same
+compare-and-swap as `repair`. A file that does not parse is never written.
+
+| Option | Effect |
+|---|---|
+| `--server <entry>` | The agent entry `<entry>` becomes a URL entry for `/mcp/<entry>`. Repeat it; start with one server. |
+| `--repo-entry` | The entry it replaces is kept as `<entry>-repo`, a per-agent stdio server in the agent's own checkout, for tools that act on the checkout (Mordor's translation and locale-policy PR tools) and must not run in a shared server. |
+| `--replace-plugin-playwright` | Adds the user entry `playwright` behind the front door and disables the marketplace plugin's (Codex `[plugins."playwright@claude-plugins-official"] enabled = false`, Claude `enabledPlugins` in `~/.claude/settings.json`). |
+| `--literal-token` | Writes the token into the agent's file (`http_headers` / `headers`). Without it the entries read `$AETHYME_MCP_TOKEN` (Codex `bearer_token_env_var`, Claude `${AETHYME_MCP_TOKEN}`), which must be exported where the agent starts. |
+
+An entry that already is a URL entry for another address is never replaced; a
+Claude project-scoped entry of the same name shadows the user-scoped one and
+is reported, not edited.
+
+### Worked example: Mordor staging first
+
+```text
+aethyme mcp front-door start
+aethyme mcp repair --front-door --check --server mordor_staging --repo-entry
+aethyme mcp repair --front-door --apply --server mordor_staging --repo-entry
+export AETHYME_MCP_TOKEN=$(cat "$(aethyme mcp front-door token path)")   # where agents start
+```
+
+The shared read-only server is `mordor_staging`; `mordor_staging-repo` keeps
+the old stdio command for checkout-acting tools. To go back, restore the file
+from its backup.
 
 ## Managed servers
 

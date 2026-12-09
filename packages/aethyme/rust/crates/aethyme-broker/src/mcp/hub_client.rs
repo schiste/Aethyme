@@ -225,7 +225,7 @@ pub fn query_status() -> Option<Value> {
 
 /// Find or start the hub and send the attach hello (`http_path` for an
 /// HTTP server); the stream once the hub accepted, or why not.
-fn open_attach(
+pub(crate) fn open_attach(
     plan: &Plan,
     budget: Duration,
     http: Option<(&str, &HttpAuth)>,
