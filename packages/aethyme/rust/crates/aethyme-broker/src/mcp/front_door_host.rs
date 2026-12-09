@@ -9,24 +9,32 @@
 //! - A shared **stdio** server is reached through the hub's multiplexer
 //!   ([`HubConnector`]): each HTTP session is one hub client of the single
 //!   upstream.
-//! - A shared **http** server (Playwright with `--isolated`) is run by the
-//!   front door itself ([`ManagedProcess`]): argv from the entry with
-//!   `{port}` replaced by a free loopback port, in its own process group,
-//!   listener ownership verified, stopped after an idle period.
+//! - A shared **stdio** server with `front_door_upstream = "process"`
+//!   (Playwright's default) is run by the front door as one process per
+//!   HTTP session ([`ProcessConnector`]): its own process group, no TCP
+//!   port, stopped when the session ends or goes idle.
+//! - A shared **http** server is run by the front door itself
+//!   ([`ManagedProcess`]): argv from the entry with `{port}` replaced by a
+//!   free loopback port, in its own process group, listener ownership
+//!   verified, stopped after an idle period. Without an upstream bearer
+//!   (`http_auth = "none"`, which needs `http_unauthenticated = true`) its
+//!   port is open to every local process: an explicit opt-in that
+//!   `front-door status` warns about.
 //!
 //! Commands: `serve` (foreground), `start` (idempotent, detached, on
 //! demand), `status`, `stop`, `token path|rotate`.
 
 use std::ffi::OsString;
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use super::checkouts::GitCheckouts;
 use super::config::{self, HttpAuth, Mode, Sources, Transport};
@@ -38,6 +46,7 @@ use super::front_door::{
 use super::hub_client;
 use super::jsonrpc::read_message;
 use super::key::{self, Caller, Plan};
+use super::listen::{self, Listeners};
 use crate::exit_status;
 
 pub const USAGE: &str = "\
@@ -144,25 +153,38 @@ impl TrustedServerResolver for HostResolver {
             Caller::current(false).map_err(|error| format!("caller:{:?}", error.kind()))?;
         let plan =
             key::plan(entry, &caller, &GitCheckouts).map_err(|failure| failure.code.to_string())?;
+        let log_directory = self.mcp_directory.join("front-door");
         match entry.transport {
+            Transport::Stdio if entry.front_door_process => Ok(Some(ServerLaunch::Stdio(
+                Arc::new(ProcessConnector::new(&plan, log_directory)),
+            ))),
             Transport::Stdio => Ok(Some(ServerLaunch::Stdio(Arc::new(HubConnector { plan })))),
             Transport::Http => {
-                let process = ManagedProcess::new(
-                    &plan,
-                    entry
-                        .http_path
-                        .clone()
-                        .unwrap_or_else(|| super::http::DEFAULT_PATH.to_string()),
-                    entry.http_auth.clone().unwrap_or(HttpAuth::None),
-                    self.mcp_directory.join("front-door"),
-                );
+                let path = entry
+                    .http_path
+                    .clone()
+                    .unwrap_or_else(|| super::http::DEFAULT_PATH.to_string());
+                let auth = entry.http_auth.clone().unwrap_or(HttpAuth::None);
+                let identity = http_identity(&plan.key, &path, &auth);
+                let process = ManagedProcess::new(&plan, path, auth, log_directory);
                 Ok(Some(ServerLaunch::Http {
-                    identity: plan.key.clone(),
+                    identity,
                     upstream: Arc::new(process),
                 }))
             }
         }
     }
+}
+
+/// What makes one HTTP upstream the same as another: the plan's key plus the
+/// path and authentication the front door will use, so a changed `http_auth`
+/// or `http_path` never reuses a running upstream configured the old way.
+pub fn http_identity(key: &str, path: &str, auth: &HttpAuth) -> String {
+    let material = json!({"key": key, "http_path": path, "http_auth": auth});
+    format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&material).unwrap_or_default())
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -205,6 +227,175 @@ impl StdioConnector for HubConnector {
             StdioChannel {
                 writer: Box::new(stream),
                 reader: Box::new(reader),
+            },
+            reply,
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stdio: one process per HTTP session
+
+const PROCESS_INITIALIZE_BUDGET: Duration = Duration::from_secs(30);
+
+/// A server process owned by one front-door session. Dropping it closes the
+/// server's stdin and stops its whole process group.
+struct SessionProcess {
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+}
+
+impl Write for SessionProcess {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        match self.stdin.as_mut() {
+            Some(stdin) => stdin.write(buffer),
+            None => Err(io::ErrorKind::BrokenPipe.into()),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self.stdin.as_mut() {
+            Some(stdin) => stdin.flush(),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for SessionProcess {
+    fn drop(&mut self) {
+        let _span = crate::phase_telemetry::span("mcp_front_door_upstream_stop");
+        self.stdin = None;
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let Ok(group) = libc::pid_t::try_from(child.id()) else {
+            drop(child.kill());
+            drop(child.wait());
+            return;
+        };
+        // SAFETY: killpg takes no pointers; the group is our own child's
+        // (process_group(0) at spawn) and the child is not yet reaped.
+        let _signalled = unsafe { libc::killpg(group, libc::SIGTERM) };
+        // Reap it off this thread: a server that ignores SIGTERM is killed
+        // after a few seconds without holding the session lock.
+        let reaper = std::thread::Builder::new()
+            .name("mcp-front-door-reap".into())
+            .spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline {
+                    if child.try_wait().ok().flatten().is_some() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                // SAFETY: as above; the group is ours and the child unreaped.
+                let _killed = unsafe { libc::killpg(group, libc::SIGKILL) };
+                drop(child.wait());
+            });
+        drop(reaper);
+    }
+}
+
+/// Runs a stdio server as one process per front-door session: no hub, no TCP
+/// port. The argv, working directory and environment come from the trusted
+/// plan, never from the client.
+pub struct ProcessConnector {
+    argv: Vec<String>,
+    cwd: PathBuf,
+    env: Vec<(OsString, OsString)>,
+    log: PathBuf,
+}
+
+impl ProcessConnector {
+    fn new(plan: &Plan, log_directory: PathBuf) -> Self {
+        Self {
+            argv: plan.resolution.argv.clone(),
+            cwd: plan.cwd.clone(),
+            env: plan.environment.0.clone(),
+            log: log_directory.join(format!("process-{}.log", plan.key_short)),
+        }
+    }
+}
+
+fn open_capped_log(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::DirBuilderExt;
+    if let Some(directory) = path.parent() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(directory)?;
+    }
+    if std::fs::metadata(path).is_ok_and(|metadata| metadata.len() > LOG_LIMIT) {
+        std::fs::remove_file(path)?;
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)
+}
+
+impl StdioConnector for ProcessConnector {
+    fn kind(&self) -> &'static str {
+        "stdio_process"
+    }
+
+    fn connect(&self, initialize: &[u8]) -> Result<(StdioChannel, Vec<u8>), String> {
+        let _span = crate::phase_telemetry::span("mcp_front_door_upstream_start");
+        if self.argv.is_empty() {
+            return Err("empty_argv".into());
+        }
+        let log = open_capped_log(&self.log)
+            .map_err(|error| format!("upstream_log:{:?}", error.kind()))?;
+        let mut child = Command::new(&self.argv[0])
+            .args(&self.argv[1..])
+            .current_dir(&self.cwd)
+            .env_clear()
+            .envs(self.env.iter().map(|(name, value)| (name, value)))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(log)
+            .process_group(0)
+            .spawn()
+            .map_err(|error| format!("upstream_spawn_failed:{:?}", error.kind()))?;
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            drop(child.kill());
+            drop(child.wait());
+            return Err("upstream_pipes_unavailable".into());
+        };
+        // From here the guard stops the process on any early return.
+        let mut process = SessionProcess {
+            child: Some(child),
+            stdin: Some(stdin),
+        };
+        let mut line = initialize.to_vec();
+        line.push(b'\n');
+        process
+            .write_all(&line)
+            .and_then(|()| process.flush())
+            .map_err(|error| format!("upstream_write:{:?}", error.kind()))?;
+        // The first line is read on a helper thread so a server that never
+        // answers is stopped after the budget instead of hanging the request.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("mcp-front-door-init".into())
+            .spawn(move || {
+                let mut reader: Box<dyn BufRead + Send> = Box::new(BufReader::new(stdout));
+                let first = read_message(&mut reader);
+                drop(sender.send((reader, first)));
+            })
+            .map_err(|_| "no_thread".to_string())?;
+        let (reader, first) = receiver
+            .recv_timeout(PROCESS_INITIALIZE_BUDGET)
+            .map_err(|_| "initialize_timeout".to_string())?;
+        let reply = match first {
+            Ok(Some(reply)) => reply,
+            _ => return Err("no_initialize_answer".into()),
+        };
+        Ok((
+            StdioChannel {
+                writer: Box::new(process),
+                reader,
             },
             reply,
         ))
@@ -581,10 +772,15 @@ impl Drop for StateGuard {
 fn write_state(directory: &Path, port: u16) -> io::Result<StateGuard> {
     let path = directory.join(STATE_FILE);
     let text = json!({"pid": std::process::id(), "port": port, "started_at_ms": super::telemetry::now_ms()});
+    // A stale file keeps the mode (and owner) it was made with: start over,
+    // so the file is always created 0600 by this process.
+    match std::fs::remove_file(&path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
     let mut file = std::fs::OpenOptions::new()
-        .create(true)
+        .create_new(true)
         .write(true)
-        .truncate(true)
         .mode(0o600)
         .open(&path)?;
     file.write_all(text.to_string().as_bytes())?;
@@ -683,17 +879,131 @@ fn run_serve(directory: &Path, port: Option<u16>) -> u8 {
 
 // --- start / status / stop -------------------------------------------------
 
-fn recorded_port(directory: &Path) -> Option<(u32, u16)> {
-    let text = std::fs::read_to_string(directory.join(STATE_FILE)).ok()?;
-    let state: Value = serde_json::from_str(&text).ok()?;
-    Some((
-        u32::try_from(state.get("pid")?.as_u64()?).ok()?,
-        u16::try_from(state.get("port")?.as_u64()?).ok()?,
-    ))
+/// The 0600 state file's content: who the front door says it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Recorded {
+    pid: u32,
+    port: u16,
 }
 
-/// The authenticated status of the front door on `port`, when one answers.
-pub fn query_status(port: u16, token: &str) -> Option<Value> {
+/// Reads the state file the front door wrote. It must be a regular file
+/// (not a symlink), owned by this user and not readable by anyone else:
+/// otherwise another user could name the pid and port we then trust.
+fn read_state(directory: &Path) -> Result<Recorded, String> {
+    use std::os::unix::fs::MetadataExt;
+    let path = directory.join(STATE_FILE);
+    let metadata = std::fs::symlink_metadata(&path).map_err(|_| "no_state_file".to_string())?;
+    // SAFETY: geteuid has no arguments and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    if !metadata.file_type().is_file() || metadata.uid() != me || metadata.mode() & 0o077 != 0 {
+        return Err("state_file_not_private".into());
+    }
+    let text = std::fs::read_to_string(&path).map_err(|_| "state_file_unreadable".to_string())?;
+    let state: Value = serde_json::from_str(&text).map_err(|_| "state_file_invalid".to_string())?;
+    let field = |name: &str| state.get(name).and_then(Value::as_u64);
+    let pid = field("pid").and_then(|pid| u32::try_from(pid).ok());
+    let port = field("port").and_then(|port| u16::try_from(port).ok());
+    match (pid, port) {
+        (Some(pid), Some(port)) if pid > 1 && port != 0 => Ok(Recorded { pid, port }),
+        _ => Err("state_file_invalid".into()),
+    }
+}
+
+fn recorded_port(directory: &Path) -> Option<u16> {
+    read_state(directory).ok().map(|state| state.port)
+}
+
+/// `(owner uid, command line)` of a process, from `ps`.
+fn process_facts(pid: u32) -> Option<(u32, String)> {
+    let output = Command::new("/bin/ps")
+        .args([
+            "-ww",
+            "-o",
+            "uid=",
+            "-o",
+            "command=",
+            "-p",
+            &pid.to_string(),
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    let line = text.lines().next()?.trim_start();
+    let (uid, command) = line.split_once(char::is_whitespace)?;
+    Some((uid.parse().ok()?, command.trim().to_string()))
+}
+
+/// Whether `command` is an aethyme binary running `mcp front-door serve`.
+pub(super) fn is_front_door_command(command: &str) -> bool {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let program = words
+        .first()
+        .and_then(|program| Path::new(program).file_name())
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    program.starts_with("aethyme")
+        && words
+            .windows(3)
+            .any(|window| window == ["mcp", "front-door", "serve"])
+}
+
+/// Proves that what listens on `port` is this user's own front door: the
+/// state file is private and ours, names this port and a pid above 1, that
+/// process belongs to this user and runs `aethyme mcp front-door serve`, and
+/// it owns every listener on the port (it starts in its own session, so its
+/// pid is its process group). Only then may the token be sent to the port or
+/// a signal sent to the pid. Returns the pid.
+pub(super) fn verify_front_door(
+    directory: &Path,
+    port: u16,
+    facts: &dyn Fn(u32) -> Option<(u32, String)>,
+    listeners: &dyn Fn(u16, u32) -> Listeners,
+) -> Result<u32, String> {
+    let _span = crate::phase_telemetry::span("mcp_front_door_verify");
+    let state = read_state(directory)?;
+    if state.port != port {
+        return Err("state_names_another_port".into());
+    }
+    let (uid, command) = facts(state.pid).ok_or_else(|| "recorded_process_gone".to_string())?;
+    // SAFETY: geteuid has no arguments and cannot fail.
+    if uid != unsafe { libc::geteuid() } {
+        return Err("recorded_process_not_ours".into());
+    }
+    if !is_front_door_command(&command) {
+        return Err("recorded_process_not_a_front_door".into());
+    }
+    match listeners(port, state.pid) {
+        Listeners::Ours => Ok(state.pid),
+        other => Err(other.reason().unwrap_or_else(|| "listener_not_ours".into())),
+    }
+}
+
+fn verify_live(directory: &Path, port: u16) -> Result<u32, String> {
+    verify_front_door(directory, port, &process_facts, &listen::check)
+}
+
+/// Whether anything accepts connections on the port (no data is sent).
+fn port_is_held(port: u16) -> bool {
+    std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_secs(1),
+    )
+    .is_ok()
+}
+
+/// The authenticated status of the front door on `port`. The token is sent
+/// only after [`verify_front_door`] proved who listens; `Err` says why not.
+pub fn query_status(directory: &Path, port: u16, token: &str) -> Result<Value, String> {
+    verify_live(directory, port)?;
+    fetch_status(port, token).ok_or_else(|| "no_status_answer".to_string())
+}
+
+fn fetch_status(port: u16, token: &str) -> Option<Value> {
     let target = super::http::parse_url(&format!("http://127.0.0.1:{port}{STATUS_PATH}"))?;
     let mut response = super::http::request(
         &target,
@@ -720,7 +1030,7 @@ fn new_session() -> io::Result<()> {
     Ok(())
 }
 
-fn run_start(directory: &Path, port: Option<u16>, json: bool) -> u8 {
+pub(super) fn run_start(directory: &Path, port: Option<u16>, json: bool) -> u8 {
     let store = TokenStore::new(directory);
     let token = match store.load_or_create() {
         Ok(token) => token,
@@ -734,10 +1044,26 @@ fn run_start(directory: &Path, port: Option<u16>, json: bool) -> u8 {
         }
     };
     let wanted = port
-        .or_else(|| recorded_port(directory).map(|(_, port)| port))
+        .or_else(|| recorded_port(directory))
         .unwrap_or(DEFAULT_PORT);
-    if let Some(status) = query_status(wanted, &token) {
-        return print_state(json, true, "already_running", &status);
+    match query_status(directory, wanted, &token) {
+        Ok(status) => return print_state(json, true, "already_running", &status),
+        Err(reason) => {
+            // Something answers on the port and is not provably our own front
+            // door: never send it the token, never start a second one beside it.
+            if port_is_held(wanted) {
+                return report_error(
+                    json,
+                    "port_held_by_unverified_process",
+                    &format!(
+                        "127.0.0.1:{wanted} is held by a process that is not proven to be this \
+                         user's front door ({reason}); nothing was sent to it and no front door \
+                         was started. Free the port or pass --port"
+                    ),
+                    exit_status::REFUSED,
+                );
+            }
+        }
     }
     let executable = match std::env::current_exe().and_then(|path| path.canonicalize()) {
         Ok(path) => path,
@@ -797,7 +1123,7 @@ fn run_start(directory: &Path, port: Option<u16>, json: bool) -> u8 {
     };
     let deadline = Instant::now() + START_WAIT;
     while Instant::now() < deadline {
-        if let Some(status) = query_status(wanted, &token) {
+        if let Ok(status) = query_status(directory, wanted, &token) {
             // The serve process runs on in its own session.
             drop(child);
             return print_state(json, true, "started", &status);
@@ -847,6 +1173,11 @@ fn print_state(json: bool, running: bool, outcome: &str, status: &Value) -> u8 {
         if let Some(counters) = status.get("counters") {
             println!("  counters: {counters}");
         }
+        if let Some(warnings) = status.get("warnings").and_then(Value::as_array) {
+            for warning in warnings.iter().filter_map(Value::as_str) {
+                println!("  WARNING: {warning}");
+            }
+        }
     }
     exit_status::SUCCESS
 }
@@ -854,10 +1185,13 @@ fn print_state(json: bool, running: bool, outcome: &str, status: &Value) -> u8 {
 fn run_status(directory: &Path, port: Option<u16>, json: bool) -> u8 {
     let store = TokenStore::new(directory);
     let port = port
-        .or_else(|| recorded_port(directory).map(|(_, port)| port))
+        .or_else(|| recorded_port(directory))
         .unwrap_or(DEFAULT_PORT);
     let token = store.read();
-    match token.ok().and_then(|token| query_status(port, &token)) {
+    match token
+        .ok()
+        .and_then(|token| query_status(directory, port, &token).ok())
+    {
         Some(status) => print_state(json, true, "running", &status),
         None => {
             if json {
@@ -875,30 +1209,38 @@ fn run_status(directory: &Path, port: Option<u16>, json: bool) -> u8 {
     }
 }
 
-fn run_stop(directory: &Path, port: Option<u16>, json: bool) -> u8 {
-    let store = TokenStore::new(directory);
+pub(super) fn run_stop(directory: &Path, port: Option<u16>, json: bool) -> u8 {
     let port = port
-        .or_else(|| recorded_port(directory).map(|(_, port)| port))
+        .or_else(|| recorded_port(directory))
         .unwrap_or(DEFAULT_PORT);
-    let status = store
-        .read()
-        .ok()
-        .and_then(|token| query_status(port, &token));
-    let Some(pid) = status
-        .as_ref()
-        .and_then(|status| status.get("pid"))
-        .and_then(Value::as_u64)
-        .and_then(|pid| libc::pid_t::try_from(pid).ok())
-    else {
-        return report_error(
-            json,
-            "not_running",
-            &format!("no front door answers on 127.0.0.1:{port}; nothing was signalled"),
-            exit_status::REFUSED,
-        );
+    // The pid comes from the private state file, never from a network reply,
+    // and is signalled only after the checks in `verify_front_door`.
+    let pid = match verify_live(directory, port)
+        .and_then(|pid| libc::pid_t::try_from(pid).map_err(|_| "pid_out_of_range".to_string()))
+    {
+        Ok(pid) if pid > 1 => pid,
+        Ok(_) => {
+            return report_error(
+                json,
+                "not_running",
+                "the recorded pid is not signalable; nothing was signalled",
+                exit_status::REFUSED,
+            );
+        }
+        Err(reason) => {
+            return report_error(
+                json,
+                "not_running",
+                &format!(
+                    "no verified front door on 127.0.0.1:{port} ({reason}); nothing was signalled"
+                ),
+                exit_status::REFUSED,
+            );
+        }
     };
-    // SAFETY: SIGTERM to the pid the front door itself reported over its
-    // authenticated status endpoint.
+    // SAFETY: SIGTERM to the pid the private state file names, which was
+    // just verified as this user's `aethyme mcp front-door serve` process
+    // that owns the listener.
     let signalled = unsafe { libc::kill(pid, libc::SIGTERM) };
     if signalled != 0 {
         return report_error(

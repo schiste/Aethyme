@@ -275,7 +275,7 @@ Opt-in. Entries are declared in `<host state>/mcp/services.toml` and, per
 repository, `.aethyme/mcp.toml` (`schema = 1`, `[[servers]]` with `name`,
 `mode`, `transport`, `argv`, `cwd`, `env_file`, `env_allow`, `source`,
 `flavour`, `env_inherit`, `allow_cached`, `require_client_features`,
-`require_argv`, `http_path`, `http_auth`, `http_unauthenticated`). An entry whose paths lie inside a
+`require_argv`, `http_path`, `http_auth`, `http_unauthenticated`, `front_door_upstream`). An entry whose paths lie inside a
 broker session worktree is refused (`session_worktree_path`). A host entry
 always wins over a repository entry of the same name; repository entries may
 only name paths inside their repository and run only after `trust` recorded
@@ -317,7 +317,14 @@ URL entry and no per-agent bridge stays alive. It requires a per-user bearer
 token (`<host state>/mcp/front-door.token`, 0600, compared in constant time;
 `token rotate` applies at once), refuses non-loopback binds, requests with
 an `Origin` header or a foreign `Host`, and never lets a client choose a
-command. `start` is idempotent and detached; `status --json` is
+command. A shared stdio entry with `front_door_upstream = "process"`
+(Playwright) runs as one process per front-door session over stdio, in its own
+process group, with no TCP port. `status`, `start` and `stop` verify the
+listener against the 0600 state file (user, `aethyme mcp front-door serve`
+command line, listener ownership) before sending the token or a signal; `start`
+refuses with `port_held_by_unverified_process` otherwise. `start` is idempotent
+and detached; `status --json` (its `warnings` list names any unauthenticated
+HTTP upstream) is
 `aethyme.mcp-front-door/v1` (the live status is
 `aethyme.mcp-front-door-status/v1`); `stop` sends SIGTERM to the pid the
 front door reported over its authenticated status endpoint.

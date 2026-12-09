@@ -123,7 +123,8 @@ pub struct FileResult {
     pub agent: &'static str,
     pub file: PathBuf,
     /// `absent`, `scanned`, `repaired`, `parse_error`, `unreadable`,
-    /// `refused_symlink`, `contended`, `write_failed`.
+    /// `refused_symlink`, `refused_loose_permissions`, `contended`,
+    /// `write_failed`.
     pub state: &'static str,
     pub detail: Option<String>,
     pub changes: Vec<Change>,
@@ -622,40 +623,75 @@ fn render_claude_settings(text: &str, wiring: &Wiring) -> Result<(String, Vec<Ch
 // ---------------------------------------------------------------------------
 // Masking, for the diff only
 
-const SECRET_WORDS: [&str; 6] = ["token", "key", "secret", "password", "auth", "credential"];
-
-fn secretive(flag: &str) -> bool {
-    let lower = flag.to_ascii_lowercase();
-    SECRET_WORDS.iter().any(|word| lower.contains(word))
+/// A command-line argument for the diff. Credentials hide in values in too
+/// many shapes (`--header X`, `-e NAME=v`, `sh -c "<script>"`, a token as a
+/// bare positional) to find them, so every value is hidden and only flag
+/// names remain: `--flag=value` becomes `--flag=***`, a bare `--flag` stays,
+/// and anything else is `***`.
+fn mask_arg(text: &str) -> String {
+    if text.starts_with('-') && text.len() > 1 {
+        match text.split_once('=') {
+            Some((flag, _)) => format!("{flag}=***"),
+            None => text.to_string(),
+        }
+    } else {
+        "***".to_string()
+    }
 }
 
 fn mask_args(args: &mut [Value]) {
-    let mut previous_secretive = false;
     for argument in args {
-        let Some(text) = argument.as_str().map(str::to_string) else {
-            previous_secretive = false;
-            continue;
-        };
-        if previous_secretive {
-            *argument = Value::String("***".into());
-            previous_secretive = false;
-        } else if let Some((flag, _)) = text
-            .split_once('=')
-            .filter(|(flag, _)| flag.starts_with('-'))
-        {
-            if secretive(flag) {
-                *argument = Value::String(format!("{flag}=***"));
-            }
-        } else {
-            previous_secretive = text.starts_with('-') && secretive(&text);
+        if let Some(text) = argument.as_str().map(mask_arg) {
+            *argument = Value::String(text);
         }
     }
 }
 
+/// A URL without its user information, query or fragment.
+fn mask_url(text: &str) -> String {
+    let Some((scheme, rest)) = text.split_once("://") else {
+        return text.to_string();
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let userinfo = if host.len() == authority.len() {
+        ""
+    } else {
+        "***@"
+    };
+    let (path, trailer) = match tail.find(['?', '#']) {
+        Some(index) => (&tail[..index], "?***"),
+        None => (tail, ""),
+    };
+    format!("{scheme}://{userinfo}{host}{path}{trailer}")
+}
+
+#[cfg(test)]
+pub fn mask_url_for_tests(text: &str) -> String {
+    mask_url(text)
+}
+
+/// Any string value outside `args`: a bearer credential is hidden whole, a
+/// URL loses its credentials.
+fn mask_text(text: &str) -> String {
+    if text.to_ascii_lowercase().contains("bearer ") {
+        "***".to_string()
+    } else if text.contains("://") {
+        mask_url(text)
+    } else {
+        text.to_string()
+    }
+}
+
+const MASK_ALL_VALUES: [&str; 4] = ["env", "headers", "http_headers", "env_http_headers"];
+
 fn mask_json_value(key: &str, value: &mut Value) {
     match value {
         Value::Object(map) => {
-            let mask_all = matches!(key, "env" | "headers" | "http_headers" | "env_http_headers");
+            let mask_all = MASK_ALL_VALUES.contains(&key);
             for (child_key, child) in map.iter_mut() {
                 if mask_all && child.is_string() {
                     *child = Value::String("***".into());
@@ -670,43 +706,64 @@ fn mask_json_value(key: &str, value: &mut Value) {
                 mask_json_value(key, item);
             }
         }
+        Value::String(text) => *text = mask_text(text),
+        _ => {}
+    }
+}
+
+fn mask_toml_value(value: &mut toml_edit::Value, key: &str) {
+    match value {
+        toml_edit::Value::String(text) => {
+            let masked = mask_text(text.value());
+            if masked != *text.value() {
+                *value = toml_edit::Value::from(masked);
+            }
+        }
+        toml_edit::Value::Array(array) => {
+            for slot in array.iter_mut() {
+                let Some(text) = slot.as_str().map(str::to_string) else {
+                    continue;
+                };
+                let masked = if key == "args" {
+                    mask_arg(&text)
+                } else {
+                    mask_text(&text)
+                };
+                if masked != text {
+                    *slot = toml_edit::Value::from(masked);
+                }
+            }
+        }
+        toml_edit::Value::InlineTable(table) => {
+            let mask_all = MASK_ALL_VALUES.contains(&key);
+            for (name, child) in table.iter_mut() {
+                if mask_all && child.is_str() {
+                    *child = toml_edit::Value::from("***");
+                } else {
+                    mask_toml_value(child, name.get());
+                }
+            }
+        }
         _ => {}
     }
 }
 
 fn mask_toml(item: &mut toml_edit::Item, key: &str) {
-    let mask_all = matches!(key, "env" | "headers" | "http_headers" | "env_http_headers");
     if let Some(table) = item.as_table_like_mut() {
+        let mask_all = MASK_ALL_VALUES.contains(&key);
         let keys: Vec<String> = table.iter().map(|(name, _)| name.to_string()).collect();
         for name in keys {
-            if let Some(child) = table.get_mut(&name) {
-                if mask_all
-                    && child.is_value()
-                    && child.as_value().is_some_and(|value| value.is_str())
-                {
-                    *child = toml_edit::value("***");
-                } else {
-                    mask_toml(child, &name);
-                }
+            let Some(child) = table.get_mut(&name) else {
+                continue;
+            };
+            if mask_all && child.as_value().is_some_and(toml_edit::Value::is_str) {
+                *child = toml_edit::value("***");
+            } else {
+                mask_toml(child, &name);
             }
         }
-    } else if key == "args"
-        && let Some(array) = item.as_array_mut()
-    {
-        let mut values: Vec<Value> = array
-            .iter()
-            .map(|value| {
-                value
-                    .as_str()
-                    .map_or(Value::Null, |text| Value::String(text.to_string()))
-            })
-            .collect();
-        mask_args(&mut values);
-        for (slot, value) in array.iter_mut().zip(values) {
-            if let Some(text) = value.as_str() {
-                *slot = toml_edit::Value::from(text);
-            }
-        }
+    } else if let Some(value) = item.as_value_mut() {
+        mask_toml_value(value, key);
     }
 }
 
@@ -890,6 +947,22 @@ fn process(
         };
         result.diff = masked_diff(kind, &text, &new_text, &target.path.display().to_string());
         result.changes = changes;
+        // A literal token in a file others can read is a leaked token: refuse
+        // (check and apply alike), whether this run writes it or the entry
+        // already holds it.
+        if let Some(token) = &wiring.literal_token
+            && kind != FileKind::ClaudeSettings
+            && new_text.contains(token.as_str())
+            && mode & 0o077 != 0
+        {
+            result.state = "refused_loose_permissions";
+            result.detail = Some(format!(
+                "the file is mode {mode:04o} and would hold the front-door token: run \
+                 `chmod 600` on it (or use the env-var form without --literal-token); \
+                 nothing was written"
+            ));
+            return result;
+        }
         let writes = new_text != text;
         if !apply || !writes {
             return result;
@@ -936,10 +1009,12 @@ fn process(
 
 /// Record a run in `events.jsonl` (counts only).
 pub fn record(host: &Path, report: &Report, command_ms: u64) {
-    let failed = report
-        .files
-        .iter()
-        .any(|file| matches!(file.state, "contended" | "write_failed" | "parse_error"));
+    let failed = report.files.iter().any(|file| {
+        matches!(
+            file.state,
+            "contended" | "write_failed" | "parse_error" | "refused_loose_permissions"
+        )
+    });
     let event = Event {
         at_ms: telemetry::now_ms(),
         command: "repair-front-door".into(),
@@ -1145,10 +1220,12 @@ pub fn run_command(args: &[String]) -> u8 {
         &report,
         u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     );
-    let failed = report
-        .files
-        .iter()
-        .any(|file| matches!(file.state, "contended" | "write_failed" | "parse_error"));
+    let failed = report.files.iter().any(|file| {
+        matches!(
+            file.state,
+            "contended" | "write_failed" | "parse_error" | "refused_loose_permissions"
+        )
+    });
     if json {
         println!("{}", serde_json::to_string(&report).unwrap_or_default());
     } else {

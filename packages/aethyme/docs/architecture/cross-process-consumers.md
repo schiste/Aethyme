@@ -210,18 +210,18 @@ loopback HTTP server, default `127.0.0.1:47290`, whose consumers are agents
 configured by `aethyme mcp repair --front-door` (Codex `url` plus
 `bearer_token_env_var`/`http_headers`, Claude `{"type": "http"}`). Files under
 `<host state>/mcp/`: `front-door.token` (0600, 64 hex digits, read on every
-request), `front-door.json` (pid, port, start time; removed at exit),
-`front-door/serve.log` and `front-door/upstream-<key>.log` (capped at 8 MiB,
+request), `front-door.json` (pid, port, start time; created 0600 by the front door, removed at exit; the only source of the pid `front-door stop` signals),
+`front-door/serve.log`, `front-door/upstream-<key>.log` and `front-door/process-<key>.log` (the per-session `front_door_upstream = "process"` servers' stderr; each capped at 8 MiB,
 reopened fresh at the next start). The authenticated `GET /front-door/status`
 answers `aethyme.mcp-front-door-status/v1` (pid, port, uptime, sessions,
-counters `requests`, `auth_refused`, `refused`, `sessions_opened`,
+`warnings` (one line per HTTP upstream without its own bearer), counters `requests`, `auth_refused`, `refused`, `sessions_opened`,
 `sessions_closed`, `proxied`, `upstream_errors`, and per server `kind`,
 `upstream_running`, `upstream_authenticated`). Spans, recorded where a phase
 recorder is installed: `mcp_front_door_route` (one request),
 `mcp_front_door_resolve` (the trusted resolver), `mcp_front_door_session_open`
 (hub attach plus `initialize`), `mcp_front_door_upstream_start`,
 `mcp_front_door_upstream_stop`, `mcp_front_door_command`,
-`mcp_front_door_token_rotate`, `mcp_front_door_wiring`; counts
+`mcp_front_door_token_rotate`, `mcp_front_door_wiring`, `mcp_front_door_verify` (the state-file, process and listener proof before the token or a signal is sent); counts
 `mcp_front_door_auth_refused` and `mcp_front_door_request_refused`. The
 long-running process has no recorder, so it also writes `events.jsonl` lines
 with `command = "front-door"` and `name` the server (or `-`): outcomes

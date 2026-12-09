@@ -557,3 +557,219 @@ fn the_agent_filter_and_missing_files_are_respected() {
         "an absent file is not created"
     );
 }
+
+// --- masking is on by default and hides every value ------------------------
+
+const SENSITIVE_CODEX: &str = r#"[mcp_servers.mordor_staging]
+command = "npx"
+args = ["-y", "some-mcp@1.2.3", "--header", "Authorization: Bearer LEAKED-BEARER", "-H", "X-Api: LEAKED-HEADER", "-e", "TOKEN=LEAKED-ENV", "--api-key=LEAKED-EQ", "-lc", "curl -u user:LEAKED-SCRIPT https://x"]
+[mcp_servers.mordor_staging.env]
+A = "LEAKED-ENVVAL"
+
+[mcp_servers.mordor_staging.http_headers]
+Authorization = "Bearer LEAKED-HDR"
+"#;
+
+const SENSITIVE_CLAUDE: &str = r#"{
+  "mcpServers": {
+    "mordor_staging": {
+      "type": "stdio",
+      "command": "/bin/zsh",
+      "args": ["-lc", "export K=LEAKED-SCRIPT && exec node x.js", "--flag", "positional-LEAKED", "--k=LEAKED-EQ"],
+      "env": {"A": "LEAKED-ENVVAL"}
+    }
+  }
+}
+"#;
+
+#[test]
+fn the_diff_shows_flag_names_only_and_hides_every_argument_value() {
+    for (kind, text) in [
+        (FileKind::Codex, SENSITIVE_CODEX),
+        (FileKind::ClaudeUser, SENSITIVE_CLAUDE),
+    ] {
+        let (after, _) = render(kind, text, &wiring(&["mordor_staging"])).unwrap();
+        let diff = masked_diff(kind, text, &after, "file");
+        assert!(!diff.is_empty());
+        assert!(!diff.contains("LEAKED"), "a value leaked:\n{diff}");
+        assert!(!diff.contains("user:"), "{diff}");
+        assert!(diff.contains("***"), "{diff}");
+    }
+    // What stays is the shape: flag names and the host.
+    let (after, _) = render(
+        FileKind::Codex,
+        SENSITIVE_CODEX,
+        &wiring(&["mordor_staging"]),
+    )
+    .unwrap();
+    let diff = masked_diff(FileKind::Codex, SENSITIVE_CODEX, &after, "file");
+    assert!(diff.contains("\"--header\""), "{diff}");
+    assert!(diff.contains("\"--api-key=***\""), "{diff}");
+    assert!(
+        !diff.contains("some-mcp"),
+        "positional values are hidden too:\n{diff}"
+    );
+}
+
+#[test]
+fn urls_lose_their_credentials_in_the_diff() {
+    let before = "[mcp_servers.u]\nurl = \"https://LEAKED-USER:LEAKED-PASS@example.test/mcp?token=LEAKED-QUERY\"\nauth = \"Bearer LEAKED-BEARER\"\n";
+    let after = format!("{before}[x]\ny = 1\n");
+    let diff = masked_diff(FileKind::Codex, before, &after, "file");
+    assert!(diff.contains("example.test/mcp?***"), "{diff}");
+    assert!(!diff.contains("LEAKED"), "{diff}");
+    let json_before = r#"{"a": {"url": "https://LEAKED-USER:LEAKED-PASS@example.test/m?t=LEAKED-QUERY", "h": "Bearer LEAKED-B"}}"#;
+    let json_after = r#"{"a": {"url": "https://LEAKED-USER:LEAKED-PASS@example.test/m?t=LEAKED-QUERY", "h": "Bearer LEAKED-B"}, "b": 1}"#;
+    let diff = masked_diff(FileKind::ClaudeUser, json_before, json_after, "file");
+    assert!(diff.contains("example.test/m?***"), "{diff}");
+    assert!(!diff.contains("LEAKED"), "{diff}");
+}
+
+#[test]
+fn masking_unit_cases() {
+    use super::front_door_wiring::mask_url_for_tests as mask_url;
+    assert_eq!(
+        mask_url("https://u:p@h.test:8/a/b?x=1#f"),
+        "https://***@h.test:8/a/b?***"
+    );
+    assert_eq!(
+        mask_url("http://127.0.0.1:47290/mcp/x"),
+        "http://127.0.0.1:47290/mcp/x"
+    );
+    assert_eq!(mask_url("https://h.test/a#frag"), "https://h.test/a?***");
+    assert_eq!(mask_url("not a url"), "not a url");
+}
+
+// --- a literal token never goes into a file others can read -----------------
+
+fn literal() -> Wiring {
+    let mut wiring = everything();
+    wiring.literal_token = Some("LITERAL-TOKEN-VALUE".into());
+    wiring
+}
+
+fn mode(path: &Path) -> u32 {
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[test]
+fn a_literal_token_is_refused_in_a_file_group_or_others_can_read() {
+    let fixture = Fixture::new();
+    std::fs::set_permissions(
+        fixture.path(".codex/config.toml"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    // Check refuses too: it must not promise a write apply would refuse.
+    let checked = run(
+        &literal(),
+        &fixture.files(),
+        None,
+        false,
+        fixture.backups.path(),
+    );
+    let codex = checked
+        .files
+        .iter()
+        .find(|file| file.file.ends_with("config.toml"))
+        .unwrap();
+    assert_eq!(codex.state, "refused_loose_permissions");
+    assert!(codex.detail.as_deref().unwrap().contains("chmod 600"));
+    let applied = run(
+        &literal(),
+        &fixture.files(),
+        None,
+        true,
+        fixture.backups.path(),
+    );
+    let codex = applied
+        .files
+        .iter()
+        .find(|file| file.file.ends_with("config.toml"))
+        .unwrap();
+    assert_eq!(codex.state, "refused_loose_permissions");
+    assert_eq!(fixture.read(".codex/config.toml"), CODEX, "nothing written");
+    assert!(codex.backup.is_none());
+    assert!(
+        !applied
+            .files
+            .iter()
+            .any(|file| file.diff.contains("LITERAL-TOKEN-VALUE"))
+    );
+    // The 0600 Claude file is wired; the refusal is per file.
+    assert!(fixture.read(".claude.json").contains("LITERAL-TOKEN-VALUE"));
+    assert_eq!(mode(&fixture.path(".claude.json")), 0o600);
+    // Fixed by the owner, it applies.
+    std::fs::set_permissions(
+        fixture.path(".codex/config.toml"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let again = run(
+        &literal(),
+        &fixture.files(),
+        None,
+        true,
+        fixture.backups.path(),
+    );
+    let codex = again
+        .files
+        .iter()
+        .find(|file| file.file.ends_with("config.toml"))
+        .unwrap();
+    assert_eq!(codex.state, "repaired");
+    assert!(
+        fixture
+            .read(".codex/config.toml")
+            .contains("LITERAL-TOKEN-VALUE")
+    );
+}
+
+#[test]
+fn a_file_that_already_holds_the_token_is_refused_once_it_becomes_readable() {
+    let fixture = Fixture::new();
+    let applied = run(
+        &literal(),
+        &fixture.files(),
+        None,
+        true,
+        fixture.backups.path(),
+    );
+    assert!(applied.files.iter().all(|file| file.state == "repaired"));
+    std::fs::set_permissions(
+        fixture.path(".claude.json"),
+        std::fs::Permissions::from_mode(0o664),
+    )
+    .unwrap();
+    let rerun = run(
+        &literal(),
+        &fixture.files(),
+        None,
+        false,
+        fixture.backups.path(),
+    );
+    let claude = rerun
+        .files
+        .iter()
+        .find(|file| file.file.ends_with(".claude.json"))
+        .unwrap();
+    assert_eq!(
+        claude.state, "refused_loose_permissions",
+        "no change needed, still unsafe"
+    );
+    // The env-var form never writes the token, so the mode does not matter.
+    let env_fixture = Fixture::new();
+    std::fs::set_permissions(
+        env_fixture.path(".codex/config.toml"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    let env_run = run(
+        &everything(),
+        &env_fixture.files(),
+        None,
+        true,
+        env_fixture.backups.path(),
+    );
+    assert!(env_run.files.iter().all(|file| file.state == "repaired"));
+}

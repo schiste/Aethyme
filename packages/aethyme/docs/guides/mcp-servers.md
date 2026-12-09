@@ -523,26 +523,58 @@ token is looked at, a request with an `Origin` header (a browser page) or a
 even an unknown server name is 401, so names are not an oracle. The listener
 refuses to bind anything but a loopback address.
 
-**Sessions.** A stdio server is reached through the hub's multiplexer: the
-front door issues its own `Mcp-Session-Id` at `initialize`, one HTTP session is
-one hub client of the single upstream, and the id works only on its own path.
-There is no server-initiated stream for these (`GET` is 405). A lost upstream
-answers the waiting request with a retryable JSON-RPC error and ends the
-session; the client's next request gets 404 and it initializes again. An HTTP
-server (Playwright with `--isolated`) is run by the front door itself, on an
-ephemeral loopback port it alone passes on, owned by its process group
-(verified), stopped after 15 idle minutes and started again by the next
-request; the upstream's own session ids pass through, so each HTTP session is
-one browser context.
+**Sessions.** A shared stdio server is reached through the hub's
+multiplexer: the front door issues its own `Mcp-Session-Id` at `initialize`,
+one HTTP session is one hub client of the single upstream, and the id works
+only on its own path. There is no server-initiated stream for these (`GET` is
+405). A lost upstream answers the waiting request with a retryable JSON-RPC
+error and ends the session; the client's next request gets 404 and it
+initializes again.
 
-**Residual risk.** Playwright has no token option. Its ephemeral port is not
-advertised and the host token is never forwarded to it, but a local process
-that scans loopback ports could still talk to it. `front-door status` shows
-`upstream_authenticated: false` for such a server; a server that supports a
-bearer (`http_auth = "bearer_env:..."` or `"bearer_file:..."`) gets its own
-per-start token on top of the host token. The front door is also not started
-by launchd yet: when it is down, URL entries fail closed (no stdio fallback)
-until `front-door start`.
+**Playwright: one process per session, no TCP port.** A browser server must
+not be shared between agents, and it has no token option, so it must not
+listen on a port at all. Mark its entry `front_door_upstream = "process"` (a
+shared stdio entry):
+
+```toml
+[[servers]]
+name = "playwright"
+mode = "shared"
+argv = ["/path/to/node", "/path/to/playwright-mcp-0.0.86/cli.js", "--headless", "--isolated"]
+front_door_upstream = "process"
+```
+
+The front door then starts one server process per HTTP session, in its own
+process group, over stdio pipes: nothing listens on loopback, and the
+client's `Authorization`, `Cookie` and `Origin` never reach it (the server
+only ever sees JSON-RPC lines). Ending the session (`DELETE`), 30 idle minutes
+or stopping the front door stops that process group. Because every agent
+session now has its own browser process, the memory saved for Playwright is
+smaller than with a shared server; what the front door still gives is one
+authenticated entry point, one place that starts and stops browsers, and no
+idle browser left behind.
+
+An HTTP server (`transport = "http"`) is still supported for servers that
+take a bearer: the front door runs it on an ephemeral loopback port, owned by
+its verified process group, with its own per-start token on top of the host
+token (`http_auth = "bearer_env:..."` or `"bearer_file:..."`). Without one
+(`http_auth = "none"`, which already needs `http_unauthenticated = true`) any
+local process can reach the port. That is an explicit opt-in the front door
+never makes for you: `front-door status` reports `upstream_authenticated:
+false` and a `WARNING` line for it, and Playwright must not be configured
+that way.
+
+**The front door verifies itself before it is trusted.** `status`, `start`
+and `stop` read the 0600 state file `<host state>/mcp/front-door.json` (a
+regular file you own, pid above 1) and send the token to the port, or a
+signal to the pid, only when that pid is your own `aethyme mcp front-door
+serve` process and owns every listener on the port. `start` fails closed
+(`port_held_by_unverified_process`) when something else holds the port, and
+`stop` signals only the pid from that file, never one reported over HTTP. The
+checks leave a small window between verification and connect; nothing but
+this user's processes can win it, since the state file is private.
+When the front door is down, URL entries fail closed (no stdio fallback)
+until `front-door start`; launchd does not start it yet.
 
 ### Wiring the agents
 
@@ -551,6 +583,12 @@ server and never silent. `--check` (the default) prints the exact diff of each
 file with every credential masked; `--apply` backs each file up (0600, under
 `<host state>/mcp/repair-backups/`) and writes only that diff, with the same
 compare-and-swap as `repair`. A file that does not parse is never written.
+The diff hides every argument value: only flag names remain (`--flag=***`),
+environment and header values are `***`, URLs lose their user information,
+query and fragment, and `Bearer ...` text is hidden whole. With
+`--literal-token`, a file that group or others can read is refused
+(`refused_loose_permissions`, check and apply alike, also when the entry
+already holds the token): `chmod 600` it first.
 
 | Option | Effect |
 |---|---|

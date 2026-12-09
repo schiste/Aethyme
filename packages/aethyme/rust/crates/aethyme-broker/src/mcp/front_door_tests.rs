@@ -10,7 +10,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -18,7 +18,11 @@ use super::front_door::{
     FrontDoor, FrontDoorConfig, HttpUpstream, ServerLaunch, StdioChannel, StdioConnector,
     StopHandle, TokenStore, TrustedServerResolver, UpstreamAddr, constant_time_eq,
 };
+use super::front_door_host::{
+    HostResolver, http_identity, is_front_door_command, run_start, run_stop, verify_front_door,
+};
 use super::jsonrpc::read_message;
+use super::listen::Listeners;
 
 // ---------------------------------------------------------------------------
 // Fakes
@@ -917,6 +921,9 @@ fn an_upstream_without_its_own_auth_is_reported_as_such() {
     assert_eq!(status["servers"][0]["kind"], "http");
     assert_eq!(status["servers"][0]["upstream_authenticated"], false);
     assert_eq!(status["servers"][0]["upstream_running"], true);
+    let warnings = status["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "an open upstream port is warned about");
+    assert!(warnings[0].as_str().unwrap().contains("unauthenticated"));
 }
 
 #[test]
@@ -987,4 +994,538 @@ fn shutdown_stops_every_http_upstream_it_started() {
     assert!(upstream.running());
     drop(door);
     assert!(!upstream.running());
+}
+
+// ---------------------------------------------------------------------------
+// One process per session: the default for Playwright, no TCP port
+
+/// A tiny MCP server over stdio: answers every request with its own pid and
+/// appends every line it receives to the log named by its first argument.
+const FAKE_SERVER: &str = r#"#!/bin/sh
+log="$1"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$log"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  [ -n "$id" ] && printf '{"jsonrpc":"2.0","id":%s,"result":{"pid":%s}}\n' "$id" "$$"
+done
+"#;
+
+struct Host {
+    _root: tempfile::TempDir,
+    directory: std::path::PathBuf,
+    log: std::path::PathBuf,
+}
+
+fn host(entries: &str) -> Host {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().canonicalize().unwrap();
+    let directory = base.join("mcp");
+    std::fs::create_dir_all(&directory).unwrap();
+    let script = base.join("server.sh");
+    std::fs::write(&script, FAKE_SERVER).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let log = base.join("received.log");
+    let text = entries
+        .replace("{script}", script.to_str().unwrap())
+        .replace("{log}", log.to_str().unwrap())
+        .replace("{base}", base.to_str().unwrap());
+    std::fs::write(
+        directory.join("services.toml"),
+        format!("schema = 1\n{text}"),
+    )
+    .unwrap();
+    Host {
+        _root: root,
+        directory,
+        log,
+    }
+}
+
+const PLAYWRIGHT_PROCESS: &str = r#"
+[[servers]]
+name = "playwright"
+mode = "shared"
+argv = ["/bin/sh", "{script}", "{log}"]
+cwd = "{base}"
+front_door_upstream = "process"
+"#;
+
+fn process_door(host: &Host, tune: impl FnOnce(&mut FrontDoorConfig)) -> Door {
+    Door::start_with(Arc::new(HostResolver::new(&host.directory)), tune)
+}
+
+fn alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn server_pid(reply: &Value) -> i32 {
+    i32::try_from(reply["result"]["pid"].as_i64().unwrap()).unwrap()
+}
+
+fn lsof(args: &[&str]) -> (Option<i32>, String) {
+    let output = std::process::Command::new("/usr/sbin/lsof")
+        .args(["-nP"])
+        .args(args)
+        .output()
+        .expect("lsof is required for this test");
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+    )
+}
+
+#[test]
+fn the_default_playwright_path_opens_no_listening_tcp_port() {
+    let host = host(PLAYWRIGHT_PROCESS);
+    let door = process_door(&host, |_| {});
+    let (session, reply) = door.initialize("/mcp/playwright");
+    let pid = server_pid(&reply);
+    // Its own process group, so it and its children are stopped together.
+    // SAFETY: getpgid only reads the process table.
+    let group = unsafe { libc::getpgid(pid) };
+    assert_eq!(group, pid, "the server leads its own process group");
+    // SAFETY: getpgrp only reads this process's group.
+    let own_group = unsafe { libc::getpgrp() };
+    assert_ne!(group, own_group);
+    let group = group.to_string();
+    let (code, listening) = lsof(&["-a", "-g", &group, "-iTCP", "-sTCP:LISTEN"]);
+    assert_eq!(code, Some(1), "lsof finds nothing: {listening}");
+    assert!(listening.trim().is_empty(), "no TCP listener: {listening}");
+    // The check is not vacuous: lsof does see the door's own listener, and
+    // it does see the server's other open files.
+    let me = std::process::id().to_string();
+    let (_, own) = lsof(&["-a", "-p", &me, "-iTCP", "-sTCP:LISTEN"]);
+    assert!(own.contains(&format!("127.0.0.1:{}", door.port)), "{own}");
+    let (_, files) = lsof(&["-p", &pid.to_string()]);
+    assert!(
+        files.contains("server.sh") || files.contains("sh"),
+        "{files}"
+    );
+    let (_, any_tcp) = lsof(&["-a", "-g", &group, "-iTCP"]);
+    assert!(
+        any_tcp.trim().is_empty(),
+        "no TCP socket of any kind: {any_tcp}"
+    );
+
+    let status = door.status();
+    assert_eq!(status["servers"][0]["kind"], "stdio_process");
+    assert_eq!(status["servers"][0]["upstream_authenticated"], Value::Null);
+    assert!(status["warnings"].as_array().unwrap().is_empty());
+
+    // Closing the session stops the process.
+    let reply = door.auth(
+        "DELETE",
+        "/mcp/playwright",
+        &[("Mcp-Session-Id", session.as_str())],
+        "",
+    );
+    assert_eq!(reply.status, 204);
+    wait_until("the server to stop", || !alive(pid));
+}
+
+#[test]
+fn each_session_gets_its_own_process_and_never_the_clients_credentials() {
+    let host = host(PLAYWRIGHT_PROCESS);
+    let door = process_door(&host, |_| {});
+    let (first, one) = door.initialize("/mcp/playwright");
+    let (second, two) = door.initialize("/mcp/playwright");
+    assert_ne!(
+        server_pid(&one),
+        server_pid(&two),
+        "one process per session"
+    );
+    door.post(
+        "/mcp/playwright",
+        Some(&first),
+        &json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}),
+    );
+    let received = std::fs::read_to_string(&host.log).unwrap();
+    assert!(received.contains("tools/list"));
+    assert!(!received.contains(&door.token), "{received}");
+    assert!(!received.to_ascii_lowercase().contains("bearer"));
+    // Ending one session leaves the other's process running.
+    door.auth(
+        "DELETE",
+        "/mcp/playwright",
+        &[("Mcp-Session-Id", first.as_str())],
+        "",
+    );
+    wait_until("the first process to stop", || !alive(server_pid(&one)));
+    assert!(alive(server_pid(&two)));
+    drop(second);
+}
+
+#[test]
+fn an_idle_session_stops_its_process_and_shutdown_stops_the_rest() {
+    let host = host(PLAYWRIGHT_PROCESS);
+    let door = process_door(&host, |config| {
+        config.session_idle = Duration::from_millis(400);
+        config.reap_every = Duration::from_millis(100);
+    });
+    let (_, idle) = door.initialize("/mcp/playwright");
+    let pid = server_pid(&idle);
+    wait_until("the idle session's process to stop", || !alive(pid));
+
+    let host = self::host(PLAYWRIGHT_PROCESS);
+    let door = process_door(&host, |_| {});
+    let (_, reply) = door.initialize("/mcp/playwright");
+    let pid = server_pid(&reply);
+    assert!(alive(pid));
+    drop(door);
+    wait_until("shutdown to stop the process", || !alive(pid));
+}
+
+#[test]
+fn the_process_mode_needs_a_shared_stdio_entry_that_asks_for_it() {
+    // Without the field a shared stdio entry still goes through the hub.
+    let plain = host(&PLAYWRIGHT_PROCESS.replace("front_door_upstream = \"process\"\n", ""));
+    let resolved = HostResolver::new(&plain.directory)
+        .resolve("playwright")
+        .unwrap();
+    assert!(matches!(&resolved, Some(ServerLaunch::Stdio(c)) if c.kind() == "stdio"));
+    // The field is refused on an HTTP entry and with other values.
+    let http = host(
+        r#"
+[[servers]]
+name = "bad"
+mode = "shared"
+transport = "http"
+argv = ["/bin/sh", "{script}", "--port", "{port}"]
+cwd = "{base}"
+http_auth = "none"
+http_unauthenticated = true
+front_door_upstream = "process"
+"#,
+    );
+    let error = HostResolver::new(&http.directory)
+        .resolve("bad")
+        .err()
+        .unwrap();
+    assert!(error.contains("invalid_front_door_upstream"), "{error}");
+    let other = host(&PLAYWRIGHT_PROCESS.replace("\"process\"", "\"hub\""));
+    let error = HostResolver::new(&other.directory)
+        .resolve("playwright")
+        .err()
+        .unwrap();
+    assert!(error.contains("invalid_front_door_upstream"), "{error}");
+}
+
+// ---------------------------------------------------------------------------
+// The HTTP upstream's identity covers its path and authentication
+
+fn http_entry(path: &str, auth: &str) -> String {
+    format!(
+        r#"
+[[servers]]
+name = "browser"
+mode = "shared"
+transport = "http"
+argv = ["/bin/sh", "{{script}}", "--port", "{{port}}"]
+cwd = "{{base}}"
+http_path = "{path}"
+http_auth = "{auth}"
+http_unauthenticated = true
+"#
+    )
+}
+
+fn identity_in(host: &Host) -> String {
+    match HostResolver::new(&host.directory).resolve("browser") {
+        Ok(Some(ServerLaunch::Http { identity, .. })) => identity,
+        other => panic!("not an http launch: {:?}", other.map(|_| ())),
+    }
+}
+
+/// The identity of the same files with one `http_*` line rewritten in place
+/// (the script and working directory stay put, so only the edit can change it).
+fn identity_after(host: &Host, from: &str, to: &str) -> String {
+    let path = host.directory.join("services.toml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains(from), "{text}");
+    std::fs::write(&path, text.replace(from, to)).unwrap();
+    let identity = identity_in(host);
+    std::fs::write(&path, text).unwrap();
+    identity
+}
+
+#[test]
+fn a_changed_http_auth_or_path_never_reuses_a_stale_upstream() {
+    let host = host(&http_entry("/mcp", "none"));
+    let base = identity_in(&host);
+    assert_eq!(base, identity_in(&host), "stable");
+    let other_path = identity_after(&host, "http_path = \"/mcp\"", "http_path = \"/other\"");
+    let other_auth = identity_after(
+        &host,
+        "http_auth = \"none\"",
+        "http_auth = \"bearer_env:BROWSER_TOKEN\"",
+    );
+    assert_eq!(base, identity_in(&host), "restored");
+    assert_ne!(base, other_path);
+    assert_ne!(base, other_auth);
+    assert_ne!(other_path, other_auth);
+    // The digest itself is a function of all three inputs.
+    use super::config::HttpAuth;
+    let digest = |key: &str, path: &str, auth: &HttpAuth| http_identity(key, path, auth);
+    assert_ne!(
+        digest("k", "/mcp", &HttpAuth::None),
+        digest("k", "/mcp", &HttpAuth::BearerEnv { name: "T".into() })
+    );
+    assert_ne!(
+        digest("k", "/a", &HttpAuth::None),
+        digest("k", "/b", &HttpAuth::None)
+    );
+    assert_ne!(
+        digest("k1", "/a", &HttpAuth::None),
+        digest("k2", "/a", &HttpAuth::None)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Never send the token to, or signal, a process that is not our front door
+
+fn state_dir(content: &str, mode: u32) -> tempfile::TempDir {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("front-door.json");
+    std::fs::write(&path, content).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    directory
+}
+
+fn me() -> u32 {
+    // SAFETY: geteuid cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+fn ours(_: u32) -> Option<(u32, String)> {
+    Some((
+        me(),
+        "/usr/local/bin/aethyme mcp front-door serve --port 47290".into(),
+    ))
+}
+
+fn owns(_: u16, _: u32) -> Listeners {
+    Listeners::Ours
+}
+
+#[test]
+fn the_front_door_is_verified_before_anything_is_trusted() {
+    let good = state_dir(r#"{"pid": 4242, "port": 47290}"#, 0o600);
+    assert_eq!(
+        verify_front_door(good.path(), 47290, &ours, &owns),
+        Ok(4242)
+    );
+    let check = |dir: &std::path::Path,
+                 port: u16,
+                 facts: &dyn Fn(u32) -> Option<(u32, String)>,
+                 listeners: &dyn Fn(u16, u32) -> Listeners| {
+        verify_front_door(dir, port, facts, listeners).unwrap_err()
+    };
+    // The state file: private, a regular file, sane content.
+    let loose = state_dir(r#"{"pid": 4242, "port": 47290}"#, 0o644);
+    assert_eq!(
+        check(loose.path(), 47290, &ours, &owns),
+        "state_file_not_private"
+    );
+    let missing = tempfile::tempdir().unwrap();
+    assert_eq!(check(missing.path(), 47290, &ours, &owns), "no_state_file");
+    let link = tempfile::tempdir().unwrap();
+    let real = state_dir(r#"{"pid": 4242, "port": 47290}"#, 0o600);
+    std::os::unix::fs::symlink(
+        real.path().join("front-door.json"),
+        link.path().join("front-door.json"),
+    )
+    .unwrap();
+    assert_eq!(
+        check(link.path(), 47290, &ours, &owns),
+        "state_file_not_private"
+    );
+    for bad in [
+        r#"{"pid": 1, "port": 47290}"#,
+        r#"{"pid": 0, "port": 47290}"#,
+        r#"{"port": 47290}"#,
+        "nope",
+    ] {
+        let dir = state_dir(bad, 0o600);
+        assert_eq!(
+            check(dir.path(), 47290, &ours, &owns),
+            "state_file_invalid",
+            "{bad}"
+        );
+    }
+    // The port must be the one recorded.
+    assert_eq!(
+        check(good.path(), 47291, &ours, &owns),
+        "state_names_another_port"
+    );
+    // The process: alive, ours, an aethyme front door.
+    assert_eq!(
+        check(good.path(), 47290, &|_| None, &owns),
+        "recorded_process_gone"
+    );
+    let foreign = |_: u32| {
+        Some((
+            me() + 1,
+            "/usr/local/bin/aethyme mcp front-door serve".to_string(),
+        ))
+    };
+    assert_eq!(
+        check(good.path(), 47290, &foreign, &owns),
+        "recorded_process_not_ours"
+    );
+    let other = |_: u32| Some((me(), "/usr/bin/python3 -m http.server 47290".to_string()));
+    assert_eq!(
+        check(good.path(), 47290, &other, &owns),
+        "recorded_process_not_a_front_door"
+    );
+    // It must own the listener.
+    let not_ours = |_: u16, _: u32| Listeners::NotOurs;
+    assert_eq!(
+        check(good.path(), 47290, &ours, &not_ours),
+        "listener_not_ours"
+    );
+    let unknown = |_: u16, _: u32| Listeners::Unverifiable("tool_missing".into());
+    assert!(check(good.path(), 47290, &ours, &unknown).starts_with("listener_unverifiable"));
+    let nobody = |_: u16, _: u32| Listeners::None;
+    assert_eq!(
+        check(good.path(), 47290, &ours, &nobody),
+        "listener_not_ours"
+    );
+}
+
+#[test]
+fn the_command_line_check_is_exact() {
+    assert!(is_front_door_command(
+        "/Users/me/.cargo/bin/aethyme mcp front-door serve --port 47290"
+    ));
+    assert!(is_front_door_command("aethyme-dev mcp front-door serve"));
+    for no in [
+        "/usr/bin/python3 aethyme mcp front-door serve",
+        "/usr/local/bin/aethyme mcp front-door status",
+        "/usr/local/bin/aethyme mcp hub serve",
+        "/bin/sh -c aethyme",
+        "",
+    ] {
+        assert!(!is_front_door_command(no), "{no:?}");
+    }
+}
+
+/// A listener that records whether anything connected and what it sent.
+type Rogue = (
+    u16,
+    Arc<Mutex<Vec<u8>>>,
+    Arc<AtomicBool>,
+    thread::JoinHandle<()>,
+);
+
+fn rogue_listener() -> Rogue {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let done = Arc::new(AtomicBool::new(false));
+    let (sink, stop) = (Arc::clone(&received), Arc::clone(&done));
+    let thread = thread::spawn(move || {
+        while !stop.load(Ordering::Acquire) {
+            if let Ok((mut stream, _)) = listener.accept() {
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(300)))
+                    .unwrap();
+                let mut buffer = [0u8; 4096];
+                if let Ok(count) = stream.read(&mut buffer) {
+                    sink.lock().unwrap().extend_from_slice(&buffer[..count]);
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    });
+    (port, received, done, thread)
+}
+
+#[test]
+fn the_token_is_never_sent_to_an_unverified_listener_and_start_fails_closed() {
+    let (port, received, done, thread) = rogue_listener();
+    let directory = tempfile::tempdir().unwrap();
+    let store = TokenStore::new(directory.path());
+    let token = store.load_or_create().unwrap();
+    // No state file at all: nothing proves who listens.
+    let error = super::front_door_host::query_status(directory.path(), port, &token).unwrap_err();
+    assert_eq!(error, "no_state_file");
+    // A state file naming our own test process: ours, but not a front door.
+    std::fs::write(
+        directory.path().join("front-door.json"),
+        format!(r#"{{"pid": {}, "port": {port}}}"#, std::process::id()),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        directory.path().join("front-door.json"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let error = super::front_door_host::query_status(directory.path(), port, &token).unwrap_err();
+    assert_eq!(error, "recorded_process_not_a_front_door");
+    // `start` refuses rather than starting a second door beside the stranger.
+    let code = run_start(directory.path(), Some(port), true);
+    assert_eq!(code, crate::exit_status::REFUSED);
+    thread::sleep(Duration::from_millis(400));
+    done.store(true, Ordering::Release);
+    thread.join().unwrap();
+    let seen = received.lock().unwrap().clone();
+    assert!(
+        !String::from_utf8_lossy(&seen).contains(&token),
+        "the token reached the rogue listener"
+    );
+    assert!(seen.is_empty() || !String::from_utf8_lossy(&seen).contains("Authorization"));
+}
+
+#[test]
+fn stop_signals_only_a_verified_front_door_never_a_pid_from_elsewhere() {
+    // A bystander process the state file (wrongly) names.
+    let mut bystander = std::process::Command::new("/bin/sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let (port, _received, done, thread) = rogue_listener();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("front-door.json");
+    std::fs::write(
+        &path,
+        format!(r#"{{"pid": {}, "port": {port}}}"#, bystander.id()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let code = run_stop(directory.path(), Some(port), true);
+    assert_eq!(code, crate::exit_status::REFUSED);
+    assert!(
+        bystander.try_wait().unwrap().is_none(),
+        "the bystander was not signalled"
+    );
+    // A loose state file is refused outright, even naming a real front door.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+    assert_eq!(
+        run_stop(directory.path(), Some(port), true),
+        crate::exit_status::REFUSED
+    );
+    assert!(bystander.try_wait().unwrap().is_none());
+    // pid 1 and out-of-range pids are never accepted.
+    for pid in ["1", "0", "4294967296"] {
+        std::fs::write(&path, format!(r#"{{"pid": {pid}, "port": {port}}}"#)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            run_stop(directory.path(), Some(port), true),
+            crate::exit_status::REFUSED
+        );
+    }
+    done.store(true, Ordering::Release);
+    thread.join().unwrap();
+    bystander.kill().unwrap();
+    bystander.wait().unwrap();
 }

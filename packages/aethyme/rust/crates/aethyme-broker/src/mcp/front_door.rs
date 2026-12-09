@@ -258,6 +258,12 @@ pub trait StdioConnector: Send + Sync {
     /// the channel plus the reply line. `Err(reason)`: the server cannot be
     /// shared right now (hub refused, fell back, no answer).
     fn connect(&self, initialize: &[u8]) -> Result<(StdioChannel, Vec<u8>), String>;
+
+    /// What `status` reports: `stdio` (one upstream shared through the hub)
+    /// or `stdio_process` (one process per front-door session).
+    fn kind(&self) -> &'static str {
+        "stdio"
+    }
 }
 
 /// How one server is reached.
@@ -355,6 +361,9 @@ impl StdioSession {
         self.closed.store(true, Ordering::Release);
         // Dropping the senders wakes every request still waiting.
         lock(&self.waiters).clear();
+        // Dropping the writer ends what it owns: a per-session process is
+        // stopped with it, a hub attachment is let go.
+        *lock(&self.writer) = Box::new(io::sink());
     }
 }
 
@@ -1056,6 +1065,7 @@ fn status_json(shared: &Arc<Shared>) -> Value {
     let counters = &shared.counters;
     let launches = lock(&shared.launches);
     let mut servers = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
     for name in shared.resolver.names() {
         let entry = launches.get(&name);
         let (kind, running, authenticated) = match entry.map(|entry| &entry.launch) {
@@ -1064,9 +1074,15 @@ fn status_json(shared: &Arc<Shared>) -> Value {
                 Some(upstream.running()),
                 Some(upstream.authenticated()),
             ),
-            Some(Ok(Some(ServerLaunch::Stdio(_)))) => ("stdio", None, None),
+            Some(Ok(Some(ServerLaunch::Stdio(connector)))) => (connector.kind(), None, None),
             _ => ("not_resolved_yet", None, None),
         };
+        if authenticated == Some(false) {
+            warnings.push(format!(
+                "{name}: its HTTP upstream listens on an unauthenticated loopback port \
+                 (explicit opt-in); any local process can reach it"
+            ));
+        }
         servers.push(json!({
             "name": name,
             "kind": kind,
@@ -1091,6 +1107,7 @@ fn status_json(shared: &Arc<Shared>) -> Value {
             "upstream_errors": counters.upstream_errors.load(Ordering::Relaxed),
         },
         "servers": servers,
+        "warnings": warnings,
     })
 }
 
