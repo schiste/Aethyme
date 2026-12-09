@@ -1102,9 +1102,13 @@ fn the_default_playwright_path_opens_no_listening_tcp_port() {
     // release's macOS tests); a Linux image without it cannot observe sockets
     // this way, which is not evidence either way.
     if lsof_path().is_none() {
-        assert!(!cfg!(target_os = "macos"), "lsof is missing on macOS");
-        eprintln!("skipped: lsof is not installed on this host");
-        return;
+        #[cfg(target_os = "macos")]
+        panic!("lsof is missing on macOS");
+        #[cfg(not(target_os = "macos"))]
+        {
+            eprintln!("skipped: lsof is not installed on this host");
+            return;
+        }
     }
     let host = host(PLAYWRIGHT_PROCESS);
     let door = process_door(&host, |_| {});
