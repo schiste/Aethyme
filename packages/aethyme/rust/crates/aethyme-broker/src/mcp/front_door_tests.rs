@@ -1071,8 +1071,21 @@ fn server_pid(reply: &Value) -> i32 {
     i32::try_from(reply["result"]["pid"].as_i64().unwrap()).unwrap()
 }
 
+/// Where lsof lives: `/usr/sbin` on macOS, `/usr/bin` on most Linux
+/// distributions, and nowhere on a minimal CI image.
+fn lsof_path() -> Option<std::path::PathBuf> {
+    let fixed = ["/usr/sbin/lsof", "/usr/bin/lsof", "/sbin/lsof", "/bin/lsof"]
+        .into_iter()
+        .map(std::path::PathBuf::from);
+    let searched = std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+        .map(|directory| directory.join("lsof"));
+    fixed.chain(searched).find(|candidate| candidate.is_file())
+}
+
 fn lsof(args: &[&str]) -> (Option<i32>, String) {
-    let output = std::process::Command::new("/usr/sbin/lsof")
+    let output = std::process::Command::new(lsof_path().expect("lsof is required for this test"))
         .args(["-nP"])
         .args(args)
         .output()
@@ -1085,6 +1098,18 @@ fn lsof(args: &[&str]) -> (Option<i32>, String) {
 
 #[test]
 fn the_default_playwright_path_opens_no_listening_tcp_port() {
+    // macOS always ships lsof, so the proof always runs there (and in the
+    // release's macOS tests); a Linux image without it cannot observe sockets
+    // this way, which is not evidence either way.
+    if lsof_path().is_none() {
+        #[cfg(target_os = "macos")]
+        panic!("lsof is missing on macOS");
+        #[cfg(not(target_os = "macos"))]
+        {
+            eprintln!("skipped: lsof is not installed on this host");
+            return;
+        }
+    }
     let host = host(PLAYWRIGHT_PROCESS);
     let door = process_door(&host, |_| {});
     let (session, reply) = door.initialize("/mcp/playwright");
