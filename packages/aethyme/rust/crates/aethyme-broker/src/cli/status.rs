@@ -333,7 +333,7 @@ pub(super) fn run_status(parsed: Parsed) -> Result<(), UsageError> {
             }
             if count > 0 {
                 out!(
-                    "Coordination: {count} pending lease release request(s) involving this session."
+                    "Coordination: {count} pending lease release request(s) involving this session (optional heads-ups; no reply needed)."
                 );
                 for request in records {
                     out!(
@@ -583,7 +583,7 @@ pub(super) fn run_status(parsed: Parsed) -> Result<(), UsageError> {
         if !lease_waiters.is_empty() {
             out!();
             out!(
-                "Lease release requests: {} pending (they do not block edits in separate worktrees)",
+                "Lease release requests: {} pending (optional heads-ups: nobody waits for a reply and no lease blocks edits)",
                 lease_waiters.len()
             );
             for request in lease_waiters.iter().take(10) {
@@ -599,7 +599,7 @@ pub(super) fn run_status(parsed: Parsed) -> Result<(), UsageError> {
             }
             if lease_waiters.len() > 10 {
                 out!(
-                    "  and {} more pending lease waiters",
+                    "  and {} more pending release requests",
                     lease_waiters.len() - 10
                 );
             }

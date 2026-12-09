@@ -135,7 +135,8 @@ Usage:
       session worktree to the exact integration tip;
       --replace-stale closes it and registers fresh; policy may reclaim known ignored build artifacts;
       neither flag = error listing your options. Every --path is validated
-      and claimed explicitly in the same transaction as create/reuse.
+      and recorded as an optional note of intent in the same transaction as
+      create/reuse; editing needs no claim.
   aethyme broker close --session <id> [--abandon --reason <why> | --duplicate-of <session>] [--json]
       Low-level close. Retains the checkout and branch; policy may reclaim
       known ignored build artifacts. Does not check whether commits were
@@ -237,7 +238,8 @@ Usage:
       reason is stored as a SHA-256 digest, never as text.
   aethyme broker start --task <text> [--short-name <name>] [--new] [--base <ref>|--stack-on <session-id>] [--pull-request <number>] [--path <repo-path>]... [--agent <name-and-email>] [--repo-name <name>] [--tab-name <name>] [--ai-provider <provider>] [--json]
       Create a broker-managed worktree + branch and register a session,
-      atomically claiming every reviewed --path, but do not spawn a process.
+      recording every reviewed --path as an optional note of intent (no claim
+      is needed to edit), but do not spawn a process.
       Prefer this over adopting the main
       checkout for agent work; it isolates the git index and worktree.
       --agent as in adopt (see above).
@@ -297,11 +299,13 @@ Usage:
       Refresh and list active leases plus current overlaps; --session scopes
       the list and overlap pairs to that session.
   aethyme broker leases claim <path> [<path>...] --session <id> [--ttl <seconds>] [--json]
-      Explicitly claim a path (end it with / for a directory claim).
+      Optionally record a note of intent on a path (end it with / for a
+      directory claim). Never needed to edit: other sessions' leases never
+      block you, and you never need to claim before editing.
   aethyme broker leases plan <paths...> [--session <id>] [--json]
-      Read-only preflight for proposed claims. Reports exact and directory
-      overlaps, owner liveness and worktree, expiry, valid next actions, and
-      whether each claim conflicts.
+      Read-only inspection of who else is on a path. Reports exact and
+      directory overlaps, owner liveness and worktree, expiry and next actions.
+      Never a pre-edit step: no result of it stops you editing.
       Does not create or refresh leases.
   aethyme broker leases explain [<paths...>] [--json]
       Each active lease (or those overlapping <paths>) with its liveness:
@@ -309,19 +313,21 @@ Usage:
       evidence. A holder gone past [leases] stale_grace_minutes no longer
       conflicts but is still listed. Read-only.
   aethyme broker leases request-release <path> --session <id> --reason <why> [--json]
-      Ask every other session holding a lease on <path> to release it. The
-      holder sees the request in broker status with ack/decline commands. A
-      holder gone past [leases] stale_grace_minutes is granted against at
-      once; one whose liveness is unknown never is. This is advisory and does
-      not block edits in separate worktrees; inspect the holder's task and
-      relevant diff before requesting coordination.
+      Optional heads-up to every other session holding a lease on <path>.
+      The holder sees it in broker status with ack/decline commands and may
+      ignore it. The requester keeps working in its own worktree and never
+      waits for a reply; a lease never stops anyone editing. A holder gone
+      past [leases] stale_grace_minutes is granted against at once; one
+      whose liveness is unknown never is. Inspect the holder's task and
+      relevant diff first: usually `note send` is the better message.
   aethyme broker leases ack <request-id> --session <holder> [--json]
-      Acknowledge a release request: the holder's leases on the path are
-      released.
+      Optional reply to a release heads-up: the holder's leases on the path
+      are released. Ignoring the request is also fine.
   aethyme broker leases decline <request-id> --session <holder> --reason <why> [--json]
-      Decline a release request; the leases stay.
+      Optional reply that keeps the leases; declining is never required.
   aethyme broker leases wait <path> --session <id> [--timeout <seconds>] [--json]
-      Explicitly block this command until no other session holds <path> (exit 0, released), the
+      Rarely useful, never needed to edit: explicitly block this command until
+      no other session holds <path> (exit 0, released), the
       broker granted it from a stale holder (exit 10), a request was declined
       (exit 11), the requester session closed and cancelled the request while
       the path remains held (exit 13), or --timeout (default 300) ran out (exit 12).

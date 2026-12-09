@@ -785,9 +785,6 @@ blocked.
    For patch tools without a per-call worktree setting, use the reported
    worktree's absolute path and verify the target path there before editing;
    relative paths can resolve against the shared checkout.
-   Repeat `--path` for every file or trailing-slash directory known up front.
-   The broker validates the whole set first, then creates the session plus
-   explicit leases atomically. Omit `--path` only when no target is known yet.
    Three things are called leases. Path leases record which session edits
    which paths; they never block your edits, a claim or submit, so an overlap
    is information. Build/cache slots (host resources) can make a command
@@ -796,6 +793,11 @@ blocked.
    never reads such as `broker status`. Path leases do not lock files across
    isolated worktrees. A lease or warning alone is not a reason to wait or
    switch tasks: continue on independent work in your own worktree.
+   `--path` on `start` is optional: repeat it for files or trailing-slash
+   directories you already know, only as a note of intent that helps other
+   agents see overlap (the broker validates the set, then records the session
+   plus those notes atomically). Editing needs no claim, so omit `--path`
+   whenever you are unsure, and never run `leases plan` as a pre-edit step.
    Before contacting a holder, inspect their task and claimed paths in
    `aethyme broker status --full --json`; an explicit lease may record intent without
    any edit. Every overlap the broker reports, warning or refusal, carries that
@@ -821,9 +823,11 @@ blocked.
    edit; `aethyme broker advanced note send --to-session <id>` reaches that
    agent, and its notes reach you at your next turn.
 
-2. **Lease additional shared files before the diff exists**. Prefer the
-   atomic `start --path` / `start --adopt --path` declaration above for initial intent. If the
-   session already exists and scope expands, claim the new path explicitly:
+2. **Optionally note additional shared files**. You never need a claim to
+   edit: your own changes appear as implicit leases once the diff exists. If
+   you want to tell others about a shared path before then, `start --path` /
+   `start --adopt --path` records intent, and on an existing session you can
+   add a note of intent explicitly:
 
    ```bash
    aethyme broker advanced leases claim <path> --session <your-session-id>
@@ -831,7 +835,8 @@ blocked.
    ```
 
    Use a trailing `/` for directory leases. Implicit leases refresh from
-   changed files, but explicit leases are clearer for planned shared edits.
+   changed files; an explicit claim is only an optional note of intent that
+   helps others see overlap, never a requirement for editing.
    `leases release` removes an explicit claim; implicit rows describe the
    current diff and remain until that diff is refreshed or cleared.
    Another session's lease never refuses a claim: every overlap returns an
@@ -841,9 +846,9 @@ blocked.
    Status and blocker listings are repository-wide; stale leases remain in the
    lease/liveness views but do not become global path-lease blockers. These
    listings do not decide whether a particular path claim would be refused.
-   Use `leases plan <paths...>
-   --session <your-session-id> --json` for that decision. Read
-   `would_conflict`; on a claim result, `accepted: true` with no blockers means
+   `leases plan <paths...> --session <your-session-id> --json` is a read-only
+   inspection for when you are curious who else is on a path; it is never a
+   pre-edit step and its result does not gate editing. On a claim result, `accepted: true` with no blockers means
    the claim was recorded, while warnings are informational.
 
    If a claim returns a preparation timeout that explicitly says no lease was
@@ -898,8 +903,8 @@ blocked.
    name with `aethyme broker advanced ownership claim "shared edit <name>"
    --session <owner> --reason "<shared change and dependent sessions>"` and
    retains the normal file leases; the named claim does not replace them.
-   Use `broker advanced leases plan <paths...> --session <requester> --json`
-   to inspect current holders, then `broker advanced ownership list --json`
+   Inspect current holders with
+   `broker advanced leases plan <paths...> --session <requester> --json`, then `broker advanced ownership list --json`
    to check who agreed to drive the shared change. Do not infer an elected
    owner from overlap counts or automatically take another session's files.
    Once the shared commit is available, its owner sends each dependent session
