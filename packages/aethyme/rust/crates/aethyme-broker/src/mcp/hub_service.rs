@@ -23,6 +23,10 @@
 //! agent is not started at load and has no schedule. A crashed hub is
 //! restarted by launchd (`KeepAlive` on a non-zero exit only).
 
+// launchd exists only on macOS: elsewhere the unit helpers are compiled for
+// the shared CLI surface but only reached from macOS-gated callers.
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+
 use std::ffi::OsString;
 use std::fs;
 use std::io;
