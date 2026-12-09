@@ -188,6 +188,11 @@ phase recorder is installed on that thread). Refusal reasons are unchanged: a ra
 persists still ends as `listener_unverifiable:listener_listing_empty` or
 `listener_unverifiable:listener_count_mismatch`.
 
+The hub's accept loop wakes every `state_check_every` (10 s) to confirm its
+socket is still the one it bound; when it is gone it stops every upstream
+under the span `mcp_hub_state_lost_stop`, writes one line to the hub log and
+exits.
+
 Managed servers add two more external consumers. `aethyme mcp intercept
 install` creates symlinks named after launchers (`npx`, `npm`, `pnpm`,
 `pnpx`, `bunx`, `yarn`) and managed executables that point at the `aethyme`

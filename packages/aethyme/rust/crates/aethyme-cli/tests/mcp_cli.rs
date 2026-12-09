@@ -18,6 +18,13 @@ struct Fixture {
     work: PathBuf,
 }
 
+impl Drop for Fixture {
+    /// Every hub this test's `connect` calls started is stopped with it.
+    fn drop(&mut self) {
+        aethyme_testkit::mcp_http::stop_hubs(&self.state);
+    }
+}
+
 impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
@@ -741,6 +748,28 @@ fn a_client_the_hub_cannot_serve_gets_a_private_server_with_its_initialize_repla
     for pid in hub_pids(&fixture) {
         Command::new("kill").arg(pid).status().unwrap();
     }
+}
+
+#[test]
+fn a_hub_process_exits_when_its_state_directory_is_removed() {
+    let (fixture, _) = shared_fixture("");
+    let (upstream, stderr) = session(&fixture, "example-shared", "2025-06-18");
+    assert!(!upstream.is_empty(), "{stderr}");
+    let pids = hub_pids(&fixture);
+    assert_eq!(pids.len(), 1, "one hub per build");
+    let pid: i32 = pids[0].parse().unwrap();
+    let alive = |pid: i32| {
+        // SAFETY: signal 0 only checks whether `pid` exists; no signal is sent.
+        unsafe { libc::kill(pid, 0) == 0 }
+    };
+    assert!(alive(pid));
+    std::fs::remove_dir_all(fixture.state.join("mcp")).unwrap();
+    // The production check interval is 10 s.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+    while alive(pid) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert!(!alive(pid), "the hub {pid} outlived its state directory");
 }
 
 #[test]

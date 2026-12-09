@@ -345,8 +345,9 @@ agent to the host's hub instead of starting its own server:
   if the hub is already gone.
 - An upstream stops ten minutes after its last client leaves; the hub exits
   a minute after it has no upstream (or a minute after starting, if nothing
-  attaches). Nothing is pre-warmed, and the hub sleeps until its next
-  deadline instead of polling.
+  attaches). Nothing is pre-warmed. The hub sleeps until its next deadline;
+  every 10 seconds it only checks that its socket still exists, and when the
+  state directory (or socket) is gone it stops its upstreams and exits.
 - Upstreams receive the entry's environment (the env file included). Two
   entries with different env files, flavours or sources have different keys
   and never share.
