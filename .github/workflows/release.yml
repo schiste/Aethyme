@@ -632,7 +632,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --pattern 'aethyme-*-aarch64-apple-darwin' --dir dist-macos
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name aethyme-aarch64-apple-darwin --dir dist-macos
           find dist-macos -mindepth 2 -type f -name '*.tar.gz' -exec mv {} dist-macos/ \;
           find dist-macos -mindepth 1 -type d -empty -delete
           test "$(find dist-macos -maxdepth 1 -type f -name '*.tar.gz' | wc -l | tr -d ' ')" = "1"

@@ -1013,7 +1013,7 @@ fn release_builds_overlap_the_gates_and_publication_requires_them() {
     // Phase two signs and attaches the Intel archive with the same cosign
     // steps; phase one carries the aarch64 archive only.
     let phase_one = block(&release, "  release-macos:").join("\n");
-    assert!(phase_one.contains("--pattern 'aethyme-*-aarch64-apple-darwin'"));
+    assert!(phase_one.contains("--name aethyme-aarch64-apple-darwin"));
     assert!(!phase_one.contains("x86_64-apple-darwin"));
     assert!(attach.join("\n").contains("-x86_64-apple-darwin.tar.gz"));
     let linux_build = block(&release, "  build:").join("\n");
