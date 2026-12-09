@@ -354,10 +354,15 @@ Usage:
   aethyme broker resources explain <request.json> [--json]
       Read-only diagnosis joining each blocked resource to its exact lease,
       holder process, liveness, and wait/reconcile guidance.
-  aethyme broker resources pressure [--json]
+  aethyme broker resources pressure [--json] [--reclaim-mcp --idle-hours <n> [--apply]]
       Read-only inactive-agent diagnosis, grouped by recorded holder identity.
       RSS sums are observational, shared pages may repeat; swap is unmeasured.
-      Unknown evidence stays null. Never signals processes or reaps resources.
+      Unknown evidence stays null. Never reaps resources. Adds `mcp`: MCP server
+      processes and their browser children per owning agent and server kind.
+      --reclaim-mcp plans, and with --apply performs, SIGTERM then SIGKILL of
+      the MCP server trees of agents idle at least --idle-hours (exact PIDs
+      re-verified just before each signal; never the agent). Dry run by
+      default; an agent may need a restart to regain its servers.
   aethyme broker resources acquire <request.json> [--wait <duration>] [--grant-out <path>] [--json]
       Atomically reserve the full bundle. --wait bounds contention retries.
       --grant-out atomically creates a mode-0600 private grant and keeps the
@@ -1786,6 +1791,9 @@ struct Parsed {
     fix_version: bool,
     with_gate: bool,
     apply: bool,
+    /// `resources pressure --reclaim-mcp` with `--idle-hours <n>`.
+    reclaim_mcp: bool,
+    idle_hours: Option<u64>,
     /// `main-checkout rescue --fetch`: fetch the default branch first.
     fetch: bool,
     dry_run: bool,
@@ -1958,6 +1966,8 @@ fn parse(args: &[String]) -> Result<Parsed, UsageError> {
         fix_version: false,
         with_gate: false,
         apply: false,
+        reclaim_mcp: false,
+        idle_hours: None,
         fetch: false,
         dry_run: false,
         include_active_gate_cache: false,
@@ -2099,6 +2109,15 @@ fn parse(args: &[String]) -> Result<Parsed, UsageError> {
             "--fix-version" => parsed.fix_version = true,
             "--with-gate" => parsed.with_gate = true,
             "--apply" => parsed.apply = true,
+            "--reclaim-mcp" => parsed.reclaim_mcp = true,
+            "--idle-hours" => {
+                let value = iter
+                    .next()
+                    .ok_or(UsageError::Message("--idle-hours requires a value".into()))?;
+                parsed.idle_hours = Some(value.parse().ok().filter(|hours| *hours > 0).ok_or(
+                    UsageError::Message("--idle-hours must be a positive whole number".into()),
+                )?);
+            }
             "--fetch" => parsed.fetch = true,
             "--dry-run" => parsed.dry_run = true,
             "--include-active-gate-cache" => parsed.include_active_gate_cache = true,
@@ -3480,7 +3499,10 @@ fn session_read_command(subcommand: &str, parsed: &Parsed) -> bool {
     let action = parsed.positional.first().map(String::as_str);
     match subcommand {
         "status" | "agents" | "readiness" => true,
-        "resources" => matches!(action, Some("list" | "pressure" | "plan" | "explain")),
+        "resources" => {
+            matches!(action, Some("list" | "plan" | "explain"))
+                || (action == Some("pressure") && !parsed.apply)
+        }
         "console" => matches!(action, None | Some("status" | "list")),
         "advisories" => action == Some("list"),
         "exposures" | "checkpoint" => action == Some("plan"),

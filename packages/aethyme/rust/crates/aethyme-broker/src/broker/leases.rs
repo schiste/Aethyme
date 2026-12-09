@@ -5955,10 +5955,20 @@ impl Broker {
     pub(crate) fn resource_pressure_report(
         &self,
     ) -> Result<crate::resource_pressure::Report, BrokerOpError> {
+        self.resource_pressure_report_with(None)
+    }
+
+    /// As [`Self::resource_pressure_report`], optionally planning (or, with
+    /// `apply`, performing) the reclaim of idle agents' MCP server trees.
+    pub(crate) fn resource_pressure_report_with(
+        &self,
+        reclaim: Option<crate::mcp_processes::ReclaimOptions>,
+    ) -> Result<crate::resource_pressure::Report, BrokerOpError> {
         let sessions = self.store.live_sessions()?;
         let count = sessions.len();
         if count > crate::resource_pressure::SESSION_LIMIT {
             let mut report = crate::resource_pressure::Report::over_budget(count);
+            report.attach_mcp_without_broker_evidence();
             report.preparation_rotation_recovery = self.preparation_rotation_recoveries();
             return Ok(report);
         }
@@ -5978,7 +5988,7 @@ impl Broker {
                 holder: crate::session_holder::recorded_holder(&self.store, session.id)?,
             });
         }
-        let mut report = crate::resource_pressure::Report::capture(owners);
+        let mut report = crate::resource_pressure::Report::capture(owners, reclaim);
         report.preparation_rotation_recovery = self.preparation_rotation_recoveries();
         Ok(report)
     }
