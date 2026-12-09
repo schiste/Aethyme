@@ -4,6 +4,33 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.239] - 2026-12-09
+
+0.8.238 was tagged but never published: its release run's Linux suite failed on a test that hard-coded the macOS path `/usr/sbin/lsof` (see Fixed). Upgrading from 0.8.237 brings everything below.
+
+One host-wide MCP hub instead of a copy of every MCP server per worktree, with a trust model that keeps sandboxed agents from choosing what the unsandboxed hub runs; a check for MCP configs that point into retired worktrees; lease guidance that no longer reads as blocking; and release fast gates that run before the tag.
+
+### Added
+
+- **MCP entry point (`aethyme mcp front-door`)** (#2257). One loopback endpoint, `127.0.0.1:47290/mcp/<server>`, for every shared MCP server, with a per-user bearer token in a 0600 file (`front-door token rotate`), constant-time comparison, Host and Origin checks, and no client-chosen commands: a client names a server, and the set comes from trusted host config. Stdio servers are reached through the hub by name. Playwright defaults to one stdio process per session with no TCP port (`front_door_upstream = "process"`); an unauthenticated HTTP upstream needs the explicit `http_unauthenticated = true` and shows a warning in `front-door status`. `status`, `start` and `stop` verify the state file, owner, command line and listener before sending the token or signalling a pid. Spans `mcp_front_door_route`, `_resolve`, `_session_open`, `_upstream_start`, `_upstream_stop`, `_command`, `_token_rotate`, `_wiring`; counters `mcp_front_door_auth_refused`, `mcp_front_door_request_refused`.
+- **`aethyme mcp repair --front-door`** (#2257) rewires one server at a time (`--server`) to the entry point for Codex and Claude, keeps a per-agent `<name>-repo` stdio entry for checkout-acting tools (`--repo-entry`), and can replace the plugin's Playwright with one user entry (`--replace-plugin-playwright`). `--check` prints the exact diff with every argument value, env value, header and URL secret masked; `--apply` backs up first, and refuses to write a literal token into a file others can read.
+- **Opt-in launchd hub (`aethyme mcp hub service install|uninstall|status`)** (#2256, #2258). A launchd-started hub never runs a client-supplied argv, cwd or env: clients attach by name (`attach_by_name`), the hub loads `services.toml` and the main checkout's `.aethyme/mcp.toml` itself, verifies repository entries against the trust store digest and recomputes the key. Peers are judged at accept by audit token (same uid; `sandbox_check_by_audit_token`; every unknown refuses), before the hello, which has a 2 s overall deadline; `status` is gated the same way. The hub never runs from or reads a session worktree (`worktree_copy_refused`, `session_worktree_refused`), checks paths against host-wide session roots, hardens every Git call (no fsmonitor, hooks, system config or attributes) and computes source identity without `git status` (`git-v2`). An unsandboxed `hub launch` hub on macOS applies the same peer check to legacy argv attaches. Refusal codes include `client_commands_refused`, `untrusted_server_entry`, `peer_sandboxed`, `peer_uid_mismatch`, `trust_store_unsafe`. Spans `mcp_hub_peer_check`, `mcp_hub_trusted_resolve`, `mcp_hub_trusted_config_load`, `mcp_hub_host_session_roots`, `mcp_hub_service_ready`, `mcp_hub_service_kickstart`, `mcp_connect_attach_by_name`, `mcp_hub_state_lost_stop`.
+- **MCP config hygiene** (#2255). `deploy verify` warns, `broker status --full --json` reports `mcp.config-broken-path`, and checkout retirement warns when `~/.codex/config.toml`, `~/.claude.json` or the repository's `.mcp.json` point a server's `cwd`, `command` or path arguments into a session worktree or at a path that no longer exists. Never blocks. Span `mcp_config_inspect`; counter `checkout_retirement_mcp_config_reference`.
+- **MCP process attribution and reclaim in `resources pressure`** (#2255). The `mcp` field reports per-agent and per-kind server counts and RSS (`mcp-mordor`, `google-mcp-server`, `playwright-mcp`, `chrome-devtools-mcp`, `chau7`, `other-mcp`, plus `unattributed`). `--reclaim-mcp --idle-hours N` is a dry run unless `--apply`, and signals only exact, re-verified server trees of idle agents. Spans `mcp_process_attribution`, `mcp_reclaim_idle_sample`, `mcp_reclaim_signal`, `mcp_reclaim_grace_wait`.
+
+### Fixed
+
+- **Leases read as information, not locks** (#2254). Generated guidance and lease and release-request output say overlapping paths never block, claims are optional, and nobody waits on a release request.
+- **The MCP hub's listener check works on macOS 27** (#2256), where `netstat` prints nothing: it reads the listener table, falling back to `lsof` over this user's processes.
+- **MCP hubs exit when their state is gone** (#2256). A hub whose socket file is removed or replaced stops its upstreams and exits within about 10 s, and test hubs stop on drop, so leaked hubs no longer accumulate.
+
+- **Release blockers caught by the new pre-tag gates** (#2259, #2260, #2262): the merged MCP modules are rustfmt-clean, the macOS-only launchd unit helpers no longer fail Linux clippy as dead code, and the front-door no-TCP-port test finds `lsof` wherever the host installs it (still required on macOS).
+
+### Build and release
+
+- **The release fast gates run before the tag** (#2252). `release-fast-gates.yml` is the single definition of rustfmt, clippy, the guard suites, the contract check and the eval tests; `release.yml` calls it, and the release script now dispatches it on the release branch alongside `release-prepare` and tags only when it is green. 0.8.236 failed its guards gate 173 s after the tag and cost a version number; the same failure now costs a branch fix.
+  On this release it stopped two cuts before tagging (rustfmt, then Linux clippy), so neither cost a version number. The suite and the builds still run only after the tag; 0.8.238 is the case that remains.
+
 ## [0.8.237] - 2026-12-09
 
 0.8.236 was tagged but never published: its release run stopped at the guards fast gate 173 s after the tag, because the batch added 18 discarded `let _ =` results to broker code (see Fixed). Upgrading from 0.8.235 brings everything below.
