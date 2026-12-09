@@ -1107,6 +1107,12 @@ fn classify_policy(
     if begin_count == 1 && end_count == 1 && ordered_markers {
         return Ok(RepositoryCustomizationClassification::ManagedBlock);
     }
+    // A whole generated document whose body still matches its own
+    // `policy-sha256` receipt was written by Aethyme and never hand-edited,
+    // even when it predates the current template or overrides.
+    if aethyme_enhance::agents::is_unedited_generated_policy(&existing) {
+        return Ok(RepositoryCustomizationClassification::KnownGenerated);
+    }
     let current = aethyme_enhance::agents::render_agents_document(Some(repo))?;
     let base = aethyme_enhance::agents::render_agents_document(None)?;
     if [
@@ -1217,6 +1223,11 @@ fn classify_gates(repo: &Path) -> Result<RepositoryCustomizationClassification, 
     }
     let existing = std::fs::read_to_string(&path)
         .map_err(|error| format!("inspect .aethyme/gates.toml: {error}"))?;
+    // Repository-owned gates already at the current schema are left byte for
+    // byte unchanged by the migration, so there is nothing to resolve.
+    if migrate_gates_text(&existing).is_ok_and(|migrated| migrated == existing) {
+        return Ok(RepositoryCustomizationClassification::KnownGenerated);
+    }
     let Some(legacy_draft) = aethyme_broker::init::draft_gate_config(repo) else {
         return Ok(RepositoryCustomizationClassification::Customized);
     };
@@ -1256,6 +1267,7 @@ fn assess_customizations(
     mode: RepositoryMode,
     requested: &BTreeMap<String, RepositoryResolutionChoice>,
     blocked_paths: &BTreeSet<String>,
+    migration_pending: bool,
 ) -> Result<CustomizationAssessment, String> {
     let mut customizations = Vec::new();
     for relative in customization_paths(mode) {
@@ -1296,7 +1308,9 @@ fn assess_customizations(
             let choice = item
                 .resolution
                 .unwrap_or(RepositoryResolutionChoice::Unresolved);
-            if choice == RepositoryResolutionChoice::Unresolved {
+            // Without a pending migration `apply` rewrites nothing, so an
+            // unresolved customization has no decision to block.
+            if choice == RepositoryResolutionChoice::Unresolved && migration_pending {
                 blockers.push(format!(
                     "customized policy {} requires an explicit preserve, merge, or replace resolution",
                     item.path
@@ -2586,13 +2600,6 @@ fn build_plan(
             blockers.push(blocker);
         }
     }
-    let (customizations, mut resolution_choices, customization_blockers) = assess_customizations(
-        proposed_repo,
-        mode,
-        &requested_resolutions,
-        &resolution_paths,
-    )?;
-    blockers.extend(customization_blockers);
     let migrations = EMBEDDED_MIGRATIONS
         .iter()
         .filter(|migration| {
@@ -2600,6 +2607,14 @@ fn build_plan(
         })
         .map(|migration| migration.id.to_string())
         .collect::<Vec<_>>();
+    let (customizations, mut resolution_choices, customization_blockers) = assess_customizations(
+        proposed_repo,
+        mode,
+        &requested_resolutions,
+        &resolution_paths,
+        !migrations.is_empty() || intent == RepositoryPlanIntent::ReadinessRemediation,
+    )?;
+    blockers.extend(customization_blockers);
     let mut examined_paths = committed_paths(proposed_repo, &repository_head)?;
     examined_paths.extend(managed_paths.iter().cloned());
     if intent == RepositoryPlanIntent::ReadinessRemediation {
@@ -2713,6 +2728,17 @@ fn build_plan(
     let relevant_leases = relevant_leases(&repo, &planned_paths, excluded_session_id)?;
     let shared_policy_or_gate_migration = changes.iter().any(is_shared_policy_or_gate_change);
     let mut warnings = Vec::new();
+    if migrations.is_empty() && intent == RepositoryPlanIntent::SchemaUpgrade {
+        for item in customizations
+            .iter()
+            .filter(|item| item.classification == RepositoryCustomizationClassification::Customized)
+        {
+            warnings.push(format!(
+                "customized policy {} is hand-edited; the repository schema is current, so upgrade leaves it unchanged",
+                item.path
+            ));
+        }
+    }
     if !disjoint_dirty_paths.is_empty() {
         warnings.push(
             "uncommitted disjoint changes were not inputs to the proposed repository tree; apply will touch only the exact reviewed planned paths"
@@ -4315,9 +4341,11 @@ mod proposed_tree_tests {
 #[cfg(test)]
 mod yaml_config_tests {
     use super::{
-        RepositoryCustomizationClassification, classify_gates, migrate_gates_file,
-        yaml_config_blockers,
+        RepositoryCustomization, RepositoryCustomizationClassification, RepositoryMode,
+        assess_customizations, classify_gates, migrate_gates_file, yaml_config_blockers,
     };
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::Path;
 
     fn repo_with(files: &[(&str, &str)]) -> tempfile::TempDir {
         let repo = tempfile::tempdir().unwrap();
@@ -4371,5 +4399,139 @@ mod yaml_config_tests {
             blockers[0].contains("gates.toml") && blockers[0].contains("gates.yml"),
             "{blockers:?}"
         );
+    }
+
+    fn write_policy_files(repo: &Path, agents: &str) {
+        std::fs::write(repo.join("AGENTS.md"), agents).unwrap();
+        std::fs::write(repo.join("CLAUDE.md"), agents).unwrap();
+    }
+
+    fn assess(
+        repo: &Path,
+        migration_pending: bool,
+    ) -> (Vec<RepositoryCustomization>, Vec<String>) {
+        let (customizations, _, blockers) = assess_customizations(
+            repo,
+            RepositoryMode::Canonical,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            migration_pending,
+        )
+        .unwrap();
+        (customizations, blockers)
+    }
+
+    fn policy_blockers(blockers: &[String]) -> Vec<&String> {
+        blockers
+            .iter()
+            .filter(|blocker| blocker.contains("AGENTS.md") || blocker.contains("CLAUDE.md"))
+            .collect()
+    }
+
+    fn classification_of(
+        customizations: &[RepositoryCustomization],
+        path: &str,
+    ) -> RepositoryCustomizationClassification {
+        customizations
+            .iter()
+            .find(|item| item.path == path)
+            .unwrap()
+            .classification
+    }
+
+    #[test]
+    fn a_deployed_repository_with_overrides_has_no_blocker_even_when_stale() {
+        let repo = repo_with(&[("gates.toml", "schema = 1\n")]);
+        std::fs::create_dir_all(repo.path().join(".aethyme/overrides")).unwrap();
+        std::fs::write(
+            repo.path().join(".aethyme/overrides/agents.json"),
+            "{\"repo_summary\": \"first\"}",
+        )
+        .unwrap();
+        let rendered = aethyme_enhance::agents::render_agents_document(Some(repo.path())).unwrap();
+        write_policy_files(repo.path(), &rendered);
+        let (_, blockers) = assess(repo.path(), true);
+        assert!(policy_blockers(&blockers).is_empty(), "{blockers:?}");
+
+        // The overrides move on and the stamp predates this release: the file
+        // is stale, but its body still hashes to its receipt, so Aethyme
+        // wrote it and it is not customized.
+        std::fs::write(
+            repo.path().join(".aethyme/overrides/agents.json"),
+            "{\"repo_summary\": \"second\"}",
+        )
+        .unwrap();
+        let stale = rendered.replacen("version=", "version=0.0.1-", 1);
+        write_policy_files(repo.path(), &stale);
+        let (customizations, blockers) = assess(repo.path(), true);
+        assert!(policy_blockers(&blockers).is_empty(), "{blockers:?}");
+        assert_eq!(
+            classification_of(&customizations, "AGENTS.md"),
+            RepositoryCustomizationClassification::KnownGenerated
+        );
+    }
+
+    #[test]
+    fn repository_owned_gates_at_the_current_schema_have_no_blocker() {
+        let repo = repo_with(&[(
+            "gates.toml",
+            "schema = 1\n# repository-owned\n[[gate]]\nname = \"test\"\ncommand = \"cargo test\"\n",
+        )]);
+        let rendered = aethyme_enhance::agents::render_agents_document(Some(repo.path())).unwrap();
+        write_policy_files(repo.path(), &rendered);
+        let (customizations, blockers) = assess(repo.path(), true);
+        assert!(blockers.is_empty(), "{blockers:?}");
+        assert_eq!(
+            classification_of(&customizations, ".aethyme/gates.toml"),
+            RepositoryCustomizationClassification::KnownGenerated
+        );
+        // A legacy (unversioned) hand-written file is a real schema change
+        // and stays customized.
+        std::fs::write(
+            repo.path().join(".aethyme/gates.toml"),
+            "[[gate]]\nname = \"test\"\ncommand = \"cargo test\"\n",
+        )
+        .unwrap();
+        let (customizations, _) = assess(repo.path(), true);
+        assert_eq!(
+            classification_of(&customizations, ".aethyme/gates.toml"),
+            RepositoryCustomizationClassification::Customized
+        );
+    }
+
+    #[test]
+    fn a_hand_edited_agents_body_still_blocks_a_pending_migration() {
+        let repo = repo_with(&[("gates.toml", "schema = 1\n")]);
+        let rendered = aethyme_enhance::agents::render_agents_document(Some(repo.path())).unwrap();
+        let edited = rendered.replacen("Agent Instructions", "Agent Instructions (mine)", 1);
+        assert_ne!(edited, rendered);
+        write_policy_files(repo.path(), &edited);
+        let (customizations, blockers) = assess(repo.path(), true);
+        assert_eq!(
+            classification_of(&customizations, "AGENTS.md"),
+            RepositoryCustomizationClassification::Customized
+        );
+        assert!(
+            blockers
+                .iter()
+                .any(|blocker| blocker.contains("AGENTS.md requires an explicit")),
+            "{blockers:?}"
+        );
+    }
+
+    #[test]
+    fn a_hand_edited_agents_body_does_not_block_when_no_migration_is_pending() {
+        let repo = repo_with(&[("gates.toml", "schema = 1\n")]);
+        let rendered = aethyme_enhance::agents::render_agents_document(Some(repo.path())).unwrap();
+        write_policy_files(
+            repo.path(),
+            &rendered.replacen("Agent Instructions", "Agent Instructions (mine)", 1),
+        );
+        let (customizations, blockers) = assess(repo.path(), false);
+        assert_eq!(
+            classification_of(&customizations, "AGENTS.md"),
+            RepositoryCustomizationClassification::Customized
+        );
+        assert!(blockers.is_empty(), "{blockers:?}");
     }
 }

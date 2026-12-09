@@ -5209,7 +5209,14 @@ impl Broker {
         // identity, so a separate pinned cache root can be initialized without
         // selecting or creating a worktree root. Legacy-unbound stores defer
         // this initialization and root maintenance.
-        if broker.validate_bound_repository_worktree_root()?.is_none() {
+        // Each step has its own span: a stalled open (hours in this phase on
+        // the busiest repository, with almost no CPU) is attributed to the
+        // step that waited, not to the phase.
+        let validated_root = {
+            let _span = crate::phase_telemetry::span("open_worktree_root_validation");
+            broker.validate_bound_repository_worktree_root()?
+        };
+        if validated_root.is_none() {
             let binding = broker.store.repository_worktree_binding()?;
             if binding.state
                 == crate::store::repository_binding::RepositoryWorktreeBindingState::FreshUnbound
@@ -5218,22 +5225,30 @@ impl Broker {
                         crate::store::repository_binding::RepositoryWorktreeBindingOrigin::Fresh,
                     )
             {
+                let _span = crate::phase_telemetry::span("open_preparation_cache_root");
                 broker
                     .storage_context
                     .initialize_preparation_cache_root(&broker.repo)?;
             }
             // The committed collaboration capture fence is independent of
             // worktree-root binding and must also protect unbound stores.
+            let _span = crate::phase_telemetry::span("open_collaboration_fence");
             broker.collaboration_fence_state(FenceTrigger::Open);
             return Ok(broker);
         }
-        broker
-            .storage_context
-            .initialize_preparation_cache_root(&broker.repo)?;
+        {
+            let _span = crate::phase_telemetry::span("open_preparation_cache_root");
+            broker
+                .storage_context
+                .initialize_preparation_cache_root(&broker.repo)?;
+        }
         // Fence pre-#660 binaries out of a repository whose committed config
         // requires collaboration capture. Best effort: the open never fails
         // because of it.
-        broker.collaboration_fence_state(FenceTrigger::Open);
+        {
+            let _span = crate::phase_telemetry::span("open_collaboration_fence");
+            broker.collaboration_fence_state(FenceTrigger::Open);
+        }
         drop(setup);
         let _recovery = crate::phase_telemetry::span("broker_open_recovery");
         {
