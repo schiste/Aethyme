@@ -50,6 +50,12 @@ Usage:
       detached by the first `connect` that needs it (never at boot). One
       upstream server per key, multiplexed; it exits when nothing has used
       it for a while. A client that cannot share starts a private server.
+  aethyme mcp hub service install|uninstall|status [--json]
+      macOS only, explicit and per user: install writes
+      ~/Library/LaunchAgents/dev.aethyme.mcp-hub.plist and loads it. That
+      hub runs outside any agent's sandbox, so it refuses every attach (it
+      must never run a command a client sends) and `connect` does not use
+      it yet. uninstall removes it. status shows the unit, launchd and hub.
 
 Managed servers (host file only: managed = true, match_packages,
 match_executables, repair = auto|report, args = caller|pinned, base_args):

@@ -73,6 +73,12 @@ Usage:
       detached by the first `connect` that needs it (never at boot). One
       upstream server per key, multiplexed; it exits when nothing has used
       it for a while. A client that cannot share starts a private server.
+  aethyme mcp hub service install|uninstall|status [--json]
+      macOS only, explicit and per user: install writes
+      ~/Library/LaunchAgents/dev.aethyme.mcp-hub.plist and loads it. That
+      hub runs outside any agent's sandbox, so it refuses every attach (it
+      must never run a command a client sends) and `connect` does not use
+      it yet. uninstall removes it. status shows the unit, launchd and hub.
 ";
 
 fn json_requested(args: &[String]) -> bool {
@@ -952,7 +958,12 @@ fn confirm_on_terminal(sha256: &str) -> Result<&'static str, (&'static str, Stri
 
 /// `aethyme mcp hub serve <directory>`: the hub process `connect` starts.
 fn run_hub(args: &[String]) -> u8 {
-    let [command, directory] = args else {
+    if args.first().is_some_and(|command| command == "service") {
+        return super::hub_service::run(&args[1..]);
+    }
+    let launchd = args.len() == 3 && args[2] == "--launchd";
+    let hub_args = if launchd { &args[..2] } else { args };
+    let [command, directory] = hub_args else {
         return report_error(
             false,
             "usage",
@@ -977,7 +988,9 @@ fn run_hub(args: &[String]) -> u8 {
             exit_status::USAGE,
         );
     }
-    let config = super::hub::HubConfig::production(std::path::Path::new(directory));
+    let mut config = super::hub::HubConfig::production(std::path::Path::new(directory));
+    // Outside every sandbox: never run what a client sends.
+    config.accept_client_commands = !launchd;
     match super::hub::serve(config) {
         Ok(()) => exit_status::SUCCESS,
         Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {

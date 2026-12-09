@@ -345,8 +345,15 @@ agent to the host's hub instead of starting its own server:
   if the hub is already gone.
 - An upstream stops ten minutes after its last client leaves; the hub exits
   a minute after it has no upstream (or a minute after starting, if nothing
-  attaches). Nothing is pre-warmed, and the hub sleeps until its next
-  deadline instead of polling.
+  attaches). Nothing is pre-warmed. The hub sleeps until its next deadline;
+  every 10 seconds it only checks that its socket still exists, and when the
+  state directory (or socket) is gone it stops its upstreams and exits.
+- On macOS, `aethyme mcp hub service install` (explicit, never automatic)
+  writes a launchd agent for a hub that runs outside every agent's sandbox.
+  A hub runs the commands its clients send with its own privileges, so that
+  hub refuses all attaches (`client_commands_refused`) and `connect` does
+  not use it until the hub loads and verifies trusted configuration
+  itself. `uninstall` removes it and `status` shows it.
 - Upstreams receive the entry's environment (the env file included). Two
   entries with different env files, flavours or sources have different keys
   and never share.
@@ -451,14 +458,18 @@ the same way:
   `0.0.0.0`, `::` or any other address is killed and its key marked
   unhealthy (`not_loopback`); a listener of another process on the port
   gives `listener_not_ours`. Ownership is read from `/proc` on Linux. On
-  macOS two counts must agree: the listeners on the port among every
-  user's sockets (`netstat -an -p tcp`, reading only the leading address
-  columns, never a pid or process name) and the listening sockets the
+  macOS two counts must agree: the listeners on the port among the
+  sockets the host shows this user (the `net.inet.tcp.pcblist_n` sysctl;
+  `netstat -an -p tcp` when the sysctl shows nothing, reading only the
+  leading address columns, never a pid or process name; macOS 27 hides
+  the table from an unprivileged caller and prints nothing, so the last
+  resort is `lsof` over this user's processes, which cannot show another
+  user's listener but cannot let one pass either, since the server's own
+  `127.0.0.1` listener must exist) and the listening sockets the
   server's own process group holds (`lsof` limited to that group). Where
-  either cannot be read, or the `netstat` table is empty (an agent sandbox
-  can make it print nothing), the server is not used
-  (`listener_unverifiable:listener_listing_empty`). `lsof` runs after
-  `netstat`, so a listener the server binds between the two shows only in
+  either cannot be read, the server is not used
+  (`listener_unverifiable`). The group's `lsof` runs after
+  the host-wide listing, so a listener the server binds between the two shows only in
   the second: when the group holds more listeners than `netstat` showed
   (`listener_listing_empty` when it showed none on the port,
   `listener_count_mismatch` otherwise), the port is looked at again, at

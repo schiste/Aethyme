@@ -30,6 +30,14 @@
 //! and its own `clientInfo`, so no server ever sends a client request meant
 //! for one agent to another (see [`super::mux`]).
 //!
+//! Trust: an attach carries the argv, cwd and environment the hub will run,
+//! with the privileges of the hub process. That is safe only because the hub
+//! was started by the same agent environment as its clients. A hub started
+//! outside every sandbox (`serve <directory> --launchd`, the launchd agent)
+//! therefore refuses every attach (`client_commands_refused`) until it can
+//! load and verify trusted configuration itself instead of taking commands
+//! from clients.
+//!
 //! Lifecycle: an upstream stops [`HubConfig::idle_timeout`] after its last
 //! client leaves; the hub exits when it has had no upstream for
 //! [`HubConfig::empty_grace`] (before its first attach,
@@ -43,8 +51,11 @@
 //! or SIGHUP the hub stops every upstream process group before exiting; each
 //! upstream's pid, process group and start time are recorded, and a new hub
 //! stops the groups an earlier one left behind (only when pid and start time
-//! both match). Nothing polls while idle: the lifecycle thread sleeps until
-//! its next deadline.
+//! both match). The lifecycle thread sleeps until its next deadline; the
+//! accept loop wakes every [`HubConfig::state_check_every`] only to confirm
+//! that its socket is still the one it bound. When the state directory (or
+//! the socket) is gone nobody can reach the hub again, so it stops its
+//! upstreams and exits instead of running on for hours.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
@@ -138,6 +149,15 @@ pub struct HubConfig {
     pub empty_grace: Duration,
     /// How long a fresh hub waits for its first attach.
     pub startup_grace: Duration,
+    /// How often an idle hub looks for its socket: one that is gone (its
+    /// state directory was deleted, or the socket replaced) can never be
+    /// reached again, so the hub stops its upstreams and exits.
+    pub state_check_every: Duration,
+    /// Run the argv, cwd and environment an attaching client sends. A hub
+    /// that runs outside every agent's sandbox (the launchd agent) sets this
+    /// false and refuses every attach: a sandboxed client could otherwise
+    /// have it run any command with the user's full privileges.
+    pub accept_client_commands: bool,
     pub initial_backoff: Duration,
     pub max_backoff: Duration,
     pub init_timeout: Duration,
@@ -171,6 +191,8 @@ impl HubConfig {
             idle_timeout: Duration::from_secs(600),
             empty_grace: Duration::from_secs(60),
             startup_grace: Duration::from_secs(60),
+            state_check_every: Duration::from_secs(10),
+            accept_client_commands: true,
             initial_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(60),
             init_timeout: Duration::from_secs(30),
@@ -1017,13 +1039,36 @@ pub fn serve(config: HubConfig) -> io::Result<()> {
         .name("mcp-hub-lifecycle".into())
         .spawn(move || lifecycle(&lifecycle_hub))?;
 
-    for stream in listener.incoming() {
+    listener.set_nonblocking(true)?;
+    let listener_fd = std::os::fd::AsRawFd::as_raw_fd(&listener);
+    loop {
         if lock(&hub.state).stopping {
             break;
         }
-        let Ok(stream) = stream else {
+        match wait_readable(listener_fd, hub.config.state_check_every) {
+            Ok(true) => {}
+            Ok(false) => {
+                if socket_lost(&paths.socket, socket_identity) {
+                    stop_for_lost_state(&hub);
+                    break;
+                }
+                continue;
+            }
+            Err(_) => {
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        }
+        let Ok((stream, _)) = listener.accept() else {
             continue;
         };
+        // Accepted sockets may inherit the listener's non-blocking mode.
+        if stream.set_nonblocking(false).is_err() {
+            continue;
+        }
+        if lock(&hub.state).stopping {
+            break;
+        }
         // Same user only, on every connection.
         if peer_uid(&stream).ok() != Some(transport::owner()) {
             continue;
@@ -1043,6 +1088,57 @@ pub fn serve(config: HubConfig) -> io::Result<()> {
     }
     crate::warn_unrecorded("remove the MCP hub pid file", fs::remove_file(&paths.pid));
     Ok(())
+}
+
+/// Whether `descriptor` has a connection to accept within `timeout`.
+fn wait_readable(descriptor: std::os::fd::RawFd, timeout: Duration) -> io::Result<bool> {
+    let mut poll = libc::pollfd {
+        fd: descriptor,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let millis = libc::c_int::try_from(timeout.as_millis()).unwrap_or(libc::c_int::MAX);
+    // SAFETY: `poll` is one valid pollfd and the count says so.
+    match unsafe { libc::poll(&raw mut poll, 1, millis) } {
+        -1 => {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                Ok(false)
+            } else {
+                Err(error)
+            }
+        }
+        0 => Ok(false),
+        _ => Ok(true),
+    }
+}
+
+/// The hub's socket is gone or is no longer the one it bound. Any other
+/// failure to look (a transient error) is not a reason to exit.
+fn socket_lost(socket: &Path, identity: (u64, u64)) -> bool {
+    match fs::symlink_metadata(socket) {
+        Ok(metadata) => (metadata.dev(), metadata.ino()) != identity,
+        Err(error) => error.kind() == io::ErrorKind::NotFound,
+    }
+}
+
+/// Stop every upstream of a hub nobody can reach any more.
+fn stop_for_lost_state(hub: &Arc<Hub>) {
+    let _span = crate::phase_telemetry::span("mcp_hub_state_lost_stop");
+    eprintln!("aethyme mcp hub: its socket is gone; stopping upstreams and exiting");
+    let upstreams: Vec<Arc<Upstream>> = {
+        let mut state = lock(&hub.state);
+        state.stopping = true;
+        state
+            .upstreams
+            .drain()
+            .map(|(_, upstream)| upstream)
+            .collect()
+    };
+    for upstream in upstreams {
+        stop_upstream(hub, &upstream, "state_lost");
+    }
+    hub.wake.notify_all();
 }
 
 fn sooner(deadline: Instant, next: &mut Option<Instant>) {
@@ -1354,6 +1450,10 @@ fn attach(
     };
     if hello.get("build").and_then(Value::as_str) != Some(build_identity().as_str()) {
         refuse(&mut stream, "build_mismatch");
+        return;
+    }
+    if !hub.config.accept_client_commands {
+        refuse(&mut stream, "client_commands_refused");
         return;
     }
     let Some((key, spec)) = spec_from_hello(hello) else {

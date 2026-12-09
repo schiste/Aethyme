@@ -31,6 +31,13 @@ struct Fixture {
     shims: PathBuf,
 }
 
+impl Drop for Fixture {
+    /// Every hub this test's `connect` calls started is stopped with it.
+    fn drop(&mut self) {
+        aethyme_testkit::mcp_http::stop_hubs(&self.state);
+    }
+}
+
 impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();

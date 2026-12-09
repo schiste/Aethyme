@@ -84,6 +84,8 @@ fn test_config(paths: HubPaths, events: PathBuf) -> HubConfig {
         idle_timeout: Duration::from_millis(300),
         empty_grace: Duration::from_millis(300),
         startup_grace: Duration::from_secs(120),
+        state_check_every: Duration::from_millis(100),
+        accept_client_commands: true,
         initial_backoff: Duration::from_millis(20),
         max_backoff: Duration::from_millis(80),
         init_timeout: Duration::from_secs(15),
@@ -178,6 +180,21 @@ impl TestHub {
             thread::sleep(Duration::from_millis(50));
         }
         self.thread.take().map(|thread| thread.join()).is_some()
+    }
+}
+
+impl Drop for TestHub {
+    /// A hub that is still running when its test ends (a failed assertion
+    /// included) is stopped: its directory goes, so it exits by itself.
+    fn drop(&mut self) {
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        let _removed = std::fs::remove_dir_all(&self.paths.directory);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !thread.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
@@ -594,6 +611,62 @@ fn an_idle_upstream_stops_and_then_the_hub_exits() {
         Duration::from_secs(10),
     );
     assert!(gone, "the upstream {pid} outlived its hub");
+}
+
+#[test]
+fn a_hub_whose_state_directory_is_removed_exits_and_stops_its_upstreams() {
+    let hub = TestHub::start(|config| config.empty_grace = Duration::from_secs(3600));
+    let log = hub.log("lost");
+    let (mut client, _, _) = Client::attach(&hub, &key('l'), &log, &[], PROTOCOL);
+    client.call(json!(1), "pid");
+    let pid: i32 = client.recv().unwrap()["result"]["text"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    // With a client attached and a one-hour grace nothing else ends it.
+    std::fs::remove_dir_all(&hub.paths.directory).unwrap();
+    let started = Instant::now();
+    assert!(
+        hub.join(Duration::from_secs(10)),
+        "the hub outlived its state directory"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "took {:?} at a 100 ms check interval",
+        started.elapsed()
+    );
+    let gone = wait_for(
+        // SAFETY: signal 0 only checks whether `pid` exists; no signal is sent.
+        || unsafe { libc::kill(pid, 0) != 0 },
+        Duration::from_secs(10),
+    );
+    assert!(gone, "the upstream {pid} outlived its hub");
+}
+
+#[test]
+fn a_hub_outside_the_sandbox_never_runs_a_command_a_client_sends() {
+    let hub = TestHub::start(|config| config.accept_client_commands = false);
+    let log = hub.log("refused");
+    let (_client, hello, initialized) = Client::attach(&hub, &key('r'), &log, &[], PROTOCOL);
+    assert_eq!(hello["ok"], false, "{hello}");
+    assert_eq!(hello["reason"], "client_commands_refused");
+    assert!(initialized.is_none());
+    assert!(
+        !log.exists(),
+        "the client's command must not have been started"
+    );
+}
+
+#[test]
+fn a_hub_whose_socket_was_replaced_exits() {
+    let hub = TestHub::start(|config| config.empty_grace = Duration::from_secs(3600));
+    std::fs::remove_file(&hub.paths.socket).unwrap();
+    std::fs::write(&hub.paths.socket, b"not a socket").unwrap();
+    assert!(
+        hub.join(Duration::from_secs(10)),
+        "the hub kept running without its socket"
+    );
 }
 
 #[test]

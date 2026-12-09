@@ -168,6 +168,8 @@ fn connect_or_start(paths: &HubPaths, deadline: Instant) -> Result<UnixStream, S
         .map_err(|_| "hub_executable_unknown".to_string())?;
     // `hub launch` starts the hub in its own session and exits at once, so
     // the hub is never a child of this process (which may exec a server).
+    // An installed launchd agent is deliberately not used here: a hub
+    // outside the agent's sandbox must not run commands a client sends.
     let mut launcher = Command::new(&executable);
     launcher
         .args(["mcp", "hub", "launch"])
@@ -184,6 +186,10 @@ fn connect_or_start(paths: &HubPaths, deadline: Instant) -> Result<UnixStream, S
     if !launched.success() {
         return Err("hub_launch_failed".into());
     }
+    wait_for_socket(paths, deadline)
+}
+
+fn wait_for_socket(paths: &HubPaths, deadline: Instant) -> Result<UnixStream, String> {
     loop {
         match UnixStream::connect(&paths.socket) {
             Ok(stream) => return Ok(stream),

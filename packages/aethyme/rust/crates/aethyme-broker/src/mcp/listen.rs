@@ -24,6 +24,17 @@
 //!   so a crafted process name cannot claim a listener. A process name
 //!   with a line break could add a fake `LISTEN` line, which only raises
 //!   the count: it fails closed.
+//!   The host-wide count comes from the `net.inet.tcp.pcblist_n` sysctl
+//!   (what `netstat` itself reads) when the kernel shows this user the
+//!   table. macOS 27 returns only the table header to an unprivileged
+//!   caller (and `netstat` prints nothing), so then the order is: `netstat`
+//!   when it lists anything, else `lsof -nP -iTCP:<port> -sTCP:LISTEN` over
+//!   every process this user can see. That last view cannot show another
+//!   user's listener, which is safe here: the server's own listener must
+//!   exist on `127.0.0.1:<port>` for the verdict to be `Ours`, and another
+//!   user's listener on that exact address would have stopped it binding
+//!   (a wildcard listener of theirs loses to the more specific loopback
+//!   one for traffic to `127.0.0.1`).
 //! - Anywhere else, or when the tool is missing or too slow: unverifiable,
 //!   and the server is not used.
 
@@ -279,6 +290,91 @@ pub(crate) fn lsof_owned_sockets(text: &str, port: u16) -> Option<Vec<bool>> {
     Some(sockets.into_values().collect())
 }
 
+/// What `net.inet.tcp.pcblist_n` showed.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PcbList {
+    /// Only the table header and trailer: the kernel hides the sockets from
+    /// this caller (an unprivileged one on macOS 27), or there are none.
+    Empty,
+    /// Whether each TCP listener on the port is bound to 127.0.0.1 over IPv4.
+    Listeners(Vec<bool>),
+}
+
+/// Bytes of the `xinpgen` header and trailer of a `pcblist_n` table.
+const XINPGEN_LEN: usize = 24;
+/// `xi_kind` of the `xinpcb_n` (addresses, ports) and `xtcpcb_n` (state)
+/// records that describe one TCP socket.
+const XSO_INPCB: u32 = 0x10;
+const XSO_TCPCB: u32 = 0x20;
+/// Offsets inside those records (XNU `in_pcb.h` and `tcp_var.h`).
+const INPCB_LPORT: usize = 18;
+const INPCB_VFLAG: usize = 48;
+const INPCB_LOCAL_V4: usize = 80;
+const TCPCB_STATE: usize = 36;
+const INPCB_MIN: usize = INPCB_LOCAL_V4 + 4;
+const TCPCB_MIN: usize = TCPCB_STATE + 4;
+/// `inp_vflag` bit for an IPv4 socket and `t_state` of a listening socket.
+const INP_IPV4: u8 = 1;
+const TCPS_LISTEN: i32 = 1;
+
+/// Read the TCP listeners on `port` from a `pcblist_n` table: the
+/// `xinpgen` header, then per socket a series of records that each start
+/// with `(length, kind)`, then the trailer. `None` when the table is
+/// malformed, so the count is never a guess.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn parse_pcblist_n(table: &[u8], port: u16) -> Option<PcbList> {
+    let word = |at: usize| -> Option<u32> {
+        Some(u32::from_ne_bytes(table.get(at..at + 4)?.try_into().ok()?))
+    };
+    if word(0)? as usize != XINPGEN_LEN {
+        return None;
+    }
+    let mut at = XINPGEN_LEN;
+    let mut sockets = 0_usize;
+    let mut found = Vec::new();
+    // Port match and loopback-ness of the socket whose state record is next.
+    let mut pending: Option<(bool, bool)> = None;
+    while at + XINPGEN_LEN < table.len() {
+        let length = word(at)? as usize;
+        let kind = word(at + 4)?;
+        if length < 8 {
+            return None;
+        }
+        let record = table.get(at..at.checked_add(length)?)?;
+        if kind == XSO_INPCB {
+            if record.len() < INPCB_MIN {
+                return None;
+            }
+            let local_port = u16::from_be_bytes([record[INPCB_LPORT], record[INPCB_LPORT + 1]]);
+            let loopback = record[INPCB_VFLAG] & INP_IPV4 != 0
+                && record[INPCB_LOCAL_V4..INPCB_LOCAL_V4 + 4] == [127, 0, 0, 1];
+            sockets += 1;
+            pending = Some((local_port == port, loopback));
+        } else if kind == XSO_TCPCB {
+            if record.len() < TCPCB_MIN {
+                return None;
+            }
+            let state = i32::from_ne_bytes(record[TCPCB_STATE..TCPCB_STATE + 4].try_into().ok()?);
+            if let Some((on_port, loopback)) = pending.take()
+                && on_port
+                && state == TCPS_LISTEN
+            {
+                found.push(loopback);
+            }
+        }
+        at += length;
+    }
+    if at + XINPGEN_LEN != table.len() || word(at)? as usize != XINPGEN_LEN {
+        return None;
+    }
+    Some(if sockets == 0 {
+        PcbList::Empty
+    } else {
+        PcbList::Listeners(found)
+    })
+}
+
 /// Why a listing is unverifiable when it shows nothing the group holds, or
 /// nothing at all.
 pub const LISTING_EMPTY: &str = "listener_listing_empty";
@@ -292,8 +388,7 @@ pub(crate) fn reconcile(all: &[bool], owned: &[bool]) -> Listeners {
     if all.is_empty() && !owned.is_empty() {
         // The group holds a listener the host-wide listing, taken just
         // before, does not show: bound between the two snapshots, or hidden
-        // from that listing. (A listing hidden entirely, an empty table, is
-        // refused before `lsof` runs.)
+        // from that listing.
         Listeners::Inconsistent(LISTING_EMPTY.into())
     } else if all.is_empty() {
         Listeners::None
@@ -316,7 +411,9 @@ mod macos {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use super::{LISTING_EMPTY, Listeners, lsof_owned_sockets, netstat_listeners, reconcile};
+    use super::{
+        Listeners, PcbList, lsof_owned_sockets, netstat_listeners, parse_pcblist_n, reconcile,
+    };
 
     const NETSTAT: &str = "/usr/sbin/netstat";
     const LSOF: &str = "/usr/sbin/lsof";
@@ -361,20 +458,85 @@ mod macos {
         }
     }
 
-    pub(super) fn check(port: u16, group: u32) -> Listeners {
-        // Both always run: an empty listing must be told apart from a port
-        // nobody listens on.
-        let all = match run(NETSTAT, &["-an", "-p", "tcp"]) {
-            // A host always has TCP sockets: an empty table is a listing the
-            // caller may not see (an agent sandbox prints nothing, exit 0).
-            Ok((Some(0), text)) if text.trim().is_empty() => {
-                return Listeners::Unverifiable(LISTING_EMPTY.into());
+    /// The `net.inet.tcp.pcblist_n` table, grown until it fits.
+    fn read_pcblist() -> Result<Vec<u8>, String> {
+        let name = c"net.inet.tcp.pcblist_n";
+        let mut size: libc::size_t = 0;
+        // SAFETY: a null buffer asks only for the size; `size` is valid.
+        let asked = unsafe {
+            libc::sysctlbyname(
+                name.as_ptr(),
+                std::ptr::null_mut(),
+                &raw mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if asked != 0 {
+            return Err("pcblist_unreadable".into());
+        }
+        for _ in 0..4 {
+            // The table can grow between the two calls.
+            let mut table = vec![0_u8; size + size / 4 + 4096];
+            let mut length: libc::size_t = table.len();
+            // SAFETY: `table` is writable for `length` bytes.
+            let read = unsafe {
+                libc::sysctlbyname(
+                    name.as_ptr(),
+                    table.as_mut_ptr().cast(),
+                    &raw mut length,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if read == 0 {
+                table.truncate(length);
+                return Ok(table);
             }
-            Ok((Some(0), text)) => match netstat_listeners(&text, port) {
-                Some(all) => all,
-                None => return Listeners::Unverifiable("netstat_format".into()),
-            },
-            Ok(_) => return Listeners::Unverifiable("netstat_failed".into()),
+            size = size.saturating_mul(2).max(65_536);
+        }
+        Err("pcblist_unreadable".into())
+    }
+
+    /// Listeners on the port in `lsof -nP -iTCP:<port> -sTCP:LISTEN -Fdn`
+    /// over every process this user can see.
+    fn user_visible(port: u16) -> Result<Vec<bool>, String> {
+        let _span = crate::phase_telemetry::span("mcp_listener_lsof_user_view");
+        let selector = format!("-iTCP:{port}");
+        match run(LSOF, &["-nP", &selector, "-sTCP:LISTEN", "-Fdn"]) {
+            // lsof exits 1 when it selects nothing.
+            Ok((Some(0 | 1), text)) => {
+                lsof_owned_sockets(&text, port).ok_or_else(|| "lsof_format".to_string())
+            }
+            Ok(_) => Err("lsof_failed".into()),
+            Err(reason) => Err(reason),
+        }
+    }
+
+    /// Every TCP listener on the port that can be seen from here.
+    fn host_listeners(port: u16) -> Result<Vec<bool>, String> {
+        {
+            let _span = crate::phase_telemetry::span("mcp_listener_pcblist_read");
+            if let Ok(table) = read_pcblist()
+                && let Some(PcbList::Listeners(all)) = parse_pcblist_n(&table, port)
+            {
+                return Ok(all);
+            }
+        }
+        // The kernel hid the table (or it is unreadable): `netstat` when it
+        // shows anything, else this user's own view.
+        let _span = crate::phase_telemetry::span("mcp_listener_netstat_fallback");
+        match run(NETSTAT, &["-an", "-p", "tcp"]) {
+            Ok((Some(0), text)) if !text.trim().is_empty() => {
+                netstat_listeners(&text, port).ok_or_else(|| "netstat_format".to_string())
+            }
+            _ => user_visible(port),
+        }
+    }
+
+    pub(super) fn check(port: u16, group: u32) -> Listeners {
+        let all = match host_listeners(port) {
+            Ok(all) => all,
             Err(reason) => return Listeners::Unverifiable(reason),
         };
         let selector = format!("-iTCP:{port}");
@@ -523,6 +685,92 @@ tcp6       0      0  ::1.47300              *.*                    LISTEN       
             race.reason().as_deref(),
             Some("listener_unverifiable:listener_listing_empty")
         );
+    }
+
+    /// A `pcblist_n` table built from the XNU record layout: one
+    /// `(local port, IPv4 local address, state)` socket per entry. The
+    /// kernel returns nothing to an unprivileged caller on the macOS this
+    /// was written on, so no real table could be captured.
+    fn pcblist(sockets: &[(u16, [u8; 4], i32)]) -> Vec<u8> {
+        let header = |count: u32| {
+            let mut gen_header = Vec::new();
+            for word in [24_u32, count] {
+                gen_header.extend(word.to_ne_bytes());
+            }
+            gen_header.resize(24, 0);
+            gen_header
+        };
+        let mut table = header(sockets.len() as u32);
+        for (port, address, state) in sockets {
+            let mut socket = vec![0_u8; 8 + 8];
+            socket[0..4].copy_from_slice(&16_u32.to_ne_bytes());
+            socket[4..8].copy_from_slice(&1_u32.to_ne_bytes());
+            table.extend(socket);
+            let mut inpcb = vec![0_u8; 128];
+            inpcb[0..4].copy_from_slice(&128_u32.to_ne_bytes());
+            inpcb[4..8].copy_from_slice(&XSO_INPCB.to_ne_bytes());
+            inpcb[INPCB_LPORT..INPCB_LPORT + 2].copy_from_slice(&port.to_be_bytes());
+            inpcb[INPCB_VFLAG] = INP_IPV4;
+            inpcb[INPCB_LOCAL_V4..INPCB_LOCAL_V4 + 4].copy_from_slice(address);
+            table.extend(inpcb);
+            let mut tcpcb = vec![0_u8; 64];
+            tcpcb[0..4].copy_from_slice(&64_u32.to_ne_bytes());
+            tcpcb[4..8].copy_from_slice(&XSO_TCPCB.to_ne_bytes());
+            tcpcb[TCPCB_STATE..TCPCB_STATE + 4].copy_from_slice(&state.to_ne_bytes());
+            table.extend(tcpcb);
+        }
+        table.extend(header(sockets.len() as u32));
+        table
+    }
+
+    #[test]
+    fn pcblist_listeners_are_read_by_port_state_and_address() {
+        let table = pcblist(&[
+            (47300, [127, 0, 0, 1], TCPS_LISTEN),
+            (47300, [0, 0, 0, 0], TCPS_LISTEN),
+            // Established, and another port: neither counts.
+            (47300, [127, 0, 0, 1], 4),
+            (47301, [127, 0, 0, 1], TCPS_LISTEN),
+        ]);
+        assert_eq!(
+            parse_pcblist_n(&table, 47300),
+            Some(PcbList::Listeners(vec![true, false]))
+        );
+        assert_eq!(
+            parse_pcblist_n(&table, 40000),
+            Some(PcbList::Listeners(Vec::new()))
+        );
+    }
+
+    #[test]
+    fn a_header_only_pcblist_is_hidden_and_a_damaged_one_is_unknown() {
+        // What macOS 27 returns to an unprivileged caller.
+        assert_eq!(parse_pcblist_n(&pcblist(&[]), 47300), Some(PcbList::Empty));
+        let table = pcblist(&[(47300, [127, 0, 0, 1], TCPS_LISTEN)]);
+        assert_eq!(parse_pcblist_n(&table[..table.len() - 5], 47300), None);
+        assert_eq!(parse_pcblist_n(&[], 47300), None);
+        let mut wrong_header = table.clone();
+        wrong_header[0] = 7;
+        assert_eq!(parse_pcblist_n(&wrong_header, 47300), None);
+        let mut zero_length = table;
+        zero_length[24..28].copy_from_slice(&0_u32.to_ne_bytes());
+        assert_eq!(parse_pcblist_n(&zero_length, 47300), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_real_loopback_listener_is_detected_on_this_host() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // SAFETY: getpgrp takes no arguments.
+        let own = u32::try_from(unsafe { libc::getpgrp() }).unwrap();
+        assert_eq!(check(port, own), Listeners::Ours);
+        assert_eq!(check(port, own.wrapping_add(1_000_000)), Listeners::NotOurs);
+        drop(listener);
+        assert_eq!(check(port, own), Listeners::None);
+        let wide = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let wide_port = wide.local_addr().unwrap().port();
+        assert_eq!(check(wide_port, own), Listeners::NotLoopback);
     }
 
     #[cfg(target_os = "linux")]
