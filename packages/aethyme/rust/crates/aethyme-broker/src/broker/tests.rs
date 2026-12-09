@@ -1620,3 +1620,82 @@ fn the_landing_proof_skips_the_unsubmitted_commit_count_the_proof_never_reads() 
     assert_eq!(proof.unsubmitted_commits, 0);
     assert_eq!(counted("head_delivery_unsubmitted_count_skipped"), 1);
 }
+
+/// The integration branch is a frozen ref that falls ever further behind the
+/// default branch; the finish count must not walk and patch-hash all of that
+/// distance (it ran ten minutes on a 29,000-commit gap).
+#[test]
+fn the_finish_count_skips_the_submission_plan_when_integration_is_far_behind() {
+    use std::io::Write as _;
+
+    let (repo, git) = landing_fixture();
+    let first = git(&["rev-parse", "HEAD"]);
+    git(&["update-ref", "refs/heads/aethyme/integration", &first]);
+    let mut stream = String::new();
+    let count = super::finish::HEAD_DELIVERY_PLAN_WALK_BOUND + 8;
+    for index in 0..count {
+        let from = if index == 0 {
+            format!("from {first}\n")
+        } else {
+            String::new()
+        };
+        stream.push_str(&format!(
+            "commit refs/heads/stack\ncommitter t <t@t> {} +0000\ndata 3\nc{}\n{from}\n",
+            1_700_000_000 + index,
+            index % 10
+        ));
+    }
+    let mut import = std::process::Command::new("git")
+        .args(["fast-import", "--quiet"])
+        .current_dir(repo.path())
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    import
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stream.as_bytes())
+        .unwrap();
+    assert!(import.wait().unwrap().success());
+    git(&["reset", "-q", "--hard", "stack"]);
+
+    let storage = crate::test_storage::TestStorage::new();
+    let mut broker = storage.open(repo.path()).unwrap();
+    let session = broker.start_worktree("far-behind", None).unwrap();
+    let worktree = Path::new(&session.worktree_path);
+    let work_git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(worktree)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}");
+    };
+    std::fs::write(worktree.join("work.txt"), "work\n").unwrap();
+    work_git(&["add", "work.txt"]);
+    work_git(&["commit", "-qm", "work"]);
+    let checkout = crate::GitRepo::discover(worktree).unwrap();
+    let head = checkout.head_commit().unwrap();
+    let recorder = crate::phase_telemetry::Recorder::default();
+    let _installed = crate::phase_telemetry::install(recorder.clone());
+
+    let delivery = broker
+        .head_delivery(&session, &checkout, &head, &[])
+        .unwrap();
+
+    assert_eq!(delivery.unsubmitted_commits, 1);
+    assert_eq!(
+        recorder
+            .totals()
+            .1
+            .get("head_delivery_plan_skipped_unbounded")
+            .copied(),
+        Some(1),
+        "the plan walk over a far-behind integration branch was not skipped"
+    );
+}

@@ -22,6 +22,7 @@ pub(crate) mod insights;
 mod integration;
 mod interrupted;
 mod leases;
+mod main_checkout;
 mod merge_chain;
 mod render;
 mod report;
@@ -515,6 +516,24 @@ Usage:
   aethyme broker exposures apply --session <id> --confirm <sha256> [--json]
       Rebuild the plan, journal a second exact remote observation, and resolve
       only contained exposures and advisories without live lease overlap.
+  aethyme broker main-checkout rescue [--apply [--fetch]] [--json]
+      Unstick a primary checkout the sync cannot move, without losing work.
+      Without --apply it is a plan: what would be saved (local commits,
+      staged, unstaged and untracked files), what would move, and the rescue
+      branch name; nothing changes. With --apply it takes the sync's move
+      marker, snapshots HEAD, the staged state and every unstaged and
+      untracked non-ignored file into one commit on
+      rescue/main-checkout-<UTC date>-<head7> using private indexes only,
+      verifies the snapshot equals the working tree, writes and verifies
+      .git/aethyme-rescue/<name>.bundle, resets the checkout to the
+      already-fetched upstream default branch (--fetch fetches it first),
+      removes only untracked files the snapshot holds exactly, and records
+      the outcome in the main-checkout sync state. Refuses when the checkout
+      is not on the default branch, an adopted session is in use on it, a
+      merge, rebase, cherry-pick or revert is in progress, or the snapshot
+      cannot be verified (exit 3). Never pushes, never deletes ignored files,
+      never touches .aethyme/ state; prints how to restore saved work and the
+      push command to run yourself.
   aethyme broker note send --session <sender> --to-session <recipient> --message <text> [--json]
   aethyme broker note send --from automation:<name> --to-session <recipient> --message <text> [--fingerprint <key>] [--json]
   aethyme broker note list --session <recipient> [--json]
@@ -1295,6 +1314,7 @@ fn run_resolved_with_mode_inner(args: &[String], mode: CompatibilityMode) -> u8 
     maybe_fast_forward_main_checkout(args, &mode);
     // Only a refusal of this command may attach its structured action.
     crate::session_auto_close::clear_refusal_action();
+    telemetry::clear_outcome_reason();
     let (code, record_outcome, error) = match run_inner(args, &mode) {
         Ok(()) => (0, true, None),
         Err(UsageError::Help) => {
@@ -1561,12 +1581,14 @@ impl<E: std::fmt::Display + 'static> From<E> for UsageError {
     fn from(err: E) -> Self {
         // `?` funnels every error through here, so this is the one place a
         // typed broker error can keep its class as an exit code.
-        let code = (&err as &dyn std::any::Any)
-            .downcast_ref::<crate::BrokerOpError>()
-            .map_or(
-                crate::exit_status::FAILED,
-                crate::exit_status::for_broker_error,
-            );
+        let typed = (&err as &dyn std::any::Any).downcast_ref::<crate::BrokerOpError>();
+        if let Some(error) = typed {
+            telemetry::set_outcome_reason(crate::exit_status::reason_for_broker_error(error));
+        }
+        let code = typed.map_or(
+            crate::exit_status::FAILED,
+            crate::exit_status::for_broker_error,
+        );
         if code == crate::exit_status::FAILED {
             UsageError::Message(err.to_string())
         } else {
@@ -1758,6 +1780,8 @@ struct Parsed {
     fix_version: bool,
     with_gate: bool,
     apply: bool,
+    /// `main-checkout rescue --fetch`: fetch the default branch first.
+    fetch: bool,
     dry_run: bool,
     include_active_gate_cache: bool,
     exclude_orphans: bool,
@@ -1928,6 +1952,7 @@ fn parse(args: &[String]) -> Result<Parsed, UsageError> {
         fix_version: false,
         with_gate: false,
         apply: false,
+        fetch: false,
         dry_run: false,
         include_active_gate_cache: false,
         exclude_orphans: false,
@@ -2068,6 +2093,7 @@ fn parse(args: &[String]) -> Result<Parsed, UsageError> {
             "--fix-version" => parsed.fix_version = true,
             "--with-gate" => parsed.with_gate = true,
             "--apply" => parsed.apply = true,
+            "--fetch" => parsed.fetch = true,
             "--dry-run" => parsed.dry_run = true,
             "--include-active-gate-cache" => parsed.include_active_gate_cache = true,
             "--exclude-orphans" => parsed.exclude_orphans = true,
@@ -3056,6 +3082,7 @@ fn run_inner(args: &[String], mode: &CompatibilityMode) -> Result<(), UsageError
         "merge-chain" => run_merge_chain(parsed)?,
         "advisories" => run_advisories(parsed)?,
         "exposures" => run_exposures(parsed)?,
+        "main-checkout" => main_checkout::run_main_checkout(parsed)?,
         "note" => run_note(parsed)?,
         "operations" => run_operations(parsed)?,
         "gates" => run_gates(parsed)?,
@@ -3430,9 +3457,9 @@ fn task_lease_command_class(subcommand: &str, parsed: &Parsed) -> TaskLeaseComma
         "status" | "readiness" | "worktree-root" | "adopt" | "start" | "start-agent" | "report"
         | "quality-report" | "external-events" | "deliveries" | "review" | "review-thread"
         | "console" | "resources" | "agents" | "ownership" | "merge-chain" | "advisories"
-        | "exposures" | "note" | "operations" | "gates" | "watch" | "pr" | "hooks" | "finish"
-        | "close" | "gc" | "storage" | "unblock" | "doctor" | "quick-test" | "trust"
-        | "verify-loop" | "e2e" | "init" | "certify" | "scaffold" | "checkpoint"
+        | "exposures" | "main-checkout" | "note" | "operations" | "gates" | "watch" | "pr"
+        | "hooks" | "finish" | "close" | "gc" | "storage" | "unblock" | "doctor" | "quick-test"
+        | "trust" | "verify-loop" | "e2e" | "init" | "certify" | "scaffold" | "checkpoint"
         | "integration" | "events" => TaskLeaseCommandClass::OtherWork,
         _ => TaskLeaseCommandClass::NoSessionWork,
     }
@@ -3451,6 +3478,7 @@ fn session_read_command(subcommand: &str, parsed: &Parsed) -> bool {
         "console" => matches!(action, None | Some("status" | "list")),
         "advisories" => action == Some("list"),
         "exposures" | "checkpoint" => action == Some("plan"),
+        "main-checkout" => action == Some("rescue") && !parsed.apply,
         "doctor" => (action.is_none() && !parsed.fix_version) || action == Some("plan"),
         "worktree-root" | "storage" => {
             action.is_none() || (subcommand == "storage" && action == Some("plan"))

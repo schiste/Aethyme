@@ -6356,6 +6356,30 @@ impl GitRepo {
         Ok(())
     }
 
+    /// Move the checked-out branch, the index and the working tree to `to`
+    /// with `git reset --hard`, for the main-checkout rescue only, after its
+    /// snapshot of every local change has been verified. Untracked files stay
+    /// unless a path `to` writes is in the way. Runs under its own `budget`,
+    /// not an enclosing command deadline; no hook runs, and submodules are not
+    /// updated.
+    pub(crate) fn reset_hard_for_rescue(&self, to: &str, budget: Duration) -> Result<(), GitError> {
+        let hooks_off = format!("core.hooksPath={NO_HOOKS_PATH}");
+        run_git_own_bound(
+            &self.root,
+            &[
+                "-c",
+                &hooks_off,
+                "reset",
+                "--hard",
+                "--no-recurse-submodules",
+                "-q",
+                to,
+            ],
+            budget,
+        )?;
+        Ok(())
+    }
+
     /// `(status, path)` for every path that differs between two commits,
     /// renames reported as a deletion and an addition (`A`, `D`, `M`, `T`).
     pub(crate) fn changed_between_with_status(

@@ -6868,8 +6868,14 @@ impl Broker {
     /// on all its leases covering the path (#360). A holder that is running,
     /// within its grace, or of unknown liveness is never granted against.
     pub fn grant_stale_lease_requests(&mut self) -> Result<Vec<i64>, BrokerOpError> {
+        // The pending-only read: it skips the scan of the whole release
+        // history that the full request list makes. A request is stale-grantable
+        // only while its holder has an overlapping active lease, which is the
+        // condition that read already requires, so the set is the same. `status`
+        // runs this on every call, and the full list cost 7.5 s on the busiest
+        // repository.
         let pending: Vec<_> = self
-            .lease_release_requests()?
+            .pending_lease_release_requests()?
             .into_iter()
             .filter(|request| request.state == crate::lease_requests::RequestState::Pending)
             .collect();
@@ -8016,10 +8022,7 @@ impl Broker {
                             Ok(child) => child,
                             Err(source) => {
                                 dispatch(GuardedExecDispatchEvent::NotStarted);
-                                return Err(BrokerOpError::Spawn {
-                                    command: command.join(" "),
-                                    source,
-                                });
+                                return Err(exec_command_spawn_error(command, source));
                             }
                         };
                         dispatch(GuardedExecDispatchEvent::Started);
@@ -8538,6 +8541,43 @@ impl Broker {
     }
 }
 
+/// Hint appended to a spawn failure when the whole command line reached `exec`
+/// as one argument that looks like a shell command: the program name is then
+/// `git status`, not `git`, and no such file exists.
+const SHELL_STRING_SPAWN_HINT: &str =
+    "pass the command as separate arguments, or use `-- sh -c '<cmd>'`";
+
+fn shell_string_spawn_hint(command: &[String], source: &std::io::Error) -> Option<&'static str> {
+    let [only] = command else {
+        return None;
+    };
+    (source.kind() == std::io::ErrorKind::NotFound
+        && only.chars().any(|character| {
+            character.is_whitespace()
+                || matches!(
+                    character,
+                    '|' | '&' | ';' | '<' | '>' | '(' | ')' | '$' | '`' | '*' | '?' | '"' | '\''
+                )
+        }))
+    .then_some(SHELL_STRING_SPAWN_HINT)
+}
+
+/// The error for a command that could not be started, with the hint for the
+/// shell-string mistake when it applies.
+pub(crate) fn exec_command_spawn_error(
+    command: &[String],
+    source: std::io::Error,
+) -> BrokerOpError {
+    let source = match shell_string_spawn_hint(command, &source) {
+        Some(hint) => std::io::Error::new(source.kind(), format!("{source}; {hint}")),
+        None => source,
+    };
+    BrokerOpError::Spawn {
+        command: command.join(" "),
+        source,
+    }
+}
+
 fn map_preparation_exec_supervisor_error(
     session_id: i64,
     command: &[String],
@@ -8564,11 +8604,53 @@ fn map_preparation_exec_supervisor_error(
             .into()
         }
         crate::inline_exec_supervisor::InlineExecError::CommandStart(source) => {
-            BrokerOpError::Spawn {
-                command: command.join(" "),
-                source,
-            }
+            exec_command_spawn_error(command, source)
         }
+    }
+}
+
+#[cfg(test)]
+mod exec_spawn_hint_tests {
+    use super::*;
+
+    fn not_found() -> std::io::Error {
+        std::io::Error::from(std::io::ErrorKind::NotFound)
+    }
+
+    #[test]
+    fn one_argument_that_looks_like_a_shell_command_gets_the_hint() {
+        for command in [
+            "git status",
+            "a|b",
+            "make && make test",
+            "echo $HOME",
+            "ls *.rs",
+        ] {
+            let error = exec_command_spawn_error(&[command.to_string()], not_found());
+            assert!(
+                error.to_string().contains(SHELL_STRING_SPAWN_HINT),
+                "{command}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn plain_programs_separate_arguments_and_other_errors_get_no_hint() {
+        let hinted = |command: &[&str], source: std::io::Error| {
+            let command = command
+                .iter()
+                .map(|part| part.to_string())
+                .collect::<Vec<_>>();
+            exec_command_spawn_error(&command, source)
+                .to_string()
+                .contains(SHELL_STRING_SPAWN_HINT)
+        };
+        assert!(!hinted(&["nosuchprogram"], not_found()));
+        assert!(!hinted(&["git", "status"], not_found()));
+        assert!(!hinted(
+            &["git status"],
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+        ));
     }
 }
 
@@ -8816,10 +8898,7 @@ fn map_guarded_exec_supervisor_error(
             source,
         },
         crate::inline_exec_supervisor::InlineExecError::CommandStart(source) => {
-            BrokerOpError::Spawn {
-                command: command.join(" "),
-                source,
-            }
+            exec_command_spawn_error(command, source)
         }
     }
 }

@@ -409,7 +409,8 @@ impl Broker {
         );
         // Recorded by the last main-checkout sync attempt: one meta read.
         let phase_started = std::time::Instant::now();
-        let main_checkout = crate::main_checkout_sync::load_state(&self.store);
+        let main_checkout =
+            crate::main_checkout_sync::load_current_state(&self.store, &self.main_root, now_ms);
         advice.extend(crate::main_checkout_sync::status_advice(
             &self.store,
             &self.main_root,
@@ -1135,8 +1136,14 @@ impl Broker {
             }
             Err(error) => return Err(error),
         };
-        self.record_gone_lease_holders()?;
-        self.grant_stale_lease_requests()?;
+        {
+            let _span = crate::phase_telemetry::span("status_gone_lease_holders");
+            self.record_gone_lease_holders()?;
+        }
+        {
+            let _span = crate::phase_telemetry::span("status_stale_lease_requests");
+            self.grant_stale_lease_requests()?;
+        }
         let mut view = self.build_status(agents, overlaps, integration, now_ms, false)?;
         let auto_cleanup = self.last_auto_cleanup_report();
         view.landed_session_retirement = auto_cleanup
@@ -1147,7 +1154,10 @@ impl Broker {
             .and_then(|report| report.capacity_removal.clone());
         push_auto_cleanup_advice(&mut view, auto_cleanup);
         push_landed_proof_unprovable_advice(&mut view, &self.landed_proof_unprovable_sessions());
-        self.push_stale_session_advice(&mut view, now_ms);
+        {
+            let _span = crate::phase_telemetry::span("status_stale_session_advice");
+            self.push_stale_session_advice(&mut view, now_ms);
+        }
         push_checkout_retirement_advice(
             &mut view,
             &self.checkout_retirement_progress(),
@@ -1171,19 +1181,43 @@ impl Broker {
                 .backlog
                 .closed_folders,
         );
-        self.push_checkout_capacity_advice(&mut view, deadline);
-        self.push_shared_cache_inventory_advice(&mut view);
-        self.push_package_store_volume_advice(&mut view);
-        self.push_unstable_runtime_probe_advice(&mut view);
-        self.push_unverified_runtime_probe_advice(&mut view);
-        view.advice
-            .extend(self.gc_service_status_advice(true, true));
-        push_environment_minimum_advice(&mut view, deadline);
-        self.store.record_advisories_shown(
-            &view.outstanding_advisories,
-            crate::AdvisoryDeliverySurface::Status,
-        )?;
-        view.advisory_delivery = self.store.advisory_delivery_summary()?;
+        {
+            let _span = crate::phase_telemetry::span("status_checkout_capacity_advice");
+            self.push_checkout_capacity_advice(&mut view, deadline);
+        }
+        {
+            let _span = crate::phase_telemetry::span("status_shared_cache_advice");
+            self.push_shared_cache_inventory_advice(&mut view);
+        }
+        {
+            let _span = crate::phase_telemetry::span("status_package_store_advice");
+            self.push_package_store_volume_advice(&mut view);
+        }
+        {
+            let _span = crate::phase_telemetry::span("status_runtime_probe_advice");
+            self.push_unstable_runtime_probe_advice(&mut view);
+            self.push_unverified_runtime_probe_advice(&mut view);
+        }
+        {
+            let _span = crate::phase_telemetry::span("status_gc_service_advice");
+            view.advice
+                .extend(self.gc_service_status_advice(true, true));
+        }
+        {
+            let _span = crate::phase_telemetry::span("status_environment_advice");
+            push_environment_minimum_advice(&mut view, deadline);
+        }
+        {
+            let _span = crate::phase_telemetry::span("status_record_advisories");
+            self.store.record_advisories_shown(
+                &view.outstanding_advisories,
+                crate::AdvisoryDeliverySurface::Status,
+            )?;
+        }
+        {
+            let _span = crate::phase_telemetry::span("status_advisory_summary");
+            view.advisory_delivery = self.store.advisory_delivery_summary()?;
+        }
         view.phase_timings_ms.insert("leases".into(), leases_ms);
         view.phase_timings_ms.insert("sessions".into(), sessions_ms);
         view.phase_timings_ms
@@ -1900,14 +1934,30 @@ impl Broker {
         } else if refresh {
             budget_cut.push("pr_overlap_refresh");
         } else {
-            advice.extend(self.recorded_pr_overlap_advice(now_ms, &baseline_head, &baseline_ref));
+            {
+                let _span = crate::phase_telemetry::span("status_recorded_pr_overlap");
+                advice.extend(self.recorded_pr_overlap_advice(
+                    now_ms,
+                    &baseline_head,
+                    &baseline_ref,
+                ));
+            }
         }
         // Several sessions on one PR conflict by construction; name it.
-        advice.extend(self.duplicate_work_advice(&agents));
-        advice.extend(self.inactive_pr_owner_advice(now_ms, &agents));
+        {
+            let _span = crate::phase_telemetry::span("status_duplicate_work");
+            advice.extend(self.duplicate_work_advice(&agents));
+        }
+        {
+            let _span = crate::phase_telemetry::span("status_inactive_pr_owner");
+            advice.extend(self.inactive_pr_owner_advice(now_ms, &agents));
+        }
         // Who is driving a release or another named operation, and whether
         // they still are: two drivers race each other's merges and tags.
-        let ownership_claims = self.ownership_claim_views(&agents, now_ms)?;
+        let ownership_claims = {
+            let _span = crate::phase_telemetry::span("status_ownership_claims");
+            self.ownership_claim_views(&agents, now_ms)?
+        };
         advice.extend(crate::ownership::ownership_claim_advice(
             &ownership_claims,
             now_ms,
@@ -1996,16 +2046,18 @@ impl Broker {
             "lease_liveness".into(),
             liveness_started.elapsed().as_millis() as u64,
         );
-        let lease_release_requests: Vec<_> = self
-            .lease_release_requests()?
-            .into_iter()
-            .filter(|request| {
-                request.state == crate::lease_requests::RequestState::Pending
-                    || request
-                        .resolved_at
-                        .is_some_and(|at| now_ms.saturating_sub(at) < 24 * 60 * 60 * 1000)
-            })
-            .collect();
+        let lease_release_requests: Vec<_> = {
+            let _span = crate::phase_telemetry::span("status_lease_release_requests");
+            self.lease_release_requests()?
+        }
+        .into_iter()
+        .filter(|request| {
+            request.state == crate::lease_requests::RequestState::Pending
+                || request
+                    .resolved_at
+                    .is_some_and(|at| now_ms.saturating_sub(at) < 24 * 60 * 60 * 1000)
+        })
+        .collect();
         for request in lease_release_requests
             .iter()
             .filter(|request| request.state == crate::lease_requests::RequestState::Pending)
@@ -2113,7 +2165,11 @@ impl Broker {
             waiters: crate::waiters::current_waiters(&self.main_root, now_ms),
             landed_session_retirement: None,
             capacity_removal: None,
-            main_checkout: crate::main_checkout_sync::load_state(&self.store),
+            main_checkout: crate::main_checkout_sync::load_current_state(
+                &self.store,
+                &self.main_root,
+                now_ms,
+            ),
             session_churn: crate::session_churn::view(&self.store),
         })
     }

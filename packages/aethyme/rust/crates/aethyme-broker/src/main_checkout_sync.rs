@@ -62,7 +62,7 @@ const GC_LOCK_STAGING_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 const MAINTENANCE_HOLD_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// `[main_checkout]` in `.aethyme/config.toml`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SyncConfig {
     /// Whether attempts may move the checkout at all.
     pub(crate) auto_sync: bool,
@@ -74,6 +74,15 @@ pub(crate) struct SyncConfig {
     pub(crate) behind_threshold_hours: u64,
     /// Let a move run clean/smudge filters (Git LFS and the like).
     pub(crate) allow_filters: bool,
+    /// The checkout is stuck (advice severity `blocked`) once it has been
+    /// held and behind for more than this many hours...
+    pub(crate) stuck_hold_hours: u64,
+    /// ...or is held and more than this many commits behind.
+    pub(crate) stuck_behind_commits: u64,
+    /// Owner policy: globs of tracked paths whose local modifications are
+    /// regenerable output. An unstaged modification of a matching file does
+    /// not hold the fast-forward; it is backed up and reset first.
+    pub(crate) regenerable_outputs: Vec<String>,
 }
 
 impl Default for SyncConfig {
@@ -84,19 +93,26 @@ impl Default for SyncConfig {
             behind_threshold_commits: 50,
             behind_threshold_hours: 24,
             allow_filters: false,
+            stuck_hold_hours: 24,
+            stuck_behind_commits: 500,
+            regenerable_outputs: Vec::new(),
         }
     }
 }
 
 impl SyncConfig {
-    fn interval_ms(self) -> Option<i64> {
+    fn interval_ms(&self) -> Option<i64> {
         (self.auto_sync && self.sync_interval_minutes > 0).then(|| {
             i64::try_from(self.sync_interval_minutes.saturating_mul(60_000)).unwrap_or(i64::MAX)
         })
     }
 
-    fn threshold_ms(self) -> i64 {
+    fn threshold_ms(&self) -> i64 {
         i64::try_from(self.behind_threshold_hours.saturating_mul(3_600_000)).unwrap_or(i64::MAX)
+    }
+
+    fn stuck_hold_ms(&self) -> i64 {
+        i64::try_from(self.stuck_hold_hours.saturating_mul(3_600_000)).unwrap_or(i64::MAX)
     }
 }
 
@@ -141,6 +157,17 @@ fn parse_config(table: Option<&toml::Value>) -> (SyncConfig, Option<String>) {
             None => problems.push("allow_filters must be true or false"),
         }
     }
+    if let Some(value) = table.get("regenerable_outputs") {
+        match value.as_array().map(|items| {
+            items
+                .iter()
+                .map(|item| item.as_str().map(str::to_string))
+                .collect::<Option<Vec<_>>>()
+        }) {
+            Some(Some(globs)) => config.regenerable_outputs = globs,
+            _ => problems.push("regenerable_outputs must be an array of strings"),
+        }
+    }
     let mut integer = |key: &str, minimum: u64, slot: &mut u64, problem: &'static str| {
         if let Some(value) = table.get(key) {
             match value.as_integer().and_then(|n| u64::try_from(n).ok()) {
@@ -166,6 +193,18 @@ fn parse_config(table: Option<&toml::Value>) -> (SyncConfig, Option<String>) {
         1,
         &mut config.behind_threshold_hours,
         "behind_threshold_hours must be a positive integer",
+    );
+    integer(
+        "stuck_hold_hours",
+        1,
+        &mut config.stuck_hold_hours,
+        "stuck_hold_hours must be a positive integer",
+    );
+    integer(
+        "stuck_behind_commits",
+        1,
+        &mut config.stuck_behind_commits,
+        "stuck_behind_commits must be a positive integer",
     );
     let problem =
         (!problems.is_empty()).then(|| format!("[main_checkout]: {}", problems.join("; ")));
@@ -347,7 +386,7 @@ fn is_maintenance_hold_name(name: &str) -> bool {
 }
 
 /// How one attempt may act.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct AttemptOptions {
     /// Off (`auto_sync = false`): measure and record only.
     pub(crate) allow_move: bool,
@@ -362,11 +401,13 @@ pub(crate) struct AttemptOptions {
     pub(crate) deadline: Option<Instant>,
     /// Changed paths one step may update.
     pub(crate) step_max_paths: usize,
+    /// `[main_checkout] regenerable_outputs`.
+    pub(crate) regenerable_outputs: Vec<String>,
 }
 
 impl AttemptOptions {
     /// Before a command: one bounded step, no fetch.
-    pub(crate) fn foreground(config: SyncConfig, allow_dirty: bool) -> Self {
+    pub(crate) fn foreground(config: &SyncConfig, allow_dirty: bool) -> Self {
         Self {
             allow_move: config.auto_sync,
             allow_dirty,
@@ -374,11 +415,12 @@ impl AttemptOptions {
             max_steps: 1,
             deadline: None,
             step_max_paths: STEP_MAX_CHANGED_PATHS,
+            regenerable_outputs: config.regenerable_outputs.clone(),
         }
     }
 
     /// The background worker: bounded steps until a time budget runs out.
-    pub(crate) fn worker(config: SyncConfig) -> Self {
+    pub(crate) fn worker(config: &SyncConfig) -> Self {
         Self {
             allow_move: config.auto_sync,
             allow_dirty: true,
@@ -386,6 +428,7 @@ impl AttemptOptions {
             max_steps: WORKER_MAX_STEPS,
             deadline: Some(Instant::now() + WORKER_STEP_BUDGET),
             step_max_paths: STEP_MAX_CHANGED_PATHS,
+            regenerable_outputs: config.regenerable_outputs.clone(),
         }
     }
 }
@@ -676,7 +719,13 @@ pub(crate) fn attempt_with(
             .into_iter()
             .collect::<std::collections::BTreeSet<_>>();
         blocking.extend(ignored_collisions(main_root, &changes));
-        let generated = judge_generated(checkout, main_root, &target, &tracked_overlap);
+        let generated = judge_generated(
+            checkout,
+            main_root,
+            &target,
+            &tracked_overlap,
+            &options.regenerable_outputs,
+        );
         blocking.extend(generated.held.iter().map(|(path, _)| path.clone()));
         overlap_total += planned_at.elapsed();
         if !blocking.is_empty() {
@@ -838,8 +887,9 @@ pub(crate) struct Replacement {
     pub(crate) path: String,
     /// The blob the working file had when it was proven.
     pub(crate) blob: String,
-    /// `matches_target`, `unedited_generated_policy`, `current_template` or
-    /// `recorded_in_history`.
+    /// `matches_target`, `unedited_generated_policy`, `current_template`,
+    /// `recorded_in_history` or `declared_regenerable` (the owner's
+    /// `[main_checkout] regenerable_outputs`).
     pub(crate) proof: &'static str,
 }
 
@@ -871,6 +921,11 @@ const RECORDED_HISTORY_DEPTH: usize = 200;
 ///   at that path in the default branch's history, so replacing them loses
 ///   nothing.
 ///
+/// - `declared_regenerable`: an unstaged modification of a tracked file the
+///   owner declared in `[main_checkout] regenerable_outputs` (owner policy:
+///   the declaration is the proof, since only the repository knows which
+///   files its tooling rewrites). Never under `.aethyme/`.
+///
 /// `.aethyme/config.toml` qualifies only by `matches_target`.
 ///
 /// Anything else holds: a non-generated path (`not_generated`), a staged
@@ -882,6 +937,7 @@ pub(crate) fn judge_generated(
     main_root: &Path,
     to: &str,
     overlaps: &[String],
+    regenerable: &[String],
 ) -> GeneratedJudgement {
     let mut judgement = GeneratedJudgement::default();
     if overlaps.is_empty() {
@@ -889,10 +945,16 @@ pub(crate) fn judge_generated(
     }
     let staged = checkout.index_paths_differing_from("HEAD").ok();
     for path in overlaps {
-        let reason = judge_one(checkout, main_root, to, path, staged.as_ref());
+        let reason = judge_one(checkout, main_root, to, path, staged.as_ref(), regenerable);
         match reason {
             Ok(replacement) => {
                 crate::phase_telemetry::add("main_checkout_generated_recognized", Duration::ZERO);
+                if replacement.proof == "declared_regenerable" {
+                    crate::phase_telemetry::add(
+                        "main_checkout_regenerable_recognized",
+                        Duration::ZERO,
+                    );
+                }
                 judgement.replace.push(replacement);
             }
             Err(why) => {
@@ -919,9 +981,12 @@ fn judge_one(
     to: &str,
     path: &str,
     staged: Option<&std::collections::BTreeSet<String>>,
+    regenerable: &[String],
 ) -> Result<Replacement, &'static str> {
     let policy_file = path == OWNER_POLICY_PATH;
-    if !policy_file && !aethyme_enhance::deploy::is_generated_artifact_path(path) {
+    let generated = aethyme_enhance::deploy::is_generated_artifact_path(path);
+    let declared = is_declared_regenerable(regenerable, path);
+    if !policy_file && !generated && !declared {
         return Err("not_generated");
     }
     match staged {
@@ -956,6 +1021,10 @@ fn judge_one(
     if policy_file {
         return Err("owner_edits");
     }
+    if !generated {
+        // Declared by the owner: the declaration is the proof.
+        return proven("declared_regenerable");
+    }
     {
         let content = std::fs::read_to_string(main_root.join(path)).map_err(|_| "unreadable")?;
         if matches!(path, "AGENTS.md" | "CLAUDE.md")
@@ -969,9 +1038,19 @@ fn judge_one(
     }
     match checkout.recorded_blobs(to, path, RECORDED_HISTORY_DEPTH) {
         Ok(blobs) if blobs.contains(&blob) => proven("recorded_in_history"),
+        Ok(_) if declared => proven("declared_regenerable"),
         Ok(_) => Err("edited"),
         Err(_) => Err("unreadable"),
     }
+}
+
+/// Whether the owner declared `path` regenerable. Never a path under
+/// `.aethyme/`, whose files are owner policy or the broker's own state.
+fn is_declared_regenerable(globs: &[String], path: &str) -> bool {
+    !path.starts_with(".aethyme/")
+        && globs
+            .iter()
+            .any(|glob| crate::review_trigger::path_matches(glob, path))
 }
 
 /// What to tell the owner when generated files still hold the move.
@@ -996,7 +1075,7 @@ const BACKUP_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const BACKUP_SETS_KEPT: usize = 20;
 
 /// `.aethyme/run/main-checkout-replaced`, created when missing.
-fn backup_root(main_root: &Path) -> Result<std::path::PathBuf, String> {
+pub(crate) fn backup_root(main_root: &Path) -> Result<std::path::PathBuf, String> {
     crate::file_lock::repository_run_directory(main_root)
         .map(|run| run.join("main-checkout-replaced"))
         .map_err(|error| format!("could not prepare the generated-file backup: {error}"))
@@ -1037,7 +1116,7 @@ fn prune_backups(root: &Path, now_ms: i64) {
 /// working tree (the backup holds the proven bytes, not that write). It is
 /// one process start long, and the files are generator output nobody is
 /// meant to edit in place.
-fn replace_generated_files(
+pub(crate) fn replace_generated_files(
     checkout: &GitRepo,
     main_root: &Path,
     replace: &[Replacement],
@@ -1105,7 +1184,7 @@ fn replace_generated_files(
 /// that did not move after all. A file is put back only while it still holds
 /// its committed content at `from` (what the replacement wrote); one changed
 /// since is left alone and reported. Returns a note for the step's message.
-fn restore_generated_files(
+pub(crate) fn restore_generated_files(
     checkout: &GitRepo,
     main_root: &Path,
     from: &str,
@@ -1981,6 +2060,71 @@ pub(crate) fn load_state(store: &crate::BrokerStore) -> Option<MainCheckoutStatu
         .and_then(|text| serde_json::from_str(&text).ok())
 }
 
+/// The recorded state, checked against the checkout's actual HEAD. The record
+/// is the last attempt's, so a checkout moved by hand (or by another tool)
+/// would keep reporting the old hold. When the recorded `head` differs from
+/// the real one, re-measure against the already-fetched upstream (no fetch,
+/// no checkout change) and record the truth: `current` with zero behind when
+/// HEAD is at the upstream, else the new counts with the hold kept.
+pub(crate) fn load_current_state(
+    store: &crate::BrokerStore,
+    main_root: &Path,
+    now_ms: i64,
+) -> Option<MainCheckoutStatus> {
+    let recorded = load_state(store)?;
+    // An attempt that held before it read HEAD recorded none: nothing to
+    // compare, so the record stands.
+    let Some(recorded_head) = recorded.head.clone() else {
+        return Some(recorded);
+    };
+    // An unresolved move marker is reported by its own advice; never read
+    // past it as `current`.
+    if marker_path(main_root).exists() {
+        return Some(recorded);
+    }
+    let _span = crate::phase_telemetry::span("main_checkout_state_refresh");
+    let Ok(checkout) = GitRepo::discover(main_root) else {
+        return Some(recorded);
+    };
+    let Ok(actual) = checkout.head_commit() else {
+        return Some(recorded);
+    };
+    if actual == recorded_head {
+        return Some(recorded);
+    }
+    let mut fresh = recorded;
+    fresh.head = Some(actual.clone());
+    if let Ok(branch) = checkout.current_branch()
+        && branch != "HEAD"
+    {
+        fresh.branch = Some(branch);
+    }
+    if let Some((upstream_ref, upstream_head)) = checkout.tracking_upstream() {
+        fresh.upstream_ref = Some(upstream_ref);
+        fresh.behind = checkout.commit_count_between(&actual, &upstream_head).ok();
+        fresh.ahead = checkout.commit_count_between(&upstream_head, &actual).ok();
+        fresh.upstream_head = Some(upstream_head.clone());
+        if actual == upstream_head {
+            fresh.behind = Some(0);
+            fresh.ahead = Some(0);
+            fresh.last_result = Some("current".into());
+            fresh.reason = None;
+            fresh.detail = None;
+            fresh.next_command = None;
+            fresh.blocking_paths.clear();
+            fresh.blocking_paths_omitted = 0;
+            fresh.blocking_session_id = None;
+            fresh.last_sync_at = Some(now_ms);
+            fresh.behind_since = None;
+        } else if fresh.behind.unwrap_or(0) > 0 {
+            fresh.behind_since.get_or_insert(now_ms);
+        }
+    }
+    crate::phase_telemetry::add("main_checkout_state_refreshed", Duration::ZERO);
+    save_state(store, &fresh);
+    Some(fresh)
+}
+
 fn save_state(store: &crate::BrokerStore, state: &MainCheckoutStatus) {
     let saved = serde_json::to_string(state)
         .map_err(|error| error.to_string())
@@ -2032,16 +2176,20 @@ pub(crate) fn apply_attempt(
     if state.behind == Some(0) {
         state.last_sync_at = Some(now_ms);
     }
+    // `behind_since` marks when the checkout first fell behind: it survives a
+    // change of hold reason and an attempt that could not observe the count
+    // (an early hold such as a live session), and is cleared only by a
+    // measurement that finds the checkout current.
+    if state.behind.unwrap_or(0) > 0 {
+        state.behind_since.get_or_insert(now_ms);
+    } else if state.behind == Some(0) || attempt.outcome == SyncOutcome::NoUpstream {
+        state.behind_since = None;
+    }
     match hold {
         None => {
             state.reason = None;
             state.detail = None;
             state.next_command = None;
-            if state.behind.unwrap_or(0) > 0 {
-                state.behind_since.get_or_insert(now_ms);
-            } else {
-                state.behind_since = None;
-            }
         }
         Some(hold) => {
             state.reason = Some(hold.reason);
@@ -2055,11 +2203,6 @@ pub(crate) fn apply_attempt(
                 .collect();
             state.blocking_paths_omitted =
                 hold.paths.len().saturating_sub(BLOCKING_PATH_LIMIT) as u64;
-            if state.behind.unwrap_or(0) > 0 {
-                state.behind_since.get_or_insert(now_ms);
-            } else {
-                state.behind_since = None;
-            }
         }
     }
     state
@@ -2124,7 +2267,7 @@ pub(crate) fn foreground_attempt(checkout: &GitRepo, main_root: &Path, trigger: 
     let attempt = attempt(
         checkout,
         main_root,
-        AttemptOptions::foreground(config, allow_dirty),
+        AttemptOptions::foreground(&config, allow_dirty),
     );
     record_attempt_telemetry(&attempt, trigger, serde_json::json!({}));
     let database_exists = crate::broker_db_path(main_root).is_ok_and(|db| db.exists());
@@ -2189,7 +2332,7 @@ fn take_timer_request(store: &crate::BrokerStore) -> bool {
         .unwrap_or(false)
 }
 
-fn fetch_backoff_ms(config: SyncConfig, failures: u32) -> i64 {
+fn fetch_backoff_ms(config: &SyncConfig, failures: u32) -> i64 {
     let base = config.interval_ms().unwrap_or(15 * 60_000).max(60_000);
     base.saturating_mul(1_i64 << failures.min(10))
         .min(FETCH_BACKOFF_MAX_MS)
@@ -2275,7 +2418,7 @@ pub(crate) fn run_timer_lane(
                         .collect(),
                 );
                 state.next_fetch_at =
-                    Some(now_ms.saturating_add(fetch_backoff_ms(config, state.fetch_failures)));
+                    Some(now_ms.saturating_add(fetch_backoff_ms(&config, state.fetch_failures)));
                 crate::phase_telemetry::add("main_checkout_fetch_failed", Duration::ZERO);
             }
         }
@@ -2296,7 +2439,7 @@ pub(crate) fn run_timer_lane(
                 return report;
             }
         };
-    let attempt = attempt(&checkout, main_root, AttemptOptions::worker(config));
+    let attempt = attempt(&checkout, main_root, AttemptOptions::worker(&config));
     drop(lock);
     record_attempt_telemetry(
         &attempt,
@@ -2322,7 +2465,7 @@ pub(crate) fn run_timer_lane(
 /// and the reason class to show.
 fn behind_verdict(
     state: &MainCheckoutStatus,
-    config: SyncConfig,
+    config: &SyncConfig,
     now_ms: i64,
 ) -> Option<&'static str> {
     let behind = state.behind.unwrap_or(0);
@@ -2347,6 +2490,54 @@ fn behind_verdict(
         None => "not_attempted",
     })
 }
+
+/// A hold the owner chose or that the next attempt will replace is never a
+/// stuck one: sync switched off, another branch checked out, `status`
+/// leaving a dirty checkout to the background sync.
+fn escalates(reason: SyncReason) -> bool {
+    !matches!(
+        reason,
+        SyncReason::Disabled | SyncReason::NotOnDefaultBranch | SyncReason::DeferredToBackground
+    )
+}
+
+/// How long a stuck checkout has been held, when it is stuck: behind its
+/// upstream, held for a reason that does not resolve itself, and either
+/// behind for more than `stuck_hold_hours` (measured from `behind_since`,
+/// which marks the first time it fell behind, not the last attempt) or more
+/// than `stuck_behind_commits` commits behind.
+fn stuck_verdict(state: &MainCheckoutStatus, config: &SyncConfig, now_ms: i64) -> Option<i64> {
+    let behind = state.behind.unwrap_or(0);
+    let reason = state.reason?;
+    if behind == 0 || !escalates(reason) || state.last_result.as_deref() != Some("held") {
+        return None;
+    }
+    let held_ms = state
+        .behind_since
+        .map_or(0, |since| now_ms.saturating_sub(since));
+    (held_ms > config.stuck_hold_ms() || behind > config.stuck_behind_commits).then_some(held_ms)
+}
+
+/// The recovery commands for a stuck checkout. For the holds that only a
+/// person's local work causes (local changes in the update's way, commits of
+/// its own) one command does the whole recovery: it saves every commit and
+/// local change to a rescue branch and bundle, then moves the checkout. It
+/// plans first and changes nothing without `--apply`; it works from any
+/// worktree of the repository.
+fn stuck_recovery_commands(state: &MainCheckoutStatus) -> Vec<String> {
+    match state.reason {
+        Some(SyncReason::LocalChangesOverlap | SyncReason::LocalCommits) => vec![
+            format!("{RESCUE_COMMAND}   # plan: what would be saved and moved; changes nothing"),
+            format!(
+                "{RESCUE_COMMAND} --apply   # saves every commit and local change to a rescue branch and a bundle, then moves the checkout to its upstream"
+            ),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+/// The rescue command, as advice prints it.
+pub(crate) const RESCUE_COMMAND: &str = "aethyme broker advanced main-checkout rescue";
 
 fn human_age(ms: i64) -> String {
     let minutes = ms.max(0) / 60_000;
@@ -2378,9 +2569,10 @@ fn behind_advice(
     main_root: &Path,
     now_ms: i64,
 ) -> Option<crate::StatusAdvice> {
-    let state = load_state(store)?;
+    let state = load_current_state(store, main_root, now_ms)?;
     let (config, config_problem) = load_config(main_root);
-    let reason = behind_verdict(&state, config, now_ms)?;
+    let reason = behind_verdict(&state, &config, now_ms)?;
+    let stuck = stuck_verdict(&state, &config, now_ms);
     let root_text = main_root.to_string_lossy().into_owned();
     let quoted_root = crate::broker::shell_quote(&root_text);
     let upstream = state
@@ -2393,8 +2585,14 @@ fn behind_advice(
         .map(|at| format!("last synced {} ago", human_age(now_ms - at)))
         .unwrap_or_else(|| "never synced by the broker".into());
     let path_count = state.blocking_paths.len() as u64 + state.blocking_paths_omitted;
+    let stuck_prefix = stuck.map_or_else(String::new, |held_ms| {
+        format!(
+            "main checkout is stuck: held ({reason}) for {} and {behind} commit(s) behind {upstream}; it does not move by itself. ",
+            human_age(held_ms)
+        )
+    });
     let summary = format!(
-        "main checkout is {behind} commit(s) behind {upstream} ({since}); held: {reason}{}. Read code in your session worktree, not the main checkout",
+        "{stuck_prefix}main checkout is {behind} commit(s) behind {upstream} ({since}); held: {reason}{}. Read code in your session worktree, not the main checkout",
         if path_count > 0 {
             format!(
                 " by {path_count} path(s): {}{}",
@@ -2496,19 +2694,65 @@ fn behind_advice(
         }
         _ => {}
     }
+    if stuck.is_some() {
+        commands.extend(stuck_recovery_commands(&state));
+        if reason == "local_changes_overlap" && !state.blocking_paths.is_empty() {
+            evidence.push(format!(
+                "if these paths are regenerable output, declare them as owner policy instead: [main_checkout] regenerable_outputs = [{}] in .aethyme/config.toml",
+                state
+                    .blocking_paths
+                    .iter()
+                    .map(|path| format!("{path:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        evidence.push(format!(
+            "stuck: held at least {} (thresholds: {} h, {} commits; [main_checkout] stuck_hold_hours, stuck_behind_commits)",
+            stuck.map_or_else(String::new, human_age),
+            config.stuck_hold_hours,
+            config.stuck_behind_commits
+        ));
+    }
     commands.push("aethyme broker status --full --json".into());
     let mut seen = std::collections::BTreeSet::new();
     commands.retain(|command| seen.insert(command.clone()));
     Some(crate::StatusAdvice {
         id: ADVICE_ID,
-        severity: crate::StatusAdviceSeverity::Warning,
-        reason: "the primary checkout trails its remote default branch, so anything reading it sees stale code",
+        severity: if stuck.is_some() {
+            crate::StatusAdviceSeverity::Blocked
+        } else {
+            crate::StatusAdviceSeverity::Warning
+        },
+        reason: if stuck.is_some() {
+            "the primary checkout is held and trails its remote default branch past the stuck threshold; it will not move until its hold is resolved"
+        } else {
+            "the primary checkout trails its remote default branch, so anything reading it sees stale code"
+        },
         summary,
         session_id: None,
         queue_entry_id: None,
         evidence,
         commands,
     })
+}
+
+/// What the agent hook tells an agent when the primary checkout is stuck
+/// (advice `main-checkout.behind` at severity `blocked`): the hold reason and
+/// where the recovery commands are. Stable text, so it is delivered once and
+/// again only when the reason changes.
+pub(crate) fn stuck_notice(
+    store: &crate::BrokerStore,
+    main_root: &Path,
+    now_ms: i64,
+) -> Option<serde_json::Value> {
+    let state = load_current_state(store, main_root, now_ms)?;
+    let (config, _) = load_config(main_root);
+    stuck_verdict(&state, &config, now_ms)?;
+    Some(serde_json::json!({
+        "advice": ADVICE_ID,
+        "reason": state.reason.map_or("held", SyncReason::as_str),
+    }))
 }
 
 /// The one line `broker start` prints when the primary checkout is behind by
@@ -2534,7 +2778,7 @@ pub(crate) fn start_reminder(
     let mut probe = state.clone();
     probe.behind = Some(behind);
     probe.fetch_failures = 0;
-    behind_verdict(&probe, config, now_ms)?;
+    behind_verdict(&probe, &config, now_ms)?;
     Some(format!(
         "note: the main checkout {} is {behind} commit(s) behind {upstream}{}; read code in your session worktree, not the main checkout (details: aethyme broker status --full --json)",
         main_root.display(),
@@ -2744,6 +2988,8 @@ fn judge_maintenance_hold(
     }
     Ok(files)
 }
+
+pub(crate) mod rescue;
 
 #[cfg(test)]
 mod tests;

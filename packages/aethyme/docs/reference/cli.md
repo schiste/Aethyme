@@ -1047,10 +1047,31 @@ a reason.
 - `aethyme broker advanced queue [--json]` (compatibility full-inventory view)
 - `aethyme broker advanced exposures plan [--json]`
 - `aethyme broker advanced exposures apply --session <id> --confirm <sha256> [--json]`
+- `aethyme broker advanced main-checkout rescue [--apply [--fetch]] [--json]`
 - `aethyme broker advanced note send --session <sender> --to-session <recipient> --message <text> [--json]`
 - `aethyme broker advanced note send --from automation:<name> --to-session <recipient> --message <text> [--fingerprint <key>] [--json]`
 - `aethyme broker advanced note list --session <recipient> [--json]`
 - `aethyme broker advanced note ack --session <recipient> (--id <note-id> | --automation-id <note-id>) [--json]`
+
+`main-checkout rescue` unsticks a repository's primary checkout that the
+background sync keeps holding (local commits, or local changes in the update's
+way) without losing anything. It is a plan unless `--apply` is given: the plan
+prints the local commits, staged, unstaged and untracked files it would save
+(counts, and up to 20 paths each), how far behind and ahead the checkout is, and
+the rescue branch name, and changes nothing. `--apply` takes the sync's move
+marker, snapshots HEAD, the staged state and every unstaged and untracked
+non-ignored file into one commit on `rescue/main-checkout-<UTC date>-<head7>`
+using private index files, verifies that the snapshot tree equals the working
+tree, writes and verifies `.git/aethyme-rescue/<name>.bundle`, resets the
+checkout to the already-fetched upstream default branch (`--fetch` fetches it
+first), removes only untracked files whose exact path and content the snapshot
+holds, and records the outcome in the main-checkout sync state. It refuses (exit
+3, reason in the report) when the checkout is not on the default branch, an
+adopted session is in use on it, a merge, rebase, cherry-pick, revert or bisect
+is in progress, a move marker is unresolved, or the snapshot cannot be
+verified. It never pushes (the push command is printed), never deletes ignored
+files, and never saves or removes untracked files under `.aethyme/`. `--json`
+prints the report documented in `docs/architecture/cross-process-consumers.md`.
 
 Repository-owned dependency preparation is optional and declarative. When
 `.aethyme/prepare.toml` exists, `start` and `adopt` return a structured
@@ -3643,6 +3664,15 @@ Direct root-policy edits remain protected by the repository upgrade planner.
 Content that differs from the recorded generated receipt is classified as
 customized and requires an explicit preserve, merge, or replace resolution;
 neither deploy nor upgrade silently treats it as a known generated version.
+
+`upgrade plan` classifies by content only; it records no managed-state digest.
+A generated document whose body still matches its own `policy-sha256` receipt
+is a known generated version even when it predates the current template or
+overrides, and a `.aethyme/gates.toml` already at the current schema is left
+unchanged by the migration, so neither needs a resolution. A hand-edited
+policy file blocks only when a migration is pending. On a current schema
+`upgrade apply` rewrites nothing, so the same file is reported as a warning
+and there is no blocker to clear; no resolution file is needed.
 
 `repo deploy-skills` is now a compatibility path that deploys only the static
 runtime navigation skill. For real repositories, prefer

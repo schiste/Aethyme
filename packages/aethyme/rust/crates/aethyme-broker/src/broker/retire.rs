@@ -162,6 +162,30 @@ const RETIRE_IDLE_STRIP_MIN_SHARE: std::time::Duration = std::time::Duration::fr
 /// examining a handful per run (it still yields the disk to foreground work).
 const RETIRE_IDLE_STRIP_BACKLOG_MIN_SHARE: std::time::Duration = std::time::Duration::from_secs(45);
 const RETIRE_IDLE_STRIP_BACKLOG_AT: usize = 40;
+/// Whether the run leaves work for a soon rerun. Laps the live lane process
+/// owns are not this run's work: it never judged them, so their
+/// incompleteness says nothing about whether another worker run is due. The
+/// lane process advances them, and a closed session or trash entry still
+/// requests a run at once.
+fn retirement_run_busy(report: &CheckoutRetirementReport) -> bool {
+    let laps_pending = report.closed_stop != "not_reached_lane_process"
+        && (!report.lap_complete || !report.cleaned_lap_complete);
+    laps_pending || retirement_run_has_other_work(report)
+}
+
+/// [`retirement_run_busy`] as it was before lane ownership was excluded.
+fn retirement_run_busy_ignoring_lane_ownership(report: &CheckoutRetirementReport) -> bool {
+    !report.lap_complete || !report.cleaned_lap_complete || retirement_run_has_other_work(report)
+}
+
+fn retirement_run_has_other_work(report: &CheckoutRetirementReport) -> bool {
+    report.trash.entries_pending > 0
+        || report.strip.more_remaining
+        || report.idle_strip.strip.more_remaining
+        || report.park.more_remaining
+        || report.scratch.more_remaining
+}
+
 /// Next run when nothing is left to do.
 const RETIRE_IDLE_RECHECK_MS: i64 = 10 * 60 * 1_000;
 /// Next run while a lap or the trash is unfinished.
@@ -228,6 +252,19 @@ const DELETER_LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(
 pub(crate) const TRASH_CATCHUP_SLICE: std::time::Duration = std::time::Duration::from_secs(30);
 /// The gap between catch-up slices.
 const TRASH_CATCHUP_GAP: std::time::Duration = std::time::Duration::from_secs(1);
+/// The longest wait between slice attempts while another deleter keeps the
+/// host deleter lock.
+const TRASH_CATCHUP_BUSY_GAP_MAX: std::time::Duration = std::time::Duration::from_secs(16);
+
+/// The wait after the `streak`-th consecutive slice attempt that found the
+/// deleter lock held: 1, 2, 4, 8, then 16 seconds. On Mockup the flat one
+/// second made 20,435 attempts in a week, each re-reading the trash rows and
+/// the backlog, while the holder deleted for tens of minutes.
+fn trash_catchup_busy_gap(streak: u32) -> std::time::Duration {
+    let doublings = streak.saturating_sub(1).min(5);
+    (TRASH_CATCHUP_GAP * 2u32.pow(doublings)).min(TRASH_CATCHUP_BUSY_GAP_MAX)
+}
+
 /// The gap between catch-up slices while foreground work (a dependency
 /// install, a gate) writes to a volume the trash is on: the lane keeps
 /// reclaiming, but leaves the disk to the work an agent waits on.
@@ -4045,13 +4082,15 @@ impl Broker {
                 &serde_json::to_string(&progress).unwrap_or_default(),
             ),
         );
-        let busy = !report.lap_complete
-            || !report.cleaned_lap_complete
-            || report.trash.entries_pending > 0
-            || report.strip.more_remaining
-            || report.idle_strip.strip.more_remaining
-            || report.park.more_remaining
-            || report.scratch.more_remaining;
+        let busy = retirement_run_busy(&report);
+        if !busy && retirement_run_busy_ignoring_lane_ownership(&report) {
+            // The run would have been rescheduled in a minute only because
+            // the live lane process owns the laps.
+            crate::phase_telemetry::add(
+                "checkout_retirement_next_run_lane_owned",
+                std::time::Duration::ZERO,
+            );
+        }
         let next = crate::clock::epoch_ms().saturating_add(if busy {
             RETIRE_BUSY_RECHECK_MS
         } else {
@@ -4559,6 +4598,7 @@ impl Broker {
         self.clear_own_catchup_lane_waiter(dir);
         let deleter_lock = dir.join(crate::checkout_trash::DELETER_LOCK_FILE);
         let mut busy_since: Option<Instant> = None;
+        let mut busy_streak = 0u32;
         // Foreground-first I/O: the disk policy this process had when the
         // lap began, and whether it has dropped to the throttle for
         // foreground work on a trash volume.
@@ -4613,12 +4653,19 @@ impl Broker {
                 if since.elapsed() >= TRASH_CATCHUP_BUSY_MAX {
                     break TrashCatchupEnd::DeleterBusy;
                 }
+                busy_streak = busy_streak.saturating_add(1);
+                crate::phase_telemetry::add(
+                    "checkout_trash_catchup_busy_backoff",
+                    std::time::Duration::ZERO,
+                );
                 std::thread::sleep(
-                    TRASH_CATCHUP_GAP.min(end_at.saturating_duration_since(Instant::now())),
+                    trash_catchup_busy_gap(busy_streak)
+                        .min(end_at.saturating_duration_since(Instant::now())),
                 );
                 continue;
             }
             busy_since = None;
+            busy_streak = 0;
             report.slices = report.slices.saturating_add(1);
             report.drain_time += slice_started.elapsed();
             report.entries_removed = report
@@ -9062,6 +9109,93 @@ mod tests {
         );
         assert_eq!(report.examined, 0, "{report:#?}");
         assert!(worktree.exists());
+    }
+
+    /// A held deleter lock lengthens the wait between slice attempts, to a
+    /// ceiling, and a 120 s busy episode costs a handful of attempts.
+    #[test]
+    fn the_catchup_lane_backs_off_while_the_deleter_lock_is_held() {
+        let secs = |streak| super::trash_catchup_busy_gap(streak).as_secs();
+        assert_eq!(
+            [
+                secs(1),
+                secs(2),
+                secs(3),
+                secs(4),
+                secs(5),
+                secs(6),
+                secs(60)
+            ],
+            [1, 2, 4, 8, 16, 16, 16]
+        );
+        let (mut waited, mut attempts) = (0u64, 0u32);
+        while waited < TRASH_CATCHUP_BUSY_MAX.as_secs() {
+            attempts += 1;
+            waited += secs(attempts);
+        }
+        assert!(
+            attempts <= 12,
+            "{attempts} attempts in a busy episode, was 120"
+        );
+    }
+
+    /// Laps left to the live lane process do not keep the worker's
+    /// retirement timer at its one-minute busy recheck: on Mockup that rerun
+    /// cost 1,026 worker passes in a week, none of which judged a checkout.
+    #[test]
+    fn laps_left_to_the_lane_process_do_not_make_the_run_busy() {
+        let mut report = CheckoutRetirementReport::default();
+        // A default report has unfinished laps: an ordinary run is busy.
+        assert!(super::retirement_run_busy(&report));
+        report.closed_stop = "not_reached_lane_process";
+        assert!(!super::retirement_run_busy(&report), "{report:#?}");
+        assert!(super::retirement_run_busy_ignoring_lane_ownership(&report));
+        // Other unfinished work still reschedules soon.
+        report.trash.entries_pending = 1;
+        assert!(super::retirement_run_busy(&report), "{report:#?}");
+        report.trash.entries_pending = 0;
+        report.strip.more_remaining = true;
+        assert!(super::retirement_run_busy(&report), "{report:#?}");
+    }
+
+    /// The run's next due time follows: ten minutes while the lane process
+    /// owns the laps and nothing else remains, not one.
+    #[test]
+    fn a_run_that_left_its_laps_to_the_lane_process_is_next_due_in_ten_minutes() {
+        let (_owner, _storage, mut broker) = fixture();
+        let (_session, _worktree) = closed(&mut broker, "lane owns laps timer", |_| {});
+        let Some((host_dir, _)) = crate::host_state::resolve_host_state_dir() else {
+            return;
+        };
+        let _lane = crate::checkout_trash::try_catchup_lane_lock(
+            &broker.checkout_retirement_lane_lock_path(&host_dir),
+            broker.main_root(),
+        )
+        .unwrap()
+        .expect("lock free");
+
+        let before = crate::clock::epoch_ms();
+        let report = run(&mut broker);
+        assert_eq!(
+            report.closed_stop, "not_reached_lane_process",
+            "{report:#?}"
+        );
+        assert!(
+            !super::retirement_run_has_other_work(&report),
+            "the fixture run must have no other work: {report:#?}"
+        );
+        let due: i64 = broker
+            .store_ref()
+            .meta_get(CHECKOUT_RETIREMENT_DUE_KEY)
+            .unwrap()
+            .expect("the run schedules the next one")
+            .parse()
+            .unwrap();
+        assert!(
+            due - before >= RETIRE_IDLE_RECHECK_MS,
+            "next run due in {} ms",
+            due - before
+        );
     }
 
     /// A waiter's note names it while fresh, and only then.

@@ -265,7 +265,11 @@ pub(super) fn run_status(parsed: Parsed) -> Result<(), UsageError> {
         // is what `status --json` shows from a checkout with a session,
         // including a session adopted on the primary checkout itself.
         let main_checkout_span = crate::phase_telemetry::span("status_main_checkout");
-        let main_checkout = crate::main_checkout_sync::load_state(broker.store_ref());
+        let main_checkout = crate::main_checkout_sync::load_current_state(
+            broker.store_ref(),
+            broker.main_root(),
+            now_ms(),
+        );
         let main_checkout_advice = crate::main_checkout_sync::status_advice(
             broker.store_ref(),
             broker.main_root(),

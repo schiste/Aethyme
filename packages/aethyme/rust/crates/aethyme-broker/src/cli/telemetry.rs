@@ -186,6 +186,24 @@ thread_local! {
     static METRIC_REPOSITORY: RefCell<Option<std::path::PathBuf>> = const { RefCell::new(None) };
     static METRIC_SESSION_ID: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
     static WRAPPED_COMMAND_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static OUTCOME_REASON: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Record the stable reason code of this command's refusal or failure. The
+/// first reason set wins: the typed error that stopped the command, not a
+/// later wrapper of it.
+pub(super) fn set_outcome_reason(reason: impl Into<String>) {
+    OUTCOME_REASON.with(|slot| {
+        slot.borrow_mut().get_or_insert_with(|| reason.into());
+    });
+}
+
+pub(super) fn clear_outcome_reason() {
+    OUTCOME_REASON.with(|slot| *slot.borrow_mut() = None);
+}
+
+fn take_outcome_reason() -> Option<String> {
+    OUTCOME_REASON.with(|slot| slot.borrow_mut().take())
 }
 
 /// Mark the current invocation's failure as the wrapped command's own exit,
@@ -375,6 +393,7 @@ pub(super) fn record_command_metric(
     let repository = METRIC_REPOSITORY.with(|path| path.take());
     let duration_ms = (ended - started).as_millis() as i64;
     let details = take_command_metric_details();
+    let outcome_reason = take_outcome_reason();
     // Inspection commands are contractually side-effect free: the CLI documents
     // "never writes broker state or command telemetry" and `external_events_cli`
     // asserts the metrics file is byte-identical across them. That invariant
@@ -391,6 +410,9 @@ pub(super) fn record_command_metric(
     // Spans never decide whether a line is written: a read-only command stays
     // telemetry-free however much of its work was timed.
     let mut details = with_spans(details.unwrap_or_default(), spans);
+    if let Some(reason) = outcome_reason {
+        details.entry("outcome_reason").or_insert(reason.into());
+    }
     if let Some(cpu) = process_cpu_ms() {
         details.entry("cpu_ms").or_insert(cpu);
     }
@@ -487,6 +509,14 @@ pub(super) fn command_metric_line(
         }
     };
     details.insert("outcome".into(), serde_json::json!(outcome));
+    // Every refused, failed, environment_failure and outcome_unknown row says
+    // why, by a code derived from a typed error or, failing that, the exit
+    // class. An interrupted row carries its `interrupted` object instead.
+    if !matches!(outcome, "succeeded" | "interrupted") {
+        details
+            .entry("outcome_reason")
+            .or_insert(crate::exit_status::fallback_reason_for_exit(exit).into());
+    }
     compact_row_fields(&mut details);
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -702,6 +732,8 @@ pub(super) fn command_records_metric(args: &[String]) -> bool {
         ) => false,
         Some("advisories") => matches!(args.get(1).map(String::as_str), Some("ack" | "suppress")),
         Some("exposures") => args.get(1).map(String::as_str) == Some("apply"),
+        // A plan stays telemetry-free like every other read view.
+        Some("main-checkout") => args.iter().any(|arg| arg == "--apply"),
         Some("report") => args.get(1).map(String::as_str) == Some("file"),
         Some("quality-report") => args.get(1).map(String::as_str) != Some("plan"),
         Some("issues" | "outcomes") => true,

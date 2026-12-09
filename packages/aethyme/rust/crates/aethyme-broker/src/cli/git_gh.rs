@@ -501,6 +501,15 @@ enum ExecOutcome {
     CommandAndOwnershipFailed,
 }
 
+/// The process exit code for a wrapped command that failed on its own: its own
+/// code when it is a valid non-zero `u8`, otherwise a plain failure.
+fn wrapped_command_exit_code(exit_code: Option<i32>) -> u8 {
+    exit_code
+        .and_then(|code| u8::try_from(code).ok())
+        .filter(|code| *code != 0)
+        .unwrap_or(crate::exit_status::FAILED)
+}
+
 fn exec_outcome(report: &crate::GuardedExecReport) -> ExecOutcome {
     if report.command_timed_out {
         return if report.ownership_ok {
@@ -700,7 +709,18 @@ pub(super) fn run_exec(parsed: Parsed) -> Result<(), UsageError> {
         // simply exited non-zero for its own reasons.
         let guard_refused = !report.ownership_ok;
         if !report.command_timed_out && !report.command_success && !guard_refused {
+            // The command ran, the guard found nothing wrong, and the command
+            // exited non-zero on its own: that is the command's result, not
+            // an Aethyme error. Say so in one neutral line and exit with the
+            // command's own code (1 when a signal ended it).
             super::telemetry::mark_wrapped_command_failure();
+            match report.exit_code {
+                Some(code) => eprintln!("exec: command exited {code}"),
+                None => eprintln!("exec: command ended by a signal"),
+            }
+            return Err(UsageError::SilentExit(wrapped_command_exit_code(
+                report.exit_code,
+            )));
         }
         return Err(UsageError::Message(if report.command_timed_out {
             "guarded exec: the command timed out after verified process-group cleanup; \
@@ -713,14 +733,7 @@ pub(super) fn run_exec(parsed: Parsed) -> Result<(), UsageError> {
                           and its changes remain; follow the next actions above"
                         .to_string()
                 }
-                (false, false) => format!(
-                    "guarded exec: the command ran and exited {} — the guard found no ownership \
-                 violation, so this is the command's own failure",
-                    report
-                        .exit_code
-                        .map(|code| code.to_string())
-                        .unwrap_or_else(|| "by signal".into())
-                ),
+                (false, false) => unreachable!("a command's own failure returns above"),
                 (false, true) => format!(
                     "guarded exec: the command ran and exited {}, and it left changed paths outside \
                  this session's ownership (listed above)",

@@ -227,6 +227,7 @@ mod pr_watch_service;
 #[cfg(any(target_os = "macos", all(test, unix)))]
 mod pr_watch_service_install;
 mod preparation;
+mod primary_checkout;
 mod quality_report;
 mod quick_test;
 mod readiness;

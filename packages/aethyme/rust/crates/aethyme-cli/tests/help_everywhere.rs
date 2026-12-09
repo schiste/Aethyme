@@ -215,6 +215,7 @@ const BROKER_ADVANCED: &[&str] = &[
     "console",
     "advisories",
     "exposures",
+    "main-checkout",
     "note",
     "watch",
     "deliveries",

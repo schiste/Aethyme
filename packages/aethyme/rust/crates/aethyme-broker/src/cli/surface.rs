@@ -172,6 +172,10 @@ pub const ADVANCED_VERBS: &[(&str, &str)] = &[
         "exposures",
         "reconcile exposures against the remote default branch",
     ),
+    (
+        "main-checkout",
+        "rescue a stuck primary checkout: save all local work, then move it",
+    ),
     ("note", "send and acknowledge notes between live sessions"),
     ("watch", "metadata-only pull request watches"),
     (
