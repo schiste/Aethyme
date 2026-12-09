@@ -52,11 +52,27 @@ pub(super) fn queue_status_is_current(status: crate::MergeStatus) -> bool {
 /// agent its work was verified. ENVIRONMENT already means "free the resource
 /// and retry without changing code".
 fn submission_exit_code(outcome: &crate::SubmitOutcome) -> u8 {
-    if outcome.gate_verification.status == crate::SubmissionGateVerificationStatus::Deferred {
-        crate::exit_status::ENVIRONMENT
+    let (code, reason) = if outcome.gate_verification.status
+        == crate::SubmissionGateVerificationStatus::Deferred
+    {
+        (
+            crate::exit_status::ENVIRONMENT,
+            "gate_verification_deferred",
+        )
     } else {
-        crate::exit_status::for_submission(outcome.entry.status, &outcome.gate_outcomes)
+        let code = crate::exit_status::for_submission(outcome.entry.status, &outcome.gate_outcomes);
+        let reason = match code {
+            crate::exit_status::REFUSED => "submission_conflict",
+            crate::exit_status::ENVIRONMENT => "gate_environment_failure",
+            crate::exit_status::VERIFICATION_FAILED => "gate_failed",
+            _ => "",
+        };
+        (code, reason)
+    };
+    if code != crate::exit_status::SUCCESS {
+        super::telemetry::set_outcome_reason(reason);
     }
+    code
 }
 
 pub(super) fn render_queue_history(page: &crate::MergeQueueHistoryPage) {
@@ -1233,6 +1249,9 @@ pub(super) fn run_push(parsed: Parsed) -> Result<(), UsageError> {
                             "freshened": freshened,
                             "error": error.to_string(),
                         }))?
+                    );
+                    super::telemetry::set_outcome_reason(
+                        crate::exit_status::reason_for_broker_error(&error),
                     );
                     return Err(UsageError::SilentExit(
                         crate::exit_status::for_broker_error(&error),

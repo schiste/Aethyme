@@ -143,6 +143,8 @@ mod merge_chain_cli;
 mod merge_e2e;
 #[path = "notes_cli.rs"]
 mod notes_cli;
+#[path = "outcome_reason_cli.rs"]
+mod outcome_reason_cli;
 #[path = "outcomes_cli.rs"]
 mod outcomes_cli;
 #[path = "output_measurement_cli.rs"]

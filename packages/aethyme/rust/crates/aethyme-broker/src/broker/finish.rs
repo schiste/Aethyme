@@ -6,6 +6,10 @@ const FINISH_REPROOF_BUDGET: std::time::Duration = std::time::Duration::from_sec
 /// The longest `finish` walks a checkout to report the bytes its removal
 /// reclaims.
 const FINISH_SIZE_WALK_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+/// The most commits the submission plan may walk, in either direction
+/// between the integration branch and a session HEAD, when `finish` only
+/// wants a count of unsubmitted commits.
+pub(super) const HEAD_DELIVERY_PLAN_WALK_BOUND: u64 = 1_024;
 
 impl Broker {
     /// Retrieve the latest durable finish handoff for one session.
@@ -1419,7 +1423,22 @@ impl Broker {
             0
         } else {
             let _span = crate::phase_telemetry::span("head_delivery_unsubmitted_count");
-            let integration_head = self.integration_tip();
+            // Local promotion is retired, so the integration branch is a
+            // frozen ref that falls further behind the default branch every
+            // day (29,377 commits on Mockup). The plan walks and patch-hashes
+            // every commit between it and HEAD, which ran ten minutes and hit
+            // its deadline there; past the bound the plain count below is the
+            // answer the plan would only have refined.
+            let integration_head = self.integration_tip().filter(|integration_head| {
+                let bounded = self.plan_walk_is_bounded(integration_head, head);
+                if !bounded {
+                    crate::phase_telemetry::add(
+                        "head_delivery_plan_skipped_unbounded",
+                        std::time::Duration::ZERO,
+                    );
+                }
+                bounded
+            });
             let pending_from_plan = integration_head.as_deref().and_then(|integration_head| {
                 self.build_submission_plan(session, head, integration_head)
                     .ok()
@@ -1455,6 +1474,19 @@ impl Broker {
             default_landing,
             unsubmitted_commits,
         })
+    }
+
+    /// Whether the submission plan's commit walks between `integration_head`
+    /// and `head` stay within [`HEAD_DELIVERY_PLAN_WALK_BOUND`] in both
+    /// directions. A walk that cannot be counted is not bounded.
+    fn plan_walk_is_bounded(&self, integration_head: &str, head: &str) -> bool {
+        [(integration_head, head), (head, integration_head)]
+            .into_iter()
+            .all(|(from, to)| {
+                self.repo
+                    .commit_count_between(from, to)
+                    .is_ok_and(|count| count <= HEAD_DELIVERY_PLAN_WALK_BOUND)
+            })
     }
 
     /// Where `head`'s work landed on the fetched default branch, in a

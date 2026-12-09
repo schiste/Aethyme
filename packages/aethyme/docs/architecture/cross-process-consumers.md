@@ -7236,3 +7236,52 @@ Measured on Mockup, 2026-12-02 to 12-08 (`.aethyme/logs/command-metrics.jsonl`):
 - **New spans** (names carry no paths or ids), inside `status` without `--session`: `status_gone_lease_holders`, `status_stale_lease_requests`, `status_stale_session_advice`, `status_checkout_capacity_advice`, `status_shared_cache_advice`, `status_package_store_advice`, `status_runtime_probe_advice`, `status_gc_service_advice`, `status_environment_advice`, `status_record_advisories`, `status_advisory_summary`. They cover the untimed gap between `total` and `build_total` in the full form. Inside `build_status`: `status_recorded_pr_overlap`, `status_duplicate_work`, `status_inactive_pr_owner`, `status_ownership_claims`, `status_lease_release_requests` (the full-history `lease.released` scan; on Mockup it is the largest remaining untimed cost, 6-11 s in a debug build, and is the next candidate).
 - **Stale-request grant reads pending requests only.** `grant_stale_lease_requests` (inside `status_stale_lease_requests`) used the full-history `lease_release_requests()` and now uses the pending-only read. It measured 7.5 s in one full run on Mockup and about 0.4 s after the change.
 - **Resource-lease blockers.** `blockers_resource_lease_owners` now maps leases to sessions by the recorded worktree path digest first and adds the canonical-path digest (one `stat` chain per live checkout, counter `blockers_resource_lease_owner_canonicalized`) only when a lease of this repository names no recorded path.
+
+## Countable failure reasons in command metrics (2026-12-08)
+
+Contract decision: `introduce`. `.aethyme/logs/command-metrics.jsonl` rows for a
+command that ended `refused`, `failed`, `environment_failure` or
+`outcome_unknown` carry a new additive string field, `outcome_reason`. A
+`succeeded` or `interrupted` row never has it (an interrupted row keeps its
+`interrupted` object). Readers that do not know the field ignore it.
+
+- **Derivation.** Never from message text, paths, ids or task text. A typed
+  `BrokerOpError` that reaches the CLI through `?` (one conversion point in
+  `UsageError::from`) records the snake-case name of its variant, one wrapped
+  enum level deep: `AdoptMainCheckoutRefused` is `adopt_main_checkout_refused`,
+  `Git(TimedOut {..})` is `git_timed_out`, `Preparation(HostResource(..))` is
+  `preparation_host_resource`. Only type identifiers are read, so the set is
+  bounded by the error enums and no field value can reach a row. The first
+  reason set during a command wins. This covers every command that fails with
+  a typed error: `start`, `push`, `submit`, `finish`, `sync`, `commit`,
+  `prepare`, `gh`, `git` and `exec`.
+- **Submission results** that are not errors set a fixed code:
+  `submission_conflict`, `gate_failed`, `gate_environment_failure`,
+  `gate_verification_deferred`.
+- **Fallback** when no typed error classified the exit (an untyped message, a
+  `SilentExit`): the exit class, `usage` (2), `refused_unclassified` (3),
+  `verification_failed` (4), `outcome_unknown_unclassified` (5),
+  `environment_unclassified` (6), `failed_unclassified` (anything else). A
+  rising `*_unclassified` count names the next error to type.
+- **Counting.** `jq -r 'select(.outcome!="succeeded") | [.command,.outcome,.outcome_reason]|@tsv'`
+  then `sort | uniq -c`.
+- Code: `exit_status::reason_for_broker_error`,
+  `exit_status::fallback_reason_for_exit`, `cli::telemetry::set_outcome_reason`.
+  Tests: `exit_status::tests::reasons_come_from_variant_names_never_field_values`
+  and `outcome_reason_cli::a_refusal_records_its_typed_reason_and_a_success_records_none`.
+
+## Finish: bounded submission plan for the unsubmitted-commit count (2026-12-08)
+
+`finish` counted unsubmitted commits by building a submission plan against the
+integration branch. Local promotion is retired, so that branch is a frozen ref:
+on Mockup it was 29,377 commits behind the default branch, the plan walked and
+patch-hashed all of them (`git log -p --no-walk --stdin`), and the span
+`head_delivery_unsubmitted_count` totalled 20,000 s over 1,060 finishes (median
+71 s, 4 runs of 600 s that hit the git deadline). The plan is now built only
+when both directions between integration and HEAD are at most
+`HEAD_DELIVERY_PLAN_WALK_BOUND` (1,024) commits; otherwise the plain
+`diff_base..HEAD` count answers.
+
+- Counter `head_delivery_plan_skipped_unbounded`: one per finish that skipped
+  the plan for being over the bound. Span `head_delivery_unsubmitted_count`
+  is unchanged and now shows the remaining cost.
