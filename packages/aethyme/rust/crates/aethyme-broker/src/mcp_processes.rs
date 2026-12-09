@@ -320,7 +320,10 @@ pub(crate) fn build(rows: &[ProcRow]) -> McpReport {
             continue;
         };
         // Only the topmost classified process of a chain is a tree root.
-        if chain.iter().any(|ancestor| classified.contains_key(ancestor)) {
+        if chain
+            .iter()
+            .any(|ancestor| classified.contains_key(ancestor))
+        {
             continue;
         }
         let row = table.rows[&pid];
@@ -351,16 +354,20 @@ pub(crate) fn build(rows: &[ProcRow]) -> McpReport {
             }
             None => {
                 unattributed.mcp_servers += 1;
-                unattributed.by_kind.entry(kind.as_str()).or_default().add_tree(&tree);
+                unattributed
+                    .by_kind
+                    .entry(kind.as_str())
+                    .or_default()
+                    .add_tree(&tree);
             }
         }
     }
     for row in rows {
         if !in_a_tree.contains(&row.pid)
             && is_tool_browser_orphan(&row.command)
-            && table.ancestors(row.pid).is_some_and(|chain| {
-                !chain.iter().any(|ancestor| agents.contains_key(ancestor))
-            })
+            && table
+                .ancestors(row.pid)
+                .is_some_and(|chain| !chain.iter().any(|ancestor| agents.contains_key(ancestor)))
         {
             unattributed.orphan_browser_processes += 1;
             unattributed.orphan_browser_rss_bytes += row.rss_bytes;
@@ -385,8 +392,15 @@ pub(crate) fn build(rows: &[ProcRow]) -> McpReport {
             entry.rss_bytes += tree.rss_bytes;
             entry.browser_process_count += tree.browser_processes;
             entry.browser_rss_bytes += tree.browser_rss_bytes;
-            entry.by_kind.entry(tree.kind.as_str()).or_default().add_tree(tree);
-            by_kind.entry(tree.kind.as_str()).or_default().add_tree(tree);
+            entry
+                .by_kind
+                .entry(tree.kind.as_str())
+                .or_default()
+                .add_tree(tree);
+            by_kind
+                .entry(tree.kind.as_str())
+                .or_default()
+                .add_tree(tree);
         }
         listed.push(entry);
     }
@@ -642,7 +656,8 @@ fn apply(
             totals.skipped_or_failed += plan.units.iter().map(|u| u.process_count).sum::<usize>();
         }
         for plan in plans.iter_mut().filter(|plan| plan.eligible) {
-            plan.reasons.push("process_table_unavailable_nothing_signalled");
+            plan.reasons
+                .push("process_table_unavailable_nothing_signalled");
             plan.eligible = false;
         }
         return;
@@ -660,11 +675,10 @@ fn apply(
                 continue;
             };
             // The unit is still the same server, still owned by the agent.
-            let root_ok = table
-                .rows
-                .get(&tree.root.pid)
-                .is_some_and(|row| identity_matches(row, &tree.root) && row.ppid == plan.agent_pid)
-                && agent_row.is_some();
+            let root_ok =
+                table.rows.get(&tree.root.pid).is_some_and(|row| {
+                    identity_matches(row, &tree.root) && row.ppid == plan.agent_pid
+                }) && agent_row.is_some();
             // Children first, root last.
             let mut members = if root_ok {
                 table.subtree(tree.root.pid)
@@ -685,10 +699,8 @@ fn apply(
                 continue;
             }
             for pid in members {
-                let safe = pid > 1
-                    && pid != own
-                    && pid != plan.agent_pid
-                    && !agents_contains(&fresh, pid);
+                let safe =
+                    pid > 1 && pid != own && pid != plan.agent_pid && !agents_contains(&fresh, pid);
                 let outcome = if !safe {
                     Outcome::IdentityChanged
                 } else {
@@ -944,18 +956,41 @@ mod tests {
             // An MCP server and a browser nobody owns.
             row(30, 1, 8, "/x/bin/mcp-mordor --env prod"),
             row(31, 1, 70, "/p/ms-playwright/chromium-1/headless_shell --x"),
-            row(32, 1, 60, "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            row(
+                32,
+                1,
+                60,
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            ),
         ]
     }
 
     #[test]
     fn classifies_by_command_line() {
-        assert_eq!(classify_server("/x/bin/mcp-mordor --env prod"), Some(ServerKind::MordorMcp));
-        assert_eq!(classify_server("/x/google-mcp-server"), Some(ServerKind::GoogleMcpServer));
-        assert_eq!(classify_server("npm exec @playwright/mcp@latest"), Some(ServerKind::PlaywrightMcp));
-        assert_eq!(classify_server("node .bin/playwright-mcp"), Some(ServerKind::PlaywrightMcp));
-        assert_eq!(classify_server("node x/chrome-devtools-mcp/a.js"), Some(ServerKind::ChromeDevtoolsMcp));
-        assert_eq!(classify_server("/Applications/Chau7.app/chau7-mcp"), Some(ServerKind::Chau7));
+        assert_eq!(
+            classify_server("/x/bin/mcp-mordor --env prod"),
+            Some(ServerKind::MordorMcp)
+        );
+        assert_eq!(
+            classify_server("/x/google-mcp-server"),
+            Some(ServerKind::GoogleMcpServer)
+        );
+        assert_eq!(
+            classify_server("npm exec @playwright/mcp@latest"),
+            Some(ServerKind::PlaywrightMcp)
+        );
+        assert_eq!(
+            classify_server("node .bin/playwright-mcp"),
+            Some(ServerKind::PlaywrightMcp)
+        );
+        assert_eq!(
+            classify_server("node x/chrome-devtools-mcp/a.js"),
+            Some(ServerKind::ChromeDevtoolsMcp)
+        );
+        assert_eq!(
+            classify_server("/Applications/Chau7.app/chau7-mcp"),
+            Some(ServerKind::Chau7)
+        );
         assert_eq!(classify_server("uvx other-mcp"), Some(ServerKind::OtherMcp));
         for not_a_server in [
             CODEX,
@@ -971,7 +1006,10 @@ mod tests {
         assert_eq!(agent_kind(CODEX), Some("codex"));
         assert_eq!(agent_kind(CLAUDE), Some("claude"));
         assert_eq!(agent_kind("claude --chrome-native-host"), None);
-        assert_eq!(agent_kind("node /a/@anthropic-ai/claude-code/cli.js"), Some("claude"));
+        assert_eq!(
+            agent_kind("node /a/@anthropic-ai/claude-code/cli.js"),
+            Some("claude")
+        );
         assert_eq!(agent_kind("/v/bin/codex-code-mode-host"), None);
         assert!(is_browser("/c/Google Chrome for Testing --headless"));
         assert!(is_browser("/p/chromium-1/headless_shell"));
@@ -1002,7 +1040,10 @@ mod tests {
         // The shell and the cargo run are not servers.
         assert_eq!(claude.process_count, 5);
         assert_eq!(report.unattributed.mcp_servers, 1);
-        assert_eq!(report.unattributed.by_kind["mcp-mordor"].rss_bytes, 8 * 1024);
+        assert_eq!(
+            report.unattributed.by_kind["mcp-mordor"].rss_bytes,
+            8 * 1024
+        );
         // The user's own Chrome is not a tool browser; the headless one is.
         assert_eq!(report.unattributed.orphan_browser_processes, 1);
         assert_eq!(report.by_kind["mcp-mordor"].servers, 2);
@@ -1039,7 +1080,10 @@ mod tests {
             tty_idle_ms: Some(48 * 3_600_000),
         };
         let floor = 24 * 3_600_000;
-        assert_eq!(judge(&quiet, &quiet, None, floor), (Some(48 * 3_600_000), vec![]));
+        assert_eq!(
+            judge(&quiet, &quiet, None, floor),
+            (Some(48 * 3_600_000), vec![])
+        );
         let busy = Activity {
             cpu_seconds: Some(5.5),
             ..quiet.clone()
@@ -1061,14 +1105,23 @@ mod tests {
             active_owner: true,
             ..session
         };
-        assert_eq!(judge(&quiet, &quiet, Some(active), floor).1, ["active_broker_session"]);
+        assert_eq!(
+            judge(&quiet, &quiet, Some(active), floor).1,
+            ["active_broker_session"]
+        );
         let recent = BrokerEvidence {
             min_idle_ms: Some(1000),
             active_owner: false,
         };
-        assert_eq!(judge(&quiet, &quiet, Some(recent), floor).1, ["not_idle_long_enough"]);
+        assert_eq!(
+            judge(&quiet, &quiet, Some(recent), floor).1,
+            ["not_idle_long_enough"]
+        );
         let unreadable = Activity::default();
-        assert_eq!(judge(&unreadable, &unreadable, None, floor).1, ["no_idle_evidence", "cpu_unknown"]);
+        assert_eq!(
+            judge(&unreadable, &unreadable, None, floor).1,
+            ["no_idle_evidence", "cpu_unknown"]
+        );
     }
 
     struct Fake {
@@ -1132,7 +1185,10 @@ mod tests {
         let mut host = fake(idle_activity(&[(10, 30), (20, 1)]), &[]);
         reclaim(
             &mut report,
-            ReclaimOptions { idle_hours: 24, apply: false },
+            ReclaimOptions {
+                idle_hours: 24,
+                apply: false,
+            },
             &BTreeMap::new(),
             &mut host,
         );
@@ -1142,7 +1198,13 @@ mod tests {
         let codex = plan.agents.iter().find(|a| a.agent_pid == 10).unwrap();
         assert!(codex.eligible && codex.reasons.is_empty());
         assert_eq!(codex.units.len(), 3);
-        assert!(codex.units.iter().flat_map(|u| &u.processes).all(|p| p.outcome == Outcome::WouldTerminate));
+        assert!(
+            codex
+                .units
+                .iter()
+                .flat_map(|u| &u.processes)
+                .all(|p| p.outcome == Outcome::WouldTerminate)
+        );
         let claude = plan.agents.iter().find(|a| a.agent_pid == 20).unwrap();
         assert!(!claude.eligible);
         assert_eq!(claude.reasons, ["not_idle_long_enough"]);
@@ -1160,12 +1222,21 @@ mod tests {
             &[12, 14, 15, 16, 17, 21, 22, 23, 24],
         );
         let mut busy_claude = host.activity.clone();
-        busy_claude.insert(20, Activity { cpu_seconds: Some(1.0), tty_idle_ms: None });
+        busy_claude.insert(
+            20,
+            Activity {
+                cpu_seconds: Some(1.0),
+                tty_idle_ms: None,
+            },
+        );
         // Claude keeps no terminal evidence: kept. Codex is reclaimed.
         host.activity = busy_claude;
         reclaim(
             &mut report,
-            ReclaimOptions { idle_hours: 24, apply: true },
+            ReclaimOptions {
+                idle_hours: 24,
+                apply: true,
+            },
             &BTreeMap::new(),
             &mut host,
         );
@@ -1174,11 +1245,22 @@ mod tests {
         assert_eq!(signalled, BTreeSet::from([12, 13, 14, 15, 16, 17]));
         assert!(!signalled.contains(&10) && !signalled.contains(&11));
         // The deepest process of the playwright tree is signalled before its root.
-        let order: Vec<i64> = host.signals.iter().filter(|(_, kill)| !kill).map(|(p, _)| *p).collect();
+        let order: Vec<i64> = host
+            .signals
+            .iter()
+            .filter(|(_, kill)| !kill)
+            .map(|(p, _)| *p)
+            .collect();
         let at = |pid: i64| order.iter().position(|p| *p == pid).unwrap();
         assert!(at(15) < at(14) && at(14) < at(13) && at(13) < at(12));
         // 13 survived SIGTERM and was SIGKILLed after the grace period.
-        assert_eq!(host.signals.iter().filter(|(_, kill)| *kill).collect::<Vec<_>>(), [&(13, true)]);
+        assert_eq!(
+            host.signals
+                .iter()
+                .filter(|(_, kill)| *kill)
+                .collect::<Vec<_>>(),
+            [&(13, true)]
+        );
         assert_eq!(host.pauses, [SAMPLE_GAP, GRACE]);
         let plan = report.reclaim.as_ref().unwrap();
         assert_eq!(plan.totals.killed, 1);
@@ -1204,12 +1286,18 @@ mod tests {
         }
         reclaim(
             &mut report,
-            ReclaimOptions { idle_hours: 24, apply: true },
+            ReclaimOptions {
+                idle_hours: 24,
+                apply: true,
+            },
             &BTreeMap::new(),
             &mut host,
         );
         let signalled: BTreeSet<i64> = host.signals.iter().map(|(pid, _)| *pid).collect();
-        assert!(!signalled.contains(&16) && !signalled.contains(&17), "{signalled:?}");
+        assert!(
+            !signalled.contains(&16) && !signalled.contains(&17),
+            "{signalled:?}"
+        );
         assert!(signalled.contains(&12));
         let plan = report.reclaim.as_ref().unwrap();
         assert!(plan.totals.skipped_or_failed >= 2);
@@ -1221,7 +1309,10 @@ mod tests {
         let mut host = fake(idle_activity(&[(20, 30)]), &[]);
         reclaim(
             &mut report,
-            ReclaimOptions { idle_hours: 1, apply: true },
+            ReclaimOptions {
+                idle_hours: 1,
+                apply: true,
+            },
             &BTreeMap::new(),
             &mut host,
         );

@@ -365,7 +365,10 @@ pub(super) const FLAG_RULES: &[(&str, &[&str])] = &[
     ),
     ("resources plan", &["--wait", "--grant-out"]),
     ("resources explain", &["--wait", "--grant-out"]),
-    ("resources pressure", &["--reclaim-mcp", "--idle-hours", "--apply"]),
+    (
+        "resources pressure",
+        &["--reclaim-mcp", "--idle-hours", "--apply"],
+    ),
     ("resources acquire", &["--wait", "--grant-out"]),
     ("resources run", &["--wait", "--cleanup-command", "--"]),
     (

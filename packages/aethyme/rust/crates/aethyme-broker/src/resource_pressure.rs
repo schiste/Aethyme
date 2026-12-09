@@ -279,7 +279,12 @@ impl Report {
         if let Some(snapshot) = snapshot.as_ref() {
             let mut mcp = mcp_processes::build(&snapshot.proc_rows());
             if let Some(options) = reclaim {
-                mcp_processes::reclaim(&mut mcp, options, &evidence, &mut mcp_processes::SystemHost);
+                mcp_processes::reclaim(
+                    &mut mcp,
+                    options,
+                    &evidence,
+                    &mut mcp_processes::SystemHost,
+                );
             }
             report.mcp = Some(mcp);
         }

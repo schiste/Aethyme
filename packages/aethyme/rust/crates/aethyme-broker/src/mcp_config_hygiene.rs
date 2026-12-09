@@ -499,7 +499,9 @@ mod tests {
     #[test]
     fn removed_worktree_and_foreign_repository_worktree_are_still_recognised() {
         let fixture = fixture();
-        let gone = fixture.container.join("other-repo-key/removed-session/bin/run");
+        let gone = fixture
+            .container
+            .join("other-repo-key/removed-session/bin/run");
         std::fs::write(
             fixture.home.join(".claude.json"),
             serde_json::json!({
@@ -519,7 +521,10 @@ mod tests {
             alpha.owner.as_deref(),
             Some("session worktree of repository other-repo-key")
         );
-        assert_eq!(alpha.problem(), "inside a broker session worktree that no longer exists");
+        assert_eq!(
+            alpha.problem(),
+            "inside a broker session worktree that no longer exists"
+        );
         let beta = findings.iter().find(|f| f.server == "beta").unwrap();
         assert_eq!(beta.scope, "project:/work/p");
         assert_eq!(beta.field, "args[0]");
@@ -570,7 +575,10 @@ mod tests {
         std::fs::write(fixture.home.join(".codex/config.toml"), "= broken").unwrap();
         let before = std::fs::read(fixture.home.join(".claude.json")).unwrap();
         assert!(inspect(&inputs(&fixture, Vec::new())).is_empty());
-        assert_eq!(std::fs::read(fixture.home.join(".claude.json")).unwrap(), before);
+        assert_eq!(
+            std::fs::read(fixture.home.join(".claude.json")).unwrap(),
+            before
+        );
         // No HOME at all: only the repository file is consulted.
         let mut no_home = inputs(&fixture, Vec::new());
         no_home.home = None;

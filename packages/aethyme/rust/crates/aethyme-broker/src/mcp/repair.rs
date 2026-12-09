@@ -1004,7 +1004,11 @@ fn backup_label(target: &Target) -> String {
 }
 
 /// Write a 0600 backup and keep the newest [`KEEP_BACKUPS`] for this file.
-pub(super) fn write_backup(directory: &Path, target: &Target, bytes: &[u8]) -> std::io::Result<PathBuf> {
+pub(super) fn write_backup(
+    directory: &Path,
+    target: &Target,
+    bytes: &[u8],
+) -> std::io::Result<PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new()
         .recursive(true)
