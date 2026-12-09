@@ -1360,6 +1360,12 @@ fn handle_connection(hub: &Arc<Hub>, mut stream: UnixStream) {
     }
     match hello.get("op").and_then(Value::as_str) {
         Some("status") => {
+            // The counters name servers and refusals: only a peer that may
+            // attach may read them.
+            if let Err(reason) = peer {
+                hub.refuse_attach(&mut stream, "status", reason);
+                return;
+            }
             crate::warn_unrecorded(
                 "answer an MCP hub status request",
                 stream.write_all(&jsonrpc::encode(&status(hub))),

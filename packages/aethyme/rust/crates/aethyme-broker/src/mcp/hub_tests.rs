@@ -1618,6 +1618,27 @@ mod by_name {
         }
     }
 
+    /// A peer verdict a test can change while the hub runs, so the hub's
+    /// status (itself gated on the peer) can be read after a refusal.
+    #[derive(Debug, Clone)]
+    struct Switch(Arc<std::sync::Mutex<Result<(), &'static str>>>);
+
+    impl Switch {
+        fn new(verdict: Result<(), &'static str>) -> Self {
+            Self(Arc::new(std::sync::Mutex::new(verdict)))
+        }
+
+        fn set(&self, verdict: Result<(), &'static str>) {
+            *self.0.lock().unwrap() = verdict;
+        }
+    }
+
+    impl PeerInspector for Switch {
+        fn inspect(&self, _stream: &UnixStream, _hub_uid: u32) -> Result<(), &'static str> {
+            *self.0.lock().unwrap()
+        }
+    }
+
     /// The real resolver over a temporary host state directory, counting calls.
     #[derive(Debug)]
     struct Counting {
@@ -1640,6 +1661,7 @@ mod by_name {
         log: PathBuf,
         marker: PathBuf,
         resolver_calls: Arc<AtomicUsize>,
+        peer: Switch,
         hub: TestHub,
     }
 
@@ -1674,6 +1696,7 @@ mod by_name {
             let log = root.join("fake.log");
             let marker = root.join("evil-ran");
             let calls = Arc::new(AtomicUsize::new(0));
+            let peer = Switch::new(peer);
             let environment = vec![
                 ("PATH".into(), "/usr/bin:/bin".into()),
                 ("HOME".into(), root.clone().into_os_string()),
@@ -1689,7 +1712,7 @@ mod by_name {
             };
             let hub = TestHub::start(|config| {
                 config.accept_client_commands = false;
-                config.peers = Some(Arc::new(FixedPeer(peer)));
+                config.peers = Some(Arc::new(peer.clone()));
                 config.trusted = with_trust.then(|| TrustedAttach {
                     resolver: Arc::new(resolver),
                 });
@@ -1702,6 +1725,7 @@ mod by_name {
                 log,
                 marker,
                 resolver_calls: calls,
+                peer,
                 hub,
             }
         }
@@ -1820,6 +1844,8 @@ mod by_name {
                 "{code}: the configuration was read for a refused peer"
             );
             assert!(!fixture.log.exists(), "{code}");
+            // The status is refused to such a peer too: look as a good one.
+            fixture.peer.set(Ok(()));
             assert_eq!(fixture.hub.status()["refusals"][code], 1, "{code}");
         }
     }
@@ -2012,8 +2038,9 @@ mod by_name {
     fn a_hub_that_is_itself_unsandboxed_refuses_a_sandboxed_peers_argv_attach() {
         let log;
         {
+            let peer = Switch::new(Err("peer_sandboxed"));
             let hub = TestHub::start(|config| {
-                config.peers = Some(Arc::new(FixedPeer(Err("peer_sandboxed"))));
+                config.peers = Some(Arc::new(peer.clone()));
             });
             log = hub.log("sandboxed");
             let (_client, hello, initialized) =
@@ -2022,6 +2049,7 @@ mod by_name {
             assert_eq!(hello["reason"], "peer_sandboxed");
             assert!(initialized.is_none());
             assert!(!log.exists(), "the sandboxed peer's command ran");
+            peer.set(Ok(()));
             assert_eq!(hub.status()["refusals"]["peer_sandboxed"], 1);
         }
         // The same hub serves a peer that is not sandboxed as before.
@@ -2032,5 +2060,108 @@ mod by_name {
         let (_client, hello, initialized) = Client::attach(&hub, &key('t'), &log, &[], PROTOCOL);
         assert_eq!(hello["ok"], true, "{hello}");
         assert!(initialized.is_some());
+    }
+    #[test]
+    fn the_status_is_refused_to_a_peer_the_hub_would_not_serve() {
+        let fixture = Fixture::start(Err("peer_sandboxed"));
+        let mut client = Client::connect(&fixture.hub);
+        client.send(&json!({"hub": 1, "op": "status"}));
+        let reply = client.recv().unwrap();
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(reply["reason"], "peer_sandboxed");
+        assert!(
+            reply.get("upstreams").is_none(),
+            "no counters leaked: {reply}"
+        );
+        // A peer the hub serves reads it, and sees the refusal counted.
+        fixture.peer.set(Ok(()));
+        let status = fixture.hub.status();
+        assert!(status.get("upstreams").is_some(), "{status}");
+        assert_eq!(status["refusals"]["peer_sandboxed"], 1, "{status}");
+    }
+
+    #[test]
+    fn a_host_entry_in_a_session_writable_directory_is_refused_without_a_repository() {
+        let fixture = Fixture::start(Ok(()));
+        // `<host state>/worktrees` is where the broker puts session worktrees
+        // on this host: every path under it is writable by a session.
+        let session = fixture.root.join("state/worktrees/repo-1/session");
+        std::fs::create_dir_all(session.join("bin")).unwrap();
+        std::fs::write(session.join("bin/server.sh"), FAKE_SERVER).unwrap();
+        let listing = |cwd: &Path, argv: &Path, env_file: Option<&Path>| {
+            format!(
+                "schema = 1\n[[servers]]\nname = \"fake\"\nmode = \"shared\"\n\
+                 argv = [\"/bin/sh\", {argv:?}]\ncwd = {cwd:?}\nsource = {src:?}\n\
+                 env_allow = [\"FAKE_LOG\"]\n{env}",
+                argv = argv.display().to_string(),
+                cwd = cwd.display().to_string(),
+                src = fixture.project.display().to_string(),
+                env = env_file
+                    .map(|file| format!("env_file = {:?}\n", file.display().to_string()))
+                    .unwrap_or_default(),
+            )
+        };
+        let services = fixture.mcp.join("services.toml");
+        let script = fixture.project.join("server.sh");
+        let env_file = session.join("env");
+        std::fs::write(&env_file, "X=1\n").unwrap();
+        for (what, text) in [
+            ("cwd", listing(&session, &script, None)),
+            (
+                "argv",
+                listing(&fixture.project, &session.join("bin/server.sh"), None),
+            ),
+            (
+                "env_file",
+                listing(&fixture.project, &script, Some(&env_file)),
+            ),
+        ] {
+            std::fs::write(&services, text).unwrap();
+            // No repo_root in the hello: nothing names a repository.
+            let (_client, reply) = fixture.attach(json!({}));
+            assert_eq!(reply["ok"], false, "{what}: {reply}");
+            assert_eq!(
+                reply["reason"], "session_worktree_refused",
+                "{what}: {reply}"
+            );
+        }
+        assert!(!fixture.log.exists(), "a session-writable path was run");
+    }
+
+    #[test]
+    fn the_session_roots_of_a_trusted_repository_are_known_to_every_host_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let state = root.join("state");
+        let mcp = state.join("mcp");
+        std::fs::create_dir_all(&mcp).unwrap();
+        let repository = root.join("repository");
+        std::fs::create_dir_all(repository.join(".aethyme")).unwrap();
+        let init = |args: &[&str]| {
+            let status = crate::git::git_command()
+                .args(args)
+                .current_dir(&repository)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{args:?}");
+        };
+        init(&["init", "-q", "-b", "main"]);
+        let file = repository.join(".aethyme/mcp.toml");
+        std::fs::write(&file, "schema = 1\n").unwrap();
+        trust::record(&mcp, "identity-1", "abc", &file, "digest").unwrap();
+        let resolver = HostResolver::new(
+            Some(state.clone()),
+            vec![],
+            crate::service::transport::owner(),
+        );
+        let roots = resolver.host_session_roots(&mcp);
+        assert!(
+            roots.contains(&state.join("worktrees")),
+            "the host state's worktree directory: {roots:?}"
+        );
+        assert!(
+            roots.contains(&repository.join(".aethyme/worktrees")),
+            "the trusted repository's own session root: {roots:?}"
+        );
     }
 }

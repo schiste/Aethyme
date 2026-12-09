@@ -243,17 +243,20 @@ fn exchange(stream: &mut UnixStream, line: &Value, timeout: Duration) -> io::Res
     Ok(serde_json::from_slice(&reply).ok())
 }
 
-/// The hub's status, when one of this build is running. Never starts one.
+/// The hub's status, when one of this build is running and willing to give
+/// it: a hub refuses the status of a peer it would not serve (`ok: false`).
+/// Never starts a hub.
 pub fn query_status() -> Option<Value> {
     let directory = hub_directory()?;
     let paths = HubPaths::new(&directory);
     let mut stream = UnixStream::connect(&paths.socket).ok()?;
-    exchange(
+    let reply = exchange(
         &mut stream,
         &json!({"hub": 1, "op": "status"}),
         Duration::from_secs(2),
     )
-    .ok()?
+    .ok()??;
+    (reply.get("ok") != Some(&Value::Bool(false))).then_some(reply)
 }
 
 /// Send `hello` on `stream` and read the hub's answer: the stream (and its
