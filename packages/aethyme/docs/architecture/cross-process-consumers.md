@@ -222,7 +222,7 @@ to `events.jsonl`. Phase spans: `mcp_hub_service_install`,
 `mcp_hub_service_ready` (the unit-file check `connect` makes),
 `mcp_hub_service_kickstart`, `mcp_hub_peer_check`,
 `mcp_hub_trusted_resolve` (with `mcp_hub_trusted_config_load` inside it) and
-`mcp_connect_attach_by_name` (the client side).
+`mcp_connect_attach_by_name` (the client side). Further refusal codes: `worktree_copy_refused` (`from_worktree`, or a plan that chose a session worktree's copy), `session_worktree_refused` (a gitdir or path in a session root or a checkout controlling its own gitdir). The peer is judged by audit token (`sandbox_check_by_audit_token`, looked up with `dlsym`; missing means `sandbox_check_unavailable`) when the connection is accepted, before the hello is read; the hello has a 2 s overall deadline. A hub started unsandboxed by `hub launch` applies the same check to the old `attach` op and answers `peer_sandboxed` or `peer_uid_mismatch`. The hub process's Git commands run with fsmonitor, hooks and helpers disabled.
 The hub's accept loop wakes every `state_check_every` (10 s) to confirm its
 socket is still the one it bound; when it is gone it stops every upstream
 under the span `mcp_hub_state_lost_stop`, writes one line to the hub log and

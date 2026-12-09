@@ -374,6 +374,31 @@ agent to the host's hub instead of starting its own server:
   (taken when you ran `install`), so prefer `env_file` or the Keychain for
   credentials. Any refusal makes `connect` start its private server, as it
   does without the agent. `uninstall` removes it and `status` shows it.
+
+  Hardening that follows from the hub running outside the sandbox: the
+  directory the client names only *identifies* a repository. The hub never
+  runs Git in it (a sandboxed agent controls that worktree's `.git` and its
+  configuration): it follows the worktree's `gitdir:` link only to a main
+  checkout's `worktrees/<name>` directory that links back, and everything it
+  reads and runs (the repository file, the trusted digest, the working
+  directory, the source identity) is in that main checkout. A client's
+  `from_worktree` is refused (`worktree_copy_refused`), the hub never runs a
+  session worktree's copy, and it refuses an entry whose cwd, env file,
+  source or a path in argv resolves, symlinks followed, into a session
+  worktree root (`session_worktree_refused`). Every Git command the hub runs
+  ignores a repository's fsmonitor, hooks and helpers. The peer is judged by
+  its audit token (pid version included) the moment it connects, before it
+  sends anything, and a hello must arrive within 2 seconds in total. Any hub
+  started unsandboxed (also one `connect` started with `hub launch`) applies
+  the same peer check to ordinary attaches and refuses sandboxed peers; those
+  peers fall back to a private server.
+
+  Caveat: broker worktrees can live under the same volume as the host state
+  directory. An agent sandbox profile must therefore allow writes only to
+  its own worktree, never to `<host state>/mcp/`. The hub refuses a request
+  (`trust_store_unsafe`) when `<host state>/mcp` is inside the session
+  worktree roots of the repository the client names; it cannot know the
+  roots of repositories nobody named, so this protects only that case.
 - Upstreams receive the entry's environment (the env file included). Two
   entries with different env files, flavours or sources have different keys
   and never share.

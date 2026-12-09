@@ -328,7 +328,14 @@ writable). A refusal makes `connect` run its own private server, as always.
 Entries without a `cwd` run in the checkout root (or `HOME`), and
 `env_allow` names are read from the hub's environment, not the agent's. The
 trusted files sit in the owner's host state directory, outside every agent
-workspace and the paths agent sandboxes open for writing.
+workspace and the paths agent sandboxes open for writing; sandbox profiles must
+never allow writes to `<host state>/mcp/`, which broker worktrees may share a
+volume with. The hub never runs Git in the directory a client names, always
+works in that repository's main checkout, refuses `from_worktree`
+(`worktree_copy_refused`) and paths in session worktree roots
+(`session_worktree_refused`), checks the peer by audit token as soon as it
+connects, and applies the sandboxed-peer refusal to any hub that is itself
+unsandboxed.
 `status --json` is `aethyme.mcp-hub-service/v1`. A hub whose socket (or
 state directory) disappears stops its upstreams and exits within 10 seconds.
 

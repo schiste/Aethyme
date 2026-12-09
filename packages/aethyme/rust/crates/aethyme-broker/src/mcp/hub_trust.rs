@@ -40,6 +40,7 @@ use super::config::{self, HttpAuth, Scope, Sources, Transport};
 use super::identity::{self, DEFAULT_LIMITS};
 use super::key::{self, Caller};
 use super::{secret, trust};
+use crate::sandbox_context::AuditToken;
 
 /// Fields a client may not send on the by-name path: each is something the
 /// hub resolves itself.
@@ -77,8 +78,8 @@ pub trait PeerInspector: Send + Sync + std::fmt::Debug {
     fn inspect(&self, stream: &UnixStream, hub_uid: u32) -> Result<(), &'static str>;
 }
 
-/// The kernel's answers: `getpeereid`, `LOCAL_PEERTOKEN`/`LOCAL_PEERPID` and
-/// `sandbox_check`.
+/// The kernel's answers: `getpeereid`, `LOCAL_PEERTOKEN` and
+/// `sandbox_check_by_audit_token`.
 #[derive(Debug, Clone, Copy)]
 pub struct SystemPeers;
 
@@ -88,87 +89,71 @@ impl PeerInspector for SystemPeers {
         judge(
             hub_uid,
             super::hub::peer_uid(stream),
-            peer_pid(stream),
-            crate::sandbox_context::pid_sandboxed,
+            peer_token(stream),
+            crate::sandbox_context::token_sandboxed,
         )
     }
 }
 
 /// The peer verdict from what the kernel said. Fail closed at every step: a
 /// peer that cannot be identified, a sandbox probe that is missing or
-/// errors, are all refusals.
+/// errors, are all refusals. The sandbox is asked about the audit token (pid
+/// version included), never a bare pid, and the token's effective uid must
+/// agree with `getpeereid`.
 pub fn judge(
     hub_uid: u32,
     peer_uid: io::Result<u32>,
-    peer_pid: io::Result<i32>,
-    sandboxed: impl FnOnce(i32) -> Result<bool, &'static str>,
+    peer_token: io::Result<AuditToken>,
+    sandboxed: impl FnOnce(&AuditToken) -> Result<bool, &'static str>,
 ) -> Result<(), &'static str> {
     let uid = peer_uid.map_err(|_| "peer_unidentified")?;
     if uid != hub_uid {
         return Err("peer_uid_mismatch");
     }
-    let pid = peer_pid.map_err(|_| "peer_unidentified")?;
-    if pid <= 0 {
+    let token = peer_token.map_err(|_| "peer_unidentified")?;
+    // `val[1]` is the effective uid, `val[5]` the pid.
+    if token[1] != uid || token[5] == 0 {
         return Err("peer_unidentified");
     }
-    match sandboxed(pid)? {
+    match sandboxed(&token)? {
         false => Ok(()),
         true => Err("peer_sandboxed"),
     }
 }
 
-/// The pid of the process that connected `stream`. The audit token
-/// (`LOCAL_PEERTOKEN`, which also names the effective uid) is preferred; both
-/// must agree with `getpeereid`'s uid when present.
+/// The audit token (`LOCAL_PEERTOKEN`) of the process that connected `stream`.
 #[cfg(target_os = "macos")]
-fn peer_pid(stream: &UnixStream) -> io::Result<i32> {
+pub(crate) fn peer_token(stream: &UnixStream) -> io::Result<AuditToken> {
     use std::os::fd::AsRawFd;
-    /// `SOL_LOCAL`, `LOCAL_PEERPID` and `LOCAL_PEERTOKEN` of `<sys/un.h>`.
+    /// `SOL_LOCAL` and `LOCAL_PEERTOKEN` of `<sys/un.h>`.
     const SOL_LOCAL: libc::c_int = 0;
-    const LOCAL_PEERPID: libc::c_int = 0x002;
     const LOCAL_PEERTOKEN: libc::c_int = 0x006;
-    let descriptor = stream.as_raw_fd();
-    let mut token = [0u32; 8];
+    let mut token: AuditToken = [0; 8];
     let mut length = std::mem::size_of_val(&token) as libc::socklen_t;
     // SAFETY: the descriptor is an open socket owned by `stream` for this
     // call; `token` and `length` are valid, writable and sized for an
     // `audit_token_t` (eight 32-bit values).
-    let have_token = unsafe {
+    let result = unsafe {
         libc::getsockopt(
-            descriptor,
+            stream.as_raw_fd(),
             SOL_LOCAL,
             LOCAL_PEERTOKEN,
             token.as_mut_ptr().cast(),
             &mut length,
         )
-    } == 0
-        && length as usize == std::mem::size_of_val(&token);
-    let mut pid: libc::pid_t = 0;
-    let mut length = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
-    // SAFETY: as above, for one `pid_t`.
-    let have_pid = unsafe {
-        libc::getsockopt(
-            descriptor,
-            SOL_LOCAL,
-            LOCAL_PEERPID,
-            (&mut pid as *mut libc::pid_t).cast(),
-            &mut length,
-        )
-    } == 0;
-    match (have_token, have_pid) {
-        // `val[5]` of an audit token is the pid.
-        (true, true) if i64::from(token[5]) != i64::from(pid) => {
-            Err(io::Error::other("the peer's audit token and pid disagree"))
-        }
-        (true, _) => i32::try_from(token[5]).map_err(io::Error::other),
-        (false, true) => Ok(pid),
-        (false, false) => Err(io::Error::last_os_error()),
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
     }
+    if length as usize != std::mem::size_of_val(&token) {
+        return Err(io::Error::other("a short audit token"));
+    }
+    Ok(token)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn peer_pid(_stream: &UnixStream) -> io::Result<i32> {
-    Err(io::Error::other("peer pids are read on macOS only"))
+pub(crate) fn peer_token(_stream: &UnixStream) -> io::Result<AuditToken> {
+    Err(io::Error::other("peer tokens are read on macOS only"))
 }
 
 // ── the request ────────────────────────────────────────────────────────────
@@ -249,19 +234,17 @@ pub trait TrustedResolver: Send + Sync + std::fmt::Debug {
     fn resolve(&self, request: &ByName) -> Result<Resolved, Refusal>;
 }
 
-/// The hub's trust configuration: who may attach, and what a name means.
+/// What a name means to a hub that resolves configuration itself. (Who may
+/// attach is the hub's `peers` setting, checked for every attach.)
 #[derive(Debug, Clone)]
 pub struct TrustedAttach {
-    pub peers: Arc<dyn PeerInspector>,
     pub resolver: Arc<dyn TrustedResolver>,
 }
 
 impl TrustedAttach {
-    /// The launchd hub: kernel peer checks, and this host's configuration
-    /// read with the hub's own environment.
+    /// This host's configuration, read with the hub's own environment.
     pub fn production() -> Self {
         Self {
-            peers: Arc::new(SystemPeers),
             resolver: Arc::new(HostResolver::from_environment()),
         }
     }
@@ -359,25 +342,169 @@ fn private_to_owner(path: &Path, kind: Kind, uid: u32) -> Result<(), String> {
     Ok(())
 }
 
-/// The checkout root `candidate` names: canonical, and the top level of a
-/// Git checkout.
-fn checkout_root(candidate: &Path) -> Result<(PathBuf, config::RepositoryAnchor), Refusal> {
-    let canonical = candidate.canonicalize().map_err(|error| {
-        refuse(
-            "invalid_repository",
-            format!("{}: {error}", candidate.display()),
-        )
-    })?;
-    match config::repository_anchor(&canonical) {
-        Some((root, anchor)) if root == canonical => Ok((root, anchor)),
-        _ => Err(refuse(
-            "invalid_repository",
-            format!(
-                "{} is not the top level of a Git checkout",
-                canonical.display()
-            ),
-        )),
+/// The session worktree roots of the repository whose main checkout is
+/// `main_root`, and the directory that holds every repository's roots.
+fn session_roots(main_root: &Path) -> Vec<PathBuf> {
+    let plan = crate::verification::default_worktree_root_plan(main_root);
+    let mut roots = Vec::new();
+    for (root, source) in crate::broker::lifecycle::worktree_root_candidates_for(&plan) {
+        let root = root.canonicalize().unwrap_or(root);
+        // A host-wide worktree volume holds every repository's roots: all of
+        // it is session-writable. A repository-local fallback does not.
+        if !matches!(source, crate::WorktreeRootSource::RepositoryFallback)
+            && let Some(parent) = root.parent()
+        {
+            roots.push(parent.to_path_buf());
+        }
+        roots.push(root);
     }
+    roots
+}
+
+fn inside_any(path: &Path, roots: &[PathBuf]) -> bool {
+    roots.iter().any(|root| path.starts_with(root))
+}
+
+/// The main checkout of the repository the client says it works in, found
+/// without asking Git anything in a directory the client named: a session
+/// worktree is writable by a sandboxed agent, and a Git run there would read
+/// its `.git` and repository configuration. The client's directory only
+/// *names* a repository: `.git` must be a plain directory (a main checkout)
+/// or a `gitdir:` file whose target is `<common>/worktrees/<name>` of a main
+/// checkout, outside every session root, and whose own `gitdir` file points
+/// back at that `.git` file (a link a sandbox cannot forge, because it lives
+/// in the main repository). Everything the hub then reads or runs is in the
+/// main checkout.
+fn main_checkout(candidate: &Path) -> Result<PathBuf, Refusal> {
+    let invalid = |detail: String| refuse("invalid_repository", detail);
+    let canonical = candidate
+        .canonicalize()
+        .map_err(|error| invalid(format!("{}: {error}", candidate.display())))?;
+    let dot_git = canonical.join(".git");
+    let metadata = std::fs::symlink_metadata(&dot_git)
+        .map_err(|_| invalid(format!("{} is not a Git checkout", canonical.display())))?;
+    if metadata.is_dir() {
+        // A main checkout. A `.git` directory inside a session root is forged.
+        if inside_any(&canonical, &session_roots(&canonical)) {
+            return Err(refuse(
+                "session_worktree_refused",
+                format!("{} is inside a session worktree root", canonical.display()),
+            ));
+        }
+        return Ok(canonical);
+    }
+    if !metadata.is_file() {
+        return Err(invalid(format!(
+            "{} is not a plain file",
+            dot_git.display()
+        )));
+    }
+    let text = std::fs::read_to_string(&dot_git)
+        .map_err(|error| invalid(format!("{}: {error}", dot_git.display())))?;
+    let named = text
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("gitdir:"))
+        .map(|path| PathBuf::from(path.trim()))
+        .ok_or_else(|| invalid(format!("{} has no gitdir line", dot_git.display())))?;
+    let named = if named.is_absolute() {
+        named
+    } else {
+        canonical.join(named)
+    };
+    let admin = named
+        .canonicalize()
+        .map_err(|error| invalid(format!("{}: {error}", named.display())))?;
+    let common = admin
+        .parent()
+        .filter(|parent| parent.file_name().is_some_and(|name| name == "worktrees"))
+        .and_then(Path::parent)
+        .ok_or_else(|| invalid(format!("{} is not a worktree gitdir", admin.display())))?
+        .to_path_buf();
+    let main_root = common
+        .parent()
+        .ok_or_else(|| invalid("the common directory has no parent".into()))?
+        .to_path_buf();
+    // The gitdir sits in the main repository, never in the client's checkout
+    // or a session worktree.
+    let roots = session_roots(&main_root);
+    if admin.starts_with(&canonical) || inside_any(&admin, &roots) || inside_any(&main_root, &roots)
+    {
+        return Err(refuse(
+            "session_worktree_refused",
+            format!(
+                "the gitdir {} is inside a checkout the client controls",
+                admin.display()
+            ),
+        ));
+    }
+    let main_git = main_root.join(".git");
+    let real_common = std::fs::symlink_metadata(&main_git)
+        .ok()
+        .filter(std::fs::Metadata::is_dir)
+        .and_then(|_| main_git.canonicalize().ok());
+    if real_common.as_deref() != Some(common.as_path()) {
+        return Err(invalid(format!(
+            "{} is not the main checkout's Git directory",
+            common.display()
+        )));
+    }
+    let backlink = std::fs::read_to_string(admin.join("gitdir"))
+        .ok()
+        .and_then(|text| PathBuf::from(text.trim()).canonicalize().ok());
+    if backlink.as_deref() != dot_git.canonicalize().ok().as_deref() {
+        return Err(invalid(format!(
+            "{} does not link back to {}",
+            admin.display(),
+            dot_git.display()
+        )));
+    }
+    Ok(main_root)
+}
+
+/// Refuse a path the trusted entry would use (cwd, env file, source or a
+/// path in argv) when it, after resolving symlinks, lies in a session
+/// worktree root, or in a checkout whose `.git` points inside the checkout
+/// itself (a gitdir a sandbox could have written).
+fn refuse_writable_path(path: &Path, roots: &[PathBuf]) -> Result<(), Refusal> {
+    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if inside_any(&resolved, roots) {
+        return Err(refuse(
+            "session_worktree_refused",
+            format!("{} is inside a session worktree root", resolved.display()),
+        ));
+    }
+    for ancestor in resolved.ancestors() {
+        let dot_git = ancestor.join(".git");
+        let Ok(metadata) = std::fs::symlink_metadata(&dot_git) else {
+            continue;
+        };
+        if metadata.is_file()
+            && let Ok(text) = std::fs::read_to_string(&dot_git)
+            && let Some(named) = text.lines().next().and_then(|l| l.strip_prefix("gitdir:"))
+        {
+            let named = PathBuf::from(named.trim());
+            let named = if named.is_absolute() {
+                named
+            } else {
+                ancestor.join(named)
+            };
+            let named = named.canonicalize().unwrap_or(named);
+            if named.starts_with(ancestor) || inside_any(&named, roots) {
+                return Err(refuse(
+                    "session_worktree_refused",
+                    format!(
+                        "{} is a checkout with a gitdir it controls",
+                        ancestor.display()
+                    ),
+                ));
+            }
+        }
+        if metadata.is_dir() || metadata.is_file() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 impl TrustedResolver for HostResolver {
@@ -389,20 +516,47 @@ impl TrustedResolver for HostResolver {
             .ok_or_else(|| refuse("host_state_unavailable", "no host state directory"))?;
         let mcp_dir = state_dir.join(super::HOST_DIRECTORY);
         self.check_trusted_state(&mcp_dir)?;
-        let repository = request
-            .repo_root
-            .as_deref()
-            .map(checkout_root)
-            .transpose()?;
+        if request.from_worktree {
+            return Err(refuse(
+                "worktree_copy_refused",
+                "a hub outside the sandbox never runs a session worktree's copy",
+            ));
+        }
+        // The client's directory only names a repository: the hub works in
+        // that repository's main checkout.
+        let repository = match request.repo_root.as_deref() {
+            Some(candidate) => {
+                let main_root = main_checkout(candidate)?;
+                match config::repository_anchor(&main_root) {
+                    Some((root, anchor)) if root == main_root => Some((root, anchor)),
+                    _ => {
+                        return Err(refuse(
+                            "invalid_repository",
+                            format!("{} is not a Git checkout", main_root.display()),
+                        ));
+                    }
+                }
+            }
+            None => None,
+        };
+        let roots = repository
+            .as_ref()
+            .map(|(root, _)| session_roots(root))
+            .unwrap_or_default();
+        if inside_any(
+            &mcp_dir.canonicalize().unwrap_or_else(|_| mcp_dir.clone()),
+            &roots,
+        ) {
+            return Err(refuse(
+                "trust_store_unsafe",
+                "the host state's mcp directory is inside a session worktree root",
+            ));
+        }
         let trusted_digests = repository
             .as_ref()
             .map(|(_, anchor)| trust::trusted_digests(&mcp_dir, &anchor.identity))
             .unwrap_or_default();
-        let cwd = repository
-            .as_ref()
-            .map(|(root, _)| root.clone())
-            .or_else(|| self.variable("HOME").map(PathBuf::from))
-            .unwrap_or_else(|| mcp_dir.clone());
+        let main_root = repository.as_ref().map(|(root, _)| root.clone());
         let sources = Sources {
             host_file: Some(state_dir.join(config::HOST_FILE)),
             repository,
@@ -465,6 +619,15 @@ impl TrustedResolver for HostResolver {
         }
         let mcp_secret = secret::load_or_create(&mcp_dir)
             .map_err(|error| refuse("key_secret_unavailable", error.to_string()))?;
+        // A repository entry works in the main checkout, a host entry in HOME:
+        // never in the directory the client named.
+        let cwd = match (entry.scope, &main_root) {
+            (Scope::Repository, Some(root)) => root.clone(),
+            _ => self
+                .variable("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| mcp_dir.clone()),
+        };
         let caller = Caller {
             cwd,
             path_env: self.variable("PATH").cloned(),
@@ -472,7 +635,7 @@ impl TrustedResolver for HostResolver {
                 self.variable("npm_config_cache").map(OsString::as_os_str),
                 self.variable("HOME").map(OsString::as_os_str),
             ),
-            from_worktree: request.from_worktree,
+            from_worktree: false,
             env: self.environment.clone(),
             key_secret: mcp_secret,
             key_secret_error: None,
@@ -481,6 +644,24 @@ impl TrustedResolver for HostResolver {
         };
         let plan = key::plan(entry, &caller, &checkouts)
             .map_err(|failure| refuse(failure.code, failure.message))?;
+        if plan.copy.kind != key::CopyKind::Stable {
+            return Err(refuse(
+                "worktree_copy_refused",
+                "the plan chose a session worktree's copy",
+            ));
+        }
+        // Everything the server would read or run must be outside every
+        // directory a session can write.
+        refuse_writable_path(&plan.cwd, &roots)?;
+        if let Some(path) = &plan.env_file {
+            refuse_writable_path(path, &roots)?;
+        }
+        if let Some(path) = &plan.source {
+            refuse_writable_path(path, &roots)?;
+        }
+        for path in config::path_like_arguments(&plan.resolution.argv, Some(&plan.cwd)) {
+            refuse_writable_path(&path, &roots)?;
+        }
         if !plan.resolution.resolved {
             return Err(refuse(
                 plan.resolution.reason.unwrap_or("unresolved"),
@@ -525,56 +706,84 @@ mod tests {
 
     const HUB: u32 = 501;
 
-    fn unsandboxed(_pid: i32) -> Result<bool, &'static str> {
+    /// A token as the kernel gives it: euid in slot 1, pid in slot 5.
+    fn token(euid: u32, pid: u32) -> io::Result<AuditToken> {
+        Ok([0, euid, 20, euid, 20, pid, 100, 7])
+    }
+
+    fn unsandboxed(_token: &AuditToken) -> Result<bool, &'static str> {
         Ok(false)
     }
 
     #[test]
     fn a_peer_is_accepted_only_as_the_hubs_own_user_outside_any_sandbox() {
-        assert_eq!(judge(HUB, Ok(HUB), Ok(4242), unsandboxed), Ok(()));
+        assert_eq!(judge(HUB, Ok(HUB), token(HUB, 4242), unsandboxed), Ok(()));
         assert_eq!(
-            judge(HUB, Ok(HUB), Ok(4242), |_| Ok(true)),
+            judge(HUB, Ok(HUB), token(HUB, 4242), |_| Ok(true)),
             Err("peer_sandboxed")
         );
         assert_eq!(
-            judge(HUB, Ok(502), Ok(4242), unsandboxed),
+            judge(HUB, Ok(502), token(502, 4242), unsandboxed),
             Err("peer_uid_mismatch")
         );
         assert_eq!(
-            judge(HUB, Ok(0), Ok(4242), unsandboxed),
+            judge(HUB, Ok(0), token(0, 4242), unsandboxed),
             Err("peer_uid_mismatch"),
             "not even root"
         );
     }
 
     #[test]
+    fn the_sandbox_is_asked_about_the_whole_audit_token() {
+        let seen = std::cell::RefCell::new(None);
+        let probe = |token: &AuditToken| {
+            *seen.borrow_mut() = Some(*token);
+            Ok(false)
+        };
+        judge(HUB, Ok(HUB), token(HUB, 4242), probe).unwrap();
+        // The pid version (slot 7) reaches the probe, so a recycled pid is a
+        // different process.
+        assert_eq!(seen.borrow().unwrap()[7], 7);
+        assert_eq!(seen.borrow().unwrap()[5], 4242);
+    }
+
+    #[test]
     fn every_unknown_about_the_peer_refuses() {
         let broken_uid = || -> io::Result<u32> { Err(io::Error::other("no")) };
-        let broken_pid = || -> io::Result<i32> { Err(io::Error::other("no")) };
+        let broken_token = || -> io::Result<AuditToken> { Err(io::Error::other("no")) };
         assert_eq!(
-            judge(HUB, broken_uid(), Ok(4242), unsandboxed),
+            judge(HUB, broken_uid(), token(HUB, 4242), unsandboxed),
             Err("peer_unidentified")
         );
         assert_eq!(
-            judge(HUB, Ok(HUB), broken_pid(), unsandboxed),
+            judge(HUB, Ok(HUB), broken_token(), unsandboxed),
             Err("peer_unidentified")
         );
         assert_eq!(
-            judge(HUB, Ok(HUB), Ok(0), unsandboxed),
+            judge(HUB, Ok(HUB), token(HUB, 0), unsandboxed),
             Err("peer_unidentified"),
             "pid 0 names nobody"
         );
         assert_eq!(
-            judge(HUB, Ok(HUB), Ok(4242), |_| Err("sandbox_check_unavailable")),
+            judge(HUB, Ok(HUB), token(502, 4242), unsandboxed),
+            Err("peer_unidentified"),
+            "a token whose euid disagrees with getpeereid"
+        );
+        assert_eq!(
+            judge(HUB, Ok(HUB), token(HUB, 4242), |_| Err(
+                "sandbox_check_unavailable"
+            )),
             Err("sandbox_check_unavailable")
         );
         assert_eq!(
-            judge(HUB, Ok(HUB), Ok(4242), |_| Err("sandbox_check_failed")),
+            judge(HUB, Ok(HUB), token(HUB, 4242), |_| Err(
+                "sandbox_check_failed"
+            )),
             Err("sandbox_check_failed")
         );
         // The probe is not even asked about a peer of another user.
         assert_eq!(
-            judge(HUB, Ok(502), Ok(4242), |_| panic!("asked")),
+            judge(HUB, Ok(502), token(502, 4242), |_| panic!("asked")),
             Err("peer_uid_mismatch")
         );
     }
@@ -582,27 +791,25 @@ mod tests {
     #[test]
     fn the_real_probe_sees_a_unix_peer_in_this_process() {
         let (ours, theirs) = UnixStream::pair().unwrap();
-        // The peer of one end of a socket pair is this process.
         let uid = super::super::hub::peer_uid(&ours).unwrap();
         assert_eq!(uid, crate::service::transport::owner());
-        drop(theirs);
         #[cfg(target_os = "macos")]
         {
-            let (ours, theirs) = UnixStream::pair().unwrap();
-            let pid = peer_pid(&ours).unwrap();
-            assert_eq!(pid as u32, std::process::id());
-            // Whatever this runner's sandbox state, the probe answers (it
-            // never errors for a live pid) and agrees with the self probe.
-            let verdict = SystemPeers.inspect(&ours, crate::service::transport::owner());
-            let sandboxed = crate::sandbox_context::pid_sandboxed(pid).unwrap();
+            let token = peer_token(&ours).unwrap();
+            assert_eq!(token[5], std::process::id());
+            assert_eq!(token[1], uid);
+            // Whatever this runner's sandbox state, the token probe answers
+            // and agrees with the self probe.
+            let sandboxed = crate::sandbox_context::token_sandboxed(&token).unwrap();
+            assert_eq!(sandboxed, crate::sandbox_context::probe_self_for_test());
+            let verdict = SystemPeers.inspect(&ours, uid);
             assert_eq!(verdict.is_err(), sandboxed, "{verdict:?}");
             // A peer that already hung up cannot be identified: refused.
             drop(theirs);
-            assert_eq!(
-                SystemPeers.inspect(&ours, crate::service::transport::owner()),
-                Err("peer_unidentified")
-            );
+            assert_eq!(SystemPeers.inspect(&ours, uid), Err("peer_unidentified"));
         }
+        #[cfg(not(target_os = "macos"))]
+        drop(theirs);
     }
 
     #[test]
@@ -634,5 +841,127 @@ mod tests {
         ] {
             assert_eq!(ByName::from_hello(&bad), Err("invalid_attach"), "{bad}");
         }
+    }
+
+    fn git(directory: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(["-c", "user.email=t@example.invalid", "-c", "user.name=t"])
+            .args(args)
+            .current_dir(directory)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    /// A main checkout with one commit, and a linked worktree of it.
+    fn repository_with_worktree() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let main = root.join("main");
+        std::fs::create_dir(&main).unwrap();
+        git(&main, &["init", "-q", "-b", "main"]);
+        git(&main, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        let linked = root.join("linked");
+        git(&main, &["worktree", "add", "-q", linked.to_str().unwrap()]);
+        (dir, main, linked)
+    }
+
+    #[test]
+    fn a_linked_worktree_only_names_its_main_checkout() {
+        let (_dir, main, linked) = repository_with_worktree();
+        assert_eq!(main_checkout(&main).unwrap(), main);
+        assert_eq!(main_checkout(&linked).unwrap(), main);
+    }
+
+    #[test]
+    fn a_gitdir_the_client_controls_is_never_followed() {
+        let (dir, main, linked) = repository_with_worktree();
+        let root = dir.path().canonicalize().unwrap();
+        // `gitdir:` inside the checkout itself, with a config that would run a
+        // command.
+        let forged = root.join("forged");
+        std::fs::create_dir_all(forged.join(".evil/worktrees/x")).unwrap();
+        std::fs::write(
+            forged.join(".git"),
+            format!("gitdir: {}\n", forged.join(".evil/worktrees/x").display()),
+        )
+        .unwrap();
+        std::fs::write(
+            forged.join(".evil/config"),
+            "[core]\n\tfsmonitor = touch /nonexistent-marker\n",
+        )
+        .unwrap();
+        assert!(main_checkout(&forged).is_err());
+        // The real worktree's admin directory, claimed by another directory:
+        // the admin directory does not link back to it.
+        let borrowed = root.join("borrowed");
+        std::fs::create_dir(&borrowed).unwrap();
+        let admin = std::fs::read_to_string(linked.join(".git")).unwrap();
+        std::fs::write(borrowed.join(".git"), admin).unwrap();
+        assert_eq!(
+            main_checkout(&borrowed).unwrap_err().code,
+            "invalid_repository"
+        );
+        // A plain directory that is no checkout.
+        assert!(main_checkout(&root).is_err());
+        // A relative-looking or missing path.
+        assert!(main_checkout(&main.join("missing")).is_err());
+    }
+
+    #[test]
+    fn paths_in_session_roots_or_in_checkouts_with_their_own_gitdir_are_refused() {
+        let (dir, main, _linked) = repository_with_worktree();
+        let root = dir.path().canonicalize().unwrap();
+        let roots = vec![root.join("sessions")];
+        std::fs::create_dir_all(root.join("sessions/w/bin")).unwrap();
+        assert!(refuse_writable_path(&root.join("sessions/w/bin"), &roots).is_err());
+        // A symlink that resolves into a session root is judged by its target.
+        std::os::unix::fs::symlink(root.join("sessions/w"), root.join("link")).unwrap();
+        assert_eq!(
+            refuse_writable_path(&root.join("link/bin"), &roots)
+                .unwrap_err()
+                .code,
+            "session_worktree_refused"
+        );
+        // A checkout whose `.git` points inside itself.
+        let forged = root.join("forged");
+        std::fs::create_dir_all(forged.join(".evil")).unwrap();
+        std::fs::write(
+            forged.join(".git"),
+            format!("gitdir: {}\n", forged.join(".evil").display()),
+        )
+        .unwrap();
+        assert!(refuse_writable_path(&forged.join("server.js"), &roots).is_err());
+        // The main checkout is fine.
+        refuse_writable_path(&main, &roots).unwrap();
+    }
+
+    #[test]
+    fn hardened_git_ignores_a_repositorys_fsmonitor_and_plain_git_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        let marker = root.join("fsmonitor-ran");
+        let hook = root.join("hook.sh");
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        git(&root, &["config", "core.fsmonitor", hook.to_str().unwrap()]);
+        let status = |root: &Path| {
+            crate::git::git_command()
+                .args(["status", "--untracked-files=all"])
+                .current_dir(root)
+                .output()
+                .unwrap()
+        };
+        // Control: without hardening the configured command runs.
+        status(&root);
+        assert!(marker.exists(), "the control must show the hazard");
+        std::fs::remove_file(&marker).unwrap();
+        crate::git::with_hardened_git_for_test(|| status(&root));
+        assert!(
+            !marker.exists(),
+            "hardened git ran the repository's fsmonitor"
+        );
     }
 }

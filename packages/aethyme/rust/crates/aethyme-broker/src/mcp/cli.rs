@@ -1008,6 +1008,18 @@ fn run_hub(args: &[String]) -> u8 {
     if launchd {
         config.trusted = Some(super::hub_trust::TrustedAttach::production());
     }
+    // A hub that is itself unsandboxed (the launchd agent, or a hub an
+    // unsandboxed `connect` started) must not serve a sandboxed peer: the
+    // check runs on every attach. A hub started inside a sandbox shares it
+    // with its clients and cannot do that check meaningfully.
+    if launchd || !crate::sandbox_context::current_process_sandboxed() {
+        config.peers = Some(std::sync::Arc::new(super::hub_trust::SystemPeers));
+    }
+    // Every Git command this process runs (repository discovery, source
+    // identity) ignores the fsmonitor and hooks a repository configures.
+    if launchd {
+        crate::git::harden_git_for_this_process();
+    }
     match super::hub::serve(config) {
         Ok(()) => exit_status::SUCCESS,
         Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {

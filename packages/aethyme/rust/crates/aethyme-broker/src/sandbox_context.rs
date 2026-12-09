@@ -75,30 +75,54 @@ fn detect() -> bool {
     false
 }
 
-/// Whether the process `pid` runs under a sandbox profile, as
-/// `sandbox_check(pid, NULL, SANDBOX_FILTER_NONE)` answers for it. `Err`
-/// carries a stable code when the probe is missing or fails: callers that
-/// guard something must treat that as "unknown" and refuse.
+/// Test hook: the real self probe, which [`current_process_sandboxed`] does
+/// not run under test.
+#[cfg(test)]
+pub(crate) fn probe_self_for_test() -> bool {
+    detect()
+}
+
+/// An audit token (`audit_token_t`): eight 32-bit values naming one process
+/// incarnation, pid version included, so a recycled pid is another token.
+pub(crate) type AuditToken = [u32; 8];
+
+/// Whether the process an audit token names runs under a sandbox profile, as
+/// `sandbox_check_by_audit_token(token, NULL, SANDBOX_FILTER_NONE)` answers.
+/// Unlike a bare pid the token cannot be satisfied by a process that reused
+/// the pid. `Err` carries a stable code when the probe is missing or fails:
+/// callers that guard something must treat that as "unknown" and refuse.
 ///
 /// The symbol is looked up at run time (`dlsym`) so a system without it
 /// reports `sandbox_check_unavailable` instead of failing to start.
 #[cfg(target_os = "macos")]
-pub(crate) fn pid_sandboxed(pid: libc::pid_t) -> Result<bool, &'static str> {
+pub(crate) fn token_sandboxed(token: &AuditToken) -> Result<bool, &'static str> {
+    #[repr(C)]
+    struct RawToken {
+        val: [u32; 8],
+    }
     type SandboxCheck =
-        unsafe extern "C" fn(libc::pid_t, *const libc::c_char, libc::c_int, ...) -> libc::c_int;
+        unsafe extern "C" fn(RawToken, *const libc::c_char, libc::c_int, ...) -> libc::c_int;
     /// `SANDBOX_FILTER_NONE` of `<sandbox.h>`.
     const SANDBOX_FILTER_NONE: libc::c_int = 0;
     // SAFETY: `dlsym` is given the default handle and a NUL-terminated name.
-    let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"sandbox_check".as_ptr()) };
+    let symbol =
+        unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"sandbox_check_by_audit_token".as_ptr()) };
     if symbol.is_null() {
         return Err("sandbox_check_unavailable");
     }
-    // SAFETY: the symbol is libsystem_sandbox's `sandbox_check`, declared in
-    // `<sandbox.h>` with exactly this signature.
+    // SAFETY: the symbol is libsystem_sandbox's `sandbox_check_by_audit_token`,
+    // declared in `<sandbox.h>` as taking an `audit_token_t` by value (a
+    // struct of eight `unsigned int`) and then the variadic arguments.
     let check: SandboxCheck = unsafe { std::mem::transmute(symbol) };
-    // SAFETY: `sandbox_check` reads the profile state of the pid it is given;
-    // a null operation with the no-filter type takes no further arguments.
-    match unsafe { check(pid, std::ptr::null(), SANDBOX_FILTER_NONE) } {
+    // SAFETY: the token is a plain value; a null operation with the no-filter
+    // type takes no further arguments.
+    match unsafe {
+        check(
+            RawToken { val: *token },
+            std::ptr::null(),
+            SANDBOX_FILTER_NONE,
+        )
+    } {
         0 => Ok(false),
         -1 => Err("sandbox_check_failed"),
         _ => Ok(true),
@@ -107,7 +131,7 @@ pub(crate) fn pid_sandboxed(pid: libc::pid_t) -> Result<bool, &'static str> {
 
 /// Only macOS can be asked.
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn pid_sandboxed(_pid: i32) -> Result<bool, &'static str> {
+pub(crate) fn token_sandboxed(_token: &AuditToken) -> Result<bool, &'static str> {
     Err("sandbox_check_unavailable")
 }
 
@@ -120,12 +144,6 @@ mod tests {
     #[test]
     fn the_probe_answers_and_the_test_hook_overrides_it() {
         let _ = detect();
-        #[cfg(target_os = "macos")]
-        assert_eq!(
-            pid_sandboxed(std::process::id() as libc::pid_t),
-            Ok(detect()),
-            "the peer probe and the self probe must agree on this process"
-        );
         assert!(!current_process_sandboxed());
         {
             let _outer = SandboxedOverride::set(true);
