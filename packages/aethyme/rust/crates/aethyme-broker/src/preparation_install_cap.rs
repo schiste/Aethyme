@@ -323,10 +323,13 @@ impl InstallSlot {
         };
         // The lost lease still counts against the pool while this process
         // lives, so give its unit back first.
-        let _ = coordinator.release(
-            &grant.lease.lease_id,
-            grant.lease.generation,
-            &grant.ownership_token,
+        crate::warn_unrecorded(
+            "give back the lost install slot's unit",
+            coordinator.release(
+                &grant.lease.lease_id,
+                grant.lease.generation,
+                &grant.ownership_token,
+            ),
         );
         let replacement = install_slot_request(
             &request.repository,
