@@ -344,7 +344,7 @@ fn open_by_name(
 /// `route` and an installed, current launchd agent the hub is asked by name
 /// first (it resolves trusted configuration itself); a hub that takes
 /// commands instead is attached to as before.
-fn open_attach(
+pub(crate) fn open_attach(
     plan: &Plan,
     budget: Duration,
     http: Option<(&str, &HttpAuth)>,

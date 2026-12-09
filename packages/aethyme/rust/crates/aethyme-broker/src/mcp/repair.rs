@@ -352,14 +352,14 @@ fn empty_report(target: &Target, state: &'static str, detail: Option<String>) ->
 
 /// A file's state at read.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Fingerprint {
+pub(super) struct Fingerprint {
     size: u64,
     mtime_s: i64,
     mtime_nsec: i64,
     sha256: [u8; 32],
 }
 
-fn fingerprint(path: &Path) -> std::io::Result<(Vec<u8>, Fingerprint, u32)> {
+pub(super) fn fingerprint(path: &Path) -> std::io::Result<(Vec<u8>, Fingerprint, u32)> {
     let bytes = std::fs::read(path)?;
     let metadata = std::fs::metadata(path)?;
     Ok((
@@ -382,7 +382,7 @@ fn digest32(bytes: &[u8]) -> [u8; 32] {
 
 /// The file to read and replace: the path itself, or a symlink's target
 /// when that is inside `HOME`.
-fn real_path(path: &Path, home: Option<&Path>) -> Result<PathBuf, &'static str> {
+pub(super) fn real_path(path: &Path, home: Option<&Path>) -> Result<PathBuf, &'static str> {
     let metadata = std::fs::symlink_metadata(path).map_err(|_| "absent")?;
     if !metadata.file_type().is_symlink() {
         return Ok(path.to_path_buf());
@@ -407,7 +407,7 @@ fn real_path(path: &Path, home: Option<&Path>) -> Result<PathBuf, &'static str> 
 }
 
 /// Remove temporary files an interrupted repair left beside `real`.
-fn sweep_temporaries(real: &Path) {
+pub(super) fn sweep_temporaries(real: &Path) {
     let Some(directory) = real.parent() else {
         return;
     };
@@ -951,7 +951,7 @@ fn process(
 
 /// Wait 20 to 80 ms (jittered) before attempt `attempt`, so a retry does not
 /// land in step with the application that rewrote the file.
-fn backoff(attempt: usize) {
+pub(super) fn backoff(attempt: usize) {
     let jitter = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| u64::from(elapsed.subsec_nanos()) % 60)
@@ -963,7 +963,7 @@ fn backoff(attempt: usize) {
 
 /// Write `bytes` beside `real` and rename it over `real` when the file is
 /// still as `before` describes. `Ok(false)`: it changed; nothing written.
-fn swap(
+pub(super) fn swap(
     real: &Path,
     bytes: &[u8],
     mode: u32,
@@ -1004,7 +1004,7 @@ fn backup_label(target: &Target) -> String {
 }
 
 /// Write a 0600 backup and keep the newest [`KEEP_BACKUPS`] for this file.
-fn write_backup(directory: &Path, target: &Target, bytes: &[u8]) -> std::io::Result<PathBuf> {
+pub(super) fn write_backup(directory: &Path, target: &Target, bytes: &[u8]) -> std::io::Result<PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new()
         .recursive(true)

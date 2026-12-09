@@ -39,6 +39,9 @@ pub mod cli;
 pub mod config;
 pub mod connect;
 pub mod envfile;
+pub mod front_door;
+pub mod front_door_host;
+pub mod front_door_wiring;
 pub mod http;
 pub mod hub;
 pub mod hub_client;
@@ -64,6 +67,10 @@ pub mod managed;
 pub mod managed_cli;
 pub mod repair;
 
+#[cfg(test)]
+mod front_door_tests;
+#[cfg(test)]
+mod front_door_wiring_tests;
 #[cfg(test)]
 mod hub_tests;
 #[cfg(test)]

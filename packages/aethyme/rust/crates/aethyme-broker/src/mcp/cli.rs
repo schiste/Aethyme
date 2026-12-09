@@ -101,7 +101,12 @@ fn report_error(json: bool, code: &str, message: &str, exit: u8) -> u8 {
 
 pub fn run(args: &[String]) -> u8 {
     let Some((command, rest)) = args.split_first() else {
-        print!("{USAGE}{}", super::managed_cli::USAGE);
+        print!(
+            "{USAGE}{}{}{}",
+            super::front_door_host::USAGE,
+            super::front_door_wiring::USAGE,
+            super::managed_cli::USAGE
+        );
         return exit_status::USAGE;
     };
     // Help anywhere before `--` answers help and does nothing else, so the
@@ -112,7 +117,12 @@ pub fn run(args: &[String]) -> u8 {
             .take_while(|arg| *arg != "--")
             .any(|arg| arg == "-h" || arg == "--help")
     {
-        print!("{USAGE}{}", super::managed_cli::USAGE);
+        print!(
+            "{USAGE}{}{}{}",
+            super::front_door_host::USAGE,
+            super::front_door_wiring::USAGE,
+            super::managed_cli::USAGE
+        );
         return exit_status::SUCCESS;
     }
     match command.as_str() {
@@ -121,6 +131,7 @@ pub fn run(args: &[String]) -> u8 {
         "status" => run_status(rest),
         "trust" => run_trust(rest),
         "hub" => run_hub(rest),
+        "front-door" => super::front_door_host::run(rest),
         "manage" => super::managed_cli::run_manage(rest),
         "intercept" => super::managed_cli::run_intercept(rest),
         "repair" => super::managed_cli::run_repair(rest),
