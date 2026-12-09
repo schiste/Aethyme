@@ -77,7 +77,7 @@ fn detect() -> bool {
 
 /// Test hook: the real self probe, which [`current_process_sandboxed`] does
 /// not run under test.
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) fn probe_self_for_test() -> bool {
     detect()
 }
