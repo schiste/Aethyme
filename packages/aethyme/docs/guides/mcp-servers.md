@@ -348,6 +348,12 @@ agent to the host's hub instead of starting its own server:
   attaches). Nothing is pre-warmed. The hub sleeps until its next deadline;
   every 10 seconds it only checks that its socket still exists, and when the
   state directory (or socket) is gone it stops its upstreams and exits.
+- On macOS, `aethyme mcp hub service install` (explicit, never automatic)
+  writes a launchd agent for a hub that runs outside every agent's sandbox.
+  A hub runs the commands its clients send with its own privileges, so that
+  hub refuses all attaches (`client_commands_refused`) and `connect` does
+  not use it until the hub loads and verifies trusted configuration
+  itself. `uninstall` removes it and `status` shows it.
 - Upstreams receive the entry's environment (the env file included). Two
   entries with different env files, flavours or sources have different keys
   and never share.

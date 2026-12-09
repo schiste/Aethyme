@@ -296,6 +296,16 @@ boot): one upstream per key, multiplexed, with a private fallback whenever
 the hub cannot serve within 2 seconds. `trust` records only after a typed
 confirmation or `--yes --digest` matching the printed digest.
 
+`aethyme mcp hub service install|uninstall|status [--json]` (macOS only,
+explicit, per user) writes and loads `~/Library/LaunchAgents/dev.aethyme.mcp-hub.plist`
+(`hub serve <dir> --launchd`, no schedule, not started at load, restarted
+by launchd after a non-zero exit). Trust model: a hub runs the argv, cwd
+and environment clients send with its own privileges, so a hub outside the
+sandbox would be a sandbox escape; the `--launchd` hub therefore refuses
+every attach (`client_commands_refused`) and `connect` does not use it yet.
+`status --json` is `aethyme.mcp-hub-service/v1`. A hub whose socket (or
+state directory) disappears stops its upstreams and exits within 10 seconds.
+
 Managed servers: host entries with `managed = true`, `match_packages`,
 `match_executables`, `repair = "auto"|"report"` and `args =
 "caller"|"pinned"` (host file only; a repository file is refused with

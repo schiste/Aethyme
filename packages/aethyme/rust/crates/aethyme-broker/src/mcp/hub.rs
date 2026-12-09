@@ -30,6 +30,14 @@
 //! and its own `clientInfo`, so no server ever sends a client request meant
 //! for one agent to another (see [`super::mux`]).
 //!
+//! Trust: an attach carries the argv, cwd and environment the hub will run,
+//! with the privileges of the hub process. That is safe only because the hub
+//! was started by the same agent environment as its clients. A hub started
+//! outside every sandbox (`serve <directory> --launchd`, the launchd agent)
+//! therefore refuses every attach (`client_commands_refused`) until it can
+//! load and verify trusted configuration itself instead of taking commands
+//! from clients.
+//!
 //! Lifecycle: an upstream stops [`HubConfig::idle_timeout`] after its last
 //! client leaves; the hub exits when it has had no upstream for
 //! [`HubConfig::empty_grace`] (before its first attach,
@@ -145,6 +153,11 @@ pub struct HubConfig {
     /// state directory was deleted, or the socket replaced) can never be
     /// reached again, so the hub stops its upstreams and exits.
     pub state_check_every: Duration,
+    /// Run the argv, cwd and environment an attaching client sends. A hub
+    /// that runs outside every agent's sandbox (the launchd agent) sets this
+    /// false and refuses every attach: a sandboxed client could otherwise
+    /// have it run any command with the user's full privileges.
+    pub accept_client_commands: bool,
     pub initial_backoff: Duration,
     pub max_backoff: Duration,
     pub init_timeout: Duration,
@@ -179,6 +192,7 @@ impl HubConfig {
             empty_grace: Duration::from_secs(60),
             startup_grace: Duration::from_secs(60),
             state_check_every: Duration::from_secs(10),
+            accept_client_commands: true,
             initial_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(60),
             init_timeout: Duration::from_secs(30),
@@ -1436,6 +1450,10 @@ fn attach(
     };
     if hello.get("build").and_then(Value::as_str) != Some(build_identity().as_str()) {
         refuse(&mut stream, "build_mismatch");
+        return;
+    }
+    if !hub.config.accept_client_commands {
+        refuse(&mut stream, "client_commands_refused");
         return;
     }
     let Some((key, spec)) = spec_from_hello(hello) else {

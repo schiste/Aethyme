@@ -40,6 +40,7 @@ pub mod envfile;
 pub mod http;
 pub mod hub;
 pub mod hub_client;
+pub mod hub_service;
 pub mod identity;
 pub mod jsonrpc;
 pub mod key;

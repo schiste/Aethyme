@@ -188,6 +188,18 @@ phase recorder is installed on that thread). Refusal reasons are unchanged: a ra
 persists still ends as `listener_unverifiable:listener_listing_empty` or
 `listener_unverifiable:listener_count_mismatch`.
 
+`aethyme mcp hub service install|uninstall|status [--json]` (macOS) is the
+only writer of `~/Library/LaunchAgents/dev.aethyme.mcp-hub.plist` (label
+`dev.aethyme.mcp-hub`, `RunAtLoad` false, `KeepAlive` on a non-zero exit,
+program `hub serve <dir> --launchd`) and the only caller of `launchctl
+bootstrap|bootout|print` for it; `status --json` emits
+`aethyme.mcp-hub-service/v1` (`installed`, `current`, `loaded`, `hub`).
+Trust: a hub runs the argv, cwd and environment its clients send, with its
+own privileges, so a hub outside every sandbox must not accept them. A
+`--launchd` hub refuses every attach with `client_commands_refused`, and
+`connect` does not route through launchd, until a hub can load and verify
+trusted configuration itself. Phase spans: `mcp_hub_service_install`,
+`mcp_hub_service_uninstall`, `mcp_hub_service_status`.
 The hub's accept loop wakes every `state_check_every` (10 s) to confirm its
 socket is still the one it bound; when it is gone it stops every upstream
 under the span `mcp_hub_state_lost_stop`, writes one line to the hub log and

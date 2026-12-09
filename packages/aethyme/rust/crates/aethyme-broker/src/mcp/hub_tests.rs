@@ -85,6 +85,7 @@ fn test_config(paths: HubPaths, events: PathBuf) -> HubConfig {
         empty_grace: Duration::from_millis(300),
         startup_grace: Duration::from_secs(120),
         state_check_every: Duration::from_millis(100),
+        accept_client_commands: true,
         initial_backoff: Duration::from_millis(20),
         max_backoff: Duration::from_millis(80),
         init_timeout: Duration::from_secs(15),
@@ -641,6 +642,20 @@ fn a_hub_whose_state_directory_is_removed_exits_and_stops_its_upstreams() {
         Duration::from_secs(10),
     );
     assert!(gone, "the upstream {pid} outlived its hub");
+}
+
+#[test]
+fn a_hub_outside_the_sandbox_never_runs_a_command_a_client_sends() {
+    let hub = TestHub::start(|config| config.accept_client_commands = false);
+    let log = hub.log("refused");
+    let (_client, hello, initialized) = Client::attach(&hub, &key('r'), &log, &[], PROTOCOL);
+    assert_eq!(hello["ok"], false, "{hello}");
+    assert_eq!(hello["reason"], "client_commands_refused");
+    assert!(initialized.is_none());
+    assert!(
+        !log.exists(),
+        "the client's command must not have been started"
+    );
 }
 
 #[test]
