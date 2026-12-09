@@ -446,15 +446,34 @@ fn release_workflow_smokes_the_installed_archive_contract() {
 fn release_workflow_cross_compiles_intel_macos_on_apple_silicon() {
     let workflow = release_with_build_steps();
 
-    let arm_runner = "          - os: macos-15\n            target: aarch64-apple-darwin\n";
-    assert!(workflow.contains(arm_runner), "aarch64 macOS runner moved");
-    let intel_entry = workflow
-        .split("          - os: ")
-        .find(|entry| entry.contains("target: x86_64-apple-darwin"))
-        .expect("release matrix must build x86_64-apple-darwin");
+    let job_runner = |job: &str, target: &str| {
+        let tail = &workflow[workflow
+            .find(job)
+            .unwrap_or_else(|| panic!("missing {job}"))..];
+        let mut body = String::new();
+        for (index, line) in tail.lines().enumerate() {
+            let indent = line.len() - line.trim_start().len();
+            if index > 0 && !line.is_empty() && indent <= 2 {
+                break;
+            }
+            body.push_str(line);
+            body.push('\n');
+        }
+        assert!(
+            body.contains(&format!("          target: {target}\n")),
+            "{job}"
+        );
+        body
+    };
+    let arm_job = job_runner("  build-macos-aarch64:\n", "aarch64-apple-darwin");
     assert!(
-        intel_entry.starts_with("macos-15\n"),
-        "x86_64-apple-darwin must build on the Apple Silicon runner: {intel_entry}"
+        arm_job.contains("    runs-on: macos-15\n"),
+        "aarch64 macOS runner moved"
+    );
+    let intel_job = job_runner("  build-macos-x86_64:\n", "x86_64-apple-darwin");
+    assert!(
+        intel_job.contains("    runs-on: macos-15\n"),
+        "x86_64-apple-darwin must build on the Apple Silicon runner: {intel_job}"
     );
     for intel_runner in ["macos-26-intel", "macos-15-intel", "macos-13"] {
         assert!(
@@ -549,7 +568,7 @@ fn release_workflow_uses_ephemeral_checkouts_and_source_sha_contract() {
         .collect();
     assert_eq!(
         checkout_steps.len(),
-        8,
+        9,
         "review checkout coverage when it changes"
     );
     for step in checkout_steps {
@@ -1049,6 +1068,8 @@ fn release_signing_uses_retry_safe_legacy_cosign_and_preserves_standard_bundle()
     std::fs::write(dist.join("release-manifest.json"), "fixture manifest\n").unwrap();
     let zip_relative = "dist/aethyme-v0.8.29-x86_64-pc-windows-msvc.zip";
     std::fs::write(fixture_root.join(zip_relative), "fixture zip\n").unwrap();
+    let intel_relative = "dist/aethyme-v0.8.29-x86_64-apple-darwin.tar.gz";
+    std::fs::write(fixture_root.join(intel_relative), "fixture intel archive\n").unwrap();
 
     let legacy_cosign = runner_temp.join("cosign-v2.6.5/cosign");
     let modern_cosign = runner_temp.join("cosign-v3.1.3/cosign");
@@ -1066,7 +1087,7 @@ printf 'v2:%s\n' "${1:-}" >> "$COSIGN_TRACE"
 bundle="$6"
 artifact="$7"
 case "$artifact" in
-  dist/release-manifest.json|dist/aethyme-v0.8.29-x86_64-pc-windows-msvc.zip) ;;
+  dist/release-manifest.json|dist/aethyme-v0.8.29-x86_64-pc-windows-msvc.zip|dist/aethyme-v0.8.29-x86_64-apple-darwin.tar.gz) ;;
   *) exit 94 ;;
 esac
 mkdir -p "$(dirname "$bundle")"
@@ -1166,10 +1187,24 @@ esac
             .exists()
     );
     assert!(!dist.join("release-manifest.legacy.json").exists());
+    // The x86_64 darwin archive is signed and verified here, in phase two.
+    assert!(
+        signature_dir
+            .join("aethyme-v0.8.29-x86_64-apple-darwin.legacy.json")
+            .exists()
+    );
+    assert!(
+        fixture_root
+            .join(format!("{intel_relative}.sigstore.json"))
+            .exists()
+    );
 
     let expected_trace = [
         "v2:sign-blob",
         "v2:sign-blob",
+        "v2:sign-blob",
+        "v3:bundle create",
+        "v3:verify-blob --bundle",
         "v3:bundle create",
         "v3:verify-blob --bundle",
         "v3:bundle create",
@@ -1478,7 +1513,7 @@ fn windows_release_builds_and_smokes_the_native_zip() {
         "x86_64-pc-windows-msvc",
         "Compress-Archive",
         "windows-release-smoke.ps1",
-        "needs: [verify-release-source, fast-gates, cosign-installer-smoke, suite, build-macos, build, build-windows, release-macos]",
+        "needs: [verify-release-source, fast-gates, cosign-installer-smoke, suite, build-macos-aarch64, build-macos-x86_64, build, build-windows, release-macos]",
         "windows_count",
         "test \"$windows_count\" = \"1\"",
         "Sign release assets with retry-safe legacy Cosign",
@@ -1544,7 +1579,7 @@ fn release_provenance_gate_runs_twice_and_only_for_tag_pushes() {
     let macos_recheck = workflow
         .find("Re-verify release-branch provenance before signing the macOS assets")
         .unwrap();
-    let macos_sign = workflow.find("Sign and verify the macOS archives").unwrap();
+    let macos_sign = workflow.find("Sign and verify the macOS archive").unwrap();
     assert!(macos_recheck < macos_sign);
     let dry = workflow_step_block(
         &workflow,

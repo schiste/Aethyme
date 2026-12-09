@@ -1,7 +1,7 @@
 name: Release binaries
 
 # One run does everything a release needs, in parallel, so a bad release fails
-# in minutes and a good one publishes macOS first, as soon as it is safe:
+# in minutes and a good one publishes macOS arm64 first, as soon as it is safe:
 #
 #   fast-gates              rustfmt, clippy, the guard suites, the contract
 #                           and eval gates that Aethyme Gates no longer runs
@@ -13,14 +13,19 @@ name: Release binaries
 #                           request into main
 #   cancel-after-<job>      one canceller per job above and per build: the first
 #                           failure cancels the run at once
-#   build-macos             the two darwin archives (free macOS runners)
+#   build-macos-aarch64     the Apple Silicon archive (a free macOS runner)
+#   build-macos-x86_64      the Intel archive, cross-compiled on a second free
+#                           macOS runner; phase two, not phase one, needs it
 #   build / build-windows   the Linux and Windows archives
-#   release-macos           needs the gates, the suite and build-macos only:
-#                           signs and publishes the GitHub release with the
-#                           darwin archives and their per-asset cosign bundles
-#   release                 needs everything: attaches the other targets and
-#                           the signed all-targets manifest (self-update reads
-#                           the manifest, which keeps its five-target check)
+#   release-macos           phase one; needs the gates, the suite and
+#                           build-macos-aarch64 only: signs and publishes the
+#                           GitHub release with the aarch64 archive and its
+#                           per-asset cosign bundle (not the latest release)
+#   release                 phase two; needs everything: signs the x86_64
+#                           darwin archive, attaches it with the other targets
+#                           and the signed all-targets manifest, and makes the
+#                           release the latest (self-update reads the manifest,
+#                           which keeps its five-target check)
 #   homebrew-tap            after every target is attached
 #
 # Every job runs on a free GitHub-hosted runner, never a paid or larger one.
@@ -231,9 +236,9 @@ jobs:
           echo "::error::the provenance check failed; cancelling the release run"
           gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
 
-  cancel-after-build-macos:
-    name: Cancel the release run (a macOS build failed)
-    needs: [build-macos]
+  cancel-after-build-macos-aarch64:
+    name: Cancel the release run (the aarch64 macOS build failed)
+    needs: [build-macos-aarch64]
     if: ${{ failure() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -245,7 +250,24 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          echo "::error::a macOS build failed; cancelling the release run"
+          echo "::error::the aarch64 macOS build failed; cancelling the release run"
+          gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
+
+  cancel-after-build-macos-x86_64:
+    name: Cancel the release run (the x86_64 macOS build failed)
+    needs: [build-macos-x86_64]
+    if: ${{ failure() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Cancel
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "::error::the x86_64 macOS build failed; cancelling the release run"
           gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
 
   cancel-after-build:
@@ -435,24 +457,12 @@ jobs:
           workspace="$(sed -n 's/^version = "\(.*\)"/\1/p' packages/aethyme/rust/Cargo.toml | head -n 1)"
           test "$workspace" = "$INPUT_VERSION"
 
-  # The darwin archives, in their own job so that publishing macOS waits for
-  # these two builds and not for the Linux and Windows ones. The steps are the
-  # shared build-release-target action.
-  build-macos:
-    name: Build (${{ matrix.target }})
-    strategy:
-      matrix:
-        include:
-          - os: macos-15
-            target: aarch64-apple-darwin
-          # Cross-compiled on Apple Silicon: the Intel runner took 1482 s to
-          # build what this one builds in about 820 s, and was the release's
-          # critical path. Apple clang builds the C dependencies with
-          # `-arch x86_64`; the steps that run the binaries do so under
-          # Rosetta 2 with `arch -x86_64`, so they still exercise x86_64 code.
-          - os: macos-15
-            target: x86_64-apple-darwin
-    runs-on: ${{ matrix.os }}
+  # The aarch64 darwin archive, in its own job so that publishing macOS waits
+  # for this one build and not for the Intel, Linux or Windows ones. The steps
+  # are the shared build-release-target action.
+  build-macos-aarch64:
+    name: Build (aarch64-apple-darwin)
+    runs-on: macos-15
     timeout-minutes: 30
     steps:
       - name: Checkout
@@ -464,7 +474,33 @@ jobs:
       - name: Build, verify, package and upload the archive
         uses: ./.github/actions/build-release-target
         with:
-          target: ${{ matrix.target }}
+          target: aarch64-apple-darwin
+          tag: ${{ env.RELEASE_TAG }}
+
+  # The x86_64 darwin archive, a job of its own so that phase one does not
+  # wait for a second macOS runner (the account's macOS concurrency is
+  # saturated: on v0.8.235 this build ran 1 s to 980 s while the aarch64 one
+  # queued until 604 s). Phase two signs and attaches it.
+  # Cross-compiled on Apple Silicon: the Intel runner took 1482 s to
+  # build what this one builds in about 820 s, and was the release's
+  # critical path. Apple clang builds the C dependencies with
+  # `-arch x86_64`; the steps that run the binaries do so under
+  # Rosetta 2 with `arch -x86_64`, so they still exercise x86_64 code.
+  build-macos-x86_64:
+    name: Build (x86_64-apple-darwin)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Build, verify, package and upload the archive
+        uses: ./.github/actions/build-release-target
+        with:
+          target: x86_64-apple-darwin
           tag: ${{ env.RELEASE_TAG }}
 
   build:
@@ -552,24 +588,26 @@ jobs:
   # The macOS workspace suite for the tag, after the release builds instead of
   # beside them: started by its own tag push, its eight macOS jobs held the
   # runners and the x86_64-apple-darwin build queued 27 minutes behind them
-  # (v0.8.185). Publication does not wait for it; it is no release gate.
+  # (v0.8.185). It uses no release archive; it waits for both darwin builds
+  # only so that it never takes a macOS runner from either. Publication does
+  # not wait for it; it is no release gate.
   macos-tests:
     name: macOS tests
-    needs: [verify-release-source, fast-gates, suite, build-macos]
+    needs: [verify-release-source, fast-gates, suite, build-macos-aarch64, build-macos-x86_64]
     if: ${{ !cancelled() && needs.verify-release-source.result == 'success' && needs.fast-gates.result == 'success' && needs.suite.result == 'success' && github.ref_type == 'tag' }}
     permissions:
       contents: read
     uses: ./.github/workflows/macos-tests.yml
 
-  # Phase one of publication: the signed macOS release, as soon as the gates,
-  # the suite, the provenance check and the two darwin builds are done. The
-  # Linux and Windows builds are not waited for. It creates the GitHub release
-  # with the darwin archives, a per-asset cosign bundle for each (the manifest
-  # that self-update reads is signed by `release`, once every target exists),
-  # and their checksums.
+  # Phase one of publication: the signed macOS arm64 release, as soon as the
+  # gates, the suite, the provenance check and the aarch64 darwin build are
+  # done. The Intel, Linux and Windows builds are not waited for. It creates
+  # the GitHub release with the aarch64 archive, its per-asset cosign bundle
+  # (the manifest that self-update reads is signed by `release`, once every
+  # target exists), and its checksum.
   release-macos:
     name: Publish the macOS release
-    needs: [verify-release-source, fast-gates, cosign-installer-smoke, suite, build-macos]
+    needs: [verify-release-source, fast-gates, cosign-installer-smoke, suite, build-macos-aarch64]
     if: ${{ success() && github.event_name == 'push' && github.ref_type == 'tag' }}
     # Two runs for one tag never edit its draft at once.
     concurrency:
@@ -589,15 +627,15 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Download the macOS archives and release notes
+      - name: Download the macOS archive and release notes
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --pattern 'aethyme-*-apple-darwin' --dir dist-macos
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name aethyme-aarch64-apple-darwin --dir dist-macos
           find dist-macos -mindepth 2 -type f -name '*.tar.gz' -exec mv {} dist-macos/ \;
           find dist-macos -mindepth 1 -type d -empty -delete
-          test "$(find dist-macos -maxdepth 1 -type f -name '*.tar.gz' | wc -l | tr -d ' ')" = "2"
+          test "$(find dist-macos -maxdepth 1 -type f -name '*.tar.gz' | wc -l | tr -d ' ')" = "1"
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name release-notes --dir "$RUNNER_TEMP/release-notes"
           test -s "$RUNNER_TEMP/release-notes/release-notes.md"
 
@@ -622,7 +660,7 @@ jobs:
         with:
           version: v3.1.3
 
-      - name: Sign and verify the macOS archives
+      - name: Sign and verify the macOS archive
         env:
           REF_NAME: ${{ env.RELEASE_TAG }}
           COSIGN_V2: ${{ runner.temp }}/cosign-v2.6.5/cosign
@@ -631,7 +669,7 @@ jobs:
           set -euo pipefail
           signature_dir="$RUNNER_TEMP/aethyme-macos-signatures"
           mkdir -p "$signature_dir" publish-macos
-          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+          for target in aarch64-apple-darwin; do
             archive="dist-macos/aethyme-${REF_NAME}-${target}.tar.gz"
             test -f "$archive"
             "$COSIGN_V2" sign-blob --yes --new-bundle-format=false --use-signing-config=false \
@@ -725,7 +763,7 @@ jobs:
           expected="$(for file in publish-macos/*; do basename "$file"; done | sort)"
           actual="$(jq -r '.assets[].name' <<<"$release" | sort)"
           [ "$expected" = "$actual" ] || { echo "::error::the release assets are not exactly the macOS set"; printf 'expected:\n%s\nactual:\n%s\n' "$expected" "$actual"; exit 1; }
-          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+          for target in aarch64-apple-darwin; do
             for name in "aethyme-${REF_NAME}-${target}.tar.gz" "aethyme-${REF_NAME}-${target}.tar.gz.sigstore.json"; do
               grep -qxF -- "$name" <<<"$actual" || { echo "::error::release asset $name is missing"; exit 1; }
             done
@@ -751,12 +789,14 @@ jobs:
           # manifest and the installer are attached.
           gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$(jq -r .id <<<"$release")" -F draft=false -f make_latest=false -f tag_name="$REF_NAME" >/dev/null
 
-  # Phase two: the other targets and the signed all-targets manifest, once
-  # every build is done and the macOS release exists. The manifest still lists
-  # all five tarballs, so self-update and the Homebrew formula are unchanged.
+  # Phase two: the Intel darwin archive, the other targets and the signed
+  # all-targets manifest, once every build is done and the macOS arm64 release
+  # exists. The x86_64 darwin archive is signed and verified here with the same
+  # cosign steps as every other asset. The manifest still lists all five
+  # tarballs, so self-update and the Homebrew formula are unchanged.
   release:
     name: Attach the remaining targets and the manifest
-    needs: [verify-release-source, fast-gates, cosign-installer-smoke, suite, build-macos, build, build-windows, release-macos]
+    needs: [verify-release-source, fast-gates, cosign-installer-smoke, suite, build-macos-aarch64, build-macos-x86_64, build, build-windows, release-macos]
     if: ${{ success() && github.event_name == 'push' && github.ref_type == 'tag' }}
     concurrency:
       group: release-${{ github.ref }}
@@ -879,6 +919,11 @@ jobs:
           "$COSIGN_V2" sign-blob --yes --new-bundle-format=false --use-signing-config=false \
             --bundle "$signature_dir/aethyme-${REF_NAME}-x86_64-pc-windows-msvc.legacy.json" \
             "$zip"
+          intel="dist/aethyme-${REF_NAME}-x86_64-apple-darwin.tar.gz"
+          test -f "$intel"
+          "$COSIGN_V2" sign-blob --yes --new-bundle-format=false --use-signing-config=false \
+            --bundle "$signature_dir/aethyme-${REF_NAME}-x86_64-apple-darwin.legacy.json" \
+            "$intel"
 
       - name: Install standard-bundle converter and verifier
         id: modern_cosign
@@ -925,6 +970,19 @@ jobs:
             --certificate-oidc-issuer https://token.actions.githubusercontent.com \
             "$zip"
 
+          # The x86_64 darwin archive is signed here, in phase two, and
+          # attached with its bundle; the aarch64 one was signed in phase one.
+          intel="dist/aethyme-${REF_NAME}-x86_64-apple-darwin.tar.gz"
+          "$COSIGN_V3" bundle create \
+            --artifact "$intel" \
+            --bundle "$signature_dir/aethyme-${REF_NAME}-x86_64-apple-darwin.legacy.json" \
+            --out "$intel.sigstore.json"
+          "$COSIGN_V3" verify-blob \
+            --bundle "$intel.sigstore.json" \
+            --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/tags/${REF_NAME}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "$intel"
+
       - name: Download release notes
         env:
           GH_TOKEN: ${{ github.token }}
@@ -933,9 +991,10 @@ jobs:
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name release-notes --dir "$RUNNER_TEMP/release-notes"
           test -s "$RUNNER_TEMP/release-notes/release-notes.md"
 
-      # The darwin archives are already on the release, signed by release-macos
-      # from the same run artifacts. Prove the published bytes are the ones the
-      # manifest lists, then attach only what is not published yet (replacing a
+      # The aarch64 darwin archive is already on the release, signed by
+      # release-macos from the same run artifacts. Prove the published bytes
+      # are the ones the manifest lists, then attach only what is not published
+      # yet, including the x86_64 darwin archive and its bundle (replacing a
       # published asset would briefly remove a download).
       - name: Verify the published macOS assets and stage the rest
         env:
@@ -952,7 +1011,7 @@ jobs:
             test -n "$id"
             gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "published-macos/$1"
           }
-          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+          for target in aarch64-apple-darwin; do
             archive="aethyme-${REF_NAME}-${target}.tar.gz"
             fetch "$archive"
             cmp "published-macos/$archive" "dist/$archive" || {
@@ -963,9 +1022,14 @@ jobs:
           done
           for file in dist/*; do
             case "$(basename "$file")" in
-              *-apple-darwin.tar.gz) ;;
+              *-aarch64-apple-darwin.tar.gz) ;;
               *) cp "$file" publish/ ;;
             esac
+          done
+          # Phase two is responsible for the x86_64 darwin files: nothing is
+          # attached, and the release is not made the latest, without them.
+          for name in "aethyme-${REF_NAME}-x86_64-apple-darwin.tar.gz" "aethyme-${REF_NAME}-x86_64-apple-darwin.tar.gz.sigstore.json"; do
+            test -s "publish/$name" || { echo "::error::$name is missing from the files to attach"; exit 1; }
           done
 
       - name: Create or update release
