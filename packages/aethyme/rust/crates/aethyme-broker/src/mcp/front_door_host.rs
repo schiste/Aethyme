@@ -158,7 +158,7 @@ impl TrustedServerResolver for HostResolver {
             Transport::Stdio if entry.front_door_process => Ok(Some(ServerLaunch::Stdio(
                 Arc::new(ProcessConnector::new(&plan, log_directory)),
             ))),
-            Transport::Stdio => Ok(Some(ServerLaunch::Stdio(Arc::new(HubConnector { plan })))),
+            Transport::Stdio => Ok(Some(ServerLaunch::Stdio(Arc::new(HubConnector::new(plan))))),
             Transport::Http => {
                 let path = entry
                     .http_path
@@ -193,11 +193,28 @@ pub fn http_identity(key: &str, path: &str, auth: &HttpAuth) -> String {
 /// One hub attachment per HTTP session.
 pub struct HubConnector {
     plan: Plan,
+    /// The trusted by-name route: with an installed, current launchd hub the
+    /// front door names the server and the hub resolves trusted configuration
+    /// itself, so no argv is passed.
+    route: hub_client::ByNameRoute,
+}
+
+impl HubConnector {
+    fn new(plan: Plan) -> Self {
+        let route = hub_client::ByNameRoute {
+            name: plan.name.clone(),
+            scope: plan.scope,
+            repo_root: None,
+            from_worktree: false,
+        };
+        Self { plan, route }
+    }
 }
 
 impl StdioConnector for HubConnector {
     fn connect(&self, initialize: &[u8]) -> Result<(StdioChannel, Vec<u8>), String> {
-        let (stream, mut reader) = hub_client::open_attach(&self.plan, ATTACH_BUDGET, None)?;
+        let (stream, mut reader) =
+            hub_client::open_attach(&self.plan, ATTACH_BUDGET, None, Some(&self.route))?;
         let mut line = initialize.to_vec();
         line.push(b'\n');
         stream

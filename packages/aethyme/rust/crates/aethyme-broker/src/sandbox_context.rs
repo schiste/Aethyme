@@ -75,6 +75,42 @@ fn detect() -> bool {
     false
 }
 
+/// Whether the process `pid` runs under a sandbox profile, as
+/// `sandbox_check(pid, NULL, SANDBOX_FILTER_NONE)` answers for it. `Err`
+/// carries a stable code when the probe is missing or fails: callers that
+/// guard something must treat that as "unknown" and refuse.
+///
+/// The symbol is looked up at run time (`dlsym`) so a system without it
+/// reports `sandbox_check_unavailable` instead of failing to start.
+#[cfg(target_os = "macos")]
+pub(crate) fn pid_sandboxed(pid: libc::pid_t) -> Result<bool, &'static str> {
+    type SandboxCheck =
+        unsafe extern "C" fn(libc::pid_t, *const libc::c_char, libc::c_int, ...) -> libc::c_int;
+    /// `SANDBOX_FILTER_NONE` of `<sandbox.h>`.
+    const SANDBOX_FILTER_NONE: libc::c_int = 0;
+    // SAFETY: `dlsym` is given the default handle and a NUL-terminated name.
+    let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"sandbox_check".as_ptr()) };
+    if symbol.is_null() {
+        return Err("sandbox_check_unavailable");
+    }
+    // SAFETY: the symbol is libsystem_sandbox's `sandbox_check`, declared in
+    // `<sandbox.h>` with exactly this signature.
+    let check: SandboxCheck = unsafe { std::mem::transmute(symbol) };
+    // SAFETY: `sandbox_check` reads the profile state of the pid it is given;
+    // a null operation with the no-filter type takes no further arguments.
+    match unsafe { check(pid, std::ptr::null(), SANDBOX_FILTER_NONE) } {
+        0 => Ok(false),
+        -1 => Err("sandbox_check_failed"),
+        _ => Ok(true),
+    }
+}
+
+/// Only macOS can be asked.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn pid_sandboxed(_pid: i32) -> Result<bool, &'static str> {
+    Err("sandbox_check_unavailable")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -84,6 +120,12 @@ mod tests {
     #[test]
     fn the_probe_answers_and_the_test_hook_overrides_it() {
         let _ = detect();
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            pid_sandboxed(std::process::id() as libc::pid_t),
+            Ok(detect()),
+            "the peer probe and the self probe must agree on this process"
+        );
         assert!(!current_process_sandboxed());
         {
             let _outer = SandboxedOverride::set(true);

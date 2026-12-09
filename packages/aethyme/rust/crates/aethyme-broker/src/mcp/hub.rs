@@ -34,9 +34,11 @@
 //! with the privileges of the hub process. That is safe only because the hub
 //! was started by the same agent environment as its clients. A hub started
 //! outside every sandbox (`serve <directory> --launchd`, the launchd agent)
-//! therefore refuses every attach (`client_commands_refused`) until it can
-//! load and verify trusted configuration itself instead of taking commands
-//! from clients.
+//! therefore refuses every such attach (`client_commands_refused`) and takes
+//! `{"hub":1,"op":"attach_by_name","build","name","scope","repo_root"}`
+//! instead: it refuses a sandboxed or foreign peer, loads the configuration
+//! itself, runs only a trusted entry and recomputes the key (see
+//! [`super::hub_trust`]).
 //!
 //! Lifecycle: an upstream stops [`HubConfig::idle_timeout`] after its last
 //! client leaves; the hub exits when it has had no upstream for
@@ -77,6 +79,7 @@ use sha2::{Digest, Sha256};
 
 use super::config::HttpAuth;
 use super::http;
+use super::hub_trust::{ByName, Resolved, TrustedAttach};
 use super::jsonrpc::{self, Kind, read_message};
 use super::listen::{self, Listeners};
 use super::mux::{Action, ClientId, HUB_INITIALIZE_ID, INVALID_REQUEST, Route, Router};
@@ -158,6 +161,10 @@ pub struct HubConfig {
     /// false and refuses every attach: a sandboxed client could otherwise
     /// have it run any command with the user's full privileges.
     pub accept_client_commands: bool,
+    /// Resolve trusted configuration by name (`attach_by_name`) for peers
+    /// that pass the peer check. `None`: such attaches are refused
+    /// (`by_name_unsupported`).
+    pub trusted: Option<TrustedAttach>,
     pub initial_backoff: Duration,
     pub max_backoff: Duration,
     pub init_timeout: Duration,
@@ -193,6 +200,7 @@ impl HubConfig {
             startup_grace: Duration::from_secs(60),
             state_check_every: Duration::from_secs(10),
             accept_client_commands: true,
+            trusted: None,
             initial_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(60),
             init_timeout: Duration::from_secs(30),
@@ -385,6 +393,9 @@ struct HubState {
     /// token (for example a sandbox hiding the socket table); `None` once
     /// one verified.
     http_unverifiable: Option<String>,
+    /// Attaches refused before any upstream was known, by reason (peer,
+    /// trust and request refusals); shown in `status` as `refusals`.
+    refusals: BTreeMap<String, u64>,
 }
 
 /// Spawns every upstream from one long-lived thread, so Linux's
@@ -817,6 +828,42 @@ impl Hub {
         );
     }
 
+    /// Refuse an attach before any upstream is involved: tell the client,
+    /// count the reason (`status` shows `refusals`) and leave one audit event
+    /// in `events.jsonl`. The name is the client's claim, kept short.
+    fn refuse_attach(&self, stream: &mut UnixStream, name: &str, reason: &str) {
+        crate::warn_unrecorded(
+            "refuse an MCP hub attach",
+            stream.write_all(&hello_reply(false, Some(reason))),
+        );
+        *lock(&self.state)
+            .refusals
+            .entry(reason.to_string())
+            .or_default() += 1;
+        let Some(directory) = &self.config.events_dir else {
+            return;
+        };
+        crate::warn_unrecorded(
+            "record an MCP hub refusal",
+            telemetry::append(
+                directory,
+                &Event {
+                    at_ms: telemetry::now_ms(),
+                    command: "hub".into(),
+                    name: name.chars().filter(|c| !c.is_control()).take(64).collect(),
+                    outcome: "refused".into(),
+                    reason: Some(reason.to_string()),
+                    copy: None,
+                    key: None,
+                    phases_ms: BTreeMap::new(),
+                    shadowed: false,
+                    fallback: false,
+                    warnings: Vec::new(),
+                },
+            ),
+        );
+    }
+
     fn count(&self, key: &str, update: impl FnOnce(&mut KeyCounters)) {
         let mut state = lock(&self.state);
         update(state.counters.entry(key.to_string()).or_default());
@@ -1024,6 +1071,7 @@ pub fn serve(config: HubConfig) -> io::Result<()> {
             last_activity: Instant::now(),
             stopping: false,
             http_unverifiable: None,
+            refusals: BTreeMap::new(),
         }),
         wake: Condvar::new(),
         next_client: AtomicU64::new(1),
@@ -1258,6 +1306,7 @@ fn handle_connection(hub: &Arc<Hub>, mut stream: UnixStream) {
             );
         }
         Some("attach") => attach(hub, stream, reader, &hello),
+        Some("attach_by_name") => attach_by_name(hub, stream, reader, &hello),
         _ => {}
     }
 }
@@ -1338,6 +1387,8 @@ fn status(hub: &Arc<Hub>) -> Value {
         "connections": hub.connections.load(Ordering::Acquire),
         "upstreams": upstreams,
         "http_unverifiable": state.http_unverifiable,
+        "trusted_attach": hub.config.trusted.is_some(),
+        "refusals": state.refusals,
         "unhealthy": unhealthy,
         "counters": counters,
     })
@@ -1436,29 +1487,108 @@ fn new_upstream(hub: &Arc<Hub>, key: &str, spec: Spec) -> Arc<Upstream> {
     })
 }
 
-fn attach(
+fn attach(hub: &Arc<Hub>, mut stream: UnixStream, reader: BufReader<UnixStream>, hello: &Value) {
+    let name = hello.get("name").and_then(Value::as_str).unwrap_or("");
+    if hello.get("build").and_then(Value::as_str) != Some(build_identity().as_str()) {
+        hub.refuse_attach(&mut stream, name, "build_mismatch");
+        return;
+    }
+    if !hub.config.accept_client_commands {
+        hub.refuse_attach(&mut stream, name, "client_commands_refused");
+        return;
+    }
+    let Some((key, spec)) = spec_from_hello(hello) else {
+        hub.refuse_attach(&mut stream, name, "invalid_attach");
+        return;
+    };
+    attach_spec(hub, stream, reader, key, spec);
+}
+
+/// Attach by name: the client names a server and the hub resolves it from
+/// trusted configuration. The peer is checked first, and nothing the client
+/// sent is ever run (see [`super::hub_trust`]).
+fn attach_by_name(
+    hub: &Arc<Hub>,
+    mut stream: UnixStream,
+    reader: BufReader<UnixStream>,
+    hello: &Value,
+) {
+    let name = hello.get("name").and_then(Value::as_str).unwrap_or("");
+    let Some(trusted) = &hub.config.trusted else {
+        hub.refuse_attach(&mut stream, name, "by_name_unsupported");
+        return;
+    };
+    // The peer first: a refused peer learns nothing about the configuration.
+    if let Err(code) = trusted.peers.inspect(&stream, transport::owner()) {
+        hub.refuse_attach(&mut stream, name, code);
+        return;
+    }
+    if hello.get("build").and_then(Value::as_str) != Some(build_identity().as_str()) {
+        hub.refuse_attach(&mut stream, name, "build_mismatch");
+        return;
+    }
+    let request = match ByName::from_hello(hello) {
+        Ok(request) => request,
+        Err(code) => {
+            hub.refuse_attach(&mut stream, name, code);
+            return;
+        }
+    };
+    let resolved = match trusted.resolver.resolve(&request) {
+        Ok(resolved) => resolved,
+        Err(refusal) => {
+            if !refusal.detail.is_empty() {
+                eprintln!(
+                    "aethyme mcp hub: refused {:?}: {} ({})",
+                    request.name, refusal.detail, refusal.code
+                );
+            }
+            hub.refuse_attach(&mut stream, &request.name, refusal.code);
+            return;
+        }
+    };
+    let Resolved {
+        key,
+        name,
+        argv,
+        cwd,
+        env,
+        http,
+    } = resolved;
+    let (http_path, http_auth) = match http {
+        Some((path, auth)) => (Some(path), Some(auth)),
+        None => (None, None),
+    };
+    let digest = spec_digest(&argv, &cwd, &env, http_path.as_deref(), http_auth.as_ref());
+    attach_spec(
+        hub,
+        stream,
+        reader,
+        key,
+        Spec {
+            name,
+            argv,
+            cwd,
+            env,
+            digest,
+            http_path,
+            http_auth,
+        },
+    );
+}
+
+fn attach_spec(
     hub: &Arc<Hub>,
     mut stream: UnixStream,
     mut reader: BufReader<UnixStream>,
-    hello: &Value,
+    key: String,
+    spec: Spec,
 ) {
     let refuse = |stream: &mut UnixStream, reason: &str| {
         crate::warn_unrecorded(
             "refuse an MCP hub attach",
             stream.write_all(&hello_reply(false, Some(reason))),
         );
-    };
-    if hello.get("build").and_then(Value::as_str) != Some(build_identity().as_str()) {
-        refuse(&mut stream, "build_mismatch");
-        return;
-    }
-    if !hub.config.accept_client_commands {
-        refuse(&mut stream, "client_commands_refused");
-        return;
-    }
-    let Some((key, spec)) = spec_from_hello(hello) else {
-        refuse(&mut stream, "invalid_attach");
-        return;
     };
     let name = spec.name.clone();
     let digest = spec.digest.clone();

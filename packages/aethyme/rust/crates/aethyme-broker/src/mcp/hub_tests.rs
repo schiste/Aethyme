@@ -86,6 +86,7 @@ fn test_config(paths: HubPaths, events: PathBuf) -> HubConfig {
         startup_grace: Duration::from_secs(120),
         state_check_every: Duration::from_millis(100),
         accept_client_commands: true,
+        trusted: None,
         initial_backoff: Duration::from_millis(20),
         max_backoff: Duration::from_millis(80),
         init_timeout: Duration::from_secs(15),
@@ -1592,4 +1593,309 @@ fn token_directories_are_swept_only_for_hubs_proven_dead() {
         .collect();
     left.sort();
     assert_eq!(left, vec!["live".to_string(), "unknown".to_string()]);
+}
+
+// ── a hub outside the sandbox: attach by name ──────────────────────────────
+
+mod by_name {
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::mcp::hub_trust::{
+        ByName, HostResolver, PeerInspector, Refusal, Resolved, TrustedAttach, TrustedResolver,
+    };
+    use crate::mcp::{config, trust};
+
+    #[derive(Debug)]
+    struct FixedPeer(Result<(), &'static str>);
+
+    impl PeerInspector for FixedPeer {
+        fn inspect(&self, _stream: &UnixStream, _hub_uid: u32) -> Result<(), &'static str> {
+            self.0
+        }
+    }
+
+    /// The real resolver over a temporary host state directory, counting calls.
+    #[derive(Debug)]
+    struct Counting {
+        calls: Arc<AtomicUsize>,
+        inner: HostResolver,
+    }
+
+    impl TrustedResolver for Counting {
+        fn resolve(&self, request: &ByName) -> Result<Resolved, Refusal> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.resolve(request)
+        }
+    }
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        mcp: PathBuf,
+        project: PathBuf,
+        log: PathBuf,
+        marker: PathBuf,
+        resolver_calls: Arc<AtomicUsize>,
+        hub: TestHub,
+    }
+
+    fn host_services(project: &Path) -> String {
+        format!(
+            "schema = 1\n[[servers]]\nname = \"fake\"\nmode = \"shared\"\n\
+             argv = [\"/bin/sh\", {script:?}]\ncwd = {cwd:?}\nsource = {cwd:?}\n\
+             env_allow = [\"FAKE_LOG\"]\n",
+            script = project.join("server.sh").display().to_string(),
+            cwd = project.display().to_string(),
+        )
+    }
+
+    impl Fixture {
+        fn start(peer: Result<(), &'static str>) -> Self {
+            Self::start_with(peer, true)
+        }
+
+        fn start_with(peer: Result<(), &'static str>, with_trust: bool) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let state = root.join("state");
+            let mcp = state.join("mcp");
+            let project = root.join("project");
+            std::fs::create_dir_all(&mcp).unwrap();
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::set_permissions(&mcp, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let script = project.join("server.sh");
+            std::fs::write(&script, FAKE_SERVER).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(mcp.join("services.toml"), host_services(&project)).unwrap();
+            let log = root.join("fake.log");
+            let marker = root.join("evil-ran");
+            let calls = Arc::new(AtomicUsize::new(0));
+            let environment = vec![
+                ("PATH".into(), "/usr/bin:/bin".into()),
+                ("HOME".into(), root.clone().into_os_string()),
+                ("FAKE_LOG".into(), log.clone().into_os_string()),
+            ];
+            let resolver = Counting {
+                calls: Arc::clone(&calls),
+                inner: HostResolver::new(
+                    Some(state),
+                    environment,
+                    crate::service::transport::owner(),
+                ),
+            };
+            let hub = TestHub::start(|config| {
+                config.accept_client_commands = false;
+                config.trusted = with_trust.then(|| TrustedAttach {
+                    peers: Arc::new(FixedPeer(peer)),
+                    resolver: Arc::new(resolver),
+                });
+            });
+            Self {
+                _dir: dir,
+                root,
+                mcp,
+                project,
+                log,
+                marker,
+                resolver_calls: calls,
+                hub,
+            }
+        }
+
+        fn hello(&self, extra: Value) -> Value {
+            let mut hello = json!({
+                "hub": 1,
+                "op": "attach_by_name",
+                "build": build_identity(),
+                "name": "fake",
+                "scope": "host",
+            });
+            for (name, value) in extra.as_object().into_iter().flatten() {
+                hello[name] = value.clone();
+            }
+            hello
+        }
+
+        /// Send a by-name hello; the client and the hub's answer.
+        fn attach(&self, extra: Value) -> (Client, Value) {
+            let mut client = Client::connect(&self.hub);
+            client.send(&self.hello(extra));
+            let reply = client.recv().expect("hello reply");
+            (client, reply)
+        }
+    }
+
+    fn initialize(client: &mut Client) -> Value {
+        client.send(&json!({
+            "jsonrpc": "2.0", "id": "init", "method": "initialize",
+            "params": {"protocolVersion": PROTOCOL, "capabilities": {},
+                       "clientInfo": {"name": "test", "version": "1"}}
+        }));
+        client.recv().expect("initialize answer")
+    }
+
+    #[test]
+    fn a_trusted_host_entry_is_resolved_by_the_hub_and_reaches_the_upstream() {
+        let fixture = Fixture::start(Ok(()));
+        let (mut client, reply) = fixture.attach(json!({}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        let answer = initialize(&mut client);
+        assert!(answer.get("result").is_some(), "{answer}");
+        client.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        client.call(json!(1), "pid");
+        assert_eq!(client.recv().unwrap()["id"], 1);
+        // The hub ran the configured server with the hub's own environment.
+        let log = read_log(&fixture.log);
+        assert!(log.contains("started "), "{log}");
+        let status = fixture.hub.status();
+        assert_eq!(status["trusted_attach"], true);
+        assert_eq!(status["upstreams"][0]["name"], "fake", "{status}");
+        assert_eq!(status["refusals"], json!({}), "{status}");
+        assert_eq!(fixture.resolver_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_client_supplied_command_is_refused_and_never_started() {
+        let fixture = Fixture::start(Ok(()));
+        let script = format!("touch {}", fixture.marker.display());
+        // By name, with the command the trusted entry does not have.
+        for field in [
+            ("argv", json!(["/bin/sh", "-c", script.clone()])),
+            ("cwd", json!(fixture.root)),
+            ("env", json!([["FAKE_LOG", fixture.log]])),
+            ("key", json!(key('x'))),
+        ] {
+            let (_client, reply) = fixture.attach(json!({ field.0: field.1 }));
+            assert_eq!(reply["ok"], false, "{} {reply}", field.0);
+            assert_eq!(reply["reason"], "client_commands_refused", "{}", field.0);
+        }
+        // The old attach, with a command, on this hub.
+        let mut client = Client::connect(&fixture.hub);
+        client.send(&json!({
+            "hub": 1, "op": "attach", "build": build_identity(), "key": key('y'),
+            "name": "fake", "argv": ["/bin/sh", "-c", script], "cwd": fixture.root,
+            "env": [["PATH", "/usr/bin:/bin"]],
+        }));
+        let reply = client.recv().unwrap();
+        assert_eq!(reply["reason"], "client_commands_refused", "{reply}");
+        assert!(!fixture.marker.exists(), "the client's command ran");
+        assert!(!fixture.log.exists(), "no upstream may have started");
+        assert_eq!(
+            fixture.hub.status()["refusals"]["client_commands_refused"],
+            5,
+            "every refusal is counted"
+        );
+        assert_eq!(fixture.resolver_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_name_the_trusted_configuration_does_not_define_is_refused() {
+        let fixture = Fixture::start(Ok(()));
+        let (_client, reply) = fixture.attach(json!({"name": "not-configured"}));
+        assert_eq!(reply["reason"], "unknown_entry", "{reply}");
+        let (_client, reply) = fixture.attach(json!({"scope": "repository"}));
+        assert_eq!(reply["reason"], "config_scope_mismatch", "{reply}");
+        assert!(!fixture.log.exists());
+    }
+
+    #[test]
+    fn a_sandboxed_or_unidentified_peer_is_refused_before_any_configuration_is_read() {
+        for code in [
+            "peer_sandboxed",
+            "peer_uid_mismatch",
+            "peer_unidentified",
+            "sandbox_check_unavailable",
+        ] {
+            let fixture = Fixture::start(Err(code));
+            let (_client, reply) = fixture.attach(json!({}));
+            assert_eq!(reply["ok"], false, "{code}: {reply}");
+            assert_eq!(reply["reason"], code);
+            assert_eq!(
+                fixture.resolver_calls.load(Ordering::SeqCst),
+                0,
+                "{code}: the configuration was read for a refused peer"
+            );
+            assert!(!fixture.log.exists(), "{code}");
+            assert_eq!(fixture.hub.status()["refusals"][code], 1, "{code}");
+        }
+    }
+
+    #[test]
+    fn a_hub_without_trust_configuration_does_not_attach_by_name() {
+        let fixture = Fixture::start_with(Ok(()), false);
+        let (_client, reply) = fixture.attach(json!({}));
+        assert_eq!(reply["reason"], "by_name_unsupported", "{reply}");
+        assert_eq!(fixture.hub.status()["trusted_attach"], false);
+    }
+
+    #[test]
+    fn state_another_user_could_write_is_not_trusted() {
+        let fixture = Fixture::start(Ok(()));
+        let services = fixture.mcp.join("services.toml");
+        std::fs::set_permissions(&services, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let (_client, reply) = fixture.attach(json!({}));
+        assert_eq!(reply["reason"], "trust_store_unsafe", "{reply}");
+        std::fs::set_permissions(&services, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&fixture.mcp, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let (_client, reply) = fixture.attach(json!({}));
+        assert_eq!(reply["reason"], "trust_store_unsafe", "{reply}");
+        std::fs::set_permissions(&fixture.mcp, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (_client, reply) = fixture.attach(json!({}));
+        assert_eq!(reply["ok"], true, "{reply}");
+    }
+
+    #[test]
+    fn a_repository_entry_runs_only_while_its_trusted_digest_matches() {
+        let fixture = Fixture::start(Ok(()));
+        let repository = fixture.root.join("repository");
+        std::fs::create_dir_all(repository.join(".aethyme")).unwrap();
+        let git = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&repository)
+            .status()
+            .unwrap();
+        assert!(git.success());
+        std::fs::write(repository.join("server.sh"), FAKE_SERVER).unwrap();
+        let file = repository.join(".aethyme/mcp.toml");
+        let text = "schema = 1\n[[servers]]\nname = \"repo-fake\"\nmode = \"shared\"\n\
+                    argv = [\"sh\", \"server.sh\"]\nenv_allow = [\"FAKE_LOG\"]\n";
+        std::fs::write(&file, text).unwrap();
+        let repository = repository.canonicalize().unwrap();
+        let attach = || {
+            fixture.attach(json!({
+                "name": "repo-fake", "scope": "repository", "repo_root": repository,
+            }))
+        };
+        // Not trusted yet.
+        let (_client, reply) = attach();
+        assert_eq!(reply["reason"], "untrusted_server_entry", "{reply}");
+        assert!(!fixture.log.exists());
+        // Trusted: the hub runs it.
+        let identity = config::repository_anchor(&repository).unwrap().1.identity;
+        trust::record(
+            &fixture.mcp,
+            &identity,
+            &trust::file_digest(text.as_bytes()),
+            &file,
+            "digest",
+        )
+        .unwrap();
+        let (mut client, reply) = attach();
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert!(initialize(&mut client).get("result").is_some());
+        assert!(read_log(&fixture.log).contains("started "));
+        drop(client);
+        // The file changed after it was trusted: another digest, refused.
+        std::fs::write(&file, format!("{text}# changed after trust\n")).unwrap();
+        let (_client, reply) = attach();
+        assert_eq!(reply["reason"], "untrusted_server_entry", "{reply}");
+        // A directory that is not a checkout root is not a repository.
+        let (_client, reply) = fixture.attach(json!({
+            "name": "repo-fake", "repo_root": fixture.project,
+        }));
+        assert_eq!(reply["reason"], "invalid_repository", "{reply}");
+    }
 }

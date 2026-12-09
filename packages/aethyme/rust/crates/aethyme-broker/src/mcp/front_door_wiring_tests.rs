@@ -773,3 +773,86 @@ fn a_file_that_already_holds_the_token_is_refused_once_it_becomes_readable() {
     );
     assert!(env_run.files.iter().all(|file| file.state == "repaired"));
 }
+
+// --- masking: strict flag names, nested arrays, arrays of tables ------------
+
+#[test]
+fn only_a_strict_flag_name_is_shown_and_everything_else_is_masked() {
+    use super::front_door_wiring::mask_arg_for_tests as mask;
+    let one = |text: &str| mask(&[text]).remove(0);
+    assert_eq!(one("--headless"), "--headless");
+    assert_eq!(one("-y"), "-y");
+    assert_eq!(one("--token=abc"), "--token=***");
+    assert_eq!(
+        one("--x.y=secret"),
+        "***",
+        "an odd name hides the whole element"
+    );
+    assert_eq!(one("--x y=secret"), "***");
+    assert_eq!(one("-pSECRET"), "-p***");
+    assert_eq!(one("-lc"), "-l***");
+    assert_eq!(one("--"), "***");
+    assert_eq!(one("-"), "***");
+    assert_eq!(one("-1"), "***");
+    assert_eq!(one("positional"), "***");
+    assert_eq!(one("--9bad"), "***");
+    // The element after a secret-like flag is always hidden, even when it
+    // looks like a flag.
+    assert_eq!(
+        mask(&["--token", "--headless", "--ok"]),
+        ["--token", "***", "--ok"]
+    );
+    assert_eq!(
+        mask(&["--header", "--x"]),
+        ["--header", "--x"],
+        "not secret-like: only values are hidden"
+    );
+}
+
+const NESTED_TOML: &str = r#"[mcp_servers.a]
+command = "npx"
+args = ["-pLEAKED-P", "--token=LEAKED-T", "--x.y=LEAKED-XY", ["-nested", "LEAKED-N"], { k = "LEAKED-IT" }]
+extra = [["https://u:LEAKED-U@h.test/x?q=LEAKED-Q"], { url = "https://u:LEAKED-U2@h.test/y?q=LEAKED-Q2", auth = "Bearer LEAKED-B" }, [["deep Bearer LEAKED-D"]]]
+
+[[mcp_servers.a.tools]]
+url = "https://u:LEAKED-U3@h.test/z?q=LEAKED-Q3"
+args = ["-sLEAKED-S", "--api-key=LEAKED-K", "bare-LEAKED"]
+env = { A = "LEAKED-E" }
+note = "Bearer LEAKED-NOTE"
+
+[[mcp_servers.a.tools]]
+args = ["--ok"]
+"#;
+
+#[test]
+fn toml_masking_reaches_nested_arrays_inline_tables_and_arrays_of_tables() {
+    use super::front_door_wiring::masked_for_tests as masked;
+    let text = masked(FileKind::Codex, NESTED_TOML);
+    assert!(!text.contains("LEAKED"), "a value leaked:\n{text}");
+    assert!(text.contains("\"-p***\""), "{text}");
+    assert!(text.contains("\"--token=***\""), "{text}");
+    assert!(text.contains("h.test/x?***"), "{text}");
+    assert!(text.contains("h.test/z?***"), "{text}");
+    assert!(text.contains("\"--ok\""), "a plain flag stays:\n{text}");
+    assert!(
+        text.contains("[[mcp_servers.a.tools]]"),
+        "structure kept:\n{text}"
+    );
+}
+
+#[test]
+fn json_masking_reaches_nested_arrays_and_objects_the_same_way() {
+    use super::front_door_wiring::masked_for_tests as masked;
+    let text = masked(
+        FileKind::ClaudeUser,
+        r#"{"mcpServers": {"a": {
+            "args": ["-pLEAKED-P", "--token=LEAKED-T", "--x.y=LEAKED-XY", ["LEAKED-N"], {"k": "LEAKED-O"}],
+            "extra": [[{"url": "https://u:LEAKED-U@h.test/x?q=LEAKED-Q"}], "Bearer LEAKED-B"]
+        }}}"#,
+    );
+    assert!(!text.contains("LEAKED"), "a value leaked:\n{text}");
+    assert!(
+        text.contains("-p***") && text.contains("--token=***"),
+        "{text}"
+    );
+}

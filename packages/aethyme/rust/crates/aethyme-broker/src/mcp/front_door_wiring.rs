@@ -623,26 +623,93 @@ fn render_claude_settings(text: &str, wiring: &Wiring) -> Result<(String, Vec<Ch
 // ---------------------------------------------------------------------------
 // Masking, for the diff only
 
+const SECRET_WORDS: [&str; 6] = ["token", "key", "secret", "password", "auth", "credential"];
+
+fn secretive(flag: &str) -> bool {
+    let lower = flag.to_ascii_lowercase();
+    SECRET_WORDS.iter().any(|word| lower.contains(word))
+}
+
+/// `--name` made of letters, digits and dashes, starting with a letter.
+fn long_flag_name(name: &str) -> bool {
+    name.strip_prefix("--").is_some_and(|rest| {
+        rest.chars()
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic())
+            && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    })
+}
+
+/// Exactly a flag name: `--name` or `-` plus one letter.
+fn strict_flag(text: &str) -> bool {
+    long_flag_name(text)
+        || text
+            .strip_prefix('-')
+            .is_some_and(|rest| rest.len() == 1 && rest.chars().all(|c| c.is_ascii_alphabetic()))
+}
+
 /// A command-line argument for the diff. Credentials hide in values in too
-/// many shapes (`--header X`, `-e NAME=v`, `sh -c "<script>"`, a token as a
+/// many shapes (`--header X`, `-e NAME=v`, `-pSECRET`, `sh -c "<script>"`, a
 /// bare positional) to find them, so every value is hidden and only flag
-/// names remain: `--flag=value` becomes `--flag=***`, a bare `--flag` stays,
-/// and anything else is `***`.
+/// names remain: a strict flag name stays, `--name=value` becomes
+/// `--name=***` (only for a plain name), an attached short option `-Xvalue`
+/// becomes `-X***`, and everything else is `***`.
 fn mask_arg(text: &str) -> String {
-    if text.starts_with('-') && text.len() > 1 {
-        match text.split_once('=') {
-            Some((flag, _)) => format!("{flag}=***"),
-            None => text.to_string(),
-        }
-    } else {
-        "***".to_string()
+    if strict_flag(text) {
+        return text.to_string();
+    }
+    if let Some((name, _)) = text.split_once('=')
+        && long_flag_name(name)
+    {
+        return format!("{name}=***");
+    }
+    let mut chars = text.chars();
+    if chars.next() == Some('-')
+        && let Some(letter) = chars.next().filter(char::is_ascii_alphabetic)
+        && text.len() > 2
+    {
+        return format!("-{letter}***");
+    }
+    "***".to_string()
+}
+
+/// `mask_arg` over a whole argument list. The element after a secret-like
+/// flag is always `***`, whatever it looks like.
+fn mask_arg_list(items: &[String]) -> Vec<String> {
+    let mut after_secret = false;
+    items
+        .iter()
+        .map(|text| {
+            if after_secret {
+                after_secret = false;
+                return "***".to_string();
+            }
+            after_secret = strict_flag(text) && secretive(text);
+            mask_arg(text)
+        })
+        .collect()
+}
+
+fn hide_json(value: &mut Value) {
+    match value {
+        Value::String(text) => *text = "***".into(),
+        Value::Array(items) => items.iter_mut().for_each(hide_json),
+        Value::Object(map) => map.values_mut().for_each(hide_json),
+        _ => {}
     }
 }
 
 fn mask_args(args: &mut [Value]) {
-    for argument in args {
-        if let Some(text) = argument.as_str().map(mask_arg) {
+    let texts: Vec<String> = args
+        .iter()
+        .map(|argument| argument.as_str().unwrap_or_default().to_string())
+        .collect();
+    let masked = mask_arg_list(&texts);
+    for (argument, text) in args.iter_mut().zip(masked) {
+        if argument.is_string() {
             *argument = Value::String(text);
+        } else {
+            hide_json(argument);
         }
     }
 }
@@ -667,6 +734,17 @@ fn mask_url(text: &str) -> String {
         None => (tail, ""),
     };
     format!("{scheme}://{userinfo}{host}{path}{trailer}")
+}
+
+#[cfg(test)]
+pub fn mask_arg_for_tests(items: &[&str]) -> Vec<String> {
+    let owned: Vec<String> = items.iter().map(ToString::to_string).collect();
+    mask_arg_list(&owned)
+}
+
+#[cfg(test)]
+pub fn masked_for_tests(kind: FileKind, text: &str) -> String {
+    masked(kind, text)
 }
 
 #[cfg(test)]
@@ -711,6 +789,19 @@ fn mask_json_value(key: &str, value: &mut Value) {
     }
 }
 
+fn hide_toml(value: &mut toml_edit::Value) {
+    match value {
+        toml_edit::Value::String(_) => *value = toml_edit::Value::from("***"),
+        toml_edit::Value::Array(array) => array.iter_mut().for_each(hide_toml),
+        toml_edit::Value::InlineTable(table) => {
+            for (_, child) in table.iter_mut() {
+                hide_toml(child);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn mask_toml_value(value: &mut toml_edit::Value, key: &str) {
     match value {
         toml_edit::Value::String(text) => {
@@ -719,19 +810,23 @@ fn mask_toml_value(value: &mut toml_edit::Value, key: &str) {
                 *value = toml_edit::Value::from(masked);
             }
         }
+        toml_edit::Value::Array(array) if key == "args" => {
+            let texts: Vec<String> = array
+                .iter()
+                .map(|slot| slot.as_str().unwrap_or_default().to_string())
+                .collect();
+            let masked = mask_arg_list(&texts);
+            for (slot, text) in array.iter_mut().zip(masked) {
+                if slot.is_str() {
+                    *slot = toml_edit::Value::from(text);
+                } else {
+                    hide_toml(slot);
+                }
+            }
+        }
         toml_edit::Value::Array(array) => {
             for slot in array.iter_mut() {
-                let Some(text) = slot.as_str().map(str::to_string) else {
-                    continue;
-                };
-                let masked = if key == "args" {
-                    mask_arg(&text)
-                } else {
-                    mask_text(&text)
-                };
-                if masked != text {
-                    *slot = toml_edit::Value::from(masked);
-                }
+                mask_toml_value(slot, key);
             }
         }
         toml_edit::Value::InlineTable(table) => {
@@ -748,19 +843,27 @@ fn mask_toml_value(value: &mut toml_edit::Value, key: &str) {
     }
 }
 
+fn mask_toml_table(table: &mut dyn toml_edit::TableLike, key: &str) {
+    let mask_all = MASK_ALL_VALUES.contains(&key);
+    let keys: Vec<String> = table.iter().map(|(name, _)| name.to_string()).collect();
+    for name in keys {
+        let Some(child) = table.get_mut(&name) else {
+            continue;
+        };
+        if mask_all && child.as_value().is_some_and(toml_edit::Value::is_str) {
+            *child = toml_edit::value("***");
+        } else {
+            mask_toml(child, &name);
+        }
+    }
+}
+
 fn mask_toml(item: &mut toml_edit::Item, key: &str) {
     if let Some(table) = item.as_table_like_mut() {
-        let mask_all = MASK_ALL_VALUES.contains(&key);
-        let keys: Vec<String> = table.iter().map(|(name, _)| name.to_string()).collect();
-        for name in keys {
-            let Some(child) = table.get_mut(&name) else {
-                continue;
-            };
-            if mask_all && child.as_value().is_some_and(toml_edit::Value::is_str) {
-                *child = toml_edit::value("***");
-            } else {
-                mask_toml(child, &name);
-            }
+        mask_toml_table(table, key);
+    } else if let Some(tables) = item.as_array_of_tables_mut() {
+        for table in tables.iter_mut() {
+            mask_toml_table(table, key);
         }
     } else if let Some(value) = item.as_value_mut() {
         mask_toml_value(value, key);
