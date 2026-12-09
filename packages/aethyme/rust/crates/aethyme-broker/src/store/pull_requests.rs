@@ -1113,7 +1113,7 @@ impl BrokerStore {
             Some(payload),
         )?;
         let message = format!(
-            "Session {requester} requested that you release a lease (request {id}). Inspect the request and decide whether to release it: aethyme broker status --session {holder}. To acknowledge: aethyme broker advanced leases ack {id} --session {holder}; to decline: aethyme broker advanced leases decline {id} --session {holder} --reason \"<reason>\"."
+            "Session {requester} sent you an optional heads-up about a lease (request {id}). No reply is needed and nothing is waiting on you: a lease never stops anyone editing, and the sender keeps working in its own worktree. Release it only if you are done with the path (aethyme broker advanced leases ack {id} --session {holder}); otherwise ignore this note or decline: aethyme broker advanced leases decline {id} --session {holder} --reason \"<reason>\". Details: aethyme broker status --session {holder}."
         );
         let fingerprint = format!("lease-release-request:{id}");
         tx.execute(

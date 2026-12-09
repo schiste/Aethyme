@@ -167,7 +167,7 @@ pub(super) fn render_lease_plan(report: &crate::LeasePlan, json: bool) -> Result
 
 fn render_lease_coverage(report: &crate::leases::LeaseCoverageReport) {
     out!(
-        "Lease coverage for session {}: {} missing explicit claim(s)",
+        "Lease coverage for session {}: {} path(s) without an explicit note of intent (optional; editing needs none)",
         report.session_id,
         report.missing_count
     );
@@ -190,11 +190,11 @@ fn render_lease_coverage(report: &crate::leases::LeaseCoverageReport) {
             continue;
         }
 
-        out!("  {} — missing explicit claim", entry.path);
+        out!("  {} — no explicit note of intent (optional)", entry.path);
         if let Some(claim) = &entry.exact_claim {
             let claim = crate::broker::shell_quote(claim);
             out!(
-                "    exact claim: aethyme broker advanced leases claim {} --session {}",
+                "    optional exact claim: aethyme broker advanced leases claim {} --session {}",
                 claim,
                 report.session_id
             );
@@ -202,7 +202,7 @@ fn render_lease_coverage(report: &crate::leases::LeaseCoverageReport) {
         if let Some(claim) = &entry.recursive_claim {
             let claim = crate::broker::shell_quote(claim);
             out!(
-                "    recursive claim: aethyme broker advanced leases claim {} --session {}",
+                "    optional recursive claim: aethyme broker advanced leases claim {} --session {}",
                 claim,
                 report.session_id
             );
@@ -742,7 +742,7 @@ pub(super) fn run_leases(parsed: Parsed) -> Result<(), UsageError> {
                     );
                 }
                 out!(
-                    "These requests are informational: path leases never block your edits or submit, so there is nothing to wait for. Coordinate with the holder only if you change the same lines."
+                    "These requests are optional heads-ups: keep working in your own worktree and do not wait for a reply. The holder may ignore them, and a path lease never blocks your edits or submit. Coordinate with the holder only if you change the same lines."
                 );
             }
         }

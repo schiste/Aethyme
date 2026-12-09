@@ -2067,7 +2067,7 @@ impl Broker {
                 severity: StatusAdviceSeverity::Notice,
                 reason: "another session asked this session to release a lease",
                 summary: format!(
-                    "session {} asked session {} to release {} (request {}); this is advisory and does not block edits in separate worktrees: {}",
+                    "session {} asked session {} to release {} (request {}); optional heads-up, no reply needed; the sender is not waiting and no lease blocks edits: {}",
                     request.requester_session_id,
                     request.holder_session_id,
                     request.path,

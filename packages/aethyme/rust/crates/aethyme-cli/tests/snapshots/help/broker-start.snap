@@ -2,7 +2,8 @@ exit: 0
 --- stdout
   aethyme broker start --task <text> [--short-name <name>] [--new] [--base <ref>|--stack-on <session-id>] [--pull-request <number>] [--path <repo-path>]... [--agent <name-and-email>] [--repo-name <name>] [--tab-name <name>] [--ai-provider <provider>] [--json]
       Create a broker-managed worktree + branch and register a session,
-      atomically claiming every reviewed --path, but do not spawn a process.
+      recording every reviewed --path as an optional note of intent (no claim
+      is needed to edit), but do not spawn a process.
       Prefer this over adopting the main
       checkout for agent work; it isolates the git index and worktree.
       --agent as in adopt (see above).
@@ -28,7 +29,8 @@ exit: 0
       session worktree to the exact integration tip;
       --replace-stale closes it and registers fresh; policy may reclaim known ignored build artifacts;
       neither flag = error listing your options. Every --path is validated
-      and claimed explicitly in the same transaction as create/reuse.
+      and recorded as an optional note of intent in the same transaction as
+      create/reuse; editing needs no claim.
 
   `start --reuse`, `start --replace-stale` and `start --adopt` register an
   existing worktree (formerly `adopt`); `start --cmd` also spawns a process
