@@ -3098,6 +3098,19 @@ are running ...", with exit 6 (environment); a refusal waiting cannot resolve
 exits as refused. Renaming the pool, the file or the key breaks hosts that set
 or read them.
 
+Changed 2026-12-08 (install-slot lifetime and recovery). The install slot's
+lease lifetime is 300 seconds, not 30: under load the ten-second heartbeat
+slipped past 30 seconds, the lease was quarantined, and every later renewal
+failed (574 `install_slot_renewal_failed` in 35 preparations on the busiest
+repository in one week). A dead holder is still reclaimed by its process id.
+A renewal that fails now releases the lost lease and asks for a new slot
+without waiting, so a running install keeps a counted slot; if the pool
+admits none, the install continues as before. The warning prints once per
+loss. New span `install_slot_reacquire`; new counters (zero timing)
+`install_slot_reacquired` and `install_slot_reacquire_refused`;
+`install_slot_renewal_failed` keeps counting each failed renewal, and
+`install_slot.renewal_failures` counts renewals that left no slot held.
+
 ### Shared package-manager content caches
 
 A `repository_shared` preparation step may opt into `shared_package_caches`
@@ -6044,6 +6057,20 @@ while the session's own view is still fresh and no notes await delivery. Peer
 lease and scope changes remain visible at these boundaries. An ambiguous
 registration, due own-view check or unread note takes the full hook route.
 
+`primary_checkout_edit_warned` and `primary_checkout_commit_warned` count the
+pre-tool warnings that tell an agent it is editing, or running `git commit`,
+`git merge` or `git rebase` on the default branch, in a repository's primary
+checkout instead of a session worktree. Each is recorded once per tool call
+that produced the warning (counts only appear in command metrics when hook
+output measurement is on, like every hook phase). `hook_primary_checkout_sessions`
+times the one session-table read that tells a session adopted on the primary
+checkout (silent) from a stray edit; it is absent when nothing was found.
+Classification itself is filesystem-only (`.git` directory versus file, the
+`.aethyme` directory, `.git/HEAD`, `.git/refs/remotes/origin/HEAD`, root
+`.gitignore` and `.git/info/exclude`): no subprocess and no database read. The
+hook output is an `additionalContext` envelope, never a `permissionDecision`;
+no new event, field or manifest matcher is introduced.
+
 ### Exact batch verification
 
 `broker submit batch <base> <session=head>... --session <coordinator> --json`
@@ -7209,3 +7236,68 @@ Changed 2026-12-06 (whole-inventory artifact-use reconcile). `.aethyme/run/artif
 - Spans: `artifact_use_reconcile`, `artifact_use_reconcile_list`, `artifact_use_reconcile_world`, `artifact_use_reconcile_prescan`, `artifact_use_reconcile_plan` (the lock-free plan of one key's removals), `artifact_use_reconcile_gather` (a key's lock-free process proofs), `artifact_use_reconcile_process_snapshot` (the single open-file snapshot), `artifact_use_layout_release` (the hook). Counters: `artifact_use_reconcile_examined` (keys), `_kept_live` (keys with a held lock), `_kept_producer_alive` (markers), `_kept_unproven` (markers or keys), `_kept_volume_absent`, `_kept_repair_unproven`, `_markers_removed`, `_layout_removed`, `_layout_repaired`, `_unplanned_removal_refused`, `_failed`, `_pass_failed`, `artifact_use_reconcile_skipped_not_due`, `artifact_use_layout_removed_at_retirement`, `artifact_use_layout_release_failed`. Attachment `artifact_use_reconcile` carries the pass summary (without the per-marker verdicts). Plan counts for `markers_removed`, `layout_removed` and `layout_repaired` are what an apply would do. The strict per-session `gc artifact-use reconcile` lane is unchanged.
 
 Changed 2026-12-06 (gate identity-capture failure no longer leaks its marker). When a gate's child was dispatched but `ProcessStartIdentity::capture` failed, the marker file stayed `pre_dispatch` and `finish_verified_quiescence` refused to remove it. The gate now kills the child's process group, reaps the child (`Child::wait`) and confirms the group absent, then clears the marker through `ArtifactUseProducer::finish_reaped_without_identity(&mut Child)`, which refuses unless the child is reaped and its group (the child's PID, as the gate creates it) is confirmed absent. Anything else keeps the marker as before. Counter: `artifact_use_marker_cleared_after_capture_failure` (one event per marker cleared this way). A producer that did capture an identity still settles through `finish_verified_quiescence`.
+
+Changed 2026-12-08 (background cleanup churn, measured on Mockup 2026-12-02 to 12-08). Three changes, each with its counter or span:
+
+- Broker open attribution. `broker_open_policy_and_preparation` is split into the spans `open_worktree_root_validation` (the bound-root checks and the host registry lookup), `open_preparation_cache_root` (the host-resource lease and the cache-root marker) and `open_collaboration_fence`. Nine `gc` runs spent 27.2 of the 27.6 hours the phase took in that week (one 11 h run, `broker_open` 39.6M ms) with a few seconds of CPU, while 5,000 other commands opened normally in the same hours; the phase had no child spans, so the stalled step could not be named. The next stall names it. Span names never carry a path or a repository.
+- Retirement rerun. A worker's retirement run that leaves both laps to the live lane process (`closed_stop` = `not_reached_lane_process`) no longer counts those unfinished laps as its own work, so its next run is due in 10 minutes (`RETIRE_IDLE_RECHECK_MS`) instead of 1 minute, unless the trash, a strip pass, the park pass or the scratch pass still has work. A closed session or a trash entry still requests a run at once. Counter `checkout_retirement_next_run_lane_owned`: one event per run whose next run was moved to the idle recheck by this rule.
+- Trash catch-up busy backoff. While another deleter holds the host deleter lock, the catch-up lane's wait between slice attempts grows 1, 2, 4, 8, then 16 seconds (it was a flat 1 s; the 120 s `deleter_busy` bound is unchanged), and resets after a slice that ran. Counter `checkout_trash_catchup_busy_backoff`: one event per lengthened wait. The existing `busy_retries` field of `checkout_trash_catchup` counts the attempts.
+
+## Cheaper `status` and `exec`; a wrapped command's failure is not an Aethyme error (2026-12-08)
+
+Measured on Mockup, 2026-12-02 to 12-08 (`.aethyme/logs/command-metrics.jsonl`): `status` 9,354 calls and 26 h, of which the `--full` form was 2,770 calls and 15.5 h (p50 12.9 s, 2.8 MB of JSON); `exec` 54.8k calls with about 1.8 s of wrapper overhead each.
+
+- **`exec` exit reporting (contract decision: change).** When the wrapped command ran, was not timed out, and the ownership audit passed but the command exited non-zero, `broker advanced exec` no longer prints `Error: guarded exec: the command ran and exited N`. It prints one neutral line on stderr, `exec: command exited N` (`exec: command ended by a signal` when a signal ended it), and exits with the command's own code (1 when there is none, or when the code does not fit 1 to 255). The `--json` report on stdout is unchanged (`outcome` is still `command_failed`). Because the exit code is now the command's own, a code that equals an Aethyme class (2 usage, 3 refused, and so on) is the command's; read `outcome` from `--json` to tell them apart. Guard violations, timeouts and audit failures remain errors with their previous messages and exit code 1. The recorded `broker.command.failed` event keeps the class `wrapped_command_failed`, now without a message.
+- **Spawn hint.** A spawn failure with `NotFound` for a single argument that contains whitespace or shell metacharacters appends `; pass the command as separate arguments, or use `-- sh -c '<cmd>'``. Other spawn errors are unchanged.
+- **New spans** (names carry no paths or ids), inside `status` without `--session`: `status_gone_lease_holders`, `status_stale_lease_requests`, `status_stale_session_advice`, `status_checkout_capacity_advice`, `status_shared_cache_advice`, `status_package_store_advice`, `status_runtime_probe_advice`, `status_gc_service_advice`, `status_environment_advice`, `status_record_advisories`, `status_advisory_summary`. They cover the untimed gap between `total` and `build_total` in the full form. Inside `build_status`: `status_recorded_pr_overlap`, `status_duplicate_work`, `status_inactive_pr_owner`, `status_ownership_claims`, `status_lease_release_requests` (the full-history `lease.released` scan; on Mockup it is the largest remaining untimed cost, 6-11 s in a debug build, and is the next candidate).
+- **Stale-request grant reads pending requests only.** `grant_stale_lease_requests` (inside `status_stale_lease_requests`) used the full-history `lease_release_requests()` and now uses the pending-only read. It measured 7.5 s in one full run on Mockup and about 0.4 s after the change.
+- **Resource-lease blockers.** `blockers_resource_lease_owners` now maps leases to sessions by the recorded worktree path digest first and adds the canonical-path digest (one `stat` chain per live checkout, counter `blockers_resource_lease_owner_canonicalized`) only when a lease of this repository names no recorded path.
+
+## Countable failure reasons in command metrics (2026-12-08)
+
+Contract decision: `introduce`. `.aethyme/logs/command-metrics.jsonl` rows for a
+command that ended `refused`, `failed`, `environment_failure` or
+`outcome_unknown` carry a new additive string field, `outcome_reason`. A
+`succeeded` or `interrupted` row never has it (an interrupted row keeps its
+`interrupted` object). Readers that do not know the field ignore it.
+
+- **Derivation.** Never from message text, paths, ids or task text. A typed
+  `BrokerOpError` that reaches the CLI through `?` (one conversion point in
+  `UsageError::from`) records the snake-case name of its variant, one wrapped
+  enum level deep: `AdoptMainCheckoutRefused` is `adopt_main_checkout_refused`,
+  `Git(TimedOut {..})` is `git_timed_out`, `Preparation(HostResource(..))` is
+  `preparation_host_resource`. Only type identifiers are read, so the set is
+  bounded by the error enums and no field value can reach a row. The first
+  reason set during a command wins. This covers every command that fails with
+  a typed error: `start`, `push`, `submit`, `finish`, `sync`, `commit`,
+  `prepare`, `gh`, `git` and `exec`.
+- **Submission results** that are not errors set a fixed code:
+  `submission_conflict`, `gate_failed`, `gate_environment_failure`,
+  `gate_verification_deferred`.
+- **Fallback** when no typed error classified the exit (an untyped message, a
+  `SilentExit`): the exit class, `usage` (2), `refused_unclassified` (3),
+  `verification_failed` (4), `outcome_unknown_unclassified` (5),
+  `environment_unclassified` (6), `failed_unclassified` (anything else). A
+  rising `*_unclassified` count names the next error to type.
+- **Counting.** `jq -r 'select(.outcome!="succeeded") | [.command,.outcome,.outcome_reason]|@tsv'`
+  then `sort | uniq -c`.
+- Code: `exit_status::reason_for_broker_error`,
+  `exit_status::fallback_reason_for_exit`, `cli::telemetry::set_outcome_reason`.
+  Tests: `exit_status::tests::reasons_come_from_variant_names_never_field_values`
+  and `outcome_reason_cli::a_refusal_records_its_typed_reason_and_a_success_records_none`.
+
+## Finish: bounded submission plan for the unsubmitted-commit count (2026-12-08)
+
+`finish` counted unsubmitted commits by building a submission plan against the
+integration branch. Local promotion is retired, so that branch is a frozen ref:
+on Mockup it was 29,377 commits behind the default branch, the plan walked and
+patch-hashed all of them (`git log -p --no-walk --stdin`), and the span
+`head_delivery_unsubmitted_count` totalled 20,000 s over 1,060 finishes (median
+71 s, 4 runs of 600 s that hit the git deadline). The plan is now built only
+when both directions between integration and HEAD are at most
+`HEAD_DELIVERY_PLAN_WALK_BOUND` (1,024) commits; otherwise the plain
+`diff_base..HEAD` count answers.
+
+- Counter `head_delivery_plan_skipped_unbounded`: one per finish that skipped
+  the plan for being over the bound. Span `head_delivery_unsubmitted_count`
+  is unchanged and now shows the remaining cost.

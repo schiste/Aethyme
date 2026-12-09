@@ -3638,6 +3638,15 @@ Content that differs from the recorded generated receipt is classified as
 customized and requires an explicit preserve, merge, or replace resolution;
 neither deploy nor upgrade silently treats it as a known generated version.
 
+`upgrade plan` classifies by content only; it records no managed-state digest.
+A generated document whose body still matches its own `policy-sha256` receipt
+is a known generated version even when it predates the current template or
+overrides, and a `.aethyme/gates.toml` already at the current schema is left
+unchanged by the migration, so neither needs a resolution. A hand-edited
+policy file blocks only when a migration is pending. On a current schema
+`upgrade apply` rewrites nothing, so the same file is reported as a warning
+and there is no blocker to clear; no resolution file is needed.
+
 `repo deploy-skills` is now a compatibility path that deploys only the static
 runtime navigation skill. For real repositories, prefer
 `aethyme deploy --repo /path/to/repo`.
