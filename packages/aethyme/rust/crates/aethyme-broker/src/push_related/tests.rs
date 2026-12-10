@@ -287,6 +287,72 @@ fn a_changed_tsconfig_is_partial_not_a_full_reparse() {
 }
 
 #[test]
+fn a_changed_data_file_lists_the_tests_that_read_it_and_the_tests_of_its_readers() {
+    let fixture = Fixture::new();
+    fixture.write("config/budgets.json", "{\"a\": 1}\n");
+    fixture.write(
+        "scripts/check.mjs",
+        "import fs from 'node:fs';\nexport const load = () => fs.readFileSync('config/budgets.json');\n",
+    );
+    fixture.write(
+        "scripts/check.test.mjs",
+        "import { load } from './check.mjs';\n",
+    );
+    fixture.write(
+        "ui/perf.test.tsx",
+        "import fs from 'node:fs';\nfs.readFileSync('config/budgets.json');\n",
+    );
+    fixture.publish_main("main");
+    fixture.write("config/budgets.json", "{\"a\": 2}\n");
+    let head = fixture.commit("change the budgets");
+
+    let block = fixture.block(&head).expect("a block");
+    let file = entry(&block, "config/budgets.json");
+    assert_eq!(
+        paths(&file["tests"]),
+        vec!["ui/perf.test.tsx", "scripts/check.test.mjs"]
+    );
+    assert_eq!(paths(&file["importers"]), vec!["scripts/check.mjs"]);
+    assert_eq!(
+        block.tests,
+        vec!["ui/perf.test.tsx", "scripts/check.test.mjs"]
+    );
+    assert_eq!(block.json["unsupported_changed"]["count"], 0);
+}
+
+#[test]
+fn a_config_wide_change_is_a_marker_with_a_scope_not_a_list_of_tests() {
+    let fixture = Fixture::new();
+    fixture.write("apps/web/package.json", "{\"name\": \"web\"}\n");
+    fixture.write("apps/web/vitest.config.ts", "export default {};\n");
+    for number in 0..30 {
+        fixture.write(&format!("apps/web/src/c{number}.test.ts"), "export {};\n");
+    }
+    fixture.write("apps/other/src/x.test.ts", "export {};\n");
+    fixture.publish_main("main");
+    fixture.write(
+        "apps/web/package.json",
+        "{\"name\": \"web\", \"dependencies\": {\"x\": \"1\"}}\n",
+    );
+    let head = fixture.commit("add a dependency");
+
+    let block = fixture.block(&head).expect("a block");
+    let scope = &block.json["scope_wide"][0];
+    assert_eq!(scope["file"], "apps/web/package.json");
+    assert_eq!(scope["scope"], "apps/web");
+    assert_eq!(scope["kind"], "package_manifest");
+    assert_eq!(scope["tests_in_scope"], 30);
+    assert!(block.tests.is_empty(), "{:?}", block.tests);
+    assert!(
+        block.lines.iter().any(|line| line.contains("Scope-wide")
+            && line.contains("30")
+            && line.contains("apps/web")),
+        "{:?}",
+        block.lines
+    );
+}
+
+#[test]
 fn a_big_change_stays_inside_the_json_and_line_caps() {
     let fixture = Fixture::new();
     for number in 0..200 {
@@ -415,6 +481,28 @@ fn replay_against_a_repository() {
             build_import_map(tree, None, &BuildOptions::default(), &mut reader).unwrap();
         drop(reader);
         let build_ms = built.elapsed().as_millis() as u64;
+        // Optionally list every data-file edge of the first map, to judge them.
+        if let Ok(path) = std::env::var("AETHYME_REPLAY_DATA_EDGES")
+            && !std::path::Path::new(&path).exists()
+        {
+            let mut lines = String::new();
+            for file in &map.files {
+                for reference in &file.refs {
+                    for target in &reference.targets {
+                        if reference.kind == aethyme_graph_storage::main_graph::EdgeKind::DataRef {
+                            lines.push_str(&format!(
+                                "{}\t{}\t{}\t{:?}\n",
+                                file.path,
+                                reference.spec,
+                                map.files[*target as usize].path,
+                                file.class
+                            ));
+                        }
+                    }
+                }
+            }
+            std::fs::write(path, lines).unwrap();
+        }
         let meta = MainGraphMeta {
             schema: MAIN_GRAPH_SCHEMA_VERSION,
             commit: base.to_string(),

@@ -86,10 +86,26 @@ fn run_inner(args: &[String]) -> Result<(), (String, u8)> {
         println!(
             "  {}: {} importer(s), {} test(s), {} doc(s)",
             related.path,
-            related.importers.len(),
-            related.tests.len(),
-            related.docs.len()
+            related.importers_total.max(related.importers.len()),
+            related.tests_total.max(related.tests.len()),
+            related.docs_total.max(related.docs.len())
         );
+        if let Some(scope) = &related.scope_wide {
+            println!(
+                "    scope-wide: {} ({}) can affect all {} {} test(s) under {}; they are not listed",
+                scope.file,
+                scope.kind.replace('_', " "),
+                scope.tests_in_scope,
+                scope.ecosystem,
+                scope.scope
+            );
+        }
+        if related.truncated {
+            println!(
+                "    nearest {} per list shown; counts above are the totals",
+                aethyme_graph_storage::main_graph::MAX_RELATED_PER_LIST
+            );
+        }
         for (name, hits) in [
             ("importers", &related.importers),
             ("tests", &related.tests),
@@ -105,7 +121,7 @@ fn run_inner(args: &[String]) -> Result<(), (String, u8)> {
                     Some(via) if hit.reason == "barrel" => {
                         format!("{} (through {via})", hit.path)
                     }
-                    _ if hit.reason == "sibling" || hit.reason == "two_hop" => {
+                    _ if matches!(hit.reason.as_str(), "sibling" | "two_hop" | "data") => {
                         format!("{} ({})", hit.path, hit.reason.replace('_', " "))
                     }
                     _ => hit.path.clone(),

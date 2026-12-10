@@ -13,7 +13,7 @@
 //! any failure, timeout or missing map omits it. The push never fails or waits
 //! longer because of it.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, mpsc};
@@ -23,7 +23,9 @@ use aethyme_graph_indexer::import_map::{
     BlobReader, BuildOptions, TreeChange, affects_resolution, is_resolution_config,
     overlay_import_map,
 };
-use aethyme_graph_storage::main_graph::{FileClass, ImportMap, Lang};
+use aethyme_graph_storage::main_graph::{
+    FileClass, ImportMap, Lang, MAX_RELATED_PER_LIST, ScopeWide, reason_rank,
+};
 use serde_json::json;
 
 use crate::main_graph::{self, CatFile, LoadedMainGraph, git_in};
@@ -85,6 +87,12 @@ struct FileResult {
     from: Option<String>,
     importers: Vec<String>,
     tests: Vec<String>,
+    /// Tests before the per-list cap, and importers likewise.
+    tests_total: usize,
+    importers_total: usize,
+    /// Import distance of each entry of `tests`.
+    test_ranks: Vec<u8>,
+    scope_wide: Option<ScopeWide>,
     tests_in_diff: Vec<String>,
     docs: Vec<String>,
     through_barrel: usize,
@@ -104,6 +112,7 @@ impl FileResult {
         !(self.importers.is_empty()
             && self.tests.is_empty()
             && self.docs.is_empty()
+            && self.scope_wide.is_none()
             && self.still_imported_by.is_empty())
     }
 }
@@ -342,19 +351,16 @@ fn compute(
     }
     let current: &ImportMap = &loaded.map;
 
-    let (results, unsupported, examined_all, tests_union) =
-        step(timings, "push_related_query", deadline, || {
-            Ok(query(current, &changed, &old_importers, partial.is_none()))
-        })?;
+    let queried = step(timings, "push_related_query", deadline, || {
+        Ok(query(current, &changed, &old_importers, partial.is_none()))
+    })?;
 
     let block = step(timings, "push_related_render", deadline, || {
         Ok(render(
             &loaded,
-            &results,
-            &unsupported,
-            &tests_union,
+            &queried,
             changed.len(),
-            !examined_all,
+            !queried.examined_all,
             overlaid,
             partial.as_deref(),
             started.elapsed(),
@@ -367,7 +373,9 @@ fn compute(
             "status": if partial.is_some() { "partial" } else { "complete" },
             "changed_files": changed.len(),
             "overlay_files": overlay_count,
-            "tests": tests_union.len(),
+            "tests": queried.tests_union.len(),
+            "tests_total": queried.tests_union_total,
+            "scope_wide_files": queried.scope_wide.len(),
             "commits_behind": loaded.commits_behind,
             "reason": partial,
             "elapsed_ms": started.elapsed().as_millis() as u64,
@@ -591,7 +599,16 @@ fn diff_name_status(root: &Path, from: &str, to: &str) -> Result<Vec<(String, Ch
 
 // --- the query ---------------------------------------------------------
 
-type Queried = (Vec<FileResult>, Vec<String>, bool, Vec<String>);
+struct Queried {
+    results: Vec<FileResult>,
+    unsupported: Vec<String>,
+    examined_all: bool,
+    /// Nearest first, at most [`MAX_RELATED_PER_LIST`].
+    tests_union: Vec<String>,
+    /// Distinct related tests before that cap.
+    tests_union_total: usize,
+    scope_wide: Vec<ScopeWide>,
+}
 
 /// Related files of every changed file. Returns the per-file results (those
 /// with something to say, heaviest first), unsupported changed paths, whether
@@ -616,7 +633,8 @@ fn query(
 
     let mut results = Vec::new();
     let mut unsupported = Vec::new();
-    let mut tests_union: BTreeSet<String> = BTreeSet::new();
+    let mut tests_union: BTreeMap<String, u8> = BTreeMap::new();
+    let mut scope_wide: Vec<ScopeWide> = Vec::new();
     let examined_all = changed.len() <= MAX_EXAMINED;
     for (path, change) in changed.iter().take(MAX_EXAMINED) {
         let mut result = FileResult {
@@ -645,13 +663,19 @@ fn query(
                     unsupported.push(path.clone());
                     continue;
                 }
-                let supported = current
-                    .file_index(path)
-                    .map(|index| &current.files[index])
-                    .is_some_and(|file| {
-                        file.lang != Lang::Unparsed
-                            || matches!(file.class, FileClass::Doc | FileClass::Test)
-                    });
+                let has_edges = !(related.importers.is_empty() && related.tests.is_empty());
+                let supported = has_edges
+                    || related.scope_wide.is_some()
+                    || current
+                        .file_index(path)
+                        .map(|index| &current.files[index])
+                        .is_some_and(|file| {
+                            file.lang != Lang::Unparsed
+                                || matches!(
+                                    file.class,
+                                    FileClass::Doc | FileClass::Test | FileClass::Config
+                                )
+                        });
                 if !supported {
                     unsupported.push(path.clone());
                     continue;
@@ -662,28 +686,47 @@ fn query(
                     .chain(&related.tests)
                     .filter(|hit| hit.reason == "barrel")
                     .count();
+                result.importers_total = related.importers_total;
+                result.tests_total = related.tests_total;
                 result.importers = related.importers.into_iter().map(|hit| hit.path).collect();
                 for hit in related.tests {
                     if in_diff.contains(hit.path.as_str()) {
                         result.tests_in_diff.push(hit.path.clone());
                     }
+                    result.test_ranks.push(reason_rank(&hit.reason));
                     result.tests.push(hit.path);
                 }
                 result.docs = related.docs.into_iter().map(|hit| hit.path).collect();
+                if let Some(scope) = related.scope_wide {
+                    scope_wide.push(scope.clone());
+                    result.scope_wide = Some(scope);
+                }
             }
         }
-        tests_union.extend(result.tests.iter().cloned());
+        for (test, rank) in result.tests.iter().zip(&result.test_ranks) {
+            let best = tests_union.entry(test.clone()).or_insert(*rank);
+            *best = (*best).min(*rank);
+        }
         if result.has_content() {
             results.push(result);
         }
     }
     results.sort_by(|a, b| b.weight().cmp(&a.weight()).then(a.path.cmp(&b.path)));
-    (
+    let tests_union_total = tests_union.len();
+    let mut ranked: Vec<(u8, String)> = tests_union
+        .into_iter()
+        .map(|(path, rank)| (rank, path))
+        .collect();
+    ranked.sort();
+    ranked.truncate(MAX_RELATED_PER_LIST);
+    Queried {
         results,
         unsupported,
         examined_all,
-        tests_union.into_iter().collect(),
-    )
+        tests_union: ranked.into_iter().map(|(_, path)| path).collect(),
+        tests_union_total,
+        scope_wide,
+    }
 }
 
 /// Importers, in the map a path was deleted from, that still exist at the
@@ -797,15 +840,21 @@ fn plural(count: usize, noun: &str) -> String {
 #[allow(clippy::too_many_arguments)]
 fn render(
     loaded: &LoadedMainGraph,
-    results: &[FileResult],
-    unsupported: &[String],
-    tests_union: &[String],
+    queried: &Queried,
     changed_total: usize,
     truncated: bool,
     overlaid: usize,
     partial: Option<&str>,
     elapsed: Duration,
 ) -> Option<RelatedBlock> {
+    let Queried {
+        results,
+        unsupported,
+        tests_union,
+        tests_union_total,
+        scope_wide,
+        ..
+    } = queried;
     let label = main_graph::label(loaded);
     let warnings: Vec<&FileResult> = results
         .iter()
@@ -835,17 +884,22 @@ fn render(
         lines.push(format!("  Related ({basis}):"));
         let footer = !tests_union.is_empty();
         let warning_lines = warnings.len().min(2);
+        let scope_lines = scope_wide.len().min(2);
         let mut room = MAX_LINES
             .saturating_sub(1)
             .saturating_sub(usize::from(footer))
-            .saturating_sub(warning_lines);
+            .saturating_sub(warning_lines)
+            .saturating_sub(scope_lines);
         let mut hidden = 0;
         for result in results {
             let summary = format!(
                 "    {}: {}, {}, {}",
                 short(&result.path),
-                plural(result.tests.len(), "test"),
-                plural(result.importers.len(), "importer"),
+                plural(result.tests_total.max(result.tests.len()), "test"),
+                plural(
+                    result.importers_total.max(result.importers.len()),
+                    "importer"
+                ),
                 plural(result.docs.len(), "doc"),
             );
             let summary = if result.through_barrel > 0 {
@@ -876,6 +930,16 @@ fn render(
                 list(&result.still_imported_by, 2),
             ));
         }
+        for scope in scope_wide.iter().take(2) {
+            lines.push(format!(
+                "    Scope-wide: {} ({}) can affect all {} {} test(s) under {}, not listed",
+                short(&scope.file),
+                scope.kind.replace('_', " "),
+                scope.tests_in_scope,
+                scope.ecosystem,
+                short(&scope.scope),
+            ));
+        }
         if footer {
             let more = if hidden > 0 {
                 format!("; {hidden} more changed file(s) in --json")
@@ -883,8 +947,7 @@ fn render(
                 String::new()
             };
             lines.push(format!(
-                "  All related tests ({}): aethyme graph related <path>... --json{more}",
-                tests_union.len()
+                "  All related tests ({tests_union_total}): aethyme graph related <path>... --json{more}"
             ));
         }
     }
@@ -892,9 +955,7 @@ fn render(
 
     let json = shrink_json(
         loaded,
-        results,
-        unsupported,
-        tests_union,
+        queried,
         changed_total,
         truncated,
         overlaid,
@@ -913,9 +974,7 @@ fn render(
 #[allow(clippy::too_many_arguments)]
 fn shrink_json(
     loaded: &LoadedMainGraph,
-    results: &[FileResult],
-    unsupported: &[String],
-    tests_union: &[String],
+    queried: &Queried,
     changed_total: usize,
     truncated: bool,
     overlaid: usize,
@@ -923,6 +982,14 @@ fn shrink_json(
     elapsed: Duration,
     label: &str,
 ) -> serde_json::Value {
+    let Queried {
+        results,
+        unsupported,
+        tests_union,
+        tests_union_total,
+        scope_wide,
+        ..
+    } = queried;
     let build = |per_list: usize, files: usize, tests: usize, cut: bool| {
         let path_list = |paths: &[String]| json!({"count": paths.len(), "paths": paths.iter().take(per_list).collect::<Vec<_>>()});
         let changed: Vec<serde_json::Value> = results
@@ -941,9 +1008,15 @@ fn shrink_json(
                         path_list(&result.still_imported_by),
                     );
                 }
+                if let Some(scope) = &result.scope_wide {
+                    entry.insert("scope_wide".into(), json!(scope));
+                }
                 if result.change != Some("deleted") {
-                    entry.insert("importers".into(), path_list(&result.importers));
+                    let mut importers = path_list(&result.importers);
+                    importers["count"] = json!(result.importers_total.max(result.importers.len()));
+                    entry.insert("importers".into(), importers);
                     let mut tests = path_list(&result.tests);
+                    tests["count"] = json!(result.tests_total.max(result.tests.len()));
                     tests["in_diff"] = json!(
                         result
                             .tests_in_diff
@@ -957,6 +1030,9 @@ fn shrink_json(
                 serde_json::Value::Object(entry)
             })
             .collect();
+        let mut union = path_list_n(tests_union, tests);
+        union["count"] = json!(tests_union_total);
+        union["capped"] = json!(*tests_union_total > MAX_RELATED_PER_LIST);
         json!({
             "source": "main_import_map",
             "status": if partial.is_some() { "partial" } else { "complete" },
@@ -966,7 +1042,8 @@ fn shrink_json(
             "overlay_files": overlaid,
             "changed_files": changed_total,
             "changed": changed,
-            "tests_union": path_list_n(tests_union, tests),
+            "tests_union": union,
+            "scope_wide": scope_wide.iter().take(per_list.max(2)).collect::<Vec<_>>(),
             "unsupported_changed": {
                 "count": unsupported.len(),
                 "paths": unsupported.iter().take(UNSUPPORTED_LISTED.min(per_list.max(1))).collect::<Vec<_>>(),
@@ -976,6 +1053,7 @@ fn shrink_json(
                 "changed": MAX_CHANGED,
                 "paths_per_list": PATHS_PER_LIST,
                 "tests_union": TESTS_UNION,
+                "tests_per_list": MAX_RELATED_PER_LIST,
                 "overlay_files": OVERLAY_CAP,
             },
             "elapsed_ms": elapsed.as_millis() as u64,

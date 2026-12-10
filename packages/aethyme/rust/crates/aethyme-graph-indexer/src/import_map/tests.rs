@@ -667,3 +667,179 @@ fn an_overlay_extracts_on_the_large_stack_and_skips_oversized_blobs() {
     assert!(ok);
     assert_eq!(served, 1, "the oversized blob is never requested");
 }
+
+fn data_edges_of(map: &ImportMap, path: &str) -> Vec<(String, String)> {
+    let mut found: Vec<(String, String)> = map
+        .files
+        .iter()
+        .filter(|file| file.path == path)
+        .flat_map(|file| &file.refs)
+        .filter(|reference| reference.kind == EdgeKind::DataRef)
+        .flat_map(|reference| {
+            reference.targets.iter().map(|target| {
+                (
+                    reference.spec.clone(),
+                    map.files[*target as usize].path.clone(),
+                )
+            })
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+#[test]
+fn json_imports_and_data_path_literals_are_edges_to_tracked_files() {
+    let map = build(&[
+        ("config/budgets.json", "{}"),
+        ("config/quality/baseline.json", "{}"),
+        ("src/data/table.json", "{}"),
+        ("src/data/other.yaml", "a: 1"),
+        ("py/pkg/rules.json", "{}"),
+        (
+            "src/imports.ts",
+            "import budgets from '../config/budgets.json' with { type: 'json' };\nexport default budgets;",
+        ),
+        (
+            "src/requires.cjs",
+            "const t = require('./data/table.json');\nmodule.exports = t;",
+        ),
+        (
+            "scripts/reads.test.mjs",
+            "import fs from 'node:fs';\nconst a = JSON.parse(fs.readFileSync('config/quality/baseline.json', 'utf8'));\nconst b = new URL('../src/data/other.yaml', import.meta.url);\nconst c = `config/budgets.json`;\n",
+        ),
+        (
+            "py/pkg/loader.py",
+            "from pathlib import Path\nRULES = Path(__file__).parent / 'rules.json'\nOTHER = open('config/budgets.json')\n",
+        ),
+    ]);
+    // `import ... from './x.json'` and `require('./x.json')` resolve as imports.
+    assert_eq!(
+        importers(&map, "config/budgets.json"),
+        vec!["py/pkg/loader.py", "src/imports.ts"]
+    );
+    assert!(importers(&map, "src/data/table.json").contains(&"src/requires.cjs".to_string()));
+    // String literals resolve from the repository root or beside the file.
+    assert_eq!(
+        data_edges_of(&map, "scripts/reads.test.mjs"),
+        vec![
+            (
+                "../src/data/other.yaml".into(),
+                "src/data/other.yaml".into()
+            ),
+            ("config/budgets.json".into(), "config/budgets.json".into()),
+            (
+                "config/quality/baseline.json".into(),
+                "config/quality/baseline.json".into()
+            ),
+        ]
+    );
+    assert_eq!(
+        data_edges_of(&map, "py/pkg/loader.py"),
+        vec![
+            ("config/budgets.json".into(), "config/budgets.json".into()),
+            ("rules.json".into(), "py/pkg/rules.json".into()),
+        ]
+    );
+    // The reading test is a direct hit of the data file; tests of the code
+    // that reads it are two hops away.
+    let related = map.query().related("config/quality/baseline.json");
+    let hit = related
+        .tests
+        .iter()
+        .find(|hit| hit.path == "scripts/reads.test.mjs")
+        .expect("the reading test");
+    assert_eq!(hit.reason, "data");
+    // A JSON import is an import edge, not a duplicate data edge.
+    assert!(data_edges_of(&map, "src/imports.ts").is_empty());
+}
+
+#[test]
+fn data_path_literals_that_do_not_resolve_to_a_tracked_file_make_no_edge() {
+    let map = build(&[
+        ("config/real.json", "{}"),
+        (
+            "src/a.ts",
+            "const x = ['config/missing.json', 'https://x.test/config/real.json', 'config/*.json', `config/${name}.json`, '/etc/real.json', 'real.json', 'notes.md'];\n",
+        ),
+        (
+            "src/b.py",
+            "x = 'config/missing.json'\ny = 'real.json'\nz = f'config/{n}.json'\n",
+        ),
+    ]);
+    assert!(data_edges_of(&map, "src/a.ts").is_empty());
+    assert!(data_edges_of(&map, "src/b.py").is_empty());
+    // An unresolved data path is not an "unresolved local reference".
+    assert_eq!(map.unresolved_local_count(), 0);
+}
+
+#[test]
+fn a_hub_reading_a_data_file_reaches_its_importers_tests_by_two_hops() {
+    let map = build(&[
+        ("config/x.json", "{}"),
+        (
+            "src/hub.ts",
+            "import fs from 'fs';\nfs.readFileSync('config/x.json');\nexport const hub = 1;",
+        ),
+        ("src/hub.test.ts", "import { hub } from './hub';"),
+        ("src/user.test.ts", "import { hub } from './hub';"),
+    ]);
+    let related = map.query().related("config/x.json");
+    assert_eq!(
+        related
+            .importers
+            .iter()
+            .map(|h| h.reason.as_str())
+            .collect::<Vec<_>>(),
+        vec!["data"]
+    );
+    let tests: Vec<(&str, &str)> = related
+        .tests
+        .iter()
+        .map(|h| (h.path.as_str(), h.reason.as_str()))
+        .collect();
+    assert_eq!(
+        tests,
+        vec![
+            ("src/hub.test.ts", "two_hop"),
+            ("src/user.test.ts", "two_hop")
+        ]
+    );
+}
+
+#[test]
+fn an_overlay_adding_a_data_file_resolves_the_literals_that_name_it() {
+    let before = [
+        ("src/reader.test.ts", "readFileSync('config/late.json');"),
+        ("README.md", "x"),
+    ];
+    let after = [
+        ("src/reader.test.ts", "readFileSync('config/late.json');"),
+        ("config/late.json", "{}"),
+        ("README.md", "x"),
+    ];
+    let previous = build(&before);
+    assert!(data_edges_of(&previous, "src/reader.test.ts").is_empty());
+    let expected = build(&after);
+    let mut reader = Fixture {
+        blobs: HashMap::from([(oid_of("{}"), b"{}".to_vec())]),
+        served: 0,
+    };
+    let (patched, _) = overlay_import_map(
+        previous,
+        vec![TreeChange::Upsert {
+            path: "config/late.json".into(),
+            oid: oid_of("{}"),
+            size: 2,
+        }],
+        &HashMap::new(),
+        &BuildOptions::default(),
+        &mut reader,
+    )
+    .unwrap();
+    assert_eq!(edges(&patched), edges(&expected));
+    assert_eq!(
+        data_edges_of(&patched, "src/reader.test.ts"),
+        vec![("config/late.json".into(), "config/late.json".into())]
+    );
+}

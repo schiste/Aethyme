@@ -740,6 +740,7 @@ fn build_generation(
             "files_reused": stats.files_reused,
             "edges": stats.edges,
             "unresolved_local": stats.unresolved_local,
+            "data_edges": stats.data_edges,
             "incremental": incremental,
             "full_reason": stats.full_reason,
             "generation_bytes": encoded_bytes,

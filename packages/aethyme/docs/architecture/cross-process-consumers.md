@@ -412,7 +412,8 @@ map, not the symbol graph.
   `main_graph_request_spawned`, `main_graph_request_spawn_failed`,
   `main_graph_request_runtime_unverified`. The attachment `main_graph_build`
   carries `files`, `parsed_files`, `files_reparsed`, `files_reused`,
-  `edges`, `unresolved_local`, `incremental`, `full_reason` and
+  `edges`, `unresolved_local`, `data_edges` (edges from code that names a
+  data file), `incremental`, `full_reason` and
   `generation_bytes` (the file counts as `files_reparsed` is how a merge
   update is told from a full build).
 - **Command rows.** `broker advanced main-graph build` writes its own
@@ -445,8 +446,11 @@ a timeout or any error omits both; the push never fails or waits on it.
   push's own `phase_timings_ms` also gets `related` (the caller's wall time).
 - **Counters**: `push_related_unavailable`, `push_related_timeout`.
 - **Attachment** `push_related`: `status` (`complete`, `partial`,
-  `unavailable`), `reason`, `changed_files`, `overlay_files`, `tests`,
-  `commits_behind`, `elapsed_ms`. `partial` means the map was 400+ files behind
+  `unavailable`), `reason`, `changed_files`, `overlay_files`, `tests` (listed,
+  at most 1,000), `tests_total` (distinct related tests before that cap),
+  `scope_wide_files` (changed configuration files that govern a directory;
+  they are reported as a `scope_wide` marker with the directory and the count of
+  tests in it, never as a test list), `commits_behind`, `elapsed_ms`. `partial` means the map was 400+ files behind
   the HEAD or a tsconfig, package.json or Python root marker differs, so the
   answer is main's.
 - **Replay.** The ignored test `replay_against_a_repository` rebuilds the map at

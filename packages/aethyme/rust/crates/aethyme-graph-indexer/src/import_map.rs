@@ -16,7 +16,11 @@
 //! Languages: TypeScript, TSX, JavaScript (ESM, CommonJS `require`, dynamic
 //! `import()`, `vi.mock`/`jest.mock` and friends, `export ... from`,
 //! re-exported bindings), Python (absolute, relative, function-local
-//! imports) and Markdown (links and backticked repository paths). Resolution
+//! imports) and Markdown (links and backticked repository paths). Code that
+//! names a data file (a JSON import, or a string literal such as
+//! `readFileSync('config/x.json')` or `Path(__file__).parent / 'x.json'`)
+//! gets a [`EdgeKind::DataRef`] edge, but only when the literal resolves to a
+//! tracked file. Resolution
 //! follows `tsconfig*.json` `baseUrl`/`paths` (nearest wins, `extends`
 //! followed), workspace packages from `package.json`, extension and `index`
 //! probing, and Python source roots.
@@ -31,14 +35,15 @@ use aethyme_graph_storage::main_graph::{
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, CallExpression, Expression, ImportDeclarationSpecifier, ImportExpression,
-    ModuleExportName, Statement,
+    ModuleExportName, Statement, StringLiteral, TemplateLiteral,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
 use oxc_span::SourceType as OxcSourceType;
 use rayon::prelude::*;
 use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
-use ruff_python_ast::{Stmt, StmtImport, StmtImportFrom};
+use ruff_python_ast::visitor::{Visitor as ExprVisitor, walk_expr};
+use ruff_python_ast::{Expr, Stmt, StmtImport, StmtImportFrom};
 use ruff_python_parser::parse_module;
 
 /// A blob larger than this is listed in the map but not parsed (bundles,
@@ -95,6 +100,8 @@ pub struct BuildStats {
     pub files_reused: usize,
     pub edges: usize,
     pub unresolved_local: usize,
+    /// Edges that point at a data file because code names its path.
+    pub data_edges: usize,
     pub incremental: bool,
     /// Why a previous map was not reused, when one was offered.
     pub full_reason: Option<&'static str>,
@@ -237,6 +244,55 @@ fn nesting_within_limit(bytes: &[u8]) -> bool {
     true
 }
 
+/// Extensions of the files a string literal may name to count as reading data.
+const DATA_EXTENSIONS: [&str; 13] = [
+    "json", "jsonc", "yml", "yaml", "toml", "csv", "tsv", "ndjson", "jsonl", "xml", "sql",
+    "graphql", "gql",
+];
+
+/// Whether `text` mentions any data extension at all; a cheap gate so files
+/// that cannot name a data file skip the string walk.
+fn mentions_data_extension(text: &str) -> bool {
+    DATA_EXTENSIONS
+        .iter()
+        .any(|ext| text.contains(&format!(".{ext}")))
+}
+
+/// A string literal that could be the path of a data file: a short single
+/// token ending in a data extension, with no glob, placeholder or scheme.
+fn is_data_path_literal(literal: &str) -> bool {
+    literal.len() <= 200
+        && !literal.contains(|c: char| {
+            c.is_whitespace() || matches!(c, '*' | '{' | '}' | '$' | '?' | '#' | '\\' | '<' | '>')
+        })
+        && !literal.contains("://")
+        && !literal.starts_with('/')
+        && !literal.starts_with('@')
+        && !literal.starts_with("node:")
+        && literal
+            .rsplit_once('.')
+            .is_some_and(|(stem, ext)| !stem.is_empty() && DATA_EXTENSIONS.contains(&ext))
+}
+
+fn push_data_literal(refs: &mut Vec<RawRef>, literal: &str) {
+    if is_data_path_literal(literal) {
+        push_ref(refs, EdgeKind::DataRef, literal, Vec::new());
+    }
+}
+
+/// A data-path literal that is also the specifier of an import is already an
+/// import edge; drop the duplicate.
+fn drop_duplicate_data_refs(refs: &mut Vec<RawRef>) {
+    let specs: HashSet<String> = refs
+        .iter()
+        .filter(|reference| reference.kind != EdgeKind::DataRef)
+        .map(|reference| reference.spec.clone())
+        .collect();
+    refs.retain(|reference| {
+        reference.kind != EdgeKind::DataRef || !specs.contains(&reference.spec)
+    });
+}
+
 /// The references one file makes, unresolved.
 pub fn extract_refs(path: &str, lang: Lang, bytes: &[u8]) -> Vec<RawRef> {
     if matches!(lang, Lang::TypeScript | Lang::JavaScript | Lang::Python)
@@ -298,6 +354,20 @@ fn first_string_argument(call: &CallExpression<'_>) -> Option<String> {
 }
 
 impl<'a> Visit<'a> for JsCollector {
+    fn visit_string_literal(&mut self, literal: &StringLiteral<'a>) {
+        push_data_literal(&mut self.refs, literal.value.as_str());
+    }
+
+    fn visit_template_literal(&mut self, template: &TemplateLiteral<'a>) {
+        if template.expressions.is_empty()
+            && template.quasis.len() == 1
+            && let Some(cooked) = &template.quasis[0].value.cooked
+        {
+            push_data_literal(&mut self.refs, cooked.as_str());
+        }
+        walk::walk_template_literal(self, template);
+    }
+
     fn visit_import_expression(&mut self, expression: &ImportExpression<'a>) {
         if let Some(spec) = string_of(&expression.source) {
             push_ref(&mut self.refs, EdgeKind::Dynamic, &spec, Vec::new());
@@ -341,7 +411,11 @@ impl<'a> Visit<'a> for JsCollector {
 
 fn extract_js(path: &str, text: &str) -> Vec<RawRef> {
     // Files with none of these words cannot hold a reference we extract.
-    if !(text.contains("import") || text.contains("export") || text.contains("require")) {
+    if !(text.contains("import")
+        || text.contains("export")
+        || text.contains("require")
+        || mentions_data_extension(text))
+    {
         return Vec::new();
     }
     let allocator = Allocator::default();
@@ -427,6 +501,7 @@ fn extract_js(path: &str, text: &str) -> Vec<RawRef> {
     }
     let mut collector = JsCollector { refs };
     collector.visit_program(&parsed.program);
+    drop_duplicate_data_refs(&mut collector.refs);
     collector.refs
 }
 
@@ -477,8 +552,24 @@ impl<'a> StatementVisitor<'a> for PyCollector {
     }
 }
 
+/// String literals that name a data file.
+struct PyStrings {
+    refs: Vec<RawRef>,
+}
+
+impl<'a> ExprVisitor<'a> for PyStrings {
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        if let Expr::StringLiteral(literal) = expr {
+            push_data_literal(&mut self.refs, literal.value.to_str());
+        }
+        walk_expr(self, expr);
+    }
+}
+
 fn extract_python(text: &str) -> Vec<RawRef> {
-    if !(text.contains("import ")) {
+    let imports = text.contains("import ");
+    let data = mentions_data_extension(text);
+    if !(imports || data) {
         return Vec::new();
     }
     let Ok(parsed) = parse_module(text) else {
@@ -488,7 +579,21 @@ fn extract_python(text: &str) -> Vec<RawRef> {
         function_depth: 0,
         refs: Vec::new(),
     };
-    collector.visit_body(&parsed.syntax().body);
+    if imports {
+        StatementVisitor::visit_body(&mut collector, &parsed.syntax().body);
+    }
+    if data {
+        let mut strings = PyStrings { refs: Vec::new() };
+        ExprVisitor::visit_body(&mut strings, &parsed.syntax().body);
+        for reference in strings.refs {
+            push_ref(
+                &mut collector.refs,
+                EdgeKind::DataRef,
+                &reference.spec,
+                Vec::new(),
+            );
+        }
+    }
     collector.refs
 }
 
@@ -1076,7 +1181,31 @@ impl Resolver {
         None
     }
 
+    /// A data-path literal, as a file of the tree: next to the file that
+    /// names it, or (when it has a directory part) from the repository root.
+    /// A bare name is only looked up next to the file, so `package.json` in a
+    /// string does not bind to the root manifest from everywhere.
+    fn resolve_data(&self, from: &str, literal: &str) -> Option<u32> {
+        let literal = literal.trim();
+        let beside = normalize(&join(dirname(from), literal));
+        let from_root =
+            (literal.contains('/') && !literal.starts_with("./") && !literal.starts_with("../"))
+                .then(|| normalize(literal))
+                .flatten();
+        [beside, from_root]
+            .into_iter()
+            .flatten()
+            .find_map(|candidate| self.file(&candidate))
+    }
+
     fn resolve(&self, from: &str, lang: Lang, reference: &RawRef) -> Vec<u32> {
+        if reference.kind == EdgeKind::DataRef {
+            return self
+                .resolve_data(from, &reference.spec)
+                .filter(|found| Some(*found) != self.index.get(from).copied())
+                .into_iter()
+                .collect();
+        }
         let found = match lang {
             Lang::TypeScript | Lang::JavaScript => {
                 self.resolve_ts(from, &reference.spec).into_iter().collect()
@@ -1426,7 +1555,12 @@ pub fn build_import_map(
             if !reference.targets.is_empty() {
                 entry.resolved_refs += 1;
                 stats.edges += reference.targets.len();
-            } else if reference.spec.starts_with('.') || reference.spec.starts_with("@/") {
+                if reference.kind == EdgeKind::DataRef {
+                    stats.data_edges += reference.targets.len();
+                }
+            } else if reference.kind != EdgeKind::DataRef
+                && (reference.spec.starts_with('.') || reference.spec.starts_with("@/"))
+            {
                 entry.unresolved_local_refs += 1;
                 stats.unresolved_local += 1;
             }
