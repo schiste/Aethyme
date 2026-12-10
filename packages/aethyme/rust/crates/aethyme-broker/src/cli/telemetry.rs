@@ -585,7 +585,15 @@ fn record_engine_command_metric(
     let Ok(main_root) = repo.main_root() else {
         return;
     };
-    if !main_root.join(".aethyme").is_dir() {
+    // Gate on state a repository cannot commit: the broker's identity marker
+    // in the git common directory. A committed `.aethyme` proves nothing.
+    let registered = repo
+        .git_common_dir()
+        .ok()
+        .and_then(|dir| crate::store::repository_identity::read_repository_uuid_marker(&dir).ok())
+        .flatten()
+        .is_some();
+    if !registered {
         return;
     }
     let mut details = with_spans(serde_json::Map::new(), spans);
@@ -618,6 +626,9 @@ fn record_engine_command_metric(
 
 /// `<main>/.aethyme/logs/command-metrics.jsonl`, its directory created.
 pub(super) fn command_metrics_path(main_root: &std::path::Path) -> Option<std::path::PathBuf> {
+    if !crate::gc::metrics_trim::metrics_directories_are_real(main_root) {
+        return None;
+    }
     let dir = main_root.join(".aethyme/logs");
     std::fs::create_dir_all(&dir).ok()?;
     Some(dir.join("command-metrics.jsonl"))
@@ -1065,7 +1076,7 @@ mod tests {
     }
 
     #[test]
-    fn an_engine_command_writes_a_row_with_its_spans_only_in_an_enrolled_repository() {
+    fn an_engine_command_writes_a_row_with_its_spans_only_in_a_registered_repository() {
         let root = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
             assert!(
@@ -1090,6 +1101,15 @@ mod tests {
         assert!(!root.path().join(".aethyme").exists());
 
         std::fs::create_dir(root.path().join(".aethyme")).unwrap();
+        // A committed `.aethyme` is not enrollment: the broker's identity
+        // marker in the git directory, which a repository cannot ship, is.
+        assert_eq!(measure_engine_command(&args, || 0), 0);
+        assert!(!log.exists());
+        crate::store::repository_identity::ensure_repository_uuid_marker(
+            &root.path().join(".git"),
+            None,
+        )
+        .unwrap();
         let code = measure_engine_command(&args, || {
             drop(aethyme_engine::phase_spans::span("explore_source_search"));
             3

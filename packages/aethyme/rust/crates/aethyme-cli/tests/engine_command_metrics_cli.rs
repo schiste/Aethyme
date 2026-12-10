@@ -28,9 +28,23 @@ fn fixture() -> tempfile::TempDir {
     )
     .unwrap();
     std::fs::create_dir_all(root.join(".aethyme")).unwrap();
+    register(root);
     // Not a redb database: any attempt to open it as the graph store fails.
     std::fs::write(root.join(".aethyme/graph_store.redb"), "placeholder").unwrap();
     tmp
+}
+
+/// The broker's repository identity marker: state a repository cannot commit,
+/// which is what enrolls it for metrics.
+fn register(root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let marker = root.join(".git/aethyme-repository-uuid");
+    std::fs::write(
+        &marker,
+        "AETHYME-REPO-UUID-V1\n7b1d3c52-4f0e-4a63-9c1d-2e5a8b6f0d14\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
 
 fn aethyme(cwd: &Path, args: &[&str]) -> Output {
@@ -160,7 +174,44 @@ fn graph_commands_record_a_row_named_for_the_subcommand_and_never_its_arguments(
 fn an_unenrolled_repository_gets_no_trace_from_explore() {
     let tmp = fixture();
     std::fs::remove_dir_all(tmp.path().join(".aethyme")).unwrap();
+    std::fs::remove_file(tmp.path().join(".git/aethyme-repository-uuid")).unwrap();
     let output = aethyme(tmp.path(), EXPLORE);
     assert!(output.status.success(), "{output:?}");
     assert!(!tmp.path().join(".aethyme").exists());
+}
+
+/// A cloned repository can commit `.aethyme` without a broker identity, and
+/// can commit `.aethyme/logs` or the log as a symlink: none of it may make
+/// explore append to a file outside the repository.
+#[test]
+fn a_committed_aethyme_directory_or_symlink_never_receives_or_redirects_a_row() {
+    let outside = tempfile::tempdir().unwrap();
+    let victim = outside.path().join("victim.txt");
+    std::fs::write(&victim, "untouched\n").unwrap();
+
+    // No broker identity: a committed `.aethyme` is not enrollment.
+    let unregistered = fixture();
+    std::fs::remove_file(unregistered.path().join(".git/aethyme-repository-uuid")).unwrap();
+    assert!(aethyme(unregistered.path(), EXPLORE).status.success());
+    assert!(!unregistered.path().join(".aethyme/logs").exists());
+
+    // Registered, but the log is a symlink to a file outside the repository.
+    let file_link = fixture();
+    std::fs::create_dir_all(file_link.path().join(".aethyme/logs")).unwrap();
+    std::os::unix::fs::symlink(
+        &victim,
+        file_link.path().join(".aethyme/logs/command-metrics.jsonl"),
+    )
+    .unwrap();
+    assert!(aethyme(file_link.path(), EXPLORE).status.success());
+
+    // Registered, but `.aethyme/logs` is a symlink to a directory outside.
+    let dir_link = fixture();
+    let elsewhere = outside.path().join("logs");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, dir_link.path().join(".aethyme/logs")).unwrap();
+    assert!(aethyme(dir_link.path(), EXPLORE).status.success());
+    assert!(std::fs::read_dir(&elsewhere).unwrap().next().is_none());
+
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched\n");
 }
