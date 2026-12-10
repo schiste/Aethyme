@@ -1,12 +1,14 @@
 exit: 0
 --- stdout
-aethyme explore — bounded Explore query; prints answer-json or a brief
+aethyme explore — ranked text search; prints answer-json or a brief
 
 Usage:
   aethyme explore --request <text> --format brief
-      One call for "where is X": a compact summary (trust, readiness,
+      One call for "where is X" when you do not know the name (about 1-2 s;
+      use `rg` for a name you know): a compact summary (trust, readiness,
       subsystems, verification steps) plus the top 2 verified source spans,
-      at most 80 lines each. A navigation aid, not an answer: verify the spans.
+      at most 80 lines each. It ranks files by text match and does not read
+      the symbol graph. A navigation aid, not an answer: verify the spans.
   aethyme explore [--repo <path>] --request <text> [--format answer-json|brief]
                   [--intent auto|default|behavior|usage_boundary_query]
                   [--detail compact|standard|full] [--depth 0-3]
@@ -27,7 +29,11 @@ Usage:
       --max-answer-items <n>  Answer items to return (default 5; 25 for
                               usage_boundary_query).
       --show-observability    Include the observability block.
-    usage_boundary_query only:
+      --use-graph             Experimental: answer task and behavior intents
+                              from the symbol graph store instead of text
+                              search (needs a materialized store; measured
+                              worse and slower, so not the default).
+    usage_boundary_query only (experimental; reads the symbol graph store):
       --scope <path>          Repo-relative boundary path (required).
       --search-root <path>    Restrict evidence search; repeatable.
       --no-methods            Exclude methods from the symbol set.

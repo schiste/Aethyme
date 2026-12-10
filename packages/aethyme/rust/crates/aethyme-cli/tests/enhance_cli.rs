@@ -246,7 +246,7 @@ fn enhance_deploy_writes_generated_onboarding() {
         ".claude/skills/repo-onboarding/SKILL.md",
         ".aethyme/generated/experience-status.md",
         "## Finding code",
-        "aethyme explore --request \"<question>\" --format brief",
+        "aethyme explore --request \"<keywords>\" --format brief",
         "navigation aid, not an answer",
         "## Commits",
         "the others may be subject-only",

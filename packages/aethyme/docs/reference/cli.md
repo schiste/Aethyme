@@ -4060,7 +4060,9 @@ session, lease, or recovery contract required for authoritative fragments.
 
 - `aethyme explore --repo /path/to/repo --request "Find public functions with no outside callers" --format answer-json`
 
-`aethyme explore --request "<question>" --format brief` is the one-call form
+`aethyme explore` is a ranked text search over the working tree (about 1-2 s). It does not read the symbol graph store; `--use-graph` opts the task and behavior intents into that experimental path, which measured worse and slower (`docs/architecture/main-graph.md`). Use `rg` for a name you already know.
+
+`aethyme explore --request "<keywords>" --format brief` is the one-call form
 for "where is X" questions. It folds `explore` + `explore-summary` +
 `verify-targets` into one command: it prints the compact projection (trust
 policy, `safe_to_use_as_answer`, status, readiness, up to 3 subsystem lanes and
