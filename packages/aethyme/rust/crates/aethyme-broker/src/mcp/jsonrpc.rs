@@ -42,6 +42,33 @@ pub fn read_message(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
+/// How many non-JSON lines a connect-time read skips before giving up.
+const MAX_NOISE_LINES: usize = 64;
+
+/// The next line that is a JSON object, skipping lines that are not (a
+/// server's stray banner or warning on stdout). `None` at end of stream or
+/// after [`MAX_NOISE_LINES`] skipped lines.
+pub fn read_json_message(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
+    for _ in 0..=MAX_NOISE_LINES {
+        let Some(line) = read_message(reader)? else {
+            return Ok(None);
+        };
+        if serde_json::from_slice::<Value>(&line).is_ok_and(|value| value.is_object()) {
+            return Ok(Some(line));
+        }
+    }
+    Ok(None)
+}
+
+/// A non-JSON line as one short, printable log fragment.
+pub fn noise_excerpt(line: &[u8]) -> String {
+    String::from_utf8_lossy(line)
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(120)
+        .collect()
+}
+
 /// The message as one line, newline included.
 pub fn encode(value: &Value) -> Vec<u8> {
     let mut bytes = serde_json::to_vec(value).unwrap_or_default();

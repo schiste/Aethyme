@@ -1017,12 +1017,16 @@ struct Host {
 }
 
 fn host(entries: &str) -> Host {
+    host_running(entries, FAKE_SERVER)
+}
+
+fn host_running(entries: &str, server: &str) -> Host {
     let root = tempfile::tempdir().unwrap();
     let base = root.path().canonicalize().unwrap();
     let directory = base.join("mcp");
     std::fs::create_dir_all(&directory).unwrap();
     let script = base.join("server.sh");
-    std::fs::write(&script, FAKE_SERVER).unwrap();
+    std::fs::write(&script, server).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     let log = base.join("received.log");
     let text = entries
@@ -1553,4 +1557,53 @@ fn stop_signals_only_a_verified_front_door_never_a_pid_from_elsewhere() {
     thread.join().unwrap();
     bystander.kill().unwrap();
     bystander.wait().unwrap();
+}
+
+/// A server that breaks two protocol rules: it prints a warning on stdout
+/// (before its first reply and before every other one), and it answers a
+/// notification with an error carrying id 0.
+const NOISY_SERVER: &str = r#"#!/bin/sh
+log="$1"
+printf 'Warning: failed to refresh token: oauth2: "invalid_grant" "Bad Request"\n'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$log"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  if [ -n "$id" ]; then
+    printf 'Warning: failed to refresh token\n'
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"pid":%s}}\n' "$id" "$$"
+  else
+    printf '{"id":0,"error":{"code":-32601,"message":"Method not found"}}\n'
+  fi
+done
+"#;
+
+#[test]
+fn a_noisy_upstream_still_answers_through_the_front_door() {
+    let host = host_running(PLAYWRIGHT_PROCESS, NOISY_SERVER);
+    let door = process_door(&host, |_| {});
+    // The warning precedes the initialize reply.
+    let (session, init) = door.initialize("/mcp/playwright");
+    assert!(init["result"]["pid"].is_number(), "{init}");
+    let reply = door.post(
+        "/mcp/playwright",
+        Some(&session),
+        &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+    );
+    assert_eq!(reply.status, 202);
+    // The id-0 error that answers the notification must not be taken for the
+    // reply to a request with id 0.
+    for id in [2, 3] {
+        let reply = door.post(
+            "/mcp/playwright",
+            Some(&session),
+            &json!({"jsonrpc": "2.0", "id": id, "method": "tools/list"}),
+        );
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        let body: Value = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(body["id"], id, "{body}");
+        assert!(body["result"]["pid"].is_number(), "{body}");
+    }
+    let counters = door.status()["counters"].clone();
+    assert!(counters["mcp_upstream_non_json_line"].as_u64().unwrap() >= 2);
+    assert_eq!(counters["mcp_upstream_unmatched_response"], 1, "{counters}");
 }
