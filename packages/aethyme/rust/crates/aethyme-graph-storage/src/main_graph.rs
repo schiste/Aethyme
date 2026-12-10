@@ -70,8 +70,9 @@ pub enum EdgeKind {
     /// A function-local Python import (indented, not at module level).
     PyLocal,
     /// A string literal in code naming a tracked data file (`readFileSync`,
-    /// `new URL('./x.json', import.meta.url)`, Python `open(...)`), or a JSON
-    /// import. Recorded only when the literal resolves to a tracked file.
+    /// `new URL('./x.json', import.meta.url)`, Python `open(...)`). It is an
+    /// edge only when the literal resolves to a tracked file; unresolved ones
+    /// are kept without targets so an overlay can resolve them later.
     DataRef,
 }
 

@@ -20,7 +20,10 @@
 //! names a data file (a JSON import, or a string literal such as
 //! `readFileSync('config/x.json')` or `Path(__file__).parent / 'x.json'`)
 //! gets a [`EdgeKind::DataRef`] edge, but only when the literal resolves to a
-//! tracked file. Resolution
+//! tracked file. A literal that resolves to nothing is an edge to nothing: it
+//! is kept as a specifier with no targets so that an overlay can resolve it
+//! when the file appears, but it is never counted as an edge, as an unresolved
+//! local reference or as an import. Resolution
 //! follows `tsconfig*.json` `baseUrl`/`paths` (nearest wins, `extends`
 //! followed), workspace packages from `package.json`, extension and `index`
 //! probing, and Python source roots.

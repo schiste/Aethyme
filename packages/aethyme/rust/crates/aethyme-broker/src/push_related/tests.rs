@@ -371,6 +371,63 @@ fn a_config_wide_change_is_a_marker_with_a_scope_not_a_list_of_tests() {
 }
 
 #[test]
+fn a_deleted_data_file_that_is_still_read_warns_as_read_not_imported() {
+    let fixture = Fixture::new();
+    fixture.write("config/d.json", "{}\n");
+    fixture.write(
+        "scripts/load.mjs",
+        "import fs from 'node:fs';\nexport const d = fs.readFileSync('config/d.json');\n",
+    );
+    fixture.publish_main("main");
+    fixture.remove("config/d.json");
+    let head = fixture.commit("delete the data file");
+
+    let block = fixture.block(&head).expect("a block");
+    let file = entry(&block, "config/d.json");
+    assert_eq!(file["change"], "deleted");
+    assert_eq!(paths(&file["still_read_by"]), vec!["scripts/load.mjs"]);
+    assert!(file.get("still_imported_by").is_none(), "{file}");
+    assert!(
+        block
+            .lines
+            .iter()
+            .any(|line| line.contains("is deleted but still read by 1 file")),
+        "{:?}",
+        block.lines
+    );
+}
+
+#[test]
+fn an_unresolved_data_literal_is_not_a_still_imported_warning() {
+    let fixture = Fixture::new();
+    fixture.write("src/a.ts", "export const a = 1;\n");
+    // `b.ts` names a data file that never existed and imports nothing else.
+    fixture.write(
+        "src/b.ts",
+        "import fs from 'node:fs';\nfs.readFileSync('./never-existed.json');\n",
+    );
+    fixture.publish_main("main");
+    let tree = crate::main_graph::snapshot(&fixture.root(), "HEAD").unwrap();
+    let mut reader = CatFile::spawn(&fixture.root()).unwrap();
+    let (map, _) = build_import_map(tree, None, &BuildOptions::default(), &mut reader).unwrap();
+    let in_diff = HashSet::new();
+    // Claim b imported a: with a unresolved data literal as its only
+    // unresolved reference it must not count as still importing it.
+    let old = HashMap::from([(
+        "src/a.ts".to_string(),
+        vec![("src/b.ts".to_string(), false)],
+    )]);
+    assert!(still_importers(&old, &map, "src/a.ts", &in_diff, true, false).is_empty());
+    // Read as data, the same unresolved literal does count.
+    let old = HashMap::from([("src/a.ts".to_string(), vec![("src/b.ts".to_string(), true)])]);
+    assert_eq!(
+        still_importers(&old, &map, "src/a.ts", &in_diff, true, true),
+        vec!["src/b.ts"]
+    );
+    assert!(still_importers(&old, &map, "src/a.ts", &in_diff, true, false).is_empty());
+}
+
+#[test]
 fn a_big_change_stays_inside_the_json_and_line_caps() {
     let fixture = Fixture::new();
     for number in 0..200 {

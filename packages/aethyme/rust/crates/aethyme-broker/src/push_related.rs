@@ -24,7 +24,8 @@ use aethyme_graph_indexer::import_map::{
     overlay_import_map,
 };
 use aethyme_graph_storage::main_graph::{
-    EdgeKind, FileClass, ImportMap, Lang, MAX_RELATED_PER_LIST, ScopeWide, reached_rank, reason_rank,
+    EdgeKind, FileClass, ImportMap, Lang, MAX_RELATED_PER_LIST, ScopeWide, reached_rank,
+    reason_rank,
 };
 use serde_json::json;
 
@@ -840,21 +841,11 @@ fn deleted_importers(
 
 // --- rendering ---------------------------------------------------------
 
-/// A path as it is printed: control characters (escape sequences, newlines,
-/// carriage returns) are shown escaped, so a committed file name cannot
-/// inject terminal control codes, then the front is trimmed to fit.
+/// A path as it is printed (see [`main_graph::printable_path`]), then the
+/// front is trimmed to fit.
 fn short(path: &str) -> String {
     const KEEP: usize = 48;
-    let safe: String = path
-        .chars()
-        .flat_map(|character| {
-            if character.is_control() {
-                character.escape_default().collect::<Vec<_>>()
-            } else {
-                vec![character]
-            }
-        })
-        .collect();
+    let safe = main_graph::printable_path(path);
     if safe.chars().count() <= KEEP {
         return safe;
     }

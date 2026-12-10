@@ -453,6 +453,13 @@ a timeout or any error omits both; the push never fails or waits on it.
   tests in it, never as a test list), `commits_behind`, `elapsed_ms`. `partial` means the map was 400+ files behind
   the HEAD or a tsconfig, package.json or Python root marker differs, so the
   answer is main's.
+- **Deleted-file warnings.** A deleted or renamed file that other files still
+  import is `still_imported_by` ("deleted but still imported by"); a deleted
+  data file that other files still name in a string literal is
+  `still_read_by` ("deleted but still read by"). An unresolved data literal
+  never counts as an import. `graph related` human output and the push block
+  print paths through `main_graph::printable_path` (control and
+  bidirectional/invisible characters escaped).
 - **How a test was reached** (`reached`, on every hit of `graph related
   --json` and on the push block): `import` (an import-only path: imports,
   mocks, re-exports, naming siblings, and any test reachable both ways),
