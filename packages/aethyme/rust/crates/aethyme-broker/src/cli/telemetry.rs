@@ -485,6 +485,7 @@ const ENGINE_COMMANDS: &[&str] = &["explore", "graph", "task", "query", "facts",
 /// can never reach the label.
 const ENGINE_SUBCOMMAND_WORDS: &[&str] = &[
     "impact",
+    "related",
     "status",
     "units",
     "materialize",
@@ -535,7 +536,12 @@ fn engine_command_repository(args: &[String]) -> Option<std::path::PathBuf> {
     let value = args
         .windows(2)
         .find(|pair| pair[0] == "--repo")
-        .map(|pair| std::path::PathBuf::from(&pair[1]));
+        .map(|pair| std::path::PathBuf::from(&pair[1]))
+        .or_else(|| {
+            args.iter()
+                .find_map(|arg| arg.strip_prefix("--repo="))
+                .map(std::path::PathBuf::from)
+        });
     value.or_else(|| std::env::current_dir().ok())
 }
 
@@ -546,8 +552,11 @@ fn engine_command_repository(args: &[String]) -> Option<std::path::PathBuf> {
 /// wrote no row at all: the commands agents call most were the ones with no
 /// timing. The row carries the spans the engine opened on this thread
 /// (`aethyme_engine::phase_spans`) beside any the broker recorded. It is
-/// written only in a repository that already has an `.aethyme` directory, so
-/// an exploration of an unenrolled checkout still leaves no trace in it.
+/// written only in a repository the broker has registered (its identity marker
+/// in the git directory exists, which a repository cannot commit), so an
+/// exploration of an unregistered checkout leaves no trace in it. Enrollment
+/// reads that marker file alone: the broker database is never opened here. The
+/// row's `engine_metric_enrollment` span times that decision.
 /// `args` is the full argument list starting at the command word.
 pub fn measure_engine_command(args: &[String], run: impl FnOnce() -> u8) -> u8 {
     let started = std::time::Instant::now();
@@ -576,6 +585,8 @@ fn record_engine_command_metric(
     let Some(label) = engine_command_label(args) else {
         return;
     };
+    let _recording = crate::phase_telemetry::install(spans.clone());
+    let enrollment = crate::phase_telemetry::span("engine_metric_enrollment");
     let Some(cwd) = engine_command_repository(args) else {
         return;
     };
@@ -593,6 +604,7 @@ fn record_engine_command_metric(
         .and_then(|dir| crate::store::repository_identity::read_repository_uuid_marker(&dir).ok())
         .flatten()
         .is_some();
+    drop(enrollment);
     if !registered {
         return;
     }
@@ -608,10 +620,9 @@ fn record_engine_command_metric(
         };
         details.insert("explore_mode".into(), graph.into());
     }
-    let session_id = crate::BrokerStore::open_current_in_repo(&main_root)
-        .ok()
-        .flatten()
-        .and_then(|store| session_for_metric(args, &store, &repo));
+    // No session id: finding it opens the broker database, which these
+    // hot-path commands do not pay for.
+    let session_id = None;
     append_command_metric(
         &main_root,
         &label,
@@ -1050,6 +1061,24 @@ mod tests {
     }
 
     #[test]
+    fn the_repo_flag_is_read_in_both_spellings() {
+        let spaced = ["explore", "--repo", "/a/b"].map(str::to_string);
+        let joined = ["graph", "node", "--repo=/a/c"].map(str::to_string);
+        assert_eq!(
+            engine_command_repository(&spaced).unwrap().to_str(),
+            Some("/a/b")
+        );
+        assert_eq!(
+            engine_command_repository(&joined).unwrap().to_str(),
+            Some("/a/c")
+        );
+        assert_eq!(
+            engine_label("graph related --files a").as_deref(),
+            Some("graph.related")
+        );
+    }
+
+    #[test]
     fn engine_commands_get_labels_without_arguments() {
         assert_eq!(
             engine_label("explore --request secret-task").as_deref(),
@@ -1130,8 +1159,8 @@ mod tests {
 
     use super::{
         command_metric_enabled, command_records_metric, command_records_outcome,
-        engine_command_label, measure_engine_command, metric_line, safe_command_surface,
-        with_spans,
+        engine_command_label, engine_command_repository, measure_engine_command, metric_line,
+        safe_command_surface, with_spans,
     };
 
     #[cfg(unix)]
