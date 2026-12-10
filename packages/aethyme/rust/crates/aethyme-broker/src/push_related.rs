@@ -24,7 +24,7 @@ use aethyme_graph_indexer::import_map::{
     overlay_import_map,
 };
 use aethyme_graph_storage::main_graph::{
-    FileClass, ImportMap, Lang, MAX_RELATED_PER_LIST, ScopeWide, reached_rank, reason_rank,
+    EdgeKind, FileClass, ImportMap, Lang, MAX_RELATED_PER_LIST, ScopeWide, reached_rank, reason_rank,
 };
 use serde_json::json;
 
@@ -102,12 +102,14 @@ struct FileResult {
     docs: Vec<String>,
     through_barrel: usize,
     still_imported_by: Vec<String>,
+    /// Files that name the deleted data file in a string literal.
+    still_read_by: Vec<String>,
 }
 
 impl FileResult {
     fn weight(&self) -> (usize, usize, usize) {
         (
-            self.still_imported_by.len(),
+            self.still_imported_by.len() + self.still_read_by.len(),
             self.tests.len(),
             self.importers.len(),
         )
@@ -118,7 +120,8 @@ impl FileResult {
             && self.tests.is_empty()
             && self.docs.is_empty()
             && self.scope_wide.is_none()
-            && self.still_imported_by.is_empty())
+            && self.still_imported_by.is_empty()
+            && self.still_read_by.is_empty())
     }
 }
 
@@ -634,7 +637,7 @@ struct Queried {
 fn query(
     current: &ImportMap,
     changed: &[(String, Change)],
-    old_importers: &HashMap<String, Vec<String>>,
+    old_importers: &HashMap<String, Vec<(String, bool)>>,
     exact: bool,
 ) -> Queried {
     let in_diff: HashSet<&str> = changed
@@ -663,7 +666,9 @@ fn query(
             Change::Deleted => {
                 result.change = Some("deleted");
                 result.still_imported_by =
-                    still_importers(old_importers, current, path, &in_diff, exact);
+                    still_importers(old_importers, current, path, &in_diff, exact, false);
+                result.still_read_by =
+                    still_importers(old_importers, current, path, &in_diff, exact, true);
             }
             other => {
                 result.change = Some(match other {
@@ -674,7 +679,9 @@ fn query(
                 if let Change::Renamed { from } = other {
                     result.from = Some(from.clone());
                     result.still_imported_by =
-                        still_importers(old_importers, current, from, &in_diff, exact);
+                        still_importers(old_importers, current, from, &in_diff, exact, false);
+                    result.still_read_by =
+                        still_importers(old_importers, current, from, &in_diff, exact, true);
                 }
                 let related = current_query.related(path);
                 if !related.known {
@@ -755,20 +762,24 @@ fn query(
     }
 }
 
-/// Importers, in the map a path was deleted from, that still exist at the
-/// pushed HEAD, are not part of the change and (when the map was corrected for
-/// the HEAD) still hold a local reference that resolves to nothing.
+/// Importers (or, with `data`, readers that name it in a string literal), in
+/// the map a path was deleted from, that still exist at the pushed HEAD, are
+/// not part of the change and (when the map was corrected for the HEAD) still
+/// hold a reference of that kind that resolves to nothing.
 fn still_importers(
-    old_importers: &HashMap<String, Vec<String>>,
+    old_importers: &HashMap<String, Vec<(String, bool)>>,
     current: &ImportMap,
     path: &str,
     in_diff: &HashSet<&str>,
     exact: bool,
+    data: bool,
 ) -> Vec<String> {
     old_importers
         .get(path)
         .into_iter()
         .flatten()
+        .filter(|(_, is_data)| *is_data == data)
+        .map(|(importer, _)| importer)
         .filter(|importer| !in_diff.contains(importer.as_str()))
         .filter(|importer| {
             current
@@ -778,9 +789,14 @@ fn still_importers(
                     !exact
                         || file.refs.iter().any(|reference| {
                             reference.targets.is_empty()
-                                && (reference.spec.starts_with('.')
-                                    || reference.spec.starts_with("@/")
-                                    || reference.spec.starts_with("~/"))
+                                && if data {
+                                    reference.kind == EdgeKind::DataRef
+                                } else {
+                                    reference.kind != EdgeKind::DataRef
+                                        && (reference.spec.starts_with('.')
+                                            || reference.spec.starts_with("@/")
+                                            || reference.spec.starts_with("~/"))
+                                }
                         })
                 })
         })
@@ -788,11 +804,12 @@ fn still_importers(
         .collect()
 }
 
-/// Importers of every path the change deletes or renames away, from `map`.
+/// Importers of every path the change deletes or renames away, from `map`,
+/// each with whether it reads the path as data rather than importing it.
 fn deleted_importers(
     map: &ImportMap,
     changed: &[(String, Change)],
-) -> HashMap<String, Vec<String>> {
+) -> HashMap<String, Vec<(String, bool)>> {
     let gone: Vec<&str> = changed
         .iter()
         .filter_map(|(path, change)| match change {
@@ -811,7 +828,10 @@ fn deleted_importers(
                 .related(path)
                 .importers
                 .into_iter()
-                .map(|hit| hit.path)
+                .map(|hit| {
+                    let data = hit.reason == "data";
+                    (hit.path, data)
+                })
                 .collect();
             (path.to_string(), importers)
         })
@@ -887,7 +907,7 @@ fn render(
     let label = main_graph::label(loaded);
     let warnings: Vec<&FileResult> = results
         .iter()
-        .filter(|result| !result.still_imported_by.is_empty())
+        .filter(|result| !result.still_imported_by.is_empty() || !result.still_read_by.is_empty())
         .collect();
     let have_content = !results.is_empty();
     // Nothing to say about a change the map does not cover (docs aside).
@@ -960,11 +980,16 @@ fn render(
             }
         }
         for result in warnings.iter().take(2) {
+            let (verb, files) = if result.still_imported_by.is_empty() {
+                ("read by", &result.still_read_by)
+            } else {
+                ("imported by", &result.still_imported_by)
+            };
             lines.push(format!(
-                "    Warning: {} is deleted but still imported by {}: {}",
+                "    Warning: {} is deleted but still {verb} {}: {}",
                 short(result.from.as_deref().unwrap_or(&result.path)),
-                plural(result.still_imported_by.len(), "file"),
-                list(&result.still_imported_by, 2),
+                plural(files.len(), "file"),
+                list(files, 2),
             ));
         }
         for scope in scope_wide.iter().take(2) {
@@ -1054,6 +1079,9 @@ fn shrink_json(
                 entry.insert("change".into(), result.change.unwrap_or("modified").into());
                 if let Some(from) = &result.from {
                     entry.insert("from".into(), from.clone().into());
+                }
+                if !result.still_read_by.is_empty() {
+                    entry.insert("still_read_by".into(), path_list(&result.still_read_by));
                 }
                 if !result.still_imported_by.is_empty() {
                     entry.insert(
