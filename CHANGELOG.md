@@ -4,6 +4,28 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.240] - 2026-12-10
+
+A main-only import map that answers "what tests, docs and importers touch this file" in milliseconds, honest guidance for `explore` (now a ranked text search that no longer reads the symbol graph), an MCP hub that tolerates noisy servers, and a release suite job that survives an unreadable dispatched run.
+
+### Added
+
+- **Main-only import map and `aethyme graph related`** (#2267). The broker builds one map per repository from the tracked main ref's Git objects (never a worktree): file → imports, importers, tests and docs for TypeScript/TSX/JavaScript (ESM imports, re-exports, `index.ts` barrels, tsconfig paths) and Python (absolute, relative and package imports). It is stored once under the host cache by repository id (two generations, atomic swap, `main_graphs` storage class with a 256 MiB budget and 24 h expiry), rebuilt at most every 10 minutes from the per-repository watch tick and only when main moved, incrementally from changed blobs, at background priority and one host-capacity unit that skips rather than queues. Every answer is labelled with the map's commit and how far behind main it is. Measured on Mockup's main: full build 2.8–3.4 s (the symbol graph took 11.5 min and 2.9 GB), update after 19 merges 0.6 s, TypeScript importer recall 0.989 against import statements. Parsing is bounded (1 MiB per file, nesting depth 256, tsconfig `extends` depth and load caps, 1 KiB specifiers, 64 MiB extraction stacks, attempts recorded before extraction so a crash backs off). `aethyme broker advanced main-graph build|status`. Spans `main_graph_build_*`, `main_graph_related_resolve`, `_load`, `_query`.
+- **Metrics for engine commands** (#2266). `explore` and `graph`, `task`, `query`, `facts` and `analyze` subcommands write a `command-metrics.jsonl` row with allowlisted labels (no arguments) and phase spans (`explore_source_search`, `explore_staleness_probe`, `explore_render`, `explore_graph_query`, `graph_store_open`, `engine_metric_enrollment`), only in repositories enrolled with the broker by the git-dir identity marker. The shared metrics writer refuses symlinked `.aethyme` or `logs` directories and opens the log with `O_NOFOLLOW` (`command_metrics_unsafe_path_skipped`).
+
+### Changed
+
+- **`explore` is a ranked text search** (#2266). It no longer opens the symbol graph store, which made it slower and worse on every measured request; `--use-graph` keeps the old path as experimental. Generated guidance says to use `rg` for names you know, describes `explore` as a ranked text search of about 1–2 s, groups the symbol-graph commands as experimental, and drops the rule against falling back to `rg`. Design and measurements: `docs/architecture/main-graph.md`.
+
+### Fixed
+
+- **MCP hub and front door tolerate noisy stdio servers** (#2265). A server that answered the `notifications/initialized` notification with an id-0 error flipped a ready upstream to failed, so every later request waited for the 60 s timeout (`google-mcp-server` 0.3.0); id-0 replies now count as the handshake only during startup. The front door skips non-JSON lines before the initialize reply. Stray lines and responses nobody waits for are dropped and counted (`mcp_upstream_non_json_line`, `mcp_upstream_unmatched_response`), logged with a fixed reason and length only, never their text, throttled per server.
+
+### Build and release
+
+- **The release suite job survives an unreadable dispatched run** (#2264). It reuses an OSS CI run already in progress or green on the same commit, waits about 5 minutes with backoff for a newly dispatched run to become readable, falls back to listing runs on the commit, and cancels only a run it dispatched itself. 0.8.239's release failed twice on a run GitHub reported as missing for minutes.
+- **The full suite runs before the tag.** The release script reuses a green or running OSS CI run on the release's base commit, or runs the suite on the release branch alongside the fast gates, and tags only when it passes. 0.8.238 was lost to a test failure the post-tag suite found; the same failure now costs a branch fix.
+
 ## [0.8.239] - 2026-12-09
 
 0.8.238 was tagged but never published: its release run's Linux suite failed on a test that hard-coded the macOS path `/usr/sbin/lsof` (see Fixed). Upgrading from 0.8.237 brings everything below.
