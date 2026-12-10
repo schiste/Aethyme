@@ -58,6 +58,7 @@ pub mod disk;
 pub mod fragment;
 pub mod index_shard;
 pub mod layout;
+pub mod main_graph;
 pub mod manifest;
 pub mod overlay;
 pub mod performance;

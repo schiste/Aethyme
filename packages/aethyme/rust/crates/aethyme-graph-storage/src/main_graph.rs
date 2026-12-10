@@ -1,0 +1,1039 @@
+//! The main-branch import/test/doc map: its data model, the per-repository
+//! generation store in the host cache, and the read-only queries.
+//!
+//! The map is file-level only. It is built from Git objects at the default
+//! branch's tracking ref (never from a working tree), stored once per
+//! repository under `<host cache>/main-graphs/<repository-uuid>/`, and read by
+//! every worktree. Only the builder (in `aethyme-broker`) writes through
+//! [`publish_generation`]; readers use [`MainGraph::resolve_root`] and
+//! [`MainGraph::import_map`].
+//!
+//! ```text
+//! main-graphs/<uuid>/
+//!   CURRENT                  one line: "gen-<sha40>-s<schema>", replaced by rename(2)
+//!   gen-<sha40>-s1/
+//!     meta.json              commit, build facts, per-language coverage
+//!     imports.bin            the bincode-encoded [`ImportMap`]
+//!   gen-<previous>/          kept so an in-flight reader never loses its generation
+//!   build.lock               builder lifecycle lock
+//!   last-used                mtime touched by readers (at most once a minute)
+//! ```
+//!
+//! The resolver and extractor live in `aethyme-graph-indexer::import_map`;
+//! this crate owns only the format, so the dependency direction stays
+//! `indexer -> storage`.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use serde::{Deserialize, Serialize};
+
+/// Bumped when the on-disk layout of [`ImportMap`] changes. A map written
+/// under another schema is never read; the next build replaces it.
+pub const MAIN_GRAPH_SCHEMA_VERSION: u32 = 1;
+/// Environment override for the `main-graphs` root, for tests and ephemeral CI
+/// builds. When set, the repository UUID is not appended.
+pub const MAIN_GRAPH_DIR_ENV: &str = "AETHYME_MAIN_GRAPH_DIR";
+/// Directory name under the host cache.
+pub const MAIN_GRAPHS_DIR: &str = "main-graphs";
+const CURRENT_FILE: &str = "CURRENT";
+const META_FILE: &str = "meta.json";
+const MAP_FILE: &str = "imports.bin";
+const LAST_USED_FILE: &str = "last-used";
+/// Generations kept after a swap: the new current and the one it replaced.
+pub const GENERATIONS_KEPT: usize = 2;
+/// A reader refreshes `last-used` at most this often.
+const LAST_USED_REFRESH: Duration = Duration::from_secs(60);
+/// A leftover `tmp-*` directory older than this is a dead builder's.
+const STALE_TMP: Duration = Duration::from_secs(3600);
+/// An `imports.bin` above this is refused rather than allocated.
+const MAX_MAP_BYTES: u64 = 256 * 1024 * 1024;
+
+/// How a file refers to another file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EdgeKind {
+    /// `import x from`, `require()`, Python `import` / `from ... import`.
+    Import,
+    /// `import type`, `export type ... from`.
+    TypeImport,
+    /// `import("./x")`.
+    Dynamic,
+    /// `vi.mock`, `jest.mock`, `vi.importActual` and friends.
+    Mock,
+    /// `export ... from`, `export *`, or an imported binding that is exported again.
+    Reexport,
+    /// A Markdown link or backticked repository path.
+    DocLink,
+    /// A function-local Python import (indented, not at module level).
+    PyLocal,
+}
+
+/// Coarse role of a file in the map.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FileClass {
+    Source,
+    Test,
+    Doc,
+    Config,
+    Other,
+}
+
+/// The languages the extractor understands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Lang {
+    TypeScript,
+    JavaScript,
+    Python,
+    Markdown,
+    /// Present in the tree but not parsed.
+    Unparsed,
+}
+
+impl Lang {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Lang::TypeScript => "typescript",
+            Lang::JavaScript => "javascript",
+            Lang::Python => "python",
+            Lang::Markdown => "markdown",
+            Lang::Unparsed => "unparsed",
+        }
+    }
+}
+
+/// One reference found in a file, with what it resolved to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawRef {
+    pub kind: EdgeKind,
+    /// The specifier as written (`./x`, `@/lib/y`, `.pkg.mod`, `docs/a.md`).
+    pub spec: String,
+    /// Python `from <spec> import <names>`; empty elsewhere.
+    pub names: Vec<String>,
+    /// File indexes this resolved to; empty when it is external or unresolved.
+    pub targets: Vec<u32>,
+}
+
+/// One tracked file of the commit the map describes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapFile {
+    pub path: String,
+    pub class: FileClass,
+    pub lang: Lang,
+    /// Blob object id; all zero for files that are not parsed.
+    pub oid: [u8; 20],
+    pub refs: Vec<RawRef>,
+}
+
+/// The whole map: every tracked path of one commit, plus what the parsed files
+/// refer to. Files are sorted by path; `RawRef::targets` index into `files`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportMap {
+    pub schema: u32,
+    /// Digest of the resolution inputs (tsconfig, package.json, Python root
+    /// markers). A change forces a full re-extraction.
+    pub config_fingerprint: String,
+    pub files: Vec<MapFile>,
+}
+
+impl ImportMap {
+    pub fn empty() -> Self {
+        Self {
+            schema: MAIN_GRAPH_SCHEMA_VERSION,
+            config_fingerprint: String::new(),
+            files: Vec::new(),
+        }
+    }
+
+    pub fn file_index(&self, path: &str) -> Option<usize> {
+        self.files
+            .binary_search_by(|file| file.path.as_str().cmp(path))
+            .ok()
+    }
+
+    pub fn edge_count(&self) -> usize {
+        self.files
+            .iter()
+            .flat_map(|file| &file.refs)
+            .map(|reference| reference.targets.len())
+            .sum()
+    }
+
+    /// Local-looking references that resolved to nothing.
+    pub fn unresolved_local_count(&self) -> usize {
+        self.files
+            .iter()
+            .flat_map(|file| &file.refs)
+            .filter(|reference| reference.targets.is_empty() && looks_local(&reference.spec))
+            .count()
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, MainGraphError> {
+        bincode::serialize(self).map_err(|error| MainGraphError::Format(error.to_string()))
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, MainGraphError> {
+        let map: ImportMap = bincode::deserialize(bytes)
+            .map_err(|error| MainGraphError::Format(error.to_string()))?;
+        if map.schema != MAIN_GRAPH_SCHEMA_VERSION {
+            return Err(MainGraphError::Format(format!(
+                "import map schema {} is not {MAIN_GRAPH_SCHEMA_VERSION}",
+                map.schema
+            )));
+        }
+        let count = map.files.len();
+        let in_range = map
+            .files
+            .iter()
+            .flat_map(|file| &file.refs)
+            .flat_map(|reference| &reference.targets)
+            .all(|target| (*target as usize) < count);
+        if !in_range {
+            return Err(MainGraphError::Format(
+                "import map holds an out-of-range target".into(),
+            ));
+        }
+        Ok(map)
+    }
+
+    /// Build the reverse index used by [`Related`] queries.
+    pub fn query(&self) -> ImportQuery<'_> {
+        ImportQuery::new(self)
+    }
+}
+
+fn looks_local(spec: &str) -> bool {
+    spec.starts_with('.') || spec.starts_with("@/") || spec.starts_with("~/")
+}
+
+/// What `graph related` answers for one path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Related {
+    pub path: String,
+    /// False when the path is not in the map (new since the map, or not tracked).
+    pub known: bool,
+    pub language: Option<String>,
+    pub importers: Vec<RelatedHit>,
+    pub tests: Vec<RelatedHit>,
+    pub docs: Vec<RelatedHit>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelatedHit {
+    pub path: String,
+    /// Why it is listed: `direct`, `barrel`, `sibling`, `two_hop`, `mock`,
+    /// `doc_link`.
+    pub reason: String,
+    /// For a barrel-transparent hit, the barrel it came through.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+}
+
+/// Maximum barrel chain followed when looking through re-exports.
+const BARREL_DEPTH: usize = 8;
+
+/// The reverse index of a map. Cheap to build (one pass over the edges).
+pub struct ImportQuery<'a> {
+    map: &'a ImportMap,
+    /// For each file, the files that reference it and how.
+    inbound: Vec<Vec<(u32, EdgeKind)>>,
+}
+
+impl<'a> ImportQuery<'a> {
+    fn new(map: &'a ImportMap) -> Self {
+        let mut inbound: Vec<Vec<(u32, EdgeKind)>> = vec![Vec::new(); map.files.len()];
+        for (source, file) in map.files.iter().enumerate() {
+            for reference in &file.refs {
+                for target in &reference.targets {
+                    let list = &mut inbound[*target as usize];
+                    let entry = (source as u32, reference.kind);
+                    if !list.contains(&entry) {
+                        list.push(entry);
+                    }
+                }
+            }
+        }
+        Self { map, inbound }
+    }
+
+    pub fn map(&self) -> &ImportMap {
+        self.map
+    }
+
+    fn class(&self, index: u32) -> FileClass {
+        self.map.files[index as usize].class
+    }
+
+    fn path(&self, index: u32) -> &str {
+        &self.map.files[index as usize].path
+    }
+
+    /// Importers, tests and docs of `path`, with barrels made transparent.
+    pub fn related(&self, path: &str) -> Related {
+        let Some(target) = self.map.file_index(path) else {
+            return Related {
+                path: path.to_string(),
+                known: false,
+                language: None,
+                importers: Vec::new(),
+                tests: Vec::new(),
+                docs: Vec::new(),
+            };
+        };
+        let target = target as u32;
+        let language = self.map.files[target as usize].lang;
+
+        // Code importers of `target`, directly and through barrels.
+        let mut code: Vec<(u32, &'static str, Option<u32>)> = Vec::new();
+        let mut test_hits: Vec<(u32, &'static str, Option<u32>)> = Vec::new();
+        let mut docs: Vec<RelatedHit> = Vec::new();
+        let mut seen: HashSet<u32> = HashSet::new();
+        seen.insert(target);
+        // (file, via barrel, depth)
+        let mut frontier: Vec<(u32, Option<u32>, usize)> = vec![(target, None, 0)];
+        while let Some((current, via, depth)) = frontier.pop() {
+            for (source, kind) in &self.inbound[current as usize] {
+                let source = *source;
+                match (self.class(source), kind) {
+                    (FileClass::Doc, EdgeKind::DocLink) => {
+                        if current == target && seen.insert(source) {
+                            docs.push(RelatedHit {
+                                path: self.path(source).to_string(),
+                                reason: "doc_link".into(),
+                                via: None,
+                            });
+                        }
+                    }
+                    (_, EdgeKind::DocLink) => {}
+                    (FileClass::Test, kind) => {
+                        if seen.insert(source) {
+                            let reason = match (kind, via) {
+                                (EdgeKind::Mock, _) => "mock",
+                                (_, None) => "direct",
+                                (_, Some(_)) => "barrel",
+                            };
+                            test_hits.push((source, reason, via));
+                        }
+                    }
+                    (_, kind) => {
+                        if !seen.insert(source) {
+                            continue;
+                        }
+                        let reason = if via.is_some() { "barrel" } else { "direct" };
+                        code.push((source, reason, via));
+                        // A file that re-exports what it imports lets its own
+                        // importers reach `current`.
+                        if *kind == EdgeKind::Reexport && depth < BARREL_DEPTH {
+                            frontier.push((source, Some(source), depth + 1));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Two hops: tests of the direct (non-barrel) code importers.
+        let direct_code: Vec<u32> = code.iter().map(|(index, _, _)| *index).collect();
+        for importer in direct_code {
+            let mut inner: Vec<u32> = vec![importer];
+            let mut inner_seen: HashSet<u32> = HashSet::new();
+            inner_seen.insert(importer);
+            let mut depth = 0;
+            while let Some(current) = inner.pop() {
+                for (source, kind) in &self.inbound[current as usize] {
+                    if self.class(*source) == FileClass::Test
+                        && *kind != EdgeKind::DocLink
+                        && seen.insert(*source)
+                    {
+                        test_hits.push((*source, "two_hop", Some(importer)));
+                    } else if *kind == EdgeKind::Reexport
+                        && self.class(*source) != FileClass::Test
+                        && inner_seen.insert(*source)
+                        && depth < BARREL_DEPTH
+                    {
+                        inner.push(*source);
+                    }
+                }
+                depth += 1;
+            }
+        }
+
+        // Naming-convention siblings: foo.ts <-> foo.test.ts, x.py <-> tests/test_x.py.
+        for sibling in self.siblings(target) {
+            if seen.insert(sibling) {
+                test_hits.push((sibling, "sibling", None));
+            }
+        }
+
+        let hit = |(index, reason, via): (u32, &'static str, Option<u32>)| RelatedHit {
+            path: self.path(index).to_string(),
+            reason: reason.to_string(),
+            via: via.map(|barrel| self.path(barrel).to_string()),
+        };
+        let rank = |reason: &str| match reason {
+            "direct" => 0,
+            "mock" => 1,
+            "sibling" => 2,
+            "barrel" => 3,
+            _ => 4,
+        };
+        let mut importers: Vec<RelatedHit> = code.into_iter().map(hit).collect();
+        importers.sort_by(|a, b| (rank(&a.reason), &a.path).cmp(&(rank(&b.reason), &b.path)));
+        let mut tests: Vec<RelatedHit> = test_hits.into_iter().map(hit).collect();
+        tests.sort_by(|a, b| (rank(&a.reason), &a.path).cmp(&(rank(&b.reason), &b.path)));
+        docs.sort_by(|a, b| a.path.cmp(&b.path));
+        Related {
+            path: path.to_string(),
+            known: true,
+            language: Some(language.as_str().to_string()),
+            importers,
+            tests,
+            docs,
+        }
+    }
+
+    /// Test files whose name pairs with `target`'s.
+    fn siblings(&self, target: u32) -> Vec<u32> {
+        let file = &self.map.files[target as usize];
+        if file.class == FileClass::Test || file.class == FileClass::Doc {
+            return Vec::new();
+        }
+        let path = file.path.as_str();
+        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let Some((stem, ext)) = name.rsplit_once('.') else {
+            return Vec::new();
+        };
+        let mut candidates: Vec<String> = Vec::new();
+        let join = |directory: &str, file_name: String| {
+            if directory.is_empty() {
+                file_name
+            } else {
+                format!("{directory}/{file_name}")
+            }
+        };
+        match ext {
+            "py" => {
+                for directory in [
+                    dir.to_string(),
+                    join(dir, "tests".into()),
+                    join(dir, "test".into()),
+                ] {
+                    candidates.push(join(&directory, format!("test_{stem}.py")));
+                    candidates.push(join(&directory, format!("{stem}_test.py")));
+                }
+            }
+            "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" => {
+                for directory in [
+                    dir.to_string(),
+                    join(dir, "__tests__".into()),
+                    join(dir, "tests".into()),
+                ] {
+                    for marker in ["test", "spec"] {
+                        for test_ext in ["ts", "tsx", "js", "jsx", "mjs", "mts"] {
+                            candidates
+                                .push(join(&directory, format!("{stem}.{marker}.{test_ext}")));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        candidates
+            .iter()
+            .filter_map(|candidate| self.map.file_index(candidate))
+            .map(|index| index as u32)
+            .filter(|index| self.class(*index) == FileClass::Test)
+            .collect()
+    }
+}
+
+/// Facts recorded beside the map; `meta.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MainGraphMeta {
+    pub schema: u32,
+    pub commit: String,
+    pub tracking_ref: String,
+    pub built_at_ms: i64,
+    pub engine_version: String,
+    pub files: usize,
+    pub parsed_files: usize,
+    pub edges: usize,
+    pub unresolved_local: usize,
+    /// True when the build re-read only the files changed since `base_commit`.
+    pub incremental: bool,
+    pub base_commit: Option<String>,
+    pub files_reparsed: usize,
+    /// Consecutive incremental builds since the last full one.
+    pub incremental_chain: u32,
+    /// When the last full (non-incremental) build in this chain finished.
+    pub last_full_build_ms: i64,
+    pub phases_ms: BTreeMap<String, u64>,
+    /// Parsed files, resolved references and unresolved local references by language.
+    pub coverage: BTreeMap<String, LanguageCoverage>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LanguageCoverage {
+    pub files: usize,
+    pub resolved_refs: usize,
+    pub unresolved_local_refs: usize,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum MainGraphError {
+    #[error("main graph I/O at {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("main graph format: {0}")]
+    Format(String),
+}
+
+fn io_error(path: &Path) -> impl FnOnce(std::io::Error) -> MainGraphError + '_ {
+    move |source| MainGraphError::Io {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+/// A resolved generation: where it lives and what it says about itself.
+#[derive(Debug, Clone)]
+pub struct MainGraph {
+    pub dir: PathBuf,
+    pub meta: MainGraphMeta,
+}
+
+/// The host cache base, as `GraphStoreArtifactCache::for_environment` finds it.
+pub fn host_cache_base() -> Option<PathBuf> {
+    std::env::var_os("AETHYME_HOST_CACHE_DIR")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("XDG_CACHE_HOME")
+                .filter(|path| !path.is_empty())
+                .map(|path| PathBuf::from(path).join("aethyme"))
+        })
+        .or_else(|| {
+            let home = PathBuf::from(std::env::var_os("HOME")?);
+            Some(if cfg!(target_os = "macos") {
+                home.join("Library/Caches/Aethyme")
+            } else {
+                home.join(".cache/aethyme")
+            })
+        })
+}
+
+/// `<host cache>/main-graphs/<uuid>/`, or the `AETHYME_MAIN_GRAPH_DIR` override.
+pub fn main_graph_root(repository_uuid: &str) -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os(MAIN_GRAPH_DIR_ENV).filter(|path| !path.is_empty()) {
+        return Some(PathBuf::from(explicit));
+    }
+    if repository_uuid.is_empty()
+        || !repository_uuid
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+    {
+        return None;
+    }
+    Some(
+        host_cache_base()?
+            .join(MAIN_GRAPHS_DIR)
+            .join(repository_uuid),
+    )
+}
+
+fn generation_name(commit: &str) -> String {
+    format!("gen-{commit}-s{MAIN_GRAPH_SCHEMA_VERSION}")
+}
+
+fn valid_generation_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("gen-") else {
+        return false;
+    };
+    let Some((commit, schema)) = rest.split_once("-s") else {
+        return false;
+    };
+    commit.len() == 40
+        && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && !schema.is_empty()
+        && schema.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+impl MainGraph {
+    /// The generation `CURRENT` names, or `None` when there is none, `CURRENT`
+    /// is malformed, or the generation was written under another schema. A
+    /// reader that loses the race with a swap retries `CURRENT` once.
+    pub fn resolve_root(root: &Path) -> Result<Option<MainGraph>, MainGraphError> {
+        for attempt in 0..2 {
+            let current = match fs::read_to_string(root.join(CURRENT_FILE)) {
+                Ok(text) => text,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(source) => return Err(io_error(&root.join(CURRENT_FILE))(source)),
+            };
+            let name = current.trim();
+            if !valid_generation_name(name)
+                || !name.ends_with(&format!("-s{MAIN_GRAPH_SCHEMA_VERSION}"))
+            {
+                return Ok(None);
+            }
+            let dir = root.join(name);
+            match fs::read(dir.join(META_FILE)) {
+                Ok(bytes) => {
+                    let meta: MainGraphMeta = match serde_json::from_slice(&bytes) {
+                        Ok(meta) => meta,
+                        Err(_) => return Ok(None),
+                    };
+                    if meta.schema != MAIN_GRAPH_SCHEMA_VERSION {
+                        return Ok(None);
+                    }
+                    return Ok(Some(MainGraph { dir, meta }));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound && attempt == 0 => {
+                    continue;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(source) => return Err(io_error(&dir.join(META_FILE))(source)),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Read and decode this generation's map.
+    pub fn import_map(&self) -> Result<ImportMap, MainGraphError> {
+        let path = self.dir.join(MAP_FILE);
+        let length = fs::metadata(&path).map_err(io_error(&path))?.len();
+        if length > MAX_MAP_BYTES {
+            return Err(MainGraphError::Format(format!(
+                "import map is {length} bytes, above the {MAX_MAP_BYTES} limit"
+            )));
+        }
+        ImportMap::decode(&fs::read(&path).map_err(io_error(&path))?)
+    }
+
+    /// Resolve `root` and read its map, retrying when a swap removed the
+    /// generation between the two steps (a reader that lost that race sees the
+    /// new `CURRENT` on the next attempt).
+    pub fn load_current(root: &Path) -> Result<Option<(MainGraph, ImportMap)>, MainGraphError> {
+        let mut last = None;
+        for _ in 0..3 {
+            let Some(graph) = MainGraph::resolve_root(root)? else {
+                return Ok(None);
+            };
+            match graph.import_map() {
+                Ok(map) => return Ok(Some((graph, map))),
+                Err(MainGraphError::Io { source, .. })
+                    if source.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    last = Some(MainGraphError::Io {
+                        path: graph.dir.clone(),
+                        source,
+                    });
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        match last {
+            Some(error) => Err(error),
+            None => Ok(None),
+        }
+    }
+
+    /// Record that a reader used `root`, at most once a minute.
+    pub fn touch_last_used(root: &Path) {
+        let path = root.join(LAST_USED_FILE);
+        let fresh = fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+            .is_some_and(|age| age < LAST_USED_REFRESH);
+        if fresh {
+            return;
+        }
+        // A reader on a read-only cache has nothing to record; the expiry
+        // then falls back to CURRENT's mtime.
+        if let Ok(file) = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+        {
+            file.set_modified(SystemTime::now()).ok();
+        }
+    }
+}
+
+/// Generation directories under `root`, newest first by modification time.
+fn generations(root: &Path) -> Vec<(PathBuf, SystemTime)> {
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(PathBuf, SystemTime)> = entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(valid_generation_name)
+        })
+        .filter_map(|entry| {
+            let modified = entry.metadata().ok()?.modified().ok()?;
+            Some((entry.path(), modified))
+        })
+        .collect();
+    found.sort_by(|a, b| b.1.cmp(&a.1));
+    found
+}
+
+fn sync_directory(path: &Path) -> Result<(), MainGraphError> {
+    fs::File::open(path)
+        .and_then(|directory| directory.sync_all())
+        .map_err(io_error(path))
+}
+
+/// What [`publish_generation`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Published {
+    pub generation: String,
+    /// Older generations removed by this swap.
+    pub pruned: usize,
+}
+
+/// Write `map` and `meta` as a new generation and make it current.
+///
+/// The generation is written to `tmp-<pid>-<nanos>/`, fsynced, renamed to
+/// `gen-<commit>-s<schema>`, and only then does `CURRENT` move, by renaming a
+/// fully written `CURRENT.tmp-<pid>` over it. Then every generation except the
+/// new one and the one it replaced is removed. A crash at any step leaves the
+/// previous `CURRENT` serving.
+pub fn publish_generation(
+    root: &Path,
+    meta: &MainGraphMeta,
+    map: &ImportMap,
+) -> Result<Published, MainGraphError> {
+    fs::create_dir_all(root).map_err(io_error(root))?;
+    let name = generation_name(&meta.commit);
+    if !valid_generation_name(&name) {
+        return Err(MainGraphError::Format(format!(
+            "commit {:?} is not a 40-hex object id",
+            meta.commit
+        )));
+    }
+    let previous = fs::read_to_string(root.join(CURRENT_FILE))
+        .ok()
+        .map(|text| text.trim().to_string())
+        .filter(|text| valid_generation_name(text));
+
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let staging = root.join(format!("tmp-{}-{nanos}", std::process::id()));
+    fs::create_dir(&staging).map_err(io_error(&staging))?;
+    let write = (|| -> Result<(), MainGraphError> {
+        let encoded = map.encode()?;
+        let meta_bytes = serde_json::to_vec_pretty(meta)
+            .map_err(|error| MainGraphError::Format(error.to_string()))?;
+        for (file_name, bytes) in [(MAP_FILE, &encoded), (META_FILE, &meta_bytes)] {
+            let path = staging.join(file_name);
+            let mut file = fs::File::create(&path).map_err(io_error(&path))?;
+            file.write_all(bytes).map_err(io_error(&path))?;
+            file.sync_all().map_err(io_error(&path))?;
+        }
+        sync_directory(&staging)
+    })();
+    if let Err(error) = write {
+        fs::remove_dir_all(&staging).ok();
+        return Err(error);
+    }
+
+    let destination = root.join(&name);
+    if destination.exists() {
+        // The same commit was already published (a forced rebuild): the new
+        // bytes replace it through a different name so a reader holding the
+        // old directory is not disturbed.
+        fs::remove_dir_all(&staging).ok();
+        return Ok(Published {
+            generation: name,
+            pruned: 0,
+        });
+    }
+    fs::rename(&staging, &destination).map_err(io_error(&destination))?;
+    sync_directory(root)?;
+
+    let pointer = root.join(format!("{CURRENT_FILE}.tmp-{}", std::process::id()));
+    {
+        let mut file = fs::File::create(&pointer).map_err(io_error(&pointer))?;
+        file.write_all(format!("{name}\n").as_bytes())
+            .map_err(io_error(&pointer))?;
+        file.sync_all().map_err(io_error(&pointer))?;
+    }
+    fs::rename(&pointer, root.join(CURRENT_FILE)).map_err(io_error(&pointer))?;
+    sync_directory(root)?;
+
+    let keep: HashSet<&str> = [Some(name.as_str()), previous.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect();
+    let mut pruned = 0;
+    for (path, _) in generations(root) {
+        let is_kept = path
+            .file_name()
+            .and_then(|file_name| file_name.to_str())
+            .is_some_and(|file_name| keep.contains(file_name));
+        if !is_kept && fs::remove_dir_all(&path).is_ok() {
+            pruned += 1;
+        }
+    }
+    remove_stale_staging(root);
+    Ok(Published {
+        generation: name,
+        pruned,
+    })
+}
+
+/// Remove staging directories of dead builders.
+fn remove_stale_staging(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let stale = entry
+            .metadata()
+            .ok()
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+            .is_some_and(|age| age > STALE_TMP);
+        if stale && (name.starts_with("tmp-") || name.starts_with("CURRENT.tmp-")) {
+            let path = entry.path();
+            if path.is_dir() {
+                fs::remove_dir_all(path).ok();
+            } else {
+                fs::remove_file(path).ok();
+            }
+        }
+    }
+}
+
+/// Number of `gen-*` directories under `root`.
+pub fn generation_count(root: &Path) -> usize {
+    generations(root).len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_map() -> ImportMap {
+        let file = |path: &str, class, refs| MapFile {
+            path: path.to_string(),
+            class,
+            lang: Lang::TypeScript,
+            oid: [0; 20],
+            refs,
+        };
+        let reference = |kind, spec: &str, target: u32| RawRef {
+            kind,
+            spec: spec.to_string(),
+            names: Vec::new(),
+            targets: vec![target],
+        };
+        // 0 a.ts, 1 a.test.ts, 2 index.ts (barrel of a), 3 page.tsx (imports barrel),
+        // 4 page.test.tsx (imports page), 5 notes.md (links a)
+        ImportMap {
+            schema: MAIN_GRAPH_SCHEMA_VERSION,
+            config_fingerprint: String::new(),
+            files: vec![
+                file("src/a.ts", FileClass::Source, vec![]),
+                file(
+                    "src/a.test.ts",
+                    FileClass::Test,
+                    vec![reference(EdgeKind::Import, "./a", 0)],
+                ),
+                file(
+                    "src/index.ts",
+                    FileClass::Source,
+                    vec![reference(EdgeKind::Reexport, "./a", 0)],
+                ),
+                file(
+                    "src/page.tsx",
+                    FileClass::Source,
+                    vec![reference(EdgeKind::Import, "./index", 2)],
+                ),
+                file(
+                    "src/page.test.tsx",
+                    FileClass::Test,
+                    vec![reference(EdgeKind::Import, "./page", 3)],
+                ),
+                file(
+                    "src/notes.md",
+                    FileClass::Doc,
+                    vec![reference(EdgeKind::DocLink, "a.ts", 0)],
+                ),
+            ],
+        }
+    }
+
+    fn sorted(mut map: ImportMap) -> ImportMap {
+        map.files.sort_by(|a, b| a.path.cmp(&b.path));
+        map
+    }
+
+    #[test]
+    fn related_follows_barrels_and_finds_tests_and_docs() {
+        // Re-index so targets match the sorted order.
+        let raw = sample_map();
+        let order: Vec<String> = {
+            let mut paths: Vec<String> = raw.files.iter().map(|file| file.path.clone()).collect();
+            paths.sort();
+            paths
+        };
+        let remap: Vec<u32> = raw
+            .files
+            .iter()
+            .map(|file| order.iter().position(|path| *path == file.path).unwrap() as u32)
+            .collect();
+        let mut map = raw;
+        for file in &mut map.files {
+            for reference in &mut file.refs {
+                for target in &mut reference.targets {
+                    *target = remap[*target as usize];
+                }
+            }
+        }
+        let map = sorted(map);
+        let query = map.query();
+        let related = query.related("src/a.ts");
+        assert!(related.known);
+        let importers: Vec<&str> = related.importers.iter().map(|h| h.path.as_str()).collect();
+        assert!(importers.contains(&"src/index.ts"), "{importers:?}");
+        assert!(
+            importers.contains(&"src/page.tsx"),
+            "page must be found through the barrel: {importers:?}"
+        );
+        let tests: Vec<&str> = related.tests.iter().map(|h| h.path.as_str()).collect();
+        assert!(tests.contains(&"src/a.test.ts"));
+        assert!(tests.contains(&"src/page.test.tsx"), "{tests:?}");
+        assert_eq!(related.docs.len(), 1);
+        assert_eq!(related.docs[0].path, "src/notes.md");
+        assert!(!query.related("src/missing.ts").known);
+    }
+
+    #[test]
+    fn decode_rejects_out_of_range_targets_and_other_schemas() {
+        let mut map = ImportMap::empty();
+        map.files.push(MapFile {
+            path: "a.ts".into(),
+            class: FileClass::Source,
+            lang: Lang::TypeScript,
+            oid: [0; 20],
+            refs: vec![RawRef {
+                kind: EdgeKind::Import,
+                spec: "./b".into(),
+                names: Vec::new(),
+                targets: vec![7],
+            }],
+        });
+        assert!(ImportMap::decode(&map.encode().unwrap()).is_err());
+        let mut other = ImportMap::empty();
+        other.schema = 99;
+        assert!(ImportMap::decode(&other.encode().unwrap()).is_err());
+    }
+
+    fn meta(commit: &str) -> MainGraphMeta {
+        MainGraphMeta {
+            schema: MAIN_GRAPH_SCHEMA_VERSION,
+            commit: commit.to_string(),
+            tracking_ref: "refs/remotes/origin/main".into(),
+            built_at_ms: 0,
+            engine_version: "test".into(),
+            files: 0,
+            parsed_files: 0,
+            edges: 0,
+            unresolved_local: 0,
+            incremental: false,
+            base_commit: None,
+            files_reparsed: 0,
+            incremental_chain: 0,
+            last_full_build_ms: 0,
+            phases_ms: BTreeMap::new(),
+            coverage: BTreeMap::new(),
+        }
+    }
+
+    fn sha(n: u32) -> String {
+        format!("{n:040x}")
+    }
+
+    #[test]
+    fn publish_keeps_two_generations_and_swaps_current() {
+        let root = tempfile::tempdir().unwrap();
+        let map = ImportMap::empty();
+        for n in 1..=4 {
+            publish_generation(root.path(), &meta(&sha(n)), &map).unwrap();
+            let current = MainGraph::resolve_root(root.path()).unwrap().unwrap();
+            assert_eq!(current.meta.commit, sha(n));
+            assert!(generation_count(root.path()) <= GENERATIONS_KEPT);
+        }
+        assert_eq!(generation_count(root.path()), 2);
+        assert!(
+            MainGraph::resolve_root(root.path())
+                .unwrap()
+                .unwrap()
+                .import_map()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn malformed_or_missing_current_resolves_to_none() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(MainGraph::resolve_root(root.path()).unwrap().is_none());
+        fs::write(root.path().join(CURRENT_FILE), "not-a-generation\n").unwrap();
+        assert!(MainGraph::resolve_root(root.path()).unwrap().is_none());
+        fs::write(
+            root.path().join(CURRENT_FILE),
+            format!("gen-{}-s1\n", sha(9)),
+        )
+        .unwrap();
+        assert!(MainGraph::resolve_root(root.path()).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_reader_never_sees_a_partial_generation_across_many_swaps() {
+        let root = tempfile::tempdir().unwrap();
+        let map = ImportMap::empty();
+        publish_generation(root.path(), &meta(&sha(1)), &map).unwrap();
+        let path = root.path().to_path_buf();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader_stop = stop.clone();
+        let reader = std::thread::spawn(move || {
+            let mut reads = 0_u64;
+            while !reader_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                if MainGraph::load_current(&path)
+                    .expect("a resolved generation is complete")
+                    .is_some()
+                {
+                    reads += 1;
+                }
+            }
+            reads
+        });
+        for n in 2..400 {
+            publish_generation(root.path(), &meta(&sha(n)), &map).unwrap();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(reader.join().unwrap() > 0);
+        assert_eq!(generation_count(root.path()), 2);
+    }
+
+    #[test]
+    fn root_requires_a_well_formed_uuid() {
+        assert!(main_graph_root("").is_none());
+        assert!(main_graph_root("../escape").is_none());
+    }
+}
