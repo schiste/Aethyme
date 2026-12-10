@@ -339,6 +339,10 @@ struct Counters {
     sessions_closed: AtomicU64,
     proxied: AtomicU64,
     upstream_errors: AtomicU64,
+    /// Non-JSON lines an upstream wrote on stdout (ignored).
+    mcp_upstream_non_json_line: AtomicU64,
+    /// Upstream responses nobody waits for (dropped).
+    mcp_upstream_unmatched_response: AtomicU64,
 }
 
 struct Launched {
@@ -395,7 +399,7 @@ impl Shared {
             return;
         };
         if throttled {
-            let key = format!("{outcome}:{}", reason.unwrap_or_default());
+            let key = format!("{name}:{outcome}:{}", reason.unwrap_or_default());
             let mut last = lock(&self.throttle);
             let now = Instant::now();
             if last
@@ -404,6 +408,8 @@ impl Shared {
             {
                 return;
             }
+            // Only entries still inside the window can throttle anything.
+            last.retain(|_, at| now.duration_since(*at) < EVENT_THROTTLE);
             last.insert(key, now);
         }
         let event = Event {
@@ -1105,6 +1111,10 @@ fn status_json(shared: &Arc<Shared>) -> Value {
             "sessions_closed": counters.sessions_closed.load(Ordering::Relaxed),
             "proxied": counters.proxied.load(Ordering::Relaxed),
             "upstream_errors": counters.upstream_errors.load(Ordering::Relaxed),
+            "mcp_upstream_non_json_line":
+                counters.mcp_upstream_non_json_line.load(Ordering::Relaxed),
+            "mcp_upstream_unmatched_response":
+                counters.mcp_upstream_unmatched_response.load(Ordering::Relaxed),
         },
         "servers": servers,
         "warnings": warnings,
@@ -1287,10 +1297,12 @@ fn open_session(
         closed: AtomicBool::new(false),
     });
     let reader_session = Arc::clone(&session);
+    let reader_shared = Arc::clone(shared);
+    let reader_server = server.to_string();
     let mut reader = channel.reader;
     thread::Builder::new()
         .name("mcp-front-door-session".into())
-        .spawn(move || read_upstream(&reader_session, &mut reader))
+        .spawn(move || read_upstream(&reader_shared, &reader_server, &reader_session, &mut reader))
         .map_err(|_| refusal(500, "no_thread", "could not start a session reader"))?;
     lock(&shared.sessions).insert(id.clone(), session);
     shared
@@ -1319,9 +1331,29 @@ fn open_session(
 
 /// Route every reply line from the upstream to the request waiting for it.
 /// Server-initiated messages are dropped: no stream is offered for them.
-fn read_upstream(session: &Arc<StdioSession>, reader: &mut Box<dyn BufRead + Send>) {
+/// A line that is not JSON, and a response nobody waits for (a server
+/// answering a notification, for one), are counted and dropped.
+fn read_upstream(
+    shared: &Arc<Shared>,
+    server: &str,
+    session: &Arc<StdioSession>,
+    reader: &mut Box<dyn BufRead + Send>,
+) {
     while let Ok(Some(line)) = read_message(reader) {
         let Ok(message) = serde_json::from_slice::<Value>(&line) else {
+            shared
+                .counters
+                .mcp_upstream_non_json_line
+                .fetch_add(1, Ordering::Relaxed);
+            shared.event(
+                server,
+                "upstream_non_json_line",
+                // A fixed reason, never the text (it may hold tokens), so the
+                // throttle key does not depend on what the server prints.
+                Some("non_json_line"),
+                BTreeMap::new(),
+                true,
+            );
             continue;
         };
         if jsonrpc::kind(&message) != Kind::Response {
@@ -1329,9 +1361,15 @@ fn read_upstream(session: &Arc<StdioSession>, reader: &mut Box<dyn BufRead + Sen
         }
         let key = message.get("id").map(Value::to_string).unwrap_or_default();
         let sender = lock(&session.waiters).remove(&key);
-        if let Some(sender) = sender {
+        match sender {
             // A request that gave up waiting has dropped its receiver.
-            drop(sender.send(line));
+            Some(sender) => drop(sender.send(line)),
+            None => {
+                shared
+                    .counters
+                    .mcp_upstream_unmatched_response
+                    .fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
     session.close();

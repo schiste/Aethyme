@@ -188,6 +188,17 @@ phase recorder is installed on that thread). Refusal reasons are unchanged: a ra
 persists still ends as `listener_unverifiable:listener_listing_empty` or
 `listener_unverifiable:listener_count_mismatch`.
 
+Noisy upstreams: a stdio upstream's stdout lines that are not JSON are
+ignored, and a response whose id the hub never forwarded (a server answering
+`notifications/initialized` with `{"id":0,"error":...}`, for one) is dropped;
+neither ends a session or blocks later replies. Both are counted in
+`status --json` under `hub.counters.<key>` as `mcp_upstream_non_json_line`
+and `mcp_upstream_unmatched_response`, and `front-door status` reports the
+same two names under `counters`. The hub records a non-JSON line as an `upstream_non_json_line` event in
+`events.jsonl` (reason `non_json_line bytes=<n>`, never the text) at most once
+per 10 s per upstream; the front door does the same per
+(outcome, reason) through its existing event throttle.
+
 `aethyme mcp hub service install|uninstall|status [--json]` (macOS) is the
 only writer of `~/Library/LaunchAgents/dev.aethyme.mcp-hub.plist` (label
 `dev.aethyme.mcp-hub`, `RunAtLoad` false, `KeepAlive` on a non-zero exit,
