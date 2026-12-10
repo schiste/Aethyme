@@ -418,10 +418,9 @@ map, not the symbol graph.
 - **Command rows.** `broker advanced main-graph build` writes its own
   `command-metrics.jsonl` row (the lane is a process of its own);
   `main-graph status` writes none. `aethyme graph related` is dispatched by
-  the router and records the three reader spans only under a phase recorder.
-  It installs none until the engine-command metrics wrapper
-  (`measured_engine_command`, #2266) wraps its arm and `related` is in
-  `ENGINE_SUBCOMMAND_WORDS`; until then it writes no row.
+  the router through the engine-command wrapper, so it writes one
+  `graph.related` row carrying the `main_graph_related_resolve`, `_load` and
+  `_query` spans.
 - **Reader.** `aethyme graph related <path>... [--json]` labels every answer
   `as of main@<sha12>, N commits behind <remote>/<branch>` (N from
   `rev-list --count`, about 10 ms). Push-time corrections for the pushed

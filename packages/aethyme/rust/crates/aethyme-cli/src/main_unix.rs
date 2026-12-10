@@ -358,13 +358,8 @@ fn main_with_args(args: &[String]) -> ExitCode {
         "graph" if args.get(1).map(String::as_str) == Some("impact") => {
             measured_engine_command(&args, || run_graph_impact(&args[2..]))
         }
-        // Telemetry: `graph related` records its `main_graph_related_*` spans
-        // only under a phase recorder, and this arm installs none. When the
-        // engine-command metrics wrapper (`measured_engine_command`, #2266)
-        // is on this branch, wrap this call in it and add "related" to
-        // `ENGINE_SUBCOMMAND_WORDS` so the row is labelled `graph.related`.
         "graph" if args.get(1).map(String::as_str) == Some("related") => {
-            ExitCode::from(graph_related::run(&args[2..]))
+            measured_engine_command(&args, || graph_related::run(&args[2..]))
         }
         "graph" if graph_refresh::handles(&args[1..]) => {
             measured_engine_command(&args, || graph_refresh::run(&args[1..]))
