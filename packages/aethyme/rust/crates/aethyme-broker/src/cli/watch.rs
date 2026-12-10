@@ -445,6 +445,10 @@ pub(super) fn run_pull_request_watch(parsed: Parsed) -> Result<(), UsageError> {
             if let Err(error) = broker.warm_default_task_context() {
                 eprintln!("Warning: default-branch navigation warmup deferred ({error:?})");
             }
+            // The import/test/doc map of the default branch: a detached,
+            // capacity-gated lane starts only when main moved; the tick itself
+            // never waits on it.
+            crate::main_graph::request_build(broker.main_root());
             let next_tick_at = broker
                 .repository_watches(false)?
                 .into_iter()

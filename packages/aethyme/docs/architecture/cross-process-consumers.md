@@ -348,6 +348,74 @@ are preserved. It submits no work and enables no default routing. Startup
 budgets, log behavior and lifecycle limits are specified in
 [broker-service.md](broker-service.md).
 
+## Main import map: builder lane, spans and storage (2026-12-10)
+
+The import/test/doc map of a repository's default branch is built from Git
+objects at the fetched tracking ref (`ls-tree` plus one long-lived
+`cat-file --batch`), never from a working tree, and read by every worktree.
+Owner decision of 2026-12-10: the first graph phases ship this file-level
+map, not the symbol graph.
+
+- **Storage.** `<host cache>/main-graphs/<repository uuid>/` (override:
+  `AETHYME_MAIN_GRAPH_DIR`): `CURRENT` (one line, replaced by `rename(2)`),
+  `gen-<sha40>-s<schema>/{meta.json,imports.bin}`, `state.json` (request,
+  failure and backoff bookkeeping), `build.lock`, `last-used`. Two
+  generations are kept, written to `tmp-*` and renamed before `CURRENT`
+  moves. Readers touch `last-used` at most once a minute. Storage ledger
+  class `main_graphs` (`storage plan` / `storage check` name it): budget
+  256 MiB (`[budget] main_graphs_bytes`), `LruChildren` with a 24 h expiry
+  over the `<uuid>` directories, so a repository nobody read or built for a
+  day loses its map and the next build costs seconds.
+- **Trigger.** The per-repository PR-watch tick (`watch pr tick`) calls
+  `main_graph::request_build` next to the navigation warmup. It reads
+  `CURRENT` and the tracking ref, and spawns the detached lane
+  `aethyme broker advanced main-graph build` only when the ref moved, the last
+  build is at least ten minutes old (earlier only when more than 400 files
+  differ), no failure backoff is running and no request was made in the last
+  60 s. The tick never waits on the lane. The lane is not spawned from an
+  ephemeral path or from a binary under `target/`.
+- **Lane.** One lane per repository (`build.lock`, a second returns
+  `busy`). It takes one unit of the `aethyme-host-build` pool (memory
+  pressure aware, limit 6), waits at most 5 s and otherwise skips,
+  leaving the request for the next tick. It runs at background priority
+  (`gc/background_priority.rs`), re-plans under its lock, and serves the last
+  good build when it fails (`state.json` `failures`, `last_error`,
+  `next_attempt_ms`; backoff 60 s doubling to 1 h). An incremental build
+  re-reads only blobs whose object id changed and re-resolves every stored
+  specifier; a full build runs when the resolution inputs
+  (`tsconfig*.json`, `package.json`, Python root markers) changed, after 500
+  chained incrementals, once a day, on an engine change, or with `--full`.
+- **Spans** (`phase_timings_ms`; names carry no arguments):
+  `main_graph_plan`, `main_graph_request`, `main_graph_build` (the whole
+  lane), `main_graph_build_capacity_wait`, `main_graph_build_snapshot`
+  (`ls-tree`), `main_graph_build_load_previous`, `main_graph_build_read`
+  (blob reads), `main_graph_build_extract`, `main_graph_build_resolve`,
+  `main_graph_build_write` (encode), `main_graph_build_swap` (fsync, rename,
+  prune), and for readers `main_graph_related_resolve`,
+  `main_graph_related_load`, `main_graph_related_query`. The read, extract
+  and resolve times come from worker threads, which carry no recorder, so the
+  indexer returns them and the builder records them.
+- **Counters** (`phase_counts`, zero duration): `main_graph_build_full`,
+  `main_graph_build_incremental`, `main_graph_build_capacity_skipped`,
+  `main_graph_build_busy`, `main_graph_build_throttled`,
+  `main_graph_build_backoff`, `main_graph_build_failed`,
+  `main_graph_request_spawned`, `main_graph_request_spawn_failed`,
+  `main_graph_request_runtime_unverified`. The attachment `main_graph_build`
+  carries `files`, `parsed_files`, `files_reparsed`, `files_reused`,
+  `edges`, `unresolved_local`, `incremental`, `full_reason` and
+  `generation_bytes` (the file counts as `files_reparsed` is how a merge
+  update is told from a full build).
+- **Command rows.** `broker advanced main-graph build` writes its own
+  `command-metrics.jsonl` row (the lane is a process of its own);
+  `main-graph status` writes none. `aethyme graph related` is dispatched by
+  the router and records the three reader spans only when a recorder is
+  installed for it.
+- **Reader.** `aethyme graph related <path>... [--json]` labels every answer
+  `as of main@<sha12>, N commits behind <remote>/<branch>` (N from
+  `rev-list --count`, about 10 ms). Push-time corrections for the pushed
+  HEAD build on `main_graph::load_main_graph`, `main_graph::label` and
+  `import_map::build_import_map`, which takes the stored map as `previous`.
+
 ## Host storage ledger (`aethyme storage`)
 
 `aethyme storage status [--json]` (`aethyme.storage-status/v1`) and `storage

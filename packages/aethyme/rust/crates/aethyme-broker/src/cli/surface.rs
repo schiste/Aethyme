@@ -173,6 +173,10 @@ pub const ADVANCED_VERBS: &[(&str, &str)] = &[
         "reconcile exposures against the remote default branch",
     ),
     (
+        "main-graph",
+        "build or inspect the default branch's import/test/doc map",
+    ),
+    (
         "main-checkout",
         "rescue a stuck primary checkout: save all local work, then move it",
     ),

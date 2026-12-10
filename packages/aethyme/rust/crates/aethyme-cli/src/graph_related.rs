@@ -1,0 +1,127 @@
+//! `aethyme graph related <path>... [--repo <path>] [--json]`: importers,
+//! tests and docs of files, read from the import/test/doc map of the default
+//! branch. The map is built from Git objects at the fetched tracking ref, so
+//! the answer is about main, not about the worktree it is asked from; the
+//! label on every answer says which commit and how far behind.
+
+use std::path::PathBuf;
+
+/// Lines printed per list in the human form; `--json` carries everything.
+const LIST_LIMIT: usize = 8;
+
+const USAGE: &str = "usage: aethyme graph related <path>... [--repo <path>] [--json]\n\
+Importers, tests and docs of each path, as of the default branch's import map.\n\
+Paths are relative to the repository root or to the current directory.";
+
+pub(crate) fn run(args: &[String]) -> u8 {
+    match run_inner(args) {
+        Ok(()) => 0,
+        Err((message, code)) => {
+            eprintln!("Error: {message}");
+            code
+        }
+    }
+}
+
+fn run_inner(args: &[String]) -> Result<(), (String, u8)> {
+    let mut paths: Vec<String> = Vec::new();
+    let mut json = false;
+    let mut repo: Option<PathBuf> = None;
+    let mut iter = args.iter();
+    while let Some(argument) = iter.next() {
+        match argument.as_str() {
+            "--json" | "--json-output" => json = true,
+            "--repo" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| ("--repo requires a path".to_string(), 2))?;
+                repo = Some(PathBuf::from(value));
+            }
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            flag if flag.starts_with('-') => {
+                return Err((format!("unknown flag {flag}\n{USAGE}"), 2));
+            }
+            path => paths.push(path.to_string()),
+        }
+    }
+    if paths.is_empty() {
+        return Err((format!("graph related needs at least one path\n{USAGE}"), 2));
+    }
+    let start = match repo {
+        Some(path) => path,
+        None => {
+            std::env::current_dir().map_err(|error| (format!("cannot read cwd: {error}"), 1))?
+        }
+    };
+    let report = aethyme_broker::main_graph::related_report(&start, &paths)
+        .map_err(|message| (message, 1))?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|error| (error.to_string(), 1))?
+        );
+        return Ok(());
+    }
+    match (&report.status, &report.label) {
+        (&"complete", Some(label)) => println!("Related files, {label}"),
+        _ => {
+            println!(
+                "Main import map unavailable: {}",
+                report.reason.as_deref().unwrap_or("unknown")
+            );
+            return Ok(());
+        }
+    }
+    for related in &report.results {
+        if !related.known {
+            println!(
+                "  {}: not in the map (new since it was built, or not a tracked file)",
+                related.path
+            );
+            continue;
+        }
+        println!(
+            "  {}: {} importer(s), {} test(s), {} doc(s)",
+            related.path,
+            related.importers.len(),
+            related.tests.len(),
+            related.docs.len()
+        );
+        for (name, hits) in [
+            ("importers", &related.importers),
+            ("tests", &related.tests),
+            ("docs", &related.docs),
+        ] {
+            if hits.is_empty() {
+                continue;
+            }
+            let shown: Vec<String> = hits
+                .iter()
+                .take(LIST_LIMIT)
+                .map(|hit| match &hit.via {
+                    Some(via) if hit.reason == "barrel" => {
+                        format!("{} (through {via})", hit.path)
+                    }
+                    _ if hit.reason == "sibling" || hit.reason == "two_hop" => {
+                        format!("{} ({})", hit.path, hit.reason.replace('_', " "))
+                    }
+                    _ => hit.path.clone(),
+                })
+                .collect();
+            let more = hits.len().saturating_sub(LIST_LIMIT);
+            println!(
+                "    {name}: {}{}",
+                shown.join(", "),
+                if more > 0 {
+                    format!(" (+{more} more; --json lists all)")
+                } else {
+                    String::new()
+                }
+            );
+        }
+    }
+    Ok(())
+}

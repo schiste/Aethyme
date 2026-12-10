@@ -1114,6 +1114,8 @@ a reason.
 - `aethyme broker advanced exposures plan [--json]`
 - `aethyme broker advanced exposures apply --session <id> --confirm <sha256> [--json]`
 - `aethyme broker advanced main-checkout rescue [--apply [--fetch]] [--json]`
+- `aethyme broker advanced main-graph build [--force] [--full] [--json]`
+- `aethyme broker advanced main-graph status [--json]`
 - `aethyme broker advanced note send --session <sender> --to-session <recipient> --message <text> [--json]`
 - `aethyme broker advanced note send --from automation:<name> --to-session <recipient> --message <text> [--fingerprint <key>] [--json]`
 - `aethyme broker advanced note list --session <recipient> [--json]`
@@ -1138,6 +1140,21 @@ is in progress, a move marker is unresolved, or the snapshot cannot be
 verified. It never pushes (the push command is printed), never deletes ignored
 files, and never saves or removes untracked files under `.aethyme/`. `--json`
 prints the report documented in `docs/architecture/cross-process-consumers.md`.
+
+`main-graph build` builds the import/test/doc map of the default branch: for
+every tracked file of the commit at the fetched tracking ref, what it imports,
+re-exports, mocks or links to (TypeScript, TSX, JavaScript, Python, Markdown).
+It reads Git objects only, never a working tree, and stores the result once per
+repository under `<host cache>/main-graphs/<repository uuid>/`, two generations,
+swapped atomically. The per-repository PR-watch tick starts it detached when the
+default branch moved: one unit of the host build pool with a 5 s wait (it skips
+rather than queues), background priority, at most every ten minutes, and a failed
+build keeps the last good map serving. `--force` ignores the throttle and
+`--full` re-reads every file instead of only the files whose blobs changed.
+`main-graph status` shows the generation, how many commits behind the fetched
+default branch it is, and the failure backoff. Read the map with
+`aethyme graph related`. Spans, counters and storage are in
+`docs/architecture/cross-process-consumers.md`.
 
 Repository-owned dependency preparation is optional and declarative. When
 `.aethyme/prepare.toml` exists, `start` and `adopt` return a structured
@@ -4245,6 +4262,7 @@ Current behavior:
 - `aethyme graph expand PATH <target> --json-output`
 - `aethyme graph callers PATH <target> --json-output`
 - `aethyme graph callees PATH <target> --json-output`
+- `aethyme graph related <path>... [--repo PATH] [--json]`: importers, tests and docs of each path, read from the default branch's import map (see `main-graph build`) and labelled `as of main@<sha12>, N commits behind <remote>/<branch>`. The answer is about main, not the worktree it is asked from; a path new since the map reports `known: false`.
 - `aethyme graph impact --repo PATH --revision HEAD --diff <file-or-"text"> [--mode calls|imports] [--budget N] [--json]`
 - `aethyme query symbol PATH <query> --json-output`
 
