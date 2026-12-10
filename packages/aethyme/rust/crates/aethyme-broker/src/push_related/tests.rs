@@ -344,6 +344,36 @@ fn no_map_a_missed_deadline_and_a_bad_head_omit_the_block() {
 }
 
 #[test]
+fn printed_paths_cannot_carry_terminal_control_codes() {
+    assert_eq!(short("a/b.ts"), "a/b.ts");
+    let hostile = short("src/\u{1b}[2J\u{1b}]0;owned\u{7}\r\nx.ts");
+    assert!(!hostile.chars().any(char::is_control), "{hostile:?}");
+    assert!(hostile.contains("\\u{1b}"), "{hostile}");
+    // And the whole block, for a file whose name holds an escape sequence.
+    let fixture = base_repo();
+    fixture.write("src/a.ts", "export const a = 2;\n");
+    fixture.write("src/\u{1b}[31mevil.test.ts", "import { a } from './a';\n");
+    let head = fixture.commit("hostile name");
+    let block = fixture.block(&head).expect("a block");
+    for line in &block.lines {
+        assert!(!line.chars().any(char::is_control), "{line:?}");
+    }
+}
+
+#[test]
+fn a_blob_over_the_parse_limit_is_listed_but_never_read() {
+    let fixture = base_repo();
+    let big = format!("export const x = 1;\n{}", "// pad\n".repeat(200_000));
+    assert!(big.len() as u64 > aethyme_graph_indexer::import_map::MAX_PARSE_BYTES);
+    fixture.write("src/big.ts", &big);
+    fixture.write("src/a.ts", "export const a = 2;\n");
+    let head = fixture.commit("big file");
+    let block = fixture.block(&head).expect("a block");
+    assert_eq!(block.json["status"], "complete");
+    assert_eq!(block.json["overlay_files"], 1, "only a.ts is parsed");
+}
+
+#[test]
 fn a_head_equal_to_the_map_needs_no_overlay() {
     let fixture = base_repo();
     let head = git(&fixture.root(), &["rev-parse", "HEAD"]);

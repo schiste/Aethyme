@@ -45,6 +45,10 @@ const MAX_EXAMINED: usize = 500;
 const PATHS_PER_LIST: usize = 8;
 const TESTS_UNION: usize = 25;
 const UNSUPPORTED_LISTED: usize = 8;
+/// A config blob above this is not read (matches the builder).
+const MAX_CONFIG_BYTES: u64 = 512 << 10;
+/// Bytes of config blobs read in one overlay.
+const MAX_CONFIG_TOTAL_BYTES: u64 = 32 << 20;
 
 /// What the push prints and reports.
 #[derive(Debug, Clone)]
@@ -291,13 +295,39 @@ fn compute(
             let mut reader = CatFile::spawn(main_root)?;
             let mut configs: HashMap<String, Vec<u8>> = HashMap::new();
             let found = tree_oids(main_root, head, &config_paths)?;
-            let oids: Vec<[u8; 20]> = found.iter().map(|(_, oid)| *oid).collect();
-            for ((path, _), blob) in found.iter().zip(reader.read_blobs(&oids)?) {
-                if blob.len() <= 512 << 10 {
+            // Sizes first: nothing over its limit is read or allocated.
+            let config_sizes = blob_sizes(
+                main_root,
+                &found.iter().map(|(_, oid)| *oid).collect::<Vec<_>>(),
+            )?;
+            let mut budget = MAX_CONFIG_TOTAL_BYTES;
+            let mut wanted: Vec<&(String, [u8; 20])> = Vec::new();
+            for (entry, size) in found.iter().zip(&config_sizes) {
+                if *size <= MAX_CONFIG_BYTES && *size <= budget {
+                    budget -= *size;
+                    wanted.push(entry);
+                }
+            }
+            for chunk in wanted.chunks(128) {
+                let oids: Vec<[u8; 20]> = chunk.iter().map(|(_, oid)| *oid).collect();
+                for ((path, _), blob) in chunk.iter().zip(reader.read_blobs(&oids)?) {
                     configs.insert(path.clone(), blob);
                 }
             }
-            let changes = raw.iter().filter_map(RawChange::tree_change).collect();
+            let upsert_oids: Vec<[u8; 20]> = raw
+                .iter()
+                .filter(|entry| entry.status != 'D')
+                .map(|entry| entry.oid)
+                .collect();
+            let sizes: HashMap<[u8; 20], u64> = upsert_oids
+                .iter()
+                .copied()
+                .zip(blob_sizes(main_root, &upsert_oids)?)
+                .collect();
+            let changes = raw
+                .iter()
+                .filter_map(|entry| entry.tree_change(&sizes))
+                .collect();
             let (patched, stats) = overlay_import_map(
                 map,
                 changes,
@@ -363,7 +393,7 @@ impl RawChange {
     }
 
     /// What the map must do about it; symbolic links and submodules are not files.
-    fn tree_change(&self) -> Option<TreeChange> {
+    fn tree_change(&self, sizes: &HashMap<[u8; 20], u64>) -> Option<TreeChange> {
         let linked = matches!(self.mode.as_str(), "120000" | "160000");
         if self.status == 'D' || linked {
             return Some(TreeChange::Delete {
@@ -373,6 +403,7 @@ impl RawChange {
         Some(TreeChange::Upsert {
             path: self.path.clone(),
             oid: self.oid,
+            size: sizes.get(&self.oid).copied().unwrap_or(u64::MAX),
         })
     }
 }
@@ -421,6 +452,46 @@ fn diff_raw(root: &Path, from: &str, to: &str) -> Result<Vec<RawChange>, String>
         });
     }
     Ok(changes)
+}
+
+/// Object sizes by `git cat-file --batch-check`; `u64::MAX` for a missing object.
+fn blob_sizes(root: &Path, oids: &[[u8; 20]]) -> Result<Vec<u64>, String> {
+    use std::io::Write as _;
+    if oids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut child = git_in(root)
+        .args(["cat-file", "--batch-check=%(objectsize)"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("cannot start git cat-file: {error}"))?;
+    let mut stdin = child.stdin.take().ok_or("git cat-file has no stdin")?;
+    let request: String = oids
+        .iter()
+        .map(|oid| {
+            let mut line = oid
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            line.push('\n');
+            line
+        })
+        .collect();
+    let writer = std::thread::spawn(move || stdin.write_all(request.as_bytes()));
+    let output = child
+        .wait_with_output()
+        .map_err(|error| format!("git cat-file failed: {error}"))?;
+    writer.join().ok();
+    let sizes: Vec<u64> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| line.trim().parse().unwrap_or(u64::MAX))
+        .collect();
+    if sizes.len() != oids.len() {
+        return Err("git cat-file --batch-check returned the wrong number of sizes".into());
+    }
+    Ok(sizes)
 }
 
 fn merge_base(root: &Path, a: &str, b: &str) -> Option<String> {
@@ -680,12 +751,25 @@ fn deleted_importers(
 
 // --- rendering ---------------------------------------------------------
 
+/// A path as it is printed: control characters (escape sequences, newlines,
+/// carriage returns) are shown escaped, so a committed file name cannot
+/// inject terminal control codes, then the front is trimmed to fit.
 fn short(path: &str) -> String {
     const KEEP: usize = 48;
-    if path.chars().count() <= KEEP {
-        return path.to_string();
+    let safe: String = path
+        .chars()
+        .flat_map(|character| {
+            if character.is_control() {
+                character.escape_default().collect::<Vec<_>>()
+            } else {
+                vec![character]
+            }
+        })
+        .collect();
+    if safe.chars().count() <= KEEP {
+        return safe;
     }
-    let tail: String = path
+    let tail: String = safe
         .chars()
         .rev()
         .take(KEEP - 1)

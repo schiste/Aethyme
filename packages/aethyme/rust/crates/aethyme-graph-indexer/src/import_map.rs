@@ -1457,6 +1457,8 @@ pub enum TreeChange {
     Upsert {
         path: String,
         oid: [u8; 20],
+        /// Blob size; a blob over [`MAX_PARSE_BYTES`] is listed, not read.
+        size: u64,
     },
     Delete {
         path: String,
@@ -1524,13 +1526,13 @@ pub fn overlay_import_map(
     reader: &mut dyn BlobReader,
 ) -> Result<(ImportMap, OverlayStats), String> {
     let mut stats = OverlayStats::default();
-    let mut upserts: BTreeMap<String, [u8; 20]> = BTreeMap::new();
+    let mut upserts: BTreeMap<String, ([u8; 20], u64)> = BTreeMap::new();
     let mut deletes: HashSet<String> = HashSet::new();
     for change in changes {
         match change {
-            TreeChange::Upsert { path, oid } => {
+            TreeChange::Upsert { path, oid, size } => {
                 deletes.remove(&path);
-                upserts.insert(path, oid);
+                upserts.insert(path, (oid, size));
             }
             TreeChange::Delete { path } => {
                 upserts.remove(&path);
@@ -1601,8 +1603,8 @@ pub fn overlay_import_map(
 
     // Read and extract the changed files.
     let mut touched: Vec<usize> = Vec::new();
-    let mut to_read: Vec<(usize, [u8; 20])> = Vec::new();
-    for (path, oid) in &upserts {
+    let mut to_read: Vec<(usize, [u8; 20], u64)> = Vec::new();
+    for (path, (oid, size)) in &upserts {
         let Some(position) = map.file_index(path) else {
             continue;
         };
@@ -1617,23 +1619,29 @@ pub fn overlay_import_map(
             *oid
         };
         touched.push(position);
-        if lang != Lang::Unparsed {
-            to_read.push((position, *oid));
+        // A blob over the parse limit is never read, so it is never allocated.
+        if lang != Lang::Unparsed && *size <= MAX_PARSE_BYTES {
+            to_read.push((position, *oid, *size));
         }
     }
-    let pool = if to_read.len() > 4 {
-        Some(
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(options.threads.max(1))
-                .stack_size(EXTRACT_STACK_BYTES)
-                .build()
-                .map_err(|error| format!("cannot build the extraction pool: {error}"))?,
-        )
-    } else {
-        None
-    };
-    for chunk in to_read.chunks(128) {
-        let oids: Vec<[u8; 20]> = chunk.iter().map(|(_, oid)| *oid).collect();
+    // Always extract on a thread with the large stack: the calling thread (a
+    // push worker) has the default one, which deeply nested input can overflow.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(options.threads.max(1))
+        .stack_size(EXTRACT_STACK_BYTES)
+        .build()
+        .map_err(|error| format!("cannot build the extraction pool: {error}"))?;
+    let mut cursor = 0;
+    while cursor < to_read.len() {
+        let mut end = cursor;
+        let mut bytes = 0;
+        while end < to_read.len() && end - cursor < 128 && bytes < CHUNK_BYTES {
+            bytes += to_read[end].2;
+            end += 1;
+        }
+        let chunk = &to_read[cursor..end];
+        cursor = end;
+        let oids: Vec<[u8; 20]> = chunk.iter().map(|(_, oid, _)| *oid).collect();
         let started = Instant::now();
         let blobs = reader.read_blobs(&oids)?;
         stats.read += started.elapsed();
@@ -1643,7 +1651,7 @@ pub fn overlay_import_map(
         let started = Instant::now();
         let work: Vec<(usize, &Vec<u8>)> = chunk
             .iter()
-            .map(|(position, _)| *position)
+            .map(|(position, _, _)| *position)
             .zip(blobs.iter())
             .collect();
         let extract = |(position, blob): &(usize, &Vec<u8>)| -> Vec<RawRef> {
@@ -1653,10 +1661,7 @@ pub fn overlay_import_map(
             let file = &map.files[*position];
             extract_refs(&file.path, file.lang, blob)
         };
-        let extracted: Vec<Vec<RawRef>> = match &pool {
-            Some(pool) => pool.install(|| work.par_iter().map(extract).collect()),
-            None => work.iter().map(extract).collect(),
-        };
+        let extracted: Vec<Vec<RawRef>> = pool.install(|| work.par_iter().map(extract).collect());
         stats.extract += started.elapsed();
         for ((position, _), refs) in work.iter().zip(extracted) {
             map.files[*position].refs = refs;
