@@ -22,7 +22,7 @@ use crate::{
     load_retention_policy, load_retention_policy_report,
 };
 
-mod background_priority;
+pub(crate) mod background_priority;
 #[cfg(test)]
 mod journal_drift_tests;
 pub(crate) mod metrics_trim;

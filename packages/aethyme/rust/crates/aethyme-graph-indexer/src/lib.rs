@@ -21,6 +21,7 @@
 pub mod context;
 pub mod coverage;
 pub mod filesystem;
+pub mod import_map;
 pub mod language;
 pub mod language_map;
 pub mod linker;

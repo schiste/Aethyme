@@ -51,6 +51,7 @@ pub const DIRTY_DIRECTORY: &str = "storage-ledger-dirty";
 pub const STORAGE_ROOT_MARKER: &str = ".aethyme-storage-root";
 const LEDGER_SCHEMA: u32 = 2;
 const GIB: u64 = 1024 * 1024 * 1024;
+const MIB: u64 = 1024 * 1024;
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 const HOUR: Duration = Duration::from_secs(60 * 60);
 /// The default of `[budget] artifact_max_age_hours`.
@@ -68,6 +69,7 @@ pub enum Class {
     GateCache,
     SymbolIndex,
     GraphStores,
+    MainGraphs,
     PreparationCache,
     QualificationRetained,
     ReleaseArtifacts,
@@ -86,6 +88,7 @@ impl Class {
             Self::GateCache => "gate_cache",
             Self::SymbolIndex => "symbol_index",
             Self::GraphStores => "graph_stores",
+            Self::MainGraphs => "main_graphs",
             Self::PreparationCache => "preparation_cache",
             Self::QualificationRetained => "qualification_retained",
             Self::ReleaseArtifacts => "release_artifacts",
@@ -253,6 +256,7 @@ pub fn classify(kind: RootKind, name: &str) -> Class {
             "gates" => Class::GateCache,
             "symbol-index" => Class::SymbolIndex,
             "graph-stores" => Class::GraphStores,
+            "main-graphs" => Class::MainGraphs,
             "cargo"
             | "git-probe"
             | "update-manifests"
@@ -309,6 +313,14 @@ pub fn policy(class: Class) -> Policy {
         Class::GraphStores => Policy::LruChildren {
             idle: HOUR,
             expire: None,
+        },
+        // The import/test/doc map of a repository's main branch: tens of
+        // megabytes, rebuilt in seconds. A repository nobody has read or
+        // built for a day loses it (the 24 h artifact rule); a build prunes
+        // older generations on every swap, so none pile up.
+        Class::MainGraphs => Policy::LruChildren {
+            idle: HOUR,
+            expire: Some(DAY),
         },
         Class::QualificationRetained => Policy::LruChildren {
             idle: DAY,
@@ -385,6 +397,7 @@ pub struct Budgets {
     pub gate_cache_bytes_per_repository: u64,
     pub symbol_index_bytes: u64,
     pub graph_stores_bytes: u64,
+    pub main_graphs_bytes: u64,
     pub qualification_retained_bytes: u64,
     pub tool_caches_bytes: u64,
     pub preparation_cache_bytes: u64,
@@ -448,6 +461,7 @@ impl Default for Budgets {
             gate_cache_bytes_per_repository: 4 * GIB,
             symbol_index_bytes: 2 * GIB,
             graph_stores_bytes: 2 * GIB,
+            main_graphs_bytes: 256 * MIB,
             qualification_retained_bytes: GIB,
             tool_caches_bytes: 8 * GIB,
             preparation_cache_bytes: 4 * GIB,
@@ -522,6 +536,7 @@ impl Budgets {
             Class::RecoveryArchives => Some(self.recovery_archives_bytes),
             Class::SymbolIndex => Some(self.symbol_index_bytes),
             Class::GraphStores => Some(self.graph_stores_bytes),
+            Class::MainGraphs => Some(self.main_graphs_bytes),
             Class::QualificationRetained => Some(self.qualification_retained_bytes),
             Class::ToolCaches => Some(self.tool_caches_bytes),
             Class::PreparationCache => Some(self.preparation_cache_bytes),

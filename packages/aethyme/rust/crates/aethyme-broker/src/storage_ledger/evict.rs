@@ -12,7 +12,7 @@
 //!   file (landed), and only after its manifest's creation time plus its
 //!   recorded minimum retention. Never by age alone; an unlanded archive is
 //!   never removed here, only reported by id.
-//! - `symbol_index`, `graph_stores`, `tool_caches`, `qualification_retained`:
+//! - `symbol_index`, `graph_stores`, `main_graphs`, `tool_caches`, `qualification_retained`:
 //!   indexes and caches rebuilt on demand; a child used within the class's
 //!   idle time is kept, and recency is re-read just before removal. The
 //!   Node.js compile cache's past days go an hour after their last change;

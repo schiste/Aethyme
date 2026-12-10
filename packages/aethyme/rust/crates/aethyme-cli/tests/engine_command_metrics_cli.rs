@@ -215,3 +215,97 @@ fn a_committed_aethyme_directory_or_symlink_never_receives_or_redirects_a_row() 
 
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched\n");
 }
+
+/// `graph related` reads the stored main import map; it records one
+/// `graph.related` row with the reader spans, and the path argument never
+/// reaches the row.
+#[test]
+fn graph_related_records_one_row_with_the_reader_spans() {
+    let tmp = fixture();
+    let root = tmp.path();
+    git(root, &["add", "src"]);
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "one",
+        ],
+    );
+    git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    git(
+        root,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+    let store = tempfile::tempdir().expect("map store");
+    let with_store = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_aethyme"))
+            .args(args)
+            .current_dir(root)
+            .env_remove("AETHYME_REPO")
+            .env("AETHYME_MAIN_GRAPH_DIR", store.path())
+            .env(
+                "AETHYME_CHAU7_MCP_BRIDGE",
+                "/__aethyme_test_no_chau7_bridge__",
+            )
+            .stdin(Stdio::null())
+            .output()
+            .expect("run aethyme")
+    };
+    // The build lane skips (exit 0) when the shared host build pool has no
+    // room within five seconds, so ask again until it has built.
+    let mut built_report = String::new();
+    for _ in 0..12 {
+        let built = with_store(&["broker", "advanced", "main-graph", "build", "--force"]);
+        assert!(
+            built.status.success(),
+            "{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        built_report = String::from_utf8_lossy(&built.stdout).into_owned();
+        if built_report.contains("Built") || built_report.contains("built") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    }
+    assert!(
+        built_report.contains("uilt") && !built_report.contains("Skipped"),
+        "{built_report}"
+    );
+
+    let output = with_store(&["graph", "related", "src/session_hook.ts", "--json"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert!(report.contains("\"status\": \"complete\""), "{report}");
+
+    let rows = metric_rows(root);
+    let related: Vec<_> = rows
+        .iter()
+        .filter(|row| row["command"] == "graph.related")
+        .collect();
+    assert_eq!(related.len(), 1, "{rows:?}");
+    let row = related[0];
+    for span in [
+        "main_graph_related_resolve",
+        "main_graph_related_load",
+        "main_graph_related_query",
+    ] {
+        assert!(ran_span(row, span), "{span} missing in {row}");
+    }
+    let log = std::fs::read_to_string(root.join(".aethyme/logs/command-metrics.jsonl")).unwrap();
+    assert!(!log.contains("session_hook"), "{log}");
+}

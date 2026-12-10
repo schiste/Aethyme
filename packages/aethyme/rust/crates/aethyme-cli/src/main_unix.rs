@@ -29,6 +29,7 @@ use std::process::ExitCode;
 mod branches_audit;
 mod content_gate_runner;
 mod graph_refresh;
+mod graph_related;
 mod help;
 mod readiness_remediation;
 mod repository_deploy;
@@ -356,6 +357,9 @@ fn main_with_args(args: &[String]) -> ExitCode {
         // and exit 1 so scripted consumers see the same surface.
         "graph" if args.get(1).map(String::as_str) == Some("impact") => {
             measured_engine_command(&args, || run_graph_impact(&args[2..]))
+        }
+        "graph" if args.get(1).map(String::as_str) == Some("related") => {
+            measured_engine_command(&args, || graph_related::run(&args[2..]))
         }
         "graph" if graph_refresh::handles(&args[1..]) => {
             measured_engine_command(&args, || graph_refresh::run(&args[1..]))

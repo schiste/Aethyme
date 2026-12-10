@@ -1,0 +1,15 @@
+exit: 0
+--- stdout
+  aethyme broker advanced main-graph build [--force] [--full] [--json]
+  aethyme broker advanced main-graph status [--json]
+      The import/test/doc map of the default branch, built from Git objects at
+      the fetched tracking ref (never a working tree) and stored once per
+      repository in the host cache for every worktree to read. build is what
+      the PR-watch tick runs detached: one host build unit with a 5 s wait
+      (it skips rather than queues), background priority, at most every ten
+      minutes and only when the default branch moved; --force ignores the
+      throttle, --full re-reads every file instead of only the files whose
+      blobs changed. A failed build keeps the last good map serving. status
+      shows the generation, how far behind the default branch it is, and the
+      failure backoff. Read it with `aethyme graph related <path>`.
+--- stderr

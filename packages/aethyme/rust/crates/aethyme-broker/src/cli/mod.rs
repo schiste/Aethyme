@@ -23,6 +23,7 @@ mod integration;
 mod interrupted;
 mod leases;
 mod main_checkout;
+mod main_graph;
 mod merge_chain;
 mod render;
 mod report;
@@ -546,6 +547,18 @@ Usage:
       cannot be verified (exit 3). Never pushes, never deletes ignored files,
       never touches .aethyme/ state; prints how to restore saved work and the
       push command to run yourself.
+  aethyme broker main-graph build [--force] [--full] [--json]
+  aethyme broker main-graph status [--json]
+      The import/test/doc map of the default branch, built from Git objects at
+      the fetched tracking ref (never a working tree) and stored once per
+      repository in the host cache for every worktree to read. build is what
+      the PR-watch tick runs detached: one host build unit with a 5 s wait
+      (it skips rather than queues), background priority, at most every ten
+      minutes and only when the default branch moved; --force ignores the
+      throttle, --full re-reads every file instead of only the files whose
+      blobs changed. A failed build keeps the last good map serving. status
+      shows the generation, how far behind the default branch it is, and the
+      failure backoff. Read it with `aethyme graph related <path>`.
   aethyme broker note send --session <sender> --to-session <recipient> --message <text> [--json]
   aethyme broker note send --from automation:<name> --to-session <recipient> --message <text> [--fingerprint <key>] [--json]
   aethyme broker note list --session <recipient> [--json]
@@ -3109,6 +3122,7 @@ fn run_inner(args: &[String], mode: &CompatibilityMode) -> Result<(), UsageError
         "advisories" => run_advisories(parsed)?,
         "exposures" => run_exposures(parsed)?,
         "main-checkout" => main_checkout::run_main_checkout(parsed)?,
+        "main-graph" => main_graph::run_main_graph(parsed)?,
         "note" => run_note(parsed)?,
         "operations" => run_operations(parsed)?,
         "gates" => run_gates(parsed)?,
@@ -3483,10 +3497,10 @@ fn task_lease_command_class(subcommand: &str, parsed: &Parsed) -> TaskLeaseComma
         "status" | "readiness" | "worktree-root" | "adopt" | "start" | "start-agent" | "report"
         | "quality-report" | "external-events" | "deliveries" | "review" | "review-thread"
         | "console" | "resources" | "agents" | "ownership" | "merge-chain" | "advisories"
-        | "exposures" | "main-checkout" | "note" | "operations" | "gates" | "watch" | "pr"
-        | "hooks" | "finish" | "close" | "gc" | "storage" | "unblock" | "doctor" | "quick-test"
-        | "trust" | "verify-loop" | "e2e" | "init" | "certify" | "scaffold" | "checkpoint"
-        | "integration" | "events" => TaskLeaseCommandClass::OtherWork,
+        | "exposures" | "main-checkout" | "main-graph" | "note" | "operations" | "gates"
+        | "watch" | "pr" | "hooks" | "finish" | "close" | "gc" | "storage" | "unblock"
+        | "doctor" | "quick-test" | "trust" | "verify-loop" | "e2e" | "init" | "certify"
+        | "scaffold" | "checkpoint" | "integration" | "events" => TaskLeaseCommandClass::OtherWork,
         _ => TaskLeaseCommandClass::NoSessionWork,
     }
 }
@@ -3508,6 +3522,7 @@ fn session_read_command(subcommand: &str, parsed: &Parsed) -> bool {
         "advisories" => action == Some("list"),
         "exposures" | "checkpoint" => action == Some("plan"),
         "main-checkout" => action == Some("rescue") && !parsed.apply,
+        "main-graph" => action == Some("status"),
         "doctor" => (action.is_none() && !parsed.fix_version) || action == Some("plan"),
         "worktree-root" | "storage" => {
             action.is_none() || (subcommand == "storage" && action == Some("plan"))

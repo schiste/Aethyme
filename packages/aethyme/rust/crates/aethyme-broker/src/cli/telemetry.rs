@@ -58,6 +58,8 @@ pub(super) const KNOWN_COMMAND_WORDS: &[&str] = &[
     "leases",
     "ownership",
     "export",
+    "main-graph",
+    "build",
     "resources",
     "console",
     "prepare",
@@ -896,6 +898,9 @@ pub(super) fn command_records_metric(args: &[String]) -> bool {
         Some("exposures") => args.get(1).map(String::as_str) == Some("apply"),
         // A plan stays telemetry-free like every other read view.
         Some("main-checkout") => args.iter().any(|arg| arg == "--apply"),
+        // A status read stays quiet; a build is the lane, and its own row is
+        // how the build's time is attributed (see cross-process-consumers.md).
+        Some("main-graph") => args.get(1).map(String::as_str) != Some("status"),
         Some("report") => args.get(1).map(String::as_str) == Some("file"),
         Some("quality-report") => args.get(1).map(String::as_str) != Some("plan"),
         Some("issues" | "outcomes") => true,

@@ -162,6 +162,7 @@ pub mod local_target;
 pub mod local_wave;
 mod main_checkout_sync;
 mod main_drift;
+pub mod main_graph;
 pub mod managed_services;
 mod merged_branches;
 mod sandbox_context;

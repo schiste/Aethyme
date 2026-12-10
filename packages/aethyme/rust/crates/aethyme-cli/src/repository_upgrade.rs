@@ -4406,10 +4406,7 @@ mod yaml_config_tests {
         std::fs::write(repo.join("CLAUDE.md"), agents).unwrap();
     }
 
-    fn assess(
-        repo: &Path,
-        migration_pending: bool,
-    ) -> (Vec<RepositoryCustomization>, Vec<String>) {
+    fn assess(repo: &Path, migration_pending: bool) -> (Vec<RepositoryCustomization>, Vec<String>) {
         let (customizations, _, blockers) = assess_customizations(
             repo,
             RepositoryMode::Canonical,
