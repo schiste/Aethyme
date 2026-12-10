@@ -41,6 +41,8 @@ mod commit_hygiene_cli;
 mod deprecated_spellings;
 #[path = "doc_command_drift.rs"]
 mod doc_command_drift;
+#[path = "engine_command_metrics_cli.rs"]
+mod engine_command_metrics_cli;
 #[path = "enhance_cli.rs"]
 mod enhance_cli;
 #[path = "env_cli.rs"]

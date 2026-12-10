@@ -1543,13 +1543,54 @@ fn append_command_metric_line_waiting(
     line: &[u8],
     wait: Duration,
 ) -> bool {
+    // A repository can commit `.aethyme` or `.aethyme/logs` as a symlink, or
+    // the log itself: refuse to append through any of them (CWE-59).
+    if !metrics_directories_are_real(main_root) {
+        crate::phase_telemetry::add("command_metrics_unsafe_path_skipped", Duration::ZERO);
+        return false;
+    }
     // Held until `lock` closes at the end of this function.
     let lock = open_command_metrics_lock(main_root).ok();
     let locked = lock.as_ref().is_some_and(|file| wait_shared(file, wait));
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = file.write_all(line);
+    match open_metrics_log_nofollow(path) {
+        Ok(mut file) => {
+            let _ = file.write_all(line);
+        }
+        Err(_) => {
+            crate::phase_telemetry::add("command_metrics_unsafe_path_skipped", Duration::ZERO)
+        }
     }
     locked
+}
+
+/// `.aethyme` and `.aethyme/logs` exist as real directories, not symlinks.
+/// A missing one passes: the writer creates it, and creation never follows.
+pub(crate) fn metrics_directories_are_real(main_root: &Path) -> bool {
+    [".aethyme", ".aethyme/logs"].iter().all(|relative| {
+        match std::fs::symlink_metadata(main_root.join(relative)) {
+            Ok(metadata) => metadata.file_type().is_dir(),
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        }
+    })
+}
+
+/// Open the log for append without following a symlink, and only when it is
+/// a regular file.
+fn open_metrics_log_nofollow(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other(
+            "command metrics log is not a regular file",
+        ));
+    }
+    Ok(file)
 }
 
 fn wait_shared(file: &File, wait: Duration) -> bool {
@@ -1596,6 +1637,41 @@ mod tests {
     fn trim(root: &Path, path: &Path, at: &mut dyn FnMut(TrimPoint)) -> MetricsTrim {
         let result = trim_expired_rows_with(root, path, 10, 3, Duration::ZERO, None, at);
         result.unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn appends_never_follow_a_symlinked_directory_or_log() {
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("victim.txt");
+        std::fs::write(&target, "untouched\n").unwrap();
+
+        // `.aethyme/logs` is a symlink to a directory holding the log name.
+        let linked_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(linked_dir.path().join(".aethyme")).unwrap();
+        let elsewhere = outside.path().join("logs");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, linked_dir.path().join(".aethyme/logs")).unwrap();
+        let path = linked_dir
+            .path()
+            .join(".aethyme/logs/command-metrics.jsonl");
+        append_command_metric_line(linked_dir.path(), &path, b"x\n");
+        assert!(!elsewhere.join("command-metrics.jsonl").exists());
+
+        // The log file itself is a symlink to a file outside the repository.
+        let linked_file = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(linked_file.path().join(".aethyme/logs")).unwrap();
+        let path = linked_file
+            .path()
+            .join(".aethyme/logs/command-metrics.jsonl");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        append_command_metric_line(linked_file.path(), &path, b"x\n");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched\n");
+
+        // `.aethyme` itself is a symlink.
+        let linked_root = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), linked_root.path().join(".aethyme")).unwrap();
+        assert!(!metrics_directories_are_real(linked_root.path()));
     }
 
     #[test]

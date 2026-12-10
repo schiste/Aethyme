@@ -79,6 +79,9 @@ pub struct Dropped {
     pub notifications: u64,
     /// Re-subscriptions after a restart that the new process refused.
     pub failed_resubscribes: u64,
+    /// Responses whose id the hub never forwarded (or already settled):
+    /// including a server's answer to a notification.
+    pub unmatched_responses: u64,
 }
 
 /// Server notifications every client of a key may see.
@@ -282,6 +285,7 @@ impl Router {
         match jsonrpc::kind(&message) {
             Kind::Response => {
                 let Some(hub_id) = message.get("id").and_then(Value::as_u64) else {
+                    self.dropped.unmatched_responses += 1;
                     return Vec::new();
                 };
                 let failed = message.get("error").is_some();
@@ -304,6 +308,7 @@ impl Router {
                 }
                 // Unknown or late (its client left): dropped.
                 let Some(pending) = self.settle(hub_id) else {
+                    self.dropped.unmatched_responses += 1;
                     return Vec::new();
                 };
                 // A failed first subscribe leaves nobody subscribed.
@@ -800,5 +805,29 @@ mod tests {
         assert_eq!(failed[1].1["error"]["data"]["retryable"], true);
         assert_eq!(router.in_flight(), 0);
         assert_eq!(router.client_in_flight(1), 0);
+    }
+
+    #[test]
+    fn an_unforwarded_response_is_dropped_and_counted_never_routed() {
+        let mut router = Router::new();
+        // Id 0 belongs to the hub's own initialize; no client request has it.
+        let error = json!({"id": 0, "error": {"code": METHOD_NOT_FOUND, "message": "no"}});
+        assert!(router.upstream_message(error).is_empty());
+        assert!(
+            router
+                .upstream_message(json!({"jsonrpc": "2.0", "id": "x", "result": {}}))
+                .is_empty()
+        );
+        assert_eq!(router.dropped.unmatched_responses, 2);
+        // A real request still maps back afterwards.
+        let Action::Upstream(forwarded) = router.client_request(7, request(json!(0), "tools/list"))
+        else {
+            panic!("forwarded")
+        };
+        let hub_id = forwarded["id"].as_u64().unwrap();
+        assert_ne!(hub_id, HUB_INITIALIZE_ID);
+        let routes = router.upstream_message(json!({"jsonrpc": "2.0", "id": hub_id, "result": {}}));
+        assert!(matches!(&routes[..], [Route::Client(7, reply)] if reply["id"] == 0));
+        assert_eq!(router.dropped.unmatched_responses, 2);
     }
 }

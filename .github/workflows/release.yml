@@ -253,51 +253,94 @@ jobs:
       actions: write
       contents: read
     steps:
-      # The run this job dispatched is the only one it ever waits for or
-      # cancels. `gh workflow run` prints the new run's URL; if it does not,
-      # the run is the single new dispatched OSS CI run on this commit that
-      # was not there before (a tag ref's runs are not matched by branch, so
-      # no branch filter is used). Two candidates are ambiguous: fail rather
-      # than guess.
+      # The suite run this job waits for is, in order: an OSS CI run already on
+      # this very commit that is in progress or passed (reused, nothing is
+      # dispatched); else the run this job dispatches. `gh workflow run` prints
+      # the new run's URL; if it does not, the run is the single new dispatched
+      # run on this commit (a tag ref's runs are not matched by branch, so no
+      # branch filter is used; two candidates are ambiguous: fail rather than
+      # guess). The printed run can stay unreadable (HTTP 404) for minutes, and
+      # a re-dispatch may hand back the same id; if it never becomes readable,
+      # fall back to the newest usable dispatched run listed on this commit.
+      # A run on another commit is never adopted or cancelled, and only a run
+      # this job dispatched is recorded for the cancel step below.
       - name: Dispatch OSS CI and wait for it
         env:
           GH_TOKEN: ${{ github.token }}
           REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          list() {
+          # "id status conclusion" of every dispatched OSS CI run on this
+          # commit, newest first.
+          commit_runs() {
             gh run list --repo "$GITHUB_REPOSITORY" --workflow oss-ci.yml --event workflow_dispatch \
-              --limit 50 --json databaseId,headSha \
-              --jq "[.[] | select(.headSha == \"$GITHUB_SHA\") | .databaseId] | sort | .[]"
+              --limit 50 --json databaseId,headSha,status,conclusion \
+              --jq "[.[] | select(.headSha == \"$GITHUB_SHA\")] | sort_by(.databaseId) | reverse | .[] | \"\(.databaseId) \(.status) \(.conclusion // \"\")\""
           }
-          before="$(list)"
-          out="$(gh workflow run oss-ci.yml --repo "$GITHUB_REPOSITORY" --ref "$REF_NAME" 2>&1)"
-          echo "$out"
-          run_id="$(grep -Eo '/actions/runs/[0-9]+' <<<"$out" | head -n 1 | grep -Eo '[0-9]+' || true)"
-          if [ -z "$run_id" ]; then
-            for _ in $(seq 1 30); do
-              new="$(comm -13 <(printf '%s\n' "$before" | sort) <(list | sort) || true)"
-              [ -n "$new" ] && break
-              sleep 4
-            done
-            [ -n "${new:-}" ] || { echo "::error::the OSS CI run did not appear"; exit 1; }
-            [ "$(wc -l <<<"$new" | tr -d ' ')" = 1 ] || { echo "::error::more than one new OSS CI run on this commit: $new"; exit 1; }
-            run_id="$new"
+          # The newest run on this commit that is in progress or passed.
+          usable_run() {
+            local listing
+            listing="$(commit_runs)" || return 1
+            awk '$2 != "completed" || $3 == "success" { print $1; exit }' <<<"$listing"
+          }
+          ours=false
+          run_id="$(usable_run || true)"
+          if [ -n "$run_id" ]; then
+            echo "Reusing OSS CI run $run_id already on $GITHUB_SHA; nothing is dispatched."
+          else
+            before="$(commit_runs | awk '{ print $1 }' | sort)"
+            out="$(gh workflow run oss-ci.yml --repo "$GITHUB_REPOSITORY" --ref "$REF_NAME" 2>&1)"
+            echo "$out"
+            run_id="$(grep -Eo '/actions/runs/[0-9]+' <<<"$out" | head -n 1 | grep -Eo '[0-9]+' || true)"
+            if [ -z "$run_id" ]; then
+              for _ in $(seq 1 30); do
+                new="$(comm -13 <(printf '%s\n' "$before") <(commit_runs | awk '{ print $1 }' | sort) || true)"
+                [ -n "$new" ] && break
+                sleep 4
+              done
+              [ -n "${new:-}" ] || { echo "::error::the OSS CI run did not appear"; exit 1; }
+              [ "$(wc -l <<<"$new" | tr -d ' ')" = 1 ] || { echo "::error::more than one new OSS CI run on this commit: $new"; exit 1; }
+              run_id="$new"
+            fi
+            # A run id that was listed before this dispatch is not this job's
+            # (a re-dispatch can hand back an existing run).
+            if grep -qx "$run_id" <<<"$before"; then ours=false; else ours=true; fi
           fi
-          # The URL can be printed before the run is readable (a 404 for a
-          # second or two): wait until it is.
-          for _ in $(seq 1 30); do
-            gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --json status >/dev/null 2>&1 && break
-            sleep 2
+          # The printed URL can precede readability by minutes (HTTP 404):
+          # retry with backoff for about five minutes. head_sha is read inside
+          # the guarded loop so a 404 never trips `set -e`.
+          head_sha=""
+          delay=2
+          waited=0
+          while [ "$waited" -lt 300 ]; do
+            if head_sha="$(gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --json headSha --jq .headSha 2>/dev/null)" && [ -n "$head_sha" ]; then
+              break
+            fi
+            head_sha=""
+            sleep "$delay"
+            waited=$((waited + delay))
+            [ "$delay" -lt 15 ] && delay=$((delay * 2))
           done
-          # Only a run on this very commit counts; never record (and later
-          # cancel) a run that belongs to something else.
-          head_sha="$(gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --json headSha --jq .headSha)"
+          if [ -z "$head_sha" ]; then
+            echo "::warning::run $run_id stayed unreadable for ${waited}s; falling back to the run list for $GITHUB_SHA"
+            fallback="$(usable_run || true)"
+            [ -n "$fallback" ] || { echo "::error::no readable OSS CI run on $GITHUB_SHA (run $run_id returned errors)"; exit 1; }
+            if [ "$fallback" != "$run_id" ]; then
+              if [ "$ours" = true ] && ! grep -qx "$fallback" <<<"${before:-}"; then ours=true; else ours=false; fi
+              run_id="$fallback"
+            fi
+            head_sha="$GITHUB_SHA"
+          fi
+          # Only a run on this very commit counts.
           if [ "$head_sha" != "$GITHUB_SHA" ]; then
             echo "::error::OSS CI run $run_id is on $head_sha, not on $GITHUB_SHA"
             exit 1
           fi
-          echo "$run_id" > "$RUNNER_TEMP/suite-run-id"
+          # Record the run for the cancel step only when this job dispatched
+          # it; a reused run belongs to someone else.
+          if [ "$ours" = true ]; then
+            echo "$run_id" > "$RUNNER_TEMP/suite-run-id"
+          fi
           echo "Suite: https://github.com/$GITHUB_REPOSITORY/actions/runs/$run_id" | tee -a "$GITHUB_STEP_SUMMARY"
           # Poll rather than `gh run watch`: its jobs call 404s for a moment
           # after the run is created, and any API error here is transient.
@@ -316,6 +359,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
+          # Recorded only for a run this job dispatched, never a reused one.
           [ -s "$RUNNER_TEMP/suite-run-id" ] || exit 0
           run_id="$(cat "$RUNNER_TEMP/suite-run-id")"
           status="$(gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --json status --jq .status)"

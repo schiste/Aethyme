@@ -145,6 +145,10 @@ fn a_moved_tracking_ref_builds_incrementally_and_matches_a_full_build() {
     });
     assert!(!full.incremental);
     let rebuilt = load_main_graph_at(&fixture.locator()).unwrap();
+    assert!(
+        !rebuilt.graph.meta.incremental,
+        "CURRENT now serves the full build, not the incremental one"
+    );
     assert_eq!(rebuilt.map, incremental.map, "incremental and full agree");
     assert!(generation_count(&fixture.locator().root) <= 2);
 }
@@ -308,4 +312,49 @@ fn an_attempt_is_recorded_as_a_failure_before_extraction_starts() {
         plan(&locator, crate::clock::epoch_ms(), false),
         Decision::Backoff
     );
+}
+
+#[test]
+fn a_forced_rebuild_at_the_same_commit_replaces_what_is_served() {
+    let fixture = Fixture::new();
+    fixture.write("a.py", "x = 1\n");
+    let commit = fixture.commit("one");
+    assert_eq!(
+        fixture.build(BuildRequest::default()).outcome,
+        Outcome::Built
+    );
+    let before = load_main_graph_at(&fixture.locator()).unwrap();
+    assert!(before.graph.meta.built_at_ms > 0);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let again = fixture.build(BuildRequest {
+        force: true,
+        full: true,
+    });
+    assert_eq!(again.outcome, Outcome::Built);
+    let after = load_main_graph_at(&fixture.locator()).unwrap();
+    assert_eq!(after.graph.meta.commit, commit);
+    assert!(
+        after.graph.meta.built_at_ms > before.graph.meta.built_at_ms,
+        "the forced build's bytes are the ones served"
+    );
+}
+
+#[test]
+fn a_build_recovers_a_missing_current_at_the_same_commit() {
+    let fixture = Fixture::new();
+    fixture.write("a.py", "x = 1\n");
+    let commit = fixture.commit("one");
+    assert_eq!(
+        fixture.build(BuildRequest::default()).outcome,
+        Outcome::Built
+    );
+    std::fs::remove_file(fixture.locator().root.join("CURRENT")).unwrap();
+    assert!(load_main_graph_at(&fixture.locator()).is_none());
+    let report = fixture.build(BuildRequest {
+        force: true,
+        full: false,
+    });
+    assert_eq!(report.outcome, Outcome::Built, "{report:?}");
+    let served = load_main_graph_at(&fixture.locator()).expect("CURRENT is back");
+    assert_eq!(served.graph.meta.commit, commit);
 }

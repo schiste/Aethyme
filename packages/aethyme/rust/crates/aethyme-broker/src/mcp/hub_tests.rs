@@ -35,7 +35,16 @@ while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   method=$(printf '%s' "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
   case "$method" in
+    notifications/initialized)
+      # A server that answers a notification, which has no id to answer.
+      if [ -n "$FAKE_NOISY" ]; then
+        printf '{"id":0,"error":{"code":-32601,"message":"Method not found"}}\n'
+      fi
+      ;;
     initialize)
+      if [ -n "$FAKE_NOISY" ]; then
+        printf 'Warning: failed to refresh token: oauth2: "invalid_grant" "Bad Request"\n'
+      fi
       if [ -n "$FAKE_HANG_REINIT" ] && [ -e "$log.initialized" ]; then continue; fi
       touch "$log.initialized"
       if [ -z "$FAKE_HANG_INIT" ]; then
@@ -46,7 +55,9 @@ while IFS= read -r line; do
     tools/call)
       tool=$(printf '%s' "$line" | sed -n 's/.*"name":"\([^"]*\)".*/\1/p')
       case "$tool" in
-        pid) reply "$id" "{\"text\":\"$$\"}" ;;
+        pid)
+          if [ -n "$FAKE_NOISY" ]; then printf 'Warning: noise before a reply\n'; fi
+          reply "$id" "{\"text\":\"$$\"}" ;;
         mode) reply "$id" "{\"text\":\"$FAKE_MODE\"}" ;;
         notify)
           printf '{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n'
@@ -2164,4 +2175,44 @@ mod by_name {
             "the trusted repository's own session root: {roots:?}"
         );
     }
+}
+
+#[test]
+fn a_noisy_upstream_neither_stalls_nor_fails_the_hub() {
+    let hub = TestHub::start(|_| {});
+    let log = hub.log("noisy");
+    // Stdout noise before the initialize reply, and an id-0 error answering
+    // `notifications/initialized`, which has no id.
+    let (mut first, hello, initialized) =
+        Client::attach(&hub, &key('n'), &log, &[("FAKE_NOISY", "1")], PROTOCOL);
+    assert_eq!(hello["ok"], true, "{hello}");
+    assert_eq!(initialized.unwrap()["result"]["protocolVersion"], PROTOCOL);
+    first.call(json!(0), "pid");
+    let reply = first.recv().expect("an answer after the noise");
+    assert_eq!(reply["id"], 0, "{reply}");
+    assert!(reply.get("result").is_some(), "{reply}");
+    // A second client, reusing the id, is served by the same healthy upstream.
+    let (mut second, _, initialized) =
+        Client::attach(&hub, &key('n'), &log, &[("FAKE_NOISY", "1")], PROTOCOL);
+    assert!(initialized.unwrap().get("result").is_some());
+    second.call(json!(0), "pid");
+    first.call(json!(1), "pid");
+    assert_eq!(second.recv().unwrap()["id"], 0);
+    assert_eq!(first.recv().unwrap()["id"], 1);
+    let report = hub.status();
+    assert_eq!(report["upstreams"][0]["init"], "ready", "{report}");
+    let counters = &report["counters"][&key('n')[..12]];
+    assert!(counters["mcp_upstream_non_json_line"].as_u64().unwrap() >= 3);
+    assert_eq!(counters["mcp_upstream_unmatched_response"], 1, "{counters}");
+    assert_eq!(counters["errors"], 0, "{counters}");
+    assert_eq!(read_log(&log).matches("started ").count(), 1);
+    // Several noise lines, at most one event, and never their text.
+    let events = std::fs::read_to_string(hub.root.join("events.jsonl")).unwrap();
+    assert_eq!(
+        events.matches("upstream_non_json_line").count(),
+        1,
+        "{events}"
+    );
+    assert!(!events.contains("invalid_grant"), "{events}");
+    assert!(!events.contains("noise before"), "{events}");
 }

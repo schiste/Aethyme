@@ -38,6 +38,7 @@ mod status_revision;
 mod submit;
 mod surface;
 mod telemetry;
+pub use telemetry::measure_engine_command;
 
 pub(crate) use telemetry::{
     output_measurement_opted_in as hook_metrics_enabled, record_hook_metric,
