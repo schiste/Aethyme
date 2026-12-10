@@ -479,3 +479,22 @@ fn oversized_specifiers_are_dropped_and_package_lookup_tests_only_real_names() {
         vec!["src/p.ts"]
     );
 }
+
+#[test]
+fn a_barrel_with_a_type_only_and_a_value_re_export_stays_transparent() {
+    let map = build(&[
+        (
+            "pkg/menu/Menu.tsx",
+            "export const Menu = 1;\nexport type MenuProps = {};",
+        ),
+        (
+            "pkg/menu/index.ts",
+            "export type { MenuProps } from './Menu';\nexport { Menu } from './Menu';",
+        ),
+        ("pkg/public.ts", "export * from './menu';"),
+        ("pkg/index.ts", "export * from './public';"),
+        ("app/View.tsx", "import { Menu } from '../pkg';"),
+    ]);
+    let found = importers(&map, "pkg/menu/Menu.tsx");
+    assert!(found.contains(&"app/View.tsx".to_string()), "{found:?}");
+}

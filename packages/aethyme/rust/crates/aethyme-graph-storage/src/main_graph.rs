@@ -291,6 +291,9 @@ impl<'a> ImportQuery<'a> {
         let mut docs: Vec<RelatedHit> = Vec::new();
         let mut seen: HashSet<u32> = HashSet::new();
         seen.insert(target);
+        // Barrels already followed: a file may import `current` through one
+        // edge kind (a type-only re-export) and re-export it through another.
+        let mut followed: HashSet<u32> = HashSet::new();
         // (file, via barrel, depth)
         let mut frontier: Vec<(u32, Option<u32>, usize)> = vec![(target, None, 0)];
         while let Some((current, via, depth)) = frontier.pop() {
@@ -318,14 +321,16 @@ impl<'a> ImportQuery<'a> {
                         }
                     }
                     (_, kind) => {
-                        if !seen.insert(source) {
-                            continue;
+                        if seen.insert(source) {
+                            let reason = if via.is_some() { "barrel" } else { "direct" };
+                            code.push((source, reason, via));
                         }
-                        let reason = if via.is_some() { "barrel" } else { "direct" };
-                        code.push((source, reason, via));
                         // A file that re-exports what it imports lets its own
                         // importers reach `current`.
-                        if *kind == EdgeKind::Reexport && depth < BARREL_DEPTH {
+                        if *kind == EdgeKind::Reexport
+                            && depth < BARREL_DEPTH
+                            && followed.insert(source)
+                        {
                             frontier.push((source, Some(source), depth + 1));
                         }
                     }
