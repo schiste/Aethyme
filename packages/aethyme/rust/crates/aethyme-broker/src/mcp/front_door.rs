@@ -408,6 +408,8 @@ impl Shared {
             {
                 return;
             }
+            // Only entries still inside the window can throttle anything.
+            last.retain(|_, at| now.duration_since(*at) < EVENT_THROTTLE);
             last.insert(key, now);
         }
         let event = Event {
@@ -1346,7 +1348,9 @@ fn read_upstream(
             shared.event(
                 server,
                 "upstream_non_json_line",
-                Some(&jsonrpc::noise_excerpt(&line)),
+                // A fixed reason, never the text (it may hold tokens), so the
+                // throttle key does not depend on what the server prints.
+                Some("non_json_line"),
                 BTreeMap::new(),
                 true,
             );

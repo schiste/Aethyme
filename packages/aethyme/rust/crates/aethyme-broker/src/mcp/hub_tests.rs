@@ -2206,4 +2206,13 @@ fn a_noisy_upstream_neither_stalls_nor_fails_the_hub() {
     assert_eq!(counters["mcp_upstream_unmatched_response"], 1, "{counters}");
     assert_eq!(counters["errors"], 0, "{counters}");
     assert_eq!(read_log(&log).matches("started ").count(), 1);
+    // Several noise lines, at most one event, and never their text.
+    let events = std::fs::read_to_string(hub.root.join("events.jsonl")).unwrap();
+    assert_eq!(
+        events.matches("upstream_non_json_line").count(),
+        1,
+        "{events}"
+    );
+    assert!(!events.contains("invalid_grant"), "{events}");
+    assert!(!events.contains("noise before"), "{events}");
 }

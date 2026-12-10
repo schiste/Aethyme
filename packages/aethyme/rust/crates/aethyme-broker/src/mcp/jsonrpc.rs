@@ -60,15 +60,6 @@ pub fn read_json_message(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>
     Ok(None)
 }
 
-/// A non-JSON line as one short, printable log fragment.
-pub fn noise_excerpt(line: &[u8]) -> String {
-    String::from_utf8_lossy(line)
-        .chars()
-        .filter(|character| !character.is_control())
-        .take(120)
-        .collect()
-}
-
 /// The message as one line, newline included.
 pub fn encode(value: &Value) -> Vec<u8> {
     let mut bytes = serde_json::to_vec(value).unwrap_or_default();

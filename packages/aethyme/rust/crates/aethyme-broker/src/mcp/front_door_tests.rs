@@ -1606,4 +1606,14 @@ fn a_noisy_upstream_still_answers_through_the_front_door() {
     let counters = door.status()["counters"].clone();
     assert!(counters["mcp_upstream_non_json_line"].as_u64().unwrap() >= 2);
     assert_eq!(counters["mcp_upstream_unmatched_response"], 1, "{counters}");
+    // Several noise lines, one event inside the window, and no text.
+    let events =
+        std::fs::read_to_string(door.directory.path().join("events.jsonl")).unwrap_or_default();
+    assert_eq!(
+        events.matches("upstream_non_json_line").count(),
+        1,
+        "{events}"
+    );
+    assert!(!events.contains("invalid_grant"), "{events}");
+    assert!(!events.contains("failed to refresh"), "{events}");
 }

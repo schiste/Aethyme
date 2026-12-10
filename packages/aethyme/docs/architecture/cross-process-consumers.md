@@ -194,9 +194,9 @@ ignored, and a response whose id the hub never forwarded (a server answering
 neither ends a session or blocks later replies. Both are counted in
 `status --json` under `hub.counters.<key>` as `mcp_upstream_non_json_line`
 and `mcp_upstream_unmatched_response`, and `front-door status` reports the
-same two names under `counters`. The hub logs a non-JSON line (first 120
-printable characters) as an `upstream_non_json_line` event in `events.jsonl`
-at most once per 10 s per upstream; the front door does the same per
+same two names under `counters`. The hub records a non-JSON line as an `upstream_non_json_line` event in
+`events.jsonl` (reason `non_json_line bytes=<n>`, never the text) at most once
+per 10 s per upstream; the front door does the same per
 (outcome, reason) through its existing event throttle.
 
 `aethyme mcp hub service install|uninstall|status [--json]` (macOS) is the

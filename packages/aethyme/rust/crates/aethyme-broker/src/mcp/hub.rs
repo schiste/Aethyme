@@ -2905,7 +2905,8 @@ fn upstream_noise(hub: &Arc<Hub>, upstream: &Arc<Upstream>, line: &[u8]) {
         hub.audit(
             upstream,
             "upstream_non_json_line",
-            Some(&jsonrpc::noise_excerpt(line)),
+            // Never the text: it may hold tokens. Length only.
+            Some(&format!("non_json_line bytes={}", line.len())),
         );
     }
 }
