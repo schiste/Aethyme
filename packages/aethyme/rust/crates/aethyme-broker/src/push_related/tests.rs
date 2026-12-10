@@ -349,6 +349,13 @@ fn printed_paths_cannot_carry_terminal_control_codes() {
     let hostile = short("src/\u{1b}[2J\u{1b}]0;owned\u{7}\r\nx.ts");
     assert!(!hostile.chars().any(char::is_control), "{hostile:?}");
     assert!(hostile.contains("\\u{1b}"), "{hostile}");
+    let bidi = short("a\u{2066}\u{200f}\u{200e}\u{202a}\u{2069}\u{202e}");
+    for hidden in [
+        '\u{202e}', '\u{2066}', '\u{2069}', '\u{200e}', '\u{200f}', '\u{202a}',
+    ] {
+        assert!(!bidi.contains(hidden), "{bidi:?}");
+    }
+    assert!(bidi.contains("\\u{202e}"), "{bidi}");
     // And the whole block, for a file whose name holds an escape sequence.
     let fixture = base_repo();
     fixture.write("src/a.ts", "export const a = 2;\n");
@@ -458,4 +465,37 @@ fn replay_against_a_repository() {
             writeln!(out, "{row}").unwrap();
         }
     }
+}
+
+#[test]
+fn a_successful_block_records_its_attachment_and_spans_exactly_once() {
+    let fixture = base_repo();
+    fixture.write("src/a.ts", "export const a = 2;\n");
+    let head = fixture.commit("change a");
+    let recorder = crate::phase_telemetry::Recorder::default();
+    let block = {
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+        fixture.block(&head).expect("a block")
+    };
+    assert!(!block.steps.is_empty());
+    let attachments = recorder.attachments();
+    let attached = attachments
+        .get("push_related")
+        .unwrap_or_else(|| panic!("no push_related attachment: {attachments:?}"));
+    assert_eq!(attached["status"], "complete", "{attached}");
+    assert_eq!(attached["changed_files"], 1, "{attached}");
+    let (_, counts) = recorder.totals();
+    for name in [
+        "push_related",
+        "push_related_resolve",
+        "push_related_load",
+        "push_related_query",
+        "push_related_render",
+    ] {
+        assert_eq!(counts.get(name), Some(&1), "{name}: {counts:?}");
+    }
+    assert!(
+        counts.keys().any(|name| name.contains("git")),
+        "the worker's git children are counted: {counts:?}"
+    );
 }
