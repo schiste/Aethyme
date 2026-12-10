@@ -715,16 +715,14 @@ fn build_generation(
         phases_ms: phases_ms.clone(),
         coverage: stats.coverage.clone(),
     };
-    let encoded_bytes;
-    {
-        let _span = phase_telemetry::span("main_graph_build_write");
-        encoded_bytes = map.encode().map(|bytes| bytes.len() as u64).unwrap_or(0);
-    }
-    {
+    let published = {
+        // Encoding happens inside the publish; this span covers encode, write,
+        // fsync, rename and prune.
         let _span = phase_telemetry::span("main_graph_build_swap");
         publish_generation(&locator.root, &meta, &map)
-            .map_err(|error| format!("cannot publish the generation: {error}"))?;
-    }
+            .map_err(|error| format!("cannot publish the generation: {error}"))?
+    };
+    let encoded_bytes = published.map_bytes;
     phase_telemetry::add(
         if incremental {
             "main_graph_build_incremental"

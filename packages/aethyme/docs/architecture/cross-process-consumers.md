@@ -357,7 +357,7 @@ Owner decision of 2026-12-10: the first graph phases ship this file-level
 map, not the symbol graph.
 
 - **Storage.** `<host cache>/main-graphs/<repository uuid>/` (override:
-  `AETHYME_MAIN_GRAPH_DIR`): `CURRENT` (one line, replaced by `rename(2)`),
+  `AETHYME_MAIN_GRAPH_DIR/<uuid>`): `CURRENT` (one line, replaced by `rename(2)`),
   `gen-<sha40>-s<schema>/{meta.json,imports.bin}`, `state.json` (request,
   failure and backoff bookkeeping), `build.lock`, `last-used`. Two
   generations are kept, written to `tmp-*` and renamed before `CURRENT`
@@ -390,8 +390,7 @@ map, not the symbol graph.
   lane), `main_graph_build_capacity_wait`, `main_graph_build_snapshot`
   (`ls-tree`), `main_graph_build_load_previous`, `main_graph_build_read`
   (blob reads), `main_graph_build_extract`, `main_graph_build_resolve`,
-  `main_graph_build_write` (encode), `main_graph_build_swap` (fsync, rename,
-  prune), and for readers `main_graph_related_resolve`,
+  `main_graph_build_swap` (encode, fsync, rename, prune), and for readers `main_graph_related_resolve`,
   `main_graph_related_load`, `main_graph_related_query`. The read, extract
   and resolve times come from worker threads, which carry no recorder, so the
   indexer returns them and the builder records them.
@@ -408,8 +407,10 @@ map, not the symbol graph.
 - **Command rows.** `broker advanced main-graph build` writes its own
   `command-metrics.jsonl` row (the lane is a process of its own);
   `main-graph status` writes none. `aethyme graph related` is dispatched by
-  the router and records the three reader spans only when a recorder is
-  installed for it.
+  the router and records the three reader spans only under a phase recorder.
+  It installs none until the engine-command metrics wrapper
+  (`measured_engine_command`, #2266) wraps its arm and `related` is in
+  `ENGINE_SUBCOMMAND_WORDS`; until then it writes no row.
 - **Reader.** `aethyme graph related <path>... [--json]` labels every answer
   `as of main@<sha12>, N commits behind <remote>/<branch>` (N from
   `rev-list --count`, about 10 ms). Push-time corrections for the pushed

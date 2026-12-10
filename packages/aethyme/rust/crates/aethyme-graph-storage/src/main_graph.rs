@@ -531,17 +531,19 @@ pub fn host_cache_base() -> Option<PathBuf> {
         })
 }
 
-/// `<host cache>/main-graphs/<uuid>/`, or the `AETHYME_MAIN_GRAPH_DIR` override.
+/// `<host cache>/main-graphs/<uuid>/`, or `<AETHYME_MAIN_GRAPH_DIR>/<uuid>/`
+/// when the override is set. Either way the directory belongs to one
+/// repository alone, so cleanup inside it never reaches another repository's.
 pub fn main_graph_root(repository_uuid: &str) -> Option<PathBuf> {
-    if let Some(explicit) = std::env::var_os(MAIN_GRAPH_DIR_ENV).filter(|path| !path.is_empty()) {
-        return Some(PathBuf::from(explicit));
-    }
     if repository_uuid.is_empty()
         || !repository_uuid
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
     {
         return None;
+    }
+    if let Some(explicit) = std::env::var_os(MAIN_GRAPH_DIR_ENV).filter(|path| !path.is_empty()) {
+        return Some(PathBuf::from(explicit).join(repository_uuid));
     }
     Some(
         host_cache_base()?
@@ -554,17 +556,26 @@ fn generation_name(commit: &str) -> String {
     format!("gen-{commit}-s{MAIN_GRAPH_SCHEMA_VERSION}")
 }
 
-fn valid_generation_name(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix("gen-") else {
-        return false;
+/// The schema a generation directory name carries, when the name is well
+/// formed: `gen-<40 hex>-s<digits>` with an optional `-r<digits>` revision
+/// suffix, which a rebuild of the same commit uses to get a fresh directory.
+fn generation_schema(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix("gen-")?;
+    let (commit, tail) = rest.split_once("-s")?;
+    let (schema, revision) = match tail.split_once("-r") {
+        Some((schema, revision)) => (schema, Some(revision)),
+        None => (tail, None),
     };
-    let Some((commit, schema)) = rest.split_once("-s") else {
-        return false;
-    };
-    commit.len() == 40
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    (commit.len() == 40
         && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
-        && !schema.is_empty()
-        && schema.bytes().all(|byte| byte.is_ascii_digit())
+        && digits(schema)
+        && revision.is_none_or(digits))
+    .then_some(schema)
+}
+
+fn valid_generation_name(name: &str) -> bool {
+    generation_schema(name).is_some()
 }
 
 impl MainGraph {
@@ -579,9 +590,7 @@ impl MainGraph {
                 Err(source) => return Err(io_error(&root.join(CURRENT_FILE))(source)),
             };
             let name = current.trim();
-            if !valid_generation_name(name)
-                || !name.ends_with(&format!("-s{MAIN_GRAPH_SCHEMA_VERSION}"))
-            {
+            if generation_schema(name) != Some(MAIN_GRAPH_SCHEMA_VERSION.to_string().as_str()) {
                 return Ok(None);
             }
             let dir = root.join(name);
@@ -704,6 +713,8 @@ pub struct Published {
     pub generation: String,
     /// Older generations removed by this swap.
     pub pruned: usize,
+    /// Size of the encoded map written.
+    pub map_bytes: u64,
 }
 
 /// Write `map` and `meta` as a new generation and make it current.
@@ -736,8 +747,10 @@ pub fn publish_generation(
         .map_or(0, |elapsed| elapsed.as_nanos());
     let staging = root.join(format!("tmp-{}-{nanos}", std::process::id()));
     fs::create_dir(&staging).map_err(io_error(&staging))?;
+    let mut map_bytes = 0_u64;
     let write = (|| -> Result<(), MainGraphError> {
         let encoded = map.encode()?;
+        map_bytes = encoded.len() as u64;
         let meta_bytes = serde_json::to_vec_pretty(meta)
             .map_err(|error| MainGraphError::Format(error.to_string()))?;
         for (file_name, bytes) in [(MAP_FILE, &encoded), (META_FILE, &meta_bytes)] {
@@ -753,16 +766,15 @@ pub fn publish_generation(
         return Err(error);
     }
 
-    let destination = root.join(&name);
+    // A rebuild of a commit that already has a generation gets a fresh
+    // directory (a revision suffix) instead of replacing the old one, so a
+    // reader holding the old directory is undisturbed and `CURRENT` below
+    // always ends up naming the bytes just written.
+    let mut name = name;
+    let mut destination = root.join(&name);
     if destination.exists() {
-        // The same commit was already published (a forced rebuild): the new
-        // bytes replace it through a different name so a reader holding the
-        // old directory is not disturbed.
-        fs::remove_dir_all(&staging).ok();
-        return Ok(Published {
-            generation: name,
-            pruned: 0,
-        });
+        name = format!("{name}-r{nanos}");
+        destination = root.join(&name);
     }
     fs::rename(&staging, &destination).map_err(io_error(&destination))?;
     sync_directory(root)?;
@@ -795,6 +807,7 @@ pub fn publish_generation(
     Ok(Published {
         generation: name,
         pruned,
+        map_bytes,
     })
 }
 
@@ -992,6 +1005,74 @@ mod tests {
                 .import_map()
                 .is_ok()
         );
+    }
+
+    fn marked_map(path: &str) -> ImportMap {
+        let mut map = ImportMap::empty();
+        map.files.push(MapFile {
+            path: path.into(),
+            class: FileClass::Source,
+            lang: Lang::TypeScript,
+            oid: [0; 20],
+            refs: Vec::new(),
+        });
+        map
+    }
+
+    #[test]
+    fn republishing_a_commit_serves_the_new_bytes_and_leaves_the_old_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let first = publish_generation(root.path(), &meta(&sha(1)), &marked_map("old.ts")).unwrap();
+        let second =
+            publish_generation(root.path(), &meta(&sha(1)), &marked_map("new.ts")).unwrap();
+        assert_ne!(first.generation, second.generation);
+        assert!(root.path().join(&first.generation).is_dir());
+        let current = MainGraph::resolve_root(root.path()).unwrap().unwrap();
+        assert_eq!(
+            current.import_map().unwrap().files[0].path,
+            "new.ts",
+            "CURRENT names the bytes just written"
+        );
+        publish_generation(root.path(), &meta(&sha(1)), &marked_map("newer.ts")).unwrap();
+        assert_eq!(generation_count(root.path()), 2);
+    }
+
+    #[test]
+    fn publish_recovers_a_missing_current_for_an_existing_generation() {
+        let root = tempfile::tempdir().unwrap();
+        publish_generation(root.path(), &meta(&sha(2)), &marked_map("a.ts")).unwrap();
+        // A crash between the generation rename and the CURRENT rename.
+        fs::remove_file(root.path().join(CURRENT_FILE)).unwrap();
+        assert!(MainGraph::resolve_root(root.path()).unwrap().is_none());
+        publish_generation(root.path(), &meta(&sha(2)), &marked_map("b.ts")).unwrap();
+        let current = MainGraph::resolve_root(root.path()).unwrap().unwrap();
+        assert_eq!(current.meta.commit, sha(2));
+        assert_eq!(current.import_map().unwrap().files[0].path, "b.ts");
+    }
+
+    #[test]
+    fn revision_suffixed_generation_names_are_valid_and_junk_is_not() {
+        let good = format!("gen-{}-s1", sha(3));
+        assert!(valid_generation_name(&good));
+        assert!(valid_generation_name(&format!("{good}-r123")));
+        assert!(!valid_generation_name(&format!("{good}-r")));
+        assert!(!valid_generation_name(&format!("{good}-rx")));
+        assert!(!valid_generation_name(&format!("{good}-x1")));
+    }
+
+    #[test]
+    fn the_override_directory_is_scoped_to_one_repository() {
+        // Process-wide env: this is the only test that sets it.
+        let shared = tempfile::tempdir().unwrap();
+        // SAFETY: the only test in this binary that touches this variable, and
+        // no other test reads it concurrently.
+        unsafe { std::env::set_var(MAIN_GRAPH_DIR_ENV, shared.path()) };
+        let root = main_graph_root("abc-123");
+        let empty = main_graph_root("");
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(MAIN_GRAPH_DIR_ENV) };
+        assert_eq!(root, Some(shared.path().join("abc-123")));
+        assert!(empty.is_none());
     }
 
     #[test]
