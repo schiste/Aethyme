@@ -1,6 +1,10 @@
 exit: 0
 --- stdout
-aethyme graph — repository graph lifecycle and navigation
+aethyme graph — experimental symbol graph: lifecycle and navigation
+
+The symbol graph is not built by default and its caller recall is low
+(measured TS 0.26). Use `rg` for names you know and `explore` for ranked
+text search; verify everything these commands print against source.
 
 Usage:
   aethyme graph status [--repo <path>] [--json]

@@ -130,13 +130,15 @@ const GROUP_TEXT: &[(&str, &str)] = &[
     ),
     (
         "explore",
-        r#"aethyme explore — bounded Explore query; prints answer-json or a brief
+        r#"aethyme explore — ranked text search; prints answer-json or a brief
 
 Usage:
   aethyme explore --request <text> --format brief
-      One call for "where is X": a compact summary (trust, readiness,
+      One call for "where is X" when you do not know the name (about 1-2 s;
+      use `rg` for a name you know): a compact summary (trust, readiness,
       subsystems, verification steps) plus the top 2 verified source spans,
-      at most 80 lines each. A navigation aid, not an answer: verify the spans.
+      at most 80 lines each. It ranks files by text match and does not read
+      the symbol graph. A navigation aid, not an answer: verify the spans.
   aethyme explore [--repo <path>] --request <text> [--format answer-json|brief]
                   [--intent auto|default|behavior|usage_boundary_query]
                   [--detail compact|standard|full] [--depth 0-3]
@@ -157,7 +159,11 @@ Usage:
       --max-answer-items <n>  Answer items to return (default 5; 25 for
                               usage_boundary_query).
       --show-observability    Include the observability block.
-    usage_boundary_query only:
+      --use-graph             Experimental: answer task and behavior intents
+                              from the symbol graph store instead of text
+                              search (needs a materialized store; measured
+                              worse and slower, so not the default).
+    usage_boundary_query only (experimental; reads the symbol graph store):
       --scope <path>          Repo-relative boundary path (required).
       --search-root <path>    Restrict evidence search; repeatable.
       --no-methods            Exclude methods from the symbol set.
@@ -190,7 +196,11 @@ Usage:
     ),
     (
         "graph",
-        r#"aethyme graph — repository graph lifecycle and navigation
+        r#"aethyme graph — experimental symbol graph: lifecycle and navigation
+
+The symbol graph is not built by default and its caller recall is low
+(measured TS 0.26). Use `rg` for names you know and `explore` for ranked
+text search; verify everything these commands print against source.
 
 Usage:
   aethyme graph status [--repo <path>] [--json]
@@ -230,7 +240,7 @@ Usage:
     ),
     (
         "analyze",
-        r#"aethyme analyze — repository analyzers
+        r#"aethyme analyze — experimental repository analyzers (read the symbol graph store)
 
 Usage:
   aethyme analyze dead-code --repo <path> --scope <prefix> [--roots <a,b,...>]
@@ -244,7 +254,7 @@ Usage:
     ),
     (
         "facts",
-        r#"aethyme facts — derived function facts
+        r#"aethyme facts — experimental derived function facts (read the symbol graph store)
 
 Usage:
   aethyme facts public-functions --repo <path> --scope <prefix> [--include-methods] [--json-output]
@@ -256,7 +266,7 @@ Usage:
     ),
     (
         "task",
-        r#"aethyme task — task-scoped context from the graph store
+        r#"aethyme task — experimental task-scoped context from the symbol graph store
 
 Usage:
   aethyme task pack --repo <path> --task <text> [--json-output]
@@ -277,7 +287,7 @@ Usage:
     ),
     (
         "query",
-        r#"aethyme query — direct graph-store lookups
+        r#"aethyme query — experimental direct symbol graph store lookups
 
 Usage:
   aethyme query symbol <repo_path> <query> [--json-output]

@@ -16,6 +16,7 @@ pub mod index_store;
 pub mod json;
 pub mod map;
 pub mod model;
+pub mod phase_spans;
 pub mod pipeline;
 pub mod query_cli;
 pub mod repo;

@@ -1,5 +1,11 @@
 # Dead Code And API Boundary Reference
 
+**Experimental.** These analyzers read the symbol graph, which is not built by
+default and misses many callers (measured TypeScript caller recall 0.26; about
+two thirds of dead-code findings were false positives). Treat every "unused"
+result as a candidate and confirm it with `rg` for the name before you delete
+or report anything.
+
 Read this for dead-code, public API caller audits, usage-boundary questions,
 and ambiguous internal/external caller decisions.
 

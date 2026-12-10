@@ -96,6 +96,8 @@ const MAX_HELLO_BYTES: usize = 8 * 1024 * 1024;
 const FIRST_MESSAGE_TIMEOUT: Duration = Duration::from_secs(60);
 const STOP_GRACE: Duration = Duration::from_secs(5);
 const LOG_LIMIT: u64 = 8 * 1024 * 1024;
+/// Non-JSON upstream stdout lines reach the hub log at most this often.
+const NOISE_LOG_INTERVAL: Duration = Duration::from_secs(10);
 const MEMORY_SAMPLE_EVERY: Duration = Duration::from_secs(60);
 /// Client requests held per upstream while it restarts.
 const HELD_LIMIT: usize = 1024;
@@ -286,6 +288,10 @@ pub struct KeyCounters {
     pub dropped_log_messages: u64,
     pub dropped_notifications: u64,
     pub failed_resubscribes: u64,
+    /// Non-JSON lines an upstream wrote on stdout (ignored).
+    pub mcp_upstream_non_json_line: u64,
+    /// Upstream responses to an id the hub never forwarded (dropped).
+    pub mcp_upstream_unmatched_response: u64,
     pub fallbacks: BTreeMap<String, u64>,
     pub memory_kib: Option<u64>,
     /// HTTP upstreams: how long the last start took to listen.
@@ -380,6 +386,8 @@ struct UpstreamState {
     port_lease: Option<Lease>,
     /// The bearer token of the running HTTP upstream (new for every start).
     token: Option<String>,
+    /// When a non-JSON stdout line was last logged (rate limit).
+    last_noise_log: Option<Instant>,
 }
 
 struct Upstream {
@@ -1548,6 +1556,7 @@ fn new_upstream(hub: &Arc<Hub>, key: &str, spec: Spec) -> Arc<Upstream> {
             port: None,
             port_lease: None,
             token: None,
+            last_noise_log: None,
         }),
         ready: Condvar::new(),
     })
@@ -2323,8 +2332,9 @@ fn start_process(hub: &Arc<Hub>, upstream: &Arc<Upstream>) -> Result<(), String>
         .spawn(move || {
             let mut reader = BufReader::new(stdout);
             while let Ok(Some(line)) = read_message(&mut reader) {
-                if let Ok(message) = serde_json::from_slice::<Value>(&line) {
-                    upstream_message(&reader_hub, &reader_upstream, message);
+                match serde_json::from_slice::<Value>(&line) {
+                    Ok(message) => upstream_message(&reader_hub, &reader_upstream, message),
+                    Err(_) => upstream_noise(&reader_hub, &reader_upstream, &line),
                 }
             }
             let status = child.wait();
@@ -2875,11 +2885,41 @@ fn release_lease(lease: Option<Lease>) {
     );
 }
 
+/// A line on an upstream's stdout that is not JSON: ignored, counted, and
+/// logged at most once per [`NOISE_LOG_INTERVAL`].
+fn upstream_noise(hub: &Arc<Hub>, upstream: &Arc<Upstream>, line: &[u8]) {
+    hub.count(&upstream.key, |counters| {
+        counters.mcp_upstream_non_json_line += 1;
+    });
+    let due = {
+        let mut state = lock(&upstream.state);
+        let due = state
+            .last_noise_log
+            .is_none_or(|at| at.elapsed() >= NOISE_LOG_INTERVAL);
+        if due {
+            state.last_noise_log = Some(Instant::now());
+        }
+        due
+    };
+    if due {
+        hub.audit(
+            upstream,
+            "upstream_non_json_line",
+            // Never the text: it may hold tokens. Length only.
+            Some(&format!("non_json_line bytes={}", line.len())),
+        );
+    }
+}
+
 /// Route one upstream message (the hub's own initialize reply included).
 fn upstream_message(hub: &Arc<Hub>, upstream: &Arc<Upstream>, message: Value) {
     let mut state = lock(&upstream.state);
+    // Only while the hub's own initialize is outstanding: a later id 0 (a
+    // server answering `notifications/initialized` with an error) is an
+    // unmatched response, never a failed initialize.
     if jsonrpc::kind(&message) == Kind::Response
         && message.get("id").and_then(Value::as_u64) == Some(HUB_INITIALIZE_ID)
+        && matches!(state.init, Init::Pending)
     {
         if message.get("error").is_some() && state.announce_on_ready {
             // A restart that cannot initialize: handled like a crash.
@@ -2978,6 +3018,13 @@ fn upstream_message(hub: &Arc<Hub>, upstream: &Arc<Upstream>, message: Value) {
     let dropped_logs = after.log_messages - before.log_messages;
     let dropped_notifications = after.notifications - before.notifications;
     let failed_resubscribes = after.failed_resubscribes - before.failed_resubscribes;
+    let unmatched = after.unmatched_responses - before.unmatched_responses;
+    if unmatched > 0 {
+        hub.count(&upstream.key, |counters| {
+            counters.mcp_upstream_unmatched_response += unmatched;
+        });
+    }
+    let is_error = is_error && unmatched == 0;
     if is_error
         || refused > 0
         || dropped_logs > 0

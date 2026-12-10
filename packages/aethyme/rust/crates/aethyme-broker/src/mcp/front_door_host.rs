@@ -44,7 +44,7 @@ use super::front_door::{
     TrustedServerResolver, UpstreamAddr,
 };
 use super::hub_client;
-use super::jsonrpc::read_message;
+use super::jsonrpc::{read_json_message, read_message};
 use super::key::{self, Caller, Plan};
 use super::listen::{self, Listeners};
 use crate::exit_status;
@@ -398,7 +398,7 @@ impl StdioConnector for ProcessConnector {
             .name("mcp-front-door-init".into())
             .spawn(move || {
                 let mut reader: Box<dyn BufRead + Send> = Box::new(BufReader::new(stdout));
-                let first = read_message(&mut reader);
+                let first = read_json_message(&mut reader);
                 drop(sender.send((reader, first)));
             })
             .map_err(|_| "no_thread".to_string())?;
