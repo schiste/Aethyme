@@ -1,5 +1,7 @@
 # Main-only graph
 
+Last Updated: 2026-12-10
+
 Status: direction approved by the owner on 2026-12-10. Phase 0 (honest guidance,
 `explore` without the symbol graph, telemetry for engine-dispatched commands) is
 implemented; phases 1 to 5 are design only. Written read-only against
@@ -280,7 +282,7 @@ precision would make a push-time block noisy, which teaches agents to ignore it.
   `#[serde(skip_serializing_if = "Option::is_none")] pub related: Option<crate::RelatedReport>`.
   It is printed in the existing `--json` object (`cli/submit.rs:1274-1282`).
 
-```json
+```text
 "related": {
   "source": "main_import_map",
   "status": "complete|partial|stale|unavailable",
