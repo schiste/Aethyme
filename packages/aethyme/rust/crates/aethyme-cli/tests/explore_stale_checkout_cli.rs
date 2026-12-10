@@ -113,6 +113,9 @@ fn a_primary_checkout_behind_the_upstream_is_marked_stale() {
         second_line.starts_with("Stale checkout: 1 commit(s) behind origin/main"),
         "{text}"
     );
+    // The brief carries the banner itself: it is not also printed on stderr.
+    let stderr = String::from_utf8_lossy(&brief.stderr);
+    assert!(!stderr.contains("behind"), "{stderr}");
 }
 
 #[test]

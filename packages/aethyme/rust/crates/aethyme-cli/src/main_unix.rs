@@ -344,7 +344,7 @@ fn main_with_args(args: &[String]) -> ExitCode {
             print_version();
             ExitCode::SUCCESS
         }
-        "explore" => run_explore(&args[1..]),
+        "explore" => measured_engine_command(&args, || run_explore(&args[1..])),
         "verify-targets" => run_verify_targets(&args[1..]),
         // Reader sibling of verify-targets over the SAME saved
         // answer-json (python-retirement Phase 5.5): the compact
@@ -355,23 +355,20 @@ fn main_with_args(args: &[String]) -> ExitCode {
         // group is deleted). Errors keep Click's `Error: {msg}` shape
         // and exit 1 so scripted consumers see the same surface.
         "graph" if args.get(1).map(String::as_str) == Some("impact") => {
-            run_graph_impact(&args[2..])
+            measured_engine_command(&args, || run_graph_impact(&args[2..]))
         }
         "graph" if graph_refresh::handles(&args[1..]) => {
-            ExitCode::from(graph_refresh::run(&args[1..]))
+            measured_engine_command(&args, || graph_refresh::run(&args[1..]))
         }
-        "graph" => match aethyme_engine::graph_cli::run(&args[1..]) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => report_cli_error(error),
-        },
-        "analyze" => match aethyme_engine::analyze_cli::run(&args[1..]) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => report_cli_error(error),
-        },
-        "facts" => match aethyme_engine::facts_cli::run_facts(&args[1..]) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => report_cli_error(error),
-        },
+        "graph" => measured_engine_command(&args, || {
+            cli_result_code(aethyme_engine::graph_cli::run(&args[1..]))
+        }),
+        "analyze" => measured_engine_command(&args, || {
+            cli_result_code(aethyme_engine::analyze_cli::run(&args[1..]))
+        }),
+        "facts" => measured_engine_command(&args, || {
+            cli_result_code(aethyme_engine::facts_cli::run_facts(&args[1..]))
+        }),
         "intents" => match aethyme_engine::facts_cli::run_intents(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(message) => {
@@ -410,14 +407,12 @@ fn main_with_args(args: &[String]) -> ExitCode {
                 }
             }
         },
-        "task" => match aethyme_engine::task_cli::run(&args[1..]) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => report_cli_error(error),
-        },
-        "query" => match aethyme_engine::query_cli::run(&args[1..]) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => report_cli_error(error),
-        },
+        "task" => measured_engine_command(&args, || {
+            cli_result_code(aethyme_engine::task_cli::run(&args[1..]))
+        }),
+        "query" => measured_engine_command(&args, || {
+            cli_result_code(aethyme_engine::query_cli::run(&args[1..]))
+        }),
         // The agent-surface hook entry point the Aethyme plugin shims
         // to. One stable spelling so an installed plugin never has to
         // match an installed CLI version.
@@ -529,17 +524,28 @@ fn print_version() {
 /// failures (missing store, unreadable path, target not found) exit 1.
 /// A caller can therefore tell "I invoked this wrong" from "the work
 /// failed" without string-matching stderr.
-fn report_cli_error(error: aethyme_engine::cli_error::CliError) -> ExitCode {
+fn report_cli_error(error: aethyme_engine::cli_error::CliError) -> u8 {
     eprintln!("Error: {error}");
-    ExitCode::from(error.exit_code())
+    error.exit_code()
 }
 
-fn run_graph_impact(args: &[String]) -> ExitCode {
+fn cli_result_code(result: Result<(), aethyme_engine::cli_error::CliError>) -> u8 {
+    result.err().map_or(0, report_cli_error)
+}
+
+/// Run an engine-dispatched command (`explore`, `graph`, `task`, `query`,
+/// `facts`, `analyze`) and record its `command-metrics.jsonl` row with the
+/// phase spans the engine opened. `args` starts at the command word.
+fn measured_engine_command(args: &[String], run: impl FnOnce() -> u8) -> ExitCode {
+    ExitCode::from(aethyme_broker::cli::measure_engine_command(args, run))
+}
+
+fn run_graph_impact(args: &[String]) -> u8 {
     match run_graph_impact_inner(args) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => 0,
         Err(message) => {
             eprintln!("Error: {message}");
-            ExitCode::from(1)
+            1
         }
     }
 }
@@ -694,7 +700,7 @@ Usage: aethyme <command> [args...]
 
 Hot path:
   explore --repo <path> --request \"<task>\"
-                              in-process engine over the local graph store
+                              ranked text search, about 1-2 s; verify the spans
   explore-summary --from explore.json
                               compact decision surface from a saved answer-json
   verify-targets --repo <path> --from explore.json [--max-targets 2 --max-lines 80]
@@ -790,9 +796,12 @@ Setup:
   deploy [verify|bridge] [--repo <path>]
                               enroll repository policy and agent guidance
 
-Graph and analysis:
+Experimental symbol graph (not built by default; measured TS caller recall 0.26):
   graph status|units|materialize|refresh|impact|node|callers|...
-  task | query | analyze | facts | intents | repo   (each takes --help)
+  task | query | analyze | facts   (each takes --help)
+
+Repository utilities:
+  intents | repo   (each takes --help)
 
 Quality:
   quality inspect [--repo <path>] bounded optional repository-quality analysis
@@ -915,17 +924,17 @@ fn resolve_spelling(args: Vec<String>) -> Result<Vec<String>, ExitCode> {
 // In-process engine call via the shared front end. Explore reads the redb
 // graph store directly, so it neither needs nor starts the engine daemon.
 
-fn run_explore(args: &[String]) -> ExitCode {
+fn run_explore(args: &[String]) -> u8 {
     use aethyme_engine::explore_cli::{ExploreCliOutcome, run};
     match run(args) {
-        ExploreCliOutcome::Done => ExitCode::SUCCESS,
+        ExploreCliOutcome::Done => 0,
         ExploreCliOutcome::BadUsage(msg) => {
             eprintln!("{msg}");
-            ExitCode::from(2)
+            2
         }
         ExploreCliOutcome::Failed(msg) => {
             eprintln!("{msg}");
-            ExitCode::from(1)
+            1
         }
     }
 }

@@ -1,6 +1,6 @@
 exit: 0
 --- stdout
-aethyme task — task-scoped context from the graph store
+aethyme task — experimental task-scoped context from the symbol graph store
 
 Usage:
   aethyme task pack --repo <path> --task <text> [--json-output]
