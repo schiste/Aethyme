@@ -900,7 +900,7 @@ impl Resolver {
                 None => {}
             }
         }
-        matches.sort_by(|a, b| b.0.cmp(&a.0));
+        matches.sort_by_key(|entry| std::cmp::Reverse(entry.0));
         for (_, targets, captured) in matches {
             for target in targets {
                 let replaced = target.replacen('*', &captured, 1);

@@ -3496,10 +3496,10 @@ fn task_lease_command_class(subcommand: &str, parsed: &Parsed) -> TaskLeaseComma
         "status" | "readiness" | "worktree-root" | "adopt" | "start" | "start-agent" | "report"
         | "quality-report" | "external-events" | "deliveries" | "review" | "review-thread"
         | "console" | "resources" | "agents" | "ownership" | "merge-chain" | "advisories"
-        | "exposures" | "main-checkout" | "main-graph" | "note" | "operations" | "gates" | "watch" | "pr"
-        | "hooks" | "finish" | "close" | "gc" | "storage" | "unblock" | "doctor" | "quick-test"
-        | "trust" | "verify-loop" | "e2e" | "init" | "certify" | "scaffold" | "checkpoint"
-        | "integration" | "events" => TaskLeaseCommandClass::OtherWork,
+        | "exposures" | "main-checkout" | "main-graph" | "note" | "operations" | "gates"
+        | "watch" | "pr" | "hooks" | "finish" | "close" | "gc" | "storage" | "unblock"
+        | "doctor" | "quick-test" | "trust" | "verify-loop" | "e2e" | "init" | "certify"
+        | "scaffold" | "checkpoint" | "integration" | "events" => TaskLeaseCommandClass::OtherWork,
         _ => TaskLeaseCommandClass::NoSessionWork,
     }
 }

@@ -137,7 +137,7 @@ fn a_moved_tracking_ref_builds_incrementally_and_matches_a_full_build() {
     assert_eq!(report.files_reparsed, 1, "only the new file is read");
     let incremental = load_main_graph_at(&fixture.locator()).unwrap();
     assert_eq!(incremental.graph.meta.commit, second);
-    assert_eq!(incremental.graph.meta.base_commit.is_some(), true);
+    assert!(incremental.graph.meta.base_commit.is_some());
 
     let full = fixture.build(BuildRequest {
         force: true,

@@ -688,7 +688,7 @@ fn generations(root: &Path) -> Vec<(PathBuf, SystemTime)> {
             Some((entry.path(), modified))
         })
         .collect();
-    found.sort_by(|a, b| b.1.cmp(&a.1));
+    found.sort_by_key(|entry| std::cmp::Reverse(entry.1));
     found
 }
 
