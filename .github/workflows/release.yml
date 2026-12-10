@@ -661,10 +661,7 @@ jobs:
             # explicitly, and read back by id: 0.8.234's `gh release create
             # --draft` produced a draft listed as `untagged-...` on `main`,
             # which no lookup by tag could find.
-            created="$(gh api --method POST "repos/$GITHUB_REPOSITORY/releases" \
-              -f tag_name="$REF_NAME" -f target_commitish="$GITHUB_SHA" -f name="$REF_NAME" \
-              -F body=@"$RUNNER_TEMP/release-notes/release-notes.md" \
-              -F draft=true -F prerelease="$prerelease" -f make_latest=false)"
+            created="$(create_draft_release "$REF_NAME" "$prerelease" "$RUNNER_TEMP/release-notes/release-notes.md")"
             id="$(jq -r .id <<<"$created")"
             ensure_draft_tag "$id" "$REF_NAME"
             release="$(find_release_settled "$REF_NAME")"
@@ -687,12 +684,12 @@ jobs:
           ensure_draft_tag "$id" "$REF_NAME"
           # A reused draft: fresh body, no stale or extra assets, and only the
           # assets that differ are uploaded again.
-          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -F body=@"$RUNNER_TEMP/release-notes/release-notes.md" \
+          gh_api_retry --method PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -F body=@"$RUNNER_TEMP/release-notes/release-notes.md" \
             -f tag_name="$REF_NAME" -f target_commitish="$GITHUB_SHA" >/dev/null
           while IFS=$'\t' read -r asset_id name; do
             [ -n "$asset_id" ] || continue
             if ! asset_matches "$release" "publish-macos/$name"; then
-              gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" >/dev/null
+              gh_api_retry_empty_ok --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" >/dev/null
             fi
           done < <(jq -r '.assets[] | "\(.id)\t\(.name)"' <<<"$release")
           release="$(bash .github/scripts/find-release.sh "$REF_NAME")"

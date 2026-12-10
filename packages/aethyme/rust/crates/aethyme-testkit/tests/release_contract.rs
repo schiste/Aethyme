@@ -1426,11 +1426,19 @@ fn release_workflow_renders_its_body_from_changelog_and_upgrading() {
     let macos_job = &workflow[workflow.find("  release-macos:").unwrap()..];
     let macos_job = macos_job[1..].split("\n  # ").next().unwrap();
     let create = workflow_step_block(&workflow, "Create the draft release with the macOS assets");
-    assert!(create.contains("-F draft=true"));
-    // The draft names its tag and the tagged commit, and the tag is read back
-    // by id: 0.8.234's `gh release create --draft` produced a draft listed as
-    // `untagged-...` on `main` that no lookup by tag found.
-    assert!(create.contains("-f tag_name=\"$REF_NAME\" -f target_commitish=\"$GITHUB_SHA\""));
+    // The step creates the draft through the retrying helper, which POSTs a
+    // draft that names its tag and the tagged commit.
+    assert!(create.contains("create_draft_release \"$REF_NAME\" \"$prerelease\""));
+    let lib = std::fs::read_to_string(
+        aethyme_testkit::paths::repo_root().join(".github/scripts/release-lib.sh"),
+    )
+    .unwrap();
+    let helper = &lib[lib.find("create_draft_release() {").unwrap()..];
+    assert!(helper.contains("-F draft=true"));
+    // The tag is read back by id: 0.8.234's `gh release create --draft`
+    // produced a draft listed as `untagged-...` on `main` that no lookup by
+    // tag found.
+    assert!(helper.contains("-f tag_name=\"$tag\" -f target_commitish=\"$GITHUB_SHA\""));
     assert!(
         create
             .matches("ensure_draft_tag \"$id\" \"$REF_NAME\"")
@@ -1439,13 +1447,13 @@ fn release_workflow_renders_its_body_from_changelog_and_upgrading() {
     );
     // Every edit of a draft names its tag: a draft edited without one was
     // listed as `untagged-...` afterwards (0.8.234).
-    for patch in create.split("gh api --method PATCH").skip(1) {
+    for patch in create.split("--method PATCH").skip(1) {
         let call = patch.split(">/dev/null").next().unwrap();
         assert!(call.contains("tag_name=\"$REF_NAME\""), "{call}");
     }
     // Not the latest release until phase two attaches the manifest and the
     // installer that `releases/latest/download/...` serves.
-    assert!(create.contains("-f make_latest=false"));
+    assert!(helper.contains("-f make_latest=false"));
     assert!(
         create.contains("for file in publish-macos/*.tar.gz publish-macos/SHA256SUMS.macos; do")
     );
@@ -1468,7 +1476,7 @@ fn release_workflow_renders_its_body_from_changelog_and_upgrading() {
         .find("- name: Check the full macOS asset set is on the release")
         .unwrap();
     let publish = macos_job.find("- name: Publish the macOS release").unwrap();
-    assert!(macos_job.find("-F draft=true").unwrap() < check && check < publish);
+    assert!(macos_job.find("create_draft_release").unwrap() < check && check < publish);
     assert!(
         !macos_job[publish..][1..].contains("\n      - name:"),
         "publishing must be the last step of release-macos"
@@ -1731,6 +1739,117 @@ fn find_release_requires_at_most_one_release_per_tag() {
     // A tag with jq syntax in it is data, not program text.
     let (ok, out, _) = find(pages, "v1\" or true or \"");
     assert!(ok && out.trim().is_empty(), "{out}");
+}
+
+/// Runs `body` in bash with release-lib.sh sourced and a fake `gh` that
+/// answers from a script of canned replies, one per call: a line is
+/// `<exit>|<stdout>|<stderr>`. Returns (exit ok, stdout, stderr, calls).
+#[cfg(unix)]
+fn run_with_fake_gh(replies: &str, body: &str) -> (bool, String, String, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let root = aethyme_testkit::paths::repo_root();
+    let lib = root.join(".github/scripts/release-lib.sh");
+    let bin = tempfile::tempdir().unwrap();
+    std::fs::write(bin.path().join("replies"), replies).unwrap();
+    let gh = bin.path().join("gh");
+    std::fs::write(
+        &gh,
+        r#"#!/bin/bash
+dir="$(dirname "$0")"
+echo "$*" >>"$dir/calls"
+n="$(wc -l <"$dir/calls" | tr -d ' ')"
+line="$(sed -n "${n}p" "$dir/replies")"
+[ -n "$line" ] || line="0|{}|"
+IFS='|' read -r code out err <<<"$line"
+printf '%s' "$out"
+[ -z "$err" ] || printf '%s\n' "$err" >&2
+exit "$code"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let notes = bin.path().join("notes.md");
+    std::fs::write(&notes, "notes\n").unwrap();
+    let script = format!("source '{}'\n{body}", lib.display());
+    let out = Command::new("bash")
+        .current_dir(&root)
+        .args(["-c", &script])
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin.path().display(),
+                std::env::var("PATH").unwrap()
+            ),
+        )
+        .env("GITHUB_REPOSITORY", "owner/repo")
+        .env("GITHUB_SHA", "abc123")
+        .env("NOTES", &notes)
+        .env("GH_RETRY_DELAY", "0")
+        .env("FIND_RELEASE_TRIES", "1")
+        .env("FIND_RELEASE_PAUSE", "0")
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+        std::fs::read_to_string(bin.path().join("calls")).unwrap_or_default(),
+    )
+}
+
+/// An empty body or a 5xx is retried; a 404 is final.
+#[cfg(unix)]
+#[test]
+fn gh_api_retry_retries_empty_bodies_and_5xx_only() {
+    let (ok, out, _, calls) = run_with_fake_gh(
+        "0||\n1||gh: HTTP 502 Bad Gateway\n1||unexpected end of JSON input\n0|{\"id\":5}|\n",
+        "gh_api_retry repos/owner/repo/releases/5",
+    );
+    assert!(ok && out.contains("\"id\":5"), "{out}");
+    assert_eq!(calls.lines().count(), 4, "{calls}");
+    let (ok, _, err, calls) = run_with_fake_gh(
+        "1||gh: Not Found (HTTP 404)\n0|{}|\n",
+        "gh_api_retry repos/owner/repo/releases/5",
+    );
+    assert!(!ok && err.contains("404"), "{err}");
+    assert_eq!(calls.lines().count(), 1, "{calls}");
+    let (ok, _, err, calls) = run_with_fake_gh(
+        "0||\n0||\n0||\n0||\n0|{}|\n",
+        "gh_api_retry repos/owner/repo/releases/5",
+    );
+    assert!(!ok && err.contains("still failing"), "{err}");
+    assert_eq!(calls.lines().count(), 4, "{calls}");
+    // A DELETE answers with no body: that is success.
+    let (ok, _, _, calls) = run_with_fake_gh("0||\n", "gh_api_retry_empty_ok --method DELETE x");
+    assert!(ok, "empty body is fine for gh_api_retry_empty_ok");
+    assert_eq!(calls.lines().count(), 1, "{calls}");
+}
+
+/// A POST that failed but created the draft is found by tag and reused; a POST
+/// that created nothing is repeated. Never two drafts.
+#[cfg(unix)]
+#[test]
+fn create_draft_release_never_creates_a_second_draft() {
+    let call = r#"create_draft_release v1.0.0 false "$NOTES""#;
+    // POST returns an empty body, but the draft exists: the lookup finds it.
+    let (ok, out, _, calls) = run_with_fake_gh(
+        "0||\n0|[{\"id\":9,\"tag_name\":\"v1.0.0\",\"draft\":true}]|\n",
+        call,
+    );
+    assert!(ok && out.contains("\"id\": 9"), "{out}");
+    assert_eq!(calls.lines().filter(|l| l.contains("POST")).count(), 1, "{calls}");
+    // POST fails with a 502 and nothing was created: it is repeated.
+    let (ok, out, _, calls) = run_with_fake_gh(
+        "1||gh: HTTP 502\n0|[]|\n0|{\"id\":10}|\n",
+        call,
+    );
+    assert!(ok && out.contains("\"id\":10"), "{out}");
+    assert_eq!(calls.lines().filter(|l| l.contains("POST")).count(), 2, "{calls}");
+    // The first POST works: no lookup at all.
+    let (ok, out, _, calls) = run_with_fake_gh("0|{\"id\":11}|\n", call);
+    assert!(ok && out.contains("\"id\":11"), "{out}");
+    assert_eq!(calls.lines().count(), 1, "{calls}");
 }
 
 /// The digest comparison fails closed for archives and compares bundles by
