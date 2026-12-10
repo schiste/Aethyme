@@ -24,7 +24,7 @@ use aethyme_graph_indexer::import_map::{
     overlay_import_map,
 };
 use aethyme_graph_storage::main_graph::{
-    FileClass, ImportMap, Lang, MAX_RELATED_PER_LIST, ScopeWide, reason_rank,
+    FileClass, ImportMap, Lang, MAX_RELATED_PER_LIST, ScopeWide, reached_rank, reason_rank,
 };
 use serde_json::json;
 
@@ -59,8 +59,11 @@ pub struct RelatedBlock {
     pub json: serde_json::Value,
     /// The human block; at most [`MAX_LINES`] lines, already indented.
     pub lines: Vec<String>,
-    /// Every related test, uncapped (the JSON lists at most 25).
+    /// Every related test, nearest first (import-reached, then data readers,
+    /// then two-hop data), at most 1,000.
     pub tests: Vec<String>,
+    /// How each of `tests` was reached: `import`, `data` or `data_2hop`.
+    pub tests_reached: Vec<&'static str>,
     /// Milliseconds per step, in order (also recorded as spans).
     pub steps: Vec<(&'static str, f64)>,
 }
@@ -91,6 +94,8 @@ struct FileResult {
     tests_total: usize,
     importers_total: usize,
     /// Import distance of each entry of `tests`.
+    /// `tier * 8 + import distance` of each entry of `tests`; tier 0 is
+    /// import-reached, 1 a direct data reader, 2 two hops through one.
     test_ranks: Vec<u8>,
     scope_wide: Option<ScopeWide>,
     tests_in_diff: Vec<String>,
@@ -599,12 +604,25 @@ fn diff_name_status(root: &Path, from: &str, to: &str) -> Result<Vec<(String, Ch
 
 // --- the query ---------------------------------------------------------
 
+/// Name of the tier of a combined test rank.
+fn tier_name(rank: u8) -> &'static str {
+    match rank / 8 {
+        0 => "import",
+        1 => "data",
+        _ => "data_2hop",
+    }
+}
+
 struct Queried {
     results: Vec<FileResult>,
     unsupported: Vec<String>,
     examined_all: bool,
     /// Nearest first, at most [`MAX_RELATED_PER_LIST`].
     tests_union: Vec<String>,
+    /// How each of `tests_union` was reached.
+    tests_union_reached: Vec<&'static str>,
+    /// Distinct related tests per tier before the cap: import, data, data_2hop.
+    tests_union_tiers: [usize; 3],
     /// Distinct related tests before that cap.
     tests_union_total: usize,
     scope_wide: Vec<ScopeWide>,
@@ -693,7 +711,9 @@ fn query(
                     if in_diff.contains(hit.path.as_str()) {
                         result.tests_in_diff.push(hit.path.clone());
                     }
-                    result.test_ranks.push(reason_rank(&hit.reason));
+                    result
+                        .test_ranks
+                        .push(reached_rank(&hit.reached) * 8 + reason_rank(&hit.reason));
                     result.tests.push(hit.path);
                 }
                 result.docs = related.docs.into_iter().map(|hit| hit.path).collect();
@@ -713,6 +733,10 @@ fn query(
     }
     results.sort_by(|a, b| b.weight().cmp(&a.weight()).then(a.path.cmp(&b.path)));
     let tests_union_total = tests_union.len();
+    let mut tests_union_tiers = [0_usize; 3];
+    for rank in tests_union.values() {
+        tests_union_tiers[usize::from(*rank / 8).min(2)] += 1;
+    }
     let mut ranked: Vec<(u8, String)> = tests_union
         .into_iter()
         .map(|(path, rank)| (rank, path))
@@ -723,7 +747,9 @@ fn query(
         results,
         unsupported,
         examined_all,
+        tests_union_reached: ranked.iter().map(|(rank, _)| tier_name(*rank)).collect(),
         tests_union: ranked.into_iter().map(|(_, path)| path).collect(),
+        tests_union_tiers,
         tests_union_total,
         scope_wide,
     }
@@ -851,10 +877,13 @@ fn render(
         results,
         unsupported,
         tests_union,
+        tests_union_reached,
+        tests_union_tiers,
         tests_union_total,
         scope_wide,
         ..
     } = queried;
+    let data_tests = tests_union_tiers[1] + tests_union_tiers[2];
     let label = main_graph::label(loaded);
     let warnings: Vec<&FileResult> = results
         .iter()
@@ -888,6 +917,7 @@ fn render(
         let mut room = MAX_LINES
             .saturating_sub(1)
             .saturating_sub(usize::from(footer))
+            .saturating_sub(usize::from(data_tests > 0))
             .saturating_sub(warning_lines)
             .saturating_sub(scope_lines);
         let mut hidden = 0;
@@ -907,7 +937,14 @@ fn render(
             } else {
                 summary
             };
-            let needs_tests = !result.tests.is_empty();
+            let import_tests: Vec<String> = result
+                .tests
+                .iter()
+                .zip(&result.test_ranks)
+                .filter(|(_, rank)| **rank < 8)
+                .map(|(test, _)| test.clone())
+                .collect();
+            let needs_tests = !import_tests.is_empty();
             let cost = 1 + usize::from(needs_tests);
             if result.tests.is_empty() && result.importers.is_empty() && result.docs.is_empty() {
                 continue; // a deleted file; reported as a warning
@@ -919,7 +956,7 @@ fn render(
             room -= cost;
             lines.push(summary);
             if needs_tests {
-                lines.push(format!("      tests: {}", list(&result.tests, 2)));
+                lines.push(format!("      tests: {}", list(&import_tests, 2)));
             }
         }
         for result in warnings.iter().take(2) {
@@ -938,6 +975,19 @@ fn render(
                 scope.tests_in_scope,
                 scope.ecosystem,
                 short(&scope.scope),
+            ));
+        }
+        if data_tests > 0 {
+            let top: Vec<String> = tests_union
+                .iter()
+                .zip(tests_union_reached)
+                .filter(|(_, reached)| **reached != "import")
+                .map(|(test, _)| test.clone())
+                .collect();
+            lines.push(format!(
+                "  via data files: {} (top: {})",
+                plural(data_tests, "test"),
+                list(&top, 2)
             ));
         }
         if footer {
@@ -967,6 +1017,7 @@ fn render(
         json,
         lines,
         tests: tests_union.to_vec(),
+        tests_reached: tests_union_reached.clone(),
         steps: Vec::new(),
     })
 }
@@ -986,6 +1037,8 @@ fn shrink_json(
         results,
         unsupported,
         tests_union,
+        tests_union_reached,
+        tests_union_tiers,
         tests_union_total,
         scope_wide,
         ..
@@ -1017,6 +1070,14 @@ fn shrink_json(
                     entry.insert("importers".into(), importers);
                     let mut tests = path_list(&result.tests);
                     tests["count"] = json!(result.tests_total.max(result.tests.len()));
+                    tests["reached"] = json!(
+                        result
+                            .test_ranks
+                            .iter()
+                            .take(per_list)
+                            .map(|rank| tier_name(*rank))
+                            .collect::<Vec<_>>()
+                    );
                     tests["in_diff"] = json!(
                         result
                             .tests_in_diff
@@ -1032,6 +1093,12 @@ fn shrink_json(
             .collect();
         let mut union = path_list_n(tests_union, tests);
         union["count"] = json!(tests_union_total);
+        union["reached"] = json!(tests_union_reached.iter().take(tests).collect::<Vec<_>>());
+        union["by_reach"] = json!({
+            "import": tests_union_tiers[0],
+            "data": tests_union_tiers[1],
+            "data_2hop": tests_union_tiers[2],
+        });
         union["capped"] = json!(*tests_union_total > MAX_RELATED_PER_LIST);
         json!({
             "source": "main_import_map",

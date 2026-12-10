@@ -317,6 +317,24 @@ fn a_changed_data_file_lists_the_tests_that_read_it_and_the_tests_of_its_readers
         block.tests,
         vec!["ui/perf.test.tsx", "scripts/check.test.mjs"]
     );
+    assert_eq!(block.tests_reached, vec!["data", "data_2hop"]);
+    assert_eq!(file["tests"]["reached"], json!(["data", "data_2hop"]));
+    assert_eq!(block.json["tests_union"]["by_reach"]["data"], 1);
+    assert_eq!(block.json["tests_union"]["by_reach"]["data_2hop"], 1);
+    assert!(
+        block
+            .lines
+            .iter()
+            .any(|line| line.contains("via data files: 2 tests (top: ui/perf.test.tsx")),
+        "{:?}",
+        block.lines
+    );
+    // Data-reached tests never take the per-file "tests:" line.
+    assert!(
+        !block.lines.iter().any(|line| line.contains("tests: ")),
+        "{:?}",
+        block.lines
+    );
     assert_eq!(block.json["unsupported_changed"]["count"], 0);
 }
 
@@ -541,6 +559,7 @@ fn replay_against_a_repository() {
                 "block": block.as_ref().map(|block| &block.json),
                 "lines": block.as_ref().map(|block| &block.lines),
                 "tests": block.as_ref().map(|block| &block.tests),
+                "tests_reached": block.as_ref().map(|block| &block.tests_reached),
                 "steps": block.as_ref().map(|block| &block.steps),
             });
             writeln!(out, "{row}").unwrap();

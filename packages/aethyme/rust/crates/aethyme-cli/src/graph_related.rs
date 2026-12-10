@@ -121,6 +121,9 @@ fn run_inner(args: &[String]) -> Result<(), (String, u8)> {
                     Some(via) if hit.reason == "barrel" => {
                         format!("{} (through {via})", hit.path)
                     }
+                    _ if hit.reached == "data_2hop" => {
+                        format!("{} (two hop via data)", hit.path)
+                    }
                     _ if matches!(hit.reason.as_str(), "sibling" | "two_hop" | "data") => {
                         format!("{} ({})", hit.path, hit.reason.replace('_', " "))
                     }

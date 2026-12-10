@@ -805,6 +805,8 @@ fn a_hub_reading_a_data_file_reaches_its_importers_tests_by_two_hops() {
             ("src/user.test.ts", "two_hop")
         ]
     );
+    assert!(related.tests.iter().all(|hit| hit.reached == "data_2hop"));
+    assert_eq!(related.importers[0].reached, "data");
 }
 
 #[test]
@@ -841,5 +843,44 @@ fn an_overlay_adding_a_data_file_resolves_the_literals_that_name_it() {
     assert_eq!(
         data_edges_of(&patched, "src/reader.test.ts"),
         vec![("config/late.json".into(), "config/late.json".into())]
+    );
+}
+
+#[test]
+fn import_reached_tests_come_before_data_readers_and_win_a_tie() {
+    let map = build(&[
+        ("config/x.json", "{}"),
+        // Reads the data and is imported by tests: they reach it by two hops.
+        (
+            "src/reader.ts",
+            "readFileSync('config/x.json');\nexport const r = 1;",
+        ),
+        ("src/aa.test.ts", "readFileSync('config/x.json');"),
+        ("src/mm.test.ts", "import { r } from './reader';"),
+        (
+            "pkg/cfg.ts",
+            "import x from '../config/x.json';\nexport default x;",
+        ),
+        ("pkg/cfg.test.ts", "import c from './cfg';"),
+        // Reads the data itself and imports the reader: credited to imports.
+        (
+            "src/zz.test.ts",
+            "import { r } from './reader';\nimport x from '../config/x.json';",
+        ),
+    ]);
+    let related = map.query().related("config/x.json");
+    let order: Vec<(&str, &str)> = related
+        .tests
+        .iter()
+        .map(|hit| (hit.path.as_str(), hit.reached.as_str()))
+        .collect();
+    assert_eq!(
+        order,
+        vec![
+            ("src/zz.test.ts", "import"),
+            ("pkg/cfg.test.ts", "import"),
+            ("src/aa.test.ts", "data"),
+            ("src/mm.test.ts", "data_2hop"),
+        ]
     );
 }

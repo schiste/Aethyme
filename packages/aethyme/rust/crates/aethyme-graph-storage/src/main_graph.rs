@@ -341,6 +341,25 @@ pub struct RelatedHit {
     /// For a barrel-transparent hit, the barrel it came through.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
+    /// How the file was reached: `import` (an import-only path: imports,
+    /// mocks, re-exports, naming siblings), `data` (it reads the queried data
+    /// file itself) or `data_2hop` (it reaches a data-reading file by
+    /// imports). A file reachable both ways is `import`. Docs are `import`.
+    #[serde(default = "reached_import")]
+    pub reached: String,
+}
+
+fn reached_import() -> String {
+    "import".into()
+}
+
+/// Tier of a [`RelatedHit::reached`]: smaller is listed first.
+pub fn reached_rank(reached: &str) -> u8 {
+    match reached {
+        "import" => 0,
+        "data" => 1,
+        _ => 2,
+    }
 }
 
 /// Maximum barrel chain followed when looking through re-exports.
@@ -366,6 +385,11 @@ impl<'a> ImportQuery<'a> {
                     }
                 }
             }
+        }
+        // A file that reads a data file and also imports the code is listed
+        // by its import edge: data edges come last.
+        for list in &mut inbound {
+            list.sort_by_key(|(_, kind)| *kind == EdgeKind::DataRef);
         }
         Self { map, inbound }
     }
@@ -423,6 +447,7 @@ impl<'a> ImportQuery<'a> {
                                 path: self.path(source).to_string(),
                                 reason: "doc_link".into(),
                                 via: None,
+                                reached: "import".into(),
                             });
                         }
                     }
@@ -461,7 +486,15 @@ impl<'a> ImportQuery<'a> {
         }
 
         // Two hops: tests of the direct (non-barrel) code importers.
-        let direct_code: Vec<u32> = code.iter().map(|(index, _, _)| *index).collect();
+        // Import-reached importers first, so a test that is reachable both
+        // ways is credited to the import path.
+        let data_importers: HashSet<u32> = code
+            .iter()
+            .filter(|(_, reason, _)| *reason == "data")
+            .map(|(index, _, _)| *index)
+            .collect();
+        let mut direct_code: Vec<u32> = code.iter().map(|(index, _, _)| *index).collect();
+        direct_code.sort_by_key(|index| data_importers.contains(index));
         for importer in direct_code {
             let mut inner: Vec<u32> = vec![importer];
             let mut inner_seen: HashSet<u32> = HashSet::new();
@@ -497,6 +530,12 @@ impl<'a> ImportQuery<'a> {
             path: self.path(index).to_string(),
             reason: reason.to_string(),
             via: via.map(|barrel| self.path(barrel).to_string()),
+            reached: match (reason, via) {
+                ("data", _) => "data",
+                ("two_hop", Some(importer)) if data_importers.contains(&importer) => "data_2hop",
+                _ => "import",
+            }
+            .to_string(),
         };
         let rank = reason_rank;
         // Nearest first: import distance, then how much of the directory path
@@ -511,11 +550,18 @@ impl<'a> ImportQuery<'a> {
             )
         };
         let order = |a: &RelatedHit, b: &RelatedHit| {
-            (rank(&a.reason), proximity(&a.path), &a.path).cmp(&(
-                rank(&b.reason),
-                proximity(&b.path),
-                &b.path,
-            ))
+            (
+                reached_rank(&a.reached),
+                rank(&a.reason),
+                proximity(&a.path),
+                &a.path,
+            )
+                .cmp(&(
+                    reached_rank(&b.reached),
+                    rank(&b.reason),
+                    proximity(&b.path),
+                    &b.path,
+                ))
         };
         let mut importers: Vec<RelatedHit> = code.into_iter().map(hit).collect();
         importers.sort_by(order);

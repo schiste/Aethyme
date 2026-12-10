@@ -453,6 +453,19 @@ a timeout or any error omits both; the push never fails or waits on it.
   tests in it, never as a test list), `commits_behind`, `elapsed_ms`. `partial` means the map was 400+ files behind
   the HEAD or a tsconfig, package.json or Python root marker differs, so the
   answer is main's.
+- **How a test was reached** (`reached`, on every hit of `graph related
+  --json` and on the push block): `import` (an import-only path: imports,
+  mocks, re-exports, naming siblings, and any test reachable both ways),
+  `data` (it names the changed data file itself) or `data_2hop` (it imports
+  code that does). It is separate from `via`, which keeps naming the barrel.
+  Lists are ordered by tier (`import`, then `data`, then `data_2hop`), then by
+  import distance and shared directory prefix inside a tier; the cap and the
+  contents are unchanged. In the push JSON each changed file's `tests` and the
+  `tests_union` carry a `reached` array parallel to `paths`, and `tests_union`
+  carries `by_reach` counts (`import`, `data`, `data_2hop`, before the cap).
+  The human block lists only import-reached tests per file and puts data-reached
+  ones on one line, `via data files: N tests (top: ...)`. `RelatedBlock` has a
+  parallel `tests_reached`.
 - **Replay.** The ignored test `replay_against_a_repository` rebuilds the map at
   a given base and answers for a given head from Git objects only; it is how
   latency and recall against CI were measured.
