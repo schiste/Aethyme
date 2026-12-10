@@ -399,7 +399,7 @@ impl Shared {
             return;
         };
         if throttled {
-            let key = format!("{outcome}:{}", reason.unwrap_or_default());
+            let key = format!("{name}:{outcome}:{}", reason.unwrap_or_default());
             let mut last = lock(&self.throttle);
             let now = Instant::now();
             if last

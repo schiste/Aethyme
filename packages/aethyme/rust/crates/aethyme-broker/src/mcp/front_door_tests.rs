@@ -1590,8 +1590,9 @@ fn a_noisy_upstream_still_answers_through_the_front_door() {
         &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
     );
     assert_eq!(reply.status, 202);
-    // The id-0 error that answers the notification must not be taken for the
-    // reply to a request with id 0.
+    // The stray id-0 error is dropped when no request waits for it. Known
+    // limit: a client request with id 0 sent right after the notification
+    // would receive it, because the front door cannot tell the two apart.
     for id in [2, 3] {
         let reply = door.post(
             "/mcp/playwright",
