@@ -128,6 +128,9 @@ impl FileResult {
 
 struct Computed {
     block: Option<RelatedBlock>,
+    /// The `push_related` attachment; recorded by the caller, once, so a
+    /// worker that outlives its deadline cannot overwrite the timeout.
+    attachment: serde_json::Value,
 }
 
 /// The block for a push of `head`, or `None` (with the reason recorded in the
@@ -161,12 +164,16 @@ pub fn try_for_push(
     let started = Instant::now();
     let timings = Arc::new(Mutex::new(Timings::default()));
     let (sender, receiver) = mpsc::channel();
+    // Recording is per thread: hand the command's recorder to the worker so
+    // its step spans and its git children are counted where they happen.
+    let recorder = phase_telemetry::active();
     let worker = {
         let (main_root, head, timings) =
             (main_root.to_path_buf(), head.to_string(), timings.clone());
         std::thread::Builder::new()
             .name("push-related".into())
             .spawn(move || {
+                let _installed = recorder.map(phase_telemetry::install);
                 let outcome = compute(
                     &main_root,
                     &head,
@@ -191,14 +198,12 @@ pub fn try_for_push(
             }
         },
     };
-    // Worker threads carry no recorder, so their step times are replayed here.
-    if let Ok(timings) = timings.lock() {
-        for (name, elapsed) in &timings.steps {
-            phase_telemetry::add(name, *elapsed);
-        }
-    }
     match outcome {
-        Ok(Computed { mut block }) => {
+        Ok(Computed {
+            mut block,
+            attachment,
+        }) => {
+            phase_telemetry::attach("push_related", attachment);
             if let (Some(block), Ok(timings)) = (block.as_mut(), timings.lock()) {
                 block.steps = timings
                     .steps
@@ -234,8 +239,10 @@ fn step<T>(
     }
     let started = Instant::now();
     let result = work();
+    let elapsed = started.elapsed();
+    phase_telemetry::add(name, elapsed);
     if let Ok(mut timings) = timings.lock() {
-        timings.steps.push((name, started.elapsed()));
+        timings.steps.push((name, elapsed));
     }
     result
 }
@@ -266,7 +273,9 @@ fn compute(
         .unwrap_or_else(|| graph_commit.clone());
     let (changed, raw) = step(timings, "push_related_overlay_diff", deadline, || {
         std::thread::scope(|scope| {
+            let recorder = phase_telemetry::active();
             let own = scope.spawn(|| {
+                let _installed = recorder.map(phase_telemetry::install);
                 let base =
                     merge_base(main_root, &base_ref, head).unwrap_or_else(|| graph_commit.clone());
                 diff_name_status(main_root, &base, head)
@@ -376,21 +385,18 @@ fn compute(
         ))
     })?;
 
-    phase_telemetry::attach(
-        "push_related",
-        json!({
-            "status": if partial.is_some() { "partial" } else { "complete" },
-            "changed_files": changed.len(),
-            "overlay_files": overlay_count,
-            "tests": queried.tests_union.len(),
-            "tests_total": queried.tests_union_total,
-            "scope_wide_files": queried.scope_wide.len(),
-            "commits_behind": loaded.commits_behind,
-            "reason": partial,
-            "elapsed_ms": started.elapsed().as_millis() as u64,
-        }),
-    );
-    Ok(Computed { block })
+    let attachment = json!({
+        "status": if partial.is_some() { "partial" } else { "complete" },
+        "changed_files": changed.len(),
+        "overlay_files": overlay_count,
+        "tests": queried.tests_union.len(),
+        "tests_total": queried.tests_union_total,
+        "scope_wide_files": queried.scope_wide.len(),
+        "commits_behind": loaded.commits_behind,
+        "reason": partial,
+        "elapsed_ms": started.elapsed().as_millis() as u64,
+    });
+    Ok(Computed { block, attachment })
 }
 
 // --- git ---------------------------------------------------------------
@@ -1164,7 +1170,19 @@ fn shrink_json(
             per_list = 0;
             tests = 0;
         } else {
-            return build(0, 0, 0, true);
+            let value = build(0, 0, 0, true);
+            let size = serde_json::to_vec(&value).map_or(usize::MAX, |bytes| bytes.len());
+            if size <= MAX_JSON_BYTES {
+                return value;
+            }
+            // A single oversized unsupported path or reason: drop the free text.
+            return json!({
+                "source": "main_import_map",
+                "status": if partial.is_some() { "partial" } else { "complete" },
+                "label": label,
+                "changed_files": changed_total,
+                "truncated": true,
+            });
         }
     }
 }
