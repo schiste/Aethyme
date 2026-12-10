@@ -287,3 +287,25 @@ fn load_main_graph_at(locator: &Locator) -> Option<LoadedMainGraph> {
     let located = locate_in(&locator.main_root, Some(locator.root.clone())).unwrap();
     load_for(located).unwrap()
 }
+
+#[test]
+fn an_attempt_is_recorded_as_a_failure_before_extraction_starts() {
+    let fixture = Fixture::new();
+    fixture.write("a.py", "x = 1\n");
+    fixture.commit("one");
+    let locator = fixture.locator();
+    std::fs::create_dir_all(&locator.root).unwrap();
+    let state = MainGraphState {
+        last_attempt_ms: crate::clock::epoch_ms(),
+        ..MainGraphState::default()
+    };
+    let written = record_attempt(&locator.root, &state);
+    assert_eq!(written.failures, 1);
+    assert!(written.next_attempt_ms > state.last_attempt_ms);
+    // What a crashed build leaves behind: the next tick backs off.
+    assert_eq!(load_state(&locator.root), written);
+    assert_eq!(
+        plan(&locator, crate::clock::epoch_ms(), false),
+        Decision::Backoff
+    );
+}

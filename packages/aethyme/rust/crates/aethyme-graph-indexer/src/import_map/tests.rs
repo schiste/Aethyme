@@ -378,3 +378,104 @@ fn naming_siblings_are_tests_without_an_import() {
     assert_eq!(tests_of(&map, "src/util.ts"), vec!["src/util.test.ts"]);
     assert_eq!(tests_of(&map, "pkg/mod.py"), vec!["pkg/tests/test_mod.py"]);
 }
+
+#[test]
+fn tsconfig_extends_fan_out_and_cycles_are_loaded_once_and_terminate() {
+    use std::collections::HashMap;
+    // Five levels, each extending the next level eight times, would cost 8^5
+    // loads without memoisation; a and b extend each other.
+    let mut configs: HashMap<String, Vec<u8>> = HashMap::new();
+    for level in 0..5 {
+        let next = format!("\"./l{}.json\"", level + 1);
+        let list = vec![next; 8].join(", ");
+        configs.insert(
+            format!("l{level}.json"),
+            format!("{{ \"extends\": [{list}] }}").into_bytes(),
+        );
+    }
+    configs.insert(
+        "l5.json".into(),
+        b"{ \"compilerOptions\": { \"baseUrl\": \".\" } }".to_vec(),
+    );
+    configs.insert("a.json".into(), b"{ \"extends\": \"./b.json\" }".to_vec());
+    configs.insert("b.json".into(), b"{ \"extends\": \"./a.json\" }".to_vec());
+    let mut loader = super::TsConfigLoader::new(&configs);
+    let config = loader.load("l0.json").expect("loads");
+    assert_eq!(config.base_url.as_deref(), Some(""));
+    assert!(loader.load("a.json").is_some());
+    assert!(loader.load("b.json").is_some());
+    assert!(
+        loader.loads <= 8,
+        "each config is loaded once: {}",
+        loader.loads
+    );
+
+    // Entries beyond the per-file cap are ignored, not loaded.
+    let mut many: HashMap<String, Vec<u8>> = HashMap::new();
+    let parents: Vec<String> = (0..100)
+        .map(|index| format!("\"./p{index}.json\""))
+        .collect();
+    many.insert(
+        "root.json".into(),
+        format!("{{ \"extends\": [{}] }}", parents.join(",")).into_bytes(),
+    );
+    for index in 0..100 {
+        many.insert(format!("p{index}.json"), b"{}".to_vec());
+    }
+    let mut loader = super::TsConfigLoader::new(&many);
+    loader.load("root.json");
+    assert!(loader.loads <= 1 + super::MAX_EXTENDS_PER_FILE);
+}
+
+#[test]
+fn deeply_nested_sources_are_skipped_and_do_not_stop_the_build() {
+    let deep = format!(
+        "import {{ a }} from './a';\nexport const x = {}0{};",
+        "[".repeat(200_000),
+        "]".repeat(200_000)
+    );
+    assert!(super::extract_refs("deep.ts", super::Lang::TypeScript, deep.as_bytes()).is_empty());
+    let deep_python = format!(
+        "import os\nx = {}1{}\n",
+        "(".repeat(100_000),
+        ")".repeat(100_000)
+    );
+    assert!(super::extract_refs("deep.py", super::Lang::Python, deep_python.as_bytes()).is_empty());
+    let map = build(&[
+        ("src/deep.ts", deep.as_str()),
+        ("src/a.ts", "export const a = 1;"),
+        ("src/b.ts", "import { a } from './a';"),
+    ]);
+    assert_eq!(importers(&map, "src/a.ts"), vec!["src/b.ts"]);
+    // Nesting well within the limit still parses.
+    let ok = format!(
+        "import {{ a }} from './a';\nexport const y = {}0{};",
+        "[".repeat(100),
+        "]".repeat(100)
+    );
+    assert_eq!(
+        super::extract_refs("ok.ts", super::Lang::TypeScript, ok.as_bytes()).len(),
+        1
+    );
+}
+
+#[test]
+fn oversized_specifiers_are_dropped_and_package_lookup_tests_only_real_names() {
+    let long = "a/".repeat(200_000);
+    let source = format!("import x from '{long}';\nimport y from '@acme/core';");
+    let refs = super::extract_refs("src/p.ts", super::Lang::TypeScript, source.as_bytes());
+    assert_eq!(refs.len(), 1);
+    assert_eq!(refs[0].spec, "@acme/core");
+    let map = build(&[
+        (
+            "packages/core/package.json",
+            "{ \"name\": \"@acme/core\", \"main\": \"./src/index.ts\" }",
+        ),
+        ("packages/core/src/index.ts", "export const core = 1;"),
+        ("src/p.ts", source.as_str()),
+    ]);
+    assert_eq!(
+        importers(&map, "packages/core/src/index.ts"),
+        vec!["src/p.ts"]
+    );
+}

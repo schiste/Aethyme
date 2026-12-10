@@ -542,6 +542,7 @@ fn build_with(
         crate::gc::background_priority::lower_current_process();
     }
     state.last_attempt_ms = crate::clock::epoch_ms();
+    record_attempt(&locator.root, &state);
     let result = build_generation(locator, &tracking_ref, &commit, request, started);
     if let Some(grant) = grant {
         release_capacity(grant);
@@ -570,6 +571,21 @@ fn build_with(
             Ok(report)
         }
     }
+}
+
+/// Record an attempt as a failure before extraction starts. A build that
+/// aborts the process (stack overflow, kill) never reaches the bookkeeping
+/// after it, and without this the next tick would start the same build again.
+/// A finished build overwrites the record. Returns what was written.
+fn record_attempt(root: &Path, state: &MainGraphState) -> MainGraphState {
+    let mut pending = state.clone();
+    pending.failures = pending.failures.saturating_add(1);
+    let shift = pending.failures.saturating_sub(1).min(10);
+    let backoff = BASE_BACKOFF.saturating_mul(1 << shift).min(MAX_BACKOFF);
+    pending.next_attempt_ms = state.last_attempt_ms.saturating_add(ms_i64(backoff));
+    pending.last_error = Some("the previous build attempt did not finish".into());
+    save_state(root, &pending);
+    pending
 }
 
 /// One unit of the host build pool, held until [`release_capacity`].

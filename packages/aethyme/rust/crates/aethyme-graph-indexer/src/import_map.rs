@@ -183,8 +183,13 @@ fn is_python_root_marker(path: &str) -> bool {
 
 // --- extraction -----------------------------------------------------------
 
+/// Longest specifier kept. Real module paths are far shorter; a longer one is
+/// noise or an attempt to make resolution expensive.
+const MAX_SPEC_BYTES: usize = 1024;
+
 fn push_ref(refs: &mut Vec<RawRef>, kind: EdgeKind, spec: &str, names: Vec<String>) {
     if spec.is_empty()
+        || spec.len() > MAX_SPEC_BYTES
         || refs
             .iter()
             .any(|r| r.kind == kind && r.spec == spec && r.names == names)
@@ -199,8 +204,40 @@ fn push_ref(refs: &mut Vec<RawRef>, kind: EdgeKind, spec: &str, names: Vec<Strin
     });
 }
 
+/// Deepest bracket nesting a file may have and still be parsed. The parsers
+/// recurse per level, so a pathological file would overflow a thread's stack
+/// and abort the whole process; real code stays far below this.
+const MAX_NESTING: usize = 256;
+
+/// Stack of each extraction thread, for the parsers' recursion.
+const EXTRACT_STACK_BYTES: usize = 64 * 1024 * 1024;
+
+/// Whether bracket nesting stays within [`MAX_NESTING`]. Quotes and comments
+/// are not tracked: over-counting only skips a file that is hostile anyway.
+fn nesting_within_limit(bytes: &[u8]) -> bool {
+    let mut depth = 0_usize;
+    for byte in bytes {
+        match byte {
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                if depth > MAX_NESTING {
+                    return false;
+                }
+            }
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    true
+}
+
 /// The references one file makes, unresolved.
 pub fn extract_refs(path: &str, lang: Lang, bytes: &[u8]) -> Vec<RawRef> {
+    if matches!(lang, Lang::TypeScript | Lang::JavaScript | Lang::Python)
+        && !nesting_within_limit(bytes)
+    {
+        return Vec::new();
+    }
     let text = String::from_utf8_lossy(bytes);
     match lang {
         Lang::TypeScript | Lang::JavaScript => extract_js(path, &text),
@@ -693,6 +730,7 @@ impl Resolver {
     ) -> Self {
         let mut ts_configs: Vec<TsConfig> = Vec::new();
         let mut packages: HashMap<String, Package> = HashMap::new();
+        let mut loader = TsConfigLoader::new(configs);
         let mut paths: Vec<&String> = configs.keys().collect();
         paths.sort();
         for path in paths {
@@ -701,7 +739,7 @@ impl Resolver {
                 if let Some((package_name, package)) = parse_package(path, &configs[path]) {
                     packages.entry(package_name).or_insert(package);
                 }
-            } else if let Some(config) = load_tsconfig(path, configs, 0) {
+            } else if let Some(config) = loader.load(path) {
                 ts_configs.push(config);
             }
         }
@@ -882,23 +920,31 @@ impl Resolver {
     }
 
     fn resolve_package(&self, spec: &str) -> Option<u32> {
-        if self.packages.is_empty() {
+        if self.packages.is_empty() || spec.len() > MAX_SPEC_BYTES {
             return None;
         }
-        let segments: Vec<&str> = spec.split('/').collect();
-        let minimum = if spec.starts_with('@') { 2 } else { 1 };
-        if segments.len() < minimum {
-            return None;
+        // A package name is the first segment, or the first two for `@scope/name`.
+        let name_segments = if spec.starts_with('@') { 2 } else { 1 };
+        let mut boundary = None;
+        let mut seen = 0;
+        for (index, byte) in spec.bytes().enumerate() {
+            if byte == b'/' {
+                seen += 1;
+                if seen == name_segments {
+                    boundary = Some(index);
+                    break;
+                }
+            }
         }
-        for length in (minimum..=segments.len()).rev() {
-            let name = segments[..length].join("/");
-            let Some(package) = self.packages.get(&name) else {
-                continue;
-            };
-            let subpath = segments[length..].join("/");
-            return self.resolve_in_package(package, &subpath);
-        }
-        None
+        let (name, subpath) = match boundary {
+            Some(index) => (&spec[..index], &spec[index + 1..]),
+            // No further slash: the whole specifier is the name, which for a
+            // scoped one needs its single `/`.
+            None if name_segments == 1 || seen == 1 => (spec, ""),
+            None => return None,
+        };
+        let package = self.packages.get(name)?;
+        self.resolve_in_package(package, subpath)
     }
 
     fn resolve_in_package(&self, package: &Package, subpath: &str) -> Option<u32> {
@@ -1075,20 +1121,64 @@ fn parse_package(path: &str, bytes: &[u8]) -> Option<(String, Package)> {
     Some((name, package))
 }
 
-fn load_tsconfig(path: &str, configs: &HashMap<String, Vec<u8>>, depth: usize) -> Option<TsConfig> {
-    let value = json_of(configs.get(path)?)?;
-    let dir = dirname(path).to_string();
-    let mut config = TsConfig {
-        dir: dir.clone(),
-        paths_base: dir.clone(),
-        ..TsConfig::default()
-    };
-    if depth < 5 {
+/// Most `extends` entries read from one tsconfig.
+const MAX_EXTENDS_PER_FILE: usize = 8;
+/// Longest `extends` chain followed.
+const MAX_EXTENDS_DEPTH: usize = 5;
+/// Most tsconfig loads in one build, memoised hits excluded.
+const MAX_TSCONFIG_LOADS: usize = 5_000;
+
+/// Loads tsconfigs once each, following `extends` without cycles.
+struct TsConfigLoader<'a> {
+    configs: &'a HashMap<String, Vec<u8>>,
+    memo: HashMap<String, Option<TsConfig>>,
+    active: Vec<String>,
+    loads: usize,
+}
+
+impl<'a> TsConfigLoader<'a> {
+    fn new(configs: &'a HashMap<String, Vec<u8>>) -> Self {
+        Self {
+            configs,
+            memo: HashMap::new(),
+            active: Vec::new(),
+            loads: 0,
+        }
+    }
+
+    fn load(&mut self, path: &str) -> Option<TsConfig> {
+        if let Some(done) = self.memo.get(path) {
+            return done.clone();
+        }
+        // A config already being loaded is a cycle: skip it, do not memoise.
+        if self.active.iter().any(|open| open == path)
+            || self.active.len() > MAX_EXTENDS_DEPTH
+            || self.loads >= MAX_TSCONFIG_LOADS
+        {
+            return None;
+        }
+        self.loads += 1;
+        self.active.push(path.to_string());
+        let loaded = self.parse(path);
+        self.active.pop();
+        self.memo.insert(path.to_string(), loaded.clone());
+        loaded
+    }
+
+    fn parse(&mut self, path: &str) -> Option<TsConfig> {
+        let value = json_of(self.configs.get(path)?)?;
+        let dir = dirname(path).to_string();
+        let mut config = TsConfig {
+            dir: dir.clone(),
+            paths_base: dir.clone(),
+            ..TsConfig::default()
+        };
         let extended: Vec<String> = match value.get("extends") {
             Some(serde_json::Value::String(text)) => vec![text.clone()],
             Some(serde_json::Value::Array(items)) => items
                 .iter()
                 .filter_map(|item| item.as_str().map(str::to_string))
+                .take(MAX_EXTENDS_PER_FILE)
                 .collect(),
             _ => Vec::new(),
         };
@@ -1099,10 +1189,10 @@ fn load_tsconfig(path: &str, configs: &HashMap<String, Vec<u8>>, depth: usize) -
             let Some(mut parent_path) = normalize(&join(&dir, &parent)) else {
                 continue;
             };
-            if !configs.contains_key(&parent_path) {
+            if !self.configs.contains_key(&parent_path) {
                 parent_path.push_str(".json");
             }
-            if let Some(parent_config) = load_tsconfig(&parent_path, configs, depth + 1) {
+            if let Some(parent_config) = self.load(&parent_path) {
                 if parent_config.base_url.is_some() {
                     config.base_url = parent_config.base_url;
                 }
@@ -1112,29 +1202,29 @@ fn load_tsconfig(path: &str, configs: &HashMap<String, Vec<u8>>, depth: usize) -
                 }
             }
         }
+        let options = value.get("compilerOptions");
+        if let Some(base_url) = options
+            .and_then(|options| options.get("baseUrl"))
+            .and_then(|base| base.as_str())
+        {
+            config.base_url = normalize(&join(&dir, base_url));
+        }
+        if let Some(paths) = options
+            .and_then(|options| options.get("paths"))
+            .and_then(|paths| paths.as_object())
+        {
+            config.paths = paths
+                .iter()
+                .map(|(pattern, targets)| {
+                    let mut list = Vec::new();
+                    collect_strings(targets, &mut list);
+                    (pattern.clone(), list)
+                })
+                .collect();
+            config.paths_base = config.base_url.clone().unwrap_or_else(|| dir.clone());
+        }
+        Some(config)
     }
-    let options = value.get("compilerOptions");
-    if let Some(base_url) = options
-        .and_then(|options| options.get("baseUrl"))
-        .and_then(|base| base.as_str())
-    {
-        config.base_url = normalize(&join(&dir, base_url));
-    }
-    if let Some(paths) = options
-        .and_then(|options| options.get("paths"))
-        .and_then(|paths| paths.as_object())
-    {
-        config.paths = paths
-            .iter()
-            .map(|(pattern, targets)| {
-                let mut list = Vec::new();
-                collect_strings(targets, &mut list);
-                (pattern.clone(), list)
-            })
-            .collect();
-        config.paths_base = config.base_url.clone().unwrap_or_else(|| dir.clone());
-    }
-    Some(config)
 }
 
 // --- the build ------------------------------------------------------------
@@ -1257,6 +1347,7 @@ pub fn build_import_map(
     // Read and extract in bounded chunks.
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(options.threads.max(1))
+        .stack_size(EXTRACT_STACK_BYTES)
         .build()
         .map_err(|error| format!("cannot build the extraction pool: {error}"))?;
     let mut cursor = 0;
