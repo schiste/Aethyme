@@ -11,9 +11,10 @@
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
-use std::time::Duration;
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use aethyme_testkit::aethyme_bin;
 
@@ -25,17 +26,177 @@ struct Fixture {
     state: PathBuf,
     home: PathBuf,
     port: Option<u16>,
+    reaper: Option<ServeReaper>,
 }
 
 impl Drop for Fixture {
     /// A front door this test started is stopped with it, a failed
-    /// assertion included.
+    /// assertion included: `stop`, then the reaper, which kills and waits on
+    /// the exact process the state file names.
     fn drop(&mut self) {
         if let Some(port) = self.port {
             let port = port.to_string();
             let output = self.run(&["mcp", "front-door", "stop", "--port", &port]);
             drop(output);
+            if let Some(reaper) = self.reaper.as_mut() {
+                reaper.reap();
+            }
         }
+    }
+}
+
+/// Stops the one `aethyme mcp front-door serve --port <port>` a test started.
+///
+/// `front-door start` leaves `serve` in its own session, so nothing else
+/// stops it when a test panics, times out or is killed: four of them ran for
+/// 5 to 9 hours after their tests. The reaper finds the process by the pid in
+/// the state file the server wrote (checking its command line), or, when `start`
+/// gave up before the file existed, by the exact command line with this
+/// test's own random port; then it sends SIGTERM, waits, falls back to SIGKILL
+/// and waits again. A watchdog shell does the same if the test process dies
+/// without running destructors (a timeout kill).
+struct ServeReaper {
+    state_file: PathBuf,
+    port: u16,
+    watchdog: Option<Child>,
+}
+
+fn alive(pid: libc::pid_t) -> bool {
+    // SAFETY: signal 0 only checks that the pid exists.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+fn command_line(pid: libc::pid_t) -> Option<String> {
+    let output = Command::new("/bin/ps")
+        .args(["-o", "command=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+impl ServeReaper {
+    /// `state` is the host state directory the server is started with.
+    fn arm(state: &std::path::Path, port: u16) -> Self {
+        Self::arm_for(state, port, std::process::id())
+    }
+
+    /// The watchdog follows `parent`; a test of it passes a stand-in.
+    fn arm_for(state: &std::path::Path, port: u16, parent: u32) -> Self {
+        let state_file = state.join("mcp/front-door.json");
+        // After the parent is gone, wait up to 20 s for the state file (a
+        // `start` in flight), then terminate the pid it names, but only if
+        // that pid's command line is this port's serve.
+        let script = r#"
+parent="$1"; file="$2"; want="mcp front-door serve --port $3"
+while kill -0 "$parent" 2>/dev/null; do sleep 1; done
+n=0
+while [ "$n" -lt 20 ]; do
+  pid="$(sed -n 's/.*"pid": *\([0-9][0-9]*\).*/\1/p' "$file" 2>/dev/null)"
+  if [ -n "$pid" ] && [ "$pid" -gt 1 ]; then
+    case "$(ps -o command= -p "$pid" 2>/dev/null)" in
+      *"$want") kill -TERM "$pid" 2>/dev/null; sleep 3; kill -KILL "$pid" 2>/dev/null ;;
+    esac
+    exit 0
+  fi
+  n=$((n + 1)); sleep 1
+done
+"#;
+        let watchdog = Command::new("/bin/sh")
+            .args(["-c", script, "watchdog"])
+            .arg(parent.to_string())
+            .arg(&state_file)
+            .arg(port.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            // Its own group, so disarming ends the shell and its `sleep`s.
+            .process_group(0)
+            .spawn()
+            .ok();
+        Self {
+            state_file,
+            port,
+            watchdog,
+        }
+    }
+
+    fn wanted_suffix(&self) -> String {
+        format!("mcp front-door serve --port {}", self.port)
+    }
+
+    /// The pid of this port's serve process: the state file's (when its
+    /// command line checks out), else a scan for the exact command line.
+    fn find(&self) -> Option<libc::pid_t> {
+        let suffix = self.wanted_suffix();
+        if let Ok(text) = std::fs::read_to_string(&self.state_file) {
+            let recorded = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|value| value["pid"].as_i64())
+                .and_then(|pid| libc::pid_t::try_from(pid).ok());
+            if let Some(pid) = recorded.filter(|pid| *pid > 1)
+                && command_line(pid).is_some_and(|line| line.ends_with(&suffix))
+            {
+                return Some(pid);
+            }
+        }
+        let listing = Command::new("/bin/ps")
+            .args(["-axo", "pid=,command="])
+            .output()
+            .ok()?;
+        String::from_utf8_lossy(&listing.stdout)
+            .lines()
+            .filter_map(|line| line.trim().split_once(' '))
+            .filter(|(_, command)| command.trim().ends_with(&suffix))
+            .filter(|(_, command)| command.contains(&*aethyme_bin().to_string_lossy()))
+            .filter_map(|(pid, _)| pid.parse::<libc::pid_t>().ok())
+            .find(|pid| *pid > 1)
+    }
+
+    /// Terminates and waits for the serve process, or panics-free gives up
+    /// after a few seconds when there is none (it never started).
+    fn reap(&mut self) {
+        let give_up = Instant::now() + Duration::from_secs(3);
+        let pid = loop {
+            if let Some(pid) = self.find() {
+                break Some(pid);
+            }
+            if Instant::now() >= give_up {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        if let Some(pid) = pid {
+            for (signal, wait) in [(libc::SIGTERM, 5), (libc::SIGKILL, 5)] {
+                if !alive(pid) {
+                    break;
+                }
+                // SAFETY: `pid` was matched against this port's own serve
+                // command line just above.
+                unsafe { libc::kill(pid, signal) };
+                let deadline = Instant::now() + Duration::from_secs(wait);
+                while alive(pid) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+        self.disarm();
+    }
+
+    fn disarm(&mut self) {
+        if let Some(mut watchdog) = self.watchdog.take() {
+            if let Ok(group) = libc::pid_t::try_from(watchdog.id()) {
+                // SAFETY: the group is the one this shell leads (process_group(0)).
+                unsafe { libc::killpg(group, libc::SIGKILL) };
+            }
+            drop(watchdog.wait());
+        }
+    }
+}
+
+impl Drop for ServeReaper {
+    fn drop(&mut self) {
+        self.disarm();
     }
 }
 
@@ -49,6 +210,7 @@ impl Fixture {
             root,
             _dir: dir,
             port: None,
+            reaper: None,
         };
         for path in [&fixture.state, &fixture.home, &fixture.home.join(".codex")] {
             std::fs::create_dir_all(path).unwrap();
@@ -318,6 +480,7 @@ fn a_real_front_door_starts_on_demand_enforces_the_token_and_stops() {
     ]);
     assert_eq!(json(&status)["running"], false);
 
+    fixture.reaper = Some(ServeReaper::arm(&fixture.state, port));
     fixture.port = Some(port);
     let started = fixture.run(&["mcp", "front-door", "start", "--port", &port_text, "--json"]);
     assert!(
@@ -395,4 +558,111 @@ fn a_real_front_door_starts_on_demand_enforces_the_token_and_stops() {
         TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err(),
         "the port is released"
     );
+}
+
+/// The pid of the serve process a test started, from its state file.
+fn serve_pid(fixture: &Fixture) -> libc::pid_t {
+    let text = std::fs::read_to_string(fixture.state.join("mcp/front-door.json")).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    libc::pid_t::try_from(value["pid"].as_i64().unwrap()).unwrap()
+}
+
+fn port_is_closed(port: u16) -> bool {
+    TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err()
+}
+
+fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + limit;
+    while Instant::now() < deadline {
+        if done() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    done()
+}
+
+/// A test that panics after starting a front door leaves no process behind:
+/// the fixture's drop stops it while the panic unwinds.
+#[test]
+fn a_panicking_test_leaves_no_front_door_behind() {
+    let port = free_port();
+    let seen = std::cell::Cell::new(None);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut fixture = Fixture::new();
+        fixture.reaper = Some(ServeReaper::arm(&fixture.state, port));
+        fixture.port = Some(port);
+        let started = fixture.run(&[
+            "mcp",
+            "front-door",
+            "start",
+            "--port",
+            &port.to_string(),
+            "--json",
+        ]);
+        assert!(started.status.success(), "{}", stderr(&started));
+        seen.set(Some(serve_pid(&fixture)));
+        panic!("the test fails after the front door is up");
+    }));
+    assert!(outcome.is_err());
+    let pid = seen.get().expect("the front door started");
+    assert!(!alive(pid), "pid {pid} is still running after the unwind");
+    assert!(port_is_closed(port), "port {port} is still listening");
+}
+
+/// The reaper stops a front door even when the plain `stop` cannot: with
+/// the state file gone, `stop` refuses, and the scan by command line finds it.
+#[test]
+fn the_reaper_finds_a_front_door_whose_state_file_is_gone() {
+    let mut fixture = Fixture::new();
+    let port = free_port();
+    let mut reaper = ServeReaper::arm(&fixture.state, port);
+    let started = fixture.run(&[
+        "mcp",
+        "front-door",
+        "start",
+        "--port",
+        &port.to_string(),
+        "--json",
+    ]);
+    assert!(started.status.success(), "{}", stderr(&started));
+    let pid = serve_pid(&fixture);
+    std::fs::remove_file(fixture.state.join("mcp/front-door.json")).unwrap();
+    fixture.port = None;
+    reaper.reap();
+    assert!(!alive(pid), "pid {pid} is still running");
+    assert!(port_is_closed(port));
+}
+
+/// When the test process is killed (a timeout) no destructor runs; the
+/// watchdog notices the parent is gone and stops the front door.
+#[test]
+fn the_watchdog_stops_a_front_door_when_its_test_is_killed() {
+    let mut fixture = Fixture::new();
+    let port = free_port();
+    let mut stand_in = Command::new("/bin/sleep").arg("300").spawn().unwrap();
+    // The safety net for this test itself, should the watchdog fail.
+    let mut net = ServeReaper::arm(&fixture.state, port);
+    let watchdog = ServeReaper::arm_for(&fixture.state, port, stand_in.id());
+    let started = fixture.run(&[
+        "mcp",
+        "front-door",
+        "start",
+        "--port",
+        &port.to_string(),
+        "--json",
+    ]);
+    assert!(started.status.success(), "{}", stderr(&started));
+    let pid = serve_pid(&fixture);
+    fixture.port = None;
+    assert!(alive(pid));
+    stand_in.kill().unwrap();
+    stand_in.wait().unwrap();
+    let stopped = wait_until(Duration::from_secs(20), || !alive(pid));
+    drop(watchdog);
+    if !stopped {
+        net.reap();
+    }
+    assert!(stopped, "the watchdog did not stop pid {pid}");
+    assert!(port_is_closed(port));
 }
