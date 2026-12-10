@@ -52,15 +52,25 @@ _gh_error_is_transient() {
 # searched by tag and an existing release is printed instead: a retry never
 # makes a second draft. Needs GITHUB_REPOSITORY and GITHUB_SHA.
 create_draft_release() {
-  local tag="$1" prerelease="$2" notes="$3" attempts="${GH_RETRY_ATTEMPTS:-4}" delay="${GH_RETRY_DELAY:-2}" i created rc existing
+  local tag="$1" prerelease="$2" notes="$3" attempts="${GH_RETRY_ATTEMPTS:-4}" delay="${GH_RETRY_DELAY:-2}" i created rc existing err_file err
+  err_file="$(mktemp)"
   for i in $(seq 1 "$attempts"); do
     rc=0
     created="$(gh api --method POST "repos/$GITHUB_REPOSITORY/releases" \
       -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" -f name="$tag" \
-      -F body=@"$notes" -F draft=true -F prerelease="$prerelease" -f make_latest=false)" || rc=$?
+      -F body=@"$notes" -F draft=true -F prerelease="$prerelease" -f make_latest=false 2>"$err_file")" || rc=$?
+    err="$(cat "$err_file")"
     if [ "$rc" = 0 ] && [ -n "$created" ]; then
+      rm -f "$err_file"
       printf '%s\n' "$created"
       return 0
+    fi
+    # A refusal (401, 403, 422...) is final: nothing was created, nothing to
+    # look for, and no reason to wait.
+    if [ "$rc" != 0 ] && ! _gh_error_is_transient "$err"; then
+      rm -f "$err_file"
+      printf '%s\n' "$err" >&2
+      return "$rc"
     fi
     echo "create_draft_release: POST failed or returned no body (attempt $i of $attempts, exit $rc)" >&2
     # The list lags a create by seconds, so wait for it before concluding the
@@ -73,6 +83,7 @@ create_draft_release() {
     fi
     [ "$i" = "$attempts" ] || sleep "$((delay << (i - 1)))"
   done
+  rm -f "$err_file"
   echo "::error::could not create the draft release for $tag after $attempts attempts" >&2
   return 1
 }

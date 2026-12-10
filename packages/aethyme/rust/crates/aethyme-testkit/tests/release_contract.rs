@@ -1851,6 +1851,11 @@ fn create_draft_release_never_creates_a_second_draft() {
         2,
         "{calls}"
     );
+    // A refusal is final: one call, no lookup, no settle wait.
+    let (ok, _, err, calls) =
+        run_with_fake_gh("1||gh: Validation Failed (HTTP 422)\n0|[]|\n", call);
+    assert!(!ok && err.contains("422"), "{err}");
+    assert_eq!(calls.lines().count(), 1, "{calls}");
     // The first POST works: no lookup at all.
     let (ok, out, _, calls) = run_with_fake_gh("0|{\"id\":11}|\n", call);
     assert!(ok && out.contains("\"id\":11"), "{out}");
