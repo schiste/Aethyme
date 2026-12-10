@@ -1,0 +1,380 @@
+use super::*;
+
+/// A blob store over in-memory fixtures; counts the blobs it serves.
+struct Fixture {
+    blobs: HashMap<[u8; 20], Vec<u8>>,
+    served: usize,
+}
+
+impl BlobReader for Fixture {
+    fn read_blobs(&mut self, oids: &[[u8; 20]]) -> Result<Vec<Vec<u8>>, String> {
+        self.served += oids.len();
+        oids.iter()
+            .map(|oid| {
+                self.blobs
+                    .get(oid)
+                    .cloned()
+                    .ok_or_else(|| "missing blob".to_string())
+            })
+            .collect()
+    }
+}
+
+fn fixture(files: &[(&str, &str)]) -> (Vec<TreeEntry>, Fixture) {
+    let mut blobs = HashMap::new();
+    let mut tree = Vec::new();
+    for (path, content) in files {
+        let digest = blake3::hash(content.as_bytes());
+        let mut oid = [0_u8; 20];
+        oid.copy_from_slice(&digest.as_bytes()[..20]);
+        blobs.insert(oid, content.as_bytes().to_vec());
+        tree.push(TreeEntry {
+            path: (*path).to_string(),
+            oid,
+            size: content.len() as u64,
+        });
+    }
+    (tree, Fixture { blobs, served: 0 })
+}
+
+fn build(files: &[(&str, &str)]) -> ImportMap {
+    let (tree, mut reader) = fixture(files);
+    build_import_map(tree, None, &BuildOptions::default(), &mut reader)
+        .unwrap()
+        .0
+}
+
+fn importers(map: &ImportMap, path: &str) -> Vec<String> {
+    let mut found: Vec<String> = map
+        .query()
+        .related(path)
+        .importers
+        .into_iter()
+        .map(|hit| hit.path)
+        .collect();
+    found.sort();
+    found
+}
+
+fn tests_of(map: &ImportMap, path: &str) -> Vec<String> {
+    let mut found: Vec<String> = map
+        .query()
+        .related(path)
+        .tests
+        .into_iter()
+        .map(|hit| hit.path)
+        .collect();
+    found.sort();
+    found
+}
+
+#[test]
+fn barrel_pass_through_reaches_the_page_view() {
+    let map = build(&[
+        (
+            "pkg/src/risk/RiskRulesTable.tsx",
+            "export const RiskRulesTable = () => null;",
+        ),
+        (
+            "pkg/src/risk/index.ts",
+            "export { RiskRulesTable } from './RiskRulesTable';\nexport * from './other';",
+        ),
+        ("pkg/src/risk/other.ts", "export const x = 1;"),
+        (
+            "pkg/src/risk/RiskRulesListPageView.tsx",
+            "import { RiskRulesTable } from './index';\nexport const V = () => <RiskRulesTable />;",
+        ),
+        (
+            "pkg/src/risk/risk.rule.table.test.tsx",
+            "import { RiskRulesTable } from './RiskRulesTable';",
+        ),
+        (
+            "pkg/src/risk/RiskRulesListPageView.test.tsx",
+            "import { V } from './RiskRulesListPageView';",
+        ),
+    ]);
+    let found = importers(&map, "pkg/src/risk/RiskRulesTable.tsx");
+    assert_eq!(
+        found,
+        vec![
+            "pkg/src/risk/RiskRulesListPageView.tsx",
+            "pkg/src/risk/index.ts"
+        ]
+    );
+    let hits = map.query().related("pkg/src/risk/RiskRulesTable.tsx");
+    let through = hits
+        .importers
+        .iter()
+        .find(|hit| hit.path.ends_with("PageView.tsx"))
+        .unwrap();
+    assert_eq!(through.reason, "barrel");
+    assert_eq!(through.via.as_deref(), Some("pkg/src/risk/index.ts"));
+    assert_eq!(
+        tests_of(&map, "pkg/src/risk/RiskRulesTable.tsx"),
+        vec![
+            "pkg/src/risk/RiskRulesListPageView.test.tsx",
+            "pkg/src/risk/risk.rule.table.test.tsx"
+        ]
+    );
+}
+
+#[test]
+fn bound_import_that_is_exported_again_is_a_barrel() {
+    let map = build(&[
+        ("src/a.ts", "export const A = 1;"),
+        ("src/index.ts", "import { A } from './a';\nexport { A };"),
+        ("src/user.ts", "import { A } from './index';"),
+    ]);
+    assert_eq!(
+        importers(&map, "src/a.ts"),
+        vec!["src/index.ts", "src/user.ts"]
+    );
+}
+
+#[test]
+fn jsx_component_import_type_import_and_mocks_are_edges() {
+    let map = build(&[
+        (
+            "ui/InlineSelect.tsx",
+            "export const InlineSelect = () => null;",
+        ),
+        ("ui/types.ts", "export type T = string;"),
+        ("ui/real.ts", "export const real = 1;"),
+        (
+            "ui/Form.tsx",
+            "import { InlineSelect } from './InlineSelect';\nimport type { T } from './types';\nexport const F = () => <InlineSelect />;",
+        ),
+        (
+            "ui/Form.test.tsx",
+            "import { vi } from 'vitest';\nvi.mock('./InlineSelect', () => ({}));\nconst actual = await vi.importActual('./real');",
+        ),
+    ]);
+    assert_eq!(importers(&map, "ui/InlineSelect.tsx"), vec!["ui/Form.tsx"]);
+    assert_eq!(importers(&map, "ui/types.ts"), vec!["ui/Form.tsx"]);
+    assert_eq!(
+        tests_of(&map, "ui/InlineSelect.tsx"),
+        vec!["ui/Form.test.tsx"]
+    );
+    assert_eq!(tests_of(&map, "ui/real.ts"), vec!["ui/Form.test.tsx"]);
+}
+
+#[test]
+fn require_dynamic_import_and_js_to_ts_extension_mapping() {
+    let map = build(&[
+        ("lib/a.ts", "export const a = 1;"),
+        ("lib/b.ts", "export const b = 1;"),
+        ("lib/c.cjs", "module.exports = 1;"),
+        (
+            "lib/main.ts",
+            "import { a } from './a.js';\nconst lazy = () => import('./b');\nconst c = require('./c.cjs');\n// import './commented'\nconst s = \"import './stringy'\";",
+        ),
+    ]);
+    for target in ["lib/a.ts", "lib/b.ts", "lib/c.cjs"] {
+        assert_eq!(importers(&map, target), vec!["lib/main.ts"], "{target}");
+    }
+    let main = &map.files[map.file_index("lib/main.ts").unwrap()];
+    assert!(
+        main.refs
+            .iter()
+            .all(|r| !r.spec.contains("commented") && !r.spec.contains("stringy"))
+    );
+}
+
+#[test]
+fn tsconfig_paths_with_extends_and_workspace_package_exports() {
+    let map = build(&[
+        (
+            "tsconfig.base.json",
+            "{ // comment\n \"compilerOptions\": { \"baseUrl\": \".\", \"paths\": { \"@lib/*\": [\"packages/lib/src/*\"], }, } }",
+        ),
+        (
+            "apps/web/tsconfig.json",
+            "{ \"extends\": \"../../tsconfig.base.json\" }",
+        ),
+        (
+            "apps/web/src/page.ts",
+            "import { util } from '@lib/util';\nimport { core } from '@acme/core';\nimport { sub } from '@acme/core/sub';",
+        ),
+        ("packages/lib/src/util.ts", "export const util = 1;"),
+        (
+            "packages/core/package.json",
+            "{ \"name\": \"@acme/core\", \"exports\": { \".\": { \"import\": \"./dist/index.js\", \"types\": \"./dist/index.d.ts\" }, \"./sub\": \"./dist/sub.js\" } }",
+        ),
+        ("packages/core/src/index.ts", "export const core = 1;"),
+        ("packages/core/src/sub.ts", "export const sub = 1;"),
+    ]);
+    assert_eq!(
+        importers(&map, "packages/lib/src/util.ts"),
+        vec!["apps/web/src/page.ts"]
+    );
+    assert_eq!(
+        importers(&map, "packages/core/src/index.ts"),
+        vec!["apps/web/src/page.ts"]
+    );
+    assert_eq!(
+        importers(&map, "packages/core/src/sub.ts"),
+        vec!["apps/web/src/page.ts"]
+    );
+}
+
+#[test]
+fn python_absolute_relative_package_and_function_local_imports() {
+    let map = build(&[
+        ("backend/manage.py", ""),
+        ("backend/core/__init__.py", ""),
+        ("backend/core/email_lifecycle.py", "def send(): pass"),
+        ("backend/core/state.py", "X = 1"),
+        (
+            "backend/core/views.py",
+            "from core.email_lifecycle import send\nfrom . import state\nimport core.state as st\n",
+        ),
+        (
+            "backend/core/worker.py",
+            "def run():\n    from core.email_lifecycle import send\n    return send()\n",
+        ),
+        (
+            "backend/core/tests/test_email_lifecycle.py",
+            "from core import email_lifecycle\n",
+        ),
+        ("backend/core/tests/__init__.py", ""),
+        (
+            "backend/core/tests/test_worker.py",
+            "from ..worker import run\n",
+        ),
+    ]);
+    assert_eq!(
+        importers(&map, "backend/core/email_lifecycle.py"),
+        vec!["backend/core/views.py", "backend/core/worker.py"]
+    );
+    // The direct test, and the test of the worker that imports it (two hops).
+    assert_eq!(
+        tests_of(&map, "backend/core/email_lifecycle.py"),
+        vec![
+            "backend/core/tests/test_email_lifecycle.py",
+            "backend/core/tests/test_worker.py"
+        ]
+    );
+    assert_eq!(
+        importers(&map, "backend/core/state.py"),
+        vec!["backend/core/views.py"]
+    );
+    assert_eq!(
+        tests_of(&map, "backend/core/worker.py"),
+        vec!["backend/core/tests/test_worker.py"]
+    );
+    let worker = &map.files[map.file_index("backend/core/worker.py").unwrap()];
+    assert_eq!(worker.refs[0].kind, EdgeKind::PyLocal);
+}
+
+#[test]
+fn markdown_links_and_backticked_paths_are_doc_edges() {
+    let map = build(&[
+        (
+            "docs/audit.md",
+            "See [machine](../backend/core/state.py#L3) and `backend/core/state.py` and [web](https://x.y/z.py).",
+        ),
+        ("backend/core/state.py", "X = 1"),
+    ]);
+    let related = map.query().related("backend/core/state.py");
+    assert_eq!(related.docs.len(), 1);
+    assert_eq!(related.docs[0].path, "docs/audit.md");
+}
+
+#[test]
+fn incremental_build_rereads_only_changed_files_and_matches_a_full_build() {
+    let base = [
+        ("src/a.ts", "export const a = 1;"),
+        ("src/b.ts", "import { a } from './a';"),
+        ("src/c.ts", "export const c = 1;"),
+    ];
+    let (tree, mut reader) = fixture(&base);
+    let (first, _) = build_import_map(tree, None, &BuildOptions::default(), &mut reader).unwrap();
+
+    // b now imports c as well, and a new file d imports a.
+    let next = [
+        ("src/a.ts", "export const a = 1;"),
+        (
+            "src/b.ts",
+            "import { a } from './a';\nimport { c } from './c';",
+        ),
+        ("src/c.ts", "export const c = 1;"),
+        ("src/d.ts", "import { a } from './a';"),
+    ];
+    let (tree, mut reader) = fixture(&next);
+    let (incremental, stats) =
+        build_import_map(tree, Some(&first), &BuildOptions::default(), &mut reader).unwrap();
+    assert!(stats.incremental);
+    assert_eq!(stats.files_reparsed, 2, "only b and d are new blobs");
+    assert_eq!(reader.served, 2);
+    assert_eq!(incremental, build(&next));
+
+    // A deleted target: b's import of c no longer resolves, without re-reading b.
+    let after_delete = [
+        ("src/a.ts", "export const a = 1;"),
+        (
+            "src/b.ts",
+            "import { a } from './a';\nimport { c } from './c';",
+        ),
+        ("src/d.ts", "import { a } from './a';"),
+    ];
+    let (tree, mut reader) = fixture(&after_delete);
+    let (deleted, stats) = build_import_map(
+        tree,
+        Some(&incremental),
+        &BuildOptions::default(),
+        &mut reader,
+    )
+    .unwrap();
+    assert_eq!(stats.files_reparsed, 0);
+    assert_eq!(reader.served, 0);
+    assert_eq!(deleted, build(&after_delete));
+    assert!(importers(&deleted, "src/a.ts").contains(&"src/b.ts".to_string()));
+}
+
+#[test]
+fn a_changed_tsconfig_forces_a_full_rebuild() {
+    let one = [
+        (
+            "tsconfig.json",
+            "{\"compilerOptions\":{\"baseUrl\":\"src\"}}",
+        ),
+        ("src/a.ts", "export const a = 1;"),
+        ("src/b.ts", "import { a } from 'a';"),
+    ];
+    let (tree, mut reader) = fixture(&one);
+    let (first, _) = build_import_map(tree, None, &BuildOptions::default(), &mut reader).unwrap();
+    assert_eq!(importers(&first, "src/a.ts"), vec!["src/b.ts"]);
+    let two = [
+        ("tsconfig.json", "{\"compilerOptions\":{}}"),
+        ("src/a.ts", "export const a = 1;"),
+        ("src/b.ts", "import { a } from 'a';"),
+    ];
+    let (tree, mut reader) = fixture(&two);
+    let (second, stats) =
+        build_import_map(tree, Some(&first), &BuildOptions::default(), &mut reader).unwrap();
+    assert!(!stats.incremental);
+    assert_eq!(stats.full_reason, Some("resolution inputs changed"));
+    assert!(importers(&second, "src/a.ts").is_empty());
+}
+
+#[test]
+fn unparseable_files_yield_no_edges_instead_of_failing() {
+    let map = build(&[
+        ("a.py", "def broken(:\n    import os\n"),
+        ("b.ts", "import {{{ from"),
+        ("c.ts", "export const c = 1;"),
+    ]);
+    assert_eq!(map.files.len(), 3);
+}
+
+#[test]
+fn naming_siblings_are_tests_without_an_import() {
+    let map = build(&[
+        ("src/util.ts", "export const u = 1;"),
+        ("src/util.test.ts", "// no import"),
+        ("pkg/mod.py", "x = 1"),
+        ("pkg/tests/test_mod.py", "pass"),
+    ]);
+    assert_eq!(tests_of(&map, "src/util.ts"), vec!["src/util.test.ts"]);
+    assert_eq!(tests_of(&map, "pkg/mod.py"), vec!["pkg/tests/test_mod.py"]);
+}
