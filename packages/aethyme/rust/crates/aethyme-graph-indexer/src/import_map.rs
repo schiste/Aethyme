@@ -167,6 +167,12 @@ pub fn classify(path: &str, lang: Lang) -> FileClass {
     FileClass::Other
 }
 
+/// Whether a change to `path` changes how every other file resolves, so a map
+/// built before it cannot be patched file by file.
+pub fn affects_resolution(path: &str) -> bool {
+    is_config_path(path) || is_python_root_marker(path)
+}
+
 fn is_config_path(path: &str) -> bool {
     let name = file_name(path);
     name == "package.json"
@@ -1435,6 +1441,276 @@ pub fn build_import_map(
         },
         stats,
     ))
+}
+
+// --- patching a map -------------------------------------------------------
+
+/// Whether `path` is a `tsconfig*.json`, `jsconfig*.json` or `package.json`.
+pub fn is_resolution_config(path: &str) -> bool {
+    is_config_path(path)
+}
+
+/// A change between the tree a map describes and a later tree.
+#[derive(Debug, Clone)]
+pub enum TreeChange {
+    /// Added or modified, with the blob at the later tree.
+    Upsert {
+        path: String,
+        oid: [u8; 20],
+    },
+    Delete {
+        path: String,
+    },
+}
+
+/// What [`overlay_import_map`] did.
+#[derive(Debug, Clone, Default)]
+pub struct OverlayStats {
+    pub files_reparsed: usize,
+    pub added: usize,
+    pub deleted: usize,
+    pub refs_resolved: usize,
+    pub read: Duration,
+    pub extract: Duration,
+    pub resolve: Duration,
+}
+
+/// Names a reference might be spelling when it points at `path`: the file
+/// name, its stem, and for `index.*` / `__init__.py` the directory's name.
+fn added_tokens(path: &str) -> Vec<String> {
+    let name = file_name(path);
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    let mut tokens = vec![name.to_string(), stem.to_string()];
+    if matches!(stem, "index" | "__init__")
+        && let Some(directory) = dirname(path).rsplit('/').next()
+        && !directory.is_empty()
+    {
+        tokens.push(directory.to_string());
+    }
+    tokens
+}
+
+fn reference_mentions(reference: &RawRef, tokens: &HashSet<&str>) -> bool {
+    let last = reference
+        .spec
+        .rsplit(['/', '.'])
+        .find(|segment| !segment.is_empty())
+        .unwrap_or("");
+    let file = reference.spec.rsplit('/').next().unwrap_or("");
+    tokens.contains(last)
+        || tokens.contains(file)
+        || reference
+            .names
+            .iter()
+            .any(|name| tokens.contains(name.as_str()))
+}
+
+/// Patch `map` (the map of one tree) into the map of a nearby tree, given the
+/// files that differ. Only the changed files are read and parsed.
+///
+/// The caller guarantees no `tsconfig*.json`, `package.json` or Python root
+/// marker changed ([`affects_resolution`]); `config_blobs` are those files'
+/// contents, in either tree. References of untouched files keep their targets
+/// (re-numbered when files were added or removed) except those that lost a
+/// target, and those that spell the name of an added file, which are resolved
+/// again. That is exact apart from one case: a reference that, before the
+/// change, resolved through a longer route to a file that an added file now
+/// shadows without sharing a name with the reference.
+pub fn overlay_import_map(
+    mut map: ImportMap,
+    changes: Vec<TreeChange>,
+    config_blobs: &HashMap<String, Vec<u8>>,
+    options: &BuildOptions,
+    reader: &mut dyn BlobReader,
+) -> Result<(ImportMap, OverlayStats), String> {
+    let mut stats = OverlayStats::default();
+    let mut upserts: BTreeMap<String, [u8; 20]> = BTreeMap::new();
+    let mut deletes: HashSet<String> = HashSet::new();
+    for change in changes {
+        match change {
+            TreeChange::Upsert { path, oid } => {
+                deletes.remove(&path);
+                upserts.insert(path, oid);
+            }
+            TreeChange::Delete { path } => {
+                upserts.remove(&path);
+                deletes.insert(path);
+            }
+        }
+    }
+    let dead: HashSet<u32> = deletes
+        .iter()
+        .filter_map(|path| map.file_index(path))
+        .map(|index| index as u32)
+        .collect();
+    let added: Vec<&String> = upserts
+        .keys()
+        .filter(|path| map.file_index(path).is_none())
+        .collect();
+    stats.added = added.len();
+    stats.deleted = dead.len();
+
+    // Files that lost a target: (file position, reference position).
+    let mut lost: HashSet<(usize, usize)> = HashSet::new();
+    if !dead.is_empty() || !added.is_empty() {
+        let old_len = map.files.len();
+        let mut keyed: Vec<(MapFile, Option<u32>)> = std::mem::take(&mut map.files)
+            .into_iter()
+            .enumerate()
+            .filter(|(position, _)| !dead.contains(&(*position as u32)))
+            .map(|(position, file)| (file, Some(position as u32)))
+            .collect();
+        for path in &added {
+            let lang = lang_of(path);
+            keyed.push((
+                MapFile {
+                    path: (*path).clone(),
+                    class: classify(path, lang),
+                    lang,
+                    oid: [0; 20],
+                    refs: Vec::new(),
+                },
+                None,
+            ));
+        }
+        keyed.sort_by(|a, b| a.0.path.cmp(&b.0.path));
+        let mut renumber = vec![u32::MAX; old_len];
+        for (position, (_, origin)) in keyed.iter().enumerate() {
+            if let Some(origin) = origin {
+                renumber[*origin as usize] = position as u32;
+            }
+        }
+        map.files = keyed.into_iter().map(|(file, _)| file).collect();
+        for (position, file) in map.files.iter_mut().enumerate() {
+            for (slot, reference) in file.refs.iter_mut().enumerate() {
+                let before = reference.targets.len();
+                reference.targets = reference
+                    .targets
+                    .iter()
+                    .filter_map(|target| {
+                        let renumbered = renumber[*target as usize];
+                        (renumbered != u32::MAX).then_some(renumbered)
+                    })
+                    .collect();
+                if reference.targets.len() != before {
+                    lost.insert((position, slot));
+                }
+            }
+        }
+    }
+
+    // Read and extract the changed files.
+    let mut touched: Vec<usize> = Vec::new();
+    let mut to_read: Vec<(usize, [u8; 20])> = Vec::new();
+    for (path, oid) in &upserts {
+        let Some(position) = map.file_index(path) else {
+            continue;
+        };
+        let lang = lang_of(path);
+        let file = &mut map.files[position];
+        file.lang = lang;
+        file.class = classify(path, lang);
+        file.refs = Vec::new();
+        file.oid = if lang == Lang::Unparsed {
+            [0; 20]
+        } else {
+            *oid
+        };
+        touched.push(position);
+        if lang != Lang::Unparsed {
+            to_read.push((position, *oid));
+        }
+    }
+    let pool = if to_read.len() > 4 {
+        Some(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(options.threads.max(1))
+                .stack_size(EXTRACT_STACK_BYTES)
+                .build()
+                .map_err(|error| format!("cannot build the extraction pool: {error}"))?,
+        )
+    } else {
+        None
+    };
+    for chunk in to_read.chunks(128) {
+        let oids: Vec<[u8; 20]> = chunk.iter().map(|(_, oid)| *oid).collect();
+        let started = Instant::now();
+        let blobs = reader.read_blobs(&oids)?;
+        stats.read += started.elapsed();
+        if blobs.len() != chunk.len() {
+            return Err("the blob reader returned the wrong number of blobs".into());
+        }
+        let started = Instant::now();
+        let work: Vec<(usize, &Vec<u8>)> = chunk
+            .iter()
+            .map(|(position, _)| *position)
+            .zip(blobs.iter())
+            .collect();
+        let extract = |(position, blob): &(usize, &Vec<u8>)| -> Vec<RawRef> {
+            if blob.len() as u64 > MAX_PARSE_BYTES {
+                return Vec::new();
+            }
+            let file = &map.files[*position];
+            extract_refs(&file.path, file.lang, blob)
+        };
+        let extracted: Vec<Vec<RawRef>> = match &pool {
+            Some(pool) => pool.install(|| work.par_iter().map(extract).collect()),
+            None => work.iter().map(extract).collect(),
+        };
+        stats.extract += started.elapsed();
+        for ((position, _), refs) in work.iter().zip(extracted) {
+            map.files[*position].refs = refs;
+            stats.files_reparsed += 1;
+        }
+    }
+
+    // Resolve what needs it.
+    let started = Instant::now();
+    let touched_set: HashSet<usize> = touched.iter().copied().collect();
+    let tokens_owned: Vec<String> = added.iter().flat_map(|path| added_tokens(path)).collect();
+    let tokens: HashSet<&str> = tokens_owned.iter().map(String::as_str).collect();
+    let mut pending: Vec<(usize, usize)> = Vec::new();
+    for (position, file) in map.files.iter().enumerate() {
+        if touched_set.contains(&position) {
+            pending.extend((0..file.refs.len()).map(|slot| (position, slot)));
+            continue;
+        }
+        for (slot, reference) in file.refs.iter().enumerate() {
+            if lost.contains(&(position, slot))
+                || (!tokens.is_empty() && reference_mentions(reference, &tokens))
+            {
+                pending.push((position, slot));
+            }
+        }
+    }
+    stats.refs_resolved = pending.len();
+    if !pending.is_empty() {
+        let index: HashMap<String, u32> = map
+            .files
+            .iter()
+            .enumerate()
+            .map(|(position, file)| (file.path.clone(), position as u32))
+            .collect();
+        let ts_directories: HashSet<String> = map
+            .files
+            .iter()
+            .filter(|file| matches!(file.lang, Lang::TypeScript | Lang::JavaScript))
+            .map(|file| dirname(&file.path).to_string())
+            .collect();
+        let resolver = Resolver::new(index, config_blobs, options, &ts_directories);
+        let resolved: Vec<Vec<u32>> = pending
+            .iter()
+            .map(|(position, slot)| {
+                let file = &map.files[*position];
+                resolver.resolve(&file.path, file.lang, &file.refs[*slot])
+            })
+            .collect();
+        for ((position, slot), targets) in pending.into_iter().zip(resolved) {
+            map.files[position].refs[slot].targets = targets;
+        }
+    }
+    stats.resolve = started.elapsed();
+    Ok((map, stats))
 }
 
 #[cfg(test)]
