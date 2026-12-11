@@ -11,7 +11,7 @@ struct Fixture {
 }
 
 fn git(root: &Path, args: &[&str]) -> String {
-    let output = std::process::Command::new("git")
+    let output = std::process::Command::new("/opt/homebrew/bin/git")
         .args(args)
         .current_dir(root)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -604,6 +604,66 @@ fn replay_against_a_repository() {
             coverage: Default::default(),
         };
         publish_generation(graph.path(), &meta, &map).unwrap();
+        // Optionally dump the base map's related answer for every changed path,
+        // with each file's fan-in, to analyse false positives offline.
+        if let Ok(path) = std::env::var("AETHYME_REPLAY_RELATED_DUMP") {
+            let mut fan_in = vec![(0_u32, 0_u32); map.files.len()];
+            for file in &map.files {
+                let mut seen = HashSet::new();
+                for reference in &file.refs {
+                    for target in &reference.targets {
+                        if seen.insert(*target) {
+                            let entry = &mut fan_in[*target as usize];
+                            if file.class == FileClass::Test {
+                                entry.1 += 1;
+                            } else {
+                                entry.0 += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            let query = map.query();
+            let names = std::process::Command::new("/opt/homebrew/bin/git")
+                .current_dir(&repo)
+                .args(["diff", "--name-only", base, head])
+                .output()
+                .unwrap();
+            let mut dump = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .unwrap();
+            for changed in String::from_utf8_lossy(&names.stdout).lines() {
+                let related = query.related(changed);
+                if !related.known {
+                    continue;
+                }
+                let fan = |path: &str| {
+                    map.file_index(path)
+                        .map(|index| fan_in[index])
+                        .unwrap_or_default()
+                };
+                let hits: Vec<_> = related
+                    .tests
+                    .iter()
+                    .map(|hit| {
+                        json!({
+                            "path": hit.path, "reason": hit.reason, "via": hit.via,
+                            "reached": hit.reached,
+                            "via_fan_in": hit.via.as_deref().map(fan),
+                        })
+                    })
+                    .collect();
+                writeln!(
+                    dump,
+                    "{}",
+                    json!({"id": id, "changed": changed, "fan_in": fan(changed),
+                           "importers": related.importers.len(), "tests": hits})
+                )
+                .unwrap();
+            }
+        }
         for run in 0..repeats {
             let started = Instant::now();
             let answer = try_for_push(
