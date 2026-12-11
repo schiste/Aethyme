@@ -427,6 +427,32 @@ map, not the symbol graph.
   HEAD build on `main_graph::load_main_graph`, `main_graph::label` and
   `import_map::build_import_map`, which takes the stored map as `previous`.
 
+### Push-time related block (`broker push`)
+
+`push_related::for_push` runs after the push and the review-on-push step, on
+its own thread, under a 250 ms deadline. It reads the main import map, re-reads
+at most 400 files that differ between the map's commit and the pushed HEAD
+(`build_import_map` with the stored map as `previous`), and prints at most 10
+lines plus a `related` field of at most 8 KB in `push --json`. A missing map,
+a timeout or any error omits both; the push never fails or waits on it.
+
+- **Spans** (`phase_timings_ms`, no arguments in names): `push_related` (wall,
+  including the wait), `push_related_resolve`, `push_related_load` (map read
+  and `rev-list --count`), `push_related_overlay_diff` (`diff-tree`),
+  `push_related_overlay_parse` (`ls-tree`, blob reads, extract, resolve),
+  `push_related_query`, `push_related_render`. The worker thread carries no
+  recorder, so it hands its step times back and the caller records them. The
+  push's own `phase_timings_ms` also gets `related` (the caller's wall time).
+- **Counters**: `push_related_unavailable`, `push_related_timeout`.
+- **Attachment** `push_related`: `status` (`complete`, `partial`,
+  `unavailable`), `reason`, `changed_files`, `overlay_files`, `tests`,
+  `commits_behind`, `elapsed_ms`. `partial` means the map was 400+ files behind
+  the HEAD or a tsconfig, package.json or Python root marker differs, so the
+  answer is main's.
+- **Replay.** The ignored test `replay_against_a_repository` rebuilds the map at
+  a given base and answers for a given head from Git objects only; it is how
+  latency and recall against CI were measured.
+
 ## Host storage ledger (`aethyme storage`)
 
 `aethyme storage status [--json]` (`aethyme.storage-status/v1`) and `storage

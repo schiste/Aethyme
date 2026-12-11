@@ -498,3 +498,172 @@ fn a_barrel_with_a_type_only_and_a_value_re_export_stays_transparent() {
     let found = importers(&map, "pkg/menu/Menu.tsx");
     assert!(found.contains(&"app/View.tsx".to_string()), "{found:?}");
 }
+
+fn oid_of(content: &str) -> [u8; 20] {
+    let mut oid = [0_u8; 20];
+    oid.copy_from_slice(&blake3::hash(content.as_bytes()).as_bytes()[..20]);
+    oid
+}
+
+/// Edges as `(path, spec, kind, target paths)`, so maps with different file
+/// numbering compare equal.
+fn edges(map: &ImportMap) -> Vec<(String, String, String, Vec<String>)> {
+    let mut found = Vec::new();
+    for file in &map.files {
+        for reference in &file.refs {
+            let mut targets: Vec<String> = reference
+                .targets
+                .iter()
+                .map(|target| map.files[*target as usize].path.clone())
+                .collect();
+            targets.sort();
+            found.push((
+                file.path.clone(),
+                reference.spec.clone(),
+                format!("{:?}", reference.kind),
+                targets,
+            ));
+        }
+    }
+    found.sort();
+    found
+}
+
+#[test]
+fn an_overlay_equals_a_full_build_of_the_later_tree() {
+    let before = [
+        ("src/a.ts", "export const a = 1;"),
+        (
+            "src/b.ts",
+            "import { a } from './a';\nimport { z } from './z';",
+        ),
+        ("src/c.ts", "import { q } from './dir';"),
+        ("src/dir/q.ts", "export const q = 1;"),
+        ("src/d.test.ts", "import { a } from './a';"),
+        ("py/m.py", "from pkg import helper\n"),
+        ("py/pkg/__init__.py", ""),
+        ("README.md", "see `src/a.ts`"),
+    ];
+    let after = [
+        // modified
+        ("src/a.ts", "export const a = 2;"),
+        // z is added: b's earlier unresolved import now resolves
+        (
+            "src/b.ts",
+            "import { a } from './a';\nimport { z } from './z';",
+        ),
+        ("src/z.ts", "export const z = 1;"),
+        // dir/index.ts is added and shadows nothing but is now importable
+        ("src/c.ts", "import { q } from './dir';"),
+        ("src/dir/q.ts", "export const q = 1;"),
+        ("src/dir/index.ts", "export * from './q';"),
+        // d.test.ts deleted; e.test.ts added
+        ("src/e.test.ts", "import { a } from './a';"),
+        ("py/m.py", "from pkg import helper\n"),
+        ("py/pkg/__init__.py", ""),
+        ("py/pkg/helper.py", "x = 1\n"),
+        ("README.md", "see `src/a.ts` and `src/z.ts`"),
+    ];
+    let previous = build(&before);
+    let expected = build(&after);
+
+    let mut blobs = HashMap::new();
+    for (_, content) in after {
+        blobs.insert(oid_of(content), content.as_bytes().to_vec());
+    }
+    let mut reader = Fixture { blobs, served: 0 };
+    let changes = vec![
+        TreeChange::Upsert {
+            path: "src/a.ts".into(),
+            oid: oid_of("export const a = 2;"),
+            size: 1,
+        },
+        TreeChange::Upsert {
+            path: "src/z.ts".into(),
+            oid: oid_of("export const z = 1;"),
+            size: 1,
+        },
+        TreeChange::Upsert {
+            path: "src/dir/index.ts".into(),
+            oid: oid_of("export * from './q';"),
+            size: 1,
+        },
+        TreeChange::Delete {
+            path: "src/d.test.ts".into(),
+        },
+        TreeChange::Upsert {
+            path: "src/e.test.ts".into(),
+            oid: oid_of("import { a } from './a';"),
+            size: 1,
+        },
+        TreeChange::Upsert {
+            path: "py/pkg/helper.py".into(),
+            oid: oid_of("x = 1\n"),
+            size: 1,
+        },
+        TreeChange::Upsert {
+            path: "README.md".into(),
+            oid: oid_of("see `src/a.ts` and `src/z.ts`"),
+            size: 1,
+        },
+    ];
+    let (patched, stats) = overlay_import_map(
+        previous,
+        changes,
+        &HashMap::new(),
+        &BuildOptions::default(),
+        &mut reader,
+    )
+    .unwrap();
+    assert_eq!(stats.files_reparsed, 6, "{stats:?}");
+    assert_eq!(stats.added, 4);
+    assert_eq!(stats.deleted, 1);
+    assert_eq!(
+        patched.files.iter().map(|f| &f.path).collect::<Vec<_>>(),
+        expected.files.iter().map(|f| &f.path).collect::<Vec<_>>()
+    );
+    assert_eq!(edges(&patched), edges(&expected));
+    assert_eq!(
+        tests_of(&patched, "src/a.ts"),
+        tests_of(&expected, "src/a.ts")
+    );
+}
+
+#[test]
+fn an_overlay_extracts_on_the_large_stack_and_skips_oversized_blobs() {
+    // A single changed file used to be parsed on the calling thread. Run the
+    // overlay on a thread with a small stack and feed it deep nesting.
+    let deep = format!("{}1{}", "(".repeat(50_000), ")".repeat(50_000));
+    let mut blobs = HashMap::new();
+    blobs.insert(oid_of(&deep), deep.as_bytes().to_vec());
+    let handle = std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let mut reader = Fixture { blobs, served: 0 };
+            let previous = build(&[("src/a.ts", "export const a = 1;")]);
+            let changes = vec![
+                TreeChange::Upsert {
+                    path: "src/a.ts".into(),
+                    oid: oid_of(&deep),
+                    size: deep.len() as u64,
+                },
+                TreeChange::Upsert {
+                    path: "src/big.ts".into(),
+                    oid: [9; 20],
+                    size: MAX_PARSE_BYTES + 1,
+                },
+            ];
+            let result = overlay_import_map(
+                previous,
+                changes,
+                &HashMap::new(),
+                &BuildOptions::default(),
+                &mut reader,
+            );
+            (result.is_ok(), reader.served)
+        })
+        .unwrap();
+    let (ok, served) = handle.join().expect("no stack overflow");
+    assert!(ok);
+    assert_eq!(served, 1, "the oversized blob is never requested");
+}

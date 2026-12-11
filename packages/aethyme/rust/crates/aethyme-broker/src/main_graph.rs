@@ -183,7 +183,7 @@ fn backoff_or(locator: &Locator, now_ms: i64, otherwise: Decision) -> Decision {
     }
 }
 
-fn git_in(root: &Path) -> Command {
+pub(crate) fn git_in(root: &Path) -> Command {
     let mut command = crate::git::git_command();
     command.current_dir(root).env("GIT_OPTIONAL_LOCKS", "0");
     command
@@ -228,14 +228,14 @@ fn parse_oid(text: &str) -> Option<[u8; 20]> {
 }
 
 /// One long-lived `git cat-file --batch`.
-struct CatFile {
+pub(crate) struct CatFile {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
 }
 
 impl CatFile {
-    fn spawn(root: &Path) -> Result<Self, String> {
+    pub(crate) fn spawn(root: &Path) -> Result<Self, String> {
         let mut child = git_in(root)
             .args(["cat-file", "--batch"])
             .stdin(Stdio::piped())
@@ -324,7 +324,7 @@ impl BlobReader for CatFile {
 }
 
 /// `git ls-tree -r -z -l --full-tree <commit>`: every tracked blob.
-fn snapshot(root: &Path, commit: &str) -> Result<Vec<TreeEntry>, String> {
+pub(crate) fn snapshot(root: &Path, commit: &str) -> Result<Vec<TreeEntry>, String> {
     let output = git_in(root)
         .args(["ls-tree", "-r", "-z", "-l", "--full-tree", commit])
         .stderr(Stdio::piped())
