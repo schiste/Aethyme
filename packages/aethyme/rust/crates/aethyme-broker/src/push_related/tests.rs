@@ -10,8 +10,27 @@ struct Fixture {
     graph: tempfile::TempDir,
 }
 
+/// The first real `git` executable on PATH. A hard-coded Homebrew path only
+/// exists on macOS, and the CI shards run on Linux; a shell-script shim (the
+/// local `cto_bin` git wrapper rewrites `git diff`) is skipped by refusing
+/// anything that starts with `#!`, as `tests/post_merge_cleanup_cli.rs` does.
+fn real_git() -> std::path::PathBuf {
+    use std::io::Read;
+
+    std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))
+        .map(|dir| dir.join("git"))
+        .find(|candidate| {
+            let Ok(mut file) = std::fs::File::open(candidate) else {
+                return false;
+            };
+            let mut magic = [0u8; 2];
+            file.read_exact(&mut magic).is_ok() && &magic != b"#!"
+        })
+        .expect("a real git executable on PATH")
+}
+
 fn git(root: &Path, args: &[&str]) -> String {
-    let output = std::process::Command::new("/opt/homebrew/bin/git")
+    let output = std::process::Command::new(real_git())
         .args(args)
         .current_dir(root)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -648,7 +667,7 @@ fn replay_against_a_repository() {
                 }
             }
             let query = map.query();
-            let names = std::process::Command::new("/opt/homebrew/bin/git")
+            let names = std::process::Command::new(real_git())
                 .current_dir(&repo)
                 .args(["diff", "--name-only", base, head])
                 .output()
