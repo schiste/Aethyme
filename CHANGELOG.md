@@ -4,6 +4,24 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.241] - 2026-12-11
+
+`broker push` now shows the tests, docs and importers related to what you changed, read from the main import map and corrected for the pushed commit; the map follows data files and marks config files that affect a whole directory; and two release and test reliability fixes.
+
+### Added
+
+- **Related tests, docs and importers at `broker push`** (#2268). After the push, a block of at most 10 lines (and a `related` JSON field of at most 8 KB) lists, per changed file, the tests, importers and docs that reach it, and warns when a deleted file is still imported. It reads the main import map and corrects it for the pushed HEAD by re-reading up to 400 changed files (`overlay_import_map`), checking blob sizes before reading. It runs on its own thread under a 250 ms deadline; a missing map, a timeout or any error leaves the block out and never fails or slows the push. Labelled with the map's commit and how far behind main it is. Paths are escaped for control and bidirectional characters. Measured over 20 Mockup PRs: p50 146 ms, p95 281 ms. Spans and the `push_related` attachment are in `cross-process-consumers.md`.
+- **Data-file edges and config scope in the import map** (#2272). A TS/JS or Python string literal that resolves to a tracked data file becomes an edge (`DataRef`; map schema 2, older maps are rebuilt, never misread). Changes to `package.json`, lockfiles, tsconfig, Vite/Vitest/Jest/Babel/webpack/Playwright config, `pyproject.toml`, `pytest.ini`, `setup.cfg`, `tox.ini` or `conftest.py` return a `scope_wide` marker with the governed scope and test count instead of a list. Every related hit carries `reached` (`import`, `data`, `data_2hop`); lists are ranked by tier, then import distance, capped at 1,000 with totals. A deleted data file still read by code warns "still read by" (`still_read_by`). On the 20-PR replay, Vitest recall rose from 0.23 to 0.46; import-reached tests stay at 0.94 precision and rank first, and precision of the ten shown at push rose from 0.65 to 0.69.
+
+### Fixed
+
+- **Front-door tests stop the servers they start** (#2271). `front-door start` runs `serve` in its own session, so a test that timed out before the state file existed, or was killed, left the server running for hours. Tests now reap the exact server they started (by state-file pid, or by their own random port and binary path), a watchdog stops it if the test process dies, and a panicking test leaves nothing behind.
+
+### Build and release
+
+- **The draft-release step retries transient GitHub API failures** (#2270). Lookups, PATCH and DELETE retry up to 4 times with backoff on an empty body, a 5xx, a 429 or a dropped connection; the draft-creating POST re-checks by tag before retrying, so a retry never creates a second draft; a refused POST (401, 403, 422) fails at once. 0.8.240's macOS publish failed once on an empty API response.
+- **The pre-tag suite starts when the batch merges.** The full suite is dispatched on main right after a batch merges, so the release script reuses that run instead of starting one on the release branch (0.8.240 waited about 10 minutes for it).
+
 ## [0.8.240] - 2026-12-10
 
 A main-only import map that answers "what tests, docs and importers touch this file" in milliseconds, honest guidance for `explore` (now a ranked text search that no longer reads the symbol graph), an MCP hub that tolerates noisy servers, and a release suite job that survives an unreadable dispatched run.
