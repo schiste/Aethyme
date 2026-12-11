@@ -522,6 +522,30 @@ fn a_blob_over_the_parse_limit_is_listed_but_never_read() {
 }
 
 #[test]
+fn the_union_interleaves_changed_files_by_how_near_each_test_is_to_its_file() {
+    let fixture = Fixture::new();
+    for name in ["a", "c"] {
+        fixture.write(&format!("src/{name}.ts"), "export const x = 1;\n");
+    }
+    // `a` has two tests, `c` one. By path the union would be m1, m2, n1.
+    for (test, source) in [("m1", "a"), ("m2", "a"), ("n1", "c")] {
+        fixture.write(
+            &format!("src/{test}.test.ts"),
+            &format!("import {{ x }} from './{source}';\n"),
+        );
+    }
+    fixture.publish_main("main");
+    fixture.write("src/a.ts", "export const x = 2;\n");
+    fixture.write("src/c.ts", "export const x = 2;\n");
+    let head = fixture.commit("change both");
+    let block = fixture.block(&head).expect("a block");
+    assert_eq!(
+        block.tests,
+        ["src/m1.test.ts", "src/n1.test.ts", "src/m2.test.ts"]
+    );
+}
+
+#[test]
 fn a_head_equal_to_the_map_needs_no_overlay() {
     let fixture = base_repo();
     let head = git(&fixture.root(), &["rev-parse", "HEAD"]);

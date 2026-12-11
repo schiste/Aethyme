@@ -661,7 +661,8 @@ fn query(
 
     let mut results = Vec::new();
     let mut unsupported = Vec::new();
-    let mut tests_union: BTreeMap<String, u8> = BTreeMap::new();
+    // Best (tier rank, place within that tier of the file's own list) per test.
+    let mut tests_union: BTreeMap<String, (u8, usize)> = BTreeMap::new();
     let mut scope_wide: Vec<ScopeWide> = Vec::new();
     let examined_all = changed.len() <= MAX_EXAMINED;
     for (path, change) in changed.iter().take(MAX_EXAMINED) {
@@ -737,9 +738,15 @@ fn query(
                 }
             }
         }
+        // Each file's list is already nearest first, so a test's place in its
+        // tier says how strongly that file points at it. Ordering the union by
+        // place interleaves the files instead of listing them by path.
+        let mut placed: HashMap<u8, usize> = HashMap::new();
         for (test, rank) in result.tests.iter().zip(&result.test_ranks) {
-            let best = tests_union.entry(test.clone()).or_insert(*rank);
-            *best = (*best).min(*rank);
+            let place = placed.entry(*rank).or_insert(0);
+            let best = tests_union.entry(test.clone()).or_insert((*rank, *place));
+            *best = (*best).min((*rank, *place));
+            *place += 1;
         }
         if result.has_content() {
             results.push(result);
@@ -748,12 +755,12 @@ fn query(
     results.sort_by(|a, b| b.weight().cmp(&a.weight()).then(a.path.cmp(&b.path)));
     let tests_union_total = tests_union.len();
     let mut tests_union_tiers = [0_usize; 3];
-    for rank in tests_union.values() {
+    for (rank, _) in tests_union.values() {
         tests_union_tiers[usize::from(*rank / 8).min(2)] += 1;
     }
-    let mut ranked: Vec<(u8, String)> = tests_union
+    let mut ranked: Vec<(u8, usize, String)> = tests_union
         .into_iter()
-        .map(|(path, rank)| (rank, path))
+        .map(|(path, (rank, place))| (rank, place, path))
         .collect();
     ranked.sort();
     ranked.truncate(MAX_RELATED_PER_LIST);
@@ -761,8 +768,11 @@ fn query(
         results,
         unsupported,
         examined_all,
-        tests_union_reached: ranked.iter().map(|(rank, _)| tier_name(*rank)).collect(),
-        tests_union: ranked.into_iter().map(|(_, path)| path).collect(),
+        tests_union_reached: ranked
+            .iter()
+            .map(|(rank, _, _)| tier_name(*rank))
+            .collect(),
+        tests_union: ranked.into_iter().map(|(_, _, path)| path).collect(),
         tests_union_tiers,
         tests_union_total,
         scope_wide,

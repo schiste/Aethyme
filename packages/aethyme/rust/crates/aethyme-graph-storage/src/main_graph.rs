@@ -371,12 +371,17 @@ pub struct ImportQuery<'a> {
     map: &'a ImportMap,
     /// For each file, the files that reference it and how.
     inbound: Vec<Vec<(u32, EdgeKind)>>,
+    /// For each file, how many distinct data files it names in string
+    /// literals: how wide a reader it is.
+    data_reads: Vec<u32>,
 }
 
 impl<'a> ImportQuery<'a> {
     fn new(map: &'a ImportMap) -> Self {
         let mut inbound: Vec<Vec<(u32, EdgeKind)>> = vec![Vec::new(); map.files.len()];
+        let mut data_reads = vec![0_u32; map.files.len()];
         for (source, file) in map.files.iter().enumerate() {
+            let mut data_targets: HashSet<u32> = HashSet::new();
             for reference in &file.refs {
                 for target in &reference.targets {
                     let list = &mut inbound[*target as usize];
@@ -384,15 +389,23 @@ impl<'a> ImportQuery<'a> {
                     if !list.contains(&entry) {
                         list.push(entry);
                     }
+                    if reference.kind == EdgeKind::DataRef {
+                        data_targets.insert(*target);
+                    }
                 }
             }
+            data_reads[source] = data_targets.len() as u32;
         }
         // A file that reads a data file and also imports the code is listed
         // by its import edge: data edges come last.
         for list in &mut inbound {
             list.sort_by_key(|(_, kind)| *kind == EdgeKind::DataRef);
         }
-        Self { map, inbound }
+        Self {
+            map,
+            inbound,
+            data_reads,
+        }
     }
 
     pub fn map(&self) -> &ImportMap {
@@ -558,24 +571,44 @@ impl<'a> ImportQuery<'a> {
                     .count(),
             )
         };
-        let order = |a: &RelatedHit, b: &RelatedHit| {
+        // Two hops through a reader that names many data files say less than
+        // through one that names a few: the wide reader is a registry, and
+        // most of what imports it does not exercise this file.
+        let breadth = |reason: &str, via: Option<u32>| -> u32 {
+            match (reason, via) {
+                ("two_hop", Some(reader)) => (1 + self.data_reads[reader as usize]).ilog2(),
+                _ => 0,
+            }
+        };
+        let order = |a: &(RelatedHit, u32), b: &(RelatedHit, u32)| {
             (
-                reached_rank(&a.reached),
-                rank(&a.reason),
-                proximity(&a.path),
-                &a.path,
+                reached_rank(&a.0.reached),
+                rank(&a.0.reason),
+                a.1,
+                proximity(&a.0.path),
+                &a.0.path,
             )
                 .cmp(&(
-                    reached_rank(&b.reached),
-                    rank(&b.reason),
-                    proximity(&b.path),
-                    &b.path,
+                    reached_rank(&b.0.reached),
+                    rank(&b.0.reason),
+                    b.1,
+                    proximity(&b.0.path),
+                    &b.0.path,
                 ))
         };
-        let mut importers: Vec<RelatedHit> = code.into_iter().map(hit).collect();
-        importers.sort_by(order);
-        let mut tests: Vec<RelatedHit> = test_hits.into_iter().map(hit).collect();
-        tests.sort_by(order);
+        let sorted = |hits: Vec<(u32, &'static str, Option<u32>)>| -> Vec<RelatedHit> {
+            let mut keyed: Vec<(RelatedHit, u32)> = hits
+                .into_iter()
+                .map(|candidate| {
+                    let width = breadth(candidate.1, candidate.2);
+                    (hit(candidate), width)
+                })
+                .collect();
+            keyed.sort_by(order);
+            keyed.into_iter().map(|(hit, _)| hit).collect()
+        };
+        let mut importers: Vec<RelatedHit> = sorted(code);
+        let mut tests: Vec<RelatedHit> = sorted(test_hits);
         docs.sort_by(|a, b| a.path.cmp(&b.path));
         let (importers_total, tests_total, docs_total) = (importers.len(), tests.len(), docs.len());
         importers.truncate(MAX_RELATED_PER_LIST);
@@ -1502,6 +1535,47 @@ mod tests {
         assert!(manifest.tests.is_empty(), "{:?}", manifest.tests);
         assert!(manifest.importers.is_empty(), "{:?}", manifest.importers);
         assert!(manifest.scope_wide.is_some());
+    }
+
+    #[test]
+    fn a_wide_reader_ranks_its_two_hop_tests_after_a_narrow_one() {
+        let file = |path: &str, class, refs| MapFile {
+            path: path.to_string(),
+            class,
+            lang: Lang::TypeScript,
+            oid: [0; 20],
+            refs,
+        };
+        let edge = |kind, target: u32| RawRef {
+            kind,
+            spec: "x".into(),
+            names: Vec::new(),
+            targets: vec![target],
+        };
+        // Sorted by path: 0 a.json .. 3 d.json, 4 narrow.ts (reads a.json),
+        // 5 wide.test.ts (imports wide.ts), 6 wide.ts (reads all four), 7
+        // zz.test.ts (imports narrow.ts). By path alone wide.test.ts is first.
+        let map = ImportMap {
+            schema: MAIN_GRAPH_SCHEMA_VERSION,
+            config_fingerprint: String::new(),
+            files: vec![
+                file("a.json", FileClass::Config, vec![]),
+                file("b.json", FileClass::Config, vec![]),
+                file("c.json", FileClass::Config, vec![]),
+                file("d.json", FileClass::Config, vec![]),
+                file("narrow.ts", FileClass::Source, vec![edge(EdgeKind::DataRef, 0)]),
+                file("wide.test.ts", FileClass::Test, vec![edge(EdgeKind::Import, 6)]),
+                file(
+                    "wide.ts",
+                    FileClass::Source,
+                    (0..4).map(|target| edge(EdgeKind::DataRef, target)).collect(),
+                ),
+                file("zz.test.ts", FileClass::Test, vec![edge(EdgeKind::Import, 4)]),
+            ],
+        };
+        let related = map.query().related("a.json");
+        let tests: Vec<&str> = related.tests.iter().map(|hit| hit.path.as_str()).collect();
+        assert_eq!(tests, ["zz.test.ts", "wide.test.ts"]);
     }
 
     #[test]
