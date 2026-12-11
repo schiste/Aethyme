@@ -1515,26 +1515,39 @@ fn the_token_is_never_sent_to_an_unverified_listener_and_start_fails_closed() {
     assert!(seen.is_empty() || !String::from_utf8_lossy(&seen).contains("Authorization"));
 }
 
+/// A child process killed and reaped when the guard drops, so a failed
+/// assertion cannot leave it running.
+struct ReapOnDrop(std::process::Child);
+
+impl Drop for ReapOnDrop {
+    fn drop(&mut self) {
+        drop(self.0.kill());
+        drop(self.0.wait());
+    }
+}
+
 #[test]
 fn stop_signals_only_a_verified_front_door_never_a_pid_from_elsewhere() {
     // A bystander process the state file (wrongly) names.
-    let mut bystander = std::process::Command::new("/bin/sleep")
-        .arg("60")
-        .spawn()
-        .unwrap();
+    let mut bystander = ReapOnDrop(
+        std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .spawn()
+            .unwrap(),
+    );
     let (port, _received, done, thread) = rogue_listener();
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("front-door.json");
     std::fs::write(
         &path,
-        format!(r#"{{"pid": {}, "port": {port}}}"#, bystander.id()),
+        format!(r#"{{"pid": {}, "port": {port}}}"#, bystander.0.id()),
     )
     .unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     let code = run_stop(directory.path(), Some(port), true);
     assert_eq!(code, crate::exit_status::REFUSED);
     assert!(
-        bystander.try_wait().unwrap().is_none(),
+        bystander.0.try_wait().unwrap().is_none(),
         "the bystander was not signalled"
     );
     // A loose state file is refused outright, even naming a real front door.
@@ -1543,7 +1556,7 @@ fn stop_signals_only_a_verified_front_door_never_a_pid_from_elsewhere() {
         run_stop(directory.path(), Some(port), true),
         crate::exit_status::REFUSED
     );
-    assert!(bystander.try_wait().unwrap().is_none());
+    assert!(bystander.0.try_wait().unwrap().is_none());
     // pid 1 and out-of-range pids are never accepted.
     for pid in ["1", "0", "4294967296"] {
         std::fs::write(&path, format!(r#"{{"pid": {pid}, "port": {port}}}"#)).unwrap();
@@ -1555,8 +1568,25 @@ fn stop_signals_only_a_verified_front_door_never_a_pid_from_elsewhere() {
     }
     done.store(true, Ordering::Release);
     thread.join().unwrap();
-    bystander.kill().unwrap();
-    bystander.wait().unwrap();
+}
+
+#[test]
+fn a_reaped_child_is_gone_even_when_the_test_panics() {
+    let id = std::cell::Cell::new(0);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let child = ReapOnDrop(
+            std::process::Command::new("/bin/sleep")
+                .arg("60")
+                .spawn()
+                .unwrap(),
+        );
+        id.set(child.0.id());
+        panic!("a failed assertion after the spawn");
+    }));
+    assert!(outcome.is_err());
+    let pid = libc::pid_t::try_from(id.get()).unwrap();
+    // SAFETY: signal 0 only checks that the pid exists; a reaped child has none.
+    assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "pid {pid} still exists");
 }
 
 /// A server that breaks two protocol rules: it prints a warning on stdout
