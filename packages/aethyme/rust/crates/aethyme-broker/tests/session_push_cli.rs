@@ -1699,6 +1699,24 @@ fn boundary_error_mode_refuses_a_crossing_and_pushes_nothing() {
         assert!(message.contains(needle), "{needle}: {message}");
     }
     assert_eq!(fixture.remote_branch(&branch), None, "{message}");
+    // The CI check reaches the same verdict on the same change.
+    let verdict = fixture.run(&[
+        "advanced",
+        "review",
+        "boundary-check",
+        "--base",
+        "origin/main",
+        "--head",
+        &branch,
+        "--json",
+    ]);
+    assert!(
+        !verdict.status.success(),
+        "push refused but the check passed"
+    );
+    let stdout = String::from_utf8_lossy(&verdict.stdout);
+    assert!(stdout.contains("\"refused\": true"), "{stdout}");
+    assert!(stdout.contains("backend/a.rs"), "{stdout}");
     // The refusal path may read the pull request's labels; it never writes.
     let gh = fixture.gh_log();
     assert!(!gh.contains("create") && !gh.contains("edit"), "{gh}");

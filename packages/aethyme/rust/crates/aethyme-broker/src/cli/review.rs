@@ -755,6 +755,48 @@ fn rule_comments_from_view(
     ))
 }
 
+/// The first `[review.projection] reserved` label the pull request carries.
+///
+/// Only the human skip-review set counts: the boundary exemption labels are
+/// protected from removal but must not silence rule comments.
+fn carried_reserved_label(
+    projection: &crate::PrProjectionPolicy,
+    current_labels: &[String],
+) -> Option<String> {
+    projection
+        .reserved
+        .iter()
+        .map(|suffix| format!("{}{suffix}", projection.label_prefix))
+        .find(|label| current_labels.contains(label))
+}
+
+#[cfg(test)]
+mod boundary_label_tests {
+    use super::*;
+
+    #[test]
+    fn an_exempt_label_does_not_suppress_rule_comments_but_skip_review_does() {
+        let boundaries: toml::Value = toml::from_str(
+            "groups = { a = [\"a/**\"] }\nexempt_labels = [\"aethyme/boundary-exempt\"]",
+        )
+        .unwrap();
+        let boundaries = crate::BoundaryPolicy::from_value(&boundaries).unwrap();
+        let mut projection = crate::PrProjectionPolicy::default();
+        projection.reserved.insert("skip-review".to_string());
+        projection.reserve_boundary_exemptions(Some(&boundaries));
+        let labels = vec!["aethyme/boundary-exempt".to_string()];
+        assert_eq!(carried_reserved_label(&projection, &labels), None);
+        let labels = vec![
+            "aethyme/boundary-exempt".to_string(),
+            "aethyme/skip-review".to_string(),
+        ];
+        assert_eq!(
+            carried_reserved_label(&projection, &labels).as_deref(),
+            Some("aethyme/skip-review")
+        );
+    }
+}
+
 /// What a pull request's rule comments should become (#596).
 ///
 /// Suppressed for a fork's pull request unless the trigger includes forks,
@@ -770,11 +812,7 @@ fn plan_rule_comments_for(
     context: &crate::RuleCommentContext,
 ) -> crate::RuleCommentPlan {
     let wants = crate::rule_comment_wants(trigger, facts, context);
-    let reserved = projection
-        .reserved
-        .iter()
-        .map(|suffix| format!("{}{suffix}", projection.label_prefix))
-        .find(|label| pr_facts.current_labels.contains(label));
+    let reserved = carried_reserved_label(projection, &pr_facts.current_labels);
     let suppressed = if !fork_known {
         Some("whether the pull request comes from a fork could not be read".to_string())
     } else if facts.from_fork && !trigger.include_forks {

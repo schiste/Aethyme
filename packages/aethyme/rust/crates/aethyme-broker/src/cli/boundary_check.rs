@@ -37,20 +37,46 @@ pub(super) fn run_review_boundary_check(parsed: Parsed) -> Result<(), UsageError
     )?
     .trim()
     .to_string();
+    // The base must resolve to a commit before anything is read from it: an
+    // unresolvable ref is an error, never "no policy".
+    let base_commit = git_output(
+        &root,
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{base}^{{commit}}"),
+        ],
+    )?
+    .trim()
+    .to_string();
     let policy_label = if parsed.worktree_policy {
-        ".aethyme/config.toml (working tree)".to_string()
+        ".aethyme/config (working tree)".to_string()
     } else {
-        format!("{base}:.aethyme/config.toml")
+        format!("{base_commit}:.aethyme/config")
     };
-    let policy_text = if parsed.worktree_policy {
-        std::fs::read_to_string(root.join(".aethyme/config.toml")).ok()
+    // Same loaders as the push path: any accepted config format, ambiguity and
+    // read failures are errors, and only a proven-absent file is the default.
+    let policy = if parsed.worktree_policy {
+        crate::ChangeClassificationPolicy::load(&root).map_err(to_usage)?
     } else {
-        git_output(&root, &["show", &format!("{base}:.aethyme/config.toml")]).ok()
-    };
-    let policy = match &policy_text {
-        Some(text) => crate::ChangeClassificationPolicy::from_toml_str(text, &policy_label)
-            .map_err(to_usage)?,
-        None => crate::ChangeClassificationPolicy::default(),
+        let repo = crate::GitRepo::discover(&root)
+            .map_err(|error| UsageError::Message(format!("cannot open the repository: {error}")))?;
+        let text = repo
+            .config_at_resolved_commit_checked(&base_commit, "config")
+            .map_err(|error| {
+                UsageError::Message(format!("cannot read the policy at {base_commit}: {error}"))
+            })?;
+        match text {
+            None => crate::ChangeClassificationPolicy::default(),
+            Some(text) => {
+                let toml = text.toml_text().map_err(|error| {
+                    UsageError::Message(format!("invalid policy at {base_commit}: {error}"))
+                })?;
+                crate::ChangeClassificationPolicy::from_toml_str(&toml, &policy_label)
+                    .map_err(to_usage)?
+            }
+        }
     };
     let mut labels = parsed.labels.clone();
     if let (Some(pr), Some(repository)) = (parsed.pr_number, parsed.repository.as_deref()) {
@@ -63,10 +89,11 @@ pub(super) fn run_review_boundary_check(parsed: Parsed) -> Result<(), UsageError
             })?,
         );
     }
-    let finding = crate::session_push::measure_boundary(&root, &base, &head, &policy, &labels)
-        .map_err(|error| {
-            UsageError::Message(format!("cannot measure [review.boundaries]: {error}"))
-        })?;
+    let finding =
+        crate::session_push::measure_boundary(&root, &base_commit, &head, &policy, &labels)
+            .map_err(|error| {
+                UsageError::Message(format!("cannot measure [review.boundaries]: {error}"))
+            })?;
     let refused = finding
         .as_ref()
         .is_some_and(|finding| finding.refuses_in_error_mode());

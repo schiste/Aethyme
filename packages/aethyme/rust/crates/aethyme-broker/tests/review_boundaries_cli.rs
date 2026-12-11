@@ -325,3 +325,66 @@ fn check_requires_a_base() {
     );
     assert!(!output.status.success());
 }
+
+#[test]
+fn check_errors_on_an_unresolvable_base_instead_of_passing() {
+    let root = repository(BOUNDARIES, &["backend/a.rs", "frontend/b.ts"], "feat: both");
+    let output = run(
+        root.path(),
+        &[
+            "advanced",
+            "review",
+            "boundary-check",
+            "--base",
+            "no-such-ref",
+            "--json",
+        ],
+    );
+    assert!(!output.status.success(), "must not pass on a bad base");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stdout.contains("\"refused\": false"),
+        "a bad base reported a verdict: {stdout}"
+    );
+    assert!(
+        !(stderr.is_empty() && stdout.is_empty()),
+        "no error was reported"
+    );
+}
+
+#[test]
+fn check_reads_a_yaml_policy_like_the_push_path_and_refuses_ambiguity() {
+    // The loader accepts `.aethyme/config.yaml`; a TOML-only reader would see
+    // no policy and pass.
+    let root = repository("", &["backend/a.rs", "frontend/b.ts"], "feat: both");
+    let path = root.path();
+    git(path, &["checkout", "-q", "main"]);
+    std::fs::remove_file(path.join(".aethyme/config.toml")).unwrap();
+    std::fs::write(
+        path.join(".aethyme/config.yaml"),
+        "review:\n  boundaries:\n    level: error\n    groups:\n      backend: [\"backend/**\"]\n      frontend: [\"frontend/**\"]\n",
+    )
+    .unwrap();
+    git(path, &["add", "-A"]);
+    git(path, &["commit", "-qm", "yaml policy"]);
+    git(path, &["checkout", "-q", "-b", "change2"]);
+    for file in ["backend/a.rs", "frontend/b.ts"] {
+        std::fs::create_dir_all(path.join(file).parent().unwrap()).unwrap();
+        std::fs::write(path.join(file), "y\n").unwrap();
+    }
+    git(path, &["add", "-A"]);
+    git(path, &["commit", "-qm", "feat: both"]);
+    let refused = check(path, &[]);
+    assert!(!refused.status.success(), "yaml policy was ignored");
+
+    // Two formats committed together is an error, never a silent default.
+    git(path, &["checkout", "-q", "main"]);
+    std::fs::write(path.join(".aethyme/config.toml"), "schema = 1\n").unwrap();
+    git(path, &["add", "-A"]);
+    git(path, &["commit", "-qm", "twin"]);
+    git(path, &["checkout", "-q", "change2"]);
+    git(path, &["rebase", "-q", "main"]);
+    let ambiguous = check(path, &[]);
+    assert!(!ambiguous.status.success(), "ambiguous config passed");
+}
