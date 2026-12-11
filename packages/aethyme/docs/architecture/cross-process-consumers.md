@@ -441,7 +441,9 @@ a timeout or any error omits both; the push never fails or waits on it.
   including the wait), `push_related_resolve`, `push_related_load` (map read
   and `rev-list --count`), `push_related_overlay_diff` (`diff-tree`),
   `push_related_overlay_parse` (`ls-tree`, blob reads, extract, resolve),
-  `push_related_query`, `push_related_render`. The worker thread carries no
+  `push_related_query` (the importer walk to tests, which follows imports up to 16 hops
+  and 50,000 files per changed file, so it is the span to read when a push is slow),
+  `push_related_render`. The worker thread carries no
   recorder, so it hands its step times back and the caller records them. The
   push's own `phase_timings_ms` also gets `related` (the caller's wall time).
 - **Counters**: `push_related_unavailable`, `push_related_timeout`.

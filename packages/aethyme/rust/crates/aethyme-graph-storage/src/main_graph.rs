@@ -254,7 +254,8 @@ pub fn reason_rank(reason: &str) -> u8 {
         "mock" => 2,
         "sibling" => 3,
         "barrel" => 4,
-        _ => 5,
+        "two_hop" => 5,
+        _ => 6,
     }
 }
 
@@ -336,7 +337,7 @@ pub fn scope_wide_kind(path: &str) -> Option<(&'static str, &'static str)> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelatedHit {
     pub path: String,
-    /// Why it is listed: `direct`, `barrel`, `sibling`, `two_hop`, `mock`,
+    /// Why it is listed: `direct`, `barrel`, `sibling`, `two_hop`, `transitive`, `mock`,
     /// `doc_link`.
     pub reason: String,
     /// For a barrel-transparent hit, the barrel it came through.
@@ -365,6 +366,13 @@ pub fn reached_rank(reached: &str) -> u8 {
 
 /// Maximum barrel chain followed when looking through re-exports.
 const BARREL_DEPTH: usize = 8;
+
+/// Most import hops followed from a direct importer to a test.
+const MAX_TRANSITIVE_HOPS: usize = 16;
+
+/// Most files one query walks while looking for tests, so a hub file stays
+/// inside the push deadline.
+const MAX_TRANSITIVE_VISITS: usize = 50_000;
 
 /// The reverse index of a map. Cheap to build (one pass over the edges).
 pub struct ImportQuery<'a> {
@@ -496,27 +504,55 @@ impl<'a> ImportQuery<'a> {
             .collect();
         let mut direct_code: Vec<u32> = code.iter().map(|(index, _, _)| *index).collect();
         direct_code.sort_by_key(|index| data_importers.contains(index));
+        // One walk over every importer, nearest first. A test that imports a
+        // reached file is `two_hop` when that file is a direct importer (or
+        // re-exports one) and `transitive` beyond, the way a test runner's own
+        // "related" selection follows imports to any depth.
+        // Python stays at two hops: its importers beyond that are mostly
+        // package hubs and `__init__` re-exports, which pytest's own impact
+        // selection does not follow either (measured on replayed pull
+        // requests: depth 3+ added tests with no CI selection).
+        let max_hops = if language == Lang::Python {
+            0
+        } else {
+            MAX_TRANSITIVE_HOPS
+        };
+        let mut walked: HashSet<u32> = HashSet::new();
+        let mut visits = 0usize;
         for importer in direct_code {
-            let mut inner: Vec<u32> = vec![importer];
-            let mut inner_seen: HashSet<u32> = HashSet::new();
-            inner_seen.insert(importer);
-            let mut depth = 0;
-            while let Some(current) = inner.pop() {
+            if !walked.insert(importer) {
+                continue;
+            }
+            let mut inner: Vec<(u32, usize, usize)> = vec![(importer, 0, 0)];
+            let mut cursor = 0;
+            while cursor < inner.len() {
+                let (current, hops, barrels) = inner[cursor];
+                cursor += 1;
+                visits += 1;
+                if visits > MAX_TRANSITIVE_VISITS {
+                    break;
+                }
                 for (source, kind) in &self.inbound[current as usize] {
-                    if self.class(*source) == FileClass::Test
-                        && *kind != EdgeKind::DocLink
-                        && seen.insert(*source)
-                    {
-                        test_hits.push((*source, "two_hop", Some(importer)));
-                    } else if *kind == EdgeKind::Reexport
-                        && self.class(*source) != FileClass::Test
-                        && inner_seen.insert(*source)
-                        && depth < BARREL_DEPTH
-                    {
-                        inner.push(*source);
+                    if *kind == EdgeKind::DocLink {
+                        continue;
+                    }
+                    if self.class(*source) == FileClass::Test {
+                        if seen.insert(*source) {
+                            let reason = if hops == 0 { "two_hop" } else { "transitive" };
+                            test_hits.push((*source, reason, Some(importer)));
+                        }
+                    } else if *kind != EdgeKind::DataRef && !walked.contains(source) {
+                        let reexport = *kind == EdgeKind::Reexport;
+                        let (hops, barrels) = if reexport {
+                            (hops, barrels + 1)
+                        } else {
+                            (hops + 1, barrels)
+                        };
+                        if barrels <= BARREL_DEPTH && hops <= max_hops && walked.insert(*source) {
+                            inner.push((*source, hops, barrels));
+                        }
                     }
                 }
-                depth += 1;
             }
         }
 
@@ -533,7 +569,11 @@ impl<'a> ImportQuery<'a> {
             via: via.map(|barrel| self.path(barrel).to_string()),
             reached: match (reason, via) {
                 ("data", _) => "data",
-                ("two_hop", Some(importer)) if data_importers.contains(&importer) => "data_2hop",
+                ("two_hop" | "transitive", Some(importer))
+                    if data_importers.contains(&importer) =>
+                {
+                    "data_2hop"
+                }
                 _ => "import",
             }
             .to_string(),

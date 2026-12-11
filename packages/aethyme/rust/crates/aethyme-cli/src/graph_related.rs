@@ -129,7 +129,7 @@ fn run_inner(args: &[String]) -> Result<(), (String, u8)> {
                     _ if hit.reached == "data_2hop" => {
                         format!("{} (two hop via data)", show(&hit.path))
                     }
-                    _ if matches!(hit.reason.as_str(), "sibling" | "two_hop" | "data") => {
+                    _ if matches!(hit.reason.as_str(), "sibling" | "two_hop" | "transitive" | "data") => {
                         format!("{} ({})", show(&hit.path), hit.reason.replace('_', " "))
                     }
                     _ => show(&hit.path),
