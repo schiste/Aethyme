@@ -768,10 +768,7 @@ fn query(
         results,
         unsupported,
         examined_all,
-        tests_union_reached: ranked
-            .iter()
-            .map(|(rank, _, _)| tier_name(*rank))
-            .collect(),
+        tests_union_reached: ranked.iter().map(|(rank, _, _)| tier_name(*rank)).collect(),
         tests_union: ranked.into_iter().map(|(_, _, path)| path).collect(),
         tests_union_tiers,
         tests_union_total,

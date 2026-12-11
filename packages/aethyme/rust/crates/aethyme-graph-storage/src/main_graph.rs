@@ -1563,14 +1563,28 @@ mod tests {
                 file("b.json", FileClass::Config, vec![]),
                 file("c.json", FileClass::Config, vec![]),
                 file("d.json", FileClass::Config, vec![]),
-                file("narrow.ts", FileClass::Source, vec![edge(EdgeKind::DataRef, 0)]),
-                file("wide.test.ts", FileClass::Test, vec![edge(EdgeKind::Import, 6)]),
+                file(
+                    "narrow.ts",
+                    FileClass::Source,
+                    vec![edge(EdgeKind::DataRef, 0)],
+                ),
+                file(
+                    "wide.test.ts",
+                    FileClass::Test,
+                    vec![edge(EdgeKind::Import, 6)],
+                ),
                 file(
                     "wide.ts",
                     FileClass::Source,
-                    (0..4).map(|target| edge(EdgeKind::DataRef, target)).collect(),
+                    (0..4)
+                        .map(|target| edge(EdgeKind::DataRef, target))
+                        .collect(),
                 ),
-                file("zz.test.ts", FileClass::Test, vec![edge(EdgeKind::Import, 4)]),
+                file(
+                    "zz.test.ts",
+                    FileClass::Test,
+                    vec![edge(EdgeKind::Import, 4)],
+                ),
             ],
         };
         let related = map.query().related("a.json");
