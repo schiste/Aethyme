@@ -4,6 +4,20 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.242] - 2026-12-11
+
+Pull requests can now declare and enforce backend/frontend separation (`[review.boundaries]`: path groups, and forbidden imports between them), and the related-tests list at `broker push` follows imports to any depth and ranks what it shows.
+
+### Added
+
+- **Boundary groups for pull requests** (#2274). `[review.boundaries]` names path groups (`groups`), paths that never count (`shared`), allowed combinations (`allow`) and exemption labels (`exempt_labels`), with `level = "warning" | "error" | "off"`. A change is allowed, crossed or unknown; renames count both paths, generated files and lockfiles follow the classification excludes. In error mode `broker push --pr` refuses a crossed or unmeasurable change before publishing, naming the groups, the paths and how to split it with `--stack-on`; a stacked session is measured against its parent. `aethyme broker advanced review boundary-check --base <ref> [--pr N] [--json]` runs the same check as a CI job, reading policy through the push path's loader and failing closed on an unresolvable base. Exemption is a PR label or a `Boundary-Exempt: <reason>` commit trailer (trailer block only), always recorded; review rules gain `groups_any`/`groups_all`, a crossing never enables an automatic waiver, and no rule may apply an exemption label. Printed paths and reasons are stripped of control characters.
+- **Forbidden imports between groups** (#2277). `forbid_imports = [["frontend","backend"]]` refuses, in error mode, only import edges a change adds, measured against the main import map patched to the merge base and then to the pushed head; a rename into a group brings its imports with it. A change that touches resolution config, is too large to patch, or contains a file too large to read is unknown and refuses like the path check; a missing or stale map, or a missed 2 s deadline, is unavailable and never blocks. `boundary-check --report-existing` lists the violations already on main.
+- **Related tests follow imports to any depth** (#2276). The importer walk is breadth-first through barrels up to 16 hops and 50,000 files per query (Python stays at 2 hops), with a new `transitive` reason. On held-out Mockup PRs, Vitest recall rose from 0.09 to 0.55 for import-reached tests at precision 1.00, and from 0.19 to 0.93 over all tiers.
+
+### Changed
+
+- **Related tests are ranked and manifest reads dropped** (#2275). The push list is ordered by tier, then by position in the best file's own list, and second-hop data tests by how narrow their reader is; string-literal reads of scope-wide manifests and tool configs no longer create data edges. On the 20-PR dev replay the ten shown at push went from 0.73 to 0.74 correct, data-tier precision from 0.29 to 0.36, recall unchanged.
+
 ## [0.8.241] - 2026-12-11
 
 `broker push` now shows the tests, docs and importers related to what you changed, read from the main import map and corrected for the pushed commit; the map follows data files and marks config files that affect a whole directory; and two release and test reliability fixes.
