@@ -254,7 +254,8 @@ pub fn reason_rank(reason: &str) -> u8 {
         "mock" => 2,
         "sibling" => 3,
         "barrel" => 4,
-        _ => 5,
+        "two_hop" => 5,
+        _ => 6,
     }
 }
 
@@ -336,7 +337,7 @@ pub fn scope_wide_kind(path: &str) -> Option<(&'static str, &'static str)> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelatedHit {
     pub path: String,
-    /// Why it is listed: `direct`, `barrel`, `sibling`, `two_hop`, `mock`,
+    /// Why it is listed: `direct`, `barrel`, `sibling`, `two_hop`, `transitive`, `mock`,
     /// `doc_link`.
     pub reason: String,
     /// For a barrel-transparent hit, the barrel it came through.
@@ -366,17 +367,29 @@ pub fn reached_rank(reached: &str) -> u8 {
 /// Maximum barrel chain followed when looking through re-exports.
 const BARREL_DEPTH: usize = 8;
 
+/// Most import hops followed from a direct importer to a test.
+const MAX_TRANSITIVE_HOPS: usize = 16;
+
+/// Most files one query walks while looking for tests, so a hub file stays
+/// inside the push deadline.
+const MAX_TRANSITIVE_VISITS: usize = 50_000;
+
 /// The reverse index of a map. Cheap to build (one pass over the edges).
 pub struct ImportQuery<'a> {
     map: &'a ImportMap,
     /// For each file, the files that reference it and how.
     inbound: Vec<Vec<(u32, EdgeKind)>>,
+    /// For each file, how many distinct data files it names in string
+    /// literals: how wide a reader it is.
+    data_reads: Vec<u32>,
 }
 
 impl<'a> ImportQuery<'a> {
     fn new(map: &'a ImportMap) -> Self {
         let mut inbound: Vec<Vec<(u32, EdgeKind)>> = vec![Vec::new(); map.files.len()];
+        let mut data_reads = vec![0_u32; map.files.len()];
         for (source, file) in map.files.iter().enumerate() {
+            let mut data_targets: HashSet<u32> = HashSet::new();
             for reference in &file.refs {
                 for target in &reference.targets {
                     let list = &mut inbound[*target as usize];
@@ -384,15 +397,23 @@ impl<'a> ImportQuery<'a> {
                     if !list.contains(&entry) {
                         list.push(entry);
                     }
+                    if reference.kind == EdgeKind::DataRef {
+                        data_targets.insert(*target);
+                    }
                 }
             }
+            data_reads[source] = data_targets.len() as u32;
         }
         // A file that reads a data file and also imports the code is listed
         // by its import edge: data edges come last.
         for list in &mut inbound {
             list.sort_by_key(|(_, kind)| *kind == EdgeKind::DataRef);
         }
-        Self { map, inbound }
+        Self {
+            map,
+            inbound,
+            data_reads,
+        }
     }
 
     pub fn map(&self) -> &ImportMap {
@@ -439,7 +460,15 @@ impl<'a> ImportQuery<'a> {
         // (file, via barrel, depth)
         let mut frontier: Vec<(u32, Option<u32>, usize)> = vec![(target, None, 0)];
         while let Some((current, via, depth)) = frontier.pop() {
+            // Scripts and tests read manifests and tool configuration for
+            // incidental reasons (a version, a path, a script name), so a
+            // string literal naming one says little about what a change to it
+            // affects. Those files are reported as `scope_wide` instead.
+            let incidental_reads = scope_wide_kind(self.path(current)).is_some();
             for (source, kind) in &self.inbound[current as usize] {
+                if incidental_reads && *kind == EdgeKind::DataRef {
+                    continue;
+                }
                 let source = *source;
                 match (self.class(source), kind) {
                     (FileClass::Doc, EdgeKind::DocLink) => {
@@ -496,27 +525,55 @@ impl<'a> ImportQuery<'a> {
             .collect();
         let mut direct_code: Vec<u32> = code.iter().map(|(index, _, _)| *index).collect();
         direct_code.sort_by_key(|index| data_importers.contains(index));
+        // One walk over every importer, nearest first. A test that imports a
+        // reached file is `two_hop` when that file is a direct importer (or
+        // re-exports one) and `transitive` beyond, the way a test runner's own
+        // "related" selection follows imports to any depth.
+        // Python stays at two hops: its importers beyond that are mostly
+        // package hubs and `__init__` re-exports, which pytest's own impact
+        // selection does not follow either (measured on replayed pull
+        // requests: depth 3+ added tests with no CI selection).
+        let max_hops = if language == Lang::Python {
+            0
+        } else {
+            MAX_TRANSITIVE_HOPS
+        };
+        let mut walked: HashSet<u32> = HashSet::new();
+        let mut visits = 0usize;
         for importer in direct_code {
-            let mut inner: Vec<u32> = vec![importer];
-            let mut inner_seen: HashSet<u32> = HashSet::new();
-            inner_seen.insert(importer);
-            let mut depth = 0;
-            while let Some(current) = inner.pop() {
+            if !walked.insert(importer) {
+                continue;
+            }
+            let mut inner: Vec<(u32, usize, usize)> = vec![(importer, 0, 0)];
+            let mut cursor = 0;
+            while cursor < inner.len() {
+                let (current, hops, barrels) = inner[cursor];
+                cursor += 1;
+                visits += 1;
+                if visits > MAX_TRANSITIVE_VISITS {
+                    break;
+                }
                 for (source, kind) in &self.inbound[current as usize] {
-                    if self.class(*source) == FileClass::Test
-                        && *kind != EdgeKind::DocLink
-                        && seen.insert(*source)
-                    {
-                        test_hits.push((*source, "two_hop", Some(importer)));
-                    } else if *kind == EdgeKind::Reexport
-                        && self.class(*source) != FileClass::Test
-                        && inner_seen.insert(*source)
-                        && depth < BARREL_DEPTH
-                    {
-                        inner.push(*source);
+                    if *kind == EdgeKind::DocLink {
+                        continue;
+                    }
+                    if self.class(*source) == FileClass::Test {
+                        if seen.insert(*source) {
+                            let reason = if hops == 0 { "two_hop" } else { "transitive" };
+                            test_hits.push((*source, reason, Some(importer)));
+                        }
+                    } else if *kind != EdgeKind::DataRef && !walked.contains(source) {
+                        let reexport = *kind == EdgeKind::Reexport;
+                        let (hops, barrels) = if reexport {
+                            (hops, barrels + 1)
+                        } else {
+                            (hops + 1, barrels)
+                        };
+                        if barrels <= BARREL_DEPTH && hops <= max_hops && walked.insert(*source) {
+                            inner.push((*source, hops, barrels));
+                        }
                     }
                 }
-                depth += 1;
             }
         }
 
@@ -533,7 +590,11 @@ impl<'a> ImportQuery<'a> {
             via: via.map(|barrel| self.path(barrel).to_string()),
             reached: match (reason, via) {
                 ("data", _) => "data",
-                ("two_hop", Some(importer)) if data_importers.contains(&importer) => "data_2hop",
+                ("two_hop" | "transitive", Some(importer))
+                    if data_importers.contains(&importer) =>
+                {
+                    "data_2hop"
+                }
                 _ => "import",
             }
             .to_string(),
@@ -550,24 +611,44 @@ impl<'a> ImportQuery<'a> {
                     .count(),
             )
         };
-        let order = |a: &RelatedHit, b: &RelatedHit| {
+        // Two hops through a reader that names many data files say less than
+        // through one that names a few: the wide reader is a registry, and
+        // most of what imports it does not exercise this file.
+        let breadth = |reason: &str, via: Option<u32>| -> u32 {
+            match (reason, via) {
+                ("two_hop", Some(reader)) => (1 + self.data_reads[reader as usize]).ilog2(),
+                _ => 0,
+            }
+        };
+        let order = |a: &(RelatedHit, u32), b: &(RelatedHit, u32)| {
             (
-                reached_rank(&a.reached),
-                rank(&a.reason),
-                proximity(&a.path),
-                &a.path,
+                reached_rank(&a.0.reached),
+                rank(&a.0.reason),
+                a.1,
+                proximity(&a.0.path),
+                &a.0.path,
             )
                 .cmp(&(
-                    reached_rank(&b.reached),
-                    rank(&b.reason),
-                    proximity(&b.path),
-                    &b.path,
+                    reached_rank(&b.0.reached),
+                    rank(&b.0.reason),
+                    b.1,
+                    proximity(&b.0.path),
+                    &b.0.path,
                 ))
         };
-        let mut importers: Vec<RelatedHit> = code.into_iter().map(hit).collect();
-        importers.sort_by(order);
-        let mut tests: Vec<RelatedHit> = test_hits.into_iter().map(hit).collect();
-        tests.sort_by(order);
+        let sorted = |hits: Vec<(u32, &'static str, Option<u32>)>| -> Vec<RelatedHit> {
+            let mut keyed: Vec<(RelatedHit, u32)> = hits
+                .into_iter()
+                .map(|candidate| {
+                    let width = breadth(candidate.1, candidate.2);
+                    (hit(candidate), width)
+                })
+                .collect();
+            keyed.sort_by(order);
+            keyed.into_iter().map(|(hit, _)| hit).collect()
+        };
+        let mut importers: Vec<RelatedHit> = sorted(code);
+        let mut tests: Vec<RelatedHit> = sorted(test_hits);
         docs.sort_by(|a, b| a.path.cmp(&b.path));
         let (importers_total, tests_total, docs_total) = (importers.len(), tests.len(), docs.len());
         importers.truncate(MAX_RELATED_PER_LIST);
@@ -1440,6 +1521,115 @@ mod tests {
         ] {
             assert_eq!(scope_wide_kind(path), None, "{path}");
         }
+    }
+
+    #[test]
+    fn a_string_literal_naming_a_manifest_does_not_relate_its_readers() {
+        let file = |path: &str, class, refs| MapFile {
+            path: path.to_string(),
+            class,
+            lang: Lang::TypeScript,
+            oid: [0; 20],
+            refs,
+        };
+        let read = |target: u32| RawRef {
+            kind: EdgeKind::DataRef,
+            spec: "x".into(),
+            names: Vec::new(),
+            targets: vec![target],
+        };
+        let import = |target: u32| RawRef {
+            kind: EdgeKind::Import,
+            spec: "./reader".into(),
+            names: Vec::new(),
+            targets: vec![target],
+        };
+        // Sorted by path: 0 budgets.test.ts (reads the budgets), 1
+        // config/budgets.json, 2 manifest.test.ts (reads the manifest), 3
+        // package.json, 4 reader.test.ts (imports the reader), 5 reader.ts
+        // (reads both).
+        let map = ImportMap {
+            schema: MAIN_GRAPH_SCHEMA_VERSION,
+            config_fingerprint: String::new(),
+            files: vec![
+                file("budgets.test.ts", FileClass::Test, vec![read(1)]),
+                file("config/budgets.json", FileClass::Config, vec![]),
+                file("manifest.test.ts", FileClass::Test, vec![read(3)]),
+                file("package.json", FileClass::Config, vec![]),
+                file("reader.test.ts", FileClass::Test, vec![import(5)]),
+                file("reader.ts", FileClass::Source, vec![read(1), read(3)]),
+            ],
+        };
+        let query = map.query();
+        let budgets = query.related("config/budgets.json");
+        let tests: Vec<(&str, &str)> = budgets
+            .tests
+            .iter()
+            .map(|hit| (hit.path.as_str(), hit.reached.as_str()))
+            .collect();
+        assert_eq!(
+            tests,
+            [("budgets.test.ts", "data"), ("reader.test.ts", "data_2hop")]
+        );
+        let manifest = query.related("package.json");
+        assert!(manifest.tests.is_empty(), "{:?}", manifest.tests);
+        assert!(manifest.importers.is_empty(), "{:?}", manifest.importers);
+        assert!(manifest.scope_wide.is_some());
+    }
+
+    #[test]
+    fn a_wide_reader_ranks_its_two_hop_tests_after_a_narrow_one() {
+        let file = |path: &str, class, refs| MapFile {
+            path: path.to_string(),
+            class,
+            lang: Lang::TypeScript,
+            oid: [0; 20],
+            refs,
+        };
+        let edge = |kind, target: u32| RawRef {
+            kind,
+            spec: "x".into(),
+            names: Vec::new(),
+            targets: vec![target],
+        };
+        // Sorted by path: 0 a.json .. 3 d.json, 4 narrow.ts (reads a.json),
+        // 5 wide.test.ts (imports wide.ts), 6 wide.ts (reads all four), 7
+        // zz.test.ts (imports narrow.ts). By path alone wide.test.ts is first.
+        let map = ImportMap {
+            schema: MAIN_GRAPH_SCHEMA_VERSION,
+            config_fingerprint: String::new(),
+            files: vec![
+                file("a.json", FileClass::Config, vec![]),
+                file("b.json", FileClass::Config, vec![]),
+                file("c.json", FileClass::Config, vec![]),
+                file("d.json", FileClass::Config, vec![]),
+                file(
+                    "narrow.ts",
+                    FileClass::Source,
+                    vec![edge(EdgeKind::DataRef, 0)],
+                ),
+                file(
+                    "wide.test.ts",
+                    FileClass::Test,
+                    vec![edge(EdgeKind::Import, 6)],
+                ),
+                file(
+                    "wide.ts",
+                    FileClass::Source,
+                    (0..4)
+                        .map(|target| edge(EdgeKind::DataRef, target))
+                        .collect(),
+                ),
+                file(
+                    "zz.test.ts",
+                    FileClass::Test,
+                    vec![edge(EdgeKind::Import, 4)],
+                ),
+            ],
+        };
+        let related = map.query().related("a.json");
+        let tests: Vec<&str> = related.tests.iter().map(|hit| hit.path.as_str()).collect();
+        assert_eq!(tests, ["zz.test.ts", "wide.test.ts"]);
     }
 
     #[test]

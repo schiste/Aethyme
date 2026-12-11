@@ -441,7 +441,9 @@ a timeout or any error omits both; the push never fails or waits on it.
   including the wait), `push_related_resolve`, `push_related_load` (map read
   and `rev-list --count`), `push_related_overlay_diff` (`diff-tree`),
   `push_related_overlay_parse` (`ls-tree`, blob reads, extract, resolve),
-  `push_related_query`, `push_related_render`. The worker thread carries no
+  `push_related_query` (the importer walk to tests, which follows imports up to 16 hops
+  and 50,000 files per changed file, so it is the span to read when a push is slow),
+  `push_related_render`. The worker thread carries no
   recorder, so it hands its step times back and the caller records them. The
   push's own `phase_timings_ms` also gets `related` (the caller's wall time).
 - **Counters**: `push_related_unavailable`, `push_related_timeout`.
@@ -466,8 +468,13 @@ a timeout or any error omits both; the push never fails or waits on it.
   `data` (it names the changed data file itself) or `data_2hop` (it imports
   code that does). It is separate from `via`, which keeps naming the barrel.
   Lists are ordered by tier (`import`, then `data`, then `data_2hop`), then by
-  import distance and shared directory prefix inside a tier; the cap and the
-  contents are unchanged. In the push JSON each changed file's `tests` and the
+  import distance and shared directory prefix inside a tier (a `two_hop` test
+  sorts by how many data files its reader names, narrow first); a string
+  literal naming a scope-wide configuration file adds no `data` edge. The push
+  `tests_union` orders by tier, then by the test's place within its best
+  file's own list, so changed files interleave instead of sorting by path. No
+  new span or metric field: the reader-breadth index is built inside
+  `push_related_query`. In the push JSON each changed file's `tests` and the
   `tests_union` carry a `reached` array parallel to `paths`, and `tests_union`
   carries `by_reach` counts (`import`, `data`, `data_2hop`, before the cap).
   The human block lists only import-reached tests per file and puts data-reached
