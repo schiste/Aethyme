@@ -13,6 +13,11 @@ const USAGE: &str = "usage: aethyme graph related <path>... [--repo <path>] [--j
 Importers, tests and docs of each path, as of the default branch's import map.\n\
 Paths are relative to the repository root or to the current directory.";
 
+/// A committed path as printed: control and bidirectional characters escaped.
+fn show(path: &str) -> String {
+    aethyme_broker::main_graph::printable_path(path)
+}
+
 pub(crate) fn run(args: &[String]) -> u8 {
     match run_inner(args) {
         Ok(()) => 0,
@@ -79,17 +84,33 @@ fn run_inner(args: &[String]) -> Result<(), (String, u8)> {
         if !related.known {
             println!(
                 "  {}: not in the map (new since it was built, or not a tracked file)",
-                related.path
+                show(&related.path)
             );
             continue;
         }
         println!(
             "  {}: {} importer(s), {} test(s), {} doc(s)",
-            related.path,
-            related.importers.len(),
-            related.tests.len(),
-            related.docs.len()
+            show(&related.path),
+            related.importers_total.max(related.importers.len()),
+            related.tests_total.max(related.tests.len()),
+            related.docs_total.max(related.docs.len())
         );
+        if let Some(scope) = &related.scope_wide {
+            println!(
+                "    scope-wide: {} ({}) can affect all {} {} test(s) under {}; they are not listed",
+                show(&scope.file),
+                scope.kind.replace('_', " "),
+                scope.tests_in_scope,
+                scope.ecosystem,
+                show(&scope.scope)
+            );
+        }
+        if related.truncated {
+            println!(
+                "    nearest {} per list shown; counts above are the totals",
+                aethyme_graph_storage::main_graph::MAX_RELATED_PER_LIST
+            );
+        }
         for (name, hits) in [
             ("importers", &related.importers),
             ("tests", &related.tests),
@@ -103,12 +124,15 @@ fn run_inner(args: &[String]) -> Result<(), (String, u8)> {
                 .take(LIST_LIMIT)
                 .map(|hit| match &hit.via {
                     Some(via) if hit.reason == "barrel" => {
-                        format!("{} (through {via})", hit.path)
+                        format!("{} (through {})", show(&hit.path), show(via))
                     }
-                    _ if hit.reason == "sibling" || hit.reason == "two_hop" => {
-                        format!("{} ({})", hit.path, hit.reason.replace('_', " "))
+                    _ if hit.reached == "data_2hop" => {
+                        format!("{} (two hop via data)", show(&hit.path))
                     }
-                    _ => hit.path.clone(),
+                    _ if matches!(hit.reason.as_str(), "sibling" | "two_hop" | "data") => {
+                        format!("{} ({})", show(&hit.path), hit.reason.replace('_', " "))
+                    }
+                    _ => show(&hit.path),
                 })
                 .collect();
             let more = hits.len().saturating_sub(LIST_LIMIT);

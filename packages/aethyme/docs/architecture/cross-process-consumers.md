@@ -412,7 +412,8 @@ map, not the symbol graph.
   `main_graph_request_spawned`, `main_graph_request_spawn_failed`,
   `main_graph_request_runtime_unverified`. The attachment `main_graph_build`
   carries `files`, `parsed_files`, `files_reparsed`, `files_reused`,
-  `edges`, `unresolved_local`, `incremental`, `full_reason` and
+  `edges`, `unresolved_local`, `data_edges` (edges from code that names a
+  data file), `incremental`, `full_reason` and
   `generation_bytes` (the file counts as `files_reparsed` is how a merge
   update is told from a full build).
 - **Command rows.** `broker advanced main-graph build` writes its own
@@ -445,10 +446,33 @@ a timeout or any error omits both; the push never fails or waits on it.
   push's own `phase_timings_ms` also gets `related` (the caller's wall time).
 - **Counters**: `push_related_unavailable`, `push_related_timeout`.
 - **Attachment** `push_related`: `status` (`complete`, `partial`,
-  `unavailable`), `reason`, `changed_files`, `overlay_files`, `tests`,
-  `commits_behind`, `elapsed_ms`. `partial` means the map was 400+ files behind
+  `unavailable`), `reason`, `changed_files`, `overlay_files`, `tests` (listed,
+  at most 1,000), `tests_total` (distinct related tests before that cap),
+  `scope_wide_files` (changed configuration files that govern a directory;
+  they are reported as a `scope_wide` marker with the directory and the count of
+  tests in it, never as a test list), `commits_behind`, `elapsed_ms`. `partial` means the map was 400+ files behind
   the HEAD or a tsconfig, package.json or Python root marker differs, so the
   answer is main's.
+- **Deleted-file warnings.** A deleted or renamed file that other files still
+  import is `still_imported_by` ("deleted but still imported by"); a deleted
+  data file that other files still name in a string literal is
+  `still_read_by` ("deleted but still read by"). An unresolved data literal
+  never counts as an import. `graph related` human output and the push block
+  print paths through `main_graph::printable_path` (control and
+  bidirectional/invisible characters escaped).
+- **How a test was reached** (`reached`, on every hit of `graph related
+  --json` and on the push block): `import` (an import-only path: imports,
+  mocks, re-exports, naming siblings, and any test reachable both ways),
+  `data` (it names the changed data file itself) or `data_2hop` (it imports
+  code that does). It is separate from `via`, which keeps naming the barrel.
+  Lists are ordered by tier (`import`, then `data`, then `data_2hop`), then by
+  import distance and shared directory prefix inside a tier; the cap and the
+  contents are unchanged. In the push JSON each changed file's `tests` and the
+  `tests_union` carry a `reached` array parallel to `paths`, and `tests_union`
+  carries `by_reach` counts (`import`, `data`, `data_2hop`, before the cap).
+  The human block lists only import-reached tests per file and puts data-reached
+  ones on one line, `via data files: N tests (top: ...)`. `RelatedBlock` has a
+  parallel `tests_reached`.
 - **Replay.** The ignored test `replay_against_a_repository` rebuilds the map at
   a given base and answers for a given head from Git objects only; it is how
   latency and recall against CI were measured.

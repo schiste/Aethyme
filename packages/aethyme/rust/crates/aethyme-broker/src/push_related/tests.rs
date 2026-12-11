@@ -287,6 +287,147 @@ fn a_changed_tsconfig_is_partial_not_a_full_reparse() {
 }
 
 #[test]
+fn a_changed_data_file_lists_the_tests_that_read_it_and_the_tests_of_its_readers() {
+    let fixture = Fixture::new();
+    fixture.write("config/budgets.json", "{\"a\": 1}\n");
+    fixture.write(
+        "scripts/check.mjs",
+        "import fs from 'node:fs';\nexport const load = () => fs.readFileSync('config/budgets.json');\n",
+    );
+    fixture.write(
+        "scripts/check.test.mjs",
+        "import { load } from './check.mjs';\n",
+    );
+    fixture.write(
+        "ui/perf.test.tsx",
+        "import fs from 'node:fs';\nfs.readFileSync('config/budgets.json');\n",
+    );
+    fixture.publish_main("main");
+    fixture.write("config/budgets.json", "{\"a\": 2}\n");
+    let head = fixture.commit("change the budgets");
+
+    let block = fixture.block(&head).expect("a block");
+    let file = entry(&block, "config/budgets.json");
+    assert_eq!(
+        paths(&file["tests"]),
+        vec!["ui/perf.test.tsx", "scripts/check.test.mjs"]
+    );
+    assert_eq!(paths(&file["importers"]), vec!["scripts/check.mjs"]);
+    assert_eq!(
+        block.tests,
+        vec!["ui/perf.test.tsx", "scripts/check.test.mjs"]
+    );
+    assert_eq!(block.tests_reached, vec!["data", "data_2hop"]);
+    assert_eq!(file["tests"]["reached"], json!(["data", "data_2hop"]));
+    assert_eq!(block.json["tests_union"]["by_reach"]["data"], 1);
+    assert_eq!(block.json["tests_union"]["by_reach"]["data_2hop"], 1);
+    assert!(
+        block
+            .lines
+            .iter()
+            .any(|line| line.contains("via data files: 2 tests (top: ui/perf.test.tsx")),
+        "{:?}",
+        block.lines
+    );
+    // Data-reached tests never take the per-file "tests:" line.
+    assert!(
+        !block.lines.iter().any(|line| line.contains("tests: ")),
+        "{:?}",
+        block.lines
+    );
+    assert_eq!(block.json["unsupported_changed"]["count"], 0);
+}
+
+#[test]
+fn a_config_wide_change_is_a_marker_with_a_scope_not_a_list_of_tests() {
+    let fixture = Fixture::new();
+    fixture.write("apps/web/package.json", "{\"name\": \"web\"}\n");
+    fixture.write("apps/web/vitest.config.ts", "export default {};\n");
+    for number in 0..30 {
+        fixture.write(&format!("apps/web/src/c{number}.test.ts"), "export {};\n");
+    }
+    fixture.write("apps/other/src/x.test.ts", "export {};\n");
+    fixture.publish_main("main");
+    fixture.write(
+        "apps/web/package.json",
+        "{\"name\": \"web\", \"dependencies\": {\"x\": \"1\"}}\n",
+    );
+    let head = fixture.commit("add a dependency");
+
+    let block = fixture.block(&head).expect("a block");
+    let scope = &block.json["scope_wide"][0];
+    assert_eq!(scope["file"], "apps/web/package.json");
+    assert_eq!(scope["scope"], "apps/web");
+    assert_eq!(scope["kind"], "package_manifest");
+    assert_eq!(scope["tests_in_scope"], 30);
+    assert!(block.tests.is_empty(), "{:?}", block.tests);
+    assert!(
+        block.lines.iter().any(|line| line.contains("Scope-wide")
+            && line.contains("30")
+            && line.contains("apps/web")),
+        "{:?}",
+        block.lines
+    );
+}
+
+#[test]
+fn a_deleted_data_file_that_is_still_read_warns_as_read_not_imported() {
+    let fixture = Fixture::new();
+    fixture.write("config/d.json", "{}\n");
+    fixture.write(
+        "scripts/load.mjs",
+        "import fs from 'node:fs';\nexport const d = fs.readFileSync('config/d.json');\n",
+    );
+    fixture.publish_main("main");
+    fixture.remove("config/d.json");
+    let head = fixture.commit("delete the data file");
+
+    let block = fixture.block(&head).expect("a block");
+    let file = entry(&block, "config/d.json");
+    assert_eq!(file["change"], "deleted");
+    assert_eq!(paths(&file["still_read_by"]), vec!["scripts/load.mjs"]);
+    assert!(file.get("still_imported_by").is_none(), "{file}");
+    assert!(
+        block
+            .lines
+            .iter()
+            .any(|line| line.contains("is deleted but still read by 1 file")),
+        "{:?}",
+        block.lines
+    );
+}
+
+#[test]
+fn an_unresolved_data_literal_is_not_a_still_imported_warning() {
+    let fixture = Fixture::new();
+    fixture.write("src/a.ts", "export const a = 1;\n");
+    // `b.ts` names a data file that never existed and imports nothing else.
+    fixture.write(
+        "src/b.ts",
+        "import fs from 'node:fs';\nfs.readFileSync('./never-existed.json');\n",
+    );
+    fixture.publish_main("main");
+    let tree = crate::main_graph::snapshot(&fixture.root(), "HEAD").unwrap();
+    let mut reader = CatFile::spawn(&fixture.root()).unwrap();
+    let (map, _) = build_import_map(tree, None, &BuildOptions::default(), &mut reader).unwrap();
+    let in_diff = HashSet::new();
+    // Claim b imported a: with a unresolved data literal as its only
+    // unresolved reference it must not count as still importing it.
+    let old = HashMap::from([(
+        "src/a.ts".to_string(),
+        vec![("src/b.ts".to_string(), false)],
+    )]);
+    assert!(still_importers(&old, &map, "src/a.ts", &in_diff, true, false).is_empty());
+    // Read as data, the same unresolved literal does count.
+    let old = HashMap::from([("src/a.ts".to_string(), vec![("src/b.ts".to_string(), true)])]);
+    assert_eq!(
+        still_importers(&old, &map, "src/a.ts", &in_diff, true, true),
+        vec!["src/b.ts"]
+    );
+    assert!(still_importers(&old, &map, "src/a.ts", &in_diff, true, false).is_empty());
+}
+
+#[test]
 fn a_big_change_stays_inside_the_json_and_line_caps() {
     let fixture = Fixture::new();
     for number in 0..200 {
@@ -422,6 +563,28 @@ fn replay_against_a_repository() {
             build_import_map(tree, None, &BuildOptions::default(), &mut reader).unwrap();
         drop(reader);
         let build_ms = built.elapsed().as_millis() as u64;
+        // Optionally list every data-file edge of the first map, to judge them.
+        if let Ok(path) = std::env::var("AETHYME_REPLAY_DATA_EDGES")
+            && !std::path::Path::new(&path).exists()
+        {
+            let mut lines = String::new();
+            for file in &map.files {
+                for reference in &file.refs {
+                    for target in &reference.targets {
+                        if reference.kind == aethyme_graph_storage::main_graph::EdgeKind::DataRef {
+                            lines.push_str(&format!(
+                                "{}\t{}\t{}\t{:?}\n",
+                                file.path,
+                                reference.spec,
+                                map.files[*target as usize].path,
+                                file.class
+                            ));
+                        }
+                    }
+                }
+            }
+            std::fs::write(path, lines).unwrap();
+        }
         let meta = MainGraphMeta {
             schema: MAIN_GRAPH_SCHEMA_VERSION,
             commit: base.to_string(),
@@ -460,6 +623,7 @@ fn replay_against_a_repository() {
                 "block": block.as_ref().map(|block| &block.json),
                 "lines": block.as_ref().map(|block| &block.lines),
                 "tests": block.as_ref().map(|block| &block.tests),
+                "tests_reached": block.as_ref().map(|block| &block.tests_reached),
                 "steps": block.as_ref().map(|block| &block.steps),
             });
             writeln!(out, "{row}").unwrap();

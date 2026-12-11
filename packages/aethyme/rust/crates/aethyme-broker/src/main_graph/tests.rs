@@ -1,5 +1,5 @@
 use super::*;
-use aethyme_graph_storage::main_graph::generation_count;
+use aethyme_graph_storage::main_graph::{MAIN_GRAPH_SCHEMA_VERSION, generation_count};
 
 struct Fixture {
     repo: tempfile::TempDir,
@@ -357,4 +357,64 @@ fn a_build_recovers_a_missing_current_at_the_same_commit() {
     assert_eq!(report.outcome, Outcome::Built, "{report:?}");
     let served = load_main_graph_at(&fixture.locator()).expect("CURRENT is back");
     assert_eq!(served.graph.meta.commit, commit);
+}
+
+#[test]
+fn a_store_whose_current_names_an_older_schema_is_never_read_and_is_rebuilt() {
+    let fixture = Fixture::new();
+    fixture.write("src/a.ts", "export const a = 1;\n");
+    let commit = fixture.commit("one");
+    assert_eq!(
+        fixture.build(BuildRequest::default()).outcome,
+        Outcome::Built
+    );
+    let root = fixture.locator().root;
+    // Turn what was built into a complete, well-formed generation of schema 1.
+    let current = std::fs::read_to_string(root.join("CURRENT")).unwrap();
+    let current = current.trim();
+    assert!(
+        current.ends_with(&format!("-s{MAIN_GRAPH_SCHEMA_VERSION}")),
+        "{current}"
+    );
+    let old_name = format!("gen-{commit}-s1");
+    std::fs::rename(root.join(current), root.join(&old_name)).unwrap();
+    let meta_path = root.join(&old_name).join("meta.json");
+    let mut meta: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+    meta["schema"] = serde_json::json!(1);
+    std::fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
+    std::fs::write(root.join("CURRENT"), format!("{old_name}\n")).unwrap();
+
+    // The older generation is never served as current.
+    assert!(
+        load_main_graph_at(&fixture.locator()).is_none(),
+        "a schema 1 generation was read as the current schema"
+    );
+    // The next build starts from nothing (a full build), then serves s2.
+    let report = fixture.build(BuildRequest {
+        force: true,
+        full: false,
+    });
+    assert_eq!(report.outcome, Outcome::Built, "{report:?}");
+    assert!(!report.incremental, "{report:?}");
+    let served = load_main_graph_at(&fixture.locator()).expect("a current generation");
+    assert_eq!(served.graph.meta.schema, MAIN_GRAPH_SCHEMA_VERSION);
+    assert_eq!(MAIN_GRAPH_SCHEMA_VERSION, 2);
+    assert!(
+        served.graph.dir.to_string_lossy().ends_with("-s2"),
+        "{:?}",
+        served.graph.dir
+    );
+}
+
+#[test]
+fn printable_paths_escape_control_and_bidirectional_characters() {
+    assert_eq!(printable_path("src/a.ts"), "src/a.ts");
+    assert_eq!(printable_path("a\u{1b}[2Jb\nc"), "a\\u{1b}[2Jb\\nc");
+    assert_eq!(printable_path("a\u{202e}txt.exe"), "a\\u{202e}txt.exe");
+    assert_eq!(
+        printable_path("x\u{200b}y\u{2066}z\u{feff}"),
+        "x\\u{200b}y\\u{2066}z\\u{feff}"
+    );
+    assert_eq!(printable_path("naïve/日本.ts"), "naïve/日本.ts");
 }

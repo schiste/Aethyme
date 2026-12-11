@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped when the on-disk layout of [`ImportMap`] changes. A map written
 /// under another schema is never read; the next build replaces it.
-pub const MAIN_GRAPH_SCHEMA_VERSION: u32 = 1;
+pub const MAIN_GRAPH_SCHEMA_VERSION: u32 = 2;
 /// Environment override for the `main-graphs` root, for tests and ephemeral CI
 /// builds. When set, the repository UUID is not appended.
 pub const MAIN_GRAPH_DIR_ENV: &str = "AETHYME_MAIN_GRAPH_DIR";
@@ -69,6 +69,11 @@ pub enum EdgeKind {
     DocLink,
     /// A function-local Python import (indented, not at module level).
     PyLocal,
+    /// A string literal in code naming a tracked data file (`readFileSync`,
+    /// `new URL('./x.json', import.meta.url)`, Python `open(...)`). It is an
+    /// edge only when the literal resolves to a tracked file; unresolved ones
+    /// are kept without targets so an overlay can resolve them later.
+    DataRef,
 }
 
 /// Coarse role of a file in the map.
@@ -166,7 +171,11 @@ impl ImportMap {
         self.files
             .iter()
             .flat_map(|file| &file.refs)
-            .filter(|reference| reference.targets.is_empty() && looks_local(&reference.spec))
+            .filter(|reference| {
+                reference.targets.is_empty()
+                    && reference.kind != EdgeKind::DataRef
+                    && looks_local(&reference.spec)
+            })
             .count()
     }
 
@@ -215,9 +224,113 @@ pub struct Related {
     /// False when the path is not in the map (new since the map, or not tracked).
     pub known: bool,
     pub language: Option<String>,
+    /// Nearest first, at most [`MAX_RELATED_PER_LIST`].
     pub importers: Vec<RelatedHit>,
+    /// Nearest first, at most [`MAX_RELATED_PER_LIST`].
     pub tests: Vec<RelatedHit>,
     pub docs: Vec<RelatedHit>,
+    /// Before the cap: how many importers, tests and docs there are.
+    #[serde(default)]
+    pub importers_total: usize,
+    #[serde(default)]
+    pub tests_total: usize,
+    #[serde(default)]
+    pub docs_total: usize,
+    /// True when any list above was cut at [`MAX_RELATED_PER_LIST`].
+    #[serde(default)]
+    pub truncated: bool,
+    /// Set when this file configures a whole directory of tests or builds, so
+    /// a change to it may affect everything under `scope`. The tests are not
+    /// listed: `tests_in_scope` counts them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_wide: Option<ScopeWide>,
+}
+
+/// Import distance of a [`RelatedHit::reason`]: smaller is nearer.
+pub fn reason_rank(reason: &str) -> u8 {
+    match reason {
+        "direct" => 0,
+        "data" => 1,
+        "mock" => 2,
+        "sibling" => 3,
+        "barrel" => 4,
+        _ => 5,
+    }
+}
+
+/// Most entries of one list (importers, tests, docs) an answer carries.
+pub const MAX_RELATED_PER_LIST: usize = 1000;
+
+/// A file whose change can reach everything under a directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopeWide {
+    /// The configuration file.
+    pub file: String,
+    /// The directory it governs; `.` for the repository root.
+    pub scope: String,
+    /// `package_manifest`, `lockfile`, `ts_config`, `build_or_test_config`,
+    /// `python_test_config` or `python_dependencies`.
+    pub kind: String,
+    /// `javascript` or `python`: the language of the tests it governs.
+    pub ecosystem: String,
+    /// Test files of that language under `scope`, in the map.
+    pub tests_in_scope: usize,
+}
+
+/// Kind and ecosystem of a configuration file that governs a directory.
+pub fn scope_wide_kind(path: &str) -> Option<(&'static str, &'static str)> {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    const JS: &str = "javascript";
+    const PY: &str = "python";
+    match name {
+        "package.json" => return Some(("package_manifest", JS)),
+        "package-lock.json"
+        | "npm-shrinkwrap.json"
+        | "pnpm-lock.yaml"
+        | "yarn.lock"
+        | "bun.lock" => return Some(("lockfile", JS)),
+        "uv.lock" | "poetry.lock" | "Pipfile.lock" => return Some(("lockfile", PY)),
+        "pyproject.toml" | "setup.cfg" | "pytest.ini" | "tox.ini" | "conftest.py" => {
+            return Some(("python_test_config", PY));
+        }
+        "setup.py" => return Some(("python_dependencies", PY)),
+        _ => {}
+    }
+    if name.starts_with("requirements") && name.ends_with(".txt") {
+        return Some(("python_dependencies", PY));
+    }
+    if (name.starts_with("tsconfig") || name.starts_with("jsconfig")) && name.ends_with(".json") {
+        return Some(("ts_config", JS));
+    }
+    if name.starts_with(".babelrc") || name.starts_with(".mocharc") {
+        return Some(("build_or_test_config", JS));
+    }
+    const TOOLS: [&str; 13] = [
+        "vite",
+        "vitest",
+        "jest",
+        "babel",
+        "webpack",
+        "rollup",
+        "rspack",
+        "playwright",
+        "cypress",
+        "karma",
+        "esbuild",
+        "tsup",
+        "mocha",
+    ];
+    let (tool, rest) = name.split_once('.')?;
+    if !TOOLS.contains(&tool) {
+        return None;
+    }
+    // `vitest.config.ts`, `vitest.admin.config.mjs`, `vitest.workspace.ts`.
+    let stem = rest.rsplit_once('.').map_or(rest, |(stem, _)| stem);
+    let configuration = stem == "config"
+        || stem == "workspace"
+        || stem.ends_with(".config")
+        || stem.ends_with(".workspace");
+    configuration.then_some(("build_or_test_config", JS))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,6 +342,25 @@ pub struct RelatedHit {
     /// For a barrel-transparent hit, the barrel it came through.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
+    /// How the file was reached: `import` (an import-only path: imports,
+    /// mocks, re-exports, naming siblings), `data` (it reads the queried data
+    /// file itself) or `data_2hop` (it reaches a data-reading file by
+    /// imports). A file reachable both ways is `import`. Docs are `import`.
+    #[serde(default = "reached_import")]
+    pub reached: String,
+}
+
+fn reached_import() -> String {
+    "import".into()
+}
+
+/// Tier of a [`RelatedHit::reached`]: smaller is listed first.
+pub fn reached_rank(reached: &str) -> u8 {
+    match reached {
+        "import" => 0,
+        "data" => 1,
+        _ => 2,
+    }
 }
 
 /// Maximum barrel chain followed when looking through re-exports.
@@ -255,6 +387,11 @@ impl<'a> ImportQuery<'a> {
                 }
             }
         }
+        // A file that reads a data file and also imports the code is listed
+        // by its import edge: data edges come last.
+        for list in &mut inbound {
+            list.sort_by_key(|(_, kind)| *kind == EdgeKind::DataRef);
+        }
         Self { map, inbound }
     }
 
@@ -280,6 +417,11 @@ impl<'a> ImportQuery<'a> {
                 importers: Vec::new(),
                 tests: Vec::new(),
                 docs: Vec::new(),
+                importers_total: 0,
+                tests_total: 0,
+                docs_total: 0,
+                truncated: false,
+                scope_wide: None,
             };
         };
         let target = target as u32;
@@ -306,6 +448,7 @@ impl<'a> ImportQuery<'a> {
                                 path: self.path(source).to_string(),
                                 reason: "doc_link".into(),
                                 via: None,
+                                reached: "import".into(),
                             });
                         }
                     }
@@ -313,6 +456,7 @@ impl<'a> ImportQuery<'a> {
                     (FileClass::Test, kind) => {
                         if seen.insert(source) {
                             let reason = match (kind, via) {
+                                (EdgeKind::DataRef, _) => "data",
                                 (EdgeKind::Mock, _) => "mock",
                                 (_, None) => "direct",
                                 (_, Some(_)) => "barrel",
@@ -322,7 +466,11 @@ impl<'a> ImportQuery<'a> {
                     }
                     (_, kind) => {
                         if seen.insert(source) {
-                            let reason = if via.is_some() { "barrel" } else { "direct" };
+                            let reason = match (kind, via) {
+                                (EdgeKind::DataRef, _) => "data",
+                                (_, Some(_)) => "barrel",
+                                (_, None) => "direct",
+                            };
                             code.push((source, reason, via));
                         }
                         // A file that re-exports what it imports lets its own
@@ -339,7 +487,15 @@ impl<'a> ImportQuery<'a> {
         }
 
         // Two hops: tests of the direct (non-barrel) code importers.
-        let direct_code: Vec<u32> = code.iter().map(|(index, _, _)| *index).collect();
+        // Import-reached importers first, so a test that is reachable both
+        // ways is credited to the import path.
+        let data_importers: HashSet<u32> = code
+            .iter()
+            .filter(|(_, reason, _)| *reason == "data")
+            .map(|(index, _, _)| *index)
+            .collect();
+        let mut direct_code: Vec<u32> = code.iter().map(|(index, _, _)| *index).collect();
+        direct_code.sort_by_key(|index| data_importers.contains(index));
         for importer in direct_code {
             let mut inner: Vec<u32> = vec![importer];
             let mut inner_seen: HashSet<u32> = HashSet::new();
@@ -375,19 +531,51 @@ impl<'a> ImportQuery<'a> {
             path: self.path(index).to_string(),
             reason: reason.to_string(),
             via: via.map(|barrel| self.path(barrel).to_string()),
+            reached: match (reason, via) {
+                ("data", _) => "data",
+                ("two_hop", Some(importer)) if data_importers.contains(&importer) => "data_2hop",
+                _ => "import",
+            }
+            .to_string(),
         };
-        let rank = |reason: &str| match reason {
-            "direct" => 0,
-            "mock" => 1,
-            "sibling" => 2,
-            "barrel" => 3,
-            _ => 4,
+        let rank = reason_rank;
+        // Nearest first: import distance, then how much of the directory path
+        // the file shares with the target, then the path for a stable order.
+        let proximity = |candidate: &str| {
+            std::cmp::Reverse(
+                candidate
+                    .split('/')
+                    .zip(path.split('/'))
+                    .take_while(|(a, b)| a == b)
+                    .count(),
+            )
+        };
+        let order = |a: &RelatedHit, b: &RelatedHit| {
+            (
+                reached_rank(&a.reached),
+                rank(&a.reason),
+                proximity(&a.path),
+                &a.path,
+            )
+                .cmp(&(
+                    reached_rank(&b.reached),
+                    rank(&b.reason),
+                    proximity(&b.path),
+                    &b.path,
+                ))
         };
         let mut importers: Vec<RelatedHit> = code.into_iter().map(hit).collect();
-        importers.sort_by(|a, b| (rank(&a.reason), &a.path).cmp(&(rank(&b.reason), &b.path)));
+        importers.sort_by(order);
         let mut tests: Vec<RelatedHit> = test_hits.into_iter().map(hit).collect();
-        tests.sort_by(|a, b| (rank(&a.reason), &a.path).cmp(&(rank(&b.reason), &b.path)));
+        tests.sort_by(order);
         docs.sort_by(|a, b| a.path.cmp(&b.path));
+        let (importers_total, tests_total, docs_total) = (importers.len(), tests.len(), docs.len());
+        importers.truncate(MAX_RELATED_PER_LIST);
+        tests.truncate(MAX_RELATED_PER_LIST);
+        docs.truncate(MAX_RELATED_PER_LIST);
+        let truncated = importers_total > MAX_RELATED_PER_LIST
+            || tests_total > MAX_RELATED_PER_LIST
+            || docs_total > MAX_RELATED_PER_LIST;
         Related {
             path: path.to_string(),
             known: true,
@@ -395,7 +583,48 @@ impl<'a> ImportQuery<'a> {
             importers,
             tests,
             docs,
+            importers_total,
+            tests_total,
+            docs_total,
+            truncated,
+            scope_wide: self.scope_wide(path),
         }
+    }
+
+    /// The directory a configuration file governs, with how many tests of its
+    /// ecosystem live there. `None` for any other file.
+    pub fn scope_wide(&self, path: &str) -> Option<ScopeWide> {
+        let (kind, ecosystem) = scope_wide_kind(path)?;
+        let scope = path.rsplit_once('/').map_or("", |(directory, _)| directory);
+        let prefix = format!("{scope}/");
+        let wanted = if ecosystem == "python" {
+            Lang::Python
+        } else {
+            // TypeScript and JavaScript tests are governed alike.
+            Lang::JavaScript
+        };
+        let tests_in_scope = self
+            .map
+            .files
+            .iter()
+            .filter(|file| file.class == FileClass::Test)
+            .filter(|file| {
+                (file.lang == wanted
+                    || (wanted == Lang::JavaScript && file.lang == Lang::TypeScript))
+                    && (scope.is_empty() || file.path.starts_with(&prefix))
+            })
+            .count();
+        Some(ScopeWide {
+            file: path.to_string(),
+            scope: if scope.is_empty() {
+                ".".into()
+            } else {
+                scope.into()
+            },
+            kind: kind.into(),
+            ecosystem: ecosystem.into(),
+            tests_in_scope,
+        })
     }
 
     /// Test files whose name pairs with `target`'s.
@@ -1121,5 +1350,118 @@ mod tests {
     fn root_requires_a_well_formed_uuid() {
         assert!(main_graph_root("").is_none());
         assert!(main_graph_root("../escape").is_none());
+    }
+
+    fn hub_map(tests: usize) -> ImportMap {
+        let file = |path: String, class, refs| MapFile {
+            path,
+            class,
+            lang: Lang::TypeScript,
+            oid: [0; 20],
+            refs,
+        };
+        let mut files = vec![file("pkg/a/hub.ts".into(), FileClass::Source, vec![])];
+        for number in 0..tests {
+            // Half sit beside the hub, half far away.
+            let path = if number % 2 == 0 {
+                format!("pkg/a/t{number:04}.test.ts")
+            } else {
+                format!("zzz/far/t{number:04}.test.ts")
+            };
+            files.push(file(
+                path,
+                FileClass::Test,
+                vec![RawRef {
+                    kind: EdgeKind::Import,
+                    spec: "hub".into(),
+                    names: Vec::new(),
+                    targets: vec![0],
+                }],
+            ));
+        }
+        ImportMap {
+            schema: MAIN_GRAPH_SCHEMA_VERSION,
+            config_fingerprint: String::new(),
+            files,
+        }
+    }
+
+    #[test]
+    fn a_hub_lists_at_most_the_cap_nearest_first_and_reports_the_total() {
+        let mut map = hub_map(1_500);
+        map.files.sort_by(|a, b| a.path.cmp(&b.path));
+        let related = map.query().related("pkg/a/hub.ts");
+        assert_eq!(related.tests_total, 1_500);
+        assert_eq!(related.tests.len(), MAX_RELATED_PER_LIST);
+        assert!(related.truncated);
+        // The 750 files beside the hub come before any distant one.
+        assert!(
+            related.tests[..750]
+                .iter()
+                .all(|hit| hit.path.starts_with("pkg/a/")),
+            "{:?}",
+            &related.tests[..3]
+        );
+        let under = hub_map(10);
+        let small = under.query().related("pkg/a/hub.ts");
+        assert!(!small.truncated);
+        assert_eq!((small.tests_total, small.tests.len()), (10, 10));
+    }
+
+    #[test]
+    fn configuration_files_that_govern_a_directory_are_scope_wide() {
+        for (path, kind, ecosystem) in [
+            ("package.json", "package_manifest", "javascript"),
+            ("apps/web/package.json", "package_manifest", "javascript"),
+            ("pnpm-lock.yaml", "lockfile", "javascript"),
+            ("tsconfig.base.json", "ts_config", "javascript"),
+            ("vite.config.ts", "build_or_test_config", "javascript"),
+            ("vitest.config.ts", "build_or_test_config", "javascript"),
+            (
+                "vitest.admin-testing.config.ts",
+                "build_or_test_config",
+                "javascript",
+            ),
+            ("jest.config.js", "build_or_test_config", "javascript"),
+            ("backend/conftest.py", "python_test_config", "python"),
+            ("pytest.ini", "python_test_config", "python"),
+            ("pyproject.toml", "python_test_config", "python"),
+            ("uv.lock", "lockfile", "python"),
+        ] {
+            assert_eq!(scope_wide_kind(path), Some((kind, ecosystem)), "{path}");
+        }
+        for path in [
+            "src/vite.ts",
+            "config/budgets.json",
+            "src/vitest.setup.ts",
+            "src/config.ts",
+            "docs/package.md",
+            "src/viteish.config.ts",
+        ] {
+            assert_eq!(scope_wide_kind(path), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_scope_wide_file_reports_its_directory_and_how_many_tests_it_governs() {
+        let mut map = hub_map(6);
+        map.files.push(MapFile {
+            path: "pkg/a/package.json".into(),
+            class: FileClass::Config,
+            lang: Lang::Unparsed,
+            oid: [0; 20],
+            refs: Vec::new(),
+        });
+        map.files.sort_by(|a, b| a.path.cmp(&b.path));
+        let related = map.query().related("pkg/a/package.json");
+        let scope = related.scope_wide.expect("package.json is scope-wide");
+        assert_eq!(scope.scope, "pkg/a");
+        assert_eq!(scope.kind, "package_manifest");
+        assert_eq!(scope.tests_in_scope, 3);
+        assert!(
+            related.tests.is_empty(),
+            "the governed tests are not listed"
+        );
+        assert!(map.query().related("pkg/a/hub.ts").scope_wide.is_none());
     }
 }

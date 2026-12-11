@@ -243,7 +243,12 @@ The target in acceptance is 20 s, to leave headroom on a loaded host.
   `[graph] test_globs` from config.
 - **Out-edges per file**, with a kind: `import`, `type_import`, `dynamic`, `mock` (`vi.mock`, `jest.mock`,
   `vi.importActual`), `reexport`, `doc_link` (markdown `](path)` and backticked repository paths), `py_local`
-  (function-local import).
+  (function-local import), `data_ref` (schema 2: a JSON import, or a string literal in TS/JS/Python that names a
+  tracked data file: `readFileSync('config/x.json')`, `new URL('./x.json', import.meta.url)`,
+  `Path(__file__).parent / 'x.json'`).
+  - A `data_ref` is recorded only when the literal resolves to a tracked file: beside the file that names it, or
+    from the repository root when it has a directory part. A bare name is looked up beside the file only. Globs,
+    placeholders, URLs, absolute paths and unresolved literals make no edge.
   - The measured redb misses function-local Python imports (`transition_break_glass_log_review`).
   - Mockup's own vitest-related graph misses `import type` and `vi.importActual` (Mockup:
     `scripts/quality/lib/pr-vitest-related.mjs:105-121`, incident #5919).
@@ -265,7 +270,16 @@ The target in acceptance is 20 s, to leave headroom on a loaded host.
   - tests = test files within 2 import hops, barrels transparent, plus naming-convention siblings (`foo.ts` ↔
     `foo.test.ts`, `x.py` ↔ `tests/test_x.py`);
   - docs = files with `doc_link` edges to f;
-  - importers = direct non-test, non-doc importers.
+  - importers = direct non-test, non-doc importers;
+  - ranking and cap: each list is ordered by import distance (`direct`, `data`, `mock`, `sibling`, `barrel`,
+    `two_hop`), then by shared directory prefix with the queried file, then by path, and holds at most 1,000 entries.
+    The answer carries `importers_total`, `tests_total`, `docs_total` and `truncated`, so a hub utility reports its
+    real count instead of listing thousands;
+  - `scope_wide`: a configuration file that governs a directory (`package.json`, lockfiles, `tsconfig*.json`, Vite,
+    Vitest, Jest, Babel, webpack, Playwright and similar configs, `pyproject.toml`, `pytest.ini`, `setup.cfg`,
+    `tox.ini`, `conftest.py`) gets `{file, scope, kind, ecosystem, tests_in_scope}`. It means "everything under
+    `scope` may be affected" and the governed tests are counted, never listed. The marker is conservative: a
+    `package.json` change that touches no dependency still sets it.
 
 Should phase 1 skip the full symbol graph entirely? **Yes.** Nothing in phases 1-4 depends on it, and its measured
 precision would make a push-time block noisy, which teaches agents to ignore it.
