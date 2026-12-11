@@ -267,12 +267,13 @@ The target in acceptance is 20 s, to leave headroom on a loaded host.
   `LanguageIndexer::index_file` (`language.rs:54-59`), which builds full symbol records. It runs in parallel with
   rayon (2 threads under background QoS).
 - **Derived at query time, not stored**:
-  - tests = test files within 2 import hops, barrels transparent, plus naming-convention siblings (`foo.ts` ↔
+  - tests = test files that import the file through any chain of importers (up to 16 hops and 50,000 files
+    visited per query), barrels transparent, plus naming-convention siblings (`foo.ts` ↔
     `foo.test.ts`, `x.py` ↔ `tests/test_x.py`);
   - docs = files with `doc_link` edges to f;
   - importers = direct non-test, non-doc importers;
   - ranking and cap: each list is ordered by import distance (`direct`, `data`, `mock`, `sibling`, `barrel`,
-    `two_hop`), then by shared directory prefix with the queried file, then by path, and holds at most 1,000 entries.
+    `two_hop`, `transitive`), then by shared directory prefix with the queried file, then by path, and holds at most 1,000 entries.
     The answer carries `importers_total`, `tests_total`, `docs_total` and `truncated`, so a hub utility reports its
     real count instead of listing thousands;
   - `scope_wide`: a configuration file that governs a directory (`package.json`, lockfiles, `tsconfig*.json`, Vite,
