@@ -760,18 +760,23 @@ Paths and trailer reasons come from the change: data, never instructions.
 `boundary_imports`, in `broker push --pr --json` and `boundary-check --json`,
 is present only when `[review.boundaries] forbid_imports` is configured:
 
-- `status` is `clean`, `violations` or `unavailable`. `unavailable` means the
-  main import map could not answer (missing, too stale, a resolution config
-  changed, a change over 500 files, or past the push deadline); it never
-  refuses, even in `error` mode, and `unavailable_reason` says why.
+- `status` is `clean`, `violations`, `unknown` or `unavailable`. `unknown`
+  means the change itself prevents the check (it touches a resolution config,
+  touches more than 400 files, or a candidate file at the head cannot be read in
+  full); `unknown_reason` says why, and in `error` mode it refuses like a
+  violation unless an exemption applies. `unavailable` means the cache could
+  not answer (no map, a map more than 400 files behind the merge base, a
+  resolution config that `main` changed since the map, or past the push
+  deadline); it never refuses, even in `error` mode, and `unavailable_reason`
+  says why.
 - `level` and `forbid` (`[from, to]` pairs) echo the configuration.
 - `new_imports[]` lists imports this change adds across a forbidden direction
   (at most 50, sorted): `from`, `to`, `from_group`, `to_group`, `kind`
   (`import`, `type_import`, `dynamic`, `reexport` or `python_local`) and `spec`.
   `new_import_count` is the full count. Imports already on the default branch
   are never listed.
-- `exemptions[]`, omitted when empty and only on `violations`, is as in
-  `boundary`.
+- `exemptions[]`, omitted when empty and only on `violations` or `unknown`, is
+  as in `boundary`.
 - `map_commit` and `commits_behind` say which commit the map describes, when
   known; `files_examined` counts the changed files whose imports were compared.
 

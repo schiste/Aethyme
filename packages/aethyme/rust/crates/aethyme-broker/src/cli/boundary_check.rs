@@ -209,10 +209,10 @@ fn report_existing_imports(
     for import in &existing.examples {
         out!(
             "  {} -> {} [{}: `{}`]",
-            import.from,
-            import.to,
-            import.kind,
-            import.spec
+            crate::boundaries::printable(&import.from),
+            crate::boundaries::printable(&import.to),
+            crate::boundaries::printable(&import.kind),
+            crate::boundaries::printable(&import.spec)
         );
     }
     if existing.total > existing.examples.len() {

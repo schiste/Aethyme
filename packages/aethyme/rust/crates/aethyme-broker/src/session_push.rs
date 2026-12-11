@@ -1325,6 +1325,14 @@ impl Broker {
             .as_ref()
             .and_then(|policy| policy.boundaries.as_ref())
             .is_some_and(|boundaries| boundaries.level == crate::BoundaryLevel::Error);
+        // A stacked session's pull request is measured against its parent
+        // branch, the same base the pull request targets, so the parent's
+        // crossing is not charged to the child and the parent's exemption does
+        // not cover it.
+        let boundary_base: String = stacked_base.as_ref().map_or_else(
+            || default.tracking_ref.clone(),
+            |stacked| stacked.compare_ref.clone(),
+        );
         let mut measured_boundary: Option<crate::BoundaryFinding> = None;
         let mut measured_imports: Option<crate::ImportBoundaryFinding> = None;
         if size_error || boundary_error {
@@ -1369,19 +1377,14 @@ impl Broker {
                 .as_ref()
                 .expect("boundary error mode implies a boundary policy");
             let measure = |labels: &[String]| {
-                measure_boundary(
-                    &main_root,
-                    &default.tracking_ref,
-                    &head,
-                    size_policy,
-                    labels,
-                )
-                .map_err(|error| {
-                    refused(format!(
-                        "could not measure [review.boundaries] in error mode: {error}; \
+                measure_boundary(&main_root, &boundary_base, &head, size_policy, labels).map_err(
+                    |error| {
+                        refused(format!(
+                            "could not measure [review.boundaries] in error mode: {error}; \
                              nothing was pushed"
-                    ))
-                })
+                        ))
+                    },
+                )
             };
             let mut finding = measure(&[])?.ok_or_else(|| {
                 refused("could not measure [review.boundaries] in error mode; nothing was pushed")
@@ -1394,6 +1397,7 @@ impl Broker {
                     &main_root,
                     &target.display_slug,
                     &session.branch,
+                    self.recorded_open_pull_request(session_id, &target.display_slug),
                 ) {
                     finding = measure(&labels)?.unwrap_or(finding);
                 }
@@ -1407,9 +1411,10 @@ impl Broker {
             measured_boundary = Some(finding);
             // Imports the change adds across a forbidden direction. A graph
             // that cannot answer reports `unavailable` and lets the push
-            // through; only a violation it saw refuses.
+            // through; a violation it saw, or a change it cannot check
+            // because of the change itself (`unknown`), refuses.
             let mut imports =
-                measure_import_boundary(&main_root, &default.tracking_ref, &head, size_policy, &[])
+                measure_import_boundary(&main_root, &boundary_base, &head, size_policy, &[])
                     .map_err(|error| {
                         refused(format!(
                             "could not read the exemptions for [review.boundaries] in error mode: \
@@ -1418,19 +1423,19 @@ impl Broker {
                     })?;
             if imports
                 .as_ref()
-                .is_some_and(|finding| finding.is_unexempted_violation())
+                .is_some_and(|finding| finding.needs_exemption())
                 && !boundaries.exempt_labels.is_empty()
                 && let Some(labels) = read_branch_pull_request_labels(
                     &main_root,
                     &target.display_slug,
                     &session.branch,
+                    self.recorded_open_pull_request(session_id, &target.display_slug),
                 )
             {
                 // Same as the group check: read the pull request's labels only
                 // on the refusal path, so the common push pays for no read.
                 // The graph answer is kept; only the exemptions are redone.
-                if let Ok(evidence) =
-                    boundary_evidence(&main_root, &default.tracking_ref, &head, &labels)
+                if let Ok(evidence) = boundary_evidence(&main_root, &boundary_base, &head, &labels)
                 {
                     imports = imports.map(|finding| finding.with_exemptions(boundaries, &evidence));
                 }
@@ -1845,8 +1850,9 @@ impl Broker {
         };
         let boundary = if open_pr {
             measured_boundary.or_else(|| {
+                let _span = crate::phase_telemetry::span("review_boundary_warning_measure");
                 review_size_policy.as_ref().and_then(|policy| {
-                    measure_boundary(&main_root, &default.tracking_ref, &head, policy, &[])
+                    measure_boundary(&main_root, &boundary_base, &head, policy, &[])
                         .ok()
                         .flatten()
                 })
@@ -1856,8 +1862,9 @@ impl Broker {
         };
         let boundary_imports = if open_pr {
             measured_imports.or_else(|| {
+                let _span = crate::phase_telemetry::span("review_boundary_warning_measure");
                 review_size_policy.as_ref().and_then(|policy| {
-                    measure_import_boundary(&main_root, &default.tracking_ref, &head, policy, &[])
+                    measure_import_boundary(&main_root, &boundary_base, &head, policy, &[])
                         .ok()
                         .flatten()
                 })
@@ -2301,6 +2308,19 @@ impl Broker {
         Ok(created)
     }
 
+    /// The newest unmerged pull request the broker recorded for this session.
+    fn recorded_open_pull_request(&self, session_id: i64, repository: &str) -> Option<i64> {
+        self.store_ref()
+            .session_pull_request_merges(session_id)
+            .ok()?
+            .iter()
+            .filter(|(recorded, _, merged)| {
+                merged.is_none() && recorded.eq_ignore_ascii_case(repository)
+            })
+            .map(|(_, number, _)| *number)
+            .max()
+    }
+
     pub(crate) fn find_session_pull_request(
         &mut self,
         session_id: i64,
@@ -2446,19 +2466,26 @@ pub(crate) fn measure_boundary(
     if policy.boundaries.is_none() {
         return Ok(None);
     }
-    let output = crate::git::git_command()
-        .current_dir(main_root)
-        .args(["diff", "--numstat", "-z", &format!("{base_ref}...{head}")])
-        .output()
-        .map_err(|error| format!("could not run git diff: {error}"))?;
+    let output = {
+        let _span = crate::phase_telemetry::span("review_boundary_diff");
+        crate::git::git_command()
+            .current_dir(main_root)
+            .args(["diff", "--numstat", "-z", &format!("{base_ref}...{head}")])
+            .output()
+            .map_err(|error| format!("could not run git diff: {error}"))?
+    };
     if !output.status.success() {
         return Err(format!("git diff exited with {}", output.status));
     }
     let files = crate::parse_numstat_z(&String::from_utf8_lossy(&output.stdout));
     let paths: Vec<String> = files.iter().map(|file| file.path.clone()).collect();
     let evidence = boundary_evidence(main_root, base_ref, head, labels)?;
+    let generated = {
+        let _span = crate::phase_telemetry::span("review_boundary_attrs");
+        crate::linguist_generated_paths(main_root, base_ref, &paths)
+    };
     let inputs = crate::ChangeInputs {
-        generated: crate::linguist_generated_paths(main_root, base_ref, &paths),
+        generated,
         files,
         // `git diff` lists the whole change.
         files_complete: true,
@@ -2476,11 +2503,14 @@ fn boundary_evidence(
     head: &str,
     labels: &[String],
 ) -> Result<crate::BoundaryEvidence, String> {
-    let messages = crate::git::git_command()
-        .current_dir(main_root)
-        .args(["log", "--format=%B%x00", &format!("{base_ref}..{head}")])
-        .output()
-        .map_err(|error| format!("could not run git log: {error}"))?;
+    let messages = {
+        let _span = crate::phase_telemetry::span("review_boundary_evidence_log");
+        crate::git::git_command()
+            .current_dir(main_root)
+            .args(["log", "--format=%B%x00", &format!("{base_ref}..{head}")])
+            .output()
+            .map_err(|error| format!("could not run git log: {error}"))?
+    };
     if !messages.status.success() {
         return Err(format!("git log exited with {}", messages.status));
     }
@@ -2528,33 +2558,80 @@ pub(crate) fn measure_import_boundary(
     Ok(Some(finding.with_exemptions(boundaries, &evidence)))
 }
 
-/// The labels of the open pull request whose head is `branch`, read-only;
-/// `None` when they cannot be read.
+/// The labels of this session's open pull request, read-only; `None` when
+/// they cannot be read.
+///
+/// `gh pr list --head <branch>` matches the branch name in any repository, so
+/// a fork's pull request with the same branch name could stand in for ours and
+/// lend its labels. The pull request number the broker recorded is looked up
+/// directly; with none recorded, only a same-repository pull request is taken.
 fn read_branch_pull_request_labels(
     main_root: &Path,
     repository: &str,
     branch: &str,
+    recorded: Option<i64>,
 ) -> Option<Vec<String>> {
-    let output = std::process::Command::new("gh")
-        .current_dir(main_root)
-        .args([
-            "pr", "list", "--repo", repository, "--head", branch, "--state", "open", "--json",
-            "labels", "--limit", "1",
-        ])
+    let mut command = std::process::Command::new("gh");
+    command.current_dir(main_root);
+    match recorded {
+        Some(number) => command.args([
+            "pr",
+            "view",
+            &number.to_string(),
+            "--repo",
+            repository,
+            "--json",
+            "labels,headRefName,isCrossRepository,state",
+        ]),
+        None => command.args([
+            "pr",
+            "list",
+            "--repo",
+            repository,
+            "--head",
+            branch,
+            "--state",
+            "open",
+            "--json",
+            "labels,headRefName,isCrossRepository,state",
+            "--limit",
+            "30",
+        ]),
+    };
+    let output = command
         .output()
         .ok()
         .filter(|output| output.status.success())?;
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
-    Some(
-        value
-            .as_array()?
-            .first()?
-            .get("labels")?
-            .as_array()?
-            .iter()
-            .filter_map(|label| label.get("name")?.as_str().map(String::from))
-            .collect(),
-    )
+    labels_of_same_repository_pull_request(&value, branch)
+}
+
+/// The labels of the first same-repository open pull request on `branch` in
+/// `gh pr view` (an object) or `gh pr list` (an array) output.
+fn labels_of_same_repository_pull_request(
+    value: &serde_json::Value,
+    branch: &str,
+) -> Option<Vec<String>> {
+    let candidates: Vec<&serde_json::Value> = match value {
+        serde_json::Value::Array(items) => items.iter().collect(),
+        object => vec![object],
+    };
+    candidates.into_iter().find_map(|pr| {
+        let ours = pr["headRefName"].as_str() == Some(branch)
+            && pr["isCrossRepository"].as_bool() == Some(false)
+            && pr["state"]
+                .as_str()
+                .is_some_and(|state| state.eq_ignore_ascii_case("open"));
+        ours.then(|| {
+            pr.get("labels")?.as_array().map(|labels| {
+                labels
+                    .iter()
+                    .filter_map(|label| label.get("name")?.as_str().map(String::from))
+                    .collect()
+            })
+        })
+        .flatten()
+    })
 }
 
 #[cfg(test)]
@@ -2577,6 +2654,40 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_fork_pull_request_with_our_branch_name_lends_no_labels() {
+        let list = serde_json::json!([
+            {"headRefName": "agent/x", "isCrossRepository": true, "state": "OPEN",
+             "labels": [{"name": "aethyme/boundary-exempt"}]},
+            {"headRefName": "agent/x", "isCrossRepository": false, "state": "OPEN",
+             "labels": [{"name": "bug"}]}
+        ]);
+        assert_eq!(
+            labels_of_same_repository_pull_request(&list, "agent/x"),
+            Some(vec!["bug".to_string()])
+        );
+        let only_fork = serde_json::json!([
+            {"headRefName": "agent/x", "isCrossRepository": true, "state": "OPEN",
+             "labels": [{"name": "aethyme/boundary-exempt"}]}
+        ]);
+        assert_eq!(
+            labels_of_same_repository_pull_request(&only_fork, "agent/x"),
+            None
+        );
+        let view = serde_json::json!(
+            {"headRefName": "agent/x", "isCrossRepository": false, "state": "OPEN",
+             "labels": [{"name": "a"}]}
+        );
+        assert_eq!(
+            labels_of_same_repository_pull_request(&view, "agent/x"),
+            Some(vec!["a".to_string()])
+        );
+        assert_eq!(
+            labels_of_same_repository_pull_request(&view, "agent/other"),
+            None
+        );
+    }
 
     #[test]
     fn push_reuses_only_a_successful_default_branch_fetch_inside_the_window() {

@@ -5,12 +5,23 @@
 //! `frontend` must not import a file in group `backend`. The check:
 //!
 //! 1. loads the map of the default branch at commit G;
-//! 2. records, for every file the change adds, modifies or renames, the files
-//!    it imports in that map (a rename's source for a renamed file);
-//! 3. patches the map from G to the pushed head H with push-time overlay
-//!    ([`overlay_to_head`]), so the answer is exact for H;
+//! 2. patches it to the merge base M of the change (push-time overlay,
+//!    [`overlay_to_head`]) and records, for every file the change adds,
+//!    modifies or renames, which imports of the file's *old* path (a rename's
+//!    source) were already forbidden, in which direction;
+//! 3. patches the map from M to the pushed head H, so the answer is exact for H;
 //! 4. reports the imports of those files at H that are in a forbidden
-//!    direction and were **not** in step 2.
+//!    direction and were **not** already forbidden in step 2.
+//!
+//! An edge is pre-existing only if the same `(from, target)` pair was already
+//! forbidden in the same direction under the *old* path's groups. A file that
+//! moves into a group therefore brings its imports with it: renaming
+//! `shared/client.ts` (which imports `backend/db.ts`) to `frontend/client.ts`
+//! adds a frontend to backend edge, because at `shared/client.ts` the same
+//! import was not one.
+//!
+//! The baseline is the merge base, not the map's commit, so an import `main`
+//! added after the map was built is not blamed on the change.
 //!
 //! Debt already on the default branch is never reported by the push check:
 //! only imports this change adds. `boundary-check --report-existing`
@@ -21,43 +32,69 @@
 //! function-local Python imports. Not counted: mocks, Markdown links and
 //! string literals naming data files. An import of a barrel is an import of the
 //! barrel file; what the barrel re-exports is judged where the re-export is
-//! written.
+//! written. An edge that reaches a forbidden group *through* a neutral or
+//! `shared` barrel (`frontend -> shared/index.ts -> backend/db.ts`) is
+//! therefore not attributed to the importer: the frontend file imports a
+//! shared file, which is allowed, and the `shared` barrel is the file that
+//! imports `backend`. Keep barrels that re-export a forbidden group out of
+//! `shared`.
 //!
-//! # Unavailable data never blocks
+//! # Unknown and unavailable
 //!
-//! When the map is missing, trails the pushed head by more files than the
-//! push overlay allows, a resolution config (`tsconfig`, `package.json`,
-//! Python root marker) differs, the change is larger than this check
-//! examines, or the work misses its deadline, the finding is `unavailable`
-//! with the reason. Even `level = "error"` lets the push through. This is a
-//! deliberate difference from the group check in [`crate::boundaries`], which
-//! refuses a change it cannot measure: path classification is a pure function
-//! of the diff and always possible, while the graph is a derived, host-local
-//! cache that is cold on a fresh machine and stale for a while after main
-//! moves. Blocking on it would stop every push exactly when nothing is wrong.
-//! The finding says it was not checked, so the gap is visible, never silent.
+//! The check can fail to answer for two different reasons, and they are not
+//! treated alike.
+//!
+//! * `unknown`: the **change itself** prevents the check. It touches a
+//!   resolution config (`tsconfig`, `package.json`, a Python root marker),
+//!   has more files than this check examines or the overlay can patch, or a
+//!   candidate file at the head was too large to parse, had a specifier too
+//!   long to keep, or nests too deeply to read. The author controls every one
+//!   of these, so letting them through would make the check a thing a change
+//!   can switch off. In `level = "error"` an `unknown` finding refuses the
+//!   push like the group check refuses a change it cannot measure, and the
+//!   same exemption (`Boundary-Exempt:` trailer or `exempt_labels` label)
+//!   lifts it.
+//! * `unavailable`: the **cache** could not answer. There is no map, the map
+//!   trails the merge base by more files than the overlay patches, a
+//!   resolution config differs between the map and the merge base because
+//!   `main` changed it, or the work missed its deadline. The graph is a
+//!   derived, host-local cache that is cold on a fresh machine and stale for a
+//!   while after `main` moves; blocking on it would stop every push exactly
+//!   when nothing is wrong, so even `error` lets the push through. The finding
+//!   says it was not checked, so the gap is visible, never silent.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use aethyme_graph_indexer::import_map::affects_resolution;
-use aethyme_graph_storage::main_graph::{EdgeKind, ImportMap};
+use aethyme_graph_indexer::import_map::{
+    BlobReader, MAX_PARSE_BYTES, affects_resolution, extract_refs_checked, lang_of,
+};
+use aethyme_graph_storage::main_graph::{EdgeKind, ImportMap, Lang};
 use serde::{Deserialize, Serialize};
 
-use crate::boundaries::{BoundaryEvidence, BoundaryExemption, BoundaryLevel, BoundaryPolicy};
+use crate::boundaries::{
+    BoundaryEvidence, BoundaryExemption, BoundaryLevel, BoundaryPolicy, printable,
+};
 use crate::main_graph;
 use crate::phase_telemetry;
 use crate::push_related::{
-    Change, DEADLINE, OVERLAY_CAP, RawChange, diff_name_status, diff_raw, merge_base,
-    overlay_to_head,
+    Change, OVERLAY_CAP, blob_sizes, diff_name_status, diff_raw, merge_base, overlay_to_head,
+    tree_oids,
 };
 
-/// The check is dropped, and the finding is `unavailable`, past this: the
-/// same budget as the push's related-files block.
-pub const IMPORT_CHECK_DEADLINE: Duration = DEADLINE;
-/// Changed files examined; a larger change is `unavailable`.
+/// Stack of the check's worker thread: the parsers recurse per bracket level,
+/// and the default thread stack is too small for the nesting they accept.
+const WORKER_STACK_BYTES: usize = 64 * 1024 * 1024;
+
+/// The check is dropped, and the finding is `unavailable`, past this. Unlike
+/// the push's advisory related-files block (`push_related::DEADLINE`, 250 ms), this check
+/// enforces: a missed deadline lets a violation through unseen, and the work
+/// (merge base, two raw tree diffs, reading the candidates, two overlays) spans
+/// several `git` children that a loaded host stretches past 250 ms.
+pub const IMPORT_CHECK_DEADLINE: Duration = Duration::from_millis(2000);
+/// Changed files examined; a larger change is `unknown`.
 pub const MAX_CHANGED_EXAMINED: usize = 500;
 /// New imports listed in a finding; the count is always complete.
 pub const MAX_LISTED: usize = 50;
@@ -108,6 +145,9 @@ pub enum ImportCheckStatus {
     Violations,
     /// The graph could not answer; see `unavailable_reason`. Never blocks.
     Unavailable,
+    /// The change itself prevents the check; see `unknown_reason`. Error mode
+    /// refuses it unless an exemption applies.
+    Unknown,
 }
 
 impl ImportCheckStatus {
@@ -116,6 +156,7 @@ impl ImportCheckStatus {
             Self::Clean => "clean",
             Self::Violations => "violations",
             Self::Unavailable => "unavailable",
+            Self::Unknown => "unknown",
         }
     }
 }
@@ -136,6 +177,9 @@ pub struct ImportBoundaryFinding {
     pub exemptions: Vec<BoundaryExemption>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unavailable_reason: Option<String>,
+    /// Why the change could not be checked, when `status` is `unknown`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown_reason: Option<String>,
     /// The commit the map describes, and how far behind the default branch it
     /// is, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -147,12 +191,11 @@ pub struct ImportBoundaryFinding {
 }
 
 impl ImportBoundaryFinding {
-    /// Error mode refuses only on newly added forbidden imports it saw and
-    /// that nothing exempts. `unavailable` never refuses.
+    /// Error mode refuses a newly added forbidden import it saw, and a change
+    /// it could not check because of the change itself, unless an exemption
+    /// applies. `unavailable` (the cache could not answer) never refuses.
     pub fn refuses_in_error_mode(&self) -> bool {
-        self.level == BoundaryLevel::Error
-            && self.status == ImportCheckStatus::Violations
-            && self.exemptions.is_empty()
+        self.level == BoundaryLevel::Error && self.needs_exemption()
     }
 
     /// Whether the finding is worth showing at all.
@@ -160,14 +203,21 @@ impl ImportBoundaryFinding {
         self.level != BoundaryLevel::Off && self.status != ImportCheckStatus::Clean
     }
 
-    /// Whether the change adds a forbidden import nothing exempts.
-    pub fn is_unexempted_violation(&self) -> bool {
-        self.status == ImportCheckStatus::Violations && self.exemptions.is_empty()
+    /// Whether the change adds a forbidden import, or cannot be checked
+    /// because of itself, and nothing exempts it.
+    pub fn needs_exemption(&self) -> bool {
+        matches!(
+            self.status,
+            ImportCheckStatus::Violations | ImportCheckStatus::Unknown
+        ) && self.exemptions.is_empty()
     }
 
-    /// Record the exemptions that apply to a violation.
+    /// Record the exemptions that apply to a violation or an unknown.
     pub fn with_exemptions(mut self, policy: &BoundaryPolicy, evidence: &BoundaryEvidence) -> Self {
-        if self.status == ImportCheckStatus::Violations {
+        if matches!(
+            self.status,
+            ImportCheckStatus::Violations | ImportCheckStatus::Unknown
+        ) {
             self.exemptions = policy.exemptions(evidence);
         }
         self
@@ -178,62 +228,93 @@ impl ImportBoundaryFinding {
             ImportCheckStatus::Clean => "No forbidden import is added.".to_string(),
             ImportCheckStatus::Unavailable => format!(
                 "Forbidden imports were not checked: {}.",
-                self.unavailable_reason.as_deref().unwrap_or("unavailable")
+                printable(self.unavailable_reason.as_deref().unwrap_or("unavailable"))
+            ),
+            ImportCheckStatus::Unknown => format!(
+                "Forbidden imports could not be checked because of this change: {}.{}",
+                printable(self.unknown_reason.as_deref().unwrap_or("unknown")),
+                self.exemption_suffix()
             ),
             ImportCheckStatus::Violations => {
                 let mut line = format!("{} forbidden import(s) added", self.new_import_count);
                 if let Some(first) = self.new_imports.first() {
                     line.push_str(&format!(
                         " (e.g. `{}` imports `{}`: {} must not import {})",
-                        first.from, first.to, first.from_group, first.to_group
+                        printable(&first.from),
+                        printable(&first.to),
+                        printable(&first.from_group),
+                        printable(&first.to_group)
                     ));
                 }
-                for exemption in &self.exemptions {
-                    line.push_str(&format!(
-                        " - exempt by {} `{}`",
-                        exemption.source, exemption.detail
-                    ));
-                }
+                line.push_str(&self.exemption_suffix());
                 line
             }
         }
     }
 
+    fn exemption_suffix(&self) -> String {
+        self.exemptions
+            .iter()
+            .map(|exemption| {
+                format!(
+                    " - exempt by {} `{}`",
+                    printable(&exemption.source),
+                    printable(&exemption.detail)
+                )
+            })
+            .collect()
+    }
+
     /// The message a refused push or a failed check prints.
     pub fn refusal_message(&self, policy: &BoundaryPolicy) -> String {
-        let mut lines = vec![format!(
-            "this pull request adds {} import(s) across a [review.boundaries] `forbid_imports` direction:",
-            self.new_import_count
-        )];
-        for import in &self.new_imports {
+        let mut lines = Vec::new();
+        if self.status == ImportCheckStatus::Unknown {
             lines.push(format!(
-                "  {} ({}) imports {} ({}) [{}: `{}`]",
-                import.from,
-                import.from_group,
-                import.to,
-                import.to_group,
-                import.kind,
-                import.spec
+                "this change could not be checked against [review.boundaries] `forbid_imports` in \
+                 error mode: {}.",
+                printable(self.unknown_reason.as_deref().unwrap_or("unknown"))
             ));
-        }
-        if self.new_import_count > self.new_imports.len() {
+            lines.push(
+                "A change that touches a resolution config, is very large, or contains a file the \
+                 import reader cannot fully read is refused rather than passed unchecked. Split \
+                 it, or exempt it. To exempt this change,"
+                    .to_string(),
+            );
+        } else {
             lines.push(format!(
-                "  ... and {} more",
-                self.new_import_count - self.new_imports.len()
+                "this pull request adds {} import(s) across a [review.boundaries] `forbid_imports` direction:",
+                self.new_import_count
             ));
+            for import in &self.new_imports {
+                lines.push(format!(
+                    "  {} ({}) imports {} ({}) [{}: `{}`]",
+                    printable(&import.from),
+                    printable(&import.from_group),
+                    printable(&import.to),
+                    printable(&import.to_group),
+                    printable(&import.kind),
+                    printable(&import.spec)
+                ));
+            }
+            if self.new_import_count > self.new_imports.len() {
+                lines.push(format!(
+                    "  ... and {} more",
+                    self.new_import_count - self.new_imports.len()
+                ));
+            }
+            lines.push(
+                "Only imports this change adds are reported; imports already on the default branch are not."
+                    .to_string(),
+            );
+            lines.push(
+                "Move the shared code to a `shared` path, or invert the dependency. To exempt this change,"
+                    .to_string(),
+            );
         }
-        lines.push(
-            "Only imports this change adds are reported; imports already on the default branch are not."
-                .to_string(),
-        );
-        lines.push(
-            "Move the shared code to a `shared` path, or invert the dependency. To exempt this change,"
-                .to_string(),
-        );
         let label = policy
             .exempt_labels
             .first()
-            .map(|label| format!("label the pull request `{label}`, or "))
+            .map(|label| format!("label the pull request `{}`, or ", printable(label)))
             .unwrap_or_default();
         lines.push(format!(
             "{label}add a `Boundary-Exempt: <reason>` trailer to a commit; the exemption is recorded."
@@ -256,9 +337,38 @@ fn unavailable(
         new_import_count: 0,
         exemptions: Vec::new(),
         unavailable_reason: Some(reason),
+        unknown_reason: None,
         map_commit,
         commits_behind,
         files_examined: 0,
+    }
+}
+
+fn unknown(
+    policy: &BoundaryPolicy,
+    reason: String,
+    map_commit: Option<String>,
+    commits_behind: Option<u64>,
+) -> ImportBoundaryFinding {
+    ImportBoundaryFinding {
+        status: ImportCheckStatus::Unknown,
+        unavailable_reason: None,
+        unknown_reason: Some(reason),
+        ..unavailable(policy, String::new(), map_commit, commits_behind)
+    }
+}
+
+/// Why `compute_inner` stopped without an answer.
+enum Stop {
+    /// The cache could not answer; never blocks.
+    Unavailable(String),
+    /// The change prevents the check; refuses in error mode.
+    Unknown(String),
+}
+
+impl From<String> for Stop {
+    fn from(reason: String) -> Self {
+        Self::Unavailable(reason)
     }
 }
 
@@ -331,6 +441,7 @@ pub fn check_new_imports(
         );
         std::thread::Builder::new()
             .name("boundary-imports".into())
+            .stack_size(WORKER_STACK_BYTES)
             .spawn(move || {
                 let _installed = recorder.map(phase_telemetry::install);
                 let finding = compute(
@@ -408,11 +519,82 @@ fn compute(
         &mut context,
     ) {
         Ok(finding) => finding,
-        Err(reason) => {
+        Err(Stop::Unavailable(reason)) => {
             phase_telemetry::add("review_boundary_imports_unavailable", Duration::ZERO);
             unavailable(policy, reason, context.0, context.1)
         }
+        Err(Stop::Unknown(reason)) => {
+            phase_telemetry::add("review_boundary_imports_unknown", Duration::ZERO);
+            unknown(policy, reason, context.0, context.1)
+        }
     }
+}
+
+/// Whether a path is parsed for imports at all.
+fn is_parsed_for_imports(path: &str) -> bool {
+    matches!(
+        lang_of(path),
+        Lang::TypeScript | Lang::JavaScript | Lang::Python
+    )
+}
+
+/// The candidate files whose imports at `head` the map cannot show in full: a
+/// blob over the parse limit is listed but never read, a specifier over the
+/// length limit is dropped, and a file nested past the parser's limit is
+/// skipped. Each reads as "imports nothing", which would pass as clean.
+fn unreadable_candidates(
+    main_root: &Path,
+    head: &str,
+    paths: &[&str],
+) -> Result<Vec<String>, String> {
+    let parsed: Vec<&str> = paths
+        .iter()
+        .copied()
+        .filter(|path| is_parsed_for_imports(path))
+        .collect();
+    if parsed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let found = tree_oids(main_root, head, &parsed)?;
+    let oids: Vec<[u8; 20]> = found.iter().map(|(_, oid)| *oid).collect();
+    let sizes = blob_sizes(main_root, &oids)?;
+    let mut unreadable = Vec::new();
+    let mut to_read: Vec<(&str, [u8; 20])> = Vec::new();
+    for ((path, oid), size) in found.iter().zip(sizes) {
+        if size > MAX_PARSE_BYTES {
+            unreadable.push(path.clone());
+        } else {
+            to_read.push((path.as_str(), *oid));
+        }
+    }
+    let mut reader = main_graph::CatFile::spawn(main_root)?;
+    for chunk in to_read.chunks(128) {
+        let oids: Vec<[u8; 20]> = chunk.iter().map(|(_, oid)| *oid).collect();
+        for ((path, _), blob) in chunk.iter().zip(reader.read_blobs(&oids)?) {
+            let (_, incomplete) = extract_refs_checked(path, lang_of(path), &blob);
+            if incomplete {
+                unreadable.push((*path).to_string());
+            }
+        }
+    }
+    unreadable.sort();
+    Ok(unreadable)
+}
+
+/// The forbidden `(target, from group, to group)` edges `path` has in `map`.
+fn forbidden_edges_of(
+    policy: &BoundaryPolicy,
+    map: &ImportMap,
+    path: &str,
+) -> BTreeSet<(String, String, String)> {
+    imports_of(map, path)
+        .into_iter()
+        .flat_map(|(target, _, _)| {
+            forbidden_pairs(policy, path, &target)
+                .into_iter()
+                .map(move |(from_group, to_group)| (target.clone(), from_group, to_group))
+        })
+        .collect()
 }
 
 fn compute_inner(
@@ -423,7 +605,7 @@ fn compute_inner(
     root_override: Option<PathBuf>,
     deadline: Instant,
     context: &mut (Option<String>, Option<u64>),
-) -> Result<ImportBoundaryFinding, String> {
+) -> Result<ImportBoundaryFinding, Stop> {
     let locator = timed("review_boundary_imports_resolve", deadline, || {
         main_graph::locate_in(main_root, root_override)
     })?;
@@ -439,40 +621,46 @@ fn compute_inner(
     context.1 = loaded.commits_behind;
     let base = merge_base(main_root, base_ref, head)
         .ok_or_else(|| format!("no merge base between {base_ref} and the pushed head"))?;
-    let (changed, raw) = timed("review_boundary_imports_diff", deadline, || {
-        let changed = diff_name_status(main_root, &base, head)?;
-        let raw = if graph_commit == head {
-            Vec::new()
-        } else {
-            diff_raw(main_root, &graph_commit, head)?
-        };
-        Ok((changed, raw))
+    let changed = timed("review_boundary_imports_diff", deadline, || {
+        diff_name_status(main_root, &base, head)
     })?;
+
+    // What the change itself prevents. The author controls every one of
+    // these, so none may pass as "unavailable".
     if changed.len() > MAX_CHANGED_EXAMINED {
-        return Err(format!(
+        return Err(Stop::Unknown(format!(
             "the change touches {} files, more than the {MAX_CHANGED_EXAMINED} this check examines",
             changed.len()
-        ));
+        )));
     }
-    if raw.len() > OVERLAY_CAP {
-        return Err(format!(
-            "the map is {} files behind the pushed head (limit {OVERLAY_CAP})",
-            raw.len()
-        ));
+    if changed.len() > OVERLAY_CAP {
+        return Err(Stop::Unknown(format!(
+            "the change touches {} files, more than the {OVERLAY_CAP} the import map can be \
+             patched for",
+            changed.len()
+        )));
     }
-    if raw
-        .iter()
-        .map(RawChange::path)
-        .chain(changed.iter().map(|(path, _)| path.as_str()))
-        .any(affects_resolution)
-    {
-        return Err("a tsconfig, package.json or Python root marker differs from the map".into());
+    let touched_paths = || {
+        changed.iter().flat_map(|(path, change)| {
+            let source = match change {
+                Change::Renamed { from } => Some(from.as_str()),
+                _ => None,
+            };
+            std::iter::once(path.as_str()).chain(source)
+        })
+    };
+    if let Some(config) = touched_paths().find(|path| affects_resolution(path)) {
+        return Err(Stop::Unknown(format!(
+            "the change touches `{}`, a tsconfig, package.json or Python root marker that \
+             changes how every file resolves",
+            printable(config)
+        )));
     }
 
     // Candidates: added, modified and renamed files whose group starts a
     // forbidden direction. Everything else cannot add a forbidden import.
-    // Each carries the path whose imports in the map are its baseline: itself,
-    // or a rename's source.
+    // Each carries the path whose imports at the merge base are its baseline:
+    // itself, or a rename's source.
     let candidates: Vec<(&str, &str)> = changed
         .iter()
         .filter_map(|(path, change)| match change {
@@ -482,27 +670,96 @@ fn compute_inner(
         })
         .filter(|(path, _)| starts_a_forbidden_direction(policy, path))
         .collect();
+    let unreadable = timed("review_boundary_imports_readable", deadline, || {
+        let paths: Vec<&str> = candidates.iter().map(|(path, _)| *path).collect();
+        unreadable_candidates(main_root, head, &paths)
+    })?;
+    if !unreadable.is_empty() {
+        let shown: Vec<String> = unreadable
+            .iter()
+            .take(3)
+            .map(|path| format!("`{}`", printable(path)))
+            .collect();
+        return Err(Stop::Unknown(format!(
+            "{} file(s) at the pushed head cannot be read in full (over {} bytes, a specifier \
+             over the length limit, or nested too deeply), e.g. {}",
+            unreadable.len(),
+            MAX_PARSE_BYTES,
+            shown.join(", ")
+        )));
+    }
 
-    // What each candidate imports on the default branch.
-    let baseline: BTreeMap<&str, BTreeSet<String>> = candidates
+    // What the cache must cover: the map to the merge base, then the merge
+    // base to the head.
+    let (to_base, to_head) = timed("review_boundary_imports_raw", deadline, || {
+        let to_base = if graph_commit == base {
+            Vec::new()
+        } else {
+            diff_raw(main_root, &graph_commit, &base)?
+        };
+        let to_head = if base == head {
+            Vec::new()
+        } else {
+            diff_raw(main_root, &base, head)?
+        };
+        Ok((to_base, to_head))
+    })?;
+    if to_head.len() > OVERLAY_CAP {
+        return Err(Stop::Unknown(format!(
+            "the change touches {} paths, more than the {OVERLAY_CAP} the import map can be \
+             patched for",
+            to_head.len()
+        )));
+    }
+    if to_head
         .iter()
-        .map(|(_, before)| {
-            (
-                *before,
-                imports_of(&loaded.map, before)
-                    .into_iter()
-                    .map(|(target, _, _)| target)
-                    .collect(),
-            )
-        })
+        .any(|entry| affects_resolution(entry.path.as_str()))
+    {
+        return Err(Stop::Unknown(
+            "the change touches a tsconfig, package.json or Python root marker that changes how \
+             every file resolves"
+                .into(),
+        ));
+    }
+    if to_base.len() > OVERLAY_CAP {
+        return Err(Stop::Unavailable(format!(
+            "the map is {} files behind the merge base (limit {OVERLAY_CAP})",
+            to_base.len()
+        )));
+    }
+    if to_base
+        .iter()
+        .any(|entry| affects_resolution(entry.path.as_str()))
+    {
+        return Err(Stop::Unavailable(
+            "a tsconfig, package.json or Python root marker changed on the default branch since \
+             the map was built"
+                .into(),
+        ));
+    }
+
+    // The map at the merge base: what the change started from.
+    let base_map = if to_base.is_empty() {
+        loaded.map
+    } else {
+        timed("review_boundary_imports_baseline", deadline, || {
+            overlay_to_head(main_root, &base, loaded.map, &to_base)
+        })?
+        .0
+    };
+    // What each candidate's old path already imported across a forbidden
+    // direction, under the old path's groups.
+    let baseline: BTreeMap<&str, BTreeSet<(String, String, String)>> = candidates
+        .iter()
+        .map(|(_, before)| (*before, forbidden_edges_of(policy, &base_map, before)))
         .collect();
 
     // The map at the pushed head.
-    let head_map = if raw.is_empty() {
-        loaded.map
+    let head_map = if to_head.is_empty() {
+        base_map
     } else {
         timed("review_boundary_imports_overlay", deadline, || {
-            overlay_to_head(main_root, head, loaded.map, &raw)
+            overlay_to_head(main_root, head, base_map, &to_head)
         })?
         .0
     };
@@ -512,10 +769,10 @@ fn compute_inner(
         for (path, before) in &candidates {
             let known = &baseline[before];
             for (target, kind, spec) in imports_of(&head_map, path) {
-                if known.contains(&target) {
-                    continue;
-                }
                 for (from_group, to_group) in forbidden_pairs(policy, path, &target) {
+                    if known.contains(&(target.clone(), from_group.clone(), to_group.clone())) {
+                        continue;
+                    }
                     new_imports.insert(ForbiddenImport {
                         from: (*path).to_string(),
                         to: target.clone(),
@@ -543,6 +800,7 @@ fn compute_inner(
         new_import_count: count,
         exemptions: Vec::new(),
         unavailable_reason: None,
+        unknown_reason: None,
         map_commit: Some(graph_commit),
         commits_behind: loaded.commits_behind,
         files_examined: candidates.len(),

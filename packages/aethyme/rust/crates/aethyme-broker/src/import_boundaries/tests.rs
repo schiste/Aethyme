@@ -33,6 +33,11 @@ struct Fixture {
 impl Fixture {
     /// `main` holds one pre-existing forbidden import, `frontend/old.ts`.
     fn new() -> Self {
+        Self::with(&[])
+    }
+
+    /// [`Self::new`], plus `extra` files on `main` before its map is built.
+    fn with(extra: &[(&str, &str)]) -> Self {
         let fixture = Self {
             repo: tempfile::tempdir().unwrap(),
             graph: tempfile::tempdir().unwrap(),
@@ -53,8 +58,35 @@ impl Fixture {
             "backend/server.ts",
             "import { ok } from '../frontend/ok';\nexport const server = ok;\n",
         );
+        for (path, content) in extra {
+            fixture.write(path, content);
+        }
         fixture.publish_main("main");
         fixture
+    }
+
+    /// Move `main` and `origin/main` on with `files`, without rebuilding the
+    /// map: the map now trails the default branch.
+    fn advance_main_without_map(&self, files: &[(String, String)]) -> String {
+        git(&self.root(), &["checkout", "-q", "main"]);
+        for (path, content) in files {
+            self.write(path, content);
+        }
+        let head = self.commit("main moved on");
+        git(
+            &self.root(),
+            &["update-ref", "refs/remotes/origin/main", &head],
+        );
+        head
+    }
+
+    /// A branch named `name` off `start` with `files` written; its head.
+    fn branch_from(&self, start: &str, name: &str, files: &[(&str, &str)]) -> String {
+        git(&self.root(), &["checkout", "-q", "-b", name, start]);
+        for (path, content) in files {
+            self.write(path, content);
+        }
+        self.commit(name)
     }
 
     fn root(&self) -> PathBuf {
@@ -364,21 +396,21 @@ fn a_missing_map_is_unavailable_and_never_blocks_even_in_error_mode() {
     );
 }
 
+const FORBIDDEN_IMPORT: &str = "import { api } from '../backend/api';\nexport const n = api;\n";
+
+fn many_docs(count: usize) -> Vec<(String, String)> {
+    (0..count)
+        .map(|n| (format!("docs/{n}.md"), "x\n".to_string()))
+        .collect()
+}
+
 #[test]
 fn a_map_staler_than_the_overlay_limit_is_unavailable_and_never_blocks() {
     let fixture = Fixture::new();
-    let mut files: Vec<(String, String)> = (0..=OVERLAY_CAP)
-        .map(|n| (format!("docs/{n}.md"), "x\n".to_string()))
-        .collect();
-    files.push((
-        "frontend/new.ts".into(),
-        "import { api } from '../backend/api';\nexport const n = api;\n".into(),
-    ));
-    let borrowed: Vec<(&str, &str)> = files
-        .iter()
-        .map(|(path, content)| (path.as_str(), content.as_str()))
-        .collect();
-    let head = fixture.branch(&borrowed);
+    // `main` moved on by more files than the overlay patches, and the map was
+    // not rebuilt. The change itself is one small file.
+    fixture.advance_main_without_map(&many_docs(OVERLAY_CAP + 1));
+    let head = fixture.branch(&[("frontend/new.ts", FORBIDDEN_IMPORT)]);
     let finding = fixture.check(&head, BoundaryLevel::Error);
     assert_eq!(
         finding.status,
@@ -390,22 +422,69 @@ fn a_map_staler_than_the_overlay_limit_is_unavailable_and_never_blocks() {
             .unavailable_reason
             .as_deref()
             .unwrap()
-            .contains("behind the pushed head"),
+            .contains("behind the merge base"),
         "{finding:?}"
     );
     assert!(!finding.refuses_in_error_mode());
 }
 
 #[test]
-fn a_changed_resolution_config_and_a_missed_deadline_are_unavailable() {
+fn a_change_too_large_to_patch_is_unknown_and_refuses_in_error_mode() {
+    let fixture = Fixture::new();
+    let mut files = many_docs(OVERLAY_CAP + 1);
+    files.push(("frontend/new.ts".into(), FORBIDDEN_IMPORT.into()));
+    let borrowed: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(path, content)| (path.as_str(), content.as_str()))
+        .collect();
+    let head = fixture.branch(&borrowed);
+    let finding = fixture.check(&head, BoundaryLevel::Error);
+    assert_eq!(finding.status, ImportCheckStatus::Unknown, "{finding:?}");
+    assert!(
+        finding.unknown_reason.as_deref().unwrap().contains("files"),
+        "{finding:?}"
+    );
+    assert!(finding.refuses_in_error_mode());
+    assert!(
+        !fixture
+            .check(&head, BoundaryLevel::Warning)
+            .refuses_in_error_mode()
+    );
+    let message = finding.refusal_message(&policy(BoundaryLevel::Error));
+    for needle in [
+        "could not be checked",
+        "Boundary-Exempt:",
+        "aethyme/boundary-exempt",
+    ] {
+        assert!(message.contains(needle), "{needle}: {message}");
+    }
+}
+
+#[test]
+fn a_change_that_touches_a_resolution_config_is_unknown_not_unavailable() {
     let fixture = Fixture::new();
     let head = fixture.branch(&[
         ("tsconfig.json", "{}\n"),
-        (
-            "frontend/new.ts",
-            "import { api } from '../backend/api';\nexport const n = api;\n",
-        ),
+        ("frontend/new.ts", FORBIDDEN_IMPORT),
     ]);
+    let finding = fixture.check(&head, BoundaryLevel::Error);
+    assert_eq!(finding.status, ImportCheckStatus::Unknown, "{finding:?}");
+    assert!(
+        finding
+            .unknown_reason
+            .as_deref()
+            .unwrap()
+            .contains("tsconfig.json"),
+        "{finding:?}"
+    );
+    assert!(finding.refuses_in_error_mode());
+}
+
+#[test]
+fn a_config_that_main_changed_since_the_map_is_unavailable_and_a_missed_deadline_too() {
+    let fixture = Fixture::new();
+    fixture.advance_main_without_map(&[("tsconfig.json".to_string(), "{}\n".to_string())]);
+    let head = fixture.branch(&[("frontend/new.ts", FORBIDDEN_IMPORT)]);
     let finding = fixture.check(&head, BoundaryLevel::Error);
     assert_eq!(
         finding.status,
@@ -427,6 +506,192 @@ fn a_changed_resolution_config_and_a_missed_deadline_are_unavailable() {
 }
 
 #[test]
+fn a_file_too_big_or_too_odd_to_read_is_unknown_never_clean() {
+    let too_big = format!(
+        "import {{ api }} from '../backend/api';\n// {}\n",
+        "x".repeat(MAX_PARSE_BYTES as usize + 10)
+    );
+    let long_spec = format!(
+        "import {{ api }} from '../backend/{}';\nexport const l = api;\n",
+        "a".repeat(1100)
+    );
+    let too_deep = format!(
+        "import {{ api }} from '../backend/api';\nexport const d = {}1{};\n",
+        "(".repeat(300),
+        ")".repeat(300)
+    );
+    for (name, content) in [
+        ("frontend/big.ts", too_big),
+        ("frontend/long.ts", long_spec),
+        ("frontend/deep.ts", too_deep),
+    ] {
+        let fixture = Fixture::new();
+        let head = fixture.branch(&[(name, content.as_str())]);
+        let finding = fixture.check(&head, BoundaryLevel::Error);
+        assert_eq!(
+            finding.status,
+            ImportCheckStatus::Unknown,
+            "{name}: {finding:?}"
+        );
+        assert!(
+            finding.unknown_reason.as_deref().unwrap().contains(name),
+            "{name}: {finding:?}"
+        );
+        assert!(finding.refuses_in_error_mode(), "{name}");
+    }
+}
+
+#[test]
+fn an_exemption_lifts_an_unknown_the_way_it_lifts_a_violation() {
+    let finding = unknown(
+        &policy(BoundaryLevel::Error),
+        "a candidate is too large".into(),
+        None,
+        None,
+    );
+    assert_eq!(finding.status, ImportCheckStatus::Unknown, "{finding:?}");
+    assert!(finding.refuses_in_error_mode());
+    assert!(finding.needs_exemption());
+    let exempt = finding.with_exemptions(
+        &policy(BoundaryLevel::Error),
+        &BoundaryEvidence {
+            labels: Vec::new(),
+            trailer_reason: Some("generated".into()),
+        },
+    );
+    assert_eq!(exempt.exemptions[0].source, "trailer");
+    assert_eq!(exempt.status, ImportCheckStatus::Unknown);
+    assert!(!exempt.refuses_in_error_mode());
+    assert!(exempt.summary_line().contains("exempt by trailer"));
+}
+
+#[test]
+fn a_file_renamed_into_a_group_brings_its_imports_with_it() {
+    // `shared/client.ts` imports `backend/api.ts`: not a forbidden edge there.
+    let fixture = Fixture::with(&[(
+        "shared/client.ts",
+        "import { api } from '../backend/api';\nexport const client = api;\n",
+    )]);
+    git(&fixture.root(), &["checkout", "-q", "-b", "change", "main"]);
+    git(
+        &fixture.root(),
+        &["mv", "shared/client.ts", "frontend/client.ts"],
+    );
+    let head = fixture.commit("move the client into the frontend");
+    let finding = fixture.check(&head, BoundaryLevel::Error);
+    assert_eq!(
+        pairs(&finding),
+        vec![(
+            "frontend/client.ts".into(),
+            "backend/api.ts".into(),
+            "import".into()
+        )],
+        "{finding:?}"
+    );
+    assert!(finding.refuses_in_error_mode());
+}
+
+#[test]
+fn a_backend_file_moved_into_the_frontend_is_a_new_edge() {
+    // The same hole when `allow` lets the groups travel together: the edge
+    // `backend/x.ts -> backend/api.ts` was not forbidden, `frontend/x.ts ->
+    // backend/api.ts` is.
+    let fixture = Fixture::with(&[(
+        "backend/x.ts",
+        "import { api } from '../backend/api';\nexport const x = api;\n",
+    )]);
+    git(&fixture.root(), &["checkout", "-q", "-b", "change", "main"]);
+    git(&fixture.root(), &["mv", "backend/x.ts", "frontend/x.ts"]);
+    let head = fixture.commit("move x");
+    let finding = fixture.check(&head, BoundaryLevel::Error);
+    assert_eq!(
+        pairs(&finding),
+        vec![(
+            "frontend/x.ts".into(),
+            "backend/api.ts".into(),
+            "import".into()
+        )],
+        "{finding:?}"
+    );
+}
+
+#[test]
+fn an_import_main_added_after_the_map_was_built_is_not_blamed_on_the_change() {
+    let fixture = Fixture::new();
+    // After the map, `main` gained `frontend/late.ts`, which already imports
+    // backend. The change only edits its body.
+    fixture.advance_main_without_map(&[(
+        "frontend/late.ts".to_string(),
+        "import { api } from '../backend/api';\nexport const late = api;\n".to_string(),
+    )]);
+    let head = fixture.branch(&[(
+        "frontend/late.ts",
+        "import { api } from '../backend/api';\nexport const late = api + 1;\n",
+    )]);
+    let finding = fixture.check(&head, BoundaryLevel::Error);
+    assert_eq!(finding.status, ImportCheckStatus::Clean, "{finding:?}");
+}
+
+#[test]
+fn a_stacked_change_is_measured_against_its_parent() {
+    let fixture = Fixture::new();
+    let parent = fixture.branch_from("main", "parent", &[("frontend/p.ts", FORBIDDEN_IMPORT)]);
+    let child = fixture.branch_from(
+        "parent",
+        "child",
+        &[("frontend/ok2.ts", "export const ok2 = 1;\n")],
+    );
+    assert_ne!(parent, child);
+    let against_parent = check_new_imports(
+        &fixture.root(),
+        "refs/heads/parent",
+        &child,
+        &policy(BoundaryLevel::Error),
+        Some(fixture.graph.path().to_path_buf()),
+        Duration::from_secs(30),
+    );
+    assert_eq!(
+        against_parent.status,
+        ImportCheckStatus::Clean,
+        "{against_parent:?}"
+    );
+    // Against the default branch the parent's own import would be blamed.
+    let against_main = fixture.check(&child, BoundaryLevel::Error);
+    assert_eq!(against_main.status, ImportCheckStatus::Violations);
+}
+
+#[test]
+fn printed_import_text_loses_control_characters() {
+    let finding = ImportBoundaryFinding {
+        status: ImportCheckStatus::Violations,
+        level: BoundaryLevel::Error,
+        forbid: vec![["frontend".into(), "backend".into()]],
+        new_imports: vec![ForbiddenImport {
+            from: "frontend/\u{1b}[2Jevil.ts".into(),
+            to: "backend/api.ts".into(),
+            from_group: "frontend".into(),
+            to_group: "backend".into(),
+            kind: "import".into(),
+            spec: "../backend/api\r\nFAKE: ok".into(),
+        }],
+        new_import_count: 1,
+        exemptions: Vec::new(),
+        unavailable_reason: None,
+        unknown_reason: None,
+        map_commit: None,
+        commits_behind: None,
+        files_examined: 1,
+    };
+    for text in [
+        finding.refusal_message(&policy(BoundaryLevel::Error)),
+        finding.summary_line(),
+    ] {
+        assert!(!text.contains(['\u{1b}', '\r']), "{text:?}");
+        assert!(!text.contains("api\nFAKE"), "{text:?}");
+    }
+}
+
+#[test]
 fn an_exemption_is_recorded_and_stops_the_refusal() {
     let fixture = Fixture::new();
     let head = fixture.branch(&[(
@@ -435,7 +700,7 @@ fn an_exemption_is_recorded_and_stops_the_refusal() {
     )]);
     let policy = policy(BoundaryLevel::Error);
     let finding = fixture.check(&head, BoundaryLevel::Error);
-    assert!(finding.is_unexempted_violation());
+    assert!(finding.needs_exemption());
 
     let labelled = finding.clone().with_exemptions(
         &policy,

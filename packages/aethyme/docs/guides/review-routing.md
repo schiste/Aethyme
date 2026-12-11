@@ -686,12 +686,20 @@ human's exemption label is never removed by reconciliation.
   **refuses before publishing** a crossed change. The refusal names the groups,
   example paths, the allowed combinations, how to split (one session and pull
   request per group, the dependent one stacked with `--stack-on`) and the
-  exemption route. A change that cannot be measured is refused too, as with
+  exemption route. A stacked session is measured against its parent branch, the
+  base its pull request targets, and only the commits above the parent are
+  searched for a `Boundary-Exempt:` trailer, so a parent's crossing or
+  exemption is neither charged to nor lent to the child. A change that cannot be measured is refused too, as with
   `pr_size`.
 
 **Exemption** is never silent. Either a `Boundary-Exempt: <reason>` trailer on
 any commit of the change (an empty reason declares nothing), or a pull request
-label from `exempt_labels` (compared case-insensitively). Either is recorded
+label from `exempt_labels` (compared case-insensitively). The trailer counts
+only in a commit's trailer block, the final paragraph when every line in it is
+`Key: value`; the same words quoted in the body or in prose declare nothing. A
+`[[review.trigger.rule]]` may not list a label that is in `exempt_labels`
+(under the projection's `label_prefix` too): the configuration is refused at
+load, because the rule would apply the exemption automatically. Either is recorded
 under `boundary.exemptions[]` and shown in the owned comment and the push
 output. A push has no pull request to carry a label until the first one opens,
 so for the first push use the trailer; `broker push` reads the label of an
@@ -758,39 +766,67 @@ it as it does to the path check. A path in `shared` is in no group, so
 importing shared code, or importing from it, is never forbidden.
 
 **Only imports the pull request adds are reported.** The broker reads the
-default branch's import map (`broker advanced main-graph`), compares what each file the
-change adds, modifies or renames imports at the pushed head with what it
-imported in that map (a rename's source for a renamed file), and reports the
-edges that are new and cross a forbidden direction. Debt already on the default
-branch is never reported or refused, so a repository can turn this on without
-first paying it down. Counted: `import`, `import type`, dynamic `import()`,
+default branch's import map (`broker advanced main-graph`), brings it to the
+merge base, compares what each file the change adds, modifies or renames
+imports at the pushed head with what its old path imported there, and reports
+the edges that are new and cross a forbidden direction. An import counts as
+already there only if the same file, target and direction was already
+forbidden under the *old* path's groups: a file moved into a group brings its
+imports with it, so renaming `shared/client.ts` (which imports
+`backend/db.ts`) to `frontend/client.ts` adds a frontend-to-backend edge. The
+baseline is the merge base, not the map's commit, so an import `main` added
+after the map was built is not blamed on the change. A stacked session is
+compared with its parent branch. Debt already on the default branch is never
+reported or refused, so a repository can turn this on without first paying it
+down. Counted: `import`, `import type`, dynamic `import()`,
 `export ... from` (a re-export is an import of its source, judged where it is
 written, not again in every file that imports the barrel), and function-local
 Python imports. Not counted: test mocks, Markdown links and strings naming
-data files.
+data files. An edge that reaches a forbidden group *through* a `shared` or
+otherwise neutral barrel (`frontend` imports `shared/index.ts`, which
+re-exports `backend/db.ts`) is not attributed to the importer: the frontend
+file imports a shared file, which is allowed, and the barrel is the file that
+imports the backend. Keep barrels that re-export a forbidden group out of
+`shared`.
 
 - `warning`: `broker push --pr` prints `Warning: N forbidden import(s) added`
   after it succeeds, and the report carries `boundary_imports`.
 - `error`: `broker push --pr` **refuses before publishing** when the change
-  adds a forbidden import nothing exempts. The refusal lists each edge (file,
-  group, target, group, kind, specifier as written).
+  adds a forbidden import nothing exempts, or cannot be checked because of
+  itself (`unknown`, below). The refusal lists each edge (file, group, target,
+  group, kind, specifier as written) or the reason.
 - Exemption works as for the path check: a `Boundary-Exempt: <reason>` trailer
   or an `exempt_labels` pull request label, recorded under
   `boundary_imports.exemptions[]`.
 
-**An unavailable graph never blocks.** The import map is a derived, host-local
-cache, and the check needs it at the pushed head. When there is no map yet, the
-map trails the pushed head by more than 400 files, a `tsconfig`, `package.json`
-or Python root marker differs from the map, the change touches more than 500
-files, or the answer is not ready within the push deadline (250 ms), the finding is
-`unavailable` with the reason, the push prints `Note: Forbidden imports were
-not checked: ...`, and **even `level = "error"` lets the push through**. This
-is deliberately different from the path check, which fails closed when it
-cannot measure a change: path classification is a pure function of the diff and
-always possible, while an unavailable cache says nothing about the change, and
-refusing on it would stop every push exactly when nothing is wrong. The gap is
-reported, never silent; build the map with `aethyme broker advanced main-graph build`.
-`boundary-check` behaves the same way.
+**Unknown refuses; unavailable never blocks.** The check can fail to answer for
+two different reasons.
+
+- `unknown` means **the change itself** prevents the check, and the author
+  controls it: the change touches a `tsconfig`, `package.json` or Python root
+  marker (which changes how every file resolves), touches more files than the
+  import map can be patched for (400), or a candidate file at the pushed head
+  cannot be read in full (over 1 MiB, a specifier over 1024 bytes, or
+  brackets nested past the parser's limit), so its imports would read as none.
+  In `level = "error"` an `unknown` finding refuses the push, like the path
+  check refuses a change it cannot measure, and the same exemption lifts it
+  (`Boundary-Exempt:` trailer or `exempt_labels` label). `unknown_reason` says
+  why.
+- `unavailable` means **the cache** could not answer: no map yet, the map trails
+  the merge base by more than 400 files, a resolution config differs between
+  the map and the merge base because `main` changed it, or the answer is not
+  ready within the import check's deadline (2 s). The push prints `Note: Forbidden
+  imports were not checked: ...` and **even `level = "error"` lets the push
+  through**: the import map is a derived, host-local cache, cold on a fresh
+  machine and stale after `main` moves, and refusing on it would stop every
+  push exactly when nothing is wrong. The gap is reported, never silent; build
+  the map with `aethyme broker advanced main-graph build`.
+
+`boundary-check` behaves the same way. In CI, a fresh checkout has no main
+import map, so `boundary-check` there reports `unavailable` and **cannot
+enforce `forbid_imports`**; the path groups are still enforced. To enforce
+imports in CI, build the map on the runner first (`aethyme broker advanced
+main-graph build`) or enforce it at push time on the machines that have one.
 
 **Measuring the debt.** `aethyme broker advanced review boundary-check
 --report-existing [--base <ref>] [--json]` lists the forbidden imports already

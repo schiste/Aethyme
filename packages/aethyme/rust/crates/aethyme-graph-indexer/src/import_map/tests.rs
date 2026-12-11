@@ -884,3 +884,67 @@ fn import_reached_tests_come_before_data_readers_and_win_a_tie() {
         ]
     );
 }
+
+#[test]
+fn a_test_is_found_through_a_chain_of_importers_of_any_length() {
+    // leaf <- a <- b <- c <- d <- chain.test: four importers deep, the way a
+    // runner's "related" selection follows imports.
+    let map = build(&[
+        ("src/leaf.ts", "export const leaf = 1;"),
+        (
+            "src/a.ts",
+            "import { leaf } from './leaf';\nexport const a = leaf;",
+        ),
+        ("src/b.ts", "import { a } from './a';\nexport const b = a;"),
+        ("src/c.ts", "import { b } from './b';\nexport const c = b;"),
+        ("src/d.ts", "import { c } from './c';\nexport const d = c;"),
+        ("src/near.test.ts", "import { a } from './a';"),
+        ("src/chain.test.ts", "import { d } from './d';"),
+        ("src/unrelated.ts", "export const other = 1;"),
+        (
+            "src/unrelated.test.ts",
+            "import { other } from './unrelated';",
+        ),
+    ]);
+    let related = map.query().related("src/leaf.ts");
+    let tests: Vec<(&str, &str)> = related
+        .tests
+        .iter()
+        .map(|hit| (hit.path.as_str(), hit.reason.as_str()))
+        .collect();
+    assert_eq!(
+        tests,
+        vec![
+            ("src/near.test.ts", "two_hop"),
+            ("src/chain.test.ts", "transitive")
+        ]
+    );
+    assert!(related.tests.iter().all(|hit| hit.reached == "import"));
+}
+
+#[test]
+fn an_import_cycle_does_not_stop_the_transitive_walk() {
+    let map = build(&[
+        ("src/leaf.ts", "export const leaf = 1;"),
+        (
+            "src/a.ts",
+            "import { b } from './b';\nimport { leaf } from './leaf';\nexport const a = leaf;",
+        ),
+        ("src/b.ts", "import { a } from './a';\nexport const b = a;"),
+        ("src/c.ts", "import { b } from './b';\nexport const c = b;"),
+        ("src/c.test.ts", "import { c } from './c';"),
+    ]);
+    assert_eq!(tests_of(&map, "src/leaf.ts"), vec!["src/c.test.ts"]);
+}
+
+#[test]
+fn python_tests_stay_at_two_hops() {
+    let map = build(&[
+        ("pkg/leaf.py", "VALUE = 1\n"),
+        ("pkg/mid.py", "from pkg.leaf import VALUE\n"),
+        ("pkg/top.py", "from pkg.mid import VALUE\n"),
+        ("tests/test_mid.py", "from pkg.mid import VALUE\n"),
+        ("tests/test_top.py", "from pkg.top import VALUE\n"),
+    ]);
+    assert_eq!(tests_of(&map, "pkg/leaf.py"), vec!["tests/test_mid.py"]);
+}

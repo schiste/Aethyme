@@ -1478,7 +1478,11 @@ pub(super) fn run_push(parsed: Parsed) -> Result<(), UsageError> {
             boundary
                 .exemptions
                 .iter()
-                .map(|e| format!("{} `{}`", e.source, e.detail))
+                .map(|e| format!(
+                    "{} `{}`",
+                    crate::boundaries::printable(&e.source),
+                    crate::boundaries::printable(&e.detail)
+                ))
                 .collect::<Vec<_>>()
                 .join("; ")
         );
@@ -1487,7 +1491,7 @@ pub(super) fn run_push(parsed: Parsed) -> Result<(), UsageError> {
         && imports.is_reportable()
     {
         match imports.status {
-            crate::ImportCheckStatus::Violations
+            crate::ImportCheckStatus::Violations | crate::ImportCheckStatus::Unknown
                 if imports.level == crate::BoundaryLevel::Warning =>
             {
                 out!(
@@ -1497,7 +1501,7 @@ pub(super) fn run_push(parsed: Parsed) -> Result<(), UsageError> {
                     imports.summary_line()
                 );
             }
-            crate::ImportCheckStatus::Violations => {
+            crate::ImportCheckStatus::Violations | crate::ImportCheckStatus::Unknown => {
                 out!("  Forbidden imports exempted: {}", imports.summary_line());
             }
             _ => out!("  Note: {}", imports.summary_line()),

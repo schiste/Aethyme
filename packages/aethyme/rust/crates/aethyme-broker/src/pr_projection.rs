@@ -223,7 +223,7 @@ fn default_true() -> bool {
     true
 }
 
-fn default_label_prefix() -> String {
+pub(crate) fn default_label_prefix() -> String {
     "aethyme/".to_string()
 }
 
