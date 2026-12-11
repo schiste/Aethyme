@@ -685,12 +685,20 @@ human's exemption label is never removed by reconciliation.
   **refuses before publishing** a crossed change. The refusal names the groups,
   example paths, the allowed combinations, how to split (one session and pull
   request per group, the dependent one stacked with `--stack-on`) and the
-  exemption route. A change that cannot be measured is refused too, as with
+  exemption route. A stacked session is measured against its parent branch, the
+  base its pull request targets, and only the commits above the parent are
+  searched for a `Boundary-Exempt:` trailer, so a parent's crossing or
+  exemption is neither charged to nor lent to the child. A change that cannot be measured is refused too, as with
   `pr_size`.
 
 **Exemption** is never silent. Either a `Boundary-Exempt: <reason>` trailer on
 any commit of the change (an empty reason declares nothing), or a pull request
-label from `exempt_labels` (compared case-insensitively). Either is recorded
+label from `exempt_labels` (compared case-insensitively). The trailer counts
+only in a commit's trailer block, the final paragraph when every line in it is
+`Key: value`; the same words quoted in the body or in prose declare nothing. A
+`[[review.trigger.rule]]` may not list a label that is in `exempt_labels`
+(under the projection's `label_prefix` too): the configuration is refused at
+load, because the rule would apply the exemption automatically. Either is recorded
 under `boundary.exemptions[]` and shown in the owned comment and the push
 output. A push has no pull request to carry a label until the first one opens,
 so for the first push use the trailer; `broker push` reads the label of an

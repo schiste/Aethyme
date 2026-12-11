@@ -132,6 +132,34 @@ impl CommitClassification {
     }
 }
 
+/// The line indexes of the commit's trailer block: its final paragraph, when
+/// every line is `Key: value` (a key without whitespace) or a continuation
+/// line, and it is not the subject paragraph. Empty otherwise.
+fn trailer_block_lines(message: &str) -> std::ops::Range<usize> {
+    let lines: Vec<&str> = message.lines().collect();
+    let Some(last) = lines.iter().rposition(|line| !line.trim().is_empty()) else {
+        return 0..0;
+    };
+    let start = lines[..=last]
+        .iter()
+        .rposition(|line| line.trim().is_empty())
+        .map_or(0, |blank| blank + 1);
+    if start == 0 {
+        return 0..0;
+    }
+    let is_trailer = |line: &&str| {
+        if line.starts_with([' ', '\t']) {
+            return true;
+        }
+        line.split_once(':')
+            .is_some_and(|(key, _)| !key.is_empty() && !key.contains(char::is_whitespace))
+    };
+    if lines[start].starts_with([' ', '\t']) || !lines[start..=last].iter().all(is_trailer) {
+        return 0..0;
+    }
+    start..last + 1
+}
+
 /// Order the known risk words. An unrecognised word ranks above `low` but below
 /// `high`, so a typo escalates rather than silently downgrading.
 pub(crate) fn risk_rank(risk: &str) -> u8 {
@@ -161,10 +189,13 @@ const TRAILER_MODEL: &str = "model";
 ///
 /// Trailers are read from anywhere in the body rather than only a trailing
 /// block, because the structured sections above them already break git's
-/// "last paragraph" trailer convention.
+/// "last paragraph" trailer convention. `Boundary-Exempt:` is the exception:
+/// it switches an enforcement off, so only the commit's final paragraph of
+/// `Key: value` lines counts, never a line quoted in the body or in prose.
 pub fn parse_classification(message: &str) -> CommitClassification {
     let mut parsed = CommitClassification::default();
-    for line in message.lines() {
+    let trailer_block = trailer_block_lines(message);
+    for (index, line) in message.lines().enumerate() {
         let line = line.trim();
         let Some((key, value)) = line.split_once(':') else {
             continue;
@@ -186,7 +217,10 @@ pub fn parse_classification(message: &str) -> CommitClassification {
             TRAILER_REVIEW => parsed.requested.extend(values()),
             crate::boundaries::BOUNDARY_EXEMPT_TRAILER => {
                 let reason = value.trim();
-                if parsed.boundary_exempt.is_none() && !reason.is_empty() {
+                if trailer_block.contains(&index)
+                    && parsed.boundary_exempt.is_none()
+                    && !reason.is_empty()
+                {
                     parsed.boundary_exempt = Some(reason.to_string());
                 }
             }
@@ -616,7 +650,54 @@ impl ReviewTriggerPolicy {
                     })?;
         }
         policy.validate(display)?;
+        policy.refuse_rule_labels_that_exempt(&value, display)?;
         Ok(policy)
+    }
+
+    /// A rule may not write a label `[review.boundaries]` treats as an
+    /// exemption. A rule's label is applied by the broker whenever its
+    /// conditions hold, so the label would exempt the change automatically and
+    /// the human decision an exemption stands for would never be made.
+    fn refuse_rule_labels_that_exempt(
+        &self,
+        value: &toml::Value,
+        path: &str,
+    ) -> Result<(), ReviewTriggerError> {
+        let review = value.get("review");
+        let exempt: Vec<&str> = review
+            .and_then(|review| review.get("boundaries"))
+            .and_then(|boundaries| boundaries.get("exempt_labels"))
+            .and_then(toml::Value::as_array)
+            .map(|labels| labels.iter().filter_map(toml::Value::as_str).collect())
+            .unwrap_or_default();
+        if exempt.is_empty() {
+            return Ok(());
+        }
+        let prefix = review
+            .and_then(|review| review.get("projection"))
+            .and_then(|projection| projection.get("label_prefix"))
+            .and_then(toml::Value::as_str)
+            .map_or_else(crate::pr_projection::default_label_prefix, str::to_string);
+        for (index, rule) in self.rule.iter().enumerate() {
+            for label in &rule.labels {
+                let written = format!("{prefix}{label}");
+                if let Some(clash) = exempt.iter().find(|exempt| {
+                    let exempt = exempt.trim();
+                    exempt.eq_ignore_ascii_case(label) || exempt.eq_ignore_ascii_case(&written)
+                }) {
+                    return Err(ReviewTriggerError::InvalidRule {
+                        path: path.to_string(),
+                        index,
+                        reason: format!(
+                            "label {label:?} is one of [review.boundaries] exempt_labels \
+                             ({clash:?}); a rule would apply the exemption automatically, so only \
+                             a person may add it"
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     fn validate(&self, path: &str) -> Result<(), ReviewTriggerError> {
@@ -1869,6 +1950,34 @@ mod tests {
     }
 
     #[test]
+    fn boundary_exempt_counts_only_in_the_final_trailer_block() {
+        // A line quoted in the body, or sitting in a paragraph of prose, does
+        // not exempt anything.
+        for message in [
+            "feat: x\n\nBoundary-Exempt: quoted in the body\n\nMore prose follows.\n",
+            "feat: x\n\nBoundary-Exempt: first paragraph\nand then prose\n",
+            "Boundary-Exempt: subject line\n",
+            "feat: x\n\nNote: see below\nBoundary-Exempt: mixed with prose\nthis is prose\n",
+        ] {
+            assert_eq!(
+                parse_classification(message).boundary_exempt,
+                None,
+                "{message:?}"
+            );
+        }
+        // The final paragraph of `Key: value` lines does, after the sections
+        // and alongside other trailers.
+        let trailer = parse_classification(
+            "fix(x): y\n\nProblem: p\n\nValidation: v\n\nBoundary-Exempt: generated client\n\
+             Co-Authored-By: A <a@b.c>\n",
+        );
+        assert_eq!(trailer.boundary_exempt.as_deref(), Some("generated client"));
+        // Other trailers are still read from anywhere in the body.
+        let body = parse_classification("feat: x\n\nArea: backend\n\nprose here\n");
+        assert!(body.areas.contains("backend"));
+    }
+
+    #[test]
     fn the_boundary_exempt_trailer_is_read_and_an_empty_reason_declares_nothing() {
         let parsed = parse_classification("feat: x\n\nBoundary-Exempt: generated client\n");
         assert_eq!(parsed.boundary_exempt.as_deref(), Some("generated client"));
@@ -2051,6 +2160,43 @@ mod tests {
         let plain = measured(&[("src/a.rs", 1)], |_| {});
         assert_eq!(rule_actions(&policy, &deps, &[]).labels.len(), 1);
         assert!(rule_actions(&policy, &plain, &[]).labels.is_empty());
+    }
+
+    #[test]
+    fn a_rule_may_not_write_a_label_that_exempts_a_boundary() {
+        for (rule_label, projection) in [
+            ("boundary-exempt", ""),
+            ("Boundary-Exempt", ""),
+            ("boundary-exempt", "[review.projection]\nenabled = true\n"),
+            (
+                "legit",
+                "[review.projection]\nenabled = true\nlabel_prefix = \"x/\"\n",
+            ),
+        ] {
+            let exempt = if rule_label == "legit" {
+                "x/legit"
+            } else {
+                "aethyme/boundary-exempt"
+            };
+            let text = format!(
+                "[review.boundaries]\ngroups = {{ a = [\"a/**\"] }}\nexempt_labels = [\"{exempt}\"]\n\
+                 {projection}[review.trigger]\nenabled = true\n[[review.trigger.rule]]\n\
+                 labels = [\"{rule_label}\"]\n"
+            );
+            let error = ReviewTriggerPolicy::from_toml_str(&text, "config.toml").unwrap_err();
+            assert!(
+                error.to_string().contains("exempt_labels"),
+                "{rule_label}: {error}"
+            );
+        }
+        // An unrelated label is still fine.
+        ReviewTriggerPolicy::from_toml_str(
+            "[review.boundaries]\ngroups = { a = [\"a/**\"] }\n\
+             exempt_labels = [\"aethyme/boundary-exempt\"]\n[review.trigger]\nenabled = true\n\
+             [[review.trigger.rule]]\nlabels = [\"deps-changed\"]\n",
+            "config.toml",
+        )
+        .unwrap();
     }
 
     #[test]

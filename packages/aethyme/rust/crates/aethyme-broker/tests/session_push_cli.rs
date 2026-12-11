@@ -1800,6 +1800,71 @@ fn boundary_warning_mode_pushes_a_crossing_and_reports_it() {
     }
 }
 
+impl Fixture {
+    /// A published parent that changed `backend/`, with `parent_message` on its
+    /// commit, and a child stacked on it. Returns (child id, child worktree).
+    fn stacked_child_of_backend_parent(&self, parent_message: &str) -> (i64, PathBuf) {
+        let (parent, parent_worktree) = self.session_with_commit();
+        self.commit_nested(&parent_worktree, "backend/a.rs", parent_message);
+        let published = self.push(parent, &[]);
+        assert!(published.status.success(), "{}", stderr(&published));
+        let started = json(&self.run(&[
+            "start",
+            "--task",
+            "child",
+            "--short-name",
+            "child",
+            "--stack-on",
+            &parent.to_string(),
+            "--json",
+        ]));
+        (
+            started["id"].as_i64().unwrap(),
+            PathBuf::from(started["worktree_path"].as_str().unwrap()),
+        )
+    }
+}
+
+#[test]
+fn a_stacked_session_is_measured_against_its_parent_not_the_default_branch() {
+    let fixture = Fixture::new();
+    fixture.set_boundaries(Some("error"));
+    let (child, worktree) = fixture.stacked_child_of_backend_parent("feat: backend");
+    fixture.commit_nested(&worktree, "frontend/b.ts", "feat: frontend");
+    let branch = fixture.branch_of(child);
+
+    let report = json(&fixture.push(child, &["--pr"]));
+
+    assert!(fixture.remote_branch(&branch).is_some(), "{report}");
+    assert_eq!(report["boundary"]["status"], "allowed", "{report}");
+    assert_eq!(
+        report["boundary"]["groups_touched"],
+        serde_json::json!(["frontend"]),
+        "the parent's backend change belongs to the parent: {report}"
+    );
+}
+
+#[test]
+fn a_parents_boundary_exempt_trailer_does_not_exempt_the_child() {
+    let fixture = Fixture::new();
+    fixture.set_boundaries(Some("error"));
+    let (child, worktree) = fixture
+        .stacked_child_of_backend_parent("feat: backend\n\nBoundary-Exempt: the parent's reason");
+    fixture.commit_nested(&worktree, "backend/c.rs", "feat: child backend");
+    fixture.commit_nested(&worktree, "frontend/b.ts", "feat: child frontend");
+    let branch = fixture.branch_of(child);
+
+    let refused = fixture.push(child, &["--pr"]);
+
+    assert!(!refused.status.success(), "{}", stderr(&refused));
+    let message = json_error::message(&refused);
+    assert!(
+        message.contains("crosses a [review.boundaries] boundary"),
+        "{message}"
+    );
+    assert_eq!(fixture.remote_branch(&branch), None, "{message}");
+}
+
 #[test]
 fn boundary_off_mode_prints_no_warning() {
     let fixture = Fixture::new();

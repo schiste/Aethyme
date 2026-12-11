@@ -325,7 +325,7 @@ impl BoundaryFinding {
                 format!("Boundary **allowed** ({})", self.groups_label())
             }
             BoundaryStatus::Unknown => {
-                format!("Boundary **not determined** — {}", self.reason)
+                format!("Boundary **not determined** — {}", inert(&self.reason))
             }
             BoundaryStatus::Crossed => {
                 let mut line = format!("Boundary **crossed**: {}", self.groups_label());
@@ -366,7 +366,7 @@ impl BoundaryFinding {
         if self.status == BoundaryStatus::Unknown {
             return format!(
                 "the change could not be measured against [review.boundaries] in error mode: {}",
-                self.reason
+                printable(&self.reason)
             );
         }
         let mut lines = vec![format!(
@@ -374,6 +374,7 @@ impl BoundaryFinding {
             self.groups_touched.join(" and ")
         )];
         for (group, paths) in &self.examples {
+            let paths: Vec<String> = paths.iter().map(|path| printable(path)).collect();
             lines.push(format!("  {group}: {}", paths.join(", ")));
         }
         let combos: Vec<String> = policy
@@ -398,7 +399,7 @@ impl BoundaryFinding {
         let label = policy
             .exempt_labels
             .first()
-            .map(|label| format!("label the pull request `{label}`, or "))
+            .map(|label| format!("label the pull request `{}`, or ", printable(label)))
             .unwrap_or_default();
         lines.push(format!(
             "To exempt this change, {label}add a `Boundary-Exempt: <reason>` trailer to a \
@@ -421,6 +422,25 @@ fn inert(text: &str) -> String {
         })
         .take(120)
         .collect()
+}
+
+/// Text from the change (a path, a trailer reason) made safe to print on a
+/// terminal or into CI output: control characters (escape sequences, line
+/// breaks, carriage returns) become spaces and the length is bounded. Unlike
+/// [`inert`] it keeps markup characters, which are harmless outside a pull
+/// request comment.
+pub fn printable(text: &str) -> String {
+    const LIMIT: usize = 200;
+    let mut cleaned: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(LIMIT + 1)
+        .collect();
+    if cleaned.chars().count() > LIMIT {
+        cleaned = cleaned.chars().take(LIMIT).collect();
+        cleaned.push('…');
+    }
+    cleaned
 }
 
 /// Measure a change against the boundaries.
@@ -755,5 +775,23 @@ exempt_labels = [""]"#)
         ] {
             assert!(validate_glob(good).is_ok(), "{good:?} should be accepted");
         }
+    }
+
+    #[test]
+    fn printed_paths_lose_control_characters_and_are_bounded() {
+        let hostile = "backend/\u{1b}[2Jevil\r\nFAKE: ok.rs";
+        let crossed = measured(&[hostile, "frontend/b.ts"]);
+        let message = crossed.refusal_message(&base());
+        assert!(!message.contains(['\u{1b}', '\r']), "{message:?}");
+        assert!(
+            message.contains("backend/ [2Jevil  FAKE: ok.rs"),
+            "{message:?}"
+        );
+        let long = format!("backend/{}", "a".repeat(500));
+        let crossed = measured(&[&long, "frontend/b.ts"]);
+        let message = crossed.refusal_message(&base());
+        assert!(!message.contains(&"a".repeat(250)), "{message}");
+        assert!(message.contains('…'), "{message}");
+        assert_eq!(printable("short"), "short");
     }
 }

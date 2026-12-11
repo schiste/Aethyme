@@ -1478,7 +1478,11 @@ pub(super) fn run_push(parsed: Parsed) -> Result<(), UsageError> {
             boundary
                 .exemptions
                 .iter()
-                .map(|e| format!("{} `{}`", e.source, e.detail))
+                .map(|e| format!(
+                    "{} `{}`",
+                    crate::boundaries::printable(&e.source),
+                    crate::boundaries::printable(&e.detail)
+                ))
                 .collect::<Vec<_>>()
                 .join("; ")
         );
