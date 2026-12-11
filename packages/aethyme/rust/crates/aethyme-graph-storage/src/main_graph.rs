@@ -439,7 +439,15 @@ impl<'a> ImportQuery<'a> {
         // (file, via barrel, depth)
         let mut frontier: Vec<(u32, Option<u32>, usize)> = vec![(target, None, 0)];
         while let Some((current, via, depth)) = frontier.pop() {
+            // Scripts and tests read manifests and tool configuration for
+            // incidental reasons (a version, a path, a script name), so a
+            // string literal naming one says little about what a change to it
+            // affects. Those files are reported as `scope_wide` instead.
+            let incidental_reads = scope_wide_kind(self.path(current)).is_some();
             for (source, kind) in &self.inbound[current as usize] {
+                if incidental_reads && *kind == EdgeKind::DataRef {
+                    continue;
+                }
                 let source = *source;
                 match (self.class(source), kind) {
                     (FileClass::Doc, EdgeKind::DocLink) => {
@@ -1440,6 +1448,60 @@ mod tests {
         ] {
             assert_eq!(scope_wide_kind(path), None, "{path}");
         }
+    }
+
+    #[test]
+    fn a_string_literal_naming_a_manifest_does_not_relate_its_readers() {
+        let file = |path: &str, class, refs| MapFile {
+            path: path.to_string(),
+            class,
+            lang: Lang::TypeScript,
+            oid: [0; 20],
+            refs,
+        };
+        let read = |target: u32| RawRef {
+            kind: EdgeKind::DataRef,
+            spec: "x".into(),
+            names: Vec::new(),
+            targets: vec![target],
+        };
+        let import = |target: u32| RawRef {
+            kind: EdgeKind::Import,
+            spec: "./reader".into(),
+            names: Vec::new(),
+            targets: vec![target],
+        };
+        // Sorted by path: 0 budgets.test.ts (reads the budgets), 1
+        // config/budgets.json, 2 manifest.test.ts (reads the manifest), 3
+        // package.json, 4 reader.test.ts (imports the reader), 5 reader.ts
+        // (reads both).
+        let map = ImportMap {
+            schema: MAIN_GRAPH_SCHEMA_VERSION,
+            config_fingerprint: String::new(),
+            files: vec![
+                file("budgets.test.ts", FileClass::Test, vec![read(1)]),
+                file("config/budgets.json", FileClass::Config, vec![]),
+                file("manifest.test.ts", FileClass::Test, vec![read(3)]),
+                file("package.json", FileClass::Config, vec![]),
+                file("reader.test.ts", FileClass::Test, vec![import(5)]),
+                file("reader.ts", FileClass::Source, vec![read(1), read(3)]),
+            ],
+        };
+        let query = map.query();
+        let budgets = query.related("config/budgets.json");
+        let tests: Vec<(&str, &str)> = budgets
+            .tests
+            .iter()
+            .map(|hit| (hit.path.as_str(), hit.reached.as_str()))
+            .collect();
+        assert_eq!(
+            tests,
+            [("budgets.test.ts", "data"), ("reader.test.ts", "data_2hop")]
+        );
+        let manifest = query.related("package.json");
+        assert!(manifest.tests.is_empty(), "{:?}", manifest.tests);
+        assert!(manifest.importers.is_empty(), "{:?}", manifest.importers);
+        assert!(manifest.scope_wide.is_some());
     }
 
     #[test]
