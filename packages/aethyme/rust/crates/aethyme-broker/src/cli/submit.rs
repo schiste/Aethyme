@@ -1487,6 +1487,26 @@ pub(super) fn run_push(parsed: Parsed) -> Result<(), UsageError> {
                 .join("; ")
         );
     }
+    if let Some(imports) = &report.boundary_imports
+        && imports.is_reportable()
+    {
+        match imports.status {
+            crate::ImportCheckStatus::Violations | crate::ImportCheckStatus::Unknown
+                if imports.level == crate::BoundaryLevel::Warning =>
+            {
+                out!(
+                    "  Warning: {} The push was not refused; invert the dependency, move the \
+                     shared code to a `shared` path, or exempt it with a `Boundary-Exempt: \
+                     <reason>` trailer.",
+                    imports.summary_line()
+                );
+            }
+            crate::ImportCheckStatus::Violations | crate::ImportCheckStatus::Unknown => {
+                out!("  Forbidden imports exempted: {}", imports.summary_line());
+            }
+            _ => out!("  Note: {}", imports.summary_line()),
+        }
+    }
     if let Some(size) = &report.pr_size
         && let Some(diff) = &size.diff_totals
         && !size.excluded.is_empty()
@@ -1946,6 +1966,7 @@ mod review_on_push_tests {
             pr_watch_note: None,
             pr_size: None,
             boundary: None,
+            boundary_imports: None,
             review_run: None,
             freshened: None,
             phase_timings_ms: Default::default(),

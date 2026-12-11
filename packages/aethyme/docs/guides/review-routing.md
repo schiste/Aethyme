@@ -636,6 +636,7 @@ groups = { backend = ["backend/**"], frontend = ["frontend/**"], docs = ["docs/*
 shared = ["contracts/**"]     # paths that never count toward any group
 allow = [["backend", "docs"]] # group sets allowed together; default: one group per PR
 exempt_labels = ["aethyme/boundary-exempt"]
+forbid_imports = [["frontend", "backend"]] # optional: see "Forbidden imports"
 ```
 
 **Exact semantics**
@@ -754,6 +755,85 @@ labels = ["needs-split"]
 A crossing never enables an automatic waiver: a rule's `waive` is refused with a
 reason under `rule_actions.refused_waivers` when the change's boundary is
 `crossed` (exempt or not) or `unknown`.
+
+### Forbidden imports
+
+`forbid_imports = [["frontend", "backend"]]` says a file in group `frontend`
+must not import a file in group `backend`. Each entry is `[from, to]`, one
+direction; list both directions to forbid both. Both names must be configured
+groups, an entry may not name one group twice or repeat, and `level` applies to
+it as it does to the path check. A path in `shared` is in no group, so
+importing shared code, or importing from it, is never forbidden.
+
+**Only imports the pull request adds are reported.** The broker reads the
+default branch's import map (`broker advanced main-graph`), brings it to the
+merge base, compares what each file the change adds, modifies or renames
+imports at the pushed head with what its old path imported there, and reports
+the edges that are new and cross a forbidden direction. An import counts as
+already there only if the same file, target and direction was already
+forbidden under the *old* path's groups: a file moved into a group brings its
+imports with it, so renaming `shared/client.ts` (which imports
+`backend/db.ts`) to `frontend/client.ts` adds a frontend-to-backend edge. The
+baseline is the merge base, not the map's commit, so an import `main` added
+after the map was built is not blamed on the change. A stacked session is
+compared with its parent branch. Debt already on the default branch is never
+reported or refused, so a repository can turn this on without first paying it
+down. Counted: `import`, `import type`, dynamic `import()`,
+`export ... from` (a re-export is an import of its source, judged where it is
+written, not again in every file that imports the barrel), and function-local
+Python imports. Not counted: test mocks, Markdown links and strings naming
+data files. An edge that reaches a forbidden group *through* a `shared` or
+otherwise neutral barrel (`frontend` imports `shared/index.ts`, which
+re-exports `backend/db.ts`) is not attributed to the importer: the frontend
+file imports a shared file, which is allowed, and the barrel is the file that
+imports the backend. Keep barrels that re-export a forbidden group out of
+`shared`.
+
+- `warning`: `broker push --pr` prints `Warning: N forbidden import(s) added`
+  after it succeeds, and the report carries `boundary_imports`.
+- `error`: `broker push --pr` **refuses before publishing** when the change
+  adds a forbidden import nothing exempts, or cannot be checked because of
+  itself (`unknown`, below). The refusal lists each edge (file, group, target,
+  group, kind, specifier as written) or the reason.
+- Exemption works as for the path check: a `Boundary-Exempt: <reason>` trailer
+  or an `exempt_labels` pull request label, recorded under
+  `boundary_imports.exemptions[]`.
+
+**Unknown refuses; unavailable never blocks.** The check can fail to answer for
+two different reasons.
+
+- `unknown` means **the change itself** prevents the check, and the author
+  controls it: the change touches a `tsconfig`, `package.json` or Python root
+  marker (which changes how every file resolves), touches more files than the
+  import map can be patched for (400), or a candidate file at the pushed head
+  cannot be read in full (over 1 MiB, a specifier over 1024 bytes, or
+  brackets nested past the parser's limit), so its imports would read as none.
+  In `level = "error"` an `unknown` finding refuses the push, like the path
+  check refuses a change it cannot measure, and the same exemption lifts it
+  (`Boundary-Exempt:` trailer or `exempt_labels` label). `unknown_reason` says
+  why.
+- `unavailable` means **the cache** could not answer: no map yet, the map trails
+  the merge base by more than 400 files, a resolution config differs between
+  the map and the merge base because `main` changed it, or the answer is not
+  ready within the import check's deadline (2 s). The push prints `Note: Forbidden
+  imports were not checked: ...` and **even `level = "error"` lets the push
+  through**: the import map is a derived, host-local cache, cold on a fresh
+  machine and stale after `main` moves, and refusing on it would stop every
+  push exactly when nothing is wrong. The gap is reported, never silent; build
+  the map with `aethyme broker advanced main-graph build`.
+
+`boundary-check` behaves the same way. In CI, a fresh checkout has no main
+import map, so `boundary-check` there reports `unavailable` and **cannot
+enforce `forbid_imports`**; the path groups are still enforced. To enforce
+imports in CI, build the map on the runner first (`aethyme broker advanced
+main-graph build`) or enforce it at push time on the machines that have one.
+
+**Measuring the debt.** `aethyme broker advanced review boundary-check
+--report-existing [--base <ref>] [--json]` lists the forbidden imports already
+on the default branch: the total, the count per direction, and the first fifty.
+`--base` only names where the policy is read from and defaults to `HEAD`. It
+needs the map and fails without one, because that is the one answer it was
+asked for.
 
 **Agent guidance.** When the repository wrote `[review.boundaries]`, generated
 agent guidance tells agents to keep each pull request to one group, and in

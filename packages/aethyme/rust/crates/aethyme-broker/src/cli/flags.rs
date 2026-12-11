@@ -306,6 +306,7 @@ pub(super) const FLAG_RULES: &[(&str, &[&str])] = &[
             "--repo",
             "--label",
             "--worktree-policy",
+            "--report-existing",
         ],
     ),
     ("review ledger", &["--repo", "--pr"]),

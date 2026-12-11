@@ -203,7 +203,16 @@ fn is_python_root_marker(path: &str) -> bool {
 /// noise or an attempt to make resolution expensive.
 const MAX_SPEC_BYTES: usize = 1024;
 
+thread_local! {
+    /// Whether the extraction running on this thread dropped a specifier for
+    /// its length. Read through [`extract_refs_checked`].
+    static DROPPED_LONG_SPEC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn push_ref(refs: &mut Vec<RawRef>, kind: EdgeKind, spec: &str, names: Vec<String>) {
+    if spec.len() > MAX_SPEC_BYTES {
+        DROPPED_LONG_SPEC.with(|dropped| dropped.set(true));
+    }
     if spec.is_empty()
         || spec.len() > MAX_SPEC_BYTES
         || refs
@@ -294,6 +303,19 @@ fn drop_duplicate_data_refs(refs: &mut Vec<RawRef>) {
     refs.retain(|reference| {
         reference.kind != EdgeKind::DataRef || !specs.contains(&reference.spec)
     });
+}
+
+/// [`extract_refs`], and whether the answer is incomplete: a specifier was
+/// dropped for its length, or the file was skipped for its bracket nesting.
+/// Either way the references of that file read as fewer than it makes, so a
+/// caller that must not read "no import" as "clean" treats it as unknown.
+pub fn extract_refs_checked(path: &str, lang: Lang, bytes: &[u8]) -> (Vec<RawRef>, bool) {
+    DROPPED_LONG_SPEC.with(|dropped| dropped.set(false));
+    let skipped_for_nesting = matches!(lang, Lang::TypeScript | Lang::JavaScript | Lang::Python)
+        && !nesting_within_limit(bytes);
+    let refs = extract_refs(path, lang, bytes);
+    let dropped = DROPPED_LONG_SPEC.with(|dropped| dropped.replace(false));
+    (refs, dropped || skipped_for_nesting)
 }
 
 /// The references one file makes, unresolved.

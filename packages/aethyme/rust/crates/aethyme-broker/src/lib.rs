@@ -138,6 +138,7 @@ pub mod hooks;
 mod host_boot;
 mod host_operations;
 mod host_state;
+pub mod import_boundaries;
 pub mod init;
 pub(crate) mod inline_exec_supervisor;
 pub mod insights;
@@ -472,6 +473,7 @@ pub use host_operations::{
     HostOperation, HostOperationError, HostOperationGuard, default_host_operation_db_path,
     host_operation, reconcile_host_operation,
 };
+pub use import_boundaries::{ImportBoundaryFinding, ImportCheckStatus};
 /// The insights report's own pull request input, distinct from the review
 /// trigger's provider snapshot of the same name.
 pub use insights::PullRequestObservation as InsightsPullRequest;

@@ -2554,6 +2554,27 @@ check). `review_boundary_warning_measure` times the whole warning-mode
 measurement `broker push --pr` makes after the push succeeds. A repository
 without the table records none of them.
 
+`forbid_imports` adds, only for a repository that lists it, one span and a set of
+timings, all named for the operation. `review_boundary_imports_check` times the
+whole import check as the caller sees it, bounded by its own 2 s deadline
+(`import_boundaries::IMPORT_CHECK_DEADLINE`; the advisory related-files block keeps
+`push_related::DEADLINE`, 250 ms; raised from 250 ms on 2026-12-11 because four
+of four `forbid_imports` push tests missed 250 ms on a host at load 28 and the
+check is an enforcing gate, not advice). Inside its worker, `review_boundary_imports_resolve`,
+`_load` (the main import map read), `_diff` (the change's `git diff-tree` read), `_readable` (reading the
+candidate files at the head to see whether they can be read in full), `_raw`
+(the two raw tree diffs, map to merge base and merge base to head),
+`_baseline` (re-parsing the files that differ between the map's commit and the
+merge base, at most 400), `_overlay` (the same from the merge base to the
+pushed head) and `_query` (the import comparison) time the steps.
+`review_boundary_imports_timeout`, `review_boundary_imports_unavailable` and
+`review_boundary_imports_unknown` are zero-length counters, recorded when the
+check missed its deadline, could not answer because of the cache, or could not
+answer because of the change; an `unavailable` result never blocks a push, so
+these counters are how a cold or stale map shows up, while an `unknown` result
+refuses in error mode. `review_boundary_imports_existing` times
+`boundary-check --report-existing`, which reads the map only.
+
 ### Live target evidence for review routing
 
 The `review_run_snapshot_read` span includes a GitHub GraphQL read of the

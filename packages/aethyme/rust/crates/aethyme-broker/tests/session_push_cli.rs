@@ -1927,6 +1927,285 @@ fn a_malformed_boundaries_table_refuses_pr_push_pushing_nothing() {
     }
 }
 
+impl Fixture {
+    /// `[review.boundaries]` with `forbid_imports`, a `frontend/old.ts` on main
+    /// that already imports `backend/api.ts`.
+    fn forbid_imports_repository(&self, level: &str) {
+        for (path, body) in [
+            ("backend/api.ts", "export const api = 1;\n"),
+            (
+                "frontend/old.ts",
+                "import { api } from '../backend/api';\nexport const old = api;\n",
+            ),
+        ] {
+            std::fs::create_dir_all(self.repo.join(path).parent().unwrap()).unwrap();
+            std::fs::write(self.repo.join(path), body).unwrap();
+        }
+        std::fs::create_dir_all(self.repo.join(".aethyme")).unwrap();
+        std::fs::write(
+            self.repo.join(".aethyme/config.toml"),
+            format!(
+                "[delivery]\npush_session_branches = true\n[review.boundaries]\nlevel = \"{level}\"\n\
+                 groups = {{ backend = [\"backend/**\"], frontend = [\"frontend/**\"] }}\n\
+                 exempt_labels = [\"aethyme/boundary-exempt\"]\n\
+                 forbid_imports = [[\"frontend\", \"backend\"]]\n"
+            ),
+        )
+        .unwrap();
+        git(&self.repo, &["add", "-A"]);
+        git(&self.repo, &["commit", "-qm", "main code and policy"]);
+        self.git_env(&["push", "-q", "origin", "main"]);
+        self.git_env(&["fetch", "-q", "origin"]);
+    }
+
+    /// Build the main import map into `graph`. The map is keyed by the
+    /// repository's identity marker, which the first session start writes, so
+    /// call this after a session exists.
+    fn build_main_graph(&self, graph: &Path) {
+        let built = self.run_with_env(
+            &["advanced", "main-graph", "build", "--force", "--json"],
+            &[("AETHYME_MAIN_GRAPH_DIR", graph.to_str().unwrap())],
+        );
+        assert!(
+            built.status.success(),
+            "{}{}",
+            stderr(&built),
+            String::from_utf8_lossy(&built.stdout)
+        );
+    }
+
+    fn push_with_graph(&self, session: i64, graph: &Path, extra: &[&str]) -> Output {
+        let id = session.to_string();
+        let mut args = vec!["push", "--session", id.as_str(), "--json"];
+        args.extend_from_slice(extra);
+        self.run_with_env(
+            &args,
+            &[("AETHYME_MAIN_GRAPH_DIR", graph.to_str().unwrap())],
+        )
+    }
+}
+
+#[test]
+fn forbidden_import_error_mode_refuses_a_new_import_and_lets_existing_debt_through() {
+    let graph = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new();
+    fixture.forbid_imports_repository("error");
+
+    // A new frontend-to-backend import: refused, nothing pushed.
+    let (session, worktree) = fixture.session_with_commit();
+    fixture.build_main_graph(graph.path());
+    std::fs::create_dir_all(worktree.join("frontend")).unwrap();
+    fixture.commit(
+        &worktree,
+        "frontend/new.ts",
+        "import { api } from '../backend/api';\nexport const n = api;\n",
+        "feat: frontend reaches into the backend",
+    );
+    let branch = fixture.branch_of(session);
+    let refused = fixture.push_with_graph(session, graph.path(), &["--pr"]);
+    assert!(!refused.status.success(), "{}", stderr(&refused));
+    let message = json_error::message(&refused);
+    for needle in [
+        "forbid_imports",
+        "frontend/new.ts (frontend) imports backend/api.ts (backend)",
+        "Only imports this change adds",
+        "Boundary-Exempt:",
+        "Nothing was pushed",
+    ] {
+        assert!(message.contains(needle), "{needle}: {message}");
+    }
+    assert_eq!(fixture.remote_branch(&branch), None, "{message}");
+
+    // A trailer exempts it, and the exemption is recorded.
+    fixture.commit(
+        &worktree,
+        "frontend/new.ts",
+        "import { api } from '../backend/api';\nexport const n = api + 1;\n",
+        "feat: still reaches in\n\nBoundary-Exempt: generated client",
+    );
+    let report = json(&fixture.push_with_graph(session, graph.path(), &["--pr"]));
+    assert!(fixture.remote_branch(&branch).is_some(), "{report}");
+    assert_eq!(
+        report["boundary_imports"]["status"], "violations",
+        "{report}"
+    );
+    assert_eq!(
+        report["boundary_imports"]["exemptions"][0],
+        serde_json::json!({"source": "trailer", "detail": "generated client"}),
+        "{report}"
+    );
+
+    // Debt already on main is not a new import: touching its file is fine.
+    let (clean_session, clean_worktree) = fixture.session_with_commit();
+    fixture.commit(
+        &clean_worktree,
+        "frontend/old.ts",
+        "import { api } from '../backend/api';\nexport const old = api + 1;\n",
+        "fix: touch a file that already imports the backend",
+    );
+    let clean_branch = fixture.branch_of(clean_session);
+    let report = json(&fixture.push_with_graph(clean_session, graph.path(), &["--pr"]));
+    assert!(fixture.remote_branch(&clean_branch).is_some(), "{report}");
+    assert_eq!(report["boundary_imports"]["status"], "clean", "{report}");
+}
+
+#[test]
+fn a_stacked_session_is_checked_for_imports_against_its_parent() {
+    let graph = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new();
+    fixture.forbid_imports_repository("error");
+    let (parent, parent_worktree) = fixture.session_with_commit();
+    fixture.build_main_graph(graph.path());
+    // The parent adds a forbidden import. Publishing it without `--pr` runs no
+    // boundary check.
+    std::fs::create_dir_all(parent_worktree.join("frontend")).unwrap();
+    fixture.commit(
+        &parent_worktree,
+        "frontend/p.ts",
+        "import { api } from '../backend/api';\nexport const p = api;\n",
+        "feat: the parent reaches into the backend",
+    );
+    let published = fixture.push_with_graph(parent, graph.path(), &[]);
+    assert!(published.status.success(), "{}", stderr(&published));
+    let started = json(&fixture.run(&[
+        "start",
+        "--task",
+        "child",
+        "--short-name",
+        "child",
+        "--stack-on",
+        &parent.to_string(),
+        "--json",
+    ]));
+    let child = started["id"].as_i64().unwrap();
+    let worktree = PathBuf::from(started["worktree_path"].as_str().unwrap());
+    std::fs::create_dir_all(worktree.join("frontend")).unwrap();
+    fixture.commit(
+        &worktree,
+        "frontend/c.ts",
+        "export const c = 1;\n",
+        "feat: the child adds nothing across",
+    );
+    let branch = fixture.branch_of(child);
+
+    let report = json(&fixture.push_with_graph(child, graph.path(), &["--pr"]));
+
+    assert!(fixture.remote_branch(&branch).is_some(), "{report}");
+    assert_eq!(report["boundary_imports"]["status"], "clean", "{report}");
+}
+
+#[test]
+fn forbidden_import_with_no_map_warns_and_never_blocks_even_in_error_mode() {
+    let graph = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new();
+    fixture.forbid_imports_repository("error");
+    let (session, worktree) = fixture.session_with_commit();
+    std::fs::create_dir_all(worktree.join("frontend")).unwrap();
+    fixture.commit(
+        &worktree,
+        "frontend/new.ts",
+        "import { api } from '../backend/api';\nexport const n = api;\n",
+        "feat: frontend reaches into the backend",
+    );
+    let branch = fixture.branch_of(session);
+
+    let report = json(&fixture.push_with_graph(session, graph.path(), &["--pr"]));
+
+    assert!(fixture.remote_branch(&branch).is_some(), "{report}");
+    assert_eq!(
+        report["boundary_imports"]["status"], "unavailable",
+        "{report}"
+    );
+    assert!(
+        report["boundary_imports"]["unavailable_reason"]
+            .as_str()
+            .unwrap()
+            .contains("no main import map"),
+        "{report}"
+    );
+}
+
+#[test]
+fn forbidden_import_warning_mode_pushes_and_prints_the_new_import() {
+    let graph = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new();
+    fixture.forbid_imports_repository("warning");
+    let (session, worktree) = fixture.session_with_commit();
+    fixture.build_main_graph(graph.path());
+    std::fs::create_dir_all(worktree.join("frontend")).unwrap();
+    fixture.commit(
+        &worktree,
+        "frontend/new.ts",
+        "import { api } from '../backend/api';\nexport const n = api;\n",
+        "feat: frontend reaches into the backend",
+    );
+    let branch = fixture.branch_of(session);
+    let id = session.to_string();
+
+    let output = fixture.run_with_env(
+        &["push", "--session", &id, "--pr"],
+        &[("AETHYME_MAIN_GRAPH_DIR", graph.path().to_str().unwrap())],
+    );
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(fixture.remote_branch(&branch).is_some());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("1 forbidden import(s) added"), "{stdout}");
+    assert!(stdout.contains("The push was not refused"), "{stdout}");
+}
+
+#[test]
+fn boundary_check_fails_on_a_new_forbidden_import_and_reports_existing_debt() {
+    let graph = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new();
+    fixture.forbid_imports_repository("error");
+    let env = [("AETHYME_MAIN_GRAPH_DIR", graph.path().to_str().unwrap())];
+    let (session, worktree) = fixture.session_with_commit();
+    fixture.build_main_graph(graph.path());
+    std::fs::create_dir_all(worktree.join("frontend")).unwrap();
+    fixture.commit(
+        &worktree,
+        "frontend/new.ts",
+        "import { api } from '../backend/api';\nexport const n = api;\n",
+        "feat: frontend reaches into the backend",
+    );
+    let branch = fixture.branch_of(session);
+    let check = |extra: &[&str]| {
+        let mut args = vec![
+            "advanced",
+            "review",
+            "boundary-check",
+            "--base",
+            "origin/main",
+            "--json",
+        ];
+        args.extend_from_slice(extra);
+        fixture.run_with_env(&args, &env)
+    };
+
+    // The CI check reaches the verdict the push would.
+    let verdict = check(&["--head", &branch]);
+    assert!(!verdict.status.success(), "{}", stderr(&verdict));
+    let stdout = String::from_utf8_lossy(&verdict.stdout);
+    assert!(stdout.contains("\"refused\": true"), "{stdout}");
+    assert!(stdout.contains("frontend/new.ts"), "{stdout}");
+    assert!(stdout.contains("\"boundary_imports\""), "{stdout}");
+
+    // The debt already on main is listed, never counted as a new import.
+    let existing = check(&["--report-existing"]);
+    assert!(existing.status.success(), "{}", stderr(&existing));
+    let report: serde_json::Value = serde_json::from_slice(&existing.stdout).unwrap();
+    assert_eq!(report["existing"]["total"], 1, "{report}");
+    assert_eq!(
+        report["existing"]["directions"]["frontend -> backend"], 1,
+        "{report}"
+    );
+    assert_eq!(
+        report["existing"]["examples"][0]["from"], "frontend/old.ts",
+        "{report}"
+    );
+}
+
 /// A repository with a PR template gets that template, filled from the
 /// commit's sections and carrying its contract decision; a CI that skips
 /// drafts gets a note saying checks wait for `pr ready`.
