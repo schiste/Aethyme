@@ -203,6 +203,8 @@ mod resolution_boundaries;
 mod resolution_fixtures;
 #[path = "resources_cli.rs"]
 mod resources_cli;
+#[path = "review_boundaries_cli.rs"]
+mod review_boundaries_cli;
 #[path = "review_classification_cli.rs"]
 mod review_classification_cli;
 #[path = "review_cli.rs"]

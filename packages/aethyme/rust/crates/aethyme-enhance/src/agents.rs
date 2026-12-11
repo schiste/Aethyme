@@ -369,7 +369,7 @@ fn render_push_aware_protocol(repo: &Path) -> String {
         // repository authorizes it, the session branch is the unit of
         // delivery, so the agent pushes it as it goes rather than at the end.
         let protocol = PUSHING_PROTOCOL.to_string();
-        return match pr_size_thresholds(repo) {
+        let sized = match pr_size_thresholds(repo) {
             Some((files, lines, level)) => {
                 let guidance = match level.as_str() {
                     "error" => format!(
@@ -393,8 +393,66 @@ fn render_push_aware_protocol(repo: &Path) -> String {
             }
             None => protocol,
         };
+        let guidance = boundary_guidance(repo);
+        return match guidance {
+            Some(boundaries) => format!("{sized}\n\n{boundaries}"),
+            None => sized,
+        };
     }
     NON_PUSHING_PROTOCOL.to_string()
+}
+
+/// What agents are told about `[review.boundaries]`, stated only when the
+/// repository wrote the table and did not turn it off. The wording follows the
+/// level: error mode refuses a crossing, warning mode reports it.
+fn boundary_guidance(repo: &Path) -> Option<String> {
+    let config = repository_config(repo)?;
+    let table = config.get("review")?.get("boundaries")?;
+    let level = match table.get("level") {
+        None => "warning",
+        Some(value) => value.as_str()?,
+    };
+    let groups: Vec<String> = table.get("groups")?.as_table()?.keys().cloned().collect();
+    if groups.is_empty() {
+        return None;
+    }
+    let combinations: Vec<String> = table
+        .get("allow")
+        .and_then(toml::Value::as_array)
+        .map(|sets| {
+            sets.iter()
+                .filter_map(|set| {
+                    let names: Vec<&str> = set
+                        .as_array()?
+                        .iter()
+                        .filter_map(toml::Value::as_str)
+                        .collect();
+                    Some(format!("[{}]", names.join(", ")))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let together = if combinations.is_empty() {
+        "no group combinations are allowed together".to_string()
+    } else {
+        format!("allowed together: {}", combinations.join(", "))
+    };
+    let groups = groups.join(", ");
+    match level {
+        "error" => Some(format!(
+            "Keep each pull request to one `[review.boundaries]` group ({groups}; {together}). \
+             `aethyme broker push --pr` refuses a pull request that crosses groups or whose \
+             groups cannot be measured. Split the work into one session and pull request per \
+             group, stacking the dependent one with `--stack-on`. A `Boundary-Exempt: <reason>` \
+             commit trailer exempts a change; it is recorded and shown on the pull request."
+        )),
+        "warning" => Some(format!(
+            "Keep each pull request to one `[review.boundaries]` group ({groups}; {together}). \
+             `aethyme broker push --pr` warns after it succeeds when a pull request crosses \
+             groups."
+        )),
+        _ => None,
+    }
 }
 
 const PUSHING_PROTOCOL: &str = r#"## Broker Coordination: before and after an edit
@@ -1899,6 +1957,73 @@ mod tests {
         std::fs::remove_dir_all(&repo).unwrap();
         // Wrapping may split the sentence across lines.
         doc.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    fn rendered_boundary_guidance(name: &str, table: Option<&str>, pushing: bool) -> String {
+        let delivery = if pushing {
+            "[delivery]\npush_session_branches = true\n\n"
+        } else {
+            ""
+        };
+        let boundaries = table.map_or(String::new(), |table| {
+            format!("[review.boundaries]\n{table}\n")
+        });
+        let repo = broker_repo_with_config(name, &format!("schema = 1\n{delivery}{boundaries}"));
+        let doc = render_agents_document(Some(&repo)).unwrap();
+        std::fs::remove_dir_all(&repo).unwrap();
+        doc.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    const BOUNDARY_GROUPS: &str =
+        "groups = { backend = [\"backend/**\"], frontend = [\"frontend/**\"], docs = [\"docs/**\"] }\n\
+         allow = [[\"backend\", \"docs\"]]";
+
+    #[test]
+    fn boundary_guidance_follows_the_level_and_is_absent_without_the_table() {
+        let error = rendered_boundary_guidance(
+            "boundary-lvl-error",
+            Some(&format!("level = \"error\"\n{BOUNDARY_GROUPS}")),
+            true,
+        );
+        assert!(
+            error.contains("Keep each pull request to one `[review.boundaries]` group (backend, docs, frontend; allowed together: [backend, docs])"),
+            "{error}"
+        );
+        assert!(
+            error.contains("refuses a pull request that crosses groups"),
+            "{error}"
+        );
+        assert!(error.contains("Boundary-Exempt: <reason>"), "{error}");
+
+        let warning =
+            rendered_boundary_guidance("boundary-lvl-warning", Some(BOUNDARY_GROUPS), true);
+        assert!(
+            warning.contains("warns after it succeeds when a pull request crosses groups"),
+            "{warning}"
+        );
+        assert!(!warning.contains("refuses a pull request"), "{warning}");
+
+        for (name, level) in [("boundary-lvl-off", "off"), ("boundary-lvl-bogus", "fatal")] {
+            let doc = rendered_boundary_guidance(
+                name,
+                Some(&format!("level = \"{level}\"\n{BOUNDARY_GROUPS}")),
+                true,
+            );
+            assert!(!doc.contains("[review.boundaries]"), "{level}: {doc}");
+        }
+        let none = rendered_boundary_guidance("boundary-absent", None, true);
+        assert!(!none.contains("[review.boundaries]"), "{none}");
+        // A repository that does not push session branches never advertises
+        // the push refusal.
+        let non_pushing = rendered_boundary_guidance(
+            "boundary-non-pushing",
+            Some(&format!("level = \"error\"\n{BOUNDARY_GROUPS}")),
+            false,
+        );
+        assert!(
+            !non_pushing.contains("[review.boundaries]"),
+            "{non_pushing}"
+        );
     }
 
     #[test]

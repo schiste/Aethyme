@@ -177,6 +177,10 @@ pub struct ChangeClassificationPolicy {
     /// Severity from `[review] pr_size.level`.
     #[serde(skip, default = "default_pr_size_level")]
     pub pr_size_level: PrSizeLevel,
+    /// `[review.boundaries]`: named path groups a pull request must not mix.
+    /// `None` when the repository wrote no such table.
+    #[serde(skip)]
+    pub boundaries: Option<crate::BoundaryPolicy>,
 }
 
 fn default_schema_version() -> u32 {
@@ -215,6 +219,7 @@ impl Default for ChangeClassificationPolicy {
             pr_size: DEFAULT_PR_SIZE,
             pr_size_configured: false,
             pr_size_level: PrSizeLevel::Warning,
+            boundaries: None,
         }
     }
 }
@@ -249,6 +254,8 @@ pub enum ChangeClassificationError {
          must not exceed `[review] pr_size`"
     )]
     InvalidBounds { path: String, key: &'static str },
+    #[error("{path}: invalid [review.boundaries]: {message}")]
+    Boundaries { path: String, message: String },
 }
 
 impl ChangeClassificationPolicy {
@@ -305,6 +312,15 @@ impl ChangeClassificationPolicy {
             };
             policy.pr_size_level = pr_size.level;
             policy.pr_size_configured = true;
+        }
+        if let Some(table) = review.and_then(|review| review.get("boundaries")) {
+            policy.boundaries =
+                Some(crate::BoundaryPolicy::from_value(table).map_err(|message| {
+                    ChangeClassificationError::Boundaries {
+                        path: display.to_string(),
+                        message,
+                    }
+                })?);
         }
         policy.validate(display)?;
         Ok(policy)
@@ -389,6 +405,9 @@ pub struct ChangeInputs {
     pub extra_signal_paths: Vec<String>,
     /// The highest `Risk:` the commits declared.
     pub declared_risk: Option<String>,
+    /// Pull request labels and the `Boundary-Exempt:` trailer, which exempt a
+    /// crossing of `[review.boundaries]`.
+    pub boundary_evidence: crate::BoundaryEvidence,
 }
 
 /// How large the change is, counting only the files that count.
@@ -547,6 +566,9 @@ pub struct ChangeClassification {
     pub reasons: Vec<String>,
     /// The size thresholds this was measured against.
     pub thresholds: Thresholds,
+    /// The `[review.boundaries]` finding; absent when none are configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary: Option<crate::BoundaryFinding>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -747,6 +769,29 @@ pub fn classify(
     };
     let risky = risk_rank(&risk) >= risk_rank("high");
 
+    // Counted paths: every path the change touches, a rename's source and
+    // destination both, minus what the size leaves out (generated files,
+    // lockfiles, `exclude_paths`).
+    let boundary = policy.boundaries.as_ref().map(|boundaries| {
+        let generated = |path: &str| {
+            inputs
+                .generated
+                .as_ref()
+                .is_some_and(|generated| generated.contains(path))
+        };
+        let counted: Vec<String> = signal_paths
+            .iter()
+            .filter(|path| !generated(path) && !policy.excluded_from_size(path))
+            .map(|path| path.to_string())
+            .collect();
+        crate::boundaries::measure(
+            boundaries,
+            &counted,
+            inputs.files_complete,
+            &inputs.boundary_evidence,
+        )
+    });
+
     ChangeClassification {
         size,
         signals,
@@ -759,6 +804,7 @@ pub fn classify(
             trivial: policy.trivial,
             pr_size: policy.pr_size,
         },
+        boundary,
     }
 }
 
@@ -1600,6 +1646,125 @@ mod tests {
             .expect("base attributes should be readable");
         assert_eq!(generated.len(), paths.len());
         assert!(paths.iter().all(|path| generated.contains(path)));
+    }
+
+    fn boundary_policy(extra: &str) -> ChangeClassificationPolicy {
+        ChangeClassificationPolicy::from_toml_str(
+            &format!(
+                "[review.boundaries]\nlevel = \"error\"\n\
+                 groups = {{ backend = [\"backend/**\"], frontend = [\"frontend/**\"] }}\n\
+                 shared = [\"contracts/**\"]\n{extra}"
+            ),
+            ".aethyme/config.toml",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn boundaries_are_absent_without_the_table_and_measured_with_it() {
+        let change = classify(
+            &ChangeClassificationPolicy::default(),
+            &inputs(vec![
+                file("backend/a.rs", 1, 0),
+                file("frontend/b.ts", 1, 0),
+            ]),
+        );
+        assert!(change.boundary.is_none());
+        let change = classify(
+            &boundary_policy(""),
+            &inputs(vec![
+                file("backend/a.rs", 1, 0),
+                file("frontend/b.ts", 1, 0),
+            ]),
+        );
+        let boundary = change.boundary.expect("boundaries configured");
+        assert_eq!(boundary.status, crate::BoundaryStatus::Crossed);
+        assert_eq!(boundary.groups_touched, ["backend", "frontend"]);
+    }
+
+    #[test]
+    fn a_rename_counts_both_its_source_and_its_destination() {
+        let mut renamed = file("frontend/moved.ts", 0, 0);
+        renamed.old_path = Some("backend/moved.ts".into());
+        let change = classify(&boundary_policy(""), &inputs(vec![renamed]));
+        let boundary = change.boundary.unwrap();
+        assert_eq!(boundary.status, crate::BoundaryStatus::Crossed);
+        assert_eq!(boundary.groups_touched, ["backend", "frontend"]);
+    }
+
+    #[test]
+    fn lockfiles_generated_files_and_excluded_paths_never_count_toward_a_group() {
+        let policy = boundary_policy("");
+        let mut generated_inputs = inputs(vec![
+            file("backend/a.rs", 1, 0),
+            file("frontend/package-lock.json", 5, 5),
+            file("frontend/gen/client.ts", 5, 5),
+        ]);
+        generated_inputs.generated = Some(["frontend/gen/client.ts".to_string()].into());
+        let boundary = classify(&policy, &generated_inputs).boundary.unwrap();
+        assert_eq!(boundary.groups_touched, ["backend"]);
+        assert_eq!(boundary.status, crate::BoundaryStatus::Allowed);
+
+        let mut excluded = boundary_policy("");
+        excluded.exclude_paths = vec!["frontend/snapshots/**".into()];
+        let boundary = classify(
+            &excluded,
+            &inputs(vec![
+                file("backend/a.rs", 1, 0),
+                file("frontend/snapshots/x.snap", 1, 0),
+            ]),
+        )
+        .boundary
+        .unwrap();
+        assert_eq!(boundary.groups_touched, ["backend"]);
+    }
+
+    #[test]
+    fn a_rename_out_of_a_generated_path_does_not_hide_a_crossing_source() {
+        // The source of a rename is counted unless it is itself excluded.
+        let mut renamed = file("backend/a.rs", 0, 0);
+        renamed.old_path = Some("frontend/a.rs".into());
+        let boundary = classify(&boundary_policy(""), &inputs(vec![renamed]))
+            .boundary
+            .unwrap();
+        assert_eq!(boundary.status, crate::BoundaryStatus::Crossed);
+    }
+
+    #[test]
+    fn an_incomplete_provider_file_list_is_unknown() {
+        let mut partial = inputs(vec![file("backend/a.rs", 1, 0)]);
+        partial.files_complete = false;
+        let boundary = classify(&boundary_policy(""), &partial).boundary.unwrap();
+        assert_eq!(boundary.status, crate::BoundaryStatus::Unknown);
+    }
+
+    #[test]
+    fn exemption_evidence_reaches_the_finding_through_the_inputs() {
+        let mut exempt = inputs(vec![
+            file("backend/a.rs", 1, 0),
+            file("frontend/b.ts", 1, 0),
+        ]);
+        exempt.boundary_evidence = crate::BoundaryEvidence {
+            labels: vec!["aethyme/boundary-exempt".into()],
+            trailer_reason: None,
+        };
+        let policy = boundary_policy("exempt_labels = [\"aethyme/boundary-exempt\"]\n");
+        let boundary = classify(&policy, &exempt).boundary.unwrap();
+        assert_eq!(boundary.exemptions.len(), 1);
+        assert!(!boundary.refuses_in_error_mode());
+    }
+
+    #[test]
+    fn an_invalid_boundaries_table_is_a_load_error_naming_the_file() {
+        let error = ChangeClassificationPolicy::from_toml_str(
+            "[review.boundaries]\ngroups = { a = [\"a/*.ts\"] }\n",
+            ".aethyme/config.toml",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(".aethyme/config.toml"), "{error}");
+        assert!(error.contains("[review.boundaries]"), "{error}");
+        assert!(error.contains("a/*.ts"), "{error}");
     }
 
     #[cfg(unix)]

@@ -6,6 +6,15 @@ exit: 0
       Reads git and .aethyme/config.toml, needs no session, and performs
       nothing. Every review table is off by default, so an unconfigured
       repository plans nothing.
+  aethyme broker advanced review boundary-check --base <ref> [--head <ref>] [--pr <number> --repo <owner/name>] [--label <name>]... [--worktree-policy] [--json]
+      Measure the change between <ref> and --head (default HEAD) against `[review.boundaries]`
+      and exit non-zero when `level = "error"` and the change crosses a
+      boundary no `allow` set covers, or cannot be measured. Exempt by a
+      `Boundary-Exempt: <reason>` commit trailer, or by a pull request label
+      from `exempt_labels` (--label, or read from --pr). The policy is read
+      from <ref>, so a change cannot loosen the boundary it is checked
+      against; --worktree-policy reads the working tree instead. Needs no
+      session or broker store, so a CI job can require it.
   aethyme broker advanced review run --session <id> --repo <owner/name> --pr <number> [--base <ref>] [--tabs-file <path>] [--from-provider] [--head <commit>] [--dry-run]
       Perform one tick of the review router for one pull request: decide as
       `review plan` does but with the spent reviews read from the ledger, the

@@ -32,6 +32,7 @@ pub mod attribution;
 pub mod audit;
 pub mod base_incidents;
 mod blockers;
+pub mod boundaries;
 mod bounded_output;
 mod broker;
 mod cargo_target_prune;
@@ -339,6 +340,10 @@ pub use blockers::{
     BLOCKER_CLEARED, Blocker, BlockerKind, BlockerRef, BlockerReport, BlockerScope,
     BlockerSourceError, PairedRecovery, UnblockOutcome, UnblockRefusal, UnblockReport,
     UnblockRequest,
+};
+pub use boundaries::{
+    BOUNDARY_EXEMPT_TRAILER, BoundaryEvidence, BoundaryExemption, BoundaryFinding, BoundaryLevel,
+    BoundaryPolicy, BoundaryStatus,
 };
 pub use broker::{
     AdoptBaseFreshness, AdoptBaseFreshnessRelation, AdoptCarriedOwnership, AdoptIntegrationDrift,

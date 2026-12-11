@@ -199,6 +199,13 @@ pub struct PrProjectionPolicy {
     /// its own prefix and helpfully delete the only record of that judgement.
     #[serde(default)]
     pub reserved: BTreeSet<String>,
+    /// Suffixes of labels the broker must never remove but that are not a
+    /// human's skip-review decision: the `[review.boundaries]` exemption
+    /// labels. Kept apart from [`Self::reserved`] so an exemption label does
+    /// not also suppress rule comments and other controls that read it. Only
+    /// [`Self::owns`] reads this set; it is not configurable here.
+    #[serde(skip)]
+    pub protected_labels: BTreeSet<String>,
     /// Create a label that does not exist in the repository yet.
     ///
     /// On by default because `gh pr edit --add-label` fails outright on an
@@ -216,7 +223,7 @@ fn default_true() -> bool {
     true
 }
 
-fn default_label_prefix() -> String {
+pub(crate) fn default_label_prefix() -> String {
     "aethyme/".to_string()
 }
 
@@ -233,6 +240,7 @@ impl Default for PrProjectionPolicy {
             label_size: true,
             label_reviews: true,
             reserved: BTreeSet::new(),
+            protected_labels: BTreeSet::new(),
             create_missing_labels: true,
         }
     }
@@ -317,11 +325,23 @@ impl PrProjectionPolicy {
         Ok(())
     }
 
+    /// Keep the broker's hands off the labels a human applies to exempt a
+    /// change from `[review.boundaries]`. An exempt label under `label_prefix`
+    /// would otherwise read as an unrecognised label of the broker's own and be
+    /// removed on the next tick, erasing the only record of the exemption.
+    pub fn reserve_boundary_exemptions(&mut self, boundaries: Option<&crate::BoundaryPolicy>) {
+        for label in boundaries.iter().flat_map(|policy| &policy.exempt_labels) {
+            if let Some(suffix) = label.strip_prefix(&self.label_prefix) {
+                self.protected_labels.insert(suffix.to_string());
+            }
+        }
+    }
+
     fn owns(&self, label: &str) -> bool {
+        let suffix = label.trim_start_matches(&self.label_prefix as &str);
         label.starts_with(&self.label_prefix)
-            && !self
-                .reserved
-                .contains(label.trim_start_matches(&self.label_prefix as &str))
+            && !self.reserved.contains(suffix)
+            && !self.protected_labels.contains(suffix)
     }
 
     fn label(&self, kind: &str, value: &str) -> String {
@@ -523,6 +543,7 @@ fn label_color(kind: &str, value: &str) -> &'static str {
         ("area", _) => "0e8a16",
         ("surface", _) => "1d76db",
         ("review", _) => "5319e7",
+        ("boundary", _) => "b60205",
         _ => "ededed",
     }
 }
@@ -534,6 +555,7 @@ fn label_description(kind: &str, value: &str) -> String {
         "risk" => format!("Risk: {value}"),
         "size" => format!("Change size: {value}"),
         "review" => format!("Review outstanding: {value}"),
+        "boundary" => format!("Change boundary: {value}"),
         _ => format!("{kind}: {value}"),
     }
 }
@@ -568,6 +590,18 @@ fn desired_labels(
         && let Some(change) = &projection.change
     {
         add("size", change.tier.as_str());
+    }
+    // A crossed boundary is always labelled when projection is on: the label is
+    // how a reviewer finds crossings, and `level = "off"` is the only way to
+    // silence it.
+    if let Some(boundary) = projection
+        .change
+        .as_ref()
+        .and_then(|change| change.boundary.as_ref())
+        && boundary.is_reportable()
+        && boundary.status == crate::BoundaryStatus::Crossed
+    {
+        add(crate::boundaries::BOUNDARY_LABEL_KIND, "crossed");
     }
     if policy.label_reviews
         && projection
@@ -714,6 +748,11 @@ pub fn render_comment(projection: &ReviewProjection) -> String {
         out.push('\n');
         out.push_str(&crate::change_summary_line(change));
         out.push('\n');
+        if let Some(boundary) = change.boundary.as_ref().filter(|b| b.is_reportable()) {
+            out.push('\n');
+            out.push_str(&boundary.summary_line());
+            out.push('\n');
+        }
     }
 
     let classification = &projection.classification;
@@ -1025,6 +1064,37 @@ mod tests {
         let mut current = facts();
         current.current_labels = vec!["aethyme/skip-review".into(), "aethyme/area:backend".into()];
         let actions = project(&with_reserved, &record, &current);
+        let remove = actions
+            .iter()
+            .find(|a| matches!(a, PrProjectionAction::RemoveLabels { .. }))
+            .expect("a stale label of ours");
+        assert_eq!(names(remove), vec!["aethyme/area:backend"]);
+    }
+
+    #[test]
+    fn an_exempt_label_is_never_removed_and_does_not_join_the_reserved_set() {
+        let boundaries: toml::Value = toml::from_str(
+            "groups = { a = [\"a/**\"] }\nexempt_labels = [\"aethyme/boundary-exempt\"]",
+        )
+        .unwrap();
+        let boundaries = crate::BoundaryPolicy::from_value(&boundaries).unwrap();
+        let mut with_exempt = policy();
+        with_exempt.reserve_boundary_exemptions(Some(&boundaries));
+        assert!(
+            with_exempt.reserved.is_empty(),
+            "{:?}",
+            with_exempt.reserved
+        );
+
+        let mut record = projection();
+        record.classification = CommitClassification::default();
+        record.reviews.clear();
+        let mut current = facts();
+        current.current_labels = vec![
+            "aethyme/boundary-exempt".into(),
+            "aethyme/area:backend".into(),
+        ];
+        let actions = project(&with_exempt, &record, &current);
         let remove = actions
             .iter()
             .find(|a| matches!(a, PrProjectionAction::RemoveLabels { .. }))

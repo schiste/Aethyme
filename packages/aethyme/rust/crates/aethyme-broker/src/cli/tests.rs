@@ -1854,7 +1854,7 @@ fn a_flag_valid_elsewhere_is_refused_with_where_it_applies() {
             "gates",
             &["draft"],
             &["--base"],
-            "`--base` is not valid for `broker gates draft`; it applies to: start, start-agent, review plan, review run, review tick, gates scope",
+            "`--base` is not valid for `broker gates draft`; it applies to: start, start-agent, review plan, review run, review tick, review boundary-check, gates scope",
         ),
         (
             "gates",
