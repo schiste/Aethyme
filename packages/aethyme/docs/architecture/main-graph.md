@@ -272,7 +272,7 @@ The target in acceptance is 20 s, to leave headroom on a loaded host.
   - docs = files with `doc_link` edges to f;
   - importers = direct non-test, non-doc importers;
   - ranking and cap: each list is ordered by import distance (`direct`, `data`, `mock`, `sibling`, `barrel`,
-    `two_hop`), then by shared directory prefix with the queried file, then by path, and holds at most 1,000 entries.
+    `two_hop`), then, for `two_hop`, by how many data files the reader names (narrow readers first), then by shared directory prefix with the queried file, then by path, and holds at most 1,000 entries. String-literal reads of manifests and tool configuration (`package.json`, tsconfig, Vite/Vitest configs and the other scope-wide files) create no `data` edge in a query: those files are reported through `scope_wide`.
     The answer carries `importers_total`, `tests_total`, `docs_total` and `truncated`, so a hub utility reports its
     real count instead of listing thousands;
   - `scope_wide`: a configuration file that governs a directory (`package.json`, lockfiles, `tsconfig*.json`, Vite,
