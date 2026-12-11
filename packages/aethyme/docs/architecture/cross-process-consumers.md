@@ -2541,6 +2541,19 @@ the existing coordinated fetch and is timed there. `review_boundary_check`
 times the whole `review boundary-check` command, including its git reads. A
 repository without the table records none of them.
 
+`forbid_imports` adds, only for a repository that lists it, one span and seven
+timings, all named for the operation. `review_boundary_imports_check` times the
+whole import check as the caller sees it, bounded by the 250 ms push deadline
+(`push_related::DEADLINE`). Inside its worker, `review_boundary_imports_resolve`,
+`_load` (the main import map read), `_diff` (the two `git diff-tree` reads),
+`_overlay` (re-parsing the files that differ between the map's commit and the
+pushed head, at most 400) and `_query` (the import comparison) time the steps.
+`review_boundary_imports_timeout` and `review_boundary_imports_unavailable` are
+zero-length counters, recorded when the check missed its deadline or could not
+answer; an `unavailable` result never blocks a push, so these counters are how
+a cold or stale map shows up. `review_boundary_imports_existing` times
+`boundary-check --report-existing`, which reads the map only.
+
 ### Live target evidence for review routing
 
 The `review_run_snapshot_read` span includes a GitHub GraphQL read of the

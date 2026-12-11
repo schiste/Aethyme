@@ -636,6 +636,7 @@ groups = { backend = ["backend/**"], frontend = ["frontend/**"], docs = ["docs/*
 shared = ["contracts/**"]     # paths that never count toward any group
 allow = [["backend", "docs"]] # group sets allowed together; default: one group per PR
 exempt_labels = ["aethyme/boundary-exempt"]
+forbid_imports = [["frontend", "backend"]] # optional: see "Forbidden imports"
 ```
 
 **Exact semantics**
@@ -746,6 +747,57 @@ labels = ["needs-split"]
 A crossing never enables an automatic waiver: a rule's `waive` is refused with a
 reason under `rule_actions.refused_waivers` when the change's boundary is
 `crossed` (exempt or not) or `unknown`.
+
+### Forbidden imports
+
+`forbid_imports = [["frontend", "backend"]]` says a file in group `frontend`
+must not import a file in group `backend`. Each entry is `[from, to]`, one
+direction; list both directions to forbid both. Both names must be configured
+groups, an entry may not name one group twice or repeat, and `level` applies to
+it as it does to the path check. A path in `shared` is in no group, so
+importing shared code, or importing from it, is never forbidden.
+
+**Only imports the pull request adds are reported.** The broker reads the
+default branch's import map (`broker advanced main-graph`), compares what each file the
+change adds, modifies or renames imports at the pushed head with what it
+imported in that map (a rename's source for a renamed file), and reports the
+edges that are new and cross a forbidden direction. Debt already on the default
+branch is never reported or refused, so a repository can turn this on without
+first paying it down. Counted: `import`, `import type`, dynamic `import()`,
+`export ... from` (a re-export is an import of its source, judged where it is
+written, not again in every file that imports the barrel), and function-local
+Python imports. Not counted: test mocks, Markdown links and strings naming
+data files.
+
+- `warning`: `broker push --pr` prints `Warning: N forbidden import(s) added`
+  after it succeeds, and the report carries `boundary_imports`.
+- `error`: `broker push --pr` **refuses before publishing** when the change
+  adds a forbidden import nothing exempts. The refusal lists each edge (file,
+  group, target, group, kind, specifier as written).
+- Exemption works as for the path check: a `Boundary-Exempt: <reason>` trailer
+  or an `exempt_labels` pull request label, recorded under
+  `boundary_imports.exemptions[]`.
+
+**An unavailable graph never blocks.** The import map is a derived, host-local
+cache, and the check needs it at the pushed head. When there is no map yet, the
+map trails the pushed head by more than 400 files, a `tsconfig`, `package.json`
+or Python root marker differs from the map, the change touches more than 500
+files, or the answer is not ready within the push deadline (250 ms), the finding is
+`unavailable` with the reason, the push prints `Note: Forbidden imports were
+not checked: ...`, and **even `level = "error"` lets the push through**. This
+is deliberately different from the path check, which fails closed when it
+cannot measure a change: path classification is a pure function of the diff and
+always possible, while an unavailable cache says nothing about the change, and
+refusing on it would stop every push exactly when nothing is wrong. The gap is
+reported, never silent; build the map with `aethyme broker advanced main-graph build`.
+`boundary-check` behaves the same way.
+
+**Measuring the debt.** `aethyme broker advanced review boundary-check
+--report-existing [--base <ref>] [--json]` lists the forbidden imports already
+on the default branch: the total, the count per direction, and the first fifty.
+`--base` only names where the policy is read from and defaults to `HEAD`. It
+needs the map and fails without one, because that is the one answer it was
+asked for.
 
 **Agent guidance.** When the repository wrote `[review.boundaries]`, generated
 agent guidance tells agents to keep each pull request to one group, and in

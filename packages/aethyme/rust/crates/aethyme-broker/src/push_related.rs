@@ -77,7 +77,7 @@ struct Timings {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Change {
+pub(crate) enum Change {
     Modified,
     Added,
     Deleted,
@@ -312,57 +312,7 @@ fn compute(
     if partial.is_none() && !raw.is_empty() {
         let map = std::mem::replace(&mut loaded.map, ImportMap::empty());
         let patched = step(timings, "push_related_overlay_parse", deadline, || {
-            let config_paths: Vec<&str> = map
-                .files
-                .iter()
-                .map(|file| file.path.as_str())
-                .filter(|path| is_resolution_config(path))
-                .take(2000)
-                .collect();
-            let mut reader = CatFile::spawn(main_root)?;
-            let mut configs: HashMap<String, Vec<u8>> = HashMap::new();
-            let found = tree_oids(main_root, head, &config_paths)?;
-            // Sizes first: nothing over its limit is read or allocated.
-            let config_sizes = blob_sizes(
-                main_root,
-                &found.iter().map(|(_, oid)| *oid).collect::<Vec<_>>(),
-            )?;
-            let mut budget = MAX_CONFIG_TOTAL_BYTES;
-            let mut wanted: Vec<&(String, [u8; 20])> = Vec::new();
-            for (entry, size) in found.iter().zip(&config_sizes) {
-                if *size <= MAX_CONFIG_BYTES && *size <= budget {
-                    budget -= *size;
-                    wanted.push(entry);
-                }
-            }
-            for chunk in wanted.chunks(128) {
-                let oids: Vec<[u8; 20]> = chunk.iter().map(|(_, oid)| *oid).collect();
-                for ((path, _), blob) in chunk.iter().zip(reader.read_blobs(&oids)?) {
-                    configs.insert(path.clone(), blob);
-                }
-            }
-            let upsert_oids: Vec<[u8; 20]> = raw
-                .iter()
-                .filter(|entry| entry.status != 'D')
-                .map(|entry| entry.oid)
-                .collect();
-            let sizes: HashMap<[u8; 20], u64> = upsert_oids
-                .iter()
-                .copied()
-                .zip(blob_sizes(main_root, &upsert_oids)?)
-                .collect();
-            let changes = raw
-                .iter()
-                .filter_map(|entry| entry.tree_change(&sizes))
-                .collect();
-            let (patched, stats) = overlay_import_map(
-                map,
-                changes,
-                &configs,
-                &BuildOptions::default(),
-                &mut reader,
-            )?;
-            Ok((patched, stats.files_reparsed))
+            overlay_to_head(main_root, head, map, &raw)
         })?;
         loaded.map = patched.0;
         overlaid = patched.1;
@@ -399,19 +349,82 @@ fn compute(
     Ok(Computed { block, attachment })
 }
 
+/// `map` (the default branch's import map) patched to the tree of `head`:
+/// every file in `raw` is re-read from Git objects. Returns the patched map
+/// and how many files were re-parsed. The caller has already refused an
+/// overlay past [`OVERLAY_CAP`] or one a resolution config changes.
+pub(crate) fn overlay_to_head(
+    main_root: &Path,
+    head: &str,
+    map: ImportMap,
+    raw: &[RawChange],
+) -> Result<(ImportMap, usize), String> {
+    let config_paths: Vec<&str> = map
+        .files
+        .iter()
+        .map(|file| file.path.as_str())
+        .filter(|path| is_resolution_config(path))
+        .take(2000)
+        .collect();
+    let mut reader = CatFile::spawn(main_root)?;
+    let mut configs: HashMap<String, Vec<u8>> = HashMap::new();
+    let found = tree_oids(main_root, head, &config_paths)?;
+    // Sizes first: nothing over its limit is read or allocated.
+    let config_sizes = blob_sizes(
+        main_root,
+        &found.iter().map(|(_, oid)| *oid).collect::<Vec<_>>(),
+    )?;
+    let mut budget = MAX_CONFIG_TOTAL_BYTES;
+    let mut wanted: Vec<&(String, [u8; 20])> = Vec::new();
+    for (entry, size) in found.iter().zip(&config_sizes) {
+        if *size <= MAX_CONFIG_BYTES && *size <= budget {
+            budget -= *size;
+            wanted.push(entry);
+        }
+    }
+    for chunk in wanted.chunks(128) {
+        let oids: Vec<[u8; 20]> = chunk.iter().map(|(_, oid)| *oid).collect();
+        for ((path, _), blob) in chunk.iter().zip(reader.read_blobs(&oids)?) {
+            configs.insert(path.clone(), blob);
+        }
+    }
+    let upsert_oids: Vec<[u8; 20]> = raw
+        .iter()
+        .filter(|entry| entry.status != 'D')
+        .map(|entry| entry.oid)
+        .collect();
+    let sizes: HashMap<[u8; 20], u64> = upsert_oids
+        .iter()
+        .copied()
+        .zip(blob_sizes(main_root, &upsert_oids)?)
+        .collect();
+    let changes = raw
+        .iter()
+        .filter_map(|entry| entry.tree_change(&sizes))
+        .collect();
+    let (patched, stats) = overlay_import_map(
+        map,
+        changes,
+        &configs,
+        &BuildOptions::default(),
+        &mut reader,
+    )?;
+    Ok((patched, stats.files_reparsed))
+}
+
 // --- git ---------------------------------------------------------------
 
 /// One path that differs between two trees.
 #[derive(Debug, Clone)]
-struct RawChange {
-    path: String,
-    status: char,
-    mode: String,
-    oid: [u8; 20],
+pub(crate) struct RawChange {
+    pub(crate) path: String,
+    pub(crate) status: char,
+    pub(crate) mode: String,
+    pub(crate) oid: [u8; 20],
 }
 
 impl RawChange {
-    fn path(&self) -> &str {
+    pub(crate) fn path(&self) -> &str {
         &self.path
     }
 
@@ -443,7 +456,7 @@ fn parse_oid(text: &str) -> Option<[u8; 20]> {
 }
 
 /// `git diff-tree -r --raw -z --no-renames from to`.
-fn diff_raw(root: &Path, from: &str, to: &str) -> Result<Vec<RawChange>, String> {
+pub(crate) fn diff_raw(root: &Path, from: &str, to: &str) -> Result<Vec<RawChange>, String> {
     let output = git_in(root)
         .args(["diff-tree", "-r", "--raw", "-z", "--no-renames", from, to])
         .stderr(Stdio::null())
@@ -517,7 +530,7 @@ fn blob_sizes(root: &Path, oids: &[[u8; 20]]) -> Result<Vec<u64>, String> {
     Ok(sizes)
 }
 
-fn merge_base(root: &Path, a: &str, b: &str) -> Option<String> {
+pub(crate) fn merge_base(root: &Path, a: &str, b: &str) -> Option<String> {
     let output = git_in(root)
         .args(["merge-base", a, b])
         .stderr(Stdio::null())
@@ -563,7 +576,11 @@ fn tree_oids(root: &Path, commit: &str, paths: &[&str]) -> Result<Vec<(String, [
 }
 
 /// `git diff-tree -r -M --name-status -z from to`, one entry per changed path.
-fn diff_name_status(root: &Path, from: &str, to: &str) -> Result<Vec<(String, Change)>, String> {
+pub(crate) fn diff_name_status(
+    root: &Path,
+    from: &str,
+    to: &str,
+) -> Result<Vec<(String, Change)>, String> {
     let output = git_in(root)
         .args(["diff-tree", "-r", "-M", "--name-status", "-z", from, to])
         .stderr(Stdio::null())

@@ -715,10 +715,14 @@ Usage:
       Reads git and .aethyme/config.toml, needs no session, and performs
       nothing. Every review table is off by default, so an unconfigured
       repository plans nothing.
-  aethyme broker review boundary-check --base <ref> [--head <ref>] [--pr <number> --repo <owner/name>] [--label <name>]... [--worktree-policy] [--json]
+  aethyme broker review boundary-check --base <ref> [--head <ref>] [--pr <number> --repo <owner/name>] [--label <name>]... [--worktree-policy] [--report-existing] [--json]
       Measure the change between <ref> and --head (default HEAD) against `[review.boundaries]`
       and exit non-zero when `level = \"error\"` and the change crosses a
-      boundary no `allow` set covers, or cannot be measured. Exempt by a
+      boundary no `allow` set covers, or cannot be measured, or adds an import
+      in a `forbid_imports` direction (an import check the main import map
+      cannot answer is reported and never fails). --report-existing lists the
+      forbidden imports already on the default branch instead; --base then
+      defaults to HEAD, only to read the policy. Exempt by a
       `Boundary-Exempt: <reason>` commit trailer, or by a pull request label
       from `exempt_labels` (--label, or read from --pr). The policy is read
       from <ref>, so a change cannot loosen the boundary it is checked
@@ -1757,6 +1761,9 @@ struct Parsed {
     /// `review boundary-check --worktree-policy`: read the policy from the
     /// working tree rather than the base commit.
     worktree_policy: bool,
+    /// `review boundary-check --report-existing`: list the forbidden imports
+    /// already on the default branch instead of measuring a change.
+    report_existing: bool,
     write_resolution_template: Option<PathBuf>,
     worktree: Option<PathBuf>,
     title: Option<String>,
@@ -1950,6 +1957,7 @@ fn parse(args: &[String]) -> Result<Parsed, UsageError> {
         reviewer_model: None,
         from_provider: false,
         worktree_policy: false,
+        report_existing: false,
         write_resolution_template: None,
         worktree: None,
         title: None,
@@ -2183,6 +2191,7 @@ fn parse(args: &[String]) -> Result<Parsed, UsageError> {
             "--timings" => parsed.timings = true,
             "--from-provider" => parsed.from_provider = true,
             "--worktree-policy" => parsed.worktree_policy = true,
+            "--report-existing" => parsed.report_existing = true,
             "--no-wait" => parsed.no_wait = true,
             "--inspect-remote" => parsed.inspect_remote = true,
             "--queue-timeout" => {

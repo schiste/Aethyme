@@ -367,6 +367,13 @@ pub struct SessionPushReport {
     /// warning-mode change could not be measured.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub boundary: Option<crate::BoundaryFinding>,
+    /// With `--pr` and `[review.boundaries] forbid_imports`: the imports the
+    /// change adds across a forbidden direction. Error mode refuses a new,
+    /// unexempted one before publishing; a graph that could not answer is
+    /// `unavailable` and never refuses. Omitted without `--pr`, or without
+    /// `forbid_imports`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub boundary_imports: Option<crate::ImportBoundaryFinding>,
     /// With `[review] run_on_push`: what the review run for `pr` did, or why
     /// it did not run or failed. The push itself succeeded either way.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1319,6 +1326,7 @@ impl Broker {
             .and_then(|policy| policy.boundaries.as_ref())
             .is_some_and(|boundaries| boundaries.level == crate::BoundaryLevel::Error);
         let mut measured_boundary: Option<crate::BoundaryFinding> = None;
+        let mut measured_imports: Option<crate::ImportBoundaryFinding> = None;
         if size_error || boundary_error {
             let enforced = match (size_error, boundary_error) {
                 (true, true) => "[review] pr_size and [review.boundaries]",
@@ -1397,6 +1405,43 @@ impl Broker {
                 )));
             }
             measured_boundary = Some(finding);
+            // Imports the change adds across a forbidden direction. A graph
+            // that cannot answer reports `unavailable` and lets the push
+            // through; only a violation it saw refuses.
+            let mut imports =
+                measure_import_boundary(&main_root, &default.tracking_ref, &head, size_policy, &[])
+                    .map_err(|error| {
+                        refused(format!(
+                            "could not read the exemptions for [review.boundaries] in error mode: \
+                     {error}; nothing was pushed"
+                        ))
+                    })?;
+            if imports
+                .as_ref()
+                .is_some_and(|finding| finding.is_unexempted_violation())
+                && !boundaries.exempt_labels.is_empty()
+                && let Some(labels) = read_branch_pull_request_labels(
+                    &main_root,
+                    &target.display_slug,
+                    &session.branch,
+                )
+            {
+                // Same as the group check: read the pull request's labels only
+                // on the refusal path, so the common push pays for no read.
+                // The graph answer is kept; only the exemptions are redone.
+                if let Ok(evidence) =
+                    boundary_evidence(&main_root, &default.tracking_ref, &head, &labels)
+                {
+                    imports = imports.map(|finding| finding.with_exemptions(boundaries, &evidence));
+                }
+            }
+            if let Some(finding) = imports.as_ref().filter(|f| f.refuses_in_error_mode()) {
+                return Err(refused(format!(
+                    "{}\nNothing was pushed.",
+                    finding.refusal_message(boundaries)
+                )));
+            }
+            measured_imports = imports;
         }
         let new_commits = self.repo_handle().commits_not_on_remotes(&head)?.len();
         let uncommitted = session_worktree
@@ -1809,6 +1854,17 @@ impl Broker {
         } else {
             None
         };
+        let boundary_imports = if open_pr {
+            measured_imports.or_else(|| {
+                review_size_policy.as_ref().and_then(|policy| {
+                    measure_import_boundary(&main_root, &default.tracking_ref, &head, policy, &[])
+                        .ok()
+                        .flatten()
+                })
+            })
+        } else {
+            None
+        };
         let duplicate_work = {
             let _span = crate::phase_telemetry::span("push_finalization_duplicate_work");
             self.duplicate_work_for(&session)
@@ -1844,6 +1900,7 @@ impl Broker {
             default_branch_fetch_skipped_unmoved: skipped_unmoved,
             pr_size,
             boundary,
+            boundary_imports,
             review_run: None,
             freshened: None,
             phase_timings_ms,
@@ -2399,6 +2456,26 @@ pub(crate) fn measure_boundary(
     }
     let files = crate::parse_numstat_z(&String::from_utf8_lossy(&output.stdout));
     let paths: Vec<String> = files.iter().map(|file| file.path.clone()).collect();
+    let evidence = boundary_evidence(main_root, base_ref, head, labels)?;
+    let inputs = crate::ChangeInputs {
+        generated: crate::linguist_generated_paths(main_root, base_ref, &paths),
+        files,
+        // `git diff` lists the whole change.
+        files_complete: true,
+        boundary_evidence: evidence,
+        ..Default::default()
+    };
+    Ok(crate::classify_change(policy, &inputs).boundary)
+}
+
+/// What exempts a change: the pull request's `labels` as the caller has them,
+/// and the `Boundary-Exempt:` trailers of the commits between `base_ref` and `head`.
+fn boundary_evidence(
+    main_root: &Path,
+    base_ref: &str,
+    head: &str,
+    labels: &[String],
+) -> Result<crate::BoundaryEvidence, String> {
     let messages = crate::git::git_command()
         .current_dir(main_root)
         .args(["log", "--format=%B%x00", &format!("{base_ref}..{head}")])
@@ -2413,18 +2490,42 @@ pub(crate) fn measure_boundary(
             .filter(|message| !message.trim().is_empty())
             .map(crate::parse_classification),
     );
-    let inputs = crate::ChangeInputs {
-        generated: crate::linguist_generated_paths(main_root, base_ref, &paths),
-        files,
-        // `git diff` lists the whole change.
-        files_complete: true,
-        boundary_evidence: crate::BoundaryEvidence {
-            labels: labels.to_vec(),
-            trailer_reason: declared.boundary_exempt,
-        },
-        ..Default::default()
+    Ok(crate::BoundaryEvidence {
+        labels: labels.to_vec(),
+        trailer_reason: declared.boundary_exempt,
+    })
+}
+
+/// The imports a change adds across a `[review.boundaries] forbid_imports`
+/// direction, with the exemptions that apply.
+///
+/// `Ok(None)` when the repository forbids no imports. The graph question never
+/// fails: an unavailable graph is a finding. `Err` is only the read of the
+/// commits' exemption trailers.
+pub(crate) fn measure_import_boundary(
+    main_root: &Path,
+    base_ref: &str,
+    head: &str,
+    policy: &crate::ChangeClassificationPolicy,
+    labels: &[String],
+) -> Result<Option<crate::ImportBoundaryFinding>, String> {
+    let Some(boundaries) = policy
+        .boundaries
+        .as_ref()
+        .filter(|boundaries| !boundaries.forbid_imports.is_empty())
+    else {
+        return Ok(None);
     };
-    Ok(crate::classify_change(policy, &inputs).boundary)
+    let evidence = boundary_evidence(main_root, base_ref, head, labels)?;
+    let finding = crate::import_boundaries::check_new_imports(
+        main_root,
+        base_ref,
+        head,
+        boundaries,
+        None,
+        crate::import_boundaries::IMPORT_CHECK_DEADLINE,
+    );
+    Ok(Some(finding.with_exemptions(boundaries, &evidence)))
 }
 
 /// The labels of the open pull request whose head is `branch`, read-only;

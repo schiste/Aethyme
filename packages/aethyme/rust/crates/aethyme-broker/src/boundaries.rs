@@ -77,6 +77,8 @@ struct RawBoundaries {
     allow: Vec<Vec<String>>,
     #[serde(default)]
     exempt_labels: Vec<String>,
+    #[serde(default)]
+    forbid_imports: Vec<Vec<String>>,
 }
 
 /// A validated `[review.boundaries]` table.
@@ -91,6 +93,11 @@ pub struct BoundaryPolicy {
     pub allow: Vec<Vec<String>>,
     /// Pull request labels (compared case-insensitively) that exempt a change.
     pub exempt_labels: Vec<String>,
+    /// Directions `[from, to]` a pull request must not add an import in: a
+    /// file in group `from` importing a file in group `to`. Imports already
+    /// on the default branch are never reported (see `import_boundaries`).
+    #[serde(default)]
+    pub forbid_imports: Vec<[String; 2]>,
 }
 
 impl BoundaryPolicy {
@@ -147,12 +154,41 @@ impl BoundaryPolicy {
                 return Err(format!("exempt label {label:?} is not a usable label name"));
             }
         }
+        let mut forbid_imports: Vec<[String; 2]> = Vec::new();
+        for pair in &raw.forbid_imports {
+            let [from, to] = pair.as_slice() else {
+                return Err(format!(
+                    "`forbid_imports` entry {pair:?} must be exactly two groups, [from, to]"
+                ));
+            };
+            if from == to {
+                return Err(format!(
+                    "`forbid_imports` entry [{from:?}, {to:?}] names one group twice; imports \
+                     within a group cannot be forbidden"
+                ));
+            }
+            for name in [from, to] {
+                if !raw.groups.contains_key(name) {
+                    return Err(format!(
+                        "`forbid_imports` names {name:?}, which is not a group in `groups`"
+                    ));
+                }
+            }
+            let entry = [from.clone(), to.clone()];
+            if forbid_imports.contains(&entry) {
+                return Err(format!(
+                    "`forbid_imports` lists [{from:?}, {to:?}] more than once"
+                ));
+            }
+            forbid_imports.push(entry);
+        }
         Ok(Self {
             level: raw.level,
             groups: raw.groups,
             shared: raw.shared,
             allow: raw.allow,
             exempt_labels: raw.exempt_labels,
+            forbid_imports,
         })
     }
 
@@ -188,6 +224,27 @@ impl BoundaryPolicy {
             .iter()
             .find(|set| touched.iter().all(|group| set.contains(group)))
             .cloned()
+    }
+
+    /// Why enforcement does not apply to a finding, given what the caller
+    /// knows: each exempting label, then the commit trailer's reason.
+    pub fn exemptions(&self, evidence: &BoundaryEvidence) -> Vec<BoundaryExemption> {
+        let mut exemptions = Vec::new();
+        for label in &evidence.labels {
+            if self.label_exempts(label) {
+                exemptions.push(BoundaryExemption {
+                    source: "label".into(),
+                    detail: label.trim().to_string(),
+                });
+            }
+        }
+        if let Some(reason) = &evidence.trailer_reason {
+            exemptions.push(BoundaryExemption {
+                source: "trailer".into(),
+                detail: reason.clone(),
+            });
+        }
+        exemptions
     }
 
     /// Whether a pull request label exempts a change.
@@ -485,23 +542,11 @@ pub fn measure(
             ),
         )
     };
-    let mut exemptions = Vec::new();
-    if status == BoundaryStatus::Crossed {
-        for label in &evidence.labels {
-            if policy.label_exempts(label) {
-                exemptions.push(BoundaryExemption {
-                    source: "label".into(),
-                    detail: label.trim().to_string(),
-                });
-            }
-        }
-        if let Some(reason) = &evidence.trailer_reason {
-            exemptions.push(BoundaryExemption {
-                source: "trailer".into(),
-                detail: reason.clone(),
-            });
-        }
-    }
+    let exemptions = if status == BoundaryStatus::Crossed {
+        policy.exemptions(evidence)
+    } else {
+        Vec::new()
+    };
     BoundaryFinding {
         status,
         level: policy.level,
@@ -726,6 +771,38 @@ allow = [["a"]]"#)
             bad(r#"groups = { a = ["a/**"] }
 exempt_labels = [""]"#)
             .contains("usable label")
+        );
+    }
+
+    #[test]
+    fn forbid_imports_are_validated_at_load() {
+        let table = |forbid: &str| {
+            format!("groups = {{ a = [\"a/**\"], b = [\"b/**\"] }}\nforbid_imports = {forbid}\n")
+        };
+        let load = |forbid: &str| {
+            let value: toml::Value = toml::from_str(&table(forbid)).unwrap();
+            BoundaryPolicy::from_value(&value)
+        };
+        let ok = load(r#"[["a", "b"], ["b", "a"]]"#).unwrap();
+        assert_eq!(
+            ok.forbid_imports,
+            vec![
+                ["a".to_string(), "b".to_string()],
+                ["b".to_string(), "a".to_string()]
+            ]
+        );
+        let bad = |forbid: &str| load(forbid).unwrap_err();
+        assert!(bad(r#"[["a", "c"]]"#).contains("not a group"));
+        assert!(bad(r#"[["a"]]"#).contains("exactly two"));
+        assert!(bad(r#"[["a", "b", "a"]]"#).contains("exactly two"));
+        assert!(bad(r#"[["a", "a"]]"#).contains("one group twice"));
+        assert!(bad(r#"[["a", "b"], ["a", "b"]]"#).contains("more than once"));
+        let none: toml::Value = toml::from_str("groups = { a = [\"a/**\"] }").unwrap();
+        assert!(
+            BoundaryPolicy::from_value(&none)
+                .unwrap()
+                .forbid_imports
+                .is_empty()
         );
     }
 

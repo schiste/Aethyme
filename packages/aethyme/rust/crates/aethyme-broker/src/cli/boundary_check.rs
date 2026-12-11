@@ -15,13 +15,19 @@ use super::*;
 /// Needs no broker store and no session, so a fresh CI checkout can run it.
 pub(super) fn run_review_boundary_check(parsed: Parsed) -> Result<(), UsageError> {
     let _span = crate::phase_telemetry::span("review_boundary_check");
-    let base = parsed.base.clone().ok_or_else(|| {
-        UsageError::Message(
-            "review boundary-check requires --base <ref>, the branch the change is measured \
-             against"
-                .into(),
-        )
-    })?;
+    let base = match (&parsed.base, parsed.report_existing) {
+        (Some(base), _) => base.clone(),
+        // Measuring the default branch needs no change; the ref only names
+        // where the policy is read from.
+        (None, true) => "HEAD".to_string(),
+        (None, false) => {
+            return Err(UsageError::Message(
+                "review boundary-check requires --base <ref>, the branch the change is measured \
+                 against"
+                    .into(),
+            ));
+        }
+    };
     let cwd = std::env::current_dir().map_err(|error| {
         UsageError::Message(format!("cannot read the working directory: {error}"))
     })?;
@@ -78,6 +84,9 @@ pub(super) fn run_review_boundary_check(parsed: Parsed) -> Result<(), UsageError
             }
         }
     };
+    if parsed.report_existing {
+        return report_existing_imports(&parsed, &root, &policy, &policy_label);
+    }
     let mut labels = parsed.labels.clone();
     if let (Some(pr), Some(repository)) = (parsed.pr_number, parsed.repository.as_deref()) {
         labels.extend(
@@ -94,13 +103,32 @@ pub(super) fn run_review_boundary_check(parsed: Parsed) -> Result<(), UsageError
             .map_err(|error| {
                 UsageError::Message(format!("cannot measure [review.boundaries]: {error}"))
             })?;
-    let refused = finding
+    // Imports the change adds across a `forbid_imports` direction. An
+    // unavailable main import map is reported and never fails the check.
+    let imports =
+        crate::session_push::measure_import_boundary(&root, &base_commit, &head, &policy, &labels)
+            .map_err(|error| {
+                UsageError::Message(format!("cannot read the exemptions of {head}: {error}"))
+            })?;
+    let imports_refused = imports
         .as_ref()
         .is_some_and(|finding| finding.refuses_in_error_mode());
-    let message = match (&finding, &policy.boundaries) {
-        (Some(finding), Some(boundaries)) if refused => Some(finding.refusal_message(boundaries)),
-        _ => None,
-    };
+    let paths_refused = finding
+        .as_ref()
+        .is_some_and(|finding| finding.refuses_in_error_mode());
+    let refused = paths_refused || imports_refused;
+    let mut messages = Vec::new();
+    if let (Some(finding), Some(boundaries)) = (&finding, &policy.boundaries)
+        && paths_refused
+    {
+        messages.push(finding.refusal_message(boundaries));
+    }
+    if let (Some(finding), Some(boundaries)) = (&imports, &policy.boundaries)
+        && imports_refused
+    {
+        messages.push(finding.refusal_message(boundaries));
+    }
+    let message = (!messages.is_empty()).then(|| messages.join("\n"));
     if parsed.json {
         print_json(&serde_json::json!({
             "base": base,
@@ -109,6 +137,7 @@ pub(super) fn run_review_boundary_check(parsed: Parsed) -> Result<(), UsageError
             "configured": finding.is_some(),
             "level": policy.boundaries.as_ref().map(|b| b.level.as_str()),
             "boundary": finding,
+            "boundary_imports": imports,
             "refused": refused,
             "message": message,
         }))?;
@@ -126,11 +155,73 @@ pub(super) fn run_review_boundary_check(parsed: Parsed) -> Result<(), UsageError
                 }
             }
         }
+        if let Some(imports) = &imports {
+            out!("{}", imports.summary_line());
+        }
     }
     match message {
         Some(message) => Err(UsageError::Message(message)),
         None => Ok(()),
     }
+}
+
+/// `--report-existing`: the forbidden imports already on the default branch,
+/// read from the main import map. Fails when the map is missing: unlike a push,
+/// this command was asked for exactly that answer.
+fn report_existing_imports(
+    parsed: &Parsed,
+    root: &Path,
+    policy: &crate::ChangeClassificationPolicy,
+    policy_label: &str,
+) -> Result<(), UsageError> {
+    let boundaries = policy
+        .boundaries
+        .as_ref()
+        .filter(|boundaries| !boundaries.forbid_imports.is_empty())
+        .ok_or_else(|| {
+            UsageError::Message(format!(
+                "no [review.boundaries] `forbid_imports` in {policy_label}; nothing to measure"
+            ))
+        })?;
+    let existing =
+        crate::import_boundaries::existing_imports(root, boundaries, None).map_err(|error| {
+            UsageError::Message(format!("cannot measure existing imports: {error}"))
+        })?;
+    if parsed.json {
+        print_json(&serde_json::json!({
+            "policy": policy_label,
+            "existing": existing,
+        }))?;
+        return Ok(());
+    }
+    out!(
+        "{} forbidden import(s) on the default branch (map at {}{})",
+        existing.total,
+        &existing.map_commit[..existing.map_commit.len().min(12)],
+        existing
+            .commits_behind
+            .filter(|behind| *behind > 0)
+            .map_or(String::new(), |behind| format!(", {behind} commits behind"))
+    );
+    for (direction, count) in &existing.directions {
+        out!("  {direction}: {count}");
+    }
+    for import in &existing.examples {
+        out!(
+            "  {} -> {} [{}: `{}`]",
+            import.from,
+            import.to,
+            import.kind,
+            import.spec
+        );
+    }
+    if existing.total > existing.examples.len() {
+        out!(
+            "  ... and {} more (use --json for the counts)",
+            existing.total - existing.examples.len()
+        );
+    }
+    Ok(())
 }
 
 /// The labels of one pull request, read-only; `None` when they cannot be read.
