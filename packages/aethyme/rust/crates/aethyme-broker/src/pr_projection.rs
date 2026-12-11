@@ -317,6 +317,18 @@ impl PrProjectionPolicy {
         Ok(())
     }
 
+    /// Keep the broker's hands off the labels a human applies to exempt a
+    /// change from `[review.boundaries]`. An exempt label under `label_prefix`
+    /// would otherwise read as an unrecognised label of the broker's own and be
+    /// removed on the next tick, erasing the only record of the exemption.
+    pub fn reserve_boundary_exemptions(&mut self, boundaries: Option<&crate::BoundaryPolicy>) {
+        for label in boundaries.iter().flat_map(|policy| &policy.exempt_labels) {
+            if let Some(suffix) = label.strip_prefix(&self.label_prefix) {
+                self.reserved.insert(suffix.to_string());
+            }
+        }
+    }
+
     fn owns(&self, label: &str) -> bool {
         label.starts_with(&self.label_prefix)
             && !self
@@ -523,6 +535,7 @@ fn label_color(kind: &str, value: &str) -> &'static str {
         ("area", _) => "0e8a16",
         ("surface", _) => "1d76db",
         ("review", _) => "5319e7",
+        ("boundary", _) => "b60205",
         _ => "ededed",
     }
 }
@@ -534,6 +547,7 @@ fn label_description(kind: &str, value: &str) -> String {
         "risk" => format!("Risk: {value}"),
         "size" => format!("Change size: {value}"),
         "review" => format!("Review outstanding: {value}"),
+        "boundary" => format!("Change boundary: {value}"),
         _ => format!("{kind}: {value}"),
     }
 }
@@ -568,6 +582,18 @@ fn desired_labels(
         && let Some(change) = &projection.change
     {
         add("size", change.tier.as_str());
+    }
+    // A crossed boundary is always labelled when projection is on: the label is
+    // how a reviewer finds crossings, and `level = "off"` is the only way to
+    // silence it.
+    if let Some(boundary) = projection
+        .change
+        .as_ref()
+        .and_then(|change| change.boundary.as_ref())
+        && boundary.is_reportable()
+        && boundary.status == crate::BoundaryStatus::Crossed
+    {
+        add(crate::boundaries::BOUNDARY_LABEL_KIND, "crossed");
     }
     if policy.label_reviews
         && projection
@@ -714,6 +740,11 @@ pub fn render_comment(projection: &ReviewProjection) -> String {
         out.push('\n');
         out.push_str(&crate::change_summary_line(change));
         out.push('\n');
+        if let Some(boundary) = change.boundary.as_ref().filter(|b| b.is_reportable()) {
+            out.push('\n');
+            out.push_str(&boundary.summary_line());
+            out.push('\n');
+        }
     }
 
     let classification = &projection.classification;

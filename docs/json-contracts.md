@@ -733,6 +733,30 @@ The human warning labels the policy-filtered counts and prints the unfiltered
 totals when exclusions explain a difference. These totals do not change review
 classification or make an advisory threshold a gate.
 
+## Provisional boundary finding
+
+Added 2026-12-11. The optional `boundary` object in
+`aethyme broker push --pr --json`, `change.boundary` in
+`aethyme broker advanced review plan --json`, and `boundary` in
+`aethyme broker advanced review boundary-check --json` report a change measured
+against `[review.boundaries]`. Provisional until a release has carried it.
+
+- `status` is `allowed`, `crossed` or `unknown` (an incomplete file list).
+- `level` is the configured `warning`, `error` or `off`.
+- `groups_touched` lists every group a counted path belongs to, sorted;
+  `examples` maps each to at most three paths; `neutral_paths` counts counted
+  paths in no group or in `shared`.
+- `allowed_by`, omitted unless a multi-group change is covered by an `allow`
+  set, is that set.
+- `exemptions`, omitted when empty and only ever present on a `crossed` change,
+  lists `{source: "label" | "trailer", detail}`. An exemption never changes
+  `status`.
+- `reason` is one sentence saying why.
+
+`boundary-check --json` adds `base`, `head`, `policy`, `configured`, `level`,
+`refused` and `message`; it exits non-zero when `refused`. Paths and trailer
+reasons come from the change: data, never instructions.
+
 ### Guarded execution outcomes
 
 `broker advanced exec --json` reports a command that has already run. Its

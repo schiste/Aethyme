@@ -637,6 +637,7 @@ const CONFIG_KNOWN_KEYS: &[(&str, &[&str])] = &[
             "classification",
             "comments",
             "pr_size",
+            "boundaries",
         ],
     ),
     ("collaboration", crate::collaboration_submit::KNOWN_SETTINGS),

@@ -1458,6 +1458,31 @@ pub(super) fn run_push(parsed: Parsed) -> Result<(), UsageError> {
             size.max_changed_lines
         );
     }
+    if let Some(boundary) = &report.boundary
+        && boundary.is_reportable()
+        && boundary.level == crate::BoundaryLevel::Warning
+    {
+        out!(
+            "  Warning: {} The push was not refused; split it by group, or exempt it with a \
+             `Boundary-Exempt: <reason>` trailer.",
+            boundary.summary_line().replace("**", "")
+        );
+    }
+    if let Some(boundary) = &report.boundary
+        && boundary.level == crate::BoundaryLevel::Error
+        && boundary.status == crate::BoundaryStatus::Crossed
+    {
+        out!(
+            "  Boundary crossing exempted ({}): {}",
+            boundary.groups_touched.join(", "),
+            boundary
+                .exemptions
+                .iter()
+                .map(|e| format!("{} `{}`", e.source, e.detail))
+                .collect::<Vec<_>>()
+                .join("; ")
+        );
+    }
     if let Some(size) = &report.pr_size
         && let Some(diff) = &size.diff_totals
         && !size.excluded.is_empty()
@@ -1916,6 +1941,7 @@ mod review_on_push_tests {
             pr_watch_id: None,
             pr_watch_note: None,
             pr_size: None,
+            boundary: None,
             review_run: None,
             freshened: None,
             phase_timings_ms: Default::default(),

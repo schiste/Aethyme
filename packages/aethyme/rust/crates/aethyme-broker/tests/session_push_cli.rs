@@ -1654,6 +1654,196 @@ fn a_malformed_review_table_refuses_pr_push_naming_the_file_and_pushing_nothing(
     }
 }
 
+impl Fixture {
+    fn set_boundaries(&self, level: Option<&str>) {
+        let level = level.map_or(String::new(), |level| format!("level = \"{level}\"\n"));
+        self.set_config_raw(&format!(
+            "[delivery]\npush_session_branches = true\n[review.boundaries]\n{level}\
+             groups = {{ backend = [\"backend/**\"], frontend = [\"frontend/**\"], \
+             docs = [\"docs/**\"] }}\n\
+             shared = [\"contracts/**\"]\nallow = [[\"backend\", \"docs\"]]\n\
+             exempt_labels = [\"aethyme/boundary-exempt\"]\n"
+        ));
+    }
+
+    fn commit_nested(&self, worktree: &Path, file: &str, message: &str) {
+        let path = worktree.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        self.commit(worktree, file, "x\n", message);
+    }
+}
+
+#[test]
+fn boundary_error_mode_refuses_a_crossing_and_pushes_nothing() {
+    let fixture = Fixture::new();
+    fixture.set_boundaries(Some("error"));
+    let (session, worktree) = fixture.session_with_commit();
+    fixture.commit_nested(&worktree, "backend/a.rs", "feat: backend");
+    fixture.commit_nested(&worktree, "frontend/b.ts", "feat: frontend");
+    let branch = fixture.branch_of(session);
+
+    let refused = fixture.push(session, &["--pr"]);
+
+    assert!(!refused.status.success());
+    let message = json_error::message(&refused);
+    for needle in [
+        "crosses a [review.boundaries] boundary",
+        "backend and frontend",
+        "backend/a.rs",
+        "frontend/b.ts",
+        "--stack-on",
+        "Boundary-Exempt:",
+        "aethyme/boundary-exempt",
+        "Nothing was pushed",
+    ] {
+        assert!(message.contains(needle), "{needle}: {message}");
+    }
+    assert_eq!(fixture.remote_branch(&branch), None, "{message}");
+    // The refusal path may read the pull request's labels; it never writes.
+    let gh = fixture.gh_log();
+    assert!(!gh.contains("create") && !gh.contains("edit"), "{gh}");
+}
+
+#[test]
+fn boundary_error_mode_pushes_one_group_and_an_allowed_combination() {
+    let fixture = Fixture::new();
+    fixture.set_boundaries(Some("error"));
+    let (session, worktree) = fixture.session_with_commit();
+    fixture.commit_nested(&worktree, "backend/a.rs", "feat: backend");
+    fixture.commit_nested(&worktree, "docs/a.md", "docs: docs");
+    fixture.commit_nested(&worktree, "contracts/api.json", "feat: shared contract");
+    let branch = fixture.branch_of(session);
+
+    let report = json(&fixture.push(session, &["--pr"]));
+
+    assert!(fixture.remote_branch(&branch).is_some());
+    assert_eq!(report["boundary"]["status"], "allowed", "{report}");
+    assert_eq!(
+        report["boundary"]["groups_touched"],
+        serde_json::json!(["backend", "docs"]),
+        "{report}"
+    );
+}
+
+#[test]
+fn boundary_trailer_exempts_a_crossing_and_the_exemption_is_recorded() {
+    let fixture = Fixture::new();
+    fixture.set_boundaries(Some("error"));
+    let (session, worktree) = fixture.session_with_commit();
+    fixture.commit_nested(&worktree, "backend/a.rs", "feat: backend");
+    fixture.commit_nested(
+        &worktree,
+        "frontend/b.ts",
+        "feat: frontend\n\nBoundary-Exempt: generated client",
+    );
+    let branch = fixture.branch_of(session);
+
+    let report = json(&fixture.push(session, &["--pr"]));
+
+    assert!(fixture.remote_branch(&branch).is_some());
+    assert_eq!(report["boundary"]["status"], "crossed", "{report}");
+    assert_eq!(
+        report["boundary"]["exemptions"][0],
+        serde_json::json!({"source": "trailer", "detail": "generated client"}),
+        "{report}"
+    );
+}
+
+#[test]
+fn boundary_warning_mode_pushes_a_crossing_and_reports_it() {
+    for level in [Some("warning"), None] {
+        let fixture = Fixture::new();
+        fixture.set_boundaries(level);
+        let (session, worktree) = fixture.session_with_commit();
+        fixture.commit_nested(&worktree, "backend/a.rs", "feat: backend");
+        fixture.commit_nested(&worktree, "frontend/b.ts", "feat: frontend");
+        let branch = fixture.branch_of(session);
+
+        let report = json(&fixture.push(session, &["--pr"]));
+
+        assert!(fixture.remote_branch(&branch).is_some(), "{level:?}");
+        assert_eq!(report["boundary"]["status"], "crossed", "{report}");
+        assert_eq!(report["boundary"]["level"], "warning", "{report}");
+
+        let text_fixture = Fixture::new();
+        text_fixture.set_boundaries(level);
+        let (session, worktree) = text_fixture.session_with_commit();
+        text_fixture.commit_nested(&worktree, "backend/a.rs", "feat: backend");
+        text_fixture.commit_nested(&worktree, "frontend/b.ts", "feat: frontend");
+        let id = session.to_string();
+        let output = text_fixture.run(&["push", "--session", &id, "--pr"]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("Boundary crossed"), "{stdout}");
+        assert!(
+            stdout.contains("the push was not refused") || stdout.contains("not refused"),
+            "{stdout}"
+        );
+    }
+}
+
+#[test]
+fn boundary_off_mode_prints_no_warning() {
+    let fixture = Fixture::new();
+    fixture.set_boundaries(Some("off"));
+    let (session, worktree) = fixture.session_with_commit();
+    fixture.commit_nested(&worktree, "backend/a.rs", "feat: backend");
+    fixture.commit_nested(&worktree, "frontend/b.ts", "feat: frontend");
+    let id = session.to_string();
+
+    let output = fixture.run(&["push", "--session", &id, "--pr"]);
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("Boundary crossed"), "{stdout}");
+}
+
+#[test]
+fn boundary_error_mode_refuses_a_change_it_cannot_measure() {
+    let fixture = Fixture::new();
+    fixture.set_boundaries(Some("error"));
+    let (session, worktree) = fixture.session_with_commit();
+    let branch = fixture.branch_of(session);
+    git(&worktree, &["checkout", "-q", "--orphan", "unrelated"]);
+    git(&worktree, &["rm", "-rfq", "."]);
+    fixture.commit(&worktree, "orphan.txt", "x\n", "feat: unrelated history");
+    git(&worktree, &["checkout", "-q", "-B", &branch]);
+
+    let refused = fixture.push(session, &["--pr"]);
+
+    assert!(!refused.status.success(), "{}", stderr(&refused));
+    let message = json_error::message(&refused);
+    assert!(
+        message.contains("could not measure [review.boundaries]"),
+        "{message}"
+    );
+    assert_eq!(fixture.remote_branch(&branch), None, "{message}");
+}
+
+#[test]
+fn a_malformed_boundaries_table_refuses_pr_push_pushing_nothing() {
+    for table in [
+        "level = \"fatal\"\ngroups = { a = [\"a/**\"] }",
+        "groups = { a = [\"a/*.ts\"] }",
+        "groups = { a = [\"a/**\"] }\ncolour = \"red\"",
+    ] {
+        let fixture = Fixture::new();
+        fixture.set_config_raw(&format!(
+            "[delivery]\npush_session_branches = true\n[review.boundaries]\n{table}\n"
+        ));
+        let (session, _) = fixture.session_with_commit();
+        let branch = fixture.branch_of(session);
+
+        let refused = fixture.push(session, &["--pr"]);
+
+        assert!(!refused.status.success(), "accepted: {table}");
+        let message = json_error::message(&refused);
+        assert!(message.contains(".aethyme/config.toml"), "{message}");
+        assert!(message.contains("nothing was pushed"), "{message}");
+        assert_eq!(fixture.remote_branch(&branch), None, "{table}");
+    }
+}
+
 /// A repository with a PR template gets that template, filled from the
 /// commit's sections and carrying its contract decision; a CI that skips
 /// drafts gets a note saying checks wait for `pr ready`.

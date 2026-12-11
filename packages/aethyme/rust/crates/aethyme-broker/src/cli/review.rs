@@ -243,8 +243,9 @@ pub(super) fn run_review_plan(parsed: Parsed) -> Result<(), UsageError> {
     let trigger = crate::ReviewTriggerPolicy::load(&root).map_err(to_usage)?;
     let routing = crate::ReviewRoutingPolicy::load(&root).map_err(to_usage)?;
     let reporting = crate::ReviewReportingPolicy::load(&root).map_err(to_usage)?;
-    let projection_policy = crate::PrProjectionPolicy::load(&root).map_err(to_usage)?;
+    let mut projection_policy = crate::PrProjectionPolicy::load(&root).map_err(to_usage)?;
     let classification_policy = crate::ChangeClassificationPolicy::load(&root).map_err(to_usage)?;
+    projection_policy.reserve_boundary_exemptions(classification_policy.boundaries.as_ref());
 
     // `review plan` is the offline preview: git and config, no provider call,
     // runnable while other sessions work. It therefore cannot know which
@@ -270,6 +271,8 @@ pub(super) fn run_review_plan(parsed: Parsed) -> Result<(), UsageError> {
         &facts,
         false,
         &classification_policy,
+        // Offline: the plan assumes the pull request carries no labels.
+        &[],
     )?;
     facts.change = Some(change.clone());
     let eligible = crate::eligible_types(&trigger, &facts);
@@ -988,8 +991,9 @@ pub(super) fn run_review_run(parsed: Parsed) -> Result<serde_json::Value, UsageE
     let trigger = crate::ReviewTriggerPolicy::load(&root).map_err(to_usage)?;
     let routing = crate::ReviewRoutingPolicy::load(&root).map_err(to_usage)?;
     let reporting = crate::ReviewReportingPolicy::load(&root).map_err(to_usage)?;
-    let projection_policy = crate::PrProjectionPolicy::load(&root).map_err(to_usage)?;
+    let mut projection_policy = crate::PrProjectionPolicy::load(&root).map_err(to_usage)?;
     let classification_policy = crate::ChangeClassificationPolicy::load(&root).map_err(to_usage)?;
+    projection_policy.reserve_boundary_exemptions(classification_policy.boundaries.as_ref());
 
     // The provider reads none of the steps below depend on, started now so
     // their latency overlaps the change read and the ledger work. Each is
@@ -1159,6 +1163,7 @@ pub(super) fn run_review_run(parsed: Parsed) -> Result<serde_json::Value, UsageE
             snapshot.is_some(),
             &facts,
             &classification_policy,
+            &pr_facts.current_labels,
         ),
         None => classify_local_change(
             &change_root,
@@ -1167,6 +1172,7 @@ pub(super) fn run_review_run(parsed: Parsed) -> Result<serde_json::Value, UsageE
             &facts,
             snapshot.is_some(),
             &classification_policy,
+            &pr_facts.current_labels,
         )?,
     };
     drop(classify);
@@ -2231,6 +2237,10 @@ pub(super) fn run_review(parsed: Parsed) -> Result<(), UsageError> {
     if action == "plan" {
         return run_review_plan(parsed);
     }
+    // Needs neither a session nor a broker store: a CI checkout can run it.
+    if action == "boundary-check" {
+        return super::boundary_check::run_review_boundary_check(parsed);
+    }
     if action == "run" {
         let report = run_review_run(parsed)?;
         return print_json(&report);
@@ -2461,6 +2471,7 @@ pub(super) fn classify_local_change(
     facts: &crate::ChangeFacts,
     provenance_known: bool,
     policy: &crate::ChangeClassificationPolicy,
+    labels: &[String],
 ) -> Result<crate::ChangeClassification, UsageError> {
     let range = format!("{base}...HEAD");
     let files = crate::parse_numstat_z(&git_output(
@@ -2484,6 +2495,7 @@ pub(super) fn classify_local_change(
         facts,
         provenance_known,
         policy,
+        labels,
     ))
 }
 
@@ -2503,6 +2515,7 @@ pub(super) fn classify_provider_change(
     provenance_known: bool,
     facts: &crate::ChangeFacts,
     policy: &crate::ChangeClassificationPolicy,
+    labels: &[String],
 ) -> crate::ChangeClassification {
     // Generated-file attributes come from the pull request's base commit;
     // without it the attributes are unknown and every file counts.
@@ -2515,6 +2528,7 @@ pub(super) fn classify_provider_change(
         facts,
         provenance_known,
         policy,
+        labels,
     )
 }
 
@@ -2553,6 +2567,7 @@ fn classify_with(
     facts: &crate::ChangeFacts,
     provenance_known: bool,
     policy: &crate::ChangeClassificationPolicy,
+    labels: &[String],
 ) -> crate::ChangeClassification {
     let paths: Vec<String> = files.iter().map(|file| file.path.clone()).collect();
     let extra_signal_paths = diff.as_deref().map(diff_paths).unwrap_or_default();
@@ -2581,6 +2596,10 @@ fn classify_with(
             files_complete,
             extra_signal_paths,
             declared_risk: facts.classification.risk.clone(),
+            boundary_evidence: crate::BoundaryEvidence {
+                labels: labels.to_vec(),
+                trailer_reason: facts.classification.boundary_exempt.clone(),
+            },
         },
     )
 }

@@ -78,6 +78,12 @@ pub struct CommitClassification {
     /// so outright.
     #[serde(default)]
     pub model: Option<String>,
+    /// `Boundary-Exempt:` -- the reason a change may cross a
+    /// `[review.boundaries]` boundary. The first reason wins; an empty reason
+    /// declares nothing. Never part of [`Self::is_empty`]: it is not a claim
+    /// about the diff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary_exempt: Option<String>,
 }
 
 impl CommitClassification {
@@ -112,6 +118,7 @@ impl CommitClassification {
             // change has one author, so a later commit that omits the trailer
             // is silence, not a retraction.
             merged.model = merged.model.take().or(part.model);
+            merged.boundary_exempt = merged.boundary_exempt.take().or(part.boundary_exempt);
             merged.risk = match (merged.risk.take(), part.risk) {
                 (Some(current), Some(other)) => Some(if risk_rank(&other) > risk_rank(&current) {
                     other
@@ -177,6 +184,12 @@ pub fn parse_classification(message: &str) -> CommitClassification {
             TRAILER_AREA => parsed.areas.extend(values()),
             TRAILER_SURFACE => parsed.surfaces.extend(values()),
             TRAILER_REVIEW => parsed.requested.extend(values()),
+            crate::boundaries::BOUNDARY_EXEMPT_TRAILER => {
+                let reason = value.trim();
+                if parsed.boundary_exempt.is_none() && !reason.is_empty() {
+                    parsed.boundary_exempt = Some(reason.to_string());
+                }
+            }
             TRAILER_MODEL => {
                 // First declaration wins, the same way it does across commits
                 // in `merge`. A message naming two models still has one author
@@ -315,6 +328,12 @@ pub struct ReviewTriggerRule {
     /// Measured signals none of which may be set.
     #[serde(default)]
     pub none_of_signals: Vec<String>,
+    /// `[review.boundaries]` groups of which the change touches at least one.
+    #[serde(default)]
+    pub groups_any: Vec<String>,
+    /// `[review.boundaries]` groups the change must touch all of.
+    #[serde(default)]
+    pub groups_all: Vec<String>,
     /// Lifecycle transitions this rule fires on. Empty means any.
     #[serde(default)]
     pub on: Vec<ReviewTrigger>,
@@ -819,6 +838,8 @@ impl ReviewTriggerRule {
             || self.max_churn.is_some()
             || !self.signals.is_empty()
             || !self.none_of_signals.is_empty()
+            || !self.groups_any.is_empty()
+            || !self.groups_all.is_empty()
     }
 
     /// The #584 conditions. A rule that states any of them never matches an
@@ -856,6 +877,26 @@ impl ReviewTriggerRule {
                 .none_of_signals
                 .iter()
                 .all(|name| change.signals.is_set(name) == Some(false))
+            && self.matches_groups(change)
+    }
+
+    /// `groups_any` and `groups_all` against the measured boundary finding. An
+    /// unmeasured finding (no boundaries configured, or a file list that was
+    /// incomplete) satisfies neither: a condition nobody could evaluate is not
+    /// satisfied.
+    fn matches_groups(&self, change: &crate::ChangeClassification) -> bool {
+        if self.groups_any.is_empty() && self.groups_all.is_empty() {
+            return true;
+        }
+        let Some(boundary) = &change.boundary else {
+            return false;
+        };
+        if boundary.status == crate::BoundaryStatus::Unknown {
+            return false;
+        }
+        let touched = |name: &String| boundary.groups_touched.contains(name);
+        (self.groups_any.is_empty() || self.groups_any.iter().any(touched))
+            && self.groups_all.iter().all(touched)
     }
 
     /// Reject what can be proven wrong at load: unknown tier or signal names,
@@ -876,6 +917,21 @@ impl ReviewTriggerRule {
                 return Err(format!(
                     "unknown signal {name:?}; known signals are {}",
                     crate::SIGNAL_NAMES.join(", ")
+                ));
+            }
+        }
+        for (key, names) in [
+            ("groups_any", &self.groups_any),
+            ("groups_all", &self.groups_all),
+        ] {
+            if let Some(bad) = names.iter().find(|name| {
+                name.is_empty()
+                    || !name.chars().all(|c| {
+                        c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_')
+                    })
+            }) {
+                return Err(format!(
+                    "`{key}` names {bad:?}, which cannot be a `[review.boundaries]` group name"
                 ));
             }
         }
@@ -1055,6 +1111,14 @@ pub fn rule_actions(
             .collect(),
         None => Vec::new(),
     };
+    // A crossed boundary, exempted or not, and one that could not be measured,
+    // never enables an automatic waiver: crossing is a reason for more review.
+    let boundary_guard = facts
+        .change
+        .as_ref()
+        .and_then(|change| change.boundary.as_ref())
+        .filter(|boundary| boundary.status != crate::BoundaryStatus::Allowed)
+        .map(|boundary| boundary.status.as_str());
     let mut seen_waive: BTreeSet<String> = BTreeSet::new();
     let mut seen_label: BTreeSet<String> = BTreeSet::new();
     for (index, rule) in policy.rule.iter().enumerate() {
@@ -1105,6 +1169,13 @@ pub fn rule_actions(
                 actions.refused_waivers.push(refuse(format!(
                     "the change carries {}, which the broker never auto-waives",
                     guarded.join(", ")
+                )));
+                continue;
+            }
+            if let Some(status) = boundary_guard {
+                actions.refused_waivers.push(refuse(format!(
+                    "the change's [review.boundaries] finding is `{status}`, and a crossed \
+                     boundary never enables an automatic waiver"
                 )));
                 continue;
             }
@@ -1658,6 +1729,166 @@ mod tests {
             max_tier: Some("trivial".into()),
             ..Default::default()
         }
+    }
+
+    fn measured_with_boundaries(
+        paths: &[(&str, u64)],
+        evidence: crate::BoundaryEvidence,
+    ) -> ChangeFacts {
+        let inputs = crate::ChangeInputs {
+            files: paths
+                .iter()
+                .map(|(path, lines)| crate::ChangedFile {
+                    path: path.to_string(),
+                    old_path: None,
+                    added: Some(*lines),
+                    deleted: Some(0),
+                })
+                .collect(),
+            contract_symbols: Some(Vec::new()),
+            generated: Some(BTreeSet::new()),
+            provenance_known: true,
+            files_complete: true,
+            boundary_evidence: evidence,
+            ..Default::default()
+        };
+        let policy = crate::ChangeClassificationPolicy::from_toml_str(
+            "[review.boundaries]\ngroups = { backend = [\"backend/**\"], \
+             frontend = [\"frontend/**\"] }\n\
+             exempt_labels = [\"exempt\"]\n",
+            ".aethyme/config.toml",
+        )
+        .unwrap();
+        let mut change = facts(&paths.iter().map(|(path, _)| *path).collect::<Vec<_>>());
+        change.change = Some(crate::classify_change(&policy, &inputs));
+        change
+    }
+
+    fn groups_rule(any: &[&str], all: &[&str]) -> ReviewTriggerRule {
+        ReviewTriggerRule {
+            name: Some("groups".into()),
+            require: vec!["code".into()],
+            groups_any: any.iter().map(|g| g.to_string()).collect(),
+            groups_all: all.iter().map(|g| g.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn group_conditions_match_the_measured_groups() {
+        let crossing = measured_with_boundaries(
+            &[("backend/a.rs", 1), ("frontend/b.ts", 1)],
+            Default::default(),
+        );
+        let backend_only = measured_with_boundaries(&[("backend/a.rs", 1)], Default::default());
+        let none = measured_with_boundaries(&[("README.md", 1)], Default::default());
+        let both = enabled(vec![groups_rule(&[], &["backend", "frontend"])]);
+        assert_eq!(eligible_types(&both, &crossing).len(), 1);
+        assert!(eligible_types(&both, &backend_only).is_empty());
+        let either = enabled(vec![groups_rule(&["frontend", "mobile"], &[])]);
+        assert_eq!(eligible_types(&either, &crossing).len(), 1);
+        assert!(eligible_types(&either, &backend_only).is_empty());
+        assert!(eligible_types(&either, &none).is_empty());
+        // A group that is not configured never matches.
+        let unknown = enabled(vec![groups_rule(&[], &["backend", "mobile"])]);
+        assert!(eligible_types(&unknown, &crossing).is_empty());
+        // Both conditions must hold when both are written.
+        let combined = enabled(vec![groups_rule(&["frontend"], &["backend"])]);
+        assert_eq!(eligible_types(&combined, &crossing).len(), 1);
+        assert!(eligible_types(&combined, &backend_only).is_empty());
+    }
+
+    #[test]
+    fn group_conditions_never_match_an_unmeasured_or_unconfigured_change() {
+        let policy = enabled(vec![groups_rule(&["backend"], &[])]);
+        assert!(eligible_types(&policy, &facts(&["backend/a.rs"])).is_empty());
+        // Measured, but no `[review.boundaries]`: nothing to condition on.
+        let plain = measured(&[("backend/a.rs", 1)], |_| {});
+        assert!(eligible_types(&policy, &plain).is_empty());
+        // Incomplete file list: unknown, never a match.
+        let mut partial = measured_with_boundaries(&[("backend/a.rs", 1)], Default::default());
+        let change = partial.change.as_mut().unwrap();
+        change.boundary.as_mut().unwrap().status = crate::BoundaryStatus::Unknown;
+        assert!(eligible_types(&policy, &partial).is_empty());
+    }
+
+    #[test]
+    fn a_group_name_that_cannot_exist_is_rejected_at_load() {
+        for bad in ["Backend", "", "a b"] {
+            let rule = groups_rule(&[bad], &[]);
+            assert!(
+                rule.validate_classification_terms().is_err(),
+                "{bad:?} accepted"
+            );
+        }
+        assert!(
+            groups_rule(&["backend"], &["front-end_2"])
+                .validate_classification_terms()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_crossing_never_enables_an_automatic_waiver_even_when_exempt() {
+        let policy = enabled(vec![waive_trivial_code()]);
+        let allowed = measured_with_boundaries(&[("backend/a.rs", 1)], Default::default());
+        let actions = rule_actions(&policy, &allowed, &eligible_types(&policy, &allowed));
+        assert_eq!(actions.waivers.len(), 1, "control: {actions:?}");
+        for evidence in [
+            crate::BoundaryEvidence::default(),
+            crate::BoundaryEvidence {
+                labels: vec!["exempt".into()],
+                trailer_reason: Some("generated".into()),
+            },
+        ] {
+            let crossing =
+                measured_with_boundaries(&[("backend/a.rs", 1), ("frontend/b.ts", 1)], evidence);
+            let actions = rule_actions(&policy, &crossing, &eligible_types(&policy, &crossing));
+            assert!(actions.waivers.is_empty(), "{actions:?}");
+            assert_eq!(actions.refused_waivers.len(), 1, "{actions:?}");
+            assert!(
+                actions.refused_waivers[0].why.contains("crossed"),
+                "{}",
+                actions.refused_waivers[0].why
+            );
+        }
+        // A waiver triggered by a crossing is itself refused.
+        let by_crossing = enabled(vec![ReviewTriggerRule {
+            name: Some("waive-on-crossing".into()),
+            waive: vec!["code".into()],
+            groups_all: vec!["backend".into(), "frontend".into()],
+            ..Default::default()
+        }]);
+        let crossing = measured_with_boundaries(
+            &[("backend/a.rs", 1), ("frontend/b.ts", 1)],
+            Default::default(),
+        );
+        let actions = rule_actions(&by_crossing, &crossing, &[]);
+        assert!(actions.waivers.is_empty());
+        assert_eq!(actions.refused_waivers.len(), 1);
+    }
+
+    #[test]
+    fn the_boundary_exempt_trailer_is_read_and_an_empty_reason_declares_nothing() {
+        let parsed = parse_classification("feat: x\n\nBoundary-Exempt: generated client\n");
+        assert_eq!(parsed.boundary_exempt.as_deref(), Some("generated client"));
+        assert!(
+            parse_classification("Boundary-Exempt:\n")
+                .boundary_exempt
+                .is_none()
+        );
+        assert!(
+            parse_classification("Boundary-Exempt:   \n")
+                .boundary_exempt
+                .is_none()
+        );
+        let merged = CommitClassification::merge([
+            parse_classification("a\n\nBoundary-Exempt: first"),
+            parse_classification("b\n\nBoundary-Exempt: second"),
+        ]);
+        assert_eq!(merged.boundary_exempt.as_deref(), Some("first"));
+        // Not a claim about the diff.
+        assert!(parse_classification("Boundary-Exempt: x").is_empty());
     }
 
     #[test]

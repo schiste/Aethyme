@@ -622,6 +622,137 @@ Nothing else follows from the measurement: no review is requested, no bot is
 mentioned and no waiver is written unless a rule says so. Generated agent
 guidance states `pr_size` only when a repository wrote it.
 
+## Boundaries: what one pull request must not mix
+
+`[review.boundaries]` names groups of paths and says which groups may travel
+in one pull request. By default a pull request may touch **one** group. The
+broker measures every change against it, deterministically: the same
+configuration and the same paths give the same answer, with no provider read.
+
+```toml
+[review.boundaries]
+level = "warning"             # warning (default) | error | off
+groups = { backend = ["backend/**"], frontend = ["frontend/**"], docs = ["docs/**"] }
+shared = ["contracts/**"]     # paths that never count toward any group
+allow = [["backend", "docs"]] # group sets allowed together; default: one group per PR
+exempt_labels = ["aethyme/boundary-exempt"]
+```
+
+**Exact semantics**
+
+- A path counts toward **every** group whose globs match it, so groups may
+  overlap. A path in no group is neutral and never matters.
+- A path matching `shared` counts toward no group, even one whose globs also
+  match it.
+- A rename counts both its source and its destination, so moving a file from
+  `backend/` into `frontend/` touches both groups.
+- Lockfiles, files the base commit's `.gitattributes` marks
+  `linguist-generated`, and `[review.classification] exclude_paths` are left
+  out, exactly as they are left out of the size (`size.excluded`).
+- The touched groups are **allowed** when at most one group is touched or when
+  they are a subset of one `allow` set (`["backend", "docs"]` allows
+  backend-only, docs-only and both, never frontend with either). Otherwise the
+  change is **crossed**. A change whose file list is incomplete (the provider
+  truncated it) is **unknown**: no path-based conclusion is drawn from a
+  partial list.
+- Globs are `**` (any number of segments, including none), a whole-segment `*`
+  and literal segments. `*.ts`, `a**`, `[ab]`, `{a,b}`, `?`, a leading or
+  trailing `/` and `..` are rejected at load, because the matcher would
+  silently never match them and the boundary would never fire. Group names are
+  lowercase letters, digits, `-` and `_`.
+- Unknown keys, an unknown `level`, an `allow` entry naming a group that does
+  not exist or listing fewer than two groups, and an empty group are errors
+  when the configuration loads.
+- `off` still measures (so rules can condition on groups) but shows, labels and
+  enforces nothing.
+
+`review plan --json` reports the measurement as `change.boundary`:
+`status` (`allowed`, `crossed` or `unknown`), `level`, `groups_touched`,
+`examples` (up to three counted paths per group), `neutral_paths`,
+`allowed_by`, `exemptions[]` and `reason`. With
+`[review.projection] enabled = true` a crossed change gets the
+`aethyme/boundary:crossed` label and one line in the owned comment naming the
+groups, an example path each, and any exemption. Text taken from the change is
+rendered inert in the comment. A label you list in `exempt_labels` under the
+projection's `label_prefix` is added to its `reserved` set automatically, so a
+human's exemption label is never removed by reconciliation.
+
+**Enforcement** is `level`:
+
+- `warning` (default): `broker push --pr` prints the crossing after it
+  succeeds, and the report carries it under `boundary`.
+- `error`: `broker push --pr` fetches the default branch, measures, and
+  **refuses before publishing** a crossed change. The refusal names the groups,
+  example paths, the allowed combinations, how to split (one session and pull
+  request per group, the dependent one stacked with `--stack-on`) and the
+  exemption route. A change that cannot be measured is refused too, as with
+  `pr_size`.
+
+**Exemption** is never silent. Either a `Boundary-Exempt: <reason>` trailer on
+any commit of the change (an empty reason declares nothing), or a pull request
+label from `exempt_labels` (compared case-insensitively). Either is recorded
+under `boundary.exemptions[]` and shown in the owned comment and the push
+output. A push has no pull request to carry a label until the first one opens,
+so for the first push use the trailer; `broker push` reads the label of an
+existing pull request only when it is about to refuse. An exemption never
+changes the finding: the change is still `crossed`.
+
+**Running it as a required check.** `boundary-check` needs no session and no
+broker store, so a fresh CI checkout can run it. It exits non-zero in error
+mode on an unexempted crossing or an unmeasurable change:
+
+```text
+aethyme broker advanced review boundary-check --base origin/main [--pr <n> --repo <owner/name>] [--label <name>]... [--worktree-policy] [--json]
+```
+
+The policy is read from `--base`, never from the change, so a pull request
+cannot loosen the boundary it is checked against (`--worktree-policy` reads
+the working tree to try a policy before it is merged). A base without
+`[review.boundaries]` passes. Example workflow job, for a repository to add:
+
+```yaml
+boundaries:
+  runs-on: ubuntu-latest
+  if: github.event_name == 'pull_request'
+  steps:
+    - uses: actions/checkout@v4
+      with: { fetch-depth: 0 }
+    - run: >
+        aethyme broker advanced review boundary-check
+        --base origin/${{ github.base_ref }}
+        --pr ${{ github.event.pull_request.number }}
+        --repo ${{ github.repository }}
+      env: { GH_TOKEN: "${{ github.token }}" }
+```
+
+Run it on `labeled` and `unlabeled` events too if exemption labels should take
+effect without a new push. Aethyme does not add this job to its own CI.
+
+**Rules.** A `[[review.trigger.rule]]` can condition on the measured groups
+with `groups_any` (at least one named group is touched) and `groups_all` (every
+named group is touched). Like the other measured conditions, they never match an
+unmeasured or `unknown` change, and a name that is not a configured group never
+matches. They compose with the existing conditions, so a rule can label,
+comment on, or require a review for a crossing:
+
+```toml
+[[review.trigger.rule]]
+name = "backend-and-frontend"
+groups_all = ["backend", "frontend"]
+require = ["code"]
+labels = ["needs-split"]
+```
+
+A crossing never enables an automatic waiver: a rule's `waive` is refused with a
+reason under `rule_actions.refused_waivers` when the change's boundary is
+`crossed` (exempt or not) or `unknown`.
+
+**Agent guidance.** When the repository wrote `[review.boundaries]`, generated
+agent guidance tells agents to keep each pull request to one group, and in
+`error` mode that `broker push --pr` refuses a crossing. The wording comes from
+the template source in `aethyme-enhance`; `off` states nothing. Run
+`aethyme deploy` to refresh generated files.
+
 ## Acting on the classification
 
 Rules in `[review.trigger]` can condition on the measurement and act on it
@@ -635,6 +766,7 @@ runs, each naming the rule that caused it.
 | `min_files`, `max_files`, `min_churn`, `max_churn` | Inclusive bounds on the measured size. |
 | `signals` | Measured signals that must all be set. |
 | `none_of_signals` | Measured signals none of which may be set. |
+| `groups_any`, `groups_all` | `[review.boundaries]` groups the change touches: at least one, or all of them. See [Boundaries](#boundaries-what-one-pull-request-must-not-mix). |
 
 A rule that states any of these never matches an unmeasured change.
 
@@ -673,6 +805,9 @@ max_tier = "trivial"
   the provider's own count. `review plan` is offline and never reads fork or
   first-time status, so it shows such a waiver as refused; only `review run`
   writes one.
+- No automatic waiver when the change's `[review.boundaries]` finding is
+  `crossed` (exempt or not) or `unknown`: a crossing is a reason for more review,
+  never less. This holds for a rule that waives on `groups_all` too.
 - Path signals see every path the change touches, including a rename's source,
   so moving a file out of `.github/workflows/` still counts as a workflow change.
 - The waiver binds to the head that was classified. `review run` re-reads the

@@ -13,6 +13,7 @@ use crate::broker::Broker;
 use crate::cli_output::out;
 
 mod advance;
+mod boundary_check;
 mod event_watch;
 mod flags;
 mod gates;
@@ -714,6 +715,15 @@ Usage:
       Reads git and .aethyme/config.toml, needs no session, and performs
       nothing. Every review table is off by default, so an unconfigured
       repository plans nothing.
+  aethyme broker review boundary-check --base <ref> [--head <ref>] [--pr <number> --repo <owner/name>] [--label <name>]... [--worktree-policy] [--json]
+      Measure the change between <ref> and --head (default HEAD) against `[review.boundaries]`
+      and exit non-zero when `level = \"error\"` and the change crosses a
+      boundary no `allow` set covers, or cannot be measured. Exempt by a
+      `Boundary-Exempt: <reason>` commit trailer, or by a pull request label
+      from `exempt_labels` (--label, or read from --pr). The policy is read
+      from <ref>, so a change cannot loosen the boundary it is checked
+      against; --worktree-policy reads the working tree instead. Needs no
+      session or broker store, so a CI job can require it.
   aethyme broker review run --session <id> --repo <owner/name> --pr <number> [--base <ref>] [--tabs-file <path>] [--from-provider] [--head <commit>] [--dry-run]
       Perform one tick of the review router for one pull request: decide as
       `review plan` does but with the spent reviews read from the ledger, the
@@ -1744,6 +1754,9 @@ struct Parsed {
     /// visits many pull requests and stands in none of them, so it asks the
     /// provider for the files and commit messages instead.
     from_provider: bool,
+    /// `review boundary-check --worktree-policy`: read the policy from the
+    /// working tree rather than the base commit.
+    worktree_policy: bool,
     write_resolution_template: Option<PathBuf>,
     worktree: Option<PathBuf>,
     title: Option<String>,
@@ -1936,6 +1949,7 @@ fn parse(args: &[String]) -> Result<Parsed, UsageError> {
         reviewer_provider: None,
         reviewer_model: None,
         from_provider: false,
+        worktree_policy: false,
         write_resolution_template: None,
         worktree: None,
         title: None,
@@ -2168,6 +2182,7 @@ fn parse(args: &[String]) -> Result<Parsed, UsageError> {
             "--measure" => parsed.measure = true,
             "--timings" => parsed.timings = true,
             "--from-provider" => parsed.from_provider = true,
+            "--worktree-policy" => parsed.worktree_policy = true,
             "--no-wait" => parsed.no_wait = true,
             "--inspect-remote" => parsed.inspect_remote = true,
             "--queue-timeout" => {

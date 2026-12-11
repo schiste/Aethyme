@@ -297,6 +297,17 @@ pub(super) const FLAG_RULES: &[(&str, &[&str])] = &[
             "--dry-run",
         ],
     ),
+    (
+        "review boundary-check",
+        &[
+            "--base",
+            "--head",
+            "--pr",
+            "--repo",
+            "--label",
+            "--worktree-policy",
+        ],
+    ),
     ("review ledger", &["--repo", "--pr"]),
     (
         "review state",
