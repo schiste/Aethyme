@@ -27,6 +27,8 @@ pub(crate) mod cache_activity;
 pub(crate) mod cache_measurement;
 #[path = "preparation_install_cap.rs"]
 pub(crate) mod install_cap;
+#[path = "preparation_lease_keeper.rs"]
+mod lease_keeper;
 #[path = "preparation_outcome_recovery.rs"]
 mod outcome_recovery;
 #[path = "preparation_output_share.rs"]
@@ -1317,6 +1319,81 @@ fn preparation_cache_kind(policy: PreparationCachePolicy) -> &'static str {
         PreparationCachePolicy::WorktreeLocal => "worktree_local",
         PreparationCachePolicy::RepositoryShared => "repository_shared",
     }
+}
+
+/// Test hook: run on the preparing thread before each step is dispatched,
+/// where it stands in for the slow census and storage checks that run there
+/// outside the step heartbeat.
+#[cfg(test)]
+mod before_step_test_hook {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Box<dyn FnMut()>>> = RefCell::new(None);
+    }
+
+    pub(super) fn set(hook: Box<dyn FnMut()>) {
+        HOOK.with(|slot| *slot.borrow_mut() = Some(hook));
+    }
+
+    pub(super) fn clear() {
+        HOOK.with(|slot| slot.borrow_mut().take());
+    }
+
+    pub(super) fn run() {
+        let hook = HOOK.with(|slot| slot.borrow_mut().take());
+        if let Some(mut hook) = hook {
+            hook();
+            HOOK.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(hook);
+                }
+            });
+        }
+    }
+}
+
+/// Whether a step's command succeeded: its own exit, not the ownership
+/// audit folded into `report.ok`.
+///
+/// The audit attributes to the step every tracked path that changed in the
+/// checkout while the step ran. A preparation runs in a session worktree its
+/// agent keeps editing, and on a loaded volume one step ran for minutes, so
+/// the agent's own edits were charged to the install: on the busiest
+/// repository on 2026-12-12, 26 preparations whose command exited 0 were
+/// recorded as `step ... failed with exit Some(0)`, each a guarded-exec
+/// out-of-lease write of the agent's source files, and each threw its whole
+/// install away and ran it again. What a step must produce is checked by its
+/// declared outputs; the audit's findings are reported, not fatal.
+fn preparation_step_succeeded(report: &crate::GuardedExecReport) -> bool {
+    report.command_success && !report.command_timed_out
+}
+
+/// Say that the checkout changed outside the step's declared outputs while
+/// it ran, without failing it (see [`preparation_step_succeeded`]).
+fn warn_preparation_step_ownership(session_id: i64, step: &str, report: &crate::GuardedExecReport) {
+    crate::phase_telemetry::add("prepare_step_ownership_audit_ignored", Duration::ZERO);
+    let mut paths: Vec<&str> = report
+        .outside_lease_paths
+        .iter()
+        .chain(report.foreign_paths.iter())
+        .map(String::as_str)
+        .collect();
+    paths.sort_unstable();
+    paths.dedup();
+    let shown = paths.iter().take(5).copied().collect::<Vec<_>>().join(", ");
+    let more = paths.len().saturating_sub(5);
+    let more = if more > 0 {
+        format!(" and {more} more")
+    } else {
+        String::new()
+    };
+    eprintln!(
+        "warning: session {session_id}'s preparation step {step:?} succeeded, and tracked paths \
+         changed in the checkout while it ran ({shown}{more}); they are kept as they are and \
+         the step is not failed for them: check they are your own edits"
+    );
 }
 
 /// The outcome of a step whose command returned a report: the command's own
@@ -2886,6 +2963,18 @@ impl Broker {
             },
         )?;
 
+        // Renews the cache lease from its own thread until the outputs are
+        // shared: the guarded-exec census around each step, storage checks
+        // and record writes all run on this thread, outside the step
+        // heartbeat, and on a saturated volume they outlast the lease.
+        let mut lease_keeper = match (resource_db_path.as_ref(), grant.as_ref()) {
+            (Some(path), Some(held)) => Some(lease_keeper::LeaseKeeper::start(
+                path.clone(),
+                held.clone(),
+                PREPARATION_LEASE_TTL_SECONDS,
+            )),
+            _ => None,
+        };
         let mut results = Vec::new();
         let main_root = self.main_root().to_path_buf();
         let mut heartbeat = PreparationHeartbeat::new(Instant::now());
@@ -3037,6 +3126,8 @@ impl Broker {
                 );
                 continue;
             }
+            #[cfg(test)]
+            before_step_test_hook::run();
             // Unattended bulk deleters on this volume yield the disk while
             // the step runs.
             let _foreground_io =
@@ -3233,6 +3324,10 @@ impl Broker {
                 }
             };
             let step_elapsed = step_started.elapsed();
+            let step_succeeded = preparation_step_succeeded(&report);
+            if step_succeeded && !report.ownership_ok {
+                warn_preparation_step_ownership(session_id, &step.name, &report);
+            }
             step_timings.push(PreparationStepTiming::ran(
                 index,
                 step,
@@ -3245,14 +3340,14 @@ impl Broker {
             results.push(PreparationStepResult {
                 name: step.name.clone(),
                 exit_code: report.exit_code,
-                succeeded: report.ok,
+                succeeded: step_succeeded,
                 duration_ms: u64::try_from(step_elapsed.as_millis()).unwrap_or(u64::MAX),
                 volume_bytes_allocated: package_store::allocated_between(
                     step_free_before,
                     package_store::volume_free_bytes(&root),
                 ),
             });
-            if !report.ok {
+            if !step_succeeded {
                 let error = PreparationError::StepFailed {
                     step: step.name.clone(),
                     exit_code: report.exit_code,
@@ -3430,6 +3525,19 @@ impl Broker {
                 share.metric(report.import_method),
             );
             report.output_share = Some(share);
+        }
+        if let Some(keeper) = lease_keeper.take() {
+            let kept = keeper.stop();
+            if kept.renewals > 0 {
+                crate::phase_telemetry::attach(
+                    "prepare_lease_keeper",
+                    serde_json::json!({
+                        "renewals": kept.renewals,
+                        "failures": kept.failures,
+                        "stopped_inactive": kept.stopped_inactive,
+                    }),
+                );
+            }
         }
         release_grant(&mut coordinator, &mut grant)?;
         drop(exclusive_section_span);
@@ -11143,6 +11251,113 @@ cache = "repository_shared"
             validate_config(&zero_outputs),
             Err(PreparationError::InvalidConfig { .. })
         ));
+    }
+
+    #[test]
+    fn the_cache_lease_is_renewed_while_the_preparing_thread_is_busy_between_steps() {
+        let repository = tempfile::tempdir().unwrap();
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repository.path())
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        std::fs::create_dir_all(repository.path().join(".aethyme")).unwrap();
+        std::fs::write(repository.path().join(".gitignore"), "/vendor/\n/target/\n").unwrap();
+        std::fs::write(repository.path().join("deps.lock"), "lock\n").unwrap();
+        std::fs::write(
+            repository.path().join(PREPARATION_CONFIG_RELPATH),
+            "schema_version = 1\n\
+             [[steps]]\n\
+             name = \"install\"\n\
+             command = [\"/bin/sh\", \"-c\", \"mkdir -p vendor\"]\n\
+             inputs = [\"deps.lock\"]\n\
+             outputs = [\"vendor/\"]\n\
+             cache = \"repository_shared\"\n\
+             [[steps]]\n\
+             name = \"build\"\n\
+             command = [\"/bin/sh\", \"-c\", \"mkdir -p target\"]\n\
+             outputs = [\"target/\"]\n",
+        )
+        .unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-qm", "fixture"]);
+
+        let storage = crate::test_storage::TestStorage::new();
+        let mut broker = storage.open(repository.path()).unwrap();
+        let session = broker.start_worktree("lease keeper", None).unwrap();
+        let worktree = PathBuf::from(&session.worktree_path);
+        let config = load_config(&worktree)
+            .unwrap()
+            .expect("fixture declares steps");
+        let policy = crate::broker::gate_trust::GatePolicy::from_parts(&[], Some(&config));
+        let host_state = storage.options().host_state_dir.unwrap();
+        crate::broker::gate_trust::record_trust_for_host_state(
+            repository.path(),
+            &host_state,
+            &[policy.policy_sha256.as_str()],
+            "lease keeper fixture",
+        )
+        .unwrap();
+        let db = broker
+            .storage_context()
+            .host_resource_db_path
+            .clone()
+            .expect("a shared step uses the host resource database");
+
+        lease_keeper::set_test_interval(Duration::from_millis(50));
+        // Before the second step the preparing thread is busy (as in a long
+        // census) and nothing on it renews the lease: only a keeper can.
+        let observed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        before_step_test_hook::set(Box::new({
+            let observed = observed.clone();
+            let calls = calls.clone();
+            let db = db.clone();
+            move || {
+                calls.set(calls.get() + 1);
+                if calls.get() != 2 {
+                    return;
+                }
+                let expiry = || {
+                    HostResourceCoordinator::open(&db)
+                        .unwrap()
+                        .list(false)
+                        .unwrap()
+                        .into_iter()
+                        .find(|lease| {
+                            lease
+                                .allocations
+                                .iter()
+                                .any(|allocation| allocation.key.starts_with("preparation_cache"))
+                        })
+                        .map(|lease| lease.expires_at)
+                };
+                let before = expiry();
+                std::thread::sleep(Duration::from_millis(600));
+                observed.borrow_mut().push((before, expiry()));
+            }
+        }));
+        let result = broker.prepare_session(session.id, false, Duration::from_secs(30));
+        before_step_test_hook::clear();
+        result.unwrap();
+
+        let observed = observed.borrow();
+        let [(Some(before), Some(after))] = observed.as_slice() else {
+            panic!("the hook did not see the cache lease before the second step: {observed:?}");
+        };
+        assert!(
+            after > before,
+            "nothing renewed the cache lease while the preparing thread was busy: \
+             expiry {before} then {after}"
+        );
     }
 
     #[test]
