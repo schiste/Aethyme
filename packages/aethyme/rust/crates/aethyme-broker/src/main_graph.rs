@@ -216,7 +216,7 @@ fn hex_oid(oid: &[u8; 20]) -> String {
         })
 }
 
-fn parse_oid(text: &str) -> Option<[u8; 20]> {
+pub(crate) fn parse_oid(text: &str) -> Option<[u8; 20]> {
     if text.len() != 40 {
         return None;
     }

@@ -2675,3 +2675,26 @@ mod tests {
         killer.join().unwrap();
     }
 }
+
+/// Keep the last nonempty lines in display order. Visit only the suffix
+/// needed for the result, even if a command emitted a very large log.
+pub(crate) fn tail_lines(text: &str, limit: usize) -> Vec<String> {
+    let mut lines: Vec<_> = text
+        .lines()
+        .rev()
+        .map(str::trim_end)
+        .filter(|line| !line.is_empty())
+        .take(limit)
+        .map(str::to_owned)
+        .collect();
+    lines.reverse();
+    lines
+}
+
+#[cfg(test)]
+#[test]
+fn log_tail_preserves_leading_spaces_and_handles_empty_limits() {
+    assert!(tail_lines("text", 0).is_empty());
+    assert_eq!(tail_lines("a\n \n b\t\r\nc\n\n", 2), [" b", "c"]);
+    assert_eq!(tail_lines("one\n", usize::MAX), ["one"]);
+}
