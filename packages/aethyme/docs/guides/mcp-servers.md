@@ -1,6 +1,6 @@
 # MCP servers without launcher chains
 
-Last Updated: 2026-11-16
+Last Updated: 2026-12-09
 
 Every agent session starts its own MCP servers over stdio. When a server is
 started through a package-manager launcher (`pnpm exec`, `npm exec`, `npx`),
@@ -281,9 +281,23 @@ agent to the host's hub instead of starting its own server:
   completely, or the entry sets `require_client_features = true`, `connect`
   execs a private server exactly as for a direct entry. Once the agent's
   `initialize` has been read it cannot be given back, so a later refusal
-  (another protocol version, an initialize that never answers) runs the
-  private server as a child and replays that message; only then does a
-  `connect` process remain.
+  (an initialize that never answers, a server already at its cap of
+  protocol-version upstreams) runs the private server as a child and replays
+  that message; only then does a `connect` process remain.
+- Clients that ask for different MCP protocol versions are never refused for
+  it. An upstream is initialized with the version of its first client; a client
+  asking another version is attached to a sibling upstream of the same server
+  for that version (started on first use, shared by every later client of that
+  version, and reaped, backed off and marked unhealthy like any upstream). A
+  server has at most three such upstreams at once; a client past the cap, or
+  one whose `protocolVersion` is not 1 to 32 of `[0-9A-Za-z._-]`, gets
+  `fallback` with reason `protocol_version` and runs privately as above. A
+  client with no version and one that sends the word `none` get different
+  upstreams. A sibling whose initialize fails or times out is stopped and
+  marked unhealthy (its slot under the cap is freed; clients of that version
+  then get `fallback` with reason `unhealthy`); one nobody is attached to is
+  reaped when idle.
+- A spawn that fails for the moment (`upstream_spawn_failed:*`, `lease_unavailable`) is retried up to four times with backoff, on the first start and on restarts, before the key is marked unhealthy (a mark lasts ten minutes).
 - The hub initializes every upstream itself, with `capabilities: {}` and its
   own `clientInfo` (`aethyme-mcp-hub`), whatever the first client declared,
   and answers every client's `initialize` from the cached result (the
@@ -345,8 +359,71 @@ agent to the host's hub instead of starting its own server:
   if the hub is already gone.
 - An upstream stops ten minutes after its last client leaves; the hub exits
   a minute after it has no upstream (or a minute after starting, if nothing
-  attaches). Nothing is pre-warmed, and the hub sleeps until its next
-  deadline instead of polling.
+  attaches). Nothing is pre-warmed. The hub sleeps until its next deadline;
+  every 10 seconds it only checks that its socket still exists, and when the
+  state directory (or socket) is gone it stops its upstreams and exits.
+- On macOS, `aethyme mcp hub service install` (explicit, never automatic)
+  writes a launchd agent for a hub that runs outside every agent's sandbox,
+  so it can read the Keychain and outlives any agent. Such a hub must never
+  run a command a client sends (a sandboxed agent could then run anything as
+  you), so `connect` sends only the entry name, the scope it expects and
+  the checkout it works in. The hub then:
+  1. refuses any peer that is not your user, cannot be identified, or is
+     sandboxed (it asks the kernel for the peer's audit token and runs
+     `sandbox_check` on it; if that probe is missing or fails it refuses);
+  2. reads the entry itself, from `<host state>/mcp/services.toml` and that
+     checkout's `.aethyme/mcp.toml`;
+  3. runs it only when it is trusted: a host entry, or a repository file
+     whose digest you recorded with `aethyme mcp trust` (a file edited after
+     that is refused as `untrusted_server_entry`);
+  4. resolves argv, cwd and environment itself and recomputes the key.
+
+  The trusted state is `<host state>/mcp/services.toml` and
+  `<host state>/mcp/trusted-repositories.json`, in your host state
+  directory (`~/Library/Application Support/Aethyme` on macOS), which agent
+  workspaces and sandboxes do not write to; the hub also refuses it
+  (`trust_store_unsafe`) unless the directory and files are yours and not
+  group or world writable. Entries without a `cwd` run in the checkout root
+  (or `HOME`), and `env_allow` variables come from the hub's environment
+  (taken when you ran `install`), so prefer `env_file` or the Keychain for
+  credentials. Any refusal makes `connect` start its private server, as it
+  does without the agent. `uninstall` removes it and `status` shows it.
+
+  Hardening that follows from the hub running outside the sandbox: the
+  directory the client names only *identifies* a repository. The hub never
+  runs Git in it (a sandboxed agent controls that worktree's `.git` and its
+  configuration): it follows the worktree's `gitdir:` link only to a main
+  checkout's `worktrees/<name>` directory that links back, and everything it
+  reads and runs (the repository file, the trusted digest, the working
+  directory, the source identity) is in that main checkout. A client's
+  `from_worktree` is refused (`worktree_copy_refused`), the hub never runs a
+  session worktree's copy, and it refuses an entry whose cwd, env file,
+  source or a path in argv resolves, symlinks followed, into a session
+  worktree root (`session_worktree_refused`); that check applies to host
+  entries too, against every session root known on the host (each host state
+  directory's `worktrees` directory and the roots of every repository with a
+  trusted file), not only the named repository's. Every Git command the hub
+  runs ignores a repository's fsmonitor, hooks, helpers and attribute files.
+  Because no `-c` option turns off a clean filter that a sandbox could
+  configure in the shared `.git/config` and enable in `.git/info/attributes`,
+  the hub does not run `git status` at all: it lists the index and the
+  untracked files (`ls-files`, which runs no driver) and hashes the bytes
+  itself, so a source's identity cannot trigger a filter. The peer is judged by
+  its audit token (pid version included) the moment it connects, before it
+  sends anything, and a hello must arrive within 2 seconds in total. The
+  `status` request is answered only to a peer the hub would serve. Where the
+  sandbox cannot be queried (not macOS), a `hub launch` hub has no peer
+  check and the launchd hub refuses every peer. Any hub
+  started unsandboxed (also one `connect` started with `hub launch`) applies
+  the same peer check to ordinary attaches and refuses sandboxed peers; those
+  peers fall back to a private server.
+
+  Caveat: broker worktrees can live under the same volume as the host state
+  directory. An agent sandbox profile must therefore allow writes only to
+  its own worktree, never to `<host state>/mcp/`. The hub refuses a request
+  (`trust_store_unsafe`) when `<host state>/mcp` is inside the session
+  worktree roots of the repository the client names; it cannot know the
+  roots of repositories nobody named, so this protects only that case.
 - Upstreams receive the entry's environment (the env file included). Two
   entries with different env files, flavours or sources have different keys
   and never share.
@@ -451,14 +528,18 @@ the same way:
   `0.0.0.0`, `::` or any other address is killed and its key marked
   unhealthy (`not_loopback`); a listener of another process on the port
   gives `listener_not_ours`. Ownership is read from `/proc` on Linux. On
-  macOS two counts must agree: the listeners on the port among every
-  user's sockets (`netstat -an -p tcp`, reading only the leading address
-  columns, never a pid or process name) and the listening sockets the
+  macOS two counts must agree: the listeners on the port among the
+  sockets the host shows this user (the `net.inet.tcp.pcblist_n` sysctl;
+  `netstat -an -p tcp` when the sysctl shows nothing, reading only the
+  leading address columns, never a pid or process name; macOS 27 hides
+  the table from an unprivileged caller and prints nothing, so the last
+  resort is `lsof` over this user's processes, which cannot show another
+  user's listener but cannot let one pass either, since the server's own
+  `127.0.0.1` listener must exist) and the listening sockets the
   server's own process group holds (`lsof` limited to that group). Where
-  either cannot be read, or the `netstat` table is empty (an agent sandbox
-  can make it print nothing), the server is not used
-  (`listener_unverifiable:listener_listing_empty`). `lsof` runs after
-  `netstat`, so a listener the server binds between the two shows only in
+  either cannot be read, the server is not used
+  (`listener_unverifiable`). The group's `lsof` runs after
+  the host-wide listing, so a listener the server binds between the two shows only in
   the second: when the group holds more listeners than `netstat` showed
   (`listener_listing_empty` when it showed none on the port,
   `listener_count_mismatch` otherwise), the port is looked at again, at
@@ -483,6 +564,132 @@ the same way:
 - **Origin.** The bridge never sends an `Origin` header. Servers should
   reject requests that carry one (a browser page on a rebinding DNS name
   could otherwise reach a loopback port); that check is the server's job.
+
+## The front door
+
+Bridges (`aethyme mcp connect`) still leave one small process per agent per
+server. The front door removes them: one fixed loopback endpoint serves every
+`mode = "shared"` entry of the host's `services.toml`, and agents use a plain
+URL entry.
+
+```text
+aethyme mcp front-door start        # idempotent, detached; run it on demand
+aethyme mcp front-door status       # pid, port, counters, each server
+aethyme mcp front-door token path   # the 0600 token file
+aethyme mcp front-door token rotate # applies at once; give clients the new value
+```
+
+**Endpoint.** `http://127.0.0.1:47290/mcp/<server>` (streamable HTTP; `_` and
+`-` in the name are the same, so `mordor_staging` finds `mordor-staging`).
+Only the host file is served, only shared entries, and a client supplies a
+name, never a command, argument or environment.
+
+**Authentication.** Every request needs `Authorization: Bearer <token>` with
+the per-user token in `<host state>/mcp/front-door.token` (created 0600 on
+first start; a file that is loose, not yours, a symlink or not 64 hex digits
+makes every request fail closed). The comparison is constant time. Before the
+token is looked at, a request with an `Origin` header (a browser page) or a
+`Host` that is not the endpoint (DNS rebinding) is refused; without the token
+even an unknown server name is 401, so names are not an oracle. The listener
+refuses to bind anything but a loopback address.
+
+**Sessions.** A shared stdio server is reached through the hub's
+multiplexer: the front door issues its own `Mcp-Session-Id` at `initialize`,
+one HTTP session is one hub client of the single upstream, and the id works
+only on its own path. When the hub answers `fallback` (a server already at
+its cap of protocol-version upstreams, an upstream restarting), the front door
+runs the server privately for that one session, as it does for
+`front_door_upstream = "process"`, instead of answering 503, but only for the
+reasons `protocol_version` and `upstream_restarting`, and at most 8 such
+processes per server (`private_cap`, a 503, past that). Every other fallback
+(`initialize_timeout`, `upstream_initialize_error:*`, `upstream_busy`,
+`unhealthy`), a refusal and an unreachable hub are still 503 with the reason. There is no server-initiated
+stream for these (`GET` is 405). A lost upstream answers the waiting request with a retryable JSON-RPC
+error and ends the session; the client's next request gets 404 and it
+initializes again.
+
+**Playwright: one process per session, no TCP port.** A browser server must
+not be shared between agents, and it has no token option, so it must not
+listen on a port at all. Mark its entry `front_door_upstream = "process"` (a
+shared stdio entry):
+
+```toml
+[[servers]]
+name = "playwright"
+mode = "shared"
+argv = ["/path/to/node", "/path/to/playwright-mcp-0.0.86/cli.js", "--headless", "--isolated"]
+front_door_upstream = "process"
+```
+
+The front door then starts one server process per HTTP session, in its own
+process group, over stdio pipes: nothing listens on loopback, and the
+client's `Authorization`, `Cookie` and `Origin` never reach it (the server
+only ever sees JSON-RPC lines). Ending the session (`DELETE`), 30 idle minutes
+or stopping the front door stops that process group. Because every agent
+session now has its own browser process, the memory saved for Playwright is
+smaller than with a shared server; what the front door still gives is one
+authenticated entry point, one place that starts and stops browsers, and no
+idle browser left behind.
+
+An HTTP server (`transport = "http"`) is still supported for servers that
+take a bearer: the front door runs it on an ephemeral loopback port, owned by
+its verified process group, with its own per-start token on top of the host
+token (`http_auth = "bearer_env:..."` or `"bearer_file:..."`). Without one
+(`http_auth = "none"`, which already needs `http_unauthenticated = true`) any
+local process can reach the port. That is an explicit opt-in the front door
+never makes for you: `front-door status` reports `upstream_authenticated:
+false` and a `WARNING` line for it, and Playwright must not be configured
+that way.
+
+**The front door verifies itself before it is trusted.** `status`, `start`
+and `stop` read the 0600 state file `<host state>/mcp/front-door.json` (a
+regular file you own, pid above 1) and send the token to the port, or a
+signal to the pid, only when that pid is your own `aethyme mcp front-door
+serve` process and owns every listener on the port. `start` fails closed
+(`port_held_by_unverified_process`) when something else holds the port, and
+`stop` signals only the pid from that file, never one reported over HTTP. The
+checks leave a small window between verification and connect; nothing but
+this user's processes can win it, since the state file is private.
+When the front door is down, URL entries fail closed (no stdio fallback)
+until `front-door start`; launchd does not start it yet.
+
+### Wiring the agents
+
+`aethyme mcp repair --front-door` renders the entries; it is opt-in per
+server and never silent. `--check` (the default) prints the exact diff of each
+file with every credential masked; `--apply` backs each file up (0600, under
+`<host state>/mcp/repair-backups/`) and writes only that diff, with the same
+compare-and-swap as `repair`. A file that does not parse is never written.
+The diff hides every argument value: only flag names remain (`--flag=***`),
+environment and header values are `***`, URLs lose their user information,
+query and fragment, and `Bearer ...` text is hidden whole. With
+`--literal-token`, a file that group or others can read is refused
+(`refused_loose_permissions`, check and apply alike, also when the entry
+already holds the token): `chmod 600` it first.
+
+| Option | Effect |
+|---|---|
+| `--server <entry>` | The agent entry `<entry>` becomes a URL entry for `/mcp/<entry>`. Repeat it; start with one server. |
+| `--repo-entry` | The entry it replaces is kept as `<entry>-repo`, a per-agent stdio server in the agent's own checkout, for tools that act on the checkout (Mordor's translation and locale-policy PR tools) and must not run in a shared server. |
+| `--replace-plugin-playwright` | Adds the user entry `playwright` behind the front door and disables the marketplace plugin's (Codex `[plugins."playwright@claude-plugins-official"] enabled = false`, Claude `enabledPlugins` in `~/.claude/settings.json`). |
+| `--literal-token` | Writes the token into the agent's file (`http_headers` / `headers`). Without it the entries read `$AETHYME_MCP_TOKEN` (Codex `bearer_token_env_var`, Claude `${AETHYME_MCP_TOKEN}`), which must be exported where the agent starts. |
+
+An entry that already is a URL entry for another address is never replaced; a
+Claude project-scoped entry of the same name shadows the user-scoped one and
+is reported, not edited.
+
+### Worked example: Mordor staging first
+
+```text
+aethyme mcp front-door start
+aethyme mcp repair --front-door --check --server mordor_staging --repo-entry
+aethyme mcp repair --front-door --apply --server mordor_staging --repo-entry
+export AETHYME_MCP_TOKEN=$(cat "$(aethyme mcp front-door token path)")   # where agents start
+```
+
+The shared read-only server is `mordor_staging`; `mordor_staging-repo` keeps
+the old stdio command for checkout-acting tools. To go back, restore the file
+from its backup.
 
 ## Managed servers
 

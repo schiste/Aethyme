@@ -283,7 +283,7 @@ fn strong_fallback_envelope_reports_the_rule_but_stays_navigation_only() {
     assert_eq!(policy.evidence_level, "source_navigation");
     assert!(policy.degraded);
     assert!(
-        policy.reason.contains("not caller or impact evidence"),
+        policy.reason.contains("not caller evidence"),
         "{}",
         policy.reason
     );

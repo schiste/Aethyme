@@ -33,7 +33,7 @@ adds that part:
 | --- | --- | --- | --- |
 | Isolated checkout per task | yes | yes | yes (`broker start`) |
 | Gates run on the *merged* tree before merging | only if CI does it, after push | no | yes: `broker submit` simulates the merge onto the current default branch and runs the repository's affected gates on that result |
-| Path ownership between concurrent agents | no | no | leases: a conflicting `leases claim` is refused, and `broker advanced exec` fails a command that dirties paths outside its leases |
+| Path ownership between concurrent agents | no | no | In verify-only mode, overlaps warn. In other modes an active explicit lease can block a claim. Use `broker advanced exec` to enforce write scope. |
 | Session branches and draft PRs pushed for you | no | no | `broker push --pr` pushes your own session branch and opens a draft PR; the PR is merged on GitHub |
 | Serialized, journaled Git/GitHub writes | no | no | `broker advanced git` / `broker advanced gh` queue per repository and journal each write; an unknown remote outcome fails closed until `broker advanced operations reconcile` |
 | Recovery after conflicts or crashes | manual | manual | conflict notices with exact rebase steps (`.aethyme/broker-action-required.md`), `broker unblock`, `broker finish cleanup` with provenance checks |
@@ -197,6 +197,8 @@ integration tip was tested and detects movement during the check.
 aethyme broker status
 aethyme broker start --task "Describe the task" --short-name "Short label"
 # Change into the worktree printed by `broker start`.
+aethyme broker submit prepare status --session <id> --json
+# Follow next_action before running commands that need dependencies.
 aethyme broker advanced leases claim path/to/area --session <id>
 # Edit, test, and commit in that worktree.
 aethyme broker push --session <id> --pr
@@ -274,10 +276,10 @@ The old `python -m src.cli` path was removed and has no compatibility shim.
 From the repository root:
 
 ```bash
-cargo build --manifest-path packages/aethyme/rust/Cargo.toml --workspace
-cargo test --manifest-path packages/aethyme/rust/Cargo.toml --workspace --examples
+packages/aethyme/scripts/with-host-capacity.sh -- cargo build --manifest-path packages/aethyme/rust/Cargo.toml --workspace
+packages/aethyme/scripts/with-host-capacity.sh -- cargo test --manifest-path packages/aethyme/rust/Cargo.toml --workspace
 cargo fmt --manifest-path packages/aethyme/rust/Cargo.toml --all -- --check
-cargo clippy --manifest-path packages/aethyme/rust/Cargo.toml --workspace --all-targets
+packages/aethyme/scripts/with-host-capacity.sh -- cargo clippy --manifest-path packages/aethyme/rust/Cargo.toml --workspace --all-targets
 ```
 
 The workspace test command above is the product test story. It includes unit tests,

@@ -175,8 +175,35 @@ range excludes the local schema. The updater does not scan the filesystem for
 other repositories; back up every broker database that must remain rollback
 safe before a compatibility-changing release.
 
-Neither `--help`, normal broker commands, nor any background process performs
-an update check.
+`--help` and normal broker commands never perform an update check. The two
+background triggers below do.
+
+### Automatic updates
+
+An installer-managed install (one with an installer receipt) replaces its
+router and engine pair by itself when a newer stable release is published:
+
+- Triggers: the `SessionStart` hook and the launchd GC sweep tick (every 15
+  minutes), each starting a detached `aethyme update __auto` and returning at
+  once.
+- Rate limit: at most one check per host per 10 minutes
+  (`AETHYME_AUTO_UPDATE_INTERVAL_SECONDS`, floor 60), claimed under an
+  exclusive file lock. The check bypasses the six-hour manifest cache.
+- The apply is `aethyme update apply` with a required signature: the
+  release manifest's Sigstore signature must verify (cosign on PATH), or
+  nothing is installed. The archive is SHA-256 checked, smoke-tested and
+  switched atomically with rollback. A running process keeps the build it
+  loaded.
+- Only the official release source is used: with `AETHYME_RELEASE_BASE_URL`
+  set, automatic updates do nothing (use `aethyme update apply` for that).
+- Opt out with `AETHYME_AUTO_UPDATE=off` (also `0`, `false`, `no`). Builds from
+  a checkout, `cargo install`, Homebrew and unmanaged archives never
+  self-update.
+- Telemetry: spans `self_update_decide`, `self_update_check`,
+  `self_update_applied`, and reason counters such as
+  `self_update_refused_unverified` and `self_update_refused_release_override`,
+  in `.aethyme/logs/command-metrics.jsonl`.
+
 
 ## Repository Upgrade Commands
 
@@ -238,13 +265,17 @@ aethyme mcp intercept status [--json]
 aethyme mcp intercept uninstall [--json]
 aethyme mcp repair [--check|--apply] [--auto] [--agent codex|claude] [--codex-config <path>] [--claude-config <path>] [--json]
 aethyme mcp bypass [--json]
+aethyme mcp front-door start|status|stop [--port <n>] [--json]
+aethyme mcp front-door serve [--port <n>]
+aethyme mcp front-door token path|rotate [--json]
+aethyme mcp repair --front-door [--check|--apply] [--server <entry>]... [--repo-entry] [--replace-plugin-playwright] [--literal-token] [--port <n>] [--agent codex|claude] [--codex-config <path>] [--claude-config <path>] [--claude-settings <path>] [--json]
 ```
 
 Opt-in. Entries are declared in `<host state>/mcp/services.toml` and, per
 repository, `.aethyme/mcp.toml` (`schema = 1`, `[[servers]]` with `name`,
 `mode`, `transport`, `argv`, `cwd`, `env_file`, `env_allow`, `source`,
 `flavour`, `env_inherit`, `allow_cached`, `require_client_features`,
-`require_argv`, `http_path`, `http_auth`, `http_unauthenticated`). An entry whose paths lie inside a
+`require_argv`, `http_path`, `http_auth`, `http_unauthenticated`, `front_door_upstream`). An entry whose paths lie inside a
 broker session worktree is refused (`session_worktree_path`). A host entry
 always wins over a repository entry of the same name; repository entries may
 only name paths inside their repository and run only after `trust` recorded
@@ -268,6 +299,68 @@ snippet and writes nothing.
 boot): one upstream per key, multiplexed, with a private fallback whenever
 the hub cannot serve within 2 seconds. `trust` records only after a typed
 confirmation or `--yes --digest` matching the printed digest.
+
+`aethyme mcp hub service install|uninstall|status [--json]` (macOS only,
+explicit, per user) writes and loads `~/Library/LaunchAgents/dev.aethyme.mcp-hub.plist`
+(`hub serve <dir> --launchd`, no schedule, not started at load, restarted
+by launchd after a non-zero exit). Trust model: a hub outside the sandbox
+must never run an argv, cwd or environment a client sent, or a sandboxed
+agent could run any command as the user. The `--launchd` hub therefore
+refuses every such attach (`client_commands_refused`). `connect` instead
+sends `attach_by_name` (the entry name, the scope it expects, and the
+checkout it works in, never a command) when the unit is installed and
+current, and the hub: (1) refuses a peer that is not its own user
+(`peer_uid_mismatch`), cannot be identified (`peer_unidentified`) or is
+sandboxed (`peer_sandboxed`), reading the peer's audit token with
+`LOCAL_PEERTOKEN` and asking `sandbox_check`; a missing or failing sandbox
+probe refuses too (`sandbox_check_unavailable`, `sandbox_check_failed`);
+(2) loads the entry itself from `<host state>/mcp/services.toml` and the
+named checkout's `.aethyme/mcp.toml`; (3) runs only a trusted entry (host
+entries, or repository files whose digest `aethyme mcp trust` recorded in
+`<host state>/mcp/trusted-repositories.json`) and refuses anything else with
+`untrusted_server_entry`, including a file edited after it was trusted;
+(4) resolves argv, cwd and environment from the entry and its own
+environment and recomputes the key. Refusals also include `unknown_entry`,
+`invalid_entry`, `config_scope_mismatch`, `invalid_repository`,
+`entry_not_shared`, `client_features_required` and `trust_store_unsafe` (the
+state directory or files belong to another user or are group or world
+writable). A refusal makes `connect` run its own private server, as always.
+Entries without a `cwd` run in the checkout root (or `HOME`), and
+`env_allow` names are read from the hub's environment, not the agent's. The
+trusted files sit in the owner's host state directory, outside every agent
+workspace and the paths agent sandboxes open for writing; sandbox profiles must
+never allow writes to `<host state>/mcp/`, which broker worktrees may share a
+volume with. The hub never runs Git in the directory a client names, always
+works in that repository's main checkout, refuses `from_worktree`
+(`worktree_copy_refused`) and paths in session worktree roots
+(`session_worktree_refused`), checks the peer by audit token as soon as it
+connects, and applies the sandboxed-peer refusal to any hub that is itself
+unsandboxed.
+`status --json` is `aethyme.mcp-hub-service/v1`. A hub whose socket (or
+state directory) disappears stops its upstreams and exits within 10 seconds.
+
+`aethyme mcp front-door` is one fixed loopback HTTP endpoint (default
+`127.0.0.1:47290`, streamable HTTP, `/mcp/<server>`) in front of every
+`mode = "shared"` entry of the host's `services.toml`, so agents use a plain
+URL entry and no per-agent bridge stays alive. It requires a per-user bearer
+token (`<host state>/mcp/front-door.token`, 0600, compared in constant time;
+`token rotate` applies at once), refuses non-loopback binds, requests with
+an `Origin` header or a foreign `Host`, and never lets a client choose a
+command. A shared stdio entry with `front_door_upstream = "process"`
+(Playwright) runs as one process per front-door session over stdio, in its own
+process group, with no TCP port. `status`, `start` and `stop` verify the
+listener against the 0600 state file (user, `aethyme mcp front-door serve`
+command line, listener ownership) before sending the token or a signal; `start`
+refuses with `port_held_by_unverified_process` otherwise. `start` is idempotent
+and detached; `status --json` (its `warnings` list names any unauthenticated
+HTTP upstream) is
+`aethyme.mcp-front-door/v1` (the live status is
+`aethyme.mcp-front-door-status/v1`); `stop` sends SIGTERM to the pid the
+front door reported over its authenticated status endpoint.
+`repair --front-door` renders the matching agent entries (see the MCP guide):
+`--check` (the default) prints the exact diff with credentials masked,
+`--apply` backs each file up first. `--json` is
+`aethyme.mcp-front-door-wiring/v1`.
 
 Managed servers: host entries with `managed = true`, `match_packages`,
 `match_executables`, `repair = "auto"|"report"` and `args =
@@ -1020,10 +1113,48 @@ a reason.
 - `aethyme broker advanced queue [--json]` (compatibility full-inventory view)
 - `aethyme broker advanced exposures plan [--json]`
 - `aethyme broker advanced exposures apply --session <id> --confirm <sha256> [--json]`
+- `aethyme broker advanced main-checkout rescue [--apply [--fetch]] [--json]`
+- `aethyme broker advanced main-graph build [--force] [--full] [--json]`
+- `aethyme broker advanced main-graph status [--json]`
 - `aethyme broker advanced note send --session <sender> --to-session <recipient> --message <text> [--json]`
 - `aethyme broker advanced note send --from automation:<name> --to-session <recipient> --message <text> [--fingerprint <key>] [--json]`
 - `aethyme broker advanced note list --session <recipient> [--json]`
 - `aethyme broker advanced note ack --session <recipient> (--id <note-id> | --automation-id <note-id>) [--json]`
+
+`main-checkout rescue` unsticks a repository's primary checkout that the
+background sync keeps holding (local commits, or local changes in the update's
+way) without losing anything. It is a plan unless `--apply` is given: the plan
+prints the local commits, staged, unstaged and untracked files it would save
+(counts, and up to 20 paths each), how far behind and ahead the checkout is, and
+the rescue branch name, and changes nothing. `--apply` takes the sync's move
+marker, snapshots HEAD, the staged state and every unstaged and untracked
+non-ignored file into one commit on `rescue/main-checkout-<UTC date>-<head7>`
+using private index files, verifies that the snapshot tree equals the working
+tree, writes and verifies `.git/aethyme-rescue/<name>.bundle`, resets the
+checkout to the already-fetched upstream default branch (`--fetch` fetches it
+first), removes only untracked files whose exact path and content the snapshot
+holds, and records the outcome in the main-checkout sync state. It refuses (exit
+3, reason in the report) when the checkout is not on the default branch, an
+adopted session is in use on it, a merge, rebase, cherry-pick, revert or bisect
+is in progress, a move marker is unresolved, or the snapshot cannot be
+verified. It never pushes (the push command is printed), never deletes ignored
+files, and never saves or removes untracked files under `.aethyme/`. `--json`
+prints the report documented in `docs/architecture/cross-process-consumers.md`.
+
+`main-graph build` builds the import/test/doc map of the default branch: for
+every tracked file of the commit at the fetched tracking ref, what it imports,
+re-exports, mocks or links to (TypeScript, TSX, JavaScript, Python, Markdown).
+It reads Git objects only, never a working tree, and stores the result once per
+repository under `<host cache>/main-graphs/<repository uuid>/`, two generations,
+swapped atomically. The per-repository PR-watch tick starts it detached when the
+default branch moved: one unit of the host build pool with a 5 s wait (it skips
+rather than queues), background priority, at most every ten minutes, and a failed
+build keeps the last good map serving. `--force` ignores the throttle and
+`--full` re-reads every file instead of only the files whose blobs changed.
+`main-graph status` shows the generation, how many commits behind the fetched
+default branch it is, and the failure backoff. Read the map with
+`aethyme graph related`. Spans, counters and storage are in
+`docs/architecture/cross-process-consumers.md`.
 
 Repository-owned dependency preparation is optional and declarative. When
 `.aethyme/prepare.toml` exists, `start` and `adopt` return a structured
@@ -3628,6 +3759,15 @@ Content that differs from the recorded generated receipt is classified as
 customized and requires an explicit preserve, merge, or replace resolution;
 neither deploy nor upgrade silently treats it as a known generated version.
 
+`upgrade plan` classifies by content only; it records no managed-state digest.
+A generated document whose body still matches its own `policy-sha256` receipt
+is a known generated version even when it predates the current template or
+overrides, and a `.aethyme/gates.toml` already at the current schema is left
+unchanged by the migration, so neither needs a resolution. A hand-edited
+policy file blocks only when a migration is pending. On a current schema
+`upgrade apply` rewrites nothing, so the same file is reported as a warning
+and there is no blocker to clear; no resolution file is needed.
+
 `repo deploy-skills` is now a compatibility path that deploys only the static
 runtime navigation skill. For real repositories, prefer
 `aethyme deploy --repo /path/to/repo`.
@@ -3948,7 +4088,9 @@ session, lease, or recovery contract required for authoritative fragments.
 
 - `aethyme explore --repo /path/to/repo --request "Find public functions with no outside callers" --format answer-json`
 
-`aethyme explore --request "<question>" --format brief` is the one-call form
+`aethyme explore` is a ranked text search over the working tree (about 1-2 s). It does not read the symbol graph store; `--use-graph` opts the task and behavior intents into that experimental path, which measured worse and slower (`docs/architecture/main-graph.md`). Use `rg` for a name you already know.
+
+`aethyme explore --request "<keywords>" --format brief` is the one-call form
 for "where is X" questions. It folds `explore` + `explore-summary` +
 `verify-targets` into one command: it prints the compact projection (trust
 policy, `safe_to_use_as_answer`, status, readiness, up to 3 subsystem lanes and
@@ -4133,6 +4275,7 @@ Current behavior:
 - `aethyme graph expand PATH <target> --json-output`
 - `aethyme graph callers PATH <target> --json-output`
 - `aethyme graph callees PATH <target> --json-output`
+- `aethyme graph related <path>... [--repo PATH] [--json]`: importers, tests and docs of each path, read from the default branch's import map (see `main-graph build`) and labelled `as of main@<sha12>, N commits behind <remote>/<branch>`. The answer is about main, not the worktree it is asked from; a path new since the map reports `known: false`.
 - `aethyme graph impact --repo PATH --revision HEAD --diff <file-or-"text"> [--mode calls|imports] [--budget N] [--json]`
 - `aethyme query symbol PATH <query> --json-output`
 

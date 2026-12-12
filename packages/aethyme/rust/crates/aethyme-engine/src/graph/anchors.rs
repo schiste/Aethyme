@@ -1079,7 +1079,7 @@ fn config_anchors_redb(
     Ok(anchors.into_iter().map(|(_, anchor)| anchor).collect())
 }
 
-fn file_for_symbol<'a>(map: &'a RepositoryMap, symbol_id: &str) -> Option<&'a str> {
+pub(super) fn file_for_symbol<'a>(map: &'a RepositoryMap, symbol_id: &str) -> Option<&'a str> {
     map.functions
         .iter()
         .find(|function| function.id == symbol_id)

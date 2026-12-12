@@ -466,6 +466,36 @@ pub(crate) fn hash_file(path: &Path) -> Result<ObjectDigest, ArchiveError> {
     Ok(ObjectDigest(hasher.finalize().into()))
 }
 
+fn reuse_if_present(
+    store: &CollaborationStore,
+    digest: ObjectDigest,
+) -> Result<bool, ArchiveError> {
+    let target = object_path(store, &digest);
+    if !target.try_exists().map_err(|source| io(&target, source))? {
+        return Ok(false);
+    }
+    let fan_out = target.parent().expect("object paths have a parent");
+    ensure_dir(fan_out)?;
+    reuse_object(&target, fan_out, digest)?;
+    Ok(true)
+}
+
+fn reuse_object(target: &Path, fan_out: &Path, digest: ObjectDigest) -> Result<(), ArchiveError> {
+    if hash_file(target)? != digest {
+        return Err(ArchiveError::CorruptObject {
+            digest: digest.hex(),
+        });
+    }
+    // A concurrent writer may not have flushed its entry yet; a
+    // caller that records this object must not outrun it.
+    sync_directory(fan_out)?;
+    // Reuse counts as a write for reclamation's grace period (#659):
+    // an unindexed object a capture is about to name must not look
+    // like an old orphan.
+    touch(target)?;
+    Ok(())
+}
+
 /// Publish a flushed temporary as the object `digest`, after re-reading it.
 fn publish(
     store: &CollaborationStore,
@@ -484,18 +514,7 @@ fn publish(
     match temporary.persist_noclobber(&target) {
         Ok(_) => sync_directory(fan_out)?,
         Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-            if hash_file(&target)? != digest {
-                return Err(ArchiveError::CorruptObject {
-                    digest: digest.hex(),
-                });
-            }
-            // A concurrent writer may not have flushed its entry yet; a
-            // caller that records this object must not outrun it.
-            sync_directory(fan_out)?;
-            // Reuse counts as a write for reclamation's grace period (#659):
-            // an unindexed object a capture is about to name must not look
-            // like an old orphan.
-            touch(&target)?;
+            reuse_object(&target, fan_out, digest)?;
         }
         Err(error) => return Err(io(&target, error.error)),
     }
@@ -1461,6 +1480,7 @@ fn retain_snapshot_inner(
         let (content, size) = if let Some(published_blob) = published.get(&entry.oid) {
             *published_blob
         } else {
+            let _span = crate::phase_telemetry::span("collaboration_archive_blob");
             let Some((kind, size)) = reader.request(&entry.oid)? else {
                 return Err(ArchiveError::SourceUnavailable {
                     oid: entry.oid.clone(),
@@ -1475,22 +1495,46 @@ fn retain_snapshot_inner(
                     oid: entry.oid.clone(),
                 });
             }
-            let mut temporary = new_temporary(store)?;
-            before_copy_write(commit, size);
-            let content = match reader.copy_body(&entry.oid, &kind, size, temporary.as_file_mut()) {
-                Ok(content) => content,
-                Err(error) => {
-                    on_copy_error(&error);
-                    return Err(error);
-                }
+            let mut buffered = Vec::new();
+            // Always check the source against its Git ID. Holding a small
+            // object until its digest is known avoids a temporary and fsync
+            // on a warm archive. Larger bodies still stream directly to disk.
+            let buffered_digest = if size <= 64 * 1024 {
+                Some(
+                    reader
+                        .copy_body(&entry.oid, &kind, size, &mut buffered)
+                        .inspect_err(&mut *on_copy_error)?,
+                )
+            } else {
+                None
             };
-            let path = temporary.path().to_path_buf();
-            if let Err(source) = temporary.as_file().sync_all() {
-                let error = io(&path, source);
-                on_copy_error(&error);
-                return Err(error);
-            }
-            publish(store, temporary, ObjectDigest(content))?;
+            let content = if let Some(content) = buffered_digest
+                && reuse_if_present(store, ObjectDigest(content))?
+            {
+                crate::phase_telemetry::add(
+                    "collaboration_archive_blob_reused",
+                    std::time::Duration::ZERO,
+                );
+                content
+            } else {
+                let mut temporary = new_temporary(store)?;
+                before_copy_write(commit, size);
+                let content = match buffered_digest {
+                    Some(content) => temporary
+                        .write_all(&buffered)
+                        .map(|()| content)
+                        .map_err(|source| io(temporary.path(), source)),
+                    None => reader.copy_body(&entry.oid, &kind, size, temporary.as_file_mut()),
+                }
+                .inspect_err(&mut *on_copy_error)?;
+                temporary
+                    .as_file()
+                    .sync_all()
+                    .map_err(|source| io(temporary.path(), source))
+                    .inspect_err(&mut *on_copy_error)?;
+                publish(store, temporary, ObjectDigest(content))?;
+                content
+            };
             published.insert(entry.oid.clone(), (content, size));
             (content, size)
         };
@@ -2842,6 +2886,58 @@ mod tests {
             decoded.get("snapshot"),
             Some(&Value::String(retained.snapshot_id.to_string()))
         );
+    }
+
+    #[test]
+    #[ignore = "manual Playground warm archive benchmark"]
+    fn playground_warm_archive() {
+        let source = repo();
+        for index in 0..256 {
+            write(
+                source.path(),
+                &format!("files/{index}"),
+                format!("data {index}").as_bytes(),
+            );
+        }
+        git_in(source.path(), &["add", "files"]);
+        git_in(source.path(), &["commit", "-qm", "populate"]);
+        let pinned = head(source.path());
+        let (_host, mut store) = store();
+        let first = retain_snapshot(&mut store, source.path(), &pinned).unwrap();
+        let mut times = Vec::new();
+        for _ in 0..7 {
+            let start = std::time::Instant::now();
+            let next = retain_snapshot(&mut store, source.path(), &pinned).unwrap();
+            times.push(start.elapsed().as_millis());
+            assert_eq!(first, next);
+        }
+        times.sort_unstable();
+        eprintln!("Playground warm archive (ms) {times:?}");
+    }
+
+    #[test]
+    fn warm_capture_streams_only_blobs_above_the_buffer_limit() {
+        let source = repo();
+        write(source.path(), "at-limit", &vec![1; 65536]);
+        write(source.path(), "above-limit", &vec![2; 65537]);
+        git_in(source.path(), &["add", "at-limit", "above-limit"]);
+        git_in(source.path(), &["commit", "-qm", "boundary"]);
+        let pinned = head(source.path());
+        let (_host, mut store) = store();
+        let first = retain_snapshot(&mut store, source.path(), &pinned).unwrap();
+        let mut writes = Vec::new();
+        let second = retain_snapshot_inner(
+            &mut store,
+            source.path(),
+            &pinned,
+            &mut |_| Ok(()),
+            &mut |_, size| writes.push(size),
+            &mut |_| {},
+            &mut PublishedBlobs::new(),
+        )
+        .unwrap();
+        assert_eq!(writes, [65537]);
+        assert_eq!(first, second);
     }
 
     #[test]

@@ -143,6 +143,8 @@ mod merge_chain_cli;
 mod merge_e2e;
 #[path = "notes_cli.rs"]
 mod notes_cli;
+#[path = "outcome_reason_cli.rs"]
+mod outcome_reason_cli;
 #[path = "outcomes_cli.rs"]
 mod outcomes_cli;
 #[path = "output_measurement_cli.rs"]
@@ -201,6 +203,8 @@ mod resolution_boundaries;
 mod resolution_fixtures;
 #[path = "resources_cli.rs"]
 mod resources_cli;
+#[path = "review_boundaries_cli.rs"]
+mod review_boundaries_cli;
 #[path = "review_classification_cli.rs"]
 mod review_classification_cli;
 #[path = "review_cli.rs"]

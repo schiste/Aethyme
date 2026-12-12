@@ -6,8 +6,10 @@
 #
 # It runs rustfmt in check mode (a formatter, not a build), parses every
 # workflow as YAML, syntax-checks the workflow shell scripts, and verifies that
-# release.yml's guard step names every FAST_GUARD_SUITES entry. Clippy and the
-# guard suites need a compile and run in release.yml's fast gates instead.
+# release-fast-gates.yml's guard step names every FAST_GUARD_SUITES entry.
+# Clippy and the guard suites need a compile: dispatch release-fast-gates.yml on
+# the release branch before the tag (see releasing.md), and the tag run repeats
+# them.
 set -euo pipefail
 
 root="${1:-$(git rev-parse --show-toplevel)}"
@@ -65,10 +67,10 @@ fi
 suites="$(sed -n '/^const FAST_GUARD_SUITES/,/^];/p' packages/aethyme/rust/crates/aethyme-broker/tests/gate_policy.rs | sed -n 's/^ *"\(.*\)",/\1/p')"
 [ -n "$suites" ] || fail "could not read FAST_GUARD_SUITES"
 # Only the guard step counts: another step naming a suite is no fast gate.
-guard_step="$(awk '/^      - name: Run the guard suites$/ { on = 1; next } on && /^      - name:/ { exit } on' .github/workflows/release.yml)"
-[ -n "$guard_step" ] || fail "release.yml has no 'Run the guard suites' step"
+guard_step="$(awk '/^      - name: Run the guard suites$/ { on = 1; next } on && /^      - name:/ { exit } on' .github/workflows/release-fast-gates.yml)"
+[ -n "$guard_step" ] || fail "release-fast-gates.yml has no 'Run the guard suites' step"
 for suite in $suites ci_validation pilot_report; do
-  grep -q -- "--test $suite" <<<"$guard_step" || fail "release.yml's guard step lacks --test $suite"
+  grep -q -- "--test $suite" <<<"$guard_step" || fail "release-fast-gates.yml's guard step lacks --test $suite"
 done
 
 [ "$status" -eq 0 ] && echo "preflight: ok"

@@ -212,11 +212,12 @@ fn parse_literal(
 
 fn parse_object(text: &str, bytes: &[u8], pos: &mut usize) -> Result<Value, String> {
     *pos += 1; // consume '{'
-    let mut object = Value::object();
+    let mut entries: Vec<(String, Value)> = Vec::new();
+    let mut positions = std::collections::HashMap::<String, usize>::new();
     skip_ws(bytes, pos);
     if bytes.get(*pos) == Some(&b'}') {
         *pos += 1;
-        return Ok(object);
+        return Ok(Value::Object(entries));
     }
     loop {
         skip_ws(bytes, pos);
@@ -235,7 +236,24 @@ fn parse_object(text: &str, bytes: &[u8], pos: &mut usize) -> Result<Value, Stri
         skip_ws(bytes, pos);
         let value = parse_value(text, bytes, pos)?;
         // dict semantics: duplicate keys replace in place.
-        object.set(&key, value);
+        // Avoid allocating an index for small objects. Once the object
+        // grows, build the index once and keep the original insertion order.
+        if entries.len() == 16 && positions.is_empty() {
+            positions.extend(entries.iter().enumerate().map(|(i, (k, _))| (k.clone(), i)));
+        }
+        let existing = if positions.is_empty() {
+            entries.iter().position(|(k, _)| k == &key)
+        } else {
+            positions.get(&key).copied()
+        };
+        if let Some(i) = existing {
+            entries[i].1 = value;
+        } else {
+            if !positions.is_empty() {
+                positions.insert(key.clone(), entries.len());
+            }
+            entries.push((key, value));
+        }
         skip_ws(bytes, pos);
         match bytes.get(*pos) {
             Some(&b',') => {
@@ -243,7 +261,7 @@ fn parse_object(text: &str, bytes: &[u8], pos: &mut usize) -> Result<Value, Stri
             }
             Some(&b'}') => {
                 *pos += 1;
-                return Ok(object);
+                return Ok(Value::Object(entries));
             }
             _ => return Err(format!("Expecting ',' delimiter: char {}", *pos)),
         }
@@ -320,8 +338,8 @@ fn parse_string(text: &str, bytes: &[u8], pos: &mut usize) -> Result<String, Str
                                 let lo = parse_hex4(bytes, pos)?;
                                 if (0xDC00..0xE000).contains(&lo) {
                                     let combined = 0x10000
-                                        + ((hi - 0xD800) << 10) as u32
-                                        + (lo - 0xDC00) as u32;
+                                        + (u32::from(hi - 0xD800) << 10)
+                                        + u32::from(lo - 0xDC00);
                                     out.push(
                                         char::from_u32(combined).ok_or("Invalid surrogate pair")?,
                                     );
@@ -351,6 +369,9 @@ fn parse_hex4(bytes: &[u8], pos: &mut usize) -> Result<u16, String> {
         return Err("Invalid \\uXXXX escape".to_string());
     }
     let hex = std::str::from_utf8(&bytes[*pos..*pos + 4]).map_err(|_| "Invalid \\uXXXX escape")?;
+    if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("Invalid \\uXXXX escape".to_string());
+    }
     let value = u16::from_str_radix(hex, 16).map_err(|_| "Invalid \\uXXXX escape")?;
     *pos += 4;
     Ok(value)
@@ -604,6 +625,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn indexed_duplicates_preserve_the_first_key_position() {
+        let fields = (0..40)
+            .map(|i| format!(r#""item{i}":{i}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let object = loads(&format!(r#"{{{fields},"item0":80,"item33":99}}"#)).unwrap();
+        let entries = object.as_object().unwrap();
+        assert_eq!(entries.len(), 40);
+        assert_eq!(entries[0], ("item0".to_owned(), Value::Int(80)));
+        assert_eq!(entries[33], ("item33".to_owned(), Value::Int(99)));
+    }
+
+    #[test]
     fn parses_and_reemits_ordered_object() {
         let value = loads(r#"{"b": 1, "a": [true, null], "b": 2}"#).unwrap();
         // Duplicate key keeps first position, last value (dict semantics).
@@ -623,6 +657,17 @@ mod tests {
     fn empty_containers_stay_compact() {
         assert_eq!(dumps_indent2(&loads("{}").unwrap()), "{}");
         assert_eq!(dumps_indent2(&loads("[]").unwrap()), "[]");
+    }
+
+    #[test]
+    fn escaped_scalars_round_trip_across_all_supplementary_planes() {
+        for code in [0x10000, 0x1ffff, 0x20000, 0x30000, 0x10ffff] {
+            let value = Value::str(char::from_u32(code).unwrap().to_string());
+            assert_eq!(loads(&dumps_compact(&value)).unwrap(), value);
+        }
+        for invalid in [r#""\u+123""#, r#""\ud800""#, r#""\udc00""#] {
+            assert!(loads(invalid).is_err());
+        }
     }
 
     #[test]

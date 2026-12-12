@@ -1760,7 +1760,8 @@ fn mint_contribution_id() -> Result<ContributionId, IdentityStoreError> {
         .map_err(|error| IdentityStoreError::Corrupt(error.to_string()))
 }
 
-fn base32_lower(bytes: &[u8]) -> String {
+/// RFC 4648 base32, lowercase, unpadded.
+pub(crate) fn base32_lower(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
     let mut out = String::new();
     let mut buffer = 0_u32;

@@ -233,15 +233,19 @@ fn decide(
 
     // A pre-tool event without a known write target has no coordination
     // decision to make. Classify it before opening any repository state.
-    let targets = if event == HookEvent::PreToolUse {
+    let (targets, primary) = if event == HookEvent::PreToolUse {
         let targets = write_targets(event_json);
-        if targets.is_empty() {
+        // Filesystem-only classification (see [`crate::primary_checkout`]):
+        // empty, and free of any repository or database read, unless a path or
+        // command really is in an enrolled primary checkout.
+        let primary = primary_checkout_findings(event_json, &cwd, &targets);
+        if targets.is_empty() && primary.is_empty() {
             crate::phase_telemetry::add("hook_no_write_target", std::time::Duration::ZERO);
             return Some(HookOutcome::Silent);
         }
-        targets
+        (targets, primary)
     } else {
-        Vec::new()
+        (Vec::new(), PrimaryFindings::default())
     };
 
     // The installation notice describes the machine, not the repository, so it
@@ -296,7 +300,14 @@ fn decide(
             )
         }
         HookEvent::UserPromptSubmit => on_user_prompt_submit(&mut broker, session.as_ref()),
-        HookEvent::PreToolUse => on_pre_tool_use(&mut broker, session.as_ref(), &targets),
+        HookEvent::PreToolUse => {
+            let coordination = if targets.is_empty() {
+                HookOutcome::Silent
+            } else {
+                on_pre_tool_use(&mut broker, session.as_ref(), &targets)
+            };
+            append_context(coordination, primary_checkout_warning(&broker, &primary))
+        }
         HookEvent::Stop => {
             if let Err(error) = touch(&mut broker, session.as_ref()) {
                 crate::warn_unrecorded::<(), _>("record stopped session activity", Err(error));
@@ -306,6 +317,96 @@ fn decide(
         HookEvent::PostToolUse => HookOutcome::Silent,
     };
     Some(outcome)
+}
+
+/// What a pre-tool event would do to a primary checkout.
+#[derive(Default)]
+struct PrimaryFindings {
+    edits: Vec<crate::primary_checkout::PrimaryEdit>,
+    history: Vec<crate::primary_checkout::PrimaryHistoryWrite>,
+}
+
+impl PrimaryFindings {
+    fn is_empty(&self) -> bool {
+        self.edits.is_empty() && self.history.is_empty()
+    }
+}
+
+fn primary_checkout_findings(
+    event_json: &serde_json::Value,
+    cwd: &std::path::Path,
+    targets: &[std::path::PathBuf],
+) -> PrimaryFindings {
+    let history = if event_json.get("tool_name").and_then(|tool| tool.as_str()) == Some("Bash")
+        && let Some(command) = event_json
+            .get("tool_input")
+            .and_then(|input| input.get("command"))
+            .and_then(|command| command.as_str())
+    {
+        let at = event_json
+            .get("cwd")
+            .and_then(|cwd| cwd.as_str())
+            .map_or_else(|| cwd.to_path_buf(), std::path::PathBuf::from);
+        crate::primary_checkout::primary_history_writes(command, &at)
+    } else {
+        Vec::new()
+    };
+    PrimaryFindings {
+        edits: crate::primary_checkout::primary_edits(targets),
+        history,
+    }
+}
+
+/// Warn about edits and history writes in a primary checkout, unless a live
+/// session was adopted on that checkout. One snapshot read of the session
+/// table per distinct checkout; the broker already open serves its own.
+fn primary_checkout_warning(broker: &Broker, findings: &PrimaryFindings) -> Option<String> {
+    if findings.is_empty() {
+        return None;
+    }
+    let _span = crate::phase_telemetry::span("hook_primary_checkout_sessions");
+    let mut adopted_cache: Vec<(std::path::PathBuf, bool)> = Vec::new();
+    let mut adopted = |root: &std::path::Path| -> bool {
+        if let Some((_, known)) = adopted_cache.iter().find(|(cached, _)| cached == root) {
+            return *known;
+        }
+        let canonical_main = std::fs::canonicalize(broker.main_root())
+            .unwrap_or_else(|_| broker.main_root().to_path_buf());
+        let sessions = if canonical_main == root {
+            broker.store_ref().live_sessions().unwrap_or_default()
+        } else {
+            // A target in another enrolled repository than the hook's own.
+            Broker::open_snapshot(root)
+                .ok()
+                .and_then(|other| other.store_ref().live_sessions().ok())
+                .unwrap_or_default()
+        };
+        let known = crate::primary_checkout::adopted_on(&sessions, root);
+        adopted_cache.push((root.to_path_buf(), known));
+        known
+    };
+    let edits: Vec<_> = findings
+        .edits
+        .iter()
+        .filter(|edit| !adopted(&edit.root))
+        .cloned()
+        .collect();
+    let history: Vec<_> = findings
+        .history
+        .iter()
+        .filter(|write| !adopted(&write.root))
+        .cloned()
+        .collect();
+    let mut parts = Vec::new();
+    if !history.is_empty() {
+        crate::phase_telemetry::add("primary_checkout_commit_warned", std::time::Duration::ZERO);
+        parts.push(crate::primary_checkout::render_history_warning(&history));
+    }
+    if !edits.is_empty() {
+        crate::phase_telemetry::add("primary_checkout_edit_warned", std::time::Duration::ZERO);
+        parts.push(crate::primary_checkout::render_edit_warning(&edits));
+    }
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
 
 /// Append anything wrong with the local installation to a `SessionStart`
@@ -683,13 +784,26 @@ pub(crate) fn session_coordination(
             .recorded_stale_session_count(session_id)
             .ok()
     };
-    let information = serde_json::json!({
+    // A primary checkout that is held and far behind (advice
+    // `main-checkout.behind` at severity `blocked`) reaches agents here, not
+    // only `status`.
+    let main_checkout_stuck = {
+        let _span = crate::phase_telemetry::span("coordination_main_checkout_stuck");
+        crate::main_checkout_sync::stuck_notice(broker.store_ref(), broker.main_root(), now_ms())
+    };
+    if main_checkout_stuck.is_some() {
+        warnings_by_kind.insert("main_checkout_stuck", 1);
+    }
+    let mut information = serde_json::json!({
         "count": warnings_by_kind.values().sum::<usize>(),
         "warnings_by_kind": warnings_by_kind,
         "recorded_stale_sessions": stale,
         "unavailable_source_count": report.unavailable.len(),
         "recovery_checks": "not_inspected",
     });
+    if let Some(stuck) = main_checkout_stuck {
+        information["main_checkout_stuck"] = stuck;
+    }
     let waiters = session_id.map_or_else(Vec::new, |id| {
         let _span = crate::phase_telemetry::span("coordination_waiters");
         crate::waiters::current_session_waiters(broker.main_root(), now_ms(), id)
@@ -712,9 +826,15 @@ pub(crate) fn render_repository_information(view: &serde_json::Value) -> Option<
         return None;
     }
     let stale = stale.map_or_else(|| "unknown".to_string(), |count| count.to_string());
-    Some(format!(
+    let mut text = format!(
         "Repository information: {stale} recorded stale session(s), {warnings} other coordination warning(s), {unavailable} unavailable warning source(s)."
-    ))
+    );
+    if let Some(reason) = view["main_checkout_stuck"]["reason"].as_str() {
+        text.push_str(&format!(
+            " BLOCKED: the main checkout is stuck ({reason}) and no longer follows its default branch, so reading it shows stale code; read in your session worktree, and ask the owner to run the recovery commands in `aethyme broker status --json` (advice main-checkout.behind)."
+        ));
+    }
+    Some(text)
 }
 
 fn own_view_update(broker: &Broker, session: &Session, force: bool) -> Option<String> {

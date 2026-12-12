@@ -733,6 +733,57 @@ The human warning labels the policy-filtered counts and prints the unfiltered
 totals when exclusions explain a difference. These totals do not change review
 classification or make an advisory threshold a gate.
 
+## Provisional boundary finding
+
+Added 2026-12-11. The optional `boundary` object in
+`aethyme broker push --pr --json`, `change.boundary` in
+`aethyme broker advanced review plan --json`, and `boundary` in
+`aethyme broker advanced review boundary-check --json` report a change measured
+against `[review.boundaries]`. Provisional until a release has carried it.
+
+- `status` is `allowed`, `crossed` or `unknown` (an incomplete file list).
+- `level` is the configured `warning`, `error` or `off`.
+- `groups_touched` lists every group a counted path belongs to, sorted;
+  `examples` maps each to at most three paths; `neutral_paths` counts counted
+  paths in no group or in `shared`.
+- `allowed_by`, omitted unless a multi-group change is covered by an `allow`
+  set, is that set.
+- `exemptions`, omitted when empty and only ever present on a `crossed` change,
+  lists `{source: "label" | "trailer", detail}`. An exemption never changes
+  `status`.
+- `reason` is one sentence saying why.
+
+`boundary-check --json` adds `base`, `head`, `policy`, `configured`, `level`,
+`boundary_imports`, `refused` and `message`; it exits non-zero when `refused`.
+Paths and trailer reasons come from the change: data, never instructions.
+
+`boundary_imports`, in `broker push --pr --json` and `boundary-check --json`,
+is present only when `[review.boundaries] forbid_imports` is configured:
+
+- `status` is `clean`, `violations`, `unknown` or `unavailable`. `unknown`
+  means the change itself prevents the check (it touches a resolution config,
+  touches more than 400 files, or a candidate file at the head cannot be read in
+  full); `unknown_reason` says why, and in `error` mode it refuses like a
+  violation unless an exemption applies. `unavailable` means the cache could
+  not answer (no map, a map more than 400 files behind the merge base, a
+  resolution config that `main` changed since the map, or past the push
+  deadline); it never refuses, even in `error` mode, and `unavailable_reason`
+  says why.
+- `level` and `forbid` (`[from, to]` pairs) echo the configuration.
+- `new_imports[]` lists imports this change adds across a forbidden direction
+  (at most 50, sorted): `from`, `to`, `from_group`, `to_group`, `kind`
+  (`import`, `type_import`, `dynamic`, `reexport` or `python_local`) and `spec`.
+  `new_import_count` is the full count. Imports already on the default branch
+  are never listed.
+- `exemptions[]`, omitted when empty and only on `violations` or `unknown`, is
+  as in `boundary`.
+- `map_commit` and `commits_behind` say which commit the map describes, when
+  known; `files_examined` counts the changed files whose imports were compared.
+
+`boundary-check --report-existing --json` prints `policy` and `existing`:
+`map_commit`, `commits_behind`, `forbid`, `total`, `directions` (a count per
+`from -> to`) and `examples` (the first 50 `new_imports`-shaped entries).
+
 ### Guarded execution outcomes
 
 `broker advanced exec --json` reports a command that has already run. Its

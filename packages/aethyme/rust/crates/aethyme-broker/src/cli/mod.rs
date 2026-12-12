@@ -13,6 +13,7 @@ use crate::broker::Broker;
 use crate::cli_output::out;
 
 mod advance;
+mod boundary_check;
 mod event_watch;
 mod flags;
 mod gates;
@@ -22,6 +23,8 @@ pub(crate) mod insights;
 mod integration;
 mod interrupted;
 mod leases;
+mod main_checkout;
+mod main_graph;
 mod merge_chain;
 mod render;
 mod report;
@@ -36,6 +39,7 @@ mod status_revision;
 mod submit;
 mod surface;
 mod telemetry;
+pub use telemetry::measure_engine_command;
 
 pub(crate) use telemetry::{
     output_measurement_opted_in as hook_metrics_enabled, record_hook_metric,
@@ -134,7 +138,8 @@ Usage:
       session worktree to the exact integration tip;
       --replace-stale closes it and registers fresh; policy may reclaim known ignored build artifacts;
       neither flag = error listing your options. Every --path is validated
-      and claimed explicitly in the same transaction as create/reuse.
+      and recorded as an optional note of intent in the same transaction as
+      create/reuse; editing needs no claim.
   aethyme broker close --session <id> [--abandon --reason <why> | --duplicate-of <session>] [--json]
       Low-level close. Retains the checkout and branch; policy may reclaim
       known ignored build artifacts. Does not check whether commits were
@@ -236,7 +241,8 @@ Usage:
       reason is stored as a SHA-256 digest, never as text.
   aethyme broker start --task <text> [--short-name <name>] [--new] [--base <ref>|--stack-on <session-id>] [--pull-request <number>] [--path <repo-path>]... [--agent <name-and-email>] [--repo-name <name>] [--tab-name <name>] [--ai-provider <provider>] [--json]
       Create a broker-managed worktree + branch and register a session,
-      atomically claiming every reviewed --path, but do not spawn a process.
+      recording every reviewed --path as an optional note of intent (no claim
+      is needed to edit), but do not spawn a process.
       Prefer this over adopting the main
       checkout for agent work; it isolates the git index and worktree.
       --agent as in adopt (see above).
@@ -296,11 +302,13 @@ Usage:
       Refresh and list active leases plus current overlaps; --session scopes
       the list and overlap pairs to that session.
   aethyme broker leases claim <path> [<path>...] --session <id> [--ttl <seconds>] [--json]
-      Explicitly claim a path (end it with / for a directory claim).
+      Optionally record a note of intent on a path (end it with / for a
+      directory claim). Never needed to edit: other sessions' leases never
+      block you, and you never need to claim before editing.
   aethyme broker leases plan <paths...> [--session <id>] [--json]
-      Read-only preflight for proposed claims. Reports exact and directory
-      overlaps, owner liveness and worktree, expiry, valid next actions, and
-      whether each claim conflicts.
+      Read-only inspection of who else is on a path. Reports exact and
+      directory overlaps, owner liveness and worktree, expiry and next actions.
+      Never a pre-edit step: no result of it stops you editing.
       Does not create or refresh leases.
   aethyme broker leases explain [<paths...>] [--json]
       Each active lease (or those overlapping <paths>) with its liveness:
@@ -308,19 +316,21 @@ Usage:
       evidence. A holder gone past [leases] stale_grace_minutes no longer
       conflicts but is still listed. Read-only.
   aethyme broker leases request-release <path> --session <id> --reason <why> [--json]
-      Ask every other session holding a lease on <path> to release it. The
-      holder sees the request in broker status with ack/decline commands. A
-      holder gone past [leases] stale_grace_minutes is granted against at
-      once; one whose liveness is unknown never is. This is advisory and does
-      not block edits in separate worktrees; inspect the holder's task and
-      relevant diff before requesting coordination.
+      Optional heads-up to every other session holding a lease on <path>.
+      The holder sees it in broker status with ack/decline commands and may
+      ignore it. The requester keeps working in its own worktree and never
+      waits for a reply; a lease never stops anyone editing. A holder gone
+      past [leases] stale_grace_minutes is granted against at once; one
+      whose liveness is unknown never is. Inspect the holder's task and
+      relevant diff first: usually `note send` is the better message.
   aethyme broker leases ack <request-id> --session <holder> [--json]
-      Acknowledge a release request: the holder's leases on the path are
-      released.
+      Optional reply to a release heads-up: the holder's leases on the path
+      are released. Ignoring the request is also fine.
   aethyme broker leases decline <request-id> --session <holder> --reason <why> [--json]
-      Decline a release request; the leases stay.
+      Optional reply that keeps the leases; declining is never required.
   aethyme broker leases wait <path> --session <id> [--timeout <seconds>] [--json]
-      Explicitly block this command until no other session holds <path> (exit 0, released), the
+      Rarely useful, never needed to edit: explicitly block this command until
+      no other session holds <path> (exit 0, released), the
       broker granted it from a stale holder (exit 10), a request was declined
       (exit 11), the requester session closed and cancelled the request while
       the path remains held (exit 13), or --timeout (default 300) ran out (exit 12).
@@ -347,10 +357,15 @@ Usage:
   aethyme broker resources explain <request.json> [--json]
       Read-only diagnosis joining each blocked resource to its exact lease,
       holder process, liveness, and wait/reconcile guidance.
-  aethyme broker resources pressure [--json]
+  aethyme broker resources pressure [--json] [--reclaim-mcp --idle-hours <n> [--apply]]
       Read-only inactive-agent diagnosis, grouped by recorded holder identity.
       RSS sums are observational, shared pages may repeat; swap is unmeasured.
-      Unknown evidence stays null. Never signals processes or reaps resources.
+      Unknown evidence stays null. Never reaps resources. Adds `mcp`: MCP server
+      processes and their browser children per owning agent and server kind.
+      --reclaim-mcp plans, and with --apply performs, SIGTERM then SIGKILL of
+      the MCP server trees of agents idle at least --idle-hours (exact PIDs
+      re-verified just before each signal; never the agent). Dry run by
+      default; an agent may need a restart to regain its servers.
   aethyme broker resources acquire <request.json> [--wait <duration>] [--grant-out <path>] [--json]
       Atomically reserve the full bundle. --wait bounds contention retries.
       --grant-out atomically creates a mode-0600 private grant and keeps the
@@ -515,6 +530,36 @@ Usage:
   aethyme broker exposures apply --session <id> --confirm <sha256> [--json]
       Rebuild the plan, journal a second exact remote observation, and resolve
       only contained exposures and advisories without live lease overlap.
+  aethyme broker main-checkout rescue [--apply [--fetch]] [--json]
+      Unstick a primary checkout the sync cannot move, without losing work.
+      Without --apply it is a plan: what would be saved (local commits,
+      staged, unstaged and untracked files), what would move, and the rescue
+      branch name; nothing changes. With --apply it takes the sync's move
+      marker, snapshots HEAD, the staged state and every unstaged and
+      untracked non-ignored file into one commit on
+      rescue/main-checkout-<UTC date>-<head7> using private indexes only,
+      verifies the snapshot equals the working tree, writes and verifies
+      .git/aethyme-rescue/<name>.bundle, resets the checkout to the
+      already-fetched upstream default branch (--fetch fetches it first),
+      removes only untracked files the snapshot holds exactly, and records
+      the outcome in the main-checkout sync state. Refuses when the checkout
+      is not on the default branch, an adopted session is in use on it, a
+      merge, rebase, cherry-pick or revert is in progress, or the snapshot
+      cannot be verified (exit 3). Never pushes, never deletes ignored files,
+      never touches .aethyme/ state; prints how to restore saved work and the
+      push command to run yourself.
+  aethyme broker main-graph build [--force] [--full] [--json]
+  aethyme broker main-graph status [--json]
+      The import/test/doc map of the default branch, built from Git objects at
+      the fetched tracking ref (never a working tree) and stored once per
+      repository in the host cache for every worktree to read. build is what
+      the PR-watch tick runs detached: one host build unit with a 5 s wait
+      (it skips rather than queues), background priority, at most every ten
+      minutes and only when the default branch moved; --force ignores the
+      throttle, --full re-reads every file instead of only the files whose
+      blobs changed. A failed build keeps the last good map serving. status
+      shows the generation, how far behind the default branch it is, and the
+      failure backoff. Read it with `aethyme graph related <path>`.
   aethyme broker note send --session <sender> --to-session <recipient> --message <text> [--json]
   aethyme broker note send --from automation:<name> --to-session <recipient> --message <text> [--fingerprint <key>] [--json]
   aethyme broker note list --session <recipient> [--json]
@@ -670,6 +715,19 @@ Usage:
       Reads git and .aethyme/config.toml, needs no session, and performs
       nothing. Every review table is off by default, so an unconfigured
       repository plans nothing.
+  aethyme broker review boundary-check --base <ref> [--head <ref>] [--pr <number> --repo <owner/name>] [--label <name>]... [--worktree-policy] [--report-existing] [--json]
+      Measure the change between <ref> and --head (default HEAD) against `[review.boundaries]`
+      and exit non-zero when `level = \"error\"` and the change crosses a
+      boundary no `allow` set covers, or cannot be measured, or adds an import
+      in a `forbid_imports` direction (an import check the main import map
+      cannot answer is reported and never fails). --report-existing lists the
+      forbidden imports already on the default branch instead; --base then
+      defaults to HEAD, only to read the policy. Exempt by a
+      `Boundary-Exempt: <reason>` commit trailer, or by a pull request label
+      from `exempt_labels` (--label, or read from --pr). The policy is read
+      from <ref>, so a change cannot loosen the boundary it is checked
+      against; --worktree-policy reads the working tree instead. Needs no
+      session or broker store, so a CI job can require it.
   aethyme broker review run --session <id> --repo <owner/name> --pr <number> [--base <ref>] [--tabs-file <path>] [--from-provider] [--head <commit>] [--dry-run]
       Perform one tick of the review router for one pull request: decide as
       `review plan` does but with the spent reviews read from the ledger, the
@@ -1295,6 +1353,7 @@ fn run_resolved_with_mode_inner(args: &[String], mode: CompatibilityMode) -> u8 
     maybe_fast_forward_main_checkout(args, &mode);
     // Only a refusal of this command may attach its structured action.
     crate::session_auto_close::clear_refusal_action();
+    telemetry::clear_outcome_reason();
     let (code, record_outcome, error) = match run_inner(args, &mode) {
         Ok(()) => (0, true, None),
         Err(UsageError::Help) => {
@@ -1561,12 +1620,14 @@ impl<E: std::fmt::Display + 'static> From<E> for UsageError {
     fn from(err: E) -> Self {
         // `?` funnels every error through here, so this is the one place a
         // typed broker error can keep its class as an exit code.
-        let code = (&err as &dyn std::any::Any)
-            .downcast_ref::<crate::BrokerOpError>()
-            .map_or(
-                crate::exit_status::FAILED,
-                crate::exit_status::for_broker_error,
-            );
+        let typed = (&err as &dyn std::any::Any).downcast_ref::<crate::BrokerOpError>();
+        if let Some(error) = typed {
+            telemetry::set_outcome_reason(crate::exit_status::reason_for_broker_error(error));
+        }
+        let code = typed.map_or(
+            crate::exit_status::FAILED,
+            crate::exit_status::for_broker_error,
+        );
         if code == crate::exit_status::FAILED {
             UsageError::Message(err.to_string())
         } else {
@@ -1697,6 +1758,12 @@ struct Parsed {
     /// visits many pull requests and stands in none of them, so it asks the
     /// provider for the files and commit messages instead.
     from_provider: bool,
+    /// `review boundary-check --worktree-policy`: read the policy from the
+    /// working tree rather than the base commit.
+    worktree_policy: bool,
+    /// `review boundary-check --report-existing`: list the forbidden imports
+    /// already on the default branch instead of measuring a change.
+    report_existing: bool,
     write_resolution_template: Option<PathBuf>,
     worktree: Option<PathBuf>,
     title: Option<String>,
@@ -1758,6 +1825,11 @@ struct Parsed {
     fix_version: bool,
     with_gate: bool,
     apply: bool,
+    /// `resources pressure --reclaim-mcp` with `--idle-hours <n>`.
+    reclaim_mcp: bool,
+    idle_hours: Option<u64>,
+    /// `main-checkout rescue --fetch`: fetch the default branch first.
+    fetch: bool,
     dry_run: bool,
     include_active_gate_cache: bool,
     exclude_orphans: bool,
@@ -1884,6 +1956,8 @@ fn parse(args: &[String]) -> Result<Parsed, UsageError> {
         reviewer_provider: None,
         reviewer_model: None,
         from_provider: false,
+        worktree_policy: false,
+        report_existing: false,
         write_resolution_template: None,
         worktree: None,
         title: None,
@@ -1928,6 +2002,9 @@ fn parse(args: &[String]) -> Result<Parsed, UsageError> {
         fix_version: false,
         with_gate: false,
         apply: false,
+        reclaim_mcp: false,
+        idle_hours: None,
+        fetch: false,
         dry_run: false,
         include_active_gate_cache: false,
         exclude_orphans: false,
@@ -2068,6 +2145,16 @@ fn parse(args: &[String]) -> Result<Parsed, UsageError> {
             "--fix-version" => parsed.fix_version = true,
             "--with-gate" => parsed.with_gate = true,
             "--apply" => parsed.apply = true,
+            "--reclaim-mcp" => parsed.reclaim_mcp = true,
+            "--idle-hours" => {
+                let value = iter
+                    .next()
+                    .ok_or(UsageError::Message("--idle-hours requires a value".into()))?;
+                parsed.idle_hours = Some(value.parse().ok().filter(|hours| *hours > 0).ok_or(
+                    UsageError::Message("--idle-hours must be a positive whole number".into()),
+                )?);
+            }
+            "--fetch" => parsed.fetch = true,
             "--dry-run" => parsed.dry_run = true,
             "--include-active-gate-cache" => parsed.include_active_gate_cache = true,
             "--exclude-orphans" => parsed.exclude_orphans = true,
@@ -2103,6 +2190,8 @@ fn parse(args: &[String]) -> Result<Parsed, UsageError> {
             "--measure" => parsed.measure = true,
             "--timings" => parsed.timings = true,
             "--from-provider" => parsed.from_provider = true,
+            "--worktree-policy" => parsed.worktree_policy = true,
+            "--report-existing" => parsed.report_existing = true,
             "--no-wait" => parsed.no_wait = true,
             "--inspect-remote" => parsed.inspect_remote = true,
             "--queue-timeout" => {
@@ -2859,26 +2948,28 @@ fn run_inner(args: &[String], mode: &CompatibilityMode) -> Result<(), UsageError
     };
     // Validate submit's optional exact-candidate requests before
     // advisory delivery or session admission touches broker state.
-    let (early_verification, batch_verification, queued_coordinator) = if subcommand == "submit" {
+    enum SubmitMode {
+        Direct,
+        Queued(i64),
+        Batch(crate::merge::BatchRequest),
+        Preverify,
+    }
+    let submit_mode = if subcommand == "submit" {
         match parsed.positional.as_slice() {
-            [] => (false, None, None),
-            [action, base, members @ ..] if action == "batch" => (
-                false,
-                Some(crate::merge::BatchRequest::parse(base, members).ok_or_else(|| {
+            [] => SubmitMode::Direct,
+            [action, base, members @ ..] if action == "batch" => SubmitMode::Batch(
+                crate::merge::BatchRequest::parse(base, members).ok_or_else(|| {
                     UsageError::Exit {
                         message: "submit batch requires an exact fetched base and two to sixteen distinct session=head pairs".into(),
                         code: crate::exit_status::USAGE,
                     }
-                })?),
-                None,
+                })?,
             ),
-            [action, id] if action == "queued" => (
-                false,
-                None,
-                Some(id.parse::<i64>().ok().filter(|id| *id > 0).ok_or_else(|| UsageError::Exit {
+            [action, id] if action == "queued" => SubmitMode::Queued(
+                id.parse::<i64>().ok().filter(|id| *id > 0).ok_or_else(|| UsageError::Exit {
                     message: "submit queued requires a positive coordinator session ID".into(),
                     code: crate::exit_status::USAGE,
-                })?),
+                })?,
             ),
             [action, head, base]
                 if action == "preverify"
@@ -2887,7 +2978,7 @@ fn run_inner(args: &[String], mode: &CompatibilityMode) -> Result<(), UsageError
                             && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
                     }) =>
             {
-                (true, None, None)
+                SubmitMode::Preverify
             }
             [unknown, ..] => {
                 return Err(UsageError::Exit {
@@ -2903,7 +2994,7 @@ fn run_inner(args: &[String], mode: &CompatibilityMode) -> Result<(), UsageError
             }
         }
     } else {
-        (false, None, None)
+        SubmitMode::Direct
     };
     if subcommand == "advance" && !parsed.positional.is_empty() {
         return Err(UsageError::Exit {
@@ -3056,17 +3147,20 @@ fn run_inner(args: &[String], mode: &CompatibilityMode) -> Result<(), UsageError
         "merge-chain" => run_merge_chain(parsed)?,
         "advisories" => run_advisories(parsed)?,
         "exposures" => run_exposures(parsed)?,
+        "main-checkout" => main_checkout::run_main_checkout(parsed)?,
+        "main-graph" => main_graph::run_main_graph(parsed)?,
         "note" => run_note(parsed)?,
         "operations" => run_operations(parsed)?,
         "gates" => run_gates(parsed)?,
         "watch" => run_pull_request_watch(parsed)?,
         "pr" => run_pr(parsed)?,
         "hooks" => run_hooks(parsed)?,
-        "submit" if early_verification => advance::run_preverify(parsed)?,
-        "submit" if batch_verification.is_some() => {
-            submit::run_submit_batch(parsed, batch_verification.expect("validated batch request"))?
-        }
-        "submit" => run_submit(parsed, queued_coordinator)?,
+        "submit" => match submit_mode {
+            SubmitMode::Direct => run_submit(parsed, None)?,
+            SubmitMode::Queued(id) => run_submit(parsed, Some(id))?,
+            SubmitMode::Batch(request) => submit::run_submit_batch(parsed, request)?,
+            SubmitMode::Preverify => advance::run_preverify(parsed)?,
+        },
         "advance" => advance::run_advance(parsed)?,
         "push" => run_push(parsed)?,
         "sync" => run_sync(parsed)?,
@@ -3430,10 +3524,10 @@ fn task_lease_command_class(subcommand: &str, parsed: &Parsed) -> TaskLeaseComma
         "status" | "readiness" | "worktree-root" | "adopt" | "start" | "start-agent" | "report"
         | "quality-report" | "external-events" | "deliveries" | "review" | "review-thread"
         | "console" | "resources" | "agents" | "ownership" | "merge-chain" | "advisories"
-        | "exposures" | "note" | "operations" | "gates" | "watch" | "pr" | "hooks" | "finish"
-        | "close" | "gc" | "storage" | "unblock" | "doctor" | "quick-test" | "trust"
-        | "verify-loop" | "e2e" | "init" | "certify" | "scaffold" | "checkpoint"
-        | "integration" | "events" => TaskLeaseCommandClass::OtherWork,
+        | "exposures" | "main-checkout" | "main-graph" | "note" | "operations" | "gates"
+        | "watch" | "pr" | "hooks" | "finish" | "close" | "gc" | "storage" | "unblock"
+        | "doctor" | "quick-test" | "trust" | "verify-loop" | "e2e" | "init" | "certify"
+        | "scaffold" | "checkpoint" | "integration" | "events" => TaskLeaseCommandClass::OtherWork,
         _ => TaskLeaseCommandClass::NoSessionWork,
     }
 }
@@ -3447,10 +3541,15 @@ fn session_read_command(subcommand: &str, parsed: &Parsed) -> bool {
     let action = parsed.positional.first().map(String::as_str);
     match subcommand {
         "status" | "agents" | "readiness" => true,
-        "resources" => matches!(action, Some("list" | "pressure" | "plan" | "explain")),
+        "resources" => {
+            matches!(action, Some("list" | "plan" | "explain"))
+                || (action == Some("pressure") && !parsed.apply)
+        }
         "console" => matches!(action, None | Some("status" | "list")),
         "advisories" => action == Some("list"),
         "exposures" | "checkpoint" => action == Some("plan"),
+        "main-checkout" => action == Some("rescue") && !parsed.apply,
+        "main-graph" => action == Some("status"),
         "doctor" => (action.is_none() && !parsed.fix_version) || action == Some("plan"),
         "worktree-root" | "storage" => {
             action.is_none() || (subcommand == "storage" && action == Some("plan"))

@@ -346,6 +346,10 @@ jobs:
           # Same history as the shards, so build scripts see the same tree.
           fetch-depth: 0
 
+      - name: Check Rust dependencies and internal exports
+        working-directory: .
+        run: python3 .github/scripts/check-rust-reachability.py
+
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
@@ -363,14 +367,14 @@ jobs:
         id: nextest_install
         continue-on-error: true
         timeout-minutes: 3
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-nextest@0.9.146
 
       - name: Retry cargo-nextest installation
         if: steps.nextest_install.outcome == 'failure'
         timeout-minutes: 3
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-nextest@0.9.146
 

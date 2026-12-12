@@ -21,6 +21,7 @@
 //! http_path = "/mcp"           # transport = "http" only: where the server answers
 //! http_auth = "bearer_env:MCP_TOKEN" # http only, required: or "bearer_file:--token-file", "none"
 //! http_unauthenticated = false # true is required with http_auth = "none"
+//! front_door_upstream = "process" # stdio only: the front door runs one process per session
 //! ```
 //!
 //! `require_argv` is a presence check: each listed element must appear in
@@ -99,6 +100,10 @@ struct RawEntry {
     http_auth: Option<String>,
     #[serde(default)]
     http_unauthenticated: bool,
+    /// `"process"`: the front door runs this stdio server as one process per
+    /// front-door session instead of through the shared hub (see
+    /// [`super::front_door_host`]).
+    front_door_upstream: Option<String>,
     // Managed servers (see [`super::managed`]); host file only.
     #[serde(default)]
     managed: bool,
@@ -282,6 +287,9 @@ pub struct Entry {
     pub http_path: Option<String>,
     /// How an HTTP server authenticates clients (`transport = "http"` only).
     pub http_auth: Option<HttpAuth>,
+    /// The front door runs a shared stdio server as one process per session
+    /// (`front_door_upstream = "process"`), never through the hub.
+    pub front_door_process: bool,
     pub repository: Option<RepositoryAnchor>,
     pub config_path: PathBuf,
     /// Host entries are trusted; repository entries once the host trusted
@@ -669,6 +677,18 @@ fn validate_entry(
     if let Some((code, message)) = required_argv_problem(&raw.argv, &raw.require_argv) {
         return Err(refuse("argv", code, message));
     }
+    let front_door_process = match raw.front_door_upstream.as_deref() {
+        None => false,
+        Some("process") if raw.transport == Transport::Stdio => true,
+        Some(_) => {
+            return Err(refuse(
+                "front_door_upstream",
+                "invalid_front_door_upstream",
+                "front_door_upstream is \"process\" and applies only to transport = \"stdio\""
+                    .into(),
+            ));
+        }
+    };
     let http_auth = match (raw.transport, raw.http_auth.as_deref()) {
         (Transport::Stdio, None) if !raw.http_unauthenticated => None,
         (Transport::Stdio, _) => {
@@ -876,6 +896,7 @@ fn validate_entry(
         require_argv: raw.require_argv,
         http_path,
         http_auth,
+        front_door_process,
         repository: match scope {
             Scope::Repository => anchor.cloned(),
             Scope::Host => None,

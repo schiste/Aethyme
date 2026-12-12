@@ -61,7 +61,10 @@ fn release_with_build_steps() -> String {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    format!("{workflow}\n{indented}\n")
+    // The fast gates are a called workflow; its checkout follows the same rules.
+    let gates =
+        std::fs::read_to_string(root.join(".github/workflows/release-fast-gates.yml")).unwrap();
+    format!("{workflow}\n{gates}\n{indented}\n")
 }
 
 fn workflow_step_script(workflow: &str, name: &str) -> String {
@@ -446,15 +449,34 @@ fn release_workflow_smokes_the_installed_archive_contract() {
 fn release_workflow_cross_compiles_intel_macos_on_apple_silicon() {
     let workflow = release_with_build_steps();
 
-    let arm_runner = "          - os: macos-15\n            target: aarch64-apple-darwin\n";
-    assert!(workflow.contains(arm_runner), "aarch64 macOS runner moved");
-    let intel_entry = workflow
-        .split("          - os: ")
-        .find(|entry| entry.contains("target: x86_64-apple-darwin"))
-        .expect("release matrix must build x86_64-apple-darwin");
+    let job_runner = |job: &str, target: &str| {
+        let tail = &workflow[workflow
+            .find(job)
+            .unwrap_or_else(|| panic!("missing {job}"))..];
+        let mut body = String::new();
+        for (index, line) in tail.lines().enumerate() {
+            let indent = line.len() - line.trim_start().len();
+            if index > 0 && !line.is_empty() && indent <= 2 {
+                break;
+            }
+            body.push_str(line);
+            body.push('\n');
+        }
+        assert!(
+            body.contains(&format!("          target: {target}\n")),
+            "{job}"
+        );
+        body
+    };
+    let arm_job = job_runner("  build-macos-aarch64:\n", "aarch64-apple-darwin");
     assert!(
-        intel_entry.starts_with("macos-15\n"),
-        "x86_64-apple-darwin must build on the Apple Silicon runner: {intel_entry}"
+        arm_job.contains("    runs-on: macos-15\n"),
+        "aarch64 macOS runner moved"
+    );
+    let intel_job = job_runner("  build-macos-x86_64:\n", "x86_64-apple-darwin");
+    assert!(
+        intel_job.contains("    runs-on: macos-15\n"),
+        "x86_64-apple-darwin must build on the Apple Silicon runner: {intel_job}"
     );
     for intel_runner in ["macos-26-intel", "macos-15-intel", "macos-13"] {
         assert!(
@@ -549,7 +571,7 @@ fn release_workflow_uses_ephemeral_checkouts_and_source_sha_contract() {
         .collect();
     assert_eq!(
         checkout_steps.len(),
-        8,
+        9,
         "review checkout coverage when it changes"
     );
     for step in checkout_steps {
@@ -1049,6 +1071,8 @@ fn release_signing_uses_retry_safe_legacy_cosign_and_preserves_standard_bundle()
     std::fs::write(dist.join("release-manifest.json"), "fixture manifest\n").unwrap();
     let zip_relative = "dist/aethyme-v0.8.29-x86_64-pc-windows-msvc.zip";
     std::fs::write(fixture_root.join(zip_relative), "fixture zip\n").unwrap();
+    let intel_relative = "dist/aethyme-v0.8.29-x86_64-apple-darwin.tar.gz";
+    std::fs::write(fixture_root.join(intel_relative), "fixture intel archive\n").unwrap();
 
     let legacy_cosign = runner_temp.join("cosign-v2.6.5/cosign");
     let modern_cosign = runner_temp.join("cosign-v3.1.3/cosign");
@@ -1066,7 +1090,7 @@ printf 'v2:%s\n' "${1:-}" >> "$COSIGN_TRACE"
 bundle="$6"
 artifact="$7"
 case "$artifact" in
-  dist/release-manifest.json|dist/aethyme-v0.8.29-x86_64-pc-windows-msvc.zip) ;;
+  dist/release-manifest.json|dist/aethyme-v0.8.29-x86_64-pc-windows-msvc.zip|dist/aethyme-v0.8.29-x86_64-apple-darwin.tar.gz) ;;
   *) exit 94 ;;
 esac
 mkdir -p "$(dirname "$bundle")"
@@ -1166,10 +1190,24 @@ esac
             .exists()
     );
     assert!(!dist.join("release-manifest.legacy.json").exists());
+    // The x86_64 darwin archive is signed and verified here, in phase two.
+    assert!(
+        signature_dir
+            .join("aethyme-v0.8.29-x86_64-apple-darwin.legacy.json")
+            .exists()
+    );
+    assert!(
+        fixture_root
+            .join(format!("{intel_relative}.sigstore.json"))
+            .exists()
+    );
 
     let expected_trace = [
         "v2:sign-blob",
         "v2:sign-blob",
+        "v2:sign-blob",
+        "v3:bundle create",
+        "v3:verify-blob --bundle",
         "v3:bundle create",
         "v3:verify-blob --bundle",
         "v3:bundle create",
@@ -1341,28 +1379,42 @@ fn release_workflow_renders_its_body_from_changelog_and_upgrading() {
         aethyme_testkit::paths::repo_root().join(".github/workflows/release.yml"),
     )
     .unwrap();
-    // Rendered once, in the fast gate's guards leg, and uploaded; neither
+    // Rendered once, in the guards leg of the fast gates (release-fast-gates.yml,
+    // which release.yml calls as its `fast-gates` job), and uploaded; neither
     // publishing job compiles anything.
-    let render = workflow
-        .find("-p aethyme-testkit --example release_notes")
-        .expect("release workflow must render the body with the release_notes example");
+    let gates = std::fs::read_to_string(
+        aethyme_testkit::paths::repo_root().join(".github/workflows/release-fast-gates.yml"),
+    )
+    .unwrap();
+    assert!(
+        gates.contains("-p aethyme-testkit --example release_notes"),
+        "the fast gates must render the body with the release_notes example"
+    );
     assert_eq!(
-        workflow
+        gates
             .matches("-p aethyme-testkit --example release_notes")
             .count(),
         1,
         "the body is rendered once"
     );
-    let first_publish = workflow
-        .find("- name: Create the draft release with the macOS assets")
-        .unwrap();
-    let full_publish = workflow.find("- name: Create or update release").unwrap();
-    assert!(render < first_publish && first_publish < full_publish);
+    assert!(
+        !workflow.contains("--example release_notes"),
+        "release.yml downloads the rendered body; it never renders it"
+    );
+    assert!(workflow.contains("uses: ./.github/workflows/release-fast-gates.yml"));
     for fragment in [
         "--repo \"$GITHUB_WORKSPACE\"",
         "--tag \"$REF_NAME\"",
         "--output \"$RUNNER_TEMP/release-notes.md\"",
         "name: release-notes",
+    ] {
+        assert!(
+            gates.contains(fragment),
+            "fast gates workflow is missing {fragment}"
+        );
+    }
+    for fragment in [
+        "--name release-notes",
         "-F body=@\"$RUNNER_TEMP/release-notes/release-notes.md\"",
     ] {
         assert!(
@@ -1374,11 +1426,19 @@ fn release_workflow_renders_its_body_from_changelog_and_upgrading() {
     let macos_job = &workflow[workflow.find("  release-macos:").unwrap()..];
     let macos_job = macos_job[1..].split("\n  # ").next().unwrap();
     let create = workflow_step_block(&workflow, "Create the draft release with the macOS assets");
-    assert!(create.contains("-F draft=true"));
-    // The draft names its tag and the tagged commit, and the tag is read back
-    // by id: 0.8.234's `gh release create --draft` produced a draft listed as
-    // `untagged-...` on `main` that no lookup by tag found.
-    assert!(create.contains("-f tag_name=\"$REF_NAME\" -f target_commitish=\"$GITHUB_SHA\""));
+    // The step creates the draft through the retrying helper, which POSTs a
+    // draft that names its tag and the tagged commit.
+    assert!(create.contains("create_draft_release \"$REF_NAME\" \"$prerelease\""));
+    let lib = std::fs::read_to_string(
+        aethyme_testkit::paths::repo_root().join(".github/scripts/release-lib.sh"),
+    )
+    .unwrap();
+    let helper = &lib[lib.find("create_draft_release() {").unwrap()..];
+    assert!(helper.contains("-F draft=true"));
+    // The tag is read back by id: 0.8.234's `gh release create --draft`
+    // produced a draft listed as `untagged-...` on `main` that no lookup by
+    // tag found.
+    assert!(helper.contains("-f tag_name=\"$tag\" -f target_commitish=\"$GITHUB_SHA\""));
     assert!(
         create
             .matches("ensure_draft_tag \"$id\" \"$REF_NAME\"")
@@ -1387,13 +1447,13 @@ fn release_workflow_renders_its_body_from_changelog_and_upgrading() {
     );
     // Every edit of a draft names its tag: a draft edited without one was
     // listed as `untagged-...` afterwards (0.8.234).
-    for patch in create.split("gh api --method PATCH").skip(1) {
+    for patch in create.split("--method PATCH").skip(1) {
         let call = patch.split(">/dev/null").next().unwrap();
         assert!(call.contains("tag_name=\"$REF_NAME\""), "{call}");
     }
     // Not the latest release until phase two attaches the manifest and the
     // installer that `releases/latest/download/...` serves.
-    assert!(create.contains("-f make_latest=false"));
+    assert!(helper.contains("-f make_latest=false"));
     assert!(
         create.contains("for file in publish-macos/*.tar.gz publish-macos/SHA256SUMS.macos; do")
     );
@@ -1416,7 +1476,7 @@ fn release_workflow_renders_its_body_from_changelog_and_upgrading() {
         .find("- name: Check the full macOS asset set is on the release")
         .unwrap();
     let publish = macos_job.find("- name: Publish the macOS release").unwrap();
-    assert!(macos_job.find("-F draft=true").unwrap() < check && check < publish);
+    assert!(macos_job.find("create_draft_release").unwrap() < check && check < publish);
     assert!(
         !macos_job[publish..][1..].contains("\n      - name:"),
         "publishing must be the last step of release-macos"
@@ -1478,7 +1538,7 @@ fn windows_release_builds_and_smokes_the_native_zip() {
         "x86_64-pc-windows-msvc",
         "Compress-Archive",
         "windows-release-smoke.ps1",
-        "needs: [verify-release-source, fast-gates, cosign-installer-smoke, suite, build-macos, build, build-windows, release-macos]",
+        "needs: [verify-release-source, fast-gates, cosign-installer-smoke, suite, build-macos-aarch64, build-macos-x86_64, build, build-windows, release-macos]",
         "windows_count",
         "test \"$windows_count\" = \"1\"",
         "Sign release assets with retry-safe legacy Cosign",
@@ -1544,7 +1604,7 @@ fn release_provenance_gate_runs_twice_and_only_for_tag_pushes() {
     let macos_recheck = workflow
         .find("Re-verify release-branch provenance before signing the macOS assets")
         .unwrap();
-    let macos_sign = workflow.find("Sign and verify the macOS archives").unwrap();
+    let macos_sign = workflow.find("Sign and verify the macOS archive").unwrap();
     assert!(macos_recheck < macos_sign);
     let dry = workflow_step_block(
         &workflow,
@@ -1679,6 +1739,127 @@ fn find_release_requires_at_most_one_release_per_tag() {
     // A tag with jq syntax in it is data, not program text.
     let (ok, out, _) = find(pages, "v1\" or true or \"");
     assert!(ok && out.trim().is_empty(), "{out}");
+}
+
+/// Runs `body` in bash with release-lib.sh sourced and a fake `gh` that
+/// answers from a script of canned replies, one per call: a line is
+/// `<exit>|<stdout>|<stderr>`. Returns (exit ok, stdout, stderr, calls).
+#[cfg(unix)]
+fn run_with_fake_gh(replies: &str, body: &str) -> (bool, String, String, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let root = aethyme_testkit::paths::repo_root();
+    let lib = root.join(".github/scripts/release-lib.sh");
+    let bin = tempfile::tempdir().unwrap();
+    std::fs::write(bin.path().join("replies"), replies).unwrap();
+    let gh = bin.path().join("gh");
+    std::fs::write(
+        &gh,
+        r#"#!/bin/bash
+dir="$(dirname "$0")"
+echo "$*" >>"$dir/calls"
+n="$(wc -l <"$dir/calls" | tr -d ' ')"
+line="$(sed -n "${n}p" "$dir/replies")"
+[ -n "$line" ] || line="0|{}|"
+IFS='|' read -r code out err <<<"$line"
+printf '%s' "$out"
+[ -z "$err" ] || printf '%s\n' "$err" >&2
+exit "$code"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let notes = bin.path().join("notes.md");
+    std::fs::write(&notes, "notes\n").unwrap();
+    let script = format!("source '{}'\n{body}", lib.display());
+    let out = Command::new("bash")
+        .current_dir(&root)
+        .args(["-c", &script])
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin.path().display(),
+                std::env::var("PATH").unwrap()
+            ),
+        )
+        .env("GITHUB_REPOSITORY", "owner/repo")
+        .env("GITHUB_SHA", "abc123")
+        .env("NOTES", &notes)
+        .env("GH_RETRY_DELAY", "0")
+        .env("FIND_RELEASE_TRIES", "1")
+        .env("FIND_RELEASE_PAUSE", "0")
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+        std::fs::read_to_string(bin.path().join("calls")).unwrap_or_default(),
+    )
+}
+
+/// An empty body or a 5xx is retried; a 404 is final.
+#[cfg(unix)]
+#[test]
+fn gh_api_retry_retries_empty_bodies_and_5xx_only() {
+    let (ok, out, _, calls) = run_with_fake_gh(
+        "0||\n1||gh: HTTP 502 Bad Gateway\n1||unexpected end of JSON input\n0|{\"id\":5}|\n",
+        "gh_api_retry repos/owner/repo/releases/5",
+    );
+    assert!(ok && out.contains("\"id\":5"), "{out}");
+    assert_eq!(calls.lines().count(), 4, "{calls}");
+    let (ok, _, err, calls) = run_with_fake_gh(
+        "1||gh: Not Found (HTTP 404)\n0|{}|\n",
+        "gh_api_retry repos/owner/repo/releases/5",
+    );
+    assert!(!ok && err.contains("404"), "{err}");
+    assert_eq!(calls.lines().count(), 1, "{calls}");
+    let (ok, _, err, calls) = run_with_fake_gh(
+        "0||\n0||\n0||\n0||\n0|{}|\n",
+        "gh_api_retry repos/owner/repo/releases/5",
+    );
+    assert!(!ok && err.contains("still failing"), "{err}");
+    assert_eq!(calls.lines().count(), 4, "{calls}");
+    // A DELETE answers with no body: that is success.
+    let (ok, _, _, calls) = run_with_fake_gh("0||\n", "gh_api_retry_empty_ok --method DELETE x");
+    assert!(ok, "empty body is fine for gh_api_retry_empty_ok");
+    assert_eq!(calls.lines().count(), 1, "{calls}");
+}
+
+/// A POST that failed but created the draft is found by tag and reused; a POST
+/// that created nothing is repeated. Never two drafts.
+#[cfg(unix)]
+#[test]
+fn create_draft_release_never_creates_a_second_draft() {
+    let call = r#"create_draft_release v1.0.0 false "$NOTES""#;
+    // POST returns an empty body, but the draft exists: the lookup finds it.
+    let (ok, out, _, calls) = run_with_fake_gh(
+        "0||\n0|[{\"id\":9,\"tag_name\":\"v1.0.0\",\"draft\":true}]|\n",
+        call,
+    );
+    assert!(ok && out.contains("\"id\": 9"), "{out}");
+    assert_eq!(
+        calls.lines().filter(|l| l.contains("POST")).count(),
+        1,
+        "{calls}"
+    );
+    // POST fails with a 502 and nothing was created: it is repeated.
+    let (ok, out, _, calls) = run_with_fake_gh("1||gh: HTTP 502\n0|[]|\n0|{\"id\":10}|\n", call);
+    assert!(ok && out.contains("\"id\":10"), "{out}");
+    assert_eq!(
+        calls.lines().filter(|l| l.contains("POST")).count(),
+        2,
+        "{calls}"
+    );
+    // A refusal is final: one call, no lookup, no settle wait.
+    let (ok, _, err, calls) =
+        run_with_fake_gh("1||gh: Validation Failed (HTTP 422)\n0|[]|\n", call);
+    assert!(!ok && err.contains("422"), "{err}");
+    assert_eq!(calls.lines().count(), 1, "{calls}");
+    // The first POST works: no lookup at all.
+    let (ok, out, _, calls) = run_with_fake_gh("0|{\"id\":11}|\n", call);
+    assert!(ok && out.contains("\"id\":11"), "{out}");
+    assert_eq!(calls.lines().count(), 1, "{calls}");
 }
 
 /// The digest comparison fails closed for archives and compares bundles by

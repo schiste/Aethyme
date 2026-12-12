@@ -298,7 +298,8 @@ fn update_help_is_explicit_and_never_background() {
         "self-update",
         "--require-signature",
         "--no-verify-signature",
-        "never runs in the background",
+        "update automatically",
+        "AETHYME_AUTO_UPDATE=off",
         "brew upgrade aethyme",
         "aethyme upgrade plan",
         // The cache changes what a check costs and what it can be trusted to

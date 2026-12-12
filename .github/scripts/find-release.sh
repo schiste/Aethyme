@@ -7,9 +7,11 @@
 # Environment: GITHUB_REPOSITORY; `gh` and `jq` on PATH. The tag goes to jq as
 # an argument, never into the program text.
 set -euo pipefail
+# shellcheck source=release-lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/release-lib.sh"
 tag="${1:?tag}"
 : "${GITHUB_REPOSITORY:?}"
-matches="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s --arg tag "$tag" '[.[][] | select(.tag_name == $tag or (.draft and .name == $tag and (.tag_name | startswith("untagged-"))))]')"
+matches="$(gh_api_retry --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s --arg tag "$tag" '[.[][] | select(.tag_name == $tag or (.draft and .name == $tag and (.tag_name | startswith("untagged-"))))]')"
 count="$(jq length <<<"$matches")"
 if [ "$count" -gt 1 ]; then
   echo "find-release: $count releases (drafts included) carry the tag $tag; delete the extra ones" >&2

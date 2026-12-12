@@ -286,6 +286,11 @@ description: Use after repo-onboarding or Explore when moving from orientation i
   may rewrite source ancestry; verify the exact expected tree and record both
   commit sets rather than assuming a merge topology from a commit subject.
   Retain those checks with the measurement provenance.
+- When auditing delivery, treat `pull_request_milestones.merged_at` as a
+  cached observation. Cross-check the same repository and PR numbers against
+  provider records or a pinned default-branch history with a known merge
+  convention. Report the cutoff, matches, discrepancies and unknowns. A missing
+  timestamp or an unmatched commit subject cannot establish an unmerged PR.
 - For broker command performance, inspect the repository's local
   `.aethyme/logs/command-metrics.jsonl` before estimating timing from agent
   transcripts. Filter by command, outcome and observation period; report the

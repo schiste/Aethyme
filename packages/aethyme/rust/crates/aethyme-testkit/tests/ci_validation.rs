@@ -25,8 +25,9 @@ fn block<'a>(text: &'a str, header: &str) -> Vec<&'a str> {
         .collect()
 }
 
-/// Heavy CI runs only when a release is cut. The contract check is the one
-/// pull-request lane, because its verdict is only useful before the merge.
+/// Heavy CI runs only when a release is cut. The pull-request lanes are the
+/// ones whose verdict is only useful before the merge: the contract check, and
+/// the secret scan of the added lines (one light Gitleaks job).
 #[test]
 fn pull_requests_trigger_only_the_contract_check() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -45,7 +46,11 @@ fn pull_requests_trigger_only_the_contract_check() {
             triggered.push(path.file_name().unwrap().to_string_lossy().into_owned());
         }
     }
-    assert_eq!(triggered, ["cross-process-contract.yml"]);
+    triggered.sort();
+    assert_eq!(
+        triggered,
+        ["cross-process-contract.yml", "secret-check.yml"]
+    );
 
     // Heavy work runs only when a release is cut, never on a merge to main.
     // OSS CI, Aethyme Gates and the release targets run by hand on a branch;
@@ -932,7 +937,12 @@ fn macos_nightly_warms_the_release_test_cache() {
 #[test]
 fn release_builds_overlap_the_gates_and_publication_requires_them() {
     let release = workflow("release.yml");
-    for job in ["  build-macos:", "  build:", "  build-windows:"] {
+    for job in [
+        "  build-macos-aarch64:",
+        "  build-macos-x86_64:",
+        "  build:",
+        "  build-windows:",
+    ] {
         let body = block(&release, job);
         assert!(
             !body
@@ -962,26 +972,28 @@ fn release_builds_overlap_the_gates_and_publication_requires_them() {
         ["  actions: read", "  contents: read"]
     );
 
-    // Two-phase publication: macOS first, from the gates and the two darwin
-    // builds alone; the full release attaches the rest and the signed manifest
-    // once every target is built and the macOS release exists.
+    // Two-phase publication: macOS arm64 first, from the gates and the aarch64
+    // darwin build alone; the full release signs and attaches the Intel
+    // archive and the rest, with the signed manifest, once every target is
+    // built and the macOS release exists.
     let publish_if =
         &"    if: ${{ success() && github.event_name == 'push' && github.ref_type == 'tag' }}";
     let macos_release = block(&release, "  release-macos:");
     assert!(macos_release.contains(
-        &"    needs: [verify-release-source, fast-gates, cosign-installer-smoke, suite, build-macos]"
+        &"    needs: [verify-release-source, fast-gates, cosign-installer-smoke, suite, build-macos-aarch64]"
     ));
     assert!(macos_release.contains(publish_if));
     assert!(
         !macos_release.iter().any(|line| line.contains("needs:")
             && (line.contains("build,")
                 || line.contains("build-windows")
+                || line.contains("build-macos-x86_64")
                 || line.contains(", build]"))),
-        "the macOS release must not wait for the Linux or Windows builds"
+        "the macOS release must not wait for the Intel, Linux or Windows builds"
     );
     let attach = block(&release, "  release:");
     assert!(attach.contains(
-        &"    needs: [verify-release-source, fast-gates, cosign-installer-smoke, suite, build-macos, build, build-windows, release-macos]"
+        &"    needs: [verify-release-source, fast-gates, cosign-installer-smoke, suite, build-macos-aarch64, build-macos-x86_64, build, build-windows, release-macos]"
     ));
     assert!(attach.contains(publish_if));
     // The five-target requirement of the signed manifest is unchanged.
@@ -990,17 +1002,31 @@ fn release_builds_overlap_the_gates_and_publication_requires_them() {
             .iter()
             .any(|line| line.contains("test \"$tar_count\" = \"5\""))
     );
-    // The darwin builds are their own job (so publishing macOS can need them
-    // without needing Linux), and the Linux builds hold no darwin target.
-    let darwin_build = block(&release, "  build-macos:").join("\n");
-    assert!(darwin_build.contains("target: aarch64-apple-darwin"));
-    assert!(darwin_build.contains("target: x86_64-apple-darwin"));
-    assert!(!darwin_build.contains("linux") && !darwin_build.contains("windows"));
+    // Each darwin build is its own job (matrix entries cannot be depended on
+    // one by one, and phase one must need the aarch64 build alone), and the
+    // Linux builds hold no darwin target.
+    let aarch64_build = block(&release, "  build-macos-aarch64:").join("\n");
+    assert!(aarch64_build.contains("target: aarch64-apple-darwin"));
+    assert!(!aarch64_build.contains("x86_64"));
+    let intel_build = block(&release, "  build-macos-x86_64:").join("\n");
+    assert!(intel_build.contains("target: x86_64-apple-darwin"));
+    assert!(!intel_build.contains("aarch64"));
+    for darwin_build in [&aarch64_build, &intel_build] {
+        assert!(!darwin_build.contains("linux") && !darwin_build.contains("windows"));
+        assert!(!darwin_build.contains("matrix"));
+    }
+    // Phase two signs and attaches the Intel archive with the same cosign
+    // steps; phase one carries the aarch64 archive only.
+    let phase_one = block(&release, "  release-macos:").join("\n");
+    assert!(phase_one.contains("--name aethyme-aarch64-apple-darwin"));
+    assert!(!phase_one.contains("x86_64-apple-darwin"));
+    assert!(attach.join("\n").contains("-x86_64-apple-darwin.tar.gz"));
     let linux_build = block(&release, "  build:").join("\n");
     assert!(!linux_build.contains("apple-darwin"));
     // Every heavy job has a timeout, and no job asks for a larger runner.
     for job in [
-        "  build-macos:",
+        "  build-macos-aarch64:",
+        "  build-macos-x86_64:",
         "  build:",
         "  build-windows:",
         "  release-macos:",
@@ -1037,7 +1063,26 @@ fn release_builds_overlap_the_gates_and_publication_requires_them() {
     }
     // A failed fast gate takes the whole run down, including the suite, from a
     // job of its own: the gates hold no write scope.
-    let fast = block(&release, "  fast-gates:").join("\n");
+    // The gates' steps live in release-fast-gates.yml, which release.yml calls
+    // as its `fast-gates` job and a branch dispatch runs before the tag.
+    let call = block(&release, "  fast-gates:").join("\n");
+    assert!(call.contains("uses: ./.github/workflows/release-fast-gates.yml"));
+    assert!(!call.contains("actions: write") && !call.contains("secrets"));
+    let gates_file = workflow("release-fast-gates.yml");
+    assert_eq!(
+        block(&gates_file, "on:")
+            .iter()
+            .filter(|line| line.starts_with("  w"))
+            .collect::<Vec<_>>(),
+        [&"  workflow_call:", &"  workflow_dispatch:"],
+        "the fast gates are callable and dispatchable on a branch, nothing else"
+    );
+    assert_eq!(block(&gates_file, "permissions:"), ["  contents: read"]);
+    assert!(
+        gates_file.contains("save-if: false") && !gates_file.contains("save-if: true"),
+        "the fast gates restore caches and never write them"
+    );
+    let fast = block(&gates_file, "  fast-gates:").join("\n");
     assert!(fast.contains("fail-fast: true"));
     assert!(!fast.contains("actions: write") && !fast.contains("gh run cancel"));
     // Fail fast: one canceller per watched job, each needing only that job, so
@@ -1048,7 +1093,8 @@ fn release_builds_overlap_the_gates_and_publication_requires_them() {
         "cosign-installer-smoke",
         "suite",
         "verify-release-source",
-        "build-macos",
+        "build-macos-aarch64",
+        "build-macos-x86_64",
         "build",
         "build-windows",
     ] {
@@ -1162,7 +1208,7 @@ fn macos_tests_run_the_workspace_suite_per_release() {
         call,
         [
             "    name: macOS tests",
-            "    needs: [verify-release-source, fast-gates, suite, build-macos]",
+            "    needs: [verify-release-source, fast-gates, suite, build-macos-aarch64, build-macos-x86_64]",
             "    if: ${{ !cancelled() && needs.verify-release-source.result == 'success' && needs.fast-gates.result == 'success' && needs.suite.result == 'success' && github.ref_type == 'tag' }}",
             "    permissions:",
             "      contents: read",

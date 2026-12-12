@@ -4,11 +4,13 @@ exit: 0
       Refresh and list active leases plus current overlaps; --session scopes
       the list and overlap pairs to that session.
   aethyme broker advanced leases claim <path> [<path>...] --session <id> [--ttl <seconds>] [--json]
-      Explicitly claim a path (end it with / for a directory claim).
+      Optionally record a note of intent on a path (end it with / for a
+      directory claim). Never needed to edit: other sessions' leases never
+      block you, and you never need to claim before editing.
   aethyme broker advanced leases plan <paths...> [--session <id>] [--json]
-      Read-only preflight for proposed claims. Reports exact and directory
-      overlaps, owner liveness and worktree, expiry, valid next actions, and
-      whether each claim conflicts.
+      Read-only inspection of who else is on a path. Reports exact and
+      directory overlaps, owner liveness and worktree, expiry and next actions.
+      Never a pre-edit step: no result of it stops you editing.
       Does not create or refresh leases.
   aethyme broker advanced leases explain [<paths...>] [--json]
       Each active lease (or those overlapping <paths>) with its liveness:
@@ -16,19 +18,21 @@ exit: 0
       evidence. A holder gone past [leases] stale_grace_minutes no longer
       conflicts but is still listed. Read-only.
   aethyme broker advanced leases request-release <path> --session <id> --reason <why> [--json]
-      Ask every other session holding a lease on <path> to release it. The
-      holder sees the request in broker status with ack/decline commands. A
-      holder gone past [leases] stale_grace_minutes is granted against at
-      once; one whose liveness is unknown never is. This is advisory and does
-      not block edits in separate worktrees; inspect the holder's task and
-      relevant diff before requesting coordination.
+      Optional heads-up to every other session holding a lease on <path>.
+      The holder sees it in broker status with ack/decline commands and may
+      ignore it. The requester keeps working in its own worktree and never
+      waits for a reply; a lease never stops anyone editing. A holder gone
+      past [leases] stale_grace_minutes is granted against at once; one
+      whose liveness is unknown never is. Inspect the holder's task and
+      relevant diff first: usually `note send` is the better message.
   aethyme broker advanced leases ack <request-id> --session <holder> [--json]
-      Acknowledge a release request: the holder's leases on the path are
-      released.
+      Optional reply to a release heads-up: the holder's leases on the path
+      are released. Ignoring the request is also fine.
   aethyme broker advanced leases decline <request-id> --session <holder> --reason <why> [--json]
-      Decline a release request; the leases stay.
+      Optional reply that keeps the leases; declining is never required.
   aethyme broker advanced leases wait <path> --session <id> [--timeout <seconds>] [--json]
-      Explicitly block this command until no other session holds <path> (exit 0, released), the
+      Rarely useful, never needed to edit: explicitly block this command until
+      no other session holds <path> (exit 0, released), the
       broker granted it from a stale holder (exit 10), a request was declined
       (exit 11), the requester session closed and cancelled the request while
       the path remains held (exit 13), or --timeout (default 300) ran out (exit 12).

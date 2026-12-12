@@ -162,17 +162,20 @@ pub fn graph_unavailable_response_with(
     let safe_to_use_as_navigation = answer_count + hint_count > 0;
     let trust_reason = if safe_to_use_as_answer {
         format!(
-            "The graph is unavailable. The top source-search hit passed the `{}` content-evidence rule over a complete search: it is source-navigation evidence for where the request is defined, not caller or impact evidence.",
+            "Text-search ranking (no symbol graph): the top hit passed the `{}` content-evidence rule over a complete search. It is navigation evidence for where the request is defined, not caller evidence.",
             safety.rule
         )
     } else {
         format!(
-            "The graph is unavailable. Ranked source-search hints are navigation only (content-evidence rule: `{}`), not caller or impact evidence.",
+            "Text-search ranking (no symbol graph): navigation hints, not caller evidence (content-evidence rule: `{}`).",
             safety.rule
         )
     };
     let policy = aethyme_graph_storage::GraphIntegrityPolicy::load(repo);
     let next_action = match policy {
+        _ if status == "not_used" => {
+            "Open the ranked spans and verify them; use `rg` for names you already know."
+        }
         Ok(policy) if policy.enforces_committed_fragments() => {
             "Run `aethyme graph materialize --repo .`; if committed fragments are stale, review `aethyme graph refresh plan --repo . --diff`."
         }

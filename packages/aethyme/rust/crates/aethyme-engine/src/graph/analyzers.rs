@@ -153,7 +153,7 @@ fn confidence_for(status: &AnswerStatus, usage: &crate::model::analysis::Functio
     }
 }
 
-fn confidence_summary<'a, I>(items: I) -> DeadCodeConfidenceSummary
+pub(super) fn confidence_summary<'a, I>(items: I) -> DeadCodeConfidenceSummary
 where
     I: Iterator<Item = &'a DeadCodeCandidate>,
 {

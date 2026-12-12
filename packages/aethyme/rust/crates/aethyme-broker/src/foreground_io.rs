@@ -59,6 +59,12 @@ impl ForegroundIoMark {
         Self::enter_in(&marker_directory()?, kind, path)
     }
 
+    /// The marker directory beneath a host state directory the caller already
+    /// holds (a broker's own captured context), never the process environment.
+    pub(crate) fn directory_under(host_state_dir: &Path) -> PathBuf {
+        host_state_dir.join(DIRECTORY)
+    }
+
     pub(crate) fn enter_in(directory: &Path, kind: &str, path: &Path) -> Option<Self> {
         let device = device_of(path)?;
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -167,18 +173,7 @@ pub(crate) fn device_of(_path: &Path) -> Option<u64> {
 
 #[cfg(unix)]
 fn process_alive(pid: u32) -> bool {
-    let Ok(pid) = libc::pid_t::try_from(pid) else {
-        return false;
-    };
-    if pid <= 0 {
-        return false;
-    }
-    // SAFETY: `kill` with signal 0 checks existence and permission without
-    // delivering a signal; it takes the pid by value and touches no memory.
-    if unsafe { libc::kill(pid, 0) } == 0 {
-        return true;
-    }
-    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    crate::blockers::process_alive(i64::from(pid))
 }
 
 #[cfg(not(unix))]

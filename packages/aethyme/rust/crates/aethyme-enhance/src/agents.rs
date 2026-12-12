@@ -127,14 +127,13 @@ pub fn load_agents_overrides(repo: &Path) -> Value {
     let Ok(mut payload) = pyjson::loads(&text) else {
         return invalid();
     };
-    if !payload.is_object() {
+    let Some(entries) = payload.as_object() else {
         return invalid();
-    }
-    if payload.as_object().is_some_and(|entries| {
-        entries
-            .iter()
-            .any(|(key, _)| !AGENT_OVERRIDE_KEYS.contains(&key.as_str()))
-    }) {
+    };
+    if entries
+        .iter()
+        .any(|(key, _)| !AGENT_OVERRIDE_KEYS.contains(&key.as_str()))
+    {
         return invalid();
     }
     payload.set("_source", Value::str(AGENTS_OVERRIDE_PATH));
@@ -211,7 +210,7 @@ pub fn validate_agents_overrides(repo: &Path) -> Value {
             ]);
         }
     };
-    if !payload.is_object() {
+    let Some(entries) = payload.as_object() else {
         return obj(vec![
             ("ok", Value::Bool(false)),
             ("exists", Value::Bool(true)),
@@ -221,9 +220,9 @@ pub fn validate_agents_overrides(repo: &Path) -> Value {
                 Value::Array(vec![Value::str("override root must be a JSON object")]),
             ),
         ]);
-    }
+    };
     let mut errors: Vec<Value> = Vec::new();
-    for (key, _) in payload.as_object().expect("validated object") {
+    for (key, _) in entries {
         if !AGENT_OVERRIDE_KEYS.contains(&key.as_str()) {
             errors.push(Value::str(format!(
                 "unknown field $.{key}; allowed keys: {}",
@@ -369,7 +368,7 @@ fn render_push_aware_protocol(repo: &Path) -> String {
         // repository authorizes it, the session branch is the unit of
         // delivery, so the agent pushes it as it goes rather than at the end.
         let protocol = PUSHING_PROTOCOL.to_string();
-        return match pr_size_thresholds(repo) {
+        let sized = match pr_size_thresholds(repo) {
             Some((files, lines, level)) => {
                 let guidance = match level.as_str() {
                     "error" => format!(
@@ -393,8 +392,66 @@ fn render_push_aware_protocol(repo: &Path) -> String {
             }
             None => protocol,
         };
+        let guidance = boundary_guidance(repo);
+        return match guidance {
+            Some(boundaries) => format!("{sized}\n\n{boundaries}"),
+            None => sized,
+        };
     }
     NON_PUSHING_PROTOCOL.to_string()
+}
+
+/// What agents are told about `[review.boundaries]`, stated only when the
+/// repository wrote the table and did not turn it off. The wording follows the
+/// level: error mode refuses a crossing, warning mode reports it.
+fn boundary_guidance(repo: &Path) -> Option<String> {
+    let config = repository_config(repo)?;
+    let table = config.get("review")?.get("boundaries")?;
+    let level = match table.get("level") {
+        None => "warning",
+        Some(value) => value.as_str()?,
+    };
+    let groups: Vec<String> = table.get("groups")?.as_table()?.keys().cloned().collect();
+    if groups.is_empty() {
+        return None;
+    }
+    let combinations: Vec<String> = table
+        .get("allow")
+        .and_then(toml::Value::as_array)
+        .map(|sets| {
+            sets.iter()
+                .filter_map(|set| {
+                    let names: Vec<&str> = set
+                        .as_array()?
+                        .iter()
+                        .filter_map(toml::Value::as_str)
+                        .collect();
+                    Some(format!("[{}]", names.join(", ")))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let together = if combinations.is_empty() {
+        "no group combinations are allowed together".to_string()
+    } else {
+        format!("allowed together: {}", combinations.join(", "))
+    };
+    let groups = groups.join(", ");
+    match level {
+        "error" => Some(format!(
+            "Keep each pull request to one `[review.boundaries]` group ({groups}; {together}). \
+             `aethyme broker push --pr` refuses a pull request that crosses groups or whose \
+             groups cannot be measured. Split the work into one session and pull request per \
+             group, stacking the dependent one with `--stack-on`. A `Boundary-Exempt: <reason>` \
+             commit trailer exempts a change; it is recorded and shown on the pull request."
+        )),
+        "warning" => Some(format!(
+            "Keep each pull request to one `[review.boundaries]` group ({groups}; {together}). \
+             `aethyme broker push --pr` warns after it succeeds when a pull request crosses \
+             groups."
+        )),
+        _ => None,
+    }
 }
 
 const PUSHING_PROTOCOL: &str = r#"## Broker Coordination: before and after an edit
@@ -785,9 +842,6 @@ blocked.
    For patch tools without a per-call worktree setting, use the reported
    worktree's absolute path and verify the target path there before editing;
    relative paths can resolve against the shared checkout.
-   Repeat `--path` for every file or trailing-slash directory known up front.
-   The broker validates the whole set first, then creates the session plus
-   explicit leases atomically. Omit `--path` only when no target is known yet.
    Three things are called leases. Path leases record which session edits
    which paths; they never block your edits, a claim or submit, so an overlap
    is information. Build/cache slots (host resources) can make a command
@@ -796,6 +850,11 @@ blocked.
    never reads such as `broker status`. Path leases do not lock files across
    isolated worktrees. A lease or warning alone is not a reason to wait or
    switch tasks: continue on independent work in your own worktree.
+   `--path` on `start` is optional: repeat it for files or trailing-slash
+   directories you already know, only as a note of intent that helps other
+   agents see overlap (the broker validates the set, then records the session
+   plus those notes atomically). Editing needs no claim, so omit `--path`
+   whenever you are unsure, and never run `leases plan` as a pre-edit step.
    Before contacting a holder, inspect their task and claimed paths in
    `aethyme broker status --full --json`; an explicit lease may record intent without
    any edit. Every overlap the broker reports, warning or refusal, carries that
@@ -821,9 +880,11 @@ blocked.
    edit; `aethyme broker advanced note send --to-session <id>` reaches that
    agent, and its notes reach you at your next turn.
 
-2. **Lease additional shared files before the diff exists**. Prefer the
-   atomic `start --path` / `start --adopt --path` declaration above for initial intent. If the
-   session already exists and scope expands, claim the new path explicitly:
+2. **Optionally note additional shared files**. You never need a claim to
+   edit: your own changes appear as implicit leases once the diff exists. If
+   you want to tell others about a shared path before then, `start --path` /
+   `start --adopt --path` records intent, and on an existing session you can
+   add a note of intent explicitly:
 
    ```bash
    aethyme broker advanced leases claim <path> --session <your-session-id>
@@ -831,7 +892,8 @@ blocked.
    ```
 
    Use a trailing `/` for directory leases. Implicit leases refresh from
-   changed files, but explicit leases are clearer for planned shared edits.
+   changed files; an explicit claim is only an optional note of intent that
+   helps others see overlap, never a requirement for editing.
    `leases release` removes an explicit claim; implicit rows describe the
    current diff and remain until that diff is refreshed or cleared.
    Another session's lease never refuses a claim: every overlap returns an
@@ -841,9 +903,9 @@ blocked.
    Status and blocker listings are repository-wide; stale leases remain in the
    lease/liveness views but do not become global path-lease blockers. These
    listings do not decide whether a particular path claim would be refused.
-   Use `leases plan <paths...>
-   --session <your-session-id> --json` for that decision. Read
-   `would_conflict`; on a claim result, `accepted: true` with no blockers means
+   `leases plan <paths...> --session <your-session-id> --json` is a read-only
+   inspection for when you are curious who else is on a path; it is never a
+   pre-edit step and its result does not gate editing. On a claim result, `accepted: true` with no blockers means
    the claim was recorded, while warnings are informational.
 
    If a claim returns a preparation timeout that explicitly says no lease was
@@ -898,8 +960,8 @@ blocked.
    name with `aethyme broker advanced ownership claim "shared edit <name>"
    --session <owner> --reason "<shared change and dependent sessions>"` and
    retains the normal file leases; the named claim does not replace them.
-   Use `broker advanced leases plan <paths...> --session <requester> --json`
-   to inspect current holders, then `broker advanced ownership list --json`
+   Inspect current holders with
+   `broker advanced leases plan <paths...> --session <requester> --json`, then `broker advanced ownership list --json`
    to check who agreed to drive the shared change. Do not infer an elected
    owner from overlap counts or automatically take another session's files.
    Once the shared commit is available, its owner sends each dependent session
@@ -1894,6 +1956,73 @@ mod tests {
         std::fs::remove_dir_all(&repo).unwrap();
         // Wrapping may split the sentence across lines.
         doc.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    fn rendered_boundary_guidance(name: &str, table: Option<&str>, pushing: bool) -> String {
+        let delivery = if pushing {
+            "[delivery]\npush_session_branches = true\n\n"
+        } else {
+            ""
+        };
+        let boundaries = table.map_or(String::new(), |table| {
+            format!("[review.boundaries]\n{table}\n")
+        });
+        let repo = broker_repo_with_config(name, &format!("schema = 1\n{delivery}{boundaries}"));
+        let doc = render_agents_document(Some(&repo)).unwrap();
+        std::fs::remove_dir_all(&repo).unwrap();
+        doc.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    const BOUNDARY_GROUPS: &str =
+        "groups = { backend = [\"backend/**\"], frontend = [\"frontend/**\"], docs = [\"docs/**\"] }\n\
+         allow = [[\"backend\", \"docs\"]]";
+
+    #[test]
+    fn boundary_guidance_follows_the_level_and_is_absent_without_the_table() {
+        let error = rendered_boundary_guidance(
+            "boundary-lvl-error",
+            Some(&format!("level = \"error\"\n{BOUNDARY_GROUPS}")),
+            true,
+        );
+        assert!(
+            error.contains("Keep each pull request to one `[review.boundaries]` group (backend, docs, frontend; allowed together: [backend, docs])"),
+            "{error}"
+        );
+        assert!(
+            error.contains("refuses a pull request that crosses groups"),
+            "{error}"
+        );
+        assert!(error.contains("Boundary-Exempt: <reason>"), "{error}");
+
+        let warning =
+            rendered_boundary_guidance("boundary-lvl-warning", Some(BOUNDARY_GROUPS), true);
+        assert!(
+            warning.contains("warns after it succeeds when a pull request crosses groups"),
+            "{warning}"
+        );
+        assert!(!warning.contains("refuses a pull request"), "{warning}");
+
+        for (name, level) in [("boundary-lvl-off", "off"), ("boundary-lvl-bogus", "fatal")] {
+            let doc = rendered_boundary_guidance(
+                name,
+                Some(&format!("level = \"{level}\"\n{BOUNDARY_GROUPS}")),
+                true,
+            );
+            assert!(!doc.contains("[review.boundaries]"), "{level}: {doc}");
+        }
+        let none = rendered_boundary_guidance("boundary-absent", None, true);
+        assert!(!none.contains("[review.boundaries]"), "{none}");
+        // A repository that does not push session branches never advertises
+        // the push refusal.
+        let non_pushing = rendered_boundary_guidance(
+            "boundary-non-pushing",
+            Some(&format!("level = \"error\"\n{BOUNDARY_GROUPS}")),
+            false,
+        );
+        assert!(
+            !non_pushing.contains("[review.boundaries]"),
+            "{non_pushing}"
+        );
     }
 
     #[test]

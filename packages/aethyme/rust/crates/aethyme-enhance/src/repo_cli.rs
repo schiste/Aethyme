@@ -312,6 +312,18 @@ fn run_compile_skills(rest: &[String]) -> u8 {
 
 // ── overrides ───────────────────────────────────────────────────────────────
 
+fn write_override(dest: &Path, contents: &str, force: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    if force {
+        return std::fs::write(dest, contents);
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)?
+        .write_all(contents.as_bytes())
+}
+
 fn run_init_override(
     rest: &[String],
     override_path: &str,
@@ -328,17 +340,18 @@ fn run_init_override(
     };
     let force = parsed.has_flag("--force");
     let dest = repo.join(override_path);
-    if dest.exists() && !force {
-        return runtime_error(&format!(
-            "{override_path} already exists. Use --force to overwrite."
-        ));
-    }
     if let Some(parent) = dest.parent() {
         if let Err(e) = std::fs::create_dir_all(parent) {
             return runtime_error(&format!("{}: {e}", parent.display()));
         }
     }
-    if let Err(e) = std::fs::write(&dest, format!("{}\n", pyjson::dumps_indent2(&template))) {
+    let contents = format!("{}\n", pyjson::dumps_indent2(&template));
+    if let Err(e) = write_override(&dest, &contents, force) {
+        if !force && e.kind() == std::io::ErrorKind::AlreadyExists {
+            return runtime_error(&format!(
+                "{override_path} already exists. Use --force to overwrite."
+            ));
+        }
         return runtime_error(&format!("{}: {e}", dest.display()));
     }
     let mut payload = Value::object();
@@ -937,6 +950,50 @@ fn run_lint_commit_message(rest: &[String]) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_initializers_have_a_single_writer_until_forced() {
+        use std::{
+            fs, thread,
+            time::{SystemTime, UNIX_EPOCH},
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "override-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("agents.json");
+        let barrier = std::sync::Barrier::new(10);
+        let winners = thread::scope(|scope| {
+            let handles: Vec<_> = (0..10)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        match write_override(&path, "original", false) {
+                            Ok(()) => 1,
+                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => 0,
+                            Err(e) => panic!("unexpected write error: {e}"),
+                        }
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .sum::<usize>()
+        });
+        assert_eq!(winners, 1);
+        assert!(write_override(&path, "ignored", false).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+        write_override(&path, "replacement", true).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "replacement");
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn py_path_str_matches_pathlib_normalization() {

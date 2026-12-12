@@ -334,11 +334,11 @@ fn run_inner(args: &[String]) -> u8 {
     let checkouts = GitCheckouts;
     let phase = Instant::now();
     // Only the requested entry is validated.
-    let loaded = config::load(
-        &Sources::discover(&caller.cwd),
-        &checkouts,
-        Some(parsed.name.as_str()),
-    );
+    let sources = Sources::discover(&caller.cwd);
+    // The checkout the caller works in: all a hub that resolves configuration
+    // itself is told about where this agent is.
+    let repo_root = sources.repository.as_ref().map(|(root, _)| root.clone());
+    let loaded = config::load(&sources, &checkouts, Some(parsed.name.as_str()));
     recorder.phases.insert(
         "config_load".into(),
         u64::try_from(phase.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -395,10 +395,14 @@ fn run_inner(args: &[String]) -> u8 {
     // The caller's arguments and package join the entry's argv before the
     // plan, so they are part of the resolved argv and of the key.
     let adjusted;
+    // Caller arguments change the argv, which a hub that resolves its own
+    // configuration cannot know: those sessions never attach by name.
+    let mut by_name_allowed = true;
     let entry =
         match super::caller::scan(args).and_then(|options| super::caller::adjust(entry, options)) {
             Ok(Some(changed)) => {
                 adjusted = changed;
+                by_name_allowed = false;
                 &adjusted
             }
             Ok(None) => entry,
@@ -517,6 +521,12 @@ fn run_inner(args: &[String]) -> u8 {
         }
         _ => None,
     };
+    let route = by_name_allowed.then(|| hub_client::ByNameRoute {
+        name: parsed.name.clone(),
+        scope: entry.scope,
+        repo_root,
+        from_worktree: parsed.from_worktree,
+    });
     if plan.mode == Mode::Shared {
         let blocked = if entry.require_client_features {
             Some("require_client_features".to_string())
@@ -534,7 +544,13 @@ fn run_inner(args: &[String]) -> u8 {
                 // starts (an agent may kill this process at the end).
                 recorder.record("hub", None, Some(&plan), false);
                 if let Some((path, auth)) = &http {
-                    match hub_client::attach_http(&plan, path, auth, hub_client::ATTACH_BUDGET) {
+                    match hub_client::attach_http(
+                        &plan,
+                        path,
+                        auth,
+                        hub_client::ATTACH_BUDGET,
+                        route.as_ref(),
+                    ) {
                         HttpAttach::Done(ended) => {
                             if let Ended::SessionLost(reason) = &ended {
                                 recorder.record(
@@ -549,7 +565,7 @@ fn run_inner(args: &[String]) -> u8 {
                         HttpAttach::Private(reason) => Some(reason),
                     }
                 } else {
-                    match hub_client::attach(&plan, hub_client::ATTACH_BUDGET) {
+                    match hub_client::attach(&plan, hub_client::ATTACH_BUDGET, route.as_ref()) {
                         Attach::Done(code) => return code,
                         Attach::Private(reason) => Some(reason),
                         Attach::Replay {

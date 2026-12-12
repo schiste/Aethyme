@@ -57,6 +57,19 @@ pub fn trusted_digests(directory: &Path, identity: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The path of every file the host has trusted, across repositories.
+pub fn recorded_paths(directory: &Path) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = read(directory)
+        .repositories
+        .into_values()
+        .flatten()
+        .map(|record| record.path)
+        .collect();
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
 /// Lock file serializing trust updates, so concurrent runs lose nothing.
 pub const TRUST_LOCK: &str = "trusted-repositories.lock";
 

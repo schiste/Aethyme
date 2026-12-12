@@ -78,6 +78,17 @@ fn join_items(value: &Value, sep: &str) -> String {
     }
 }
 
+/// The deploy inventory is independent of repository contents. Callers
+/// that only inspect paths must not build or serialize the artifacts.
+pub(crate) const ONBOARDING_TARGETS: [&str; 6] = [
+    ONBOARDING_JSON_PATH,
+    ACT_STARTER_JSON_PATH,
+    ONBOARDING_CLAUDE_PATH,
+    ONBOARDING_CODEX_PATH,
+    ACT_CLAUDE_PATH,
+    ACT_CODEX_PATH,
+];
+
 /// Return deterministic onboarding artifacts for `repo_path` as ordered
 /// (relative path, content) pairs — the Python `expected_onboarding_files`
 /// dict in insertion order.
@@ -100,23 +111,19 @@ fn expected_onboarding_files_from_artifact(
     let onboarding_markdown = render_onboarding_skill(&artifact)?;
     let act_artifact = build_act_starter_artifact(&artifact)?;
     let act_markdown = render_act_skill(&act_artifact)?;
-    Ok(vec![
-        (
-            ONBOARDING_JSON_PATH.to_string(),
-            format!("{}\n", pyjson::dumps_indent2(&artifact)),
-        ),
-        (
-            ACT_STARTER_JSON_PATH.to_string(),
-            format!("{}\n", pyjson::dumps_indent2(&act_artifact)),
-        ),
-        (
-            ONBOARDING_CLAUDE_PATH.to_string(),
-            onboarding_markdown.clone(),
-        ),
-        (ONBOARDING_CODEX_PATH.to_string(), onboarding_markdown),
-        (ACT_CLAUDE_PATH.to_string(), act_markdown.clone()),
-        (ACT_CODEX_PATH.to_string(), act_markdown),
-    ])
+    let contents = [
+        format!("{}\n", pyjson::dumps_indent2(&artifact)),
+        format!("{}\n", pyjson::dumps_indent2(&act_artifact)),
+        onboarding_markdown.clone(),
+        onboarding_markdown,
+        act_markdown.clone(),
+        act_markdown,
+    ];
+    Ok(ONBOARDING_TARGETS
+        .into_iter()
+        .zip(contents)
+        .map(|(path, content)| (path.to_owned(), content))
+        .collect())
 }
 
 /// Build a deterministic onboarding artifact for a repository.
@@ -3109,11 +3116,8 @@ const ONBOARDING_REPO_OVERRIDE_KEYS: &[&str] = &[
 ];
 const ONBOARDING_SUMMON_OVERRIDE_KEYS: &[&str] = &["description", "recommended_when", "skip_when"];
 
-fn unknown_override_errors(payload: &Value) -> Vec<String> {
+fn unknown_override_errors(entries: &[(String, Value)]) -> Vec<String> {
     let mut errors = Vec::new();
-    let Some(entries) = payload.as_object() else {
-        return errors;
-    };
     for (key, value) in entries {
         if !ONBOARDING_OVERRIDE_KEYS.contains(&key.as_str()) {
             errors.push(format!(
@@ -3155,10 +3159,10 @@ fn load_overrides_from_text(text: &str) -> Value {
     let Ok(mut payload) = pyjson::loads(text) else {
         return invalid_override();
     };
-    if !payload.is_object() {
+    let Some(entries) = payload.as_object() else {
         return invalid_override();
-    }
-    if !unknown_override_errors(&payload).is_empty() {
+    };
+    if !unknown_override_errors(entries).is_empty() {
         return invalid_override();
     }
     payload.set("_source", Value::str(ONBOARDING_OVERRIDE_PATH));
@@ -3296,7 +3300,7 @@ fn validate_override_text(text: &str) -> Value {
             ]);
         }
     };
-    if !payload.is_object() {
+    let Some(entries) = payload.as_object() else {
         return obj(vec![
             ("ok", Value::Bool(false)),
             ("exists", Value::Bool(true)),
@@ -3306,13 +3310,9 @@ fn validate_override_text(text: &str) -> Value {
                 Value::Array(vec![Value::str("override root must be a JSON object")]),
             ),
         ]);
-    }
+    };
     let mut errors: Vec<Value> = Vec::new();
-    errors.extend(
-        unknown_override_errors(&payload)
-            .into_iter()
-            .map(Value::str),
-    );
+    errors.extend(unknown_override_errors(entries).into_iter().map(Value::str));
     if let Some(notes) = payload.get("notes") {
         let valid = match notes {
             Value::Null => true,
@@ -3495,7 +3495,7 @@ fn open_regular_file_nofollow(
     path: &Path,
     max_bytes: u64,
 ) -> Result<(std::fs::File, std::fs::Metadata), String> {
-    crate::deploy::ensure_no_symlink_in_path(repo_path, path)?;
+    crate::artifact::ensure_no_symlink_in_path(repo_path, path)?;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -3515,7 +3515,7 @@ fn open_regular_file_nofollow(
             path.display()
         ));
     }
-    crate::deploy::ensure_no_symlink_in_path(repo_path, path)?;
+    crate::artifact::ensure_no_symlink_in_path(repo_path, path)?;
     let named_metadata =
         std::fs::symlink_metadata(path).map_err(|error| format!("{}: {error}", path.display()))?;
     if !same_file_snapshot(&metadata, &named_metadata) {
@@ -3547,7 +3547,7 @@ fn read_regular_file_nofollow(
     if !same_file_snapshot(&before, &after) {
         return Err(format!("{}: file changed while reading", path.display()));
     }
-    crate::deploy::ensure_no_symlink_in_path(repo_path, path)?;
+    crate::artifact::ensure_no_symlink_in_path(repo_path, path)?;
     let named_after =
         std::fs::symlink_metadata(path).map_err(|error| format!("{}: {error}", path.display()))?;
     if !same_file_snapshot(&before, &named_after) {
@@ -3864,7 +3864,7 @@ fn filesystem_snapshot(repo_path: &Path) -> Result<(String, usize), String> {
 /// hand-written lists below are for paths `deploy` does not own -- generated
 /// state, and whole skill trees whose contents `deploy_skills` fills in.
 fn is_generated_deploy_path(relative: &[u8]) -> bool {
-    crate::deploy::TARGETS
+    crate::artifact::TARGETS
         .iter()
         .any(|(target, _)| target.as_bytes() == relative)
         || GENERATED_DEPLOY_PATHS
@@ -3937,15 +3937,23 @@ fn path_bytes(path: &Path) -> Vec<u8> {
 }
 
 fn collect_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let path = entry.path();
-        // rglob descends into directories (not through symlinked dirs).
-        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        out.push(path.clone());
-        if is_dir {
-            collect_recursive(&path, out)?;
+    // Both consumers sort the inventory. Finish each directory before
+    // opening the next one so descriptor use is independent of depth.
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        let entries =
+            std::fs::read_dir(&current).map_err(|e| format!("{}: {e}", current.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("{}: {e}", current.display()))?;
+            let path = entry.path();
+            if entry
+                .file_type()
+                .map_err(|e| format!("{}: {e}", path.display()))?
+                .is_dir()
+            {
+                pending.push(path.clone());
+            }
+            out.push(path);
         }
     }
     Ok(())
@@ -3953,6 +3961,24 @@ fn collect_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn directory_walk_is_complete_and_does_not_follow_links() {
+        let root = std::env::temp_dir().join(format!("onboarding-depth-{}", std::process::id()));
+        let mut path = root.clone();
+        for _ in 0..64 {
+            path.push("d");
+        }
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("end"), "fixture").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&root, path.join("link")).unwrap();
+        let mut seen = Vec::new();
+        super::collect_recursive(&root, &mut seen).unwrap();
+        assert_eq!(seen.len(), 65 + usize::from(cfg!(unix)));
+        assert!(seen.contains(&path.join("end")));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     use super::*;
 
     fn write(path: &Path, content: &str) {
@@ -3981,6 +4007,27 @@ mod tests {
             .set_modified(override_mtime)
             .unwrap();
         override_mtime
+    }
+
+    #[test]
+    fn path_projection_matches_generated_onboarding_pairs() {
+        let repo = fixture_repo("path-projection");
+        let files = expected_onboarding_files(&repo).unwrap();
+        let paths: Vec<_> = files.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(paths, ONBOARDING_TARGETS);
+        for (path, contents) in &files {
+            match path.as_str() {
+                ONBOARDING_JSON_PATH | ACT_STARTER_JSON_PATH => {
+                    assert!(pyjson::loads(contents).unwrap().is_object());
+                }
+                ONBOARDING_CLAUDE_PATH | ONBOARDING_CODEX_PATH => {
+                    assert!(contents.contains("name: repo-onboarding"))
+                }
+                ACT_CLAUDE_PATH | ACT_CODEX_PATH => assert!(contents.contains("name: repo-act")),
+                other => panic!("unexpected target {other}"),
+            }
+        }
+        std::fs::remove_dir_all(repo).unwrap();
     }
 
     fn fixture_repo(tag: &str) -> PathBuf {

@@ -1,3 +1,4 @@
+use crate::graph::anchors::file_for_symbol;
 use std::collections::BTreeSet;
 
 use crate::context_pack::{Anchor, AnchorKind};
@@ -227,19 +228,6 @@ pub fn navigation_order(anchors: &[Anchor]) -> Vec<String> {
         }
     }
     order
-}
-
-fn file_for_symbol<'a>(map: &'a RepositoryMap, symbol_id: &str) -> Option<&'a str> {
-    map.functions
-        .iter()
-        .find(|function| function.id == symbol_id)
-        .map(|function| function.file_path.as_str())
-        .or_else(|| {
-            map.classes
-                .iter()
-                .find(|class| class.id == symbol_id)
-                .map(|class| class.file_path.as_str())
-        })
 }
 
 fn primary_area_names(map: &RepositoryMap, anchors: &[Anchor]) -> Vec<String> {

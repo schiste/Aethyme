@@ -1,6 +1,6 @@
 exit: 0
 --- stdout
-aethyme query — direct graph-store lookups
+aethyme query — experimental direct symbol graph store lookups
 
 Usage:
   aethyme query symbol <repo_path> <query> [--json-output]

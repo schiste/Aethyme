@@ -1,0 +1,21 @@
+exit: 0
+--- stdout
+  aethyme broker advanced main-checkout rescue [--apply [--fetch]] [--json]
+      Unstick a primary checkout the sync cannot move, without losing work.
+      Without --apply it is a plan: what would be saved (local commits,
+      staged, unstaged and untracked files), what would move, and the rescue
+      branch name; nothing changes. With --apply it takes the sync's move
+      marker, snapshots HEAD, the staged state and every unstaged and
+      untracked non-ignored file into one commit on
+      rescue/main-checkout-<UTC date>-<head7> using private indexes only,
+      verifies the snapshot equals the working tree, writes and verifies
+      .git/aethyme-rescue/<name>.bundle, resets the checkout to the
+      already-fetched upstream default branch (--fetch fetches it first),
+      removes only untracked files the snapshot holds exactly, and records
+      the outcome in the main-checkout sync state. Refuses when the checkout
+      is not on the default branch, an adopted session is in use on it, a
+      merge, rebase, cherry-pick or revert is in progress, or the snapshot
+      cannot be verified (exit 3). Never pushes, never deletes ignored files,
+      never touches .aethyme/ state; prints how to restore saved work and the
+      push command to run yourself.
+--- stderr

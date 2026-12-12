@@ -1,6 +1,6 @@
 exit: 0
 --- stdout
-aethyme facts — derived function facts
+aethyme facts — experimental derived function facts (read the symbol graph store)
 
 Usage:
   aethyme facts public-functions --repo <path> --scope <prefix> [--include-methods] [--json-output]

@@ -30,8 +30,10 @@ mod artifact_use_reconcile;
 mod atomic_file;
 pub mod attribution;
 pub mod audit;
+mod background_config;
 pub mod base_incidents;
 mod blockers;
+pub mod boundaries;
 mod bounded_output;
 mod broker;
 mod cargo_target_prune;
@@ -66,6 +68,8 @@ pub mod composition;
 mod disk_headroom;
 mod duplicate_work;
 pub mod exit_status;
+pub mod mcp_config_hygiene;
+mod mcp_processes;
 mod resource_pressure;
 mod root_generation;
 mod system_programs;
@@ -111,6 +115,7 @@ pub use gate_debris::{
 };
 pub mod agent_supervisor;
 mod auto_cleanup;
+mod auto_update;
 pub mod environments;
 pub mod execution_resources;
 pub mod execution_snapshot;
@@ -134,6 +139,7 @@ pub mod hooks;
 mod host_boot;
 mod host_operations;
 mod host_state;
+pub mod import_boundaries;
 pub mod init;
 pub(crate) mod inline_exec_supervisor;
 pub mod insights;
@@ -159,8 +165,10 @@ pub mod local_target;
 pub mod local_wave;
 mod main_checkout_sync;
 mod main_drift;
+pub mod main_graph;
 pub mod managed_services;
 mod merged_branches;
+pub mod push_related;
 mod sandbox_context;
 // Opt-in MCP server launching without launcher chains (`aethyme mcp`).
 pub mod mcp;
@@ -226,6 +234,7 @@ mod pr_watch_service;
 #[cfg(any(target_os = "macos", all(test, unix)))]
 mod pr_watch_service_install;
 mod preparation;
+mod primary_checkout;
 mod quality_report;
 mod quick_test;
 mod readiness;
@@ -333,6 +342,10 @@ pub use blockers::{
     BLOCKER_CLEARED, Blocker, BlockerKind, BlockerRef, BlockerReport, BlockerScope,
     BlockerSourceError, PairedRecovery, UnblockOutcome, UnblockRefusal, UnblockReport,
     UnblockRequest,
+};
+pub use boundaries::{
+    BOUNDARY_EXEMPT_TRAILER, BoundaryEvidence, BoundaryExemption, BoundaryFinding, BoundaryLevel,
+    BoundaryPolicy, BoundaryStatus,
 };
 pub use broker::{
     AdoptBaseFreshness, AdoptBaseFreshnessRelation, AdoptCarriedOwnership, AdoptIntegrationDrift,
@@ -461,6 +474,7 @@ pub use host_operations::{
     HostOperation, HostOperationError, HostOperationGuard, default_host_operation_db_path,
     host_operation, reconcile_host_operation,
 };
+pub use import_boundaries::{ImportBoundaryFinding, ImportCheckStatus};
 /// The insights report's own pull request input, distinct from the review
 /// trigger's provider snapshot of the same name.
 pub use insights::PullRequestObservation as InsightsPullRequest;

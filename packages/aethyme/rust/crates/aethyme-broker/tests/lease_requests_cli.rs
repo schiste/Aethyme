@@ -447,6 +447,67 @@ fn a_holder_gone_past_the_grace_is_granted_against_during_the_wait() {
 }
 
 #[test]
+fn a_stale_pending_request_is_granted_and_resolved_history_is_left_alone() {
+    let fx = fixture(
+        "schema = 1\n[promote]\nmode = \"verify-only\"\n[leases]\nstale_grace_minutes = 0\n",
+    );
+    let (mut holder, requester) = (Agent::spawn(), Agent::spawn());
+    let holding = fx.holder_as(&holder.pid());
+    let asking = fx.start_as(&requester.pid(), "asker");
+    let first = fx.request(&requester.pid(), asking)["request_id"]
+        .as_i64()
+        .unwrap();
+    let session = holding.to_string();
+    fx.json_as(
+        &holder.pid(),
+        &[
+            "advanced",
+            "leases",
+            "ack",
+            &first.to_string(),
+            "--session",
+            &session,
+            "--json",
+        ],
+    );
+    fx.json_as(
+        &holder.pid(),
+        &[
+            "advanced",
+            "leases",
+            "claim",
+            PATH,
+            "--session",
+            &session,
+            "--json",
+        ],
+    );
+    let second = fx.request(&requester.pid(), asking)["request_id"]
+        .as_i64()
+        .unwrap();
+
+    holder.stop();
+    let status = fx.json_as("0", &["status", "--full", "--json"]);
+    let row = |id: i64| {
+        status["lease_release_requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["request_id"] == id)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(row(second)["state"], "granted");
+    assert_eq!(row(second)["resolution_reason"], "holder_stale");
+    assert_eq!(
+        row(first)["state"],
+        "acked",
+        "resolved history is untouched"
+    );
+    assert!(!fx.holds(holding));
+}
+
+#[test]
 fn a_holder_of_unknown_liveness_is_never_granted_against() {
     let fx = fixture(
         "schema = 1\n[promote]\nmode = \"verify-only\"\n[leases]\nstale_grace_minutes = 0\n",

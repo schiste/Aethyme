@@ -98,22 +98,84 @@ fn a_command_that_fails_on_its_own_is_not_reported_as_an_ownership_failure() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "exec must exit with the command's own code: {text}"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        !out.status.success(),
-        "the command failed, so exec must fail: {text}"
+        stderr.contains("exec: command exited 3"),
+        "one neutral line names the command's exit code: {stderr}"
     );
     assert!(
-        text.contains("exited 3"),
-        "the wrapped command's exit code is the useful fact: {text}"
-    );
-    assert!(
-        text.contains("no ownership violation"),
-        "the message must clear the guard rather than implicate it: {text}"
+        !text.contains("Error:") && !text.contains("guarded exec"),
+        "the command's own failure is not an Aethyme error: {text}"
     );
     assert!(
         !text.contains("failed ownership or command checks"),
         "the conflated message must be gone: {text}"
     );
+    drop(repo);
+}
+
+/// A command ended by a signal has no exit code to hand on: the exit is a plain
+/// failure and the note says so.
+#[test]
+fn a_command_ended_by_a_signal_exits_with_a_plain_failure() {
+    let (repo, state, packed) = fixture();
+    let (id, worktree) = split(&packed);
+    let out = Command::new(CLI)
+        .args([
+            "advanced",
+            "exec",
+            "--session",
+            id,
+            "--",
+            "sh",
+            "-c",
+            "kill -9 $$",
+        ])
+        .current_dir(worktree)
+        .env("AETHYME_HOST_STATE_DIR", state.path())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("exec: command ended by a signal"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Error:"), "{stderr}");
+    drop(repo);
+}
+
+/// A whole command line passed as one argument names a program that does not
+/// exist; the error says how to fix the call. An ordinary missing program does
+/// not get the hint.
+#[test]
+fn a_shell_string_passed_as_one_argument_gets_a_hint() {
+    let (repo, state, packed) = fixture();
+    let (id, worktree) = split(&packed);
+    let exec = |command: &str| {
+        Command::new(CLI)
+            .args(["advanced", "exec", "--session", id, "--", command])
+            .current_dir(worktree)
+            .env("AETHYME_HOST_STATE_DIR", state.path())
+            .output()
+            .unwrap()
+    };
+    let shell_string = exec("echo hello && echo world");
+    let stderr = String::from_utf8_lossy(&shell_string.stderr);
+    assert!(!shell_string.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("pass the command as separate arguments, or use `-- sh -c '<cmd>'`"),
+        "{stderr}"
+    );
+    let missing = exec("no-such-program-for-exec-hint");
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(!missing.status.success(), "{stderr}");
+    assert!(!stderr.contains("sh -c"), "{stderr}");
     drop(repo);
 }
 

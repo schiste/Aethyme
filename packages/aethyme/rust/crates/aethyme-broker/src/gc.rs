@@ -22,7 +22,7 @@ use crate::{
     load_retention_policy, load_retention_policy_report,
 };
 
-mod background_priority;
+pub(crate) mod background_priority;
 #[cfg(test)]
 mod journal_drift_tests;
 pub(crate) mod metrics_trim;
@@ -263,6 +263,11 @@ pub(crate) const ARTIFACT_WORKER_COALESCE_WINDOW: Duration = Duration::from_secs
 /// `unattended_pacing`); judging, counting and waits never hold it. It is an
 /// OS advisory lock, so a holder that dies releases it.
 const HOST_DELETER_LOCK_FILE: &str = "gc-unattended-deleter.lock";
+/// The lock one detached artifact worker holds for its whole life, whichever
+/// repository it serves. The deleter lock above serialises only the unlinks:
+/// five repositories' workers, each walking its own tree or listing archives,
+/// kept a USB volume at thousands of small operations a second.
+const HOST_WORKER_LOCK_FILE: &str = "gc-artifact-worker-host.lock";
 const ARTIFACT_SWEEP_META_PREFIX: &str = "gc.artifact_sweep.";
 const ARTIFACT_SWEEP_LEGACY_SCALAR_MAX_BYTES: usize = 4 * 1024;
 /// Internal marker which keeps Broker::open from starting a second inline GC
@@ -2907,31 +2912,7 @@ fn open_regular_file_nonblocking(path: &Path) -> std::io::Result<std::fs::File> 
     Ok(file)
 }
 
-fn same_regular_file_version(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
-    if !left.is_file()
-        || !right.is_file()
-        || left.len() != right.len()
-        || left
-            .modified()
-            .ok()
-            .zip(right.modified().ok())
-            .is_none_or(|(left, right)| left != right)
-    {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        left.dev() == right.dev()
-            && left.ino() == right.ino()
-            && left.ctime() == right.ctime()
-            && left.ctime_nsec() == right.ctime_nsec()
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
+use crate::gates::same_gate_file_version as same_regular_file_version;
 
 const GC_FILE_READ_CHUNK_BYTES: usize = 64 * 1024;
 const GC_METRICS_HEALTH_READ_LIMIT_BYTES: usize = 64 * 1024 * 1024;
@@ -4478,6 +4459,49 @@ pub(crate) fn wait_for_host_deleter_slot(
         sleep(step);
         waited += step;
     }
+}
+
+/// Outcome of taking the host-wide detached-worker lock.
+pub(crate) enum HostWorkerSlot {
+    /// This process is the machine's only detached artifact worker until it
+    /// drops the lock.
+    Held(crate::file_lock::ExclusiveFileLock),
+    /// No host state directory can hold the lock; proceed as before.
+    Unavailable,
+    /// Another worker (any repository, a stuck one included) is alive.
+    Busy,
+}
+
+/// Try, without waiting, to become the host's one detached artifact worker.
+pub(crate) fn try_host_artifact_worker_slot() -> HostWorkerSlot {
+    try_host_artifact_worker_slot_in(host_deleter_lock_directory())
+}
+
+/// [`try_host_artifact_worker_slot`] in a directory the caller resolved, so a
+/// broker uses its own captured host state and not the process environment.
+pub(crate) fn try_host_artifact_worker_slot_in(directory: Option<PathBuf>) -> HostWorkerSlot {
+    let Some(directory) = directory else {
+        return HostWorkerSlot::Unavailable;
+    };
+    if std::fs::create_dir_all(&directory).is_err() {
+        return HostWorkerSlot::Unavailable;
+    }
+    match crate::file_lock::open_lock_file(&directory.join(HOST_WORKER_LOCK_FILE))
+        .and_then(crate::file_lock::ExclusiveFileLock::try_acquire)
+    {
+        Ok(Some(lock)) => HostWorkerSlot::Held(lock),
+        Ok(None) => HostWorkerSlot::Busy,
+        Err(_) => HostWorkerSlot::Unavailable,
+    }
+}
+
+/// Whether some detached artifact worker already runs on this host. A probe:
+/// the lock is dropped at once.
+pub(crate) fn host_artifact_worker_is_running_in(directory: Option<PathBuf>) -> bool {
+    matches!(
+        try_host_artifact_worker_slot_in(directory),
+        HostWorkerSlot::Busy
+    )
 }
 
 /// Lower the detached worker to background CPU and I/O priority. Called first
@@ -9687,6 +9711,22 @@ impl Broker {
             return Ok(());
         }
         let _launch = crate::phase_telemetry::span("worker_admission_launch");
+        // One detached worker for the whole host. The request is already
+        // durable: the next open after that worker exits serves it.
+        // The directory is this broker's own captured host state (unit tests
+        // inject theirs through the thread-local seam instead).
+        #[cfg(test)]
+        let worker_directory = host_deleter_lock_directory();
+        #[cfg(not(test))]
+        let worker_directory = self
+            .storage_context()
+            .host_state_dir
+            .as_ref()
+            .map(|directory| directory.join("run"));
+        if host_artifact_worker_is_running_in(worker_directory) {
+            crate::phase_telemetry::add("worker_admission_host_worker_running", Duration::ZERO);
+            return Ok(());
+        }
         let Some((router, _engine)) = artifact_worker_binaries() else {
             if steady_removal_due {
                 self.defer_steady_removal(ARTIFACT_WORKER_STEADY_IDLE_RETRY_MS)?;
@@ -16369,6 +16409,44 @@ mod tests {
         // Without one the measurement lane skips its walk.
         HOST_DELETER_DIRECTORY.with(|directory| *directory.borrow_mut() = None);
         assert_eq!(measurement_host_lock_directory(), None);
+    }
+
+    /// Any number of repositories asking for a worker while one runs get
+    /// none: the lock is the host's, not the repository's.
+    #[test]
+    fn one_detached_worker_runs_for_the_whole_host() {
+        let host = tempfile::tempdir().unwrap();
+        HOST_DELETER_DIRECTORY.with(|directory| {
+            *directory.borrow_mut() = Some(host.path().to_path_buf());
+        });
+        assert!(!host_artifact_worker_is_running_in(
+            host_deleter_lock_directory()
+        ));
+        let HostWorkerSlot::Held(first) = try_host_artifact_worker_slot() else {
+            panic!("the first worker takes the host slot");
+        };
+        for _ in 0..8 {
+            assert!(host_artifact_worker_is_running_in(
+                host_deleter_lock_directory()
+            ));
+            assert!(matches!(
+                try_host_artifact_worker_slot(),
+                HostWorkerSlot::Busy
+            ));
+        }
+        drop(first);
+        assert!(!host_artifact_worker_is_running_in(
+            host_deleter_lock_directory()
+        ));
+        assert!(matches!(
+            try_host_artifact_worker_slot(),
+            HostWorkerSlot::Held(_)
+        ));
+        HOST_DELETER_DIRECTORY.with(|directory| *directory.borrow_mut() = None);
+        assert!(matches!(
+            try_host_artifact_worker_slot(),
+            HostWorkerSlot::Unavailable
+        ));
     }
 
     #[test]

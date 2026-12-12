@@ -718,6 +718,9 @@ fn explore_cli_json(
         "answer-json".to_string(),
         "--intent".to_string(),
         intent.to_string(),
+        // These tests pin the experimental graph-backed path; the default
+        // `explore` ranks source text and never opens the store.
+        "--use-graph".to_string(),
     ];
     if show_observability {
         args.push("--show-observability".to_string());
@@ -741,6 +744,9 @@ fn aethyme_explore_cli_json_with_metrics(
         "answer-json".to_string(),
         "--intent".to_string(),
         intent.to_string(),
+        // These tests pin the experimental graph-backed path; the default
+        // `explore` ranks source text and never opens the store.
+        "--use-graph".to_string(),
     ];
     if show_observability {
         args.push("--show-observability".to_string());
@@ -2889,6 +2895,7 @@ fn mediawiki_scale_redb_smoke_for_v2_paths() {
         "answer-json",
         "--intent",
         "task_localization_query",
+        "--use-graph",
     ]);
     assert_success(&explore_output);
     assert_duration_below(
@@ -3284,6 +3291,7 @@ fn query_commands_fail_cleanly_and_do_not_create_store_when_missing() {
         "answer-json",
         "--intent",
         "task_localization_query",
+        "--use-graph",
     ]);
     assert_success(&explore);
     assert!(explore.stderr.is_empty());

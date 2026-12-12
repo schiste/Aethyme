@@ -58,6 +58,8 @@ pub(super) const KNOWN_COMMAND_WORDS: &[&str] = &[
     "leases",
     "ownership",
     "export",
+    "main-graph",
+    "build",
     "resources",
     "console",
     "prepare",
@@ -186,6 +188,24 @@ thread_local! {
     static METRIC_REPOSITORY: RefCell<Option<std::path::PathBuf>> = const { RefCell::new(None) };
     static METRIC_SESSION_ID: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
     static WRAPPED_COMMAND_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static OUTCOME_REASON: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Record the stable reason code of this command's refusal or failure. The
+/// first reason set wins: the typed error that stopped the command, not a
+/// later wrapper of it.
+pub(super) fn set_outcome_reason(reason: impl Into<String>) {
+    OUTCOME_REASON.with(|slot| {
+        slot.borrow_mut().get_or_insert_with(|| reason.into());
+    });
+}
+
+pub(super) fn clear_outcome_reason() {
+    OUTCOME_REASON.with(|slot| *slot.borrow_mut() = None);
+}
+
+fn take_outcome_reason() -> Option<String> {
+    OUTCOME_REASON.with(|slot| slot.borrow_mut().take())
 }
 
 /// Mark the current invocation's failure as the wrapped command's own exit,
@@ -375,6 +395,7 @@ pub(super) fn record_command_metric(
     let repository = METRIC_REPOSITORY.with(|path| path.take());
     let duration_ms = (ended - started).as_millis() as i64;
     let details = take_command_metric_details();
+    let outcome_reason = take_outcome_reason();
     // Inspection commands are contractually side-effect free: the CLI documents
     // "never writes broker state or command telemetry" and `external_events_cli`
     // asserts the metrics file is byte-identical across them. That invariant
@@ -391,6 +412,9 @@ pub(super) fn record_command_metric(
     // Spans never decide whether a line is written: a read-only command stays
     // telemetry-free however much of its work was timed.
     let mut details = with_spans(details.unwrap_or_default(), spans);
+    if let Some(reason) = outcome_reason {
+        details.entry("outcome_reason").or_insert(reason.into());
+    }
     if let Some(cpu) = process_cpu_ms() {
         details.entry("cpu_ms").or_insert(cpu);
     }
@@ -454,8 +478,170 @@ fn append_command_metric(
     crate::gc::metrics_trim::append_command_metric_line(main_root, &path, line.as_bytes());
 }
 
+/// Commands the router dispatches to the engine crate, which the broker
+/// dispatcher never sees: `explore` and the symbol-graph groups.
+const ENGINE_COMMANDS: &[&str] = &["explore", "graph", "task", "query", "facts", "analyze"];
+
+/// Subcommand words an engine command label may carry. Safe by construction
+/// like [`KNOWN_COMMAND_WORDS`]: an argument (a path, a symbol, task text)
+/// can never reach the label.
+const ENGINE_SUBCOMMAND_WORDS: &[&str] = &[
+    "impact",
+    "related",
+    "status",
+    "units",
+    "materialize",
+    "refresh",
+    "node",
+    "expand",
+    "overview",
+    "children",
+    "parents",
+    "callers",
+    "callees",
+    "docs",
+    "configs",
+    "pack",
+    "context",
+    "anchors",
+    "scope",
+    "next",
+    "explain",
+    "symbol",
+    "deps",
+    "public-functions",
+    "function-usage",
+    "full-json",
+    "eval-json",
+    "summary",
+    "dead-code",
+];
+
+/// `explore`, or `graph.callers`: the label of an engine command.
+fn engine_command_label(args: &[String]) -> Option<String> {
+    let first = args.first()?.as_str();
+    if !ENGINE_COMMANDS.contains(&first) {
+        return None;
+    }
+    let second = args
+        .get(1)
+        .map(String::as_str)
+        .filter(|word| first != "explore" && ENGINE_SUBCOMMAND_WORDS.contains(word));
+    Some(match second {
+        Some(second) => format!("{first}.{second}"),
+        None => first.to_string(),
+    })
+}
+
+/// `--repo <path>` when given, else the current directory.
+fn engine_command_repository(args: &[String]) -> Option<std::path::PathBuf> {
+    let value = args
+        .windows(2)
+        .find(|pair| pair[0] == "--repo")
+        .map(|pair| std::path::PathBuf::from(&pair[1]))
+        .or_else(|| {
+            args.iter()
+                .find_map(|arg| arg.strip_prefix("--repo="))
+                .map(std::path::PathBuf::from)
+        });
+    value.or_else(|| std::env::current_dir().ok())
+}
+
+/// Run an engine-dispatched command (`explore`, `graph *`, `task *`, `query *`,
+/// `facts *`, `analyze *`) and append its `command-metrics.jsonl` row.
+///
+/// These commands bypass the broker dispatcher, so until 2026-12-10 they
+/// wrote no row at all: the commands agents call most were the ones with no
+/// timing. The row carries the spans the engine opened on this thread
+/// (`aethyme_engine::phase_spans`) beside any the broker recorded. It is
+/// written only in a repository the broker has registered (its identity marker
+/// in the git directory exists, which a repository cannot commit), so an
+/// exploration of an unregistered checkout leaves no trace in it. Enrollment
+/// reads that marker file alone: the broker database is never opened here. The
+/// row's `engine_metric_enrollment` span times that decision.
+/// `args` is the full argument list starting at the command word.
+pub fn measure_engine_command(args: &[String], run: impl FnOnce() -> u8) -> u8 {
+    let started = std::time::Instant::now();
+    let spans = crate::phase_telemetry::Recorder::default();
+    let code = {
+        let _recording = crate::phase_telemetry::install(spans.clone());
+        aethyme_engine::phase_spans::take().clear();
+        let code = run();
+        for (name, elapsed) in aethyme_engine::phase_spans::take() {
+            crate::phase_telemetry::add(name, elapsed);
+        }
+        code
+    };
+    let ended = std::time::Instant::now();
+    record_engine_command_metric(args, code, started, ended, &spans);
+    code
+}
+
+fn record_engine_command_metric(
+    args: &[String],
+    exit: u8,
+    started: std::time::Instant,
+    ended: std::time::Instant,
+    spans: &crate::phase_telemetry::Recorder,
+) {
+    let Some(label) = engine_command_label(args) else {
+        return;
+    };
+    let _recording = crate::phase_telemetry::install(spans.clone());
+    let enrollment = crate::phase_telemetry::span("engine_metric_enrollment");
+    let Some(cwd) = engine_command_repository(args) else {
+        return;
+    };
+    let Ok(repo) = crate::GitRepo::discover(&cwd) else {
+        return;
+    };
+    let Ok(main_root) = repo.main_root() else {
+        return;
+    };
+    // Gate on state a repository cannot commit: the broker's identity marker
+    // in the git common directory. A committed `.aethyme` proves nothing.
+    let registered = repo
+        .git_common_dir()
+        .ok()
+        .and_then(|dir| crate::store::repository_identity::read_repository_uuid_marker(&dir).ok())
+        .flatten()
+        .is_some();
+    drop(enrollment);
+    if !registered {
+        return;
+    }
+    let mut details = with_spans(serde_json::Map::new(), spans);
+    if let Some(cpu) = process_cpu_ms() {
+        details.insert("cpu_ms".into(), cpu);
+    }
+    if label == "explore" {
+        let graph = if args.iter().any(|arg| arg == "--use-graph") {
+            "experimental_graph"
+        } else {
+            "text_search"
+        };
+        details.insert("explore_mode".into(), graph.into());
+    }
+    // No session id: finding it opens the broker database, which these
+    // hot-path commands do not pay for.
+    let session_id = None;
+    append_command_metric(
+        &main_root,
+        &label,
+        (ended - started).as_millis() as i64,
+        exit,
+        0,
+        session_id,
+        spans.attribution(started, ended),
+        details,
+    );
+}
+
 /// `<main>/.aethyme/logs/command-metrics.jsonl`, its directory created.
 pub(super) fn command_metrics_path(main_root: &std::path::Path) -> Option<std::path::PathBuf> {
+    if !crate::gc::metrics_trim::metrics_directories_are_real(main_root) {
+        return None;
+    }
     let dir = main_root.join(".aethyme/logs");
     std::fs::create_dir_all(&dir).ok()?;
     Some(dir.join("command-metrics.jsonl"))
@@ -487,6 +673,14 @@ pub(super) fn command_metric_line(
         }
     };
     details.insert("outcome".into(), serde_json::json!(outcome));
+    // Every refused, failed, environment_failure and outcome_unknown row says
+    // why, by a code derived from a typed error or, failing that, the exit
+    // class. An interrupted row carries its `interrupted` object instead.
+    if !matches!(outcome, "succeeded" | "interrupted") {
+        details
+            .entry("outcome_reason")
+            .or_insert(crate::exit_status::fallback_reason_for_exit(exit).into());
+    }
     compact_row_fields(&mut details);
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -702,6 +896,11 @@ pub(super) fn command_records_metric(args: &[String]) -> bool {
         ) => false,
         Some("advisories") => matches!(args.get(1).map(String::as_str), Some("ack" | "suppress")),
         Some("exposures") => args.get(1).map(String::as_str) == Some("apply"),
+        // A plan stays telemetry-free like every other read view.
+        Some("main-checkout") => args.iter().any(|arg| arg == "--apply"),
+        // A status read stays quiet; a build is the lane, and its own row is
+        // how the build's time is attributed (see cross-process-consumers.md).
+        Some("main-graph") => args.get(1).map(String::as_str) != Some("status"),
         Some("report") => args.get(1).map(String::as_str) == Some("file"),
         Some("quality-report") => args.get(1).map(String::as_str) != Some("plan"),
         Some("issues" | "outcomes") => true,
@@ -862,8 +1061,110 @@ fn metric_line(
 
 #[cfg(test)]
 mod tests {
+    fn engine_label(command: &str) -> Option<String> {
+        engine_command_label(&command.split(' ').map(str::to_string).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn the_repo_flag_is_read_in_both_spellings() {
+        let spaced = ["explore", "--repo", "/a/b"].map(str::to_string);
+        let joined = ["graph", "node", "--repo=/a/c"].map(str::to_string);
+        assert_eq!(
+            engine_command_repository(&spaced).unwrap().to_str(),
+            Some("/a/b")
+        );
+        assert_eq!(
+            engine_command_repository(&joined).unwrap().to_str(),
+            Some("/a/c")
+        );
+        assert_eq!(
+            engine_label("graph related --files a").as_deref(),
+            Some("graph.related")
+        );
+    }
+
+    #[test]
+    fn engine_commands_get_labels_without_arguments() {
+        assert_eq!(
+            engine_label("explore --request secret-task").as_deref(),
+            Some("explore")
+        );
+        assert_eq!(
+            engine_label("graph callers /repo Secret").as_deref(),
+            Some("graph.callers")
+        );
+        assert_eq!(
+            engine_label("graph impact --repo /r").as_deref(),
+            Some("graph.impact")
+        );
+        assert_eq!(
+            engine_label("task scope --task x").as_deref(),
+            Some("task.scope")
+        );
+        // A positional that is not a known subcommand word never reaches the label.
+        assert_eq!(
+            engine_label("query /private/path").as_deref(),
+            Some("query")
+        );
+        assert_eq!(engine_label("status"), None);
+    }
+
+    #[test]
+    fn an_engine_command_writes_a_row_with_its_spans_only_in_a_registered_repository() {
+        let root = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            assert!(
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(root.path())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        git(&["init", "-q", "-b", "main"]);
+        let args: Vec<String> = ["explore", "--request", "x", "--repo"]
+            .into_iter()
+            .map(str::to_string)
+            .chain([root.path().to_str().unwrap().to_string()])
+            .collect();
+        let log = root.path().join(".aethyme/logs/command-metrics.jsonl");
+
+        // Unenrolled: no `.aethyme` directory, so no trace is created.
+        assert_eq!(measure_engine_command(&args, || 0), 0);
+        assert!(!root.path().join(".aethyme").exists());
+
+        std::fs::create_dir(root.path().join(".aethyme")).unwrap();
+        // A committed `.aethyme` is not enrollment: the broker's identity
+        // marker in the git directory, which a repository cannot ship, is.
+        assert_eq!(measure_engine_command(&args, || 0), 0);
+        assert!(!log.exists());
+        crate::store::repository_identity::ensure_repository_uuid_marker(
+            &root.path().join(".git"),
+            None,
+        )
+        .unwrap();
+        let code = measure_engine_command(&args, || {
+            drop(aethyme_engine::phase_spans::span("explore_source_search"));
+            3
+        });
+        assert_eq!(code, 3);
+        let text = std::fs::read_to_string(&log).unwrap();
+        let row: serde_json::Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        assert_eq!(row["command"], "explore");
+        assert_eq!(row["exit"], 3);
+        assert_eq!(row["explore_mode"], "text_search");
+        assert!(
+            row["phase_counts"]["explore_source_search"] == 1
+                || row["phase_timings_ms"]["explore_source_search"].is_u64(),
+            "{row}"
+        );
+        assert!(!text.contains("secret"));
+    }
+
     use super::{
-        command_metric_enabled, command_records_metric, command_records_outcome, metric_line,
+        command_metric_enabled, command_records_metric, command_records_outcome,
+        engine_command_label, engine_command_repository, measure_engine_command, metric_line,
         safe_command_surface, with_spans,
     };
 

@@ -1,12 +1,14 @@
 # Read-only resource-pressure diagnostics
 
-Last Updated: 2026-11-16
+Last Updated: 2026-12-09
 
 `aethyme broker advanced resources pressure --json` explicitly diagnoses
 inactive recorded session owners. Routine status, successful resource admission
 and acquisition retries do not run this report. A final resource-contention
-refusal runs it once as best-effort advice. It never signals a process,
-terminates an agent, releases a lease, deletes a worktree, or changes a
+refusal runs it once as best-effort advice. Without `--reclaim-mcp --apply` it
+never signals a process; with them it signals only MCP server process trees
+owned by idle agents (see `cross-process-consumers.md`, "MCP config hygiene and
+MCP process reclaim"). It never terminates an agent, releases a lease, deletes a worktree, or changes a
 session's status.
 
 ## Wire contract

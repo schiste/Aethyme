@@ -52,11 +52,27 @@ pub(super) fn queue_status_is_current(status: crate::MergeStatus) -> bool {
 /// agent its work was verified. ENVIRONMENT already means "free the resource
 /// and retry without changing code".
 fn submission_exit_code(outcome: &crate::SubmitOutcome) -> u8 {
-    if outcome.gate_verification.status == crate::SubmissionGateVerificationStatus::Deferred {
-        crate::exit_status::ENVIRONMENT
+    let (code, reason) = if outcome.gate_verification.status
+        == crate::SubmissionGateVerificationStatus::Deferred
+    {
+        (
+            crate::exit_status::ENVIRONMENT,
+            "gate_verification_deferred",
+        )
     } else {
-        crate::exit_status::for_submission(outcome.entry.status, &outcome.gate_outcomes)
+        let code = crate::exit_status::for_submission(outcome.entry.status, &outcome.gate_outcomes);
+        let reason = match code {
+            crate::exit_status::REFUSED => "submission_conflict",
+            crate::exit_status::ENVIRONMENT => "gate_environment_failure",
+            crate::exit_status::VERIFICATION_FAILED => "gate_failed",
+            _ => "",
+        };
+        (code, reason)
+    };
+    if code != crate::exit_status::SUCCESS {
+        super::telemetry::set_outcome_reason(reason);
     }
+    code
 }
 
 pub(super) fn render_queue_history(page: &crate::MergeQueueHistoryPage) {
@@ -1234,6 +1250,9 @@ pub(super) fn run_push(parsed: Parsed) -> Result<(), UsageError> {
                             "error": error.to_string(),
                         }))?
                     );
+                    super::telemetry::set_outcome_reason(
+                        crate::exit_status::reason_for_broker_error(&error),
+                    );
                     return Err(UsageError::SilentExit(
                         crate::exit_status::for_broker_error(&error),
                     ));
@@ -1245,20 +1264,22 @@ pub(super) fn run_push(parsed: Parsed) -> Result<(), UsageError> {
     let review_started = std::time::Instant::now();
     report.review_run = review_on_push(broker.main_root(), &report);
     let review_ms = review_started.elapsed().as_millis() as u64;
+    let related_started = std::time::Instant::now();
+    let related = crate::push_related::for_push(broker.main_root(), &report.pushed_oid);
+    let related_ms = related_started.elapsed().as_millis() as u64;
     let mut phases = report.phase_timings_ms.clone();
+    phases.insert("related".into(), related_ms);
     phases.insert("broker_open".into(), open_ms);
     phases.insert("push_session".into(), push_ms);
     phases.insert("review_on_push".into(), review_ms);
     telemetry::set_command_metric_details(serde_json::json!({"phase_timings_ms": phases}));
     let prepare_next = stripped_next_action(&broker, session);
     if parsed.json {
-        out!(
-            "{}",
-            serde_json::to_string_pretty(&with_prepare_next(
-                serde_json::to_value(&report)?,
-                prepare_next.as_deref()
-            ))?
-        );
+        let mut value = with_prepare_next(serde_json::to_value(&report)?, prepare_next.as_deref());
+        if let (Some(block), Some(object)) = (&related, value.as_object_mut()) {
+            object.insert("related".into(), block.json.clone());
+        }
+        out!("{}", serde_json::to_string_pretty(&value)?);
         return Ok(());
     }
     if let Some(next) = &prepare_next {
@@ -1393,6 +1414,9 @@ pub(super) fn run_push(parsed: Parsed) -> Result<(), UsageError> {
             "  Warning: open-PR overlap check unavailable; the listing could not be read completely"
         );
     }
+    for line in related.iter().flat_map(|block| &block.lines) {
+        out!("{line}");
+    }
     match &report.pr {
         Some(pr) if pr.created => {
             out!(
@@ -1433,6 +1457,55 @@ pub(super) fn run_push(parsed: Parsed) -> Result<(), UsageError> {
             size.max_files,
             size.max_changed_lines
         );
+    }
+    if let Some(boundary) = &report.boundary
+        && boundary.is_reportable()
+        && boundary.level == crate::BoundaryLevel::Warning
+    {
+        out!(
+            "  Warning: {} The push was not refused; split it by group, or exempt it with a \
+             `Boundary-Exempt: <reason>` trailer.",
+            boundary.summary_line().replace("**", "")
+        );
+    }
+    if let Some(boundary) = &report.boundary
+        && boundary.level == crate::BoundaryLevel::Error
+        && boundary.status == crate::BoundaryStatus::Crossed
+    {
+        out!(
+            "  Boundary crossing exempted ({}): {}",
+            boundary.groups_touched.join(", "),
+            boundary
+                .exemptions
+                .iter()
+                .map(|e| format!(
+                    "{} `{}`",
+                    crate::boundaries::printable(&e.source),
+                    crate::boundaries::printable(&e.detail)
+                ))
+                .collect::<Vec<_>>()
+                .join("; ")
+        );
+    }
+    if let Some(imports) = &report.boundary_imports
+        && imports.is_reportable()
+    {
+        match imports.status {
+            crate::ImportCheckStatus::Violations | crate::ImportCheckStatus::Unknown
+                if imports.level == crate::BoundaryLevel::Warning =>
+            {
+                out!(
+                    "  Warning: {} The push was not refused; invert the dependency, move the \
+                     shared code to a `shared` path, or exempt it with a `Boundary-Exempt: \
+                     <reason>` trailer.",
+                    imports.summary_line()
+                );
+            }
+            crate::ImportCheckStatus::Violations | crate::ImportCheckStatus::Unknown => {
+                out!("  Forbidden imports exempted: {}", imports.summary_line());
+            }
+            _ => out!("  Note: {}", imports.summary_line()),
+        }
     }
     if let Some(size) = &report.pr_size
         && let Some(diff) = &size.diff_totals
@@ -1892,6 +1965,8 @@ mod review_on_push_tests {
             pr_watch_id: None,
             pr_watch_note: None,
             pr_size: None,
+            boundary: None,
+            boundary_imports: None,
             review_run: None,
             freshened: None,
             phase_timings_ms: Default::default(),

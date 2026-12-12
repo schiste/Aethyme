@@ -8,7 +8,7 @@ Usage: aethyme <command> [args...]
 
 Hot path:
   explore --repo <path> --request "<task>"
-                              in-process engine over the local graph store
+                              ranked text search, about 1-2 s; verify the spans
   explore-summary --from explore.json
                               compact decision surface from a saved answer-json
   verify-targets --repo <path> --from explore.json [--max-targets 2 --max-lines 80]
@@ -104,9 +104,12 @@ Setup:
   deploy [verify|bridge] [--repo <path>]
                               enroll repository policy and agent guidance
 
-Graph and analysis:
+Experimental symbol graph (not built by default; measured TS caller recall 0.26):
   graph status|units|materialize|refresh|impact|node|callers|...
-  task | query | analyze | facts | intents | repo   (each takes --help)
+  task | query | analyze | facts   (each takes --help)
+
+Repository utilities:
+  intents | repo   (each takes --help)
 
 Quality:
   quality inspect [--repo <path>] bounded optional repository-quality analysis

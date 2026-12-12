@@ -736,6 +736,9 @@ fn print_intercept_text(status: &intercept::InterceptStatus) {
 // repair
 
 pub fn run_repair(args: &[String]) -> u8 {
+    if args.iter().any(|arg| arg == "--front-door") {
+        return super::front_door_wiring::run_command(args);
+    }
     let started = Instant::now();
     let parsed = match parse(
         args,
