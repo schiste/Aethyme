@@ -2503,7 +2503,7 @@ fn start_with_retry(hub: &Arc<Hub>, upstream: &Arc<Upstream>) -> Result<(), Stri
             Err(reason)
                 if attempt < MAX_START_ATTEMPTS
                     && transient_start_failure(&reason)
-                    && !lock(&upstream.state).stopped =>
+                    && !lock(&upstream.state).phase.stopped() =>
             {
                 drop(_span);
                 hub.count(&upstream.key, |counters| {
