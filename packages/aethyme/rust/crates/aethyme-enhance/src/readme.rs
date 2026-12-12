@@ -171,7 +171,7 @@ pub fn ensure_guidance(repo: &Path) -> Result<DeployAction, String> {
                     .into(),
             ),
         }
-        fs::rename(&temporary, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+        publish(&temporary, &path, metadata.is_some())?;
         Ok(())
     })();
     if let Err(error) = result {
@@ -191,6 +191,16 @@ pub fn ensure_guidance(repo: &Path) -> Result<DeployAction, String> {
             "created"
         },
     })
+}
+
+// A recheck cannot reserve a previously absent path. Publish a complete
+// file in one operation that refuses a concurrent creator.
+fn publish(temporary: &Path, path: &Path, replace: bool) -> Result<(), String> {
+    if replace {
+        return fs::rename(temporary, path).map_err(|e| format!("{}: {e}", path.display()));
+    }
+    fs::hard_link(temporary, path).map_err(|e| format!("{}: {e}", path.display()))?;
+    fs::remove_file(temporary).map_err(|e| format!("{}: {e}", temporary.display()))
 }
 
 #[cfg(test)]
@@ -213,6 +223,33 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[test]
+    fn concurrent_creators_do_not_replace_the_winner() {
+        let repo = Repo::new();
+        let path = repo.0.join("README.md");
+        let barrier = std::sync::Barrier::new(10);
+        let winners = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..10)
+                .map(|id| {
+                    let path = &path;
+                    let barrier = &barrier;
+                    let tmp = repo.0.join(format!("pending-{id}"));
+                    std::fs::write(&tmp, id.to_string()).unwrap();
+                    scope.spawn(move || {
+                        barrier.wait();
+                        publish(&tmp, path, false).ok().map(|_| id)
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .filter_map(|worker| worker.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(winners.len(), 1);
+        assert_eq!(fs::read_to_string(path).unwrap(), winners[0].to_string());
     }
 
     #[test]
