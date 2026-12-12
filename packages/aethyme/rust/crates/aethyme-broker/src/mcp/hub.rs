@@ -301,6 +301,9 @@ pub struct KeyCounters {
     /// Upstream responses to an id the hub never forwarded (dropped).
     pub mcp_upstream_unmatched_response: u64,
     pub fallbacks: BTreeMap<String, u64>,
+    /// Start attempts repeated after a transient failure (a spawn error, a
+    /// lease that could not be registered).
+    pub start_retries: u64,
     /// Clients served by a per-protocol-version upstream instead of being
     /// refused for asking another version than the first client.
     pub protocol_splits: u64,
@@ -1948,7 +1951,7 @@ fn attach_http_client(
 /// Start a new upstream, outside the hub lock. On failure the key is marked
 /// unhealthy (a later attach starts privately) and waiters are woken.
 fn first_start(hub: &Arc<Hub>, upstream: &Arc<Upstream>) -> Result<(), String> {
-    match start_process(hub, upstream) {
+    match start_with_retry(hub, upstream) {
         Ok(()) => Ok(()),
         Err(reason) => {
             let port_lease = {
@@ -2477,6 +2480,57 @@ fn client_gone(hub: &Arc<Hub>, upstream: &Arc<Upstream>, client: ClientId, strea
     if became_idle {
         hub.wake.notify_all();
     }
+}
+
+/// Attempts at starting one upstream before it is marked unhealthy.
+const MAX_START_ATTEMPTS: u32 = 4;
+
+/// A failure a second try can cure: the OS refused a spawn for the moment
+/// (process or memory pressure), or the host lease registry was busy.
+fn transient_start_failure(reason: &str) -> bool {
+    reason.starts_with("upstream_spawn_failed") || reason == "lease_unavailable"
+}
+
+/// [`start_process`], repeated with backoff after a transient failure, so one
+/// bad moment never marks a server unhealthy (that mark lasts ten minutes
+/// and outlives the hub).
+fn start_with_retry(hub: &Arc<Hub>, upstream: &Arc<Upstream>) -> Result<(), String> {
+    let mut backoff = hub.config.initial_backoff;
+    let mut attempt = 1;
+    loop {
+        let _span = crate::phase_telemetry::span("mcp_hub_start_attempt");
+        match start_process(hub, upstream) {
+            Err(reason)
+                if attempt < MAX_START_ATTEMPTS
+                    && transient_start_failure(&reason)
+                    && !lock(&upstream.state).stopped =>
+            {
+                drop(_span);
+                hub.count(&upstream.key, |counters| {
+                    counters.name = upstream.spec.name.clone();
+                    counters.start_retries += 1;
+                });
+                hub.audit(upstream, "upstream_start_retry", Some(&reason));
+                thread::sleep(backoff);
+                backoff = (backoff * 2).min(hub.config.max_backoff);
+                attempt += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
+/// The host-lease request id of one start attempt. The pid is part of it:
+/// a start that failed after the generation was chosen is retried with the
+/// same generation, and a registry that remembers the earlier request must
+/// not see the same id with different contents.
+pub(super) fn lease_request_name(
+    hub_pid: u32,
+    key_short: &str,
+    generation: u64,
+    pid: u32,
+) -> String {
+    format!("mcp-upstream-{hub_pid}-{key_short}-{generation}-{pid}")
 }
 
 /// Start (or restart) the upstream process, register its lease and record
@@ -3098,7 +3152,7 @@ fn register_lease(
         return Ok(None);
     }
     let hub_pid = std::process::id();
-    let name = format!("mcp-upstream-{hub_pid}-{}-{generation}", upstream.key_short);
+    let name = lease_request_name(hub_pid, &upstream.key_short, generation, pid);
     let request = crate::HostResourceRequest {
         schema_version: crate::HOST_RESOURCE_REQUEST_SCHEMA_VERSION,
         request_id: name.clone(),
@@ -3430,7 +3484,7 @@ fn upstream_exited(
                 return;
             }
             restart_hub.count(&restart_upstream.key, |counters| counters.restarts += 1);
-            if let Err(reason) = start_process(&restart_hub, &restart_upstream) {
+            if let Err(reason) = start_with_retry(&restart_hub, &restart_upstream) {
                 eprintln!(
                     "aethyme mcp hub: {}: restart failed: {reason}",
                     restart_upstream.spec.name
