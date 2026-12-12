@@ -45,6 +45,10 @@ while IFS= read -r line; do
       if [ -n "$FAKE_NOISY" ]; then
         printf 'Warning: failed to refresh token: oauth2: "invalid_grant" "Bad Request"\n'
       fi
+      if [ -n "$FAKE_INIT_ERROR_VERSION" ] && printf '%s' "$line" | grep -q "\"protocolVersion\":\"$FAKE_INIT_ERROR_VERSION\""; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"no"}}\n' "$id"
+        continue
+      fi
       if [ -n "$FAKE_HANG_REINIT" ] && [ -e "$log.initialized" ]; then continue; fi
       touch "$log.initialized"
       if [ -z "$FAKE_HANG_INIT" ]; then
@@ -112,6 +116,7 @@ fn test_config(paths: HubPaths, events: PathBuf) -> HubConfig {
         register_leases: false,
         handle_signals: false,
         http_port: None,
+        max_protocol_upstreams: super::hub::DEFAULT_MAX_PROTOCOL_UPSTREAMS,
     }
 }
 
@@ -714,20 +719,193 @@ fn different_keys_and_env_files_get_separate_upstreams_with_their_own_env() {
 }
 
 #[test]
-fn another_protocol_version_or_another_spec_means_a_private_server() {
+fn another_spec_means_a_private_server() {
     let hub = TestHub::start(|config| config.idle_timeout = Duration::from_secs(5));
     let log = hub.log("protocol");
     let (_first, _, _) = Client::attach(&hub, &key('3'), &log, &[], PROTOCOL);
-    let (_, hello, answer) = Client::attach(&hub, &key('3'), &log, &[], "2024-11-05");
+    // Same key, different argv/cwd/env: refused before anything starts.
+    let (_, hello, _) = Client::attach(&hub, &key('3'), &log, &[("EXTRA", "1")], PROTOCOL);
+    assert_eq!(hello["ok"], false);
+    assert_eq!(hello["reason"], "spec_mismatch");
+}
+
+const OLDER_PROTOCOL: &str = "2024-11-05";
+
+fn pid_of(client: &mut Client, id: u64) -> String {
+    client.call(json!(id), "pid");
+    let reply = client.recv().unwrap();
+    assert_eq!(reply["id"], id, "{reply}");
+    reply["result"]["text"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn clients_on_different_protocol_versions_each_get_a_shared_upstream() {
+    let hub = TestHub::start(|config| config.idle_timeout = Duration::from_secs(5));
+    let log = hub.log("split");
+    let (mut first, _, answer) = Client::attach(&hub, &key('3'), &log, &[], PROTOCOL);
+    assert!(answer.unwrap().get("result").is_some());
+    let (mut older, hello, answer) = Client::attach(&hub, &key('3'), &log, &[], OLDER_PROTOCOL);
+    assert_eq!(hello["ok"], true);
+    let answer = answer.unwrap();
+    assert!(answer.get("result").is_some(), "refused: {answer}");
+    let (mut older_too, _, answer) = Client::attach(&hub, &key('3'), &log, &[], OLDER_PROTOCOL);
+    assert!(answer.unwrap().get("result").is_some());
+
+    let current_pid = pid_of(&mut first, 1);
+    let older_pid = pid_of(&mut older, 2);
+    // Same version: one process, however many clients.
+    assert_eq!(pid_of(&mut older_too, 3), older_pid);
+    // Another version: its own process.
+    assert_ne!(current_pid, older_pid);
+    let log_text = read_log(&log);
+    assert_eq!(log_text.matches("started ").count(), 2, "{log_text}");
+
+    let report = hub.status();
+    let upstreams = report["upstreams"].as_array().unwrap();
+    assert_eq!(upstreams.len(), 2, "{report}");
+    let mut clients: Vec<u64> = upstreams
+        .iter()
+        .map(|upstream| upstream["clients"].as_u64().unwrap())
+        .collect();
+    clients.sort_unstable();
+    assert_eq!(clients, [1, 2]);
+    let events = read_log(&hub.root.join(super::telemetry::EVENTS_FILE));
+    assert_eq!(events.matches("protocol_split").count(), 1, "{events}");
+    assert!(events.contains("protocol_version=2024-11-05"), "{events}");
+
+    drop((first, older, older_too));
+    assert!(
+        hub.join(Duration::from_secs(10)),
+        "the idle hub did not stop"
+    );
+}
+
+/// The pids a fake server logged as started, in order.
+fn started_pids(log: &Path) -> Vec<i32> {
+    read_log(log)
+        .lines()
+        .filter_map(|line| line.strip_prefix("started ")?.trim().parse().ok())
+        .collect()
+}
+
+fn process_alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+#[test]
+fn a_sibling_whose_initialize_fails_is_reaped_and_does_not_keep_the_hub_alive() {
+    let hub = TestHub::start(|_| {});
+    let log = hub.log("sibling-error");
+    let extra = [("FAKE_INIT_ERROR_VERSION", OLDER_PROTOCOL)];
+    let (first, _, answer) = Client::attach(&hub, &key('3'), &log, &extra, PROTOCOL);
+    assert!(answer.unwrap().get("result").is_some());
+    let (failed, hello, answer) = Client::attach(&hub, &key('3'), &log, &extra, OLDER_PROTOCOL);
+    assert_eq!(hello["ok"], true);
+    let answer = answer.unwrap();
+    assert_eq!(answer["aethyme_hub"], "fallback", "{answer}");
+    assert!(
+        answer["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("upstream_initialize_error"),
+        "{answer}"
+    );
+    let pids = started_pids(&log);
+    assert_eq!(pids.len(), 2, "{pids:?}");
+    // The sibling's process is stopped and its cap slot freed.
+    assert!(
+        wait_for(|| !process_alive(pids[1]), Duration::from_secs(10)),
+        "the sibling's process is still running"
+    );
+    assert_eq!(hub.status()["upstreams"].as_array().unwrap().len(), 1);
+    // Marked unhealthy: the next client of that version falls back at once.
+    let (_other, _, answer) = Client::attach(&hub, &key('3'), &log, &extra, OLDER_PROTOCOL);
+    assert_eq!(
+        answer.unwrap(),
+        json!({"aethyme_hub": "fallback", "reason": "unhealthy"})
+    );
+    drop((first, failed));
+    assert!(
+        hub.join(Duration::from_secs(10)),
+        "the idle hub did not stop"
+    );
+}
+
+#[test]
+fn a_protocol_version_that_is_not_a_version_gets_no_upstream() {
+    let hub = TestHub::start(|config| config.idle_timeout = Duration::from_secs(5));
+    let log = hub.log("invalid-version");
+    let (first, _, _) = Client::attach(&hub, &key('3'), &log, &[], PROTOCOL);
+    for bad in ["has space", "semi;colon", &"9".repeat(33), ""] {
+        let (_, hello, answer) = Client::attach(&hub, &key('3'), &log, &[], bad);
+        assert_eq!(hello["ok"], true);
+        assert_eq!(
+            answer.unwrap(),
+            json!({"aethyme_hub": "fallback", "reason": "protocol_version"}),
+            "{bad:?}"
+        );
+    }
+    assert_eq!(started_pids(&log).len(), 1);
+    assert_eq!(hub.status()["upstreams"].as_array().unwrap().len(), 1);
+    let events = read_log(&hub.root.join(super::telemetry::EVENTS_FILE));
+    assert!(!events.contains("protocol_split"), "{events}");
+    drop(first);
+}
+
+#[test]
+fn an_absent_protocol_version_and_the_word_none_are_different_upstreams() {
+    let hub = TestHub::start(|config| config.idle_timeout = Duration::from_secs(5));
+    let log = hub.log("absent");
+    let (mut first, _, _) = Client::attach(&hub, &key('3'), &log, &[], PROTOCOL);
+    let (mut named, _, answer) = Client::attach(&hub, &key('3'), &log, &[], "none");
+    assert!(answer.unwrap().get("result").is_some());
+    // An initialize with no protocolVersion at all.
+    let mut absent = Client::connect(&hub);
+    absent.send(&hub.hello(&key('3'), &log, &[]));
+    assert_eq!(absent.recv().unwrap()["ok"], true);
+    absent.send(&json!({
+        "jsonrpc": "2.0", "id": "init", "method": "initialize",
+        "params": {"capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}
+    }));
+    assert!(absent.recv().unwrap().get("result").is_some());
+    let pids = [
+        pid_of(&mut first, 1),
+        pid_of(&mut named, 2),
+        pid_of(&mut absent, 3),
+    ];
+    assert_eq!(
+        pids.iter().collect::<std::collections::BTreeSet<_>>().len(),
+        3,
+        "{pids:?}"
+    );
+}
+
+#[test]
+fn a_server_past_its_protocol_upstream_cap_falls_back_to_a_private_server() {
+    let hub = TestHub::start(|config| {
+        config.idle_timeout = Duration::from_secs(5);
+        config.max_protocol_upstreams = 2;
+    });
+    let log = hub.log("cap");
+    let (first, _, _) = Client::attach(&hub, &key('3'), &log, &[], PROTOCOL);
+    let (second, _, answer) = Client::attach(&hub, &key('3'), &log, &[], OLDER_PROTOCOL);
+    assert!(answer.unwrap().get("result").is_some());
+    let (third, hello, answer) = Client::attach(&hub, &key('3'), &log, &[], "2024-10-07");
     assert_eq!(hello["ok"], true);
     assert_eq!(
         answer.unwrap(),
         json!({"aethyme_hub": "fallback", "reason": "protocol_version"})
     );
-    // Same key, different argv/cwd/env: refused before anything starts.
-    let (_, hello, _) = Client::attach(&hub, &key('3'), &log, &[("EXTRA", "1")], PROTOCOL);
-    assert_eq!(hello["ok"], false);
-    assert_eq!(hello["reason"], "spec_mismatch");
+    let report = hub.status();
+    assert_eq!(report["upstreams"].as_array().unwrap().len(), 2, "{report}");
+    let log_text = read_log(&log);
+    assert_eq!(log_text.matches("started ").count(), 2, "{log_text}");
+    drop((first, second, third));
+    assert!(
+        hub.join(Duration::from_secs(10)),
+        "the idle hub did not stop"
+    );
 }
 
 #[test]

@@ -228,7 +228,7 @@ answers on the socket) only when the unit file is current; every refusal
 ends in its private server. Hub `status` JSON adds `trusted_attach` and
 `refusals` (reason to count of attaches refused before any upstream was
 known); each such refusal also appends a `hub` event with outcome `refused`
-to `events.jsonl`. Phase spans: `mcp_hub_service_install`,
+to `events.jsonl`. A client whose `initialize` asks another MCP protocol version than the key's first client is served by a sibling upstream for that version (at most 3 per server; past that the attach answers `fallback` with reason `protocol_version`): span `mcp_hub_protocol_split` (resolving or starting the sibling), a `hub` event with outcome `protocol_split` and reason `protocol_version=<version>` (at most 32 printable characters, no path or id) when a sibling is started, and the per-key counter `protocol_splits` in `status`. Sibling keys differ from the server's in their first 12 characters, so `key_short`, log and token directories stay distinct, and `protocol_splits` is counted under the sibling's own key (`status` lists siblings as separate upstream rows and counter entries). A `protocolVersion` outside `[0-9A-Za-z._-]{1,32}` falls back with `protocol_version` before any sibling exists; a sibling in `unhealthy` falls back with reason `unhealthy`. In the front door only the fallback reasons `protocol_version` and `upstream_restarting` get a private process, at most 8 live per server (`private_cap` is a 503). Phase spans: `mcp_hub_service_install`,
 `mcp_hub_service_uninstall`, `mcp_hub_service_status`,
 `mcp_hub_service_ready` (the unit-file check `connect` makes),
 `mcp_hub_service_kickstart`, `mcp_hub_peer_check`,
@@ -254,7 +254,7 @@ answers `aethyme.mcp-front-door-status/v1` (pid, port, uptime, sessions,
 recorder is installed: `mcp_front_door_route` (one request),
 `mcp_front_door_resolve` (the trusted resolver), `mcp_front_door_session_open`
 (hub attach plus `initialize`), `mcp_front_door_upstream_start`,
-`mcp_front_door_upstream_stop`, `mcp_front_door_command`,
+`mcp_front_door_upstream_stop`, `mcp_front_door_hub_fallback` (a hub `fallback` answer served by a private process for that session; the line on stderr carries the reason, no path or id), `mcp_front_door_command`,
 `mcp_front_door_token_rotate`, `mcp_front_door_wiring`, `mcp_front_door_verify` (the state-file, process and listener proof before the token or a signal is sent); counts
 `mcp_front_door_auth_refused` and `mcp_front_door_request_refused`. The
 long-running process has no recorder, so it also writes `events.jsonl` lines
