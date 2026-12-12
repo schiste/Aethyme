@@ -276,13 +276,18 @@ fn compute(
             let recorder = phase_telemetry::active();
             let own = scope.spawn(|| {
                 let _installed = recorder.map(phase_telemetry::install);
-                let base =
-                    merge_base(main_root, &base_ref, head).unwrap_or_else(|| graph_commit.clone());
+                let base = {
+                    let _span = phase_telemetry::span("push_related_merge_base");
+                    merge_base(main_root, &base_ref, head)
+                        .unwrap_or_else(|| graph_commit.clone())
+                };
+                let _span = phase_telemetry::span("push_related_diff_own");
                 diff_name_status(main_root, &base, head)
             });
             let raw = if graph_commit == head {
                 Ok(Vec::new())
             } else {
+                let _span = phase_telemetry::span("push_related_diff_overlay");
                 diff_raw(main_root, &graph_commit, head)
             };
             let own = own
@@ -366,6 +371,7 @@ pub(crate) fn overlay_to_head(
         .filter(|path| is_resolution_config(path))
         .take(2000)
         .collect();
+    let configs_span = phase_telemetry::span("push_related_overlay_configs");
     let mut reader = CatFile::spawn(main_root)?;
     let mut configs: HashMap<String, Vec<u8>> = HashMap::new();
     let found = tree_oids(main_root, head, &config_paths)?;
@@ -388,6 +394,8 @@ pub(crate) fn overlay_to_head(
             configs.insert(path.clone(), blob);
         }
     }
+    drop(configs_span);
+    let sizes_span = phase_telemetry::span("push_related_overlay_sizes");
     let upsert_oids: Vec<[u8; 20]> = raw
         .iter()
         .filter(|entry| entry.status != 'D')
@@ -402,6 +410,8 @@ pub(crate) fn overlay_to_head(
         .iter()
         .filter_map(|entry| entry.tree_change(&sizes))
         .collect();
+    drop(sizes_span);
+    let _patch_span = phase_telemetry::span("push_related_overlay_patch");
     let (patched, stats) = overlay_import_map(
         map,
         changes,
@@ -409,6 +419,9 @@ pub(crate) fn overlay_to_head(
         &BuildOptions::default(),
         &mut reader,
     )?;
+    phase_telemetry::add("push_related_overlay_blob_read", stats.read);
+    phase_telemetry::add("push_related_overlay_extract", stats.extract);
+    phase_telemetry::add("push_related_overlay_re_resolve", stats.resolve);
     Ok((patched, stats.files_reparsed))
 }
 

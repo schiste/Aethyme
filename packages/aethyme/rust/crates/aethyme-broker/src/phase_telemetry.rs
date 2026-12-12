@@ -455,6 +455,20 @@ impl Recorder {
         (millis, counts)
     }
 
+    /// Microseconds per span, by name; for harnesses that need finer than
+    /// [`Recorder::totals`]'s milliseconds.
+    #[cfg(test)]
+    pub(crate) fn totals_micros(&self) -> BTreeMap<String, u64> {
+        let Ok(accumulated) = self.0.lock() else {
+            return Default::default();
+        };
+        accumulated
+            .totals
+            .iter()
+            .map(|(name, total)| (name.to_string(), total.micros))
+            .collect()
+    }
+
     /// The structured fields attached with [`attach`], by name.
     pub(crate) fn attachments(&self) -> BTreeMap<String, serde_json::Value> {
         let Ok(accumulated) = self.0.lock() else {
