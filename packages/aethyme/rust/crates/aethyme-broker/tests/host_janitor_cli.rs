@@ -15,6 +15,12 @@ struct Fixture {
     state: PathBuf,
 }
 
+/// The janitor learns which scratchpads a process still works in from
+/// `/usr/sbin/lsof`, which exists on macOS (the platform the janitor serves).
+/// Where it is absent the working directories are unknown and, by the
+/// documented rule, no scratchpad is proposed or removed.
+const SCRATCH_CWDS_KNOWN: bool = cfg!(target_os = "macos");
+
 fn backdate(path: &Path, hours: u64) {
     let when = SystemTime::now() - Duration::from_secs(hours * 3600 + 60);
     std::fs::File::options()
@@ -122,7 +128,11 @@ fn plan_and_dry_run_list_candidates_and_change_nothing() {
         let homebrew = fixture.home.join("Library/Caches/Homebrew");
         let scratch = fixture.agent.join("s/111");
         assert!(paths.contains(&homebrew.display().to_string()), "{paths:?}");
-        assert!(paths.contains(&scratch.display().to_string()), "{paths:?}");
+        assert_eq!(
+            paths.contains(&scratch.display().to_string()),
+            SCRATCH_CWDS_KNOWN,
+            "{paths:?}"
+        );
         assert!(
             paths
                 .iter()
@@ -136,10 +146,19 @@ fn plan_and_dry_run_list_candidates_and_change_nothing() {
             .map(|skip| skip["reason"].as_str().unwrap())
             .collect();
         assert!(reasons.contains(&"excluded_cache"), "{reasons:?}");
-        assert!(
+        // Without a process listing every idle scratchpad is kept, by rule.
+        assert_eq!(
+            reasons.contains(&"process_cwds_unknown"),
+            !SCRATCH_CWDS_KNOWN,
+            "{reasons:?}"
+        );
+        // The Aethyme-owned scratchpad (s/222) is recognised by walking it,
+        // which happens only after the process-cwd check has let it through.
+        assert_eq!(
             reasons
                 .iter()
                 .any(|reason| reason.starts_with("aethyme_owned")),
+            SCRATCH_CWDS_KNOWN,
             "{reasons:?}"
         );
     }
@@ -183,7 +202,11 @@ fn a_scheduled_run_applies_the_policy_writes_the_receipt_then_idles() {
             .join("Library/Caches/com.apple.Safari/old.db")
             .exists()
     );
-    assert!(!fixture.agent.join("s/111").exists());
+    assert_eq!(
+        fixture.agent.join("s/111").exists(),
+        !SCRATCH_CWDS_KNOWN,
+        "an idle scratchpad goes only when process working directories are known"
+    );
     assert!(
         fixture
             .agent
