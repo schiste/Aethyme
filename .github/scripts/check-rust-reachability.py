@@ -36,6 +36,14 @@ def staged_files():
         offset += 1
 
 
+def redundant_dev_dependencies(config):
+    """Only unconditional, identical requirements provide the same test dependency."""
+    regular = config.get("dependencies", {})
+    for name, spec in config.get("dev-dependencies", {}).items():
+        if regular.get(name) == spec and not (isinstance(spec, dict) and spec.get("optional")):
+            yield name
+
+
 def audit(files):
     rust = {p: data for p, data in files.items() if p.endswith(".rs")}
     manifests = {p: tomllib.loads(data.decode()) for p, data in files.items()
@@ -58,6 +66,8 @@ def audit(files):
                 if target in rust:
                     sources[target] = rust[target]
         code = b"\n".join(sorted(sources.values(), key=len))
+        for name in redundant_dev_dependencies(config):
+            yield f"{path}: redundant dev-dependency {name}"
         for table in [config, *config.get("target", {}).values()]:
             for section in ("dependencies", "dev-dependencies", "build-dependencies"):
                 for dep in table.get(section, {}):
@@ -84,6 +94,14 @@ def audit(files):
 
 
 def self_test():
+    duplicate = {
+        "dependencies": {"shared": {"workspace": True}, "extra": "1"},
+        "dev-dependencies": {"shared": {"workspace": True},
+                             "extra": {"version": "1", "features": ["derive"]},
+                             "only_for_tests": "1"},
+    }
+    if list(redundant_dev_dependencies(duplicate)) != ["shared"]:
+        raise SystemExit("Incorrect classification of overlapping dev-dependencies")
     sample = {
         "api/Cargo.toml": b'[package]\nname="api"',
         "api/src/lib.rs": b"pub fn downstream_api() {}",
