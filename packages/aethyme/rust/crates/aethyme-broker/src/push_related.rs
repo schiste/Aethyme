@@ -444,16 +444,7 @@ impl RawChange {
     }
 }
 
-fn parse_oid(text: &str) -> Option<[u8; 20]> {
-    if text.len() != 40 {
-        return None;
-    }
-    let mut oid = [0_u8; 20];
-    for (position, byte) in oid.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(text.get(position * 2..position * 2 + 2)?, 16).ok()?;
-    }
-    Some(oid)
-}
+use crate::main_graph::parse_oid;
 
 /// `git diff-tree -r --raw -z --no-renames from to`.
 pub(crate) fn diff_raw(root: &Path, from: &str, to: &str) -> Result<Vec<RawChange>, String> {

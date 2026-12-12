@@ -2912,31 +2912,7 @@ fn open_regular_file_nonblocking(path: &Path) -> std::io::Result<std::fs::File> 
     Ok(file)
 }
 
-fn same_regular_file_version(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
-    if !left.is_file()
-        || !right.is_file()
-        || left.len() != right.len()
-        || left
-            .modified()
-            .ok()
-            .zip(right.modified().ok())
-            .is_none_or(|(left, right)| left != right)
-    {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        left.dev() == right.dev()
-            && left.ino() == right.ino()
-            && left.ctime() == right.ctime()
-            && left.ctime_nsec() == right.ctime_nsec()
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
+use crate::gates::same_gate_file_version as same_regular_file_version;
 
 const GC_FILE_READ_CHUNK_BYTES: usize = 64 * 1024;
 const GC_METRICS_HEALTH_READ_LIMIT_BYTES: usize = 64 * 1024 * 1024;

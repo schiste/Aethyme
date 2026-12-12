@@ -1623,17 +1623,6 @@ pub(crate) fn running_gate_witnesses_until(
     mut expired: impl FnMut() -> bool,
     entry_budget: Option<usize>,
 ) -> Option<Vec<RunningGateWitness>> {
-    fn confirmed_absent_until(path: &Path, expired: &mut impl FnMut() -> bool) -> Option<bool> {
-        if expired() {
-            return None;
-        }
-        let absent = matches!(
-            std::fs::symlink_metadata(path),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound
-        );
-        (!expired()).then_some(absent)
-    }
-
     let run_dir = running_dir(main_root);
     let mut witnesses = Vec::new();
     let mut entries_seen = 0_usize;
@@ -1882,9 +1871,23 @@ fn verified_gate_owner_holder_checkout(text: &str) -> Option<PathBuf> {
     (process_start_time(pid)? == start).then_some(checkout)
 }
 
+pub(crate) fn confirmed_absent_until(
+    path: &Path,
+    expired: &mut impl FnMut() -> bool,
+) -> Option<bool> {
+    if expired() {
+        return None;
+    }
+    let absent = matches!(
+        std::fs::symlink_metadata(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    );
+    (!expired()).then_some(absent)
+}
+
 const GATE_PIDFILE_READ_LIMIT_BYTES: usize = 64 * 1024;
 
-fn same_gate_file_version(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
+pub(crate) fn same_gate_file_version(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
     if !left.is_file()
         || !right.is_file()
         || left.len() != right.len()
