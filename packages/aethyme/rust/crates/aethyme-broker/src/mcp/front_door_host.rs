@@ -30,6 +30,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -215,7 +216,7 @@ impl HubConnector {
             repo_root: None,
             from_worktree: false,
         };
-        let private = ProcessConnector::new(&plan, log_directory);
+        let private = ProcessConnector::new(&plan, log_directory).capped(MAX_PRIVATE_FALLBACKS);
         Self {
             plan,
             route,
@@ -234,6 +235,17 @@ pub(super) enum HubFailure {
 
 type Connected = (StdioChannel, Vec<u8>);
 
+/// How many private fallback processes one server may have at once.
+pub(super) const MAX_PRIVATE_FALLBACKS: usize = 8;
+
+/// The fallback reasons that mean "this server cannot be shared with this
+/// client" and so get a private process. Every other reason (a server that
+/// does not initialize, a busy or unhealthy one) is one a second process
+/// would repeat, so it stays a 503.
+fn private_fallback(reason: &str) -> bool {
+    matches!(reason, "protocol_version" | "upstream_restarting")
+}
+
 /// A hub fallback becomes a private server for this one session, as it does
 /// for `aethyme mcp hub` clients; any other failure stays a failure.
 pub(super) fn or_private(
@@ -244,6 +256,7 @@ pub(super) fn or_private(
     match outcome {
         Ok(connected) => Ok(connected),
         Err(HubFailure::Refused(reason)) => Err(reason),
+        Err(HubFailure::Fallback(reason)) if !private_fallback(&reason) => Err(reason),
         Err(HubFailure::Fallback(reason)) => {
             let _span = crate::phase_telemetry::span("mcp_front_door_hub_fallback");
             eprintln!(
@@ -320,6 +333,18 @@ const PROCESS_INITIALIZE_BUDGET: Duration = Duration::from_secs(30);
 struct SessionProcess {
     child: Option<Child>,
     stdin: Option<ChildStdin>,
+    /// Counts this process against its server's private-fallback cap.
+    _slot: Option<PrivateSlot>,
+}
+
+/// One live private fallback process of a server; frees its place when the
+/// session's process is dropped.
+struct PrivateSlot(Arc<AtomicUsize>);
+
+impl Drop for PrivateSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl Write for SessionProcess {
@@ -381,15 +406,37 @@ pub struct ProcessConnector {
     cwd: PathBuf,
     env: Vec<(OsString, OsString)>,
     log: PathBuf,
+    /// Hub-fallback processes only: how many are live, and the most allowed.
+    cap: Option<(Arc<AtomicUsize>, usize)>,
 }
 
 impl ProcessConnector {
+    /// The processes this connector starts count against `max` (shared with
+    /// nothing else); past it `connect` fails with `private_cap`.
+    fn capped(mut self, max: usize) -> Self {
+        self.cap = Some((Arc::new(AtomicUsize::new(0)), max));
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_parts(argv: Vec<String>, cwd: PathBuf, log: PathBuf, max: usize) -> Self {
+        Self {
+            argv,
+            cwd,
+            env: Vec::new(),
+            log,
+            cap: None,
+        }
+        .capped(max)
+    }
+
     fn new(plan: &Plan, log_directory: PathBuf) -> Self {
         Self {
             argv: plan.resolution.argv.clone(),
             cwd: plan.cwd.clone(),
             env: plan.environment.0.clone(),
             log: log_directory.join(format!("process-{}.log", plan.key_short)),
+            cap: None,
         }
     }
 }
@@ -422,6 +469,16 @@ impl StdioConnector for ProcessConnector {
         if self.argv.is_empty() {
             return Err("empty_argv".into());
         }
+        let slot = match &self.cap {
+            Some((live, max)) => {
+                if live.fetch_add(1, Ordering::AcqRel) >= *max {
+                    live.fetch_sub(1, Ordering::AcqRel);
+                    return Err("private_cap".into());
+                }
+                Some(PrivateSlot(Arc::clone(live)))
+            }
+            None => None,
+        };
         let log = open_capped_log(&self.log)
             .map_err(|error| format!("upstream_log:{:?}", error.kind()))?;
         let mut child = Command::new(&self.argv[0])
@@ -444,6 +501,7 @@ impl StdioConnector for ProcessConnector {
         let mut process = SessionProcess {
             child: Some(child),
             stdin: Some(stdin),
+            _slot: slot,
         };
         let mut line = initialize.to_vec();
         line.push(b'\n');

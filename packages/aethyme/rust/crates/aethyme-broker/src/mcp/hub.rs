@@ -1897,6 +1897,43 @@ fn attach_client(
     stream: &mut UnixStream,
     reader: &mut BufReader<UnixStream>,
 ) -> Option<(ClientId, Arc<Upstream>)> {
+    let mut sibling = None;
+    let attached = attach_client_to(hub, upstream, stream, reader, &mut sibling);
+    if attached.is_none()
+        && let Some(sibling) = sibling
+    {
+        settle_unattached_sibling(hub, &sibling);
+    }
+    attached
+}
+
+/// A sibling a client failed to attach to (it fell back, or the stream
+/// broke) must not outlive its use: one whose initialize failed is stopped
+/// and marked unhealthy, which frees its slot under the cap; any other starts
+/// its idle clock when nothing is attached, so the reaper stops it.
+fn settle_unattached_sibling(hub: &Arc<Hub>, sibling: &Arc<Upstream>) {
+    let failed = match &lock(&sibling.state).init {
+        Init::Failed(reason) => Some(reason.clone()),
+        _ => None,
+    };
+    if let Some(reason) = failed {
+        hub.mark_unhealthy(sibling, &reason);
+        stop_upstream(hub, sibling, &reason);
+        return;
+    }
+    let mut state = lock(&sibling.state);
+    if state.clients.is_empty() && !state.stopped {
+        state.idle_since = Some(Instant::now());
+    }
+}
+
+fn attach_client_to(
+    hub: &Arc<Hub>,
+    upstream: &Arc<Upstream>,
+    stream: &mut UnixStream,
+    reader: &mut BufReader<UnixStream>,
+    sibling: &mut Option<Arc<Upstream>>,
+) -> Option<(ClientId, Arc<Upstream>)> {
     stream.write_all(&hello_reply(true, None)).ok()?;
     stream.set_read_timeout(Some(FIRST_MESSAGE_TIMEOUT)).ok()?;
     let line = read_message(reader).ok()??;
@@ -1918,6 +1955,14 @@ fn attach_client(
             )),
         );
     };
+    if requested
+        .as_deref()
+        .is_some_and(|version| !valid_protocol(version))
+    {
+        // Never a key, an event or a process for a value no client sends.
+        fallback(stream, "protocol_version");
+        return None;
+    }
     let mut upstream = Arc::clone(upstream);
     let mut split = false;
     let result = loop {
@@ -1934,8 +1979,9 @@ fn attach_client(
         // Another client's version: it gets an upstream of its own instead of
         // being refused (and, behind the front door, answered with a 503).
         match protocol_upstream(hub, &upstream, requested.as_deref()) {
-            Ok(sibling) => {
-                upstream = sibling;
+            Ok(found) => {
+                *sibling = Some(Arc::clone(&found));
+                upstream = found;
                 split = true;
             }
             Err(reason) => {
@@ -2000,6 +2046,15 @@ fn attach_client(
         .then_some((id, Arc::clone(upstream)))
 }
 
+/// What a client may send as `protocolVersion` and still get an upstream of
+/// its own: 1 to 32 of `[0-9A-Za-z._-]` (real versions are dates).
+fn valid_protocol(version: &str) -> bool {
+    (1..=32).contains(&version.len())
+        && version
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
 /// A client-supplied token kept short and printable for an audit event.
 fn printable(text: &str) -> String {
     text.chars()
@@ -2019,8 +2074,10 @@ fn protocol_upstream(
     requested: Option<&str>,
 ) -> Result<Arc<Upstream>, String> {
     let _span = crate::phase_telemetry::span("mcp_hub_protocol_split");
+    // An absent version and a client's literal "none" are different keys.
+    let encoded = requested.map_or_else(|| "-".to_string(), |version| format!("v:{version}"));
     let version = requested.unwrap_or("none");
-    let digest = Sha256::digest(format!("{}\0{version}", base.family).as_bytes());
+    let digest = Sha256::digest(format!("{}\0{encoded}", base.family).as_bytes());
     let key = format!("{digest:x}")[..16].to_string() + "~" + &base.family;
     let created = {
         let mut state = lock(&hub.state);

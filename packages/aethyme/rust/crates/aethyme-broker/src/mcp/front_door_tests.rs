@@ -19,8 +19,8 @@ use super::front_door::{
     StopHandle, TokenStore, TrustedServerResolver, UpstreamAddr, constant_time_eq,
 };
 use super::front_door_host::{
-    HostResolver, HubFailure, http_identity, is_front_door_command, or_private, run_start,
-    run_stop, verify_front_door,
+    HostResolver, HubFailure, ProcessConnector, http_identity, is_front_door_command, or_private,
+    run_start, run_stop, verify_front_door,
 };
 use super::jsonrpc::read_message;
 use super::listen::Listeners;
@@ -793,6 +793,54 @@ fn a_hub_fallback_serves_the_session_privately_instead_of_a_503() {
     assert_eq!(reply["result"]["upstream"], 1, "{reply}");
     assert_eq!(private.attaches.load(Ordering::SeqCst), 1);
     assert_eq!(door.status()["sessions"], 1);
+}
+
+#[test]
+fn only_sharing_fallbacks_start_a_private_server() {
+    let private = FakeConnector::new();
+    for reason in [
+        "initialize_timeout",
+        "upstream_initialize_error:-32000",
+        "upstream_busy",
+        "unhealthy",
+    ] {
+        let outcome = Err(HubFailure::Fallback(reason.to_string()));
+        let failed = or_private(outcome, private.as_ref(), b"{}");
+        assert_eq!(failed.err().as_deref(), Some(reason));
+    }
+    assert_eq!(private.attaches.load(Ordering::SeqCst), 0);
+    for reason in ["protocol_version", "upstream_restarting"] {
+        let outcome = Err(HubFailure::Fallback(reason.to_string()));
+        assert!(or_private(outcome, private.as_ref(), br#"{"id":1}"#).is_ok());
+    }
+    assert_eq!(private.attaches.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn private_fallback_processes_are_capped_per_server_and_freed_when_dropped() {
+    let directory = tempfile::tempdir().unwrap();
+    // `cat` answers the initialize line by echoing it, which is all a
+    // session needs to open.
+    let private = ProcessConnector::from_parts(
+        vec!["cat".to_string()],
+        directory.path().to_path_buf(),
+        directory.path().join("private.log"),
+        2,
+    );
+    let fall_back = || {
+        or_private(
+            Err(HubFailure::Fallback("protocol_version".into())),
+            &private,
+            br#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#,
+        )
+    };
+    let first = fall_back().unwrap_or_else(|reason| panic!("{reason}: first private session"));
+    let second = fall_back().unwrap_or_else(|reason| panic!("{reason}: second private session"));
+    assert_eq!(fall_back().err().as_deref(), Some("private_cap"));
+    drop(first);
+    let third = fall_back().unwrap_or_else(|reason| panic!("{reason}: a freed place is reusable"));
+    assert_eq!(fall_back().err().as_deref(), Some("private_cap"));
+    drop((second, third));
 }
 
 #[test]

@@ -289,8 +289,14 @@ agent to the host's hub instead of starting its own server:
   asking another version is attached to a sibling upstream of the same server
   for that version (started on first use, shared by every later client of that
   version, and reaped, backed off and marked unhealthy like any upstream). A
-  server has at most three such upstreams at once; a client past the cap gets
-  `fallback` with reason `protocol_version` and runs privately as above.
+  server has at most three such upstreams at once; a client past the cap, or
+  one whose `protocolVersion` is not 1 to 32 of `[0-9A-Za-z._-]`, gets
+  `fallback` with reason `protocol_version` and runs privately as above. A
+  client with no version and one that sends the word `none` get different
+  upstreams. A sibling whose initialize fails or times out is stopped and
+  marked unhealthy (its slot under the cap is freed; clients of that version
+  then get `fallback` with reason `unhealthy`); one nobody is attached to is
+  reaped when idle.
 - The hub initializes every upstream itself, with `capabilities: {}` and its
   own `clientInfo` (`aethyme-mcp-hub`), whatever the first client declared,
   and answers every client's `initialize` from the cached result (the
@@ -592,8 +598,11 @@ one HTTP session is one hub client of the single upstream, and the id works
 only on its own path. When the hub answers `fallback` (a server already at
 its cap of protocol-version upstreams, an upstream restarting), the front door
 runs the server privately for that one session, as it does for
-`front_door_upstream = "process"`, instead of answering 503; a refusal or an
-unreachable hub is still 503 with the reason. There is no server-initiated
+`front_door_upstream = "process"`, instead of answering 503, but only for the
+reasons `protocol_version` and `upstream_restarting`, and at most 8 such
+processes per server (`private_cap`, a 503, past that). Every other fallback
+(`initialize_timeout`, `upstream_initialize_error:*`, `upstream_busy`,
+`unhealthy`), a refusal and an unreachable hub are still 503 with the reason. There is no server-initiated
 stream for these (`GET` is 405). A lost upstream answers the waiting request with a retryable JSON-RPC
 error and ends the session; the client's next request gets 404 and it
 initializes again.
