@@ -84,7 +84,7 @@ pub fn install_bridge(repo: &Path) -> Result<Vec<LocalAction>, String> {
         .into_iter()
         .map(|relative| {
             let path = repo.join(relative);
-            let existing = std::fs::read_to_string(&path).unwrap_or_default();
+            let existing = read_optional(&path)?.unwrap_or_default();
             let updated = upsert_block(&existing, BRIDGE_BEGIN, BRIDGE_END, BRIDGE_BLOCK)?;
             let action = if existing == updated {
                 "unchanged"
@@ -281,7 +281,7 @@ fn ensure_local_excludes(repo: &Path) -> Result<(), String> {
     } else {
         repo.join(reported)
     };
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let existing = read_optional(&path)?.unwrap_or_default();
     let updated = upsert_block(&existing, EXCLUDE_BEGIN, EXCLUDE_END, &exclude_block())?;
     if existing != updated {
         write_file(&path, &updated)?;
@@ -298,7 +298,7 @@ fn write_local_target(
 ) -> Result<LocalAction, String> {
     let path = repo.join(relative);
     ensure_no_symlink_in_path(repo, &path)?;
-    let existing = std::fs::read_to_string(&path).ok();
+    let existing = read_optional(&path)?;
     let action = if existing.as_deref() == Some(content) {
         "unchanged"
     } else if path.exists() {
@@ -320,6 +320,14 @@ fn write_local_target(
         path: relative.to_string(),
         action,
     })
+}
+
+fn read_optional(path: &Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
 }
 
 fn write_file(path: &Path, content: &str) -> Result<(), String> {
@@ -376,6 +384,20 @@ fn git_ignored(repo: &Path, relative: &str) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_policy_is_never_replaced() {
+        let dir = std::env::temp_dir().join(format!("bridge-read-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("AGENTS.md");
+        std::fs::write(&path, [255]).unwrap();
+        assert!(install_bridge(&dir).unwrap_err().contains("AGENTS.md"));
+        assert!(write_local_target(&dir, "AGENTS.md", "replacement", true, false).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), [255]);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(read_optional(&path).unwrap(), None);
+        std::fs::remove_dir(&dir).unwrap();
+    }
     use crate::bridge::{bridge_block_is_valid, strip_appended_bridge};
 
     /// A local-only deployment's whole claim is that the clone is unchanged, so
