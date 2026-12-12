@@ -120,10 +120,26 @@ impl VcsBackend {
     }
 
     pub(crate) fn forget_workspace(self, repository_root: &Path, name: &str) -> Result<(), String> {
+        self.forget_workspace_within(repository_root, name, JJ_FORGET_LOCK_WAIT)
+    }
+
+    /// [`Self::forget_workspace`] giving up after `wait` for the workspace
+    /// lock. Forgetting runs in cleanup and retirement while they hold the
+    /// repository lifecycle lock; a `jj workspace add` of a large checkout on
+    /// a slow volume holds the workspace lock for minutes, and an unbounded
+    /// wait here kept every `broker start` queued behind one retirement for
+    /// 40 to 50 minutes. The caller preserves the checkout and tries again on
+    /// a later pass.
+    pub(crate) fn forget_workspace_within(
+        self,
+        repository_root: &Path,
+        name: &str,
+        wait: Duration,
+    ) -> Result<(), String> {
         if self == Self::GitOnly {
             return Ok(());
         }
-        let _lock = jj_workspace_lock(repository_root)?;
+        let _lock = jj_workspace_lock_within(repository_root, wait)?;
         run_jj_in_canonical_checkout(repository_root, &["workspace", "forget", name]).map(|_| ())
     }
 
@@ -171,6 +187,43 @@ fn colocation_status_is_enabled(status: &str) -> bool {
     status
         .to_ascii_lowercase()
         .contains("currently colocated with git")
+}
+
+/// How long a forget waits for the workspace lock before reporting it busy.
+const JJ_FORGET_LOCK_WAIT: Duration = Duration::from_secs(10);
+
+/// The workspace lock, waiting at most `wait`: `Err` naming the busy lock
+/// after that, so a holder of the lifecycle lock never queues behind a slow
+/// workspace add.
+fn jj_workspace_lock_within(
+    repository_root: &Path,
+    wait: Duration,
+) -> Result<std::fs::File, String> {
+    let lock_dir = repository_root.join(".aethyme/run");
+    fs::create_dir_all(&lock_dir).map_err(|error| error.to_string())?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(lock_dir.join("jj-workspace.lock"))
+        .map_err(|error| error.to_string())?;
+    let _span = crate::phase_telemetry::span("jj_workspace_lock_bounded_wait");
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.to_string()),
+        }
+        if std::time::Instant::now() >= deadline {
+            crate::phase_telemetry::add("jj_workspace_lock_busy_gave_up", Duration::ZERO);
+            return Err(
+                "the JJ workspace lock is busy (a workspace add is running); try again later"
+                    .into(),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn jj_workspace_lock(repository_root: &Path) -> Result<std::fs::File, String> {
@@ -322,6 +375,20 @@ pub(crate) fn workspace_name(worktree: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// A forget (run under the lifecycle lock by cleanup and retirement)
+    /// must give up while a workspace add holds the lock, not queue behind it.
+    #[test]
+    fn a_forget_gives_up_while_a_workspace_add_holds_the_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let _held = jj_workspace_lock(root.path()).unwrap();
+        let started = std::time::Instant::now();
+        let error = VcsBackend::JjColocated
+            .forget_workspace_within(root.path(), "gone", Duration::from_millis(200))
+            .unwrap_err();
+        assert!(error.contains("busy"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
     use super::*;
 
     #[test]
