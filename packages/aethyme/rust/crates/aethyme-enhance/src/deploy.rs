@@ -56,7 +56,7 @@ pub enum PolicyProvenance {
     Unmanaged,
 }
 
-fn is_executable(relative_path: &str) -> bool {
+pub(crate) fn is_executable(relative_path: &str) -> bool {
     Path::new(relative_path)
         .extension()
         .map(|ext| ext == "sh")
@@ -385,6 +385,13 @@ fn drop_stale_generated_agents_override(repo: &Path) -> Result<Option<DeployActi
     }))
 }
 
+pub(crate) fn settings_has_hook(settings: &Value) -> bool {
+    settings
+        .get("hooks")
+        .and_then(|hooks| hooks.get("SessionStart"))
+        .is_some_and(settings_has_hook_entry)
+}
+
 fn settings_has_hook_entry(session_start: &Value) -> bool {
     let Some(entries) = session_start.as_array() else {
         return false;
@@ -652,17 +659,7 @@ pub fn verify(repo: &Path) -> Result<Vec<VerifyResult>, String> {
                 policy_provenance: None,
             }),
             Ok(settings) => {
-                let empty = Value::object();
-                let hooks = match settings.get("hooks") {
-                    Some(v) if v.truthy() => v,
-                    _ => &empty,
-                };
-                let empty_list = Value::Array(vec![]);
-                let session_start = match hooks.get("SessionStart") {
-                    Some(v) if v.truthy() => v,
-                    _ => &empty_list,
-                };
-                let installed = settings_has_hook_entry(session_start);
+                let installed = settings_has_hook(&settings);
                 out.push(VerifyResult {
                     relative_path: settings_label,
                     required: false,
@@ -854,6 +851,18 @@ pub fn refresh_status(repo: &Path) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hook_detection_requires_the_session_start_entry() {
+        let unrelated =
+            pyjson::loads(r#"{"note":".claude/hooks/aethyme-load-context.sh"}"#).unwrap();
+        assert!(!settings_has_hook(&unrelated));
+        let mut settings = Value::object();
+        assert!(add_session_start_hook(&mut settings));
+        assert!(settings_has_hook(&settings));
+        assert!(is_executable(".codex/skills/aethyme/aethyme-explore"));
+        assert!(!is_executable("notes-about-aethyme-explore"));
+    }
 
     #[test]
     fn verdicts_cover_all_verification_flag_combinations() {
