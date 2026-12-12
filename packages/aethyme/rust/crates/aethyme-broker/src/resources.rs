@@ -5913,7 +5913,9 @@ fn holder_process_is_gone(pid: i64) -> bool {
     // delivering a signal, taking the pid by value. It dereferences no pointer
     // this crate owns, so `pid` only has to be a valid i32.
     if unsafe { libc::kill(pid, 0) } == 0 {
-        return false;
+        // An exited holder its parent never reaped still answers signal 0,
+        // yet can never renew or release the lease: it is gone.
+        return !crate::broker::pid_alive(i64::from(pid));
     }
     std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
@@ -10229,5 +10231,23 @@ mod tests {
                 .all(|lease| lease.state == HostLeaseState::Quarantined)
         );
         assert!(leases.iter().all(|lease| lease.allocations.len() == 1));
+    }
+
+    /// A holder that exited but was never reaped answers signal 0; it can
+    /// never renew or release, so its lease must read as stranded, not held.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_zombie_holder_is_gone() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = i64::from(child.id());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while crate::broker::pid_alive(pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // SAFETY: signal 0 only probes; an unreaped zombie still answers it.
+        assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, 0);
+        assert!(holder_process_is_gone(pid));
+        child.wait().unwrap();
+        assert!(!holder_process_is_gone(i64::from(std::process::id())));
     }
 }

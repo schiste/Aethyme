@@ -8476,6 +8476,12 @@ impl Broker {
         // reservation guarantees no other start uses this path or branch.
         crate::start_reservation::run_before_add_hook(&worktree_path, &branch);
         let add_started = std::time::Instant::now();
+        // An agent waits on this checkout: unattended bulk deleters on its
+        // volume yield the disk (the same marker a preparation step leaves)
+        // until the add is done.
+        let _foreground_io = worktree_path
+            .parent()
+            .and_then(|parent| crate::foreground_io::ForegroundIoMark::enter("start", parent));
         let added = timed_start_phase(&mut phase_timings_ms, "git_worktree_add", || {
             if vcs_backend == crate::vcs::VcsBackend::JjColocated {
                 vcs_backend
@@ -8497,6 +8503,7 @@ impl Broker {
             }
         });
         let add_elapsed = add_started.elapsed();
+        drop(_foreground_io);
         let split = |rollback: Option<&str>| {
             serde_json::json!({
                 "reserve_held_ms": u64::try_from(reserve_held.as_millis()).unwrap_or(u64::MAX),

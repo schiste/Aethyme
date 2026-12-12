@@ -167,18 +167,7 @@ pub(crate) fn device_of(_path: &Path) -> Option<u64> {
 
 #[cfg(unix)]
 fn process_alive(pid: u32) -> bool {
-    let Ok(pid) = libc::pid_t::try_from(pid) else {
-        return false;
-    };
-    if pid <= 0 {
-        return false;
-    }
-    // SAFETY: `kill` with signal 0 checks existence and permission without
-    // delivering a signal; it takes the pid by value and touches no memory.
-    if unsafe { libc::kill(pid, 0) } == 0 {
-        return true;
-    }
-    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    crate::blockers::process_alive(i64::from(pid))
 }
 
 #[cfg(not(unix))]

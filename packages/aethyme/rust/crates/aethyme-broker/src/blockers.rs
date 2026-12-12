@@ -1643,8 +1643,12 @@ fn short(tree: &str) -> &str {
     &tree[..12.min(tree.len())]
 }
 
-/// Whether `pid` names a process that still exists. `EPERM` means it exists
-/// under another user, which is still alive for every purpose here.
+/// Whether `pid` names a process that still exists and has not exited.
+/// `EPERM` means it exists under another user, which is still alive for every
+/// purpose here. A zombie (exited, not yet reaped by a parent that is itself
+/// stuck) answers `kill(pid, 0)` like a live process, yet it holds nothing and
+/// will never act: it reads as dead, so a lifecycle lock record, ticket or
+/// writer holder naming one is not waited behind.
 pub(crate) fn process_alive(pid: i64) -> bool {
     let Ok(pid) = i32::try_from(pid) else {
         return false;
@@ -1656,7 +1660,7 @@ pub(crate) fn process_alive(pid: i64) -> bool {
     // delivering a signal, taking the pid by value. It dereferences no pointer
     // this crate owns, so `pid` only has to be a valid i32.
     if unsafe { libc::kill(pid, 0) } == 0 {
-        return true;
+        return crate::broker::pid_alive(i64::from(pid));
     }
     std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
