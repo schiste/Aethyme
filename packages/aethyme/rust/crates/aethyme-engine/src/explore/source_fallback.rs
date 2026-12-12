@@ -998,6 +998,79 @@ fn best_passages<'a>(
         .collect()
 }
 
+#[derive(serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum LineRef<'a> {
+    Definition {
+        line: u32,
+        end_line: u32,
+        symbol: &'a str,
+        symbol_kind: &'a str,
+    },
+    Match {
+        line: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        end_line: Option<u32>,
+    },
+    DefinitionLine {
+        line: u32,
+    },
+}
+
+impl<'a> LineRef<'a> {
+    fn definition(def: &'a Definition, end_line: u32) -> Self {
+        Self::Definition {
+            line: def.start_line,
+            end_line,
+            symbol: &def.name,
+            symbol_kind: &def.kind,
+        }
+    }
+
+    fn covers(&self, location: u32) -> bool {
+        let (start, end) = match *self {
+            Self::Definition { line, end_line, .. }
+            | Self::Match {
+                line,
+                end_line: Some(end_line),
+            } => (line, end_line),
+            Self::DefinitionLine { line }
+            | Self::Match {
+                line,
+                end_line: None,
+            } => (line, line),
+        };
+        (start..=end.max(start)).contains(&location)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn typed_line_references_preserve_range_and_singleton_shapes() {
+    use serde_json::json;
+    let single = LineRef::Match {
+        line: 3,
+        end_line: None,
+    };
+    assert_eq!(json!(single), json!({"kind":"match","line":3}));
+    assert!(single.covers(3) && !single.covers(4));
+    let def = LineRef::Definition {
+        line: 4,
+        end_line: 8,
+        symbol: "run",
+        symbol_kind: "fn",
+    };
+    assert_eq!(
+        json!(def),
+        json!({"kind":"definition","line":4,"end_line":8,"symbol":"run","symbol_kind":"fn"})
+    );
+    assert!(def.covers(4) && def.covers(8) && !def.covers(9));
+    assert_eq!(
+        json!(LineRef::DefinitionLine { line: 1 }),
+        json!({"kind":"definition_line","line":1})
+    );
+}
+
 fn rank(
     query: &QueryTerms,
     files: &[ScannedFile],
@@ -1093,59 +1166,46 @@ fn rank(
         .take(max_hits)
         .map(|(score, file, matched, coverage, symbol)| {
             let window = best_window(&file.lines, idf);
-            let mut line_refs: Vec<serde_json::Value> = Vec::new();
-            let covered = |refs: &[serde_json::Value], line: u32| {
-                refs.iter().any(|existing| {
-                    let start = existing["line"].as_u64().unwrap_or(0) as u32;
-                    let end = existing["end_line"].as_u64().unwrap_or(0) as u32;
-                    (start..=end.max(start)).contains(&line)
-                })
-            };
-            // The definition that best covers the request leads, then the
-            // densest window outside it, then the next-best definition, then
-            // the definition whose name best matches the request.
+            let mut line_refs = Vec::new();
+            let covered = |refs: &[LineRef<'_>], line: u32| refs.iter().any(|r| r.covers(line));
+            // Highest coverage first, then the best window and uncovered definitions.
             let passages = best_passages(file, query, idf);
-            let passage_ref = |(definition, end): &(&Definition, u32)| {
-                serde_json::json!({
-                    "line": definition.start_line,
-                    "end_line": end,
-                    "kind": "definition",
-                    "symbol": definition.name,
-                    "symbol_kind": definition.kind,
-                })
-            };
-            line_refs.extend(passages.first().map(passage_ref));
+            if let Some((def, end)) = passages.first() {
+                line_refs.push(LineRef::definition(def, *end));
+            }
             if let Some((start, end, _, _)) = window
                 && !(covered(&line_refs, start) && covered(&line_refs, end))
             {
-                line_refs
-                    .push(serde_json::json!({"line": start, "end_line": end, "kind": "match"}));
+                line_refs.push(LineRef::Match {
+                    line: start,
+                    end_line: Some(end),
+                });
             }
-            if let Some(second) = passages.get(1)
-                && !covered(&line_refs, second.0.start_line)
+            if let Some((def, end)) = passages.get(1)
+                && !covered(&line_refs, def.start_line)
             {
-                line_refs.push(passage_ref(second));
+                line_refs.push(LineRef::definition(def, *end));
             }
             if let Some(symbol) = &symbol
                 && !covered(&line_refs, symbol.definition.start_line)
             {
-                line_refs.push(serde_json::json!({
-                    "line": symbol.definition.start_line,
-                    "end_line": symbol.definition.end_line,
-                    "kind": "definition",
-                    "symbol": symbol.definition.name,
-                    "symbol_kind": symbol.definition.kind,
-                }));
+                line_refs.push(LineRef::definition(
+                    symbol.definition,
+                    symbol.definition.end_line,
+                ));
             }
             if let Some(line) = file.lines.iter().find(|line| line.definition)
                 && !covered(&line_refs, line.line)
             {
-                line_refs.push(serde_json::json!({"line": line.line, "kind": "definition_line"}));
+                line_refs.push(LineRef::DefinitionLine { line: line.line });
             }
             if line_refs.is_empty()
                 && let Some(line) = file.lines.first()
             {
-                line_refs.push(serde_json::json!({"line": line.line, "kind": "match"}));
+                line_refs.push(LineRef::Match {
+                    line: line.line,
+                    end_line: None,
+                });
             }
             line_refs.truncate(MAX_LINE_REFS);
 
