@@ -30,6 +30,7 @@ mod artifact_use_reconcile;
 mod atomic_file;
 pub mod attribution;
 pub mod audit;
+mod background_config;
 pub mod base_incidents;
 mod blockers;
 pub mod boundaries;

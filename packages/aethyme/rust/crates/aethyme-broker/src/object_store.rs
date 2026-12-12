@@ -68,7 +68,7 @@ fn shell_quote(value: &str) -> String {
 }
 
 fn maintenance_enabled() -> bool {
-    std::env::var(MAINTENANCE_ENV).map_or(true, |value| value.trim() != "0")
+    crate::background_config::enabled(MAINTENANCE_ENV)
 }
 
 impl Broker {
