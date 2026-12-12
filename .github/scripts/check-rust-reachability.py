@@ -1,5 +1,6 @@
 """Conservative Rust checks on the Git index. Run after staging, before Cargo."""
 import os
+import runpy
 import re
 import subprocess
 import sys
@@ -130,7 +131,15 @@ def self_test():
 
 if __name__ == "__main__":
     self_test()
-    errors = list(audit(dict(staged_files())))
+    files = dict(staged_files())
+    errors = list(audit(files))
+    # Discover only tracked rules, without importing test fixtures or local files.
+    rules = subprocess.check_output(["git", "ls-files", "-z", "--", ".github/scripts/rust_checks/*.py"])
+    for path in rules.split(b"\0"):
+        if path:
+            rule = runpy.run_path(os.fsdecode(path))
+            rule["self_test"]()
+            errors.extend(rule["audit"](files))
     for error in errors:
         print(ROOT + error, file=sys.stderr)
     sys.exit(bool(errors))

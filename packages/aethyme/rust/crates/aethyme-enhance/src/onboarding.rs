@@ -3109,11 +3109,8 @@ const ONBOARDING_REPO_OVERRIDE_KEYS: &[&str] = &[
 ];
 const ONBOARDING_SUMMON_OVERRIDE_KEYS: &[&str] = &["description", "recommended_when", "skip_when"];
 
-fn unknown_override_errors(payload: &Value) -> Vec<String> {
+fn unknown_override_errors(entries: &[(String, Value)]) -> Vec<String> {
     let mut errors = Vec::new();
-    let Some(entries) = payload.as_object() else {
-        return errors;
-    };
     for (key, value) in entries {
         if !ONBOARDING_OVERRIDE_KEYS.contains(&key.as_str()) {
             errors.push(format!(
@@ -3155,10 +3152,10 @@ fn load_overrides_from_text(text: &str) -> Value {
     let Ok(mut payload) = pyjson::loads(text) else {
         return invalid_override();
     };
-    if !payload.is_object() {
+    let Some(entries) = payload.as_object() else {
         return invalid_override();
-    }
-    if !unknown_override_errors(&payload).is_empty() {
+    };
+    if !unknown_override_errors(entries).is_empty() {
         return invalid_override();
     }
     payload.set("_source", Value::str(ONBOARDING_OVERRIDE_PATH));
@@ -3296,7 +3293,7 @@ fn validate_override_text(text: &str) -> Value {
             ]);
         }
     };
-    if !payload.is_object() {
+    let Some(entries) = payload.as_object() else {
         return obj(vec![
             ("ok", Value::Bool(false)),
             ("exists", Value::Bool(true)),
@@ -3306,13 +3303,9 @@ fn validate_override_text(text: &str) -> Value {
                 Value::Array(vec![Value::str("override root must be a JSON object")]),
             ),
         ]);
-    }
+    };
     let mut errors: Vec<Value> = Vec::new();
-    errors.extend(
-        unknown_override_errors(&payload)
-            .into_iter()
-            .map(Value::str),
-    );
+    errors.extend(unknown_override_errors(entries).into_iter().map(Value::str));
     if let Some(notes) = payload.get("notes") {
         let valid = match notes {
             Value::Null => true,
