@@ -3930,15 +3930,23 @@ fn path_bytes(path: &Path) -> Vec<u8> {
 }
 
 fn collect_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let path = entry.path();
-        // rglob descends into directories (not through symlinked dirs).
-        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        out.push(path.clone());
-        if is_dir {
-            collect_recursive(&path, out)?;
+    // Both consumers sort the inventory. Finish each directory before
+    // opening the next one so descriptor use is independent of depth.
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        let entries =
+            std::fs::read_dir(&current).map_err(|e| format!("{}: {e}", current.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("{}: {e}", current.display()))?;
+            let path = entry.path();
+            if entry
+                .file_type()
+                .map_err(|e| format!("{}: {e}", path.display()))?
+                .is_dir()
+            {
+                pending.push(path.clone());
+            }
+            out.push(path);
         }
     }
     Ok(())
@@ -3946,6 +3954,24 @@ fn collect_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn directory_walk_is_complete_and_does_not_follow_links() {
+        let root = std::env::temp_dir().join(format!("onboarding-depth-{}", std::process::id()));
+        let mut path = root.clone();
+        for _ in 0..64 {
+            path.push("d");
+        }
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("end"), "fixture").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&root, path.join("link")).unwrap();
+        let mut seen = Vec::new();
+        super::collect_recursive(&root, &mut seen).unwrap();
+        assert_eq!(seen.len(), 65 + usize::from(cfg!(unix)));
+        assert!(seen.contains(&path.join("end")));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     use super::*;
 
     fn write(path: &Path, content: &str) {
