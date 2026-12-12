@@ -226,16 +226,19 @@ pub fn verify(repo: &Path) -> Result<Vec<String>, String> {
         )),
         Err(_) => problems.push(format!("missing {SETTINGS_FILE}")),
     }
-    for relative in [
+    let checks = [
         LOCAL_MARKER_PATH,
         LOCAL_POLICY_PATH,
         ".codex/skills/aethyme/SKILL.md",
         ".claude/skills/aethyme/SKILL.md",
         SETTINGS_FILE,
-    ] {
-        if repo.join(relative).exists() && !git_ignored(repo, relative)? {
-            problems.push(format!("local artifact is not Git-ignored: {relative}"));
-        }
+    ];
+    let existing: Vec<_> = checks
+        .into_iter()
+        .filter(|path| repo.join(path).exists())
+        .collect();
+    for relative in unignored_targets(repo, &existing)? {
+        problems.push(format!("local artifact is not Git-ignored: {relative}"));
     }
     Ok(problems)
 }
@@ -253,10 +256,7 @@ fn refuse_tracked_local_targets(repo: &Path) -> Result<(), String> {
     );
     targets.extend([LOCAL_MARKER_PATH.into(), LOCAL_POLICY_PATH.into()]);
     targets.push(SETTINGS_FILE.into());
-    let tracked = targets
-        .into_iter()
-        .filter(|path| git_tracked(repo, path).unwrap_or(false))
-        .collect::<Vec<_>>();
+    let tracked = tracked_targets(repo, &targets)?;
     if tracked.is_empty() {
         Ok(())
     } else {
@@ -360,27 +360,98 @@ fn ensure_executable(path: &Path) -> Result<(), String> {
     }
 }
 
-fn git_tracked(repo: &Path, relative: &str) -> Result<bool, String> {
+fn tracked_targets(repo: &Path, targets: &[String]) -> Result<Vec<String>, String> {
     let output = Command::new("git")
-        .args(["ls-files", "--error-unmatch", "--", relative])
+        .args(["ls-files", "-z", "--"])
+        .args(targets)
         .current_dir(repo)
         .output()
-        .map_err(|error| format!("inspect tracked path {relative}: {error}"))?;
-    Ok(output.status.success())
+        .map_err(|error| format!("inspect tracked targets: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "inspect tracked targets: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let names: Vec<_> = output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+        .collect();
+    Ok(targets
+        .iter()
+        .filter(|target| {
+            names.iter().any(|name| {
+                *name == target.as_bytes()
+                    || name
+                        .strip_prefix(target.as_bytes())
+                        .is_some_and(|suffix| suffix.starts_with(b"/"))
+            })
+        })
+        .cloned()
+        .collect())
 }
 
-fn git_ignored(repo: &Path, relative: &str) -> Result<bool, String> {
-    let status = Command::new("git")
-        .args(["check-ignore", "--quiet", "--", relative])
+// All names here are fixed ASCII deploy targets. Status 1 means no
+// matches, while other nonzero statuses indicate a Git failure.
+fn unignored_targets<'a>(repo: &Path, targets: &[&'a str]) -> Result<Vec<&'a str>, String> {
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let output = Command::new("git")
+        .args(["check-ignore", "--"])
+        .args(targets)
         .current_dir(repo)
-        .status()
-        .map_err(|error| format!("inspect ignored path {relative}: {error}"))?;
-    Ok(status.success())
+        .output()
+        .map_err(|error| format!("inspect ignored targets: {error}"))?;
+    if !matches!(output.status.code(), Some(0 | 1)) {
+        return Err(format!(
+            "inspect ignored targets: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let ignored = String::from_utf8(output.stdout)
+        .map_err(|error| format!("inspect ignored targets: {error}"))?;
+    Ok(targets
+        .iter()
+        .copied()
+        .filter(|target| !ignored.lines().any(|name| name == *target))
+        .collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tracked_targets_preserve_request_order_and_fail_on_git_errors() {
+        let dir = std::env::temp_dir().join(format!("tracked-targets-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let paths = vec!["z".to_owned(), "not tracked".to_owned(), "a".to_owned()];
+        assert!(tracked_targets(&dir, &paths).is_err());
+        assert!(unignored_targets(&dir, &["a"]).is_err());
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&dir)
+            .status()
+            .unwrap()
+            .success());
+        for path in &paths {
+            std::fs::write(dir.join(path), "").unwrap();
+        }
+        assert!(Command::new("git")
+            .args(["add", "--", "a", "z"])
+            .current_dir(&dir)
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(tracked_targets(&dir, &paths).unwrap(), ["z", "a"]);
+        std::fs::write(dir.join(".gitignore"), "private").unwrap();
+        assert_eq!(unignored_targets(&dir, &["private", "z"]).unwrap(), ["z"]);
+        assert_eq!(unignored_targets(&dir, &["a"]).unwrap(), ["a"]);
+        assert!(unignored_targets(&dir, &[]).unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn unreadable_policy_is_never_replaced() {
