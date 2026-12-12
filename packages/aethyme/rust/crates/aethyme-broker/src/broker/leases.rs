@@ -6418,16 +6418,35 @@ impl Broker {
         }
         coordinating.extend(acting);
         let mut pending_implicit_leases = Vec::new();
-        if preparation.is_none() {
+        let sessions = self.store.live_sessions()?;
+        if let Some(preparation) = preparation {
+            for session in sessions {
+                preparation.check()?;
+                if !coordinating.contains(&session.id) {
+                    continue;
+                }
+                let Some(paths) =
+                    implicit_lease_paths(&session, &rules, &refs, ChangedFilesScan::Acting)
+                else {
+                    // `baseline_refs`, baseline and
+                    // changed-file helpers deliberately hide ordinary Git
+                    // failures behind `Option`. A timeout is different: a
+                    // lease claim must stop rather than treating that
+                    // incomplete scan as an empty or absent worktree.
+                    preparation.check()?;
+                    continue;
+                };
+                preparation.check()?;
+                pending_implicit_leases.push((session.id, paths));
+            }
+        } else {
             // Each scan stats one session's whole working tree, and the
             // sessions share nothing, so they are scanned side by side. One
             // after another, 32 sessions took 6.9 s of every status refresh
             // in a 300-session repository on 2026-11-11; four at a time
-            // halved it. A lease claim keeps the serial loop below because
+            // halved it. A lease claim keeps the serial loop above because
             // it must stop at its deadline between sessions.
-            let sessions = self
-                .store
-                .live_sessions()?
+            let sessions = sessions
                 .into_iter()
                 .filter(|session| coordinating.contains(&session.id))
                 .collect::<Vec<_>>();
@@ -6453,28 +6472,6 @@ impl Broker {
                     .zip(scanned)
                     .filter_map(|(session, paths)| Some((session.id, paths?))),
             );
-        }
-        for session in self.store.live_sessions()? {
-            let Some(preparation) = preparation else {
-                break;
-            };
-            preparation.check()?;
-            if !coordinating.contains(&session.id) {
-                continue;
-            }
-            let Some(paths) =
-                implicit_lease_paths(&session, &rules, &refs, ChangedFilesScan::Acting)
-            else {
-                // `baseline_refs`, baseline and
-                // changed-file helpers deliberately hide ordinary Git
-                // failures behind `Option`. A timeout is different: a
-                // lease claim must stop rather than treating that
-                // incomplete scan as an empty or absent worktree.
-                preparation.check()?;
-                continue;
-            };
-            preparation.check()?;
-            pending_implicit_leases.push((session.id, paths));
         }
         if preparation.is_none() {
             let _span = crate::phase_telemetry::span("implicit_lease_store");

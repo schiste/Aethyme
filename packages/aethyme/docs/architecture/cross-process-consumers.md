@@ -6455,6 +6455,12 @@ are not told apart. Until then the abandonment and no-work windows, which
 still read `not_configured`, and a Landed close of a legacy holder may close
 such a session.
 
+For host resource acquisition with a positive wait budget, the
+`resource_wait_db_backoff` span measures pauses after SQLite reports a busy
+writer and the connection is outside a transaction. Retries reuse the same
+request and waiter ticket within the original deadline. Each pause counts
+as one poll tick. A zero-wait acquisition still returns the database error.
+
 `preparation_judged_interrupted` is counted by two paths: the full status and
 this check. While a preparation is still `in_progress`, the status
 `next_action` points to a read-only status check. Wait before polling.

@@ -9354,6 +9354,40 @@ impl GitRepo {
         )?))
     }
 
+    /// Narrow small overlap scans. Callers still intersect exact paths
+    /// because Git expands directory arguments to their descendants.
+    pub(crate) fn untracked_candidates_readonly(
+        &self,
+        paths: &[String],
+    ) -> Result<Vec<String>, GitError> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        if paths.len() <= 32
+            && paths.iter().all(|p| {
+                !p.is_empty()
+                    && !p.contains(['\0', '\u{fffd}'])
+                    && !Path::new(p).is_absolute()
+                    && !p.split('/').any(|part| part == "..")
+            })
+            && paths.iter().map(|p| p.len() + 1).sum::<usize>() <= MAX_LITERAL_PATHSPEC_BATCH_BYTES
+        {
+            let mut args = vec![
+                "--literal-pathspecs",
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+                "--",
+            ];
+            args.extend(paths.iter().map(String::as_str));
+            if let Ok(output) = run_git(&self.root, &args) {
+                return Ok(parse_nul_paths(&output));
+            }
+        }
+        self.untracked_paths_readonly()
+    }
+
     /// Ignored roots via `ls-files`, with ignored directories collapsed. The
     /// listing is a cleanup proof: unsupported path names fail closed instead
     /// of being dropped by the display-oriented path parser. It uses the
@@ -15154,6 +15188,40 @@ mod batched_commit_tests {
                 .paths_equal(&base, &head, &[":(exclude)literal.txt".to_string()])
                 .expect("literal path compare")
         );
+    }
+
+    #[test]
+    fn small_overlap_scan_matches_full_untracked_intersection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        run(root, &["init", "-q", "-b", "main"]);
+        std::fs::create_dir(root.join("dir")).unwrap();
+        std::fs::write(root.join(".gitignore"), "ignored\n").unwrap();
+        for path in [
+            "-dash",
+            ":(exclude)x",
+            "[a]*",
+            "ignored",
+            "dir/file",
+            "other",
+        ] {
+            std::fs::write(root.join(path), "text").unwrap();
+        }
+        let repo = GitRepo::discover(root).unwrap();
+        let mut paths = ["-dash", ":(exclude)x", "[a]*", "ignored", "dir", "missing"]
+            .map(String::from)
+            .to_vec();
+        let full = repo.untracked_paths_readonly().unwrap();
+        for count in [6, 32, 33] {
+            paths.resize(count, "dir/file".into());
+            let actual = repo.untracked_candidates_readonly(&paths).unwrap();
+            assert!(
+                actual
+                    .iter()
+                    .filter(|p| paths.contains(p))
+                    .eq(full.iter().filter(|p| paths.contains(p)))
+            );
+        }
     }
 
     #[test]
