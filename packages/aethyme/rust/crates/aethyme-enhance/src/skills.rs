@@ -32,13 +32,18 @@ pub fn deploy_skills(target_repo: &Path, force: bool) -> Result<Vec<String>, Str
     let mut deployed = Vec::new();
     for skill_name in DEFAULT_RUNTIME_SKILLS {
         let dest_dir = dest_base.join(skill_name);
-        if dest_dir.exists() {
-            if force {
-                std::fs::remove_dir_all(&dest_dir)
-                    .map_err(|e| format!("{}: {e}", dest_dir.display()))?;
-            } else {
-                continue;
+        if force {
+            match std::fs::remove_dir_all(&dest_dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("{}: {e}", dest_dir.display())),
             }
+        }
+        // Only the process that claimed the directory may populate it.
+        match std::fs::create_dir(&dest_dir) {
+            Ok(()) => {}
+            Err(e) if !force && e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", dest_dir.display())),
         }
         for (relative_path, content, executable) in AETHYME_SKILL_FILES {
             let dest = dest_dir.join(relative_path);

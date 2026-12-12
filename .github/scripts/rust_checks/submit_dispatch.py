@@ -1,0 +1,20 @@
+import re
+
+
+def audit(files):
+    path = "aethyme-broker/src/cli/mod.rs"
+    if re.search(rb"\b(\w+)\.is_some\(\)\s*=>\s*\{[^{}]{0,180}\b\1\.(?:unwrap|expect)\(", files.get(path,b"")):
+        yield f"{path}: bind the validated command payload in dispatch"
+    path = "aethyme-broker/src/gates.rs"
+    if b"let _ = std::fs::write(&log_path" in files.get(path,b""):
+        yield f"{path}: report failed gate log writes"
+
+
+def self_test():
+    for name, bad in [("cli/mod", b"if batch.is_some() => { run(batch.unwrap()) }"),
+                      ("gates", b"let _ = std::fs::write(&log_path, data);")]:
+        path = f"aethyme-broker/src/{name}.rs"
+        if not list(audit({path: bad})):
+            raise SystemExit(f"Unchecked submit operation accepted in {path}")
+        if list(audit({path: b"SubmitMode::Batch(request) => run(request)?"})):
+            raise SystemExit("Typed submit dispatch rejected")

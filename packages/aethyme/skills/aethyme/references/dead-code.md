@@ -74,3 +74,9 @@ reference artifacts as evidence for benchmark answers.
 For Rust, follow `#[path]` modules into sibling crates before dropping a
 dependency. Search child modules for field reads before deleting storage
 behind an unused accessor. A private field can still have other readers.
+
+Before relying on an AST inventory, compare its file list with the tracked
+source paths and check for parse errors. A parser can return a tree while
+omitting valid functions. Inspect affected lines in the original source,
+cross-check with the compiler or a second parser, and report any unresolved
+gaps before treating missing references as evidence.
