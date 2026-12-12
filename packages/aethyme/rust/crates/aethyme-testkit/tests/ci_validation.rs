@@ -47,7 +47,10 @@ fn pull_requests_trigger_only_the_contract_check() {
         }
     }
     triggered.sort();
-    assert_eq!(triggered, ["cross-process-contract.yml", "secret-check.yml"]);
+    assert_eq!(
+        triggered,
+        ["cross-process-contract.yml", "secret-check.yml"]
+    );
 
     // Heavy work runs only when a release is cut, never on a merge to main.
     // OSS CI, Aethyme Gates and the release targets run by hand on a branch;
