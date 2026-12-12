@@ -1,12 +1,15 @@
 use crate::context_pack::{Anchor, AnchorKind};
 use crate::graph::anchors::{resolve_anchors, resolve_anchors_redb};
 use crate::graph::guidance::{build_in_scope, build_out_of_scope, navigation_order};
-use crate::graph::overview::build_repo_overview;
+use crate::graph::overview::{
+    build_repo_overview, config_family_key, config_is_overview_eligible, config_weight,
+    is_code_like_path, is_doc_like_path, overview_seed, repo_overview_seed,
+};
 use crate::graph::signals::{GraphSignals, evaluate_graph_signals, evaluate_graph_signals_redb};
 use crate::map::RepositoryMap;
 use crate::model::area::AreaNode;
 use crate::model::edge::Edge;
-use crate::model::edge::EdgeKind;
+use crate::model::edge::{EdgeKind, edge_kind_label};
 use crate::model::file::FileRole;
 use crate::model::risk::{RiskFlag, RiskLevel};
 use crate::model::scope::{ScopeBoundary, ScopeItem, ScopeKind};
@@ -453,7 +456,7 @@ pub fn graph_expand_view_redb(
 }
 
 pub fn graph_overview_view(map: &RepositoryMap) -> RepoOverviewView {
-    let overview = build_repo_overview(map, &repo_navigation_seed(map));
+    let overview = build_repo_overview(map, &repo_overview_seed(map));
     RepoOverviewView {
         repo: map.snapshot.repo_name(),
         overview_docs: overview.overview_docs,
@@ -561,13 +564,13 @@ pub fn graph_overview_view_redb(
 
     let representative_code_files = navigation_seed
         .iter()
-        .filter(|item| is_code_like_path_for_overview(item))
+        .filter(|item| is_code_like_path(item))
         .take(5)
         .cloned()
         .collect::<Vec<_>>();
     let representative_docs = navigation_seed
         .iter()
-        .filter(|item| is_doc_like_path_for_overview(item))
+        .filter(|item| is_doc_like_path(item))
         .take(5)
         .cloned()
         .collect::<Vec<_>>();
@@ -1282,31 +1285,6 @@ fn graph_kind(node: &crate::model::graph::GraphNode) -> String {
     .to_string()
 }
 
-fn edge_kind_label(kind: &EdgeKind) -> &'static str {
-    match kind {
-        EdgeKind::Contains => "contains",
-        EdgeKind::BelongsTo => "belongs_to",
-        EdgeKind::Defines => "defines",
-        EdgeKind::Imports => "imports",
-        EdgeKind::Calls => "calls",
-        EdgeKind::References => "references",
-        EdgeKind::Documents => "documents",
-        EdgeKind::Configures => "configures",
-        EdgeKind::EntrypointFor => "entrypoint_for",
-        EdgeKind::Authorizes => "authorizes",
-        EdgeKind::Exposes => "exposes",
-        EdgeKind::ForwardsTo => "forwards_to",
-        EdgeKind::InstallsMiddleware => "installs_middleware",
-        EdgeKind::IssuesCredential => "issues_credential",
-        EdgeKind::StoresCredential => "stores_credential",
-        EdgeKind::UsesCredential => "uses_credential",
-        EdgeKind::ValidatesCredential => "validates_credential",
-        EdgeKind::RewritesHeader => "rewrites_header",
-        EdgeKind::TestedBy => "tested_by",
-        EdgeKind::Tests => "tests",
-    }
-}
-
 fn risks_for_anchors(map: &RepositoryMap, anchors: &[Anchor]) -> Vec<String> {
     let mut risks = Vec::new();
     for anchor in anchors {
@@ -1368,36 +1346,6 @@ fn risks_for_redb_target(
     risks.sort();
     risks.dedup();
     Ok(risks)
-}
-
-fn repo_navigation_seed(map: &RepositoryMap) -> Vec<String> {
-    let mut seed = Vec::new();
-    for doc in &map.docs {
-        if matches!(doc.doc_type.as_str(), "readme" | "architecture") && !seed.contains(&doc.path) {
-            seed.push(doc.path.clone());
-        }
-    }
-    for area in map.areas.iter().filter(|area| !area.inferred) {
-        if !seed.contains(&area.name) {
-            seed.push(area.name.clone());
-        }
-    }
-    for function in map
-        .functions
-        .iter()
-        .filter(|function| function.name == "main")
-    {
-        let file_path_str = function.file_path.as_str();
-        if !seed.iter().any(|s| s == file_path_str) {
-            seed.push(function.file_path.to_string());
-        }
-    }
-    for config in map.configs.iter().filter(|config| config.value.is_none()) {
-        if !seed.contains(&config.path) {
-            seed.push(config.path.clone());
-        }
-    }
-    seed
 }
 
 fn overview_navigation_order(view: &RepoOverviewView) -> Vec<String> {
@@ -1472,12 +1420,12 @@ fn overview_navigation_items_redb(
         .iter()
         .filter(|config| {
             if code_areas.is_empty() {
-                return config_is_overview_eligible_redb(
+                return config_is_overview_eligible(
                     config.path.as_str(),
                     config.config_type.as_str(),
                 );
             }
-            config_is_overview_eligible_redb(config.path.as_str(), config.config_type.as_str())
+            config_is_overview_eligible(config.path.as_str(), config.config_type.as_str())
                 && config
                     .area_id
                     .as_deref()
@@ -1505,7 +1453,7 @@ fn overview_navigation_items_redb(
     let mut seen_config_families = std::collections::BTreeSet::<String>::new();
     let mut seen_config_paths = std::collections::BTreeSet::<String>::new();
     for (_, config_type, config) in key_configs {
-        let family = config_family_key_redb(config_type.as_str(), config.path.as_str());
+        let family = config_family_key(config_type.as_str(), config.path.as_str());
         if seen_config_families.contains(&family) || seen_config_paths.contains(&config.path) {
             continue;
         }
@@ -1522,12 +1470,12 @@ fn overview_navigation_items_redb(
 
     let representative_code_files = navigation_seed
         .iter()
-        .filter(|item| is_code_like_path_for_overview(item))
+        .filter(|item| is_code_like_path(item))
         .take(5)
         .collect::<Vec<_>>();
     let representative_docs = navigation_seed
         .iter()
-        .filter(|item| is_doc_like_path_for_overview(item))
+        .filter(|item| is_doc_like_path(item))
         .take(5)
         .collect::<Vec<_>>();
 
@@ -1615,33 +1563,12 @@ fn overview_item_for_path(
 }
 
 fn repo_navigation_seed_redb(overview: &OverviewV2) -> Vec<String> {
-    let mut seed = Vec::new();
-    for doc in &overview.docs {
-        if matches!(doc.doc_type.as_str(), "readme" | "architecture") && !seed.contains(&doc.path) {
-            seed.push(doc.path.clone());
-        }
-    }
-    for area in overview.areas.iter().filter(|area| !area.inferred) {
-        if !seed.contains(&area.name) {
-            seed.push(area.name.clone());
-        }
-    }
-    for function in overview
-        .functions
-        .iter()
-        .filter(|function| function.name == "main")
-    {
-        let file_path = function.file_path.to_string();
-        if !seed.contains(&file_path) {
-            seed.push(file_path);
-        }
-    }
-    for config in &overview.configs {
-        if !seed.contains(&config.path) {
-            seed.push(config.path.clone());
-        }
-    }
-    seed
+    overview_seed(
+        &overview.docs,
+        &overview.areas,
+        &overview.functions,
+        overview.configs.iter().map(|config| config.path.as_str()),
+    )
 }
 
 fn overview_view_limits() -> OverviewV2Limits {
@@ -1686,7 +1613,7 @@ fn overview_entrypoints_redb(
         .filter(|edge| matches!(edge.kind, EdgeKind::EntrypointFor))
         .filter_map(|edge| {
             let display = display_for_overview_redb(overview, edge.to.as_str());
-            if is_code_like_path_for_overview(display.as_str()) {
+            if is_code_like_path(display.as_str()) {
                 Some((edge.confidence, display))
             } else {
                 None
@@ -1717,12 +1644,12 @@ fn overview_key_configs_redb(
         .iter()
         .filter(|config| {
             if code_areas.is_empty() {
-                return config_is_overview_eligible_redb(
+                return config_is_overview_eligible(
                     config.path.as_str(),
                     config.config_type.as_str(),
                 );
             }
-            config_is_overview_eligible_redb(config.path.as_str(), config.config_type.as_str())
+            config_is_overview_eligible(config.path.as_str(), config.config_type.as_str())
                 && config
                     .area_id
                     .as_deref()
@@ -1745,7 +1672,7 @@ fn overview_key_configs_redb(
     let mut seen_families = std::collections::BTreeSet::<String>::new();
     let mut seen_paths = std::collections::BTreeSet::<String>::new();
     for (_, config_type, path) in key_configs {
-        let family = config_family_key_redb(config_type.as_str(), path.as_str());
+        let family = config_family_key(config_type.as_str(), path.as_str());
         if seen_families.contains(&family) || seen_paths.contains(&path) {
             continue;
         }
@@ -1967,7 +1894,7 @@ fn area_score_redb(overview: &OverviewV2, edges: &[Edge], area_id: &str, area_na
         .configs
         .iter()
         .filter(|config| config.area_id.as_deref() == Some(area_id))
-        .map(|config| config_weight_redb(config.config_type.as_str()))
+        .map(|config| config_weight(config.config_type.as_str()))
         .sum::<i32>();
     let entrypoint_count = edges
         .iter()
@@ -2057,7 +1984,7 @@ fn subarea_score_redb(overview: &OverviewV2, area_id: &str, area_name: &str) -> 
         .configs
         .iter()
         .filter(|config| config.path.starts_with(&format!("{area_name}/")))
-        .map(|config| config_weight_redb(config.config_type.as_str()))
+        .map(|config| config_weight(config.config_type.as_str()))
         .sum::<i32>();
 
     source_count * 8
@@ -2149,65 +2076,7 @@ fn config_score_redb(
         0
     };
 
-    Ok(relationship_score + config_weight_redb(config_type) + path_bonus)
-}
-
-fn config_weight_redb(config_type: &str) -> i32 {
-    match config_type {
-        "manifest" => 12,
-        "project" => 10,
-        "runtime" => 8,
-        "toml" => 6,
-        "yaml" => 5,
-        "config" => 4,
-        "json" => 2,
-        _ => 1,
-    }
-}
-
-fn config_family_key_redb(config_type: &str, path: &str) -> String {
-    let basename = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
-    format!("{config_type}:{basename}")
-}
-
-fn config_is_overview_eligible_redb(path: &str, config_type: &str) -> bool {
-    let lowered = path.to_ascii_lowercase();
-    if lowered.contains("autosave") || lowered.contains("/cache/") || lowered.contains("/tmp/") {
-        return false;
-    }
-
-    match config_type {
-        "manifest" | "project" | "runtime" | "toml" | "yaml" | "config" => true,
-        "json" => {
-            let basename = lowered.rsplit('/').next().unwrap_or(lowered.as_str());
-            basename.contains("config")
-                || basename.contains("settings")
-                || basename.contains("package")
-                || basename.contains("manifest")
-                || basename.contains("project")
-                || basename.contains("schema")
-                || basename.contains("template")
-        }
-        _ => false,
-    }
-}
-
-fn is_code_like_path_for_overview(path: &str) -> bool {
-    path.ends_with(".py")
-        || path.ends_with(".rs")
-        || path.ends_with(".ts")
-        || path.ends_with(".tsx")
-        || path.ends_with(".js")
-        || path.ends_with(".jsx")
-        || path.ends_with(".gd")
-        || path.ends_with(".go")
-}
-
-fn is_doc_like_path_for_overview(path: &str) -> bool {
-    path.ends_with(".md")
-        || path.ends_with(".mdx")
-        || path.contains("documentation/")
-        || path.contains("/docs/")
+    Ok(relationship_score + config_weight(config_type) + path_bonus)
 }
 
 fn change_task_order(map: &RepositoryMap, anchors: &[Anchor]) -> Vec<String> {

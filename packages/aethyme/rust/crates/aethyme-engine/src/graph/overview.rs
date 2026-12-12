@@ -1,37 +1,49 @@
 use crate::context_pack::{DependencyEdge, ImpactItem, RepoOverview};
 use crate::graph::signals::evaluate_graph_signals;
 use crate::map::RepositoryMap;
-use crate::model::edge::EdgeKind;
+use crate::model::edge::{EdgeKind, edge_kind_label};
 use crate::model::file::FileRole;
 
 pub fn repo_overview_seed(map: &RepositoryMap) -> Vec<String> {
-    let mut seed = Vec::new();
-    for doc in &map.docs {
-        if matches!(doc.doc_type.as_str(), "readme" | "architecture") && !seed.contains(&doc.path) {
-            seed.push(doc.path.clone());
-        }
-    }
-    for area in map.areas.iter().filter(|area| !area.inferred) {
-        if !seed.contains(&area.name) {
-            seed.push(area.name.clone());
-        }
-    }
-    for function in map
-        .functions
-        .iter()
-        .filter(|function| function.name == "main")
-    {
-        let file_path_str = function.file_path.as_str();
-        if !seed.iter().any(|s| s == file_path_str) {
-            seed.push(function.file_path.to_string());
-        }
-    }
-    for config in map.configs.iter().filter(|config| config.value.is_none()) {
-        if !seed.contains(&config.path) {
-            seed.push(config.path.clone());
-        }
-    }
-    seed
+    overview_seed(
+        &map.docs,
+        &map.areas,
+        &map.functions,
+        map.configs
+            .iter()
+            .filter(|config| config.value.is_none())
+            .map(|config| config.path.as_str()),
+    )
+}
+
+// A stored overview already projects config files. The full map must
+// exclude individual value nodes before handing over its paths.
+pub(super) fn overview_seed<'a>(
+    docs: &'a [crate::model::doc::DocNode],
+    areas: &'a [crate::model::area::AreaNode],
+    functions: &'a [crate::model::function::FunctionNode],
+    configs: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    docs.iter()
+        .filter(|doc| matches!(doc.doc_type.as_str(), "readme" | "architecture"))
+        .map(|doc| doc.path.as_str())
+        .chain(
+            areas
+                .iter()
+                .filter(|area| !area.inferred)
+                .map(|area| area.name.as_str()),
+        )
+        .chain(
+            functions
+                .iter()
+                .filter(|function| function.name == "main")
+                .map(|function| function.file_path.as_str()),
+        )
+        .chain(configs)
+        .filter(|path| seen.insert(*path))
+        .map(str::to_owned)
+        .collect()
 }
 
 pub fn build_repo_overview(map: &RepositoryMap, navigation_order: &[String]) -> RepoOverview {
@@ -270,31 +282,6 @@ pub fn overview_impact(_map: &RepositoryMap, overview: &RepoOverview) -> Vec<Imp
         .collect()
 }
 
-fn edge_kind_label(kind: &EdgeKind) -> &'static str {
-    match kind {
-        EdgeKind::Contains => "contains",
-        EdgeKind::BelongsTo => "belongs_to",
-        EdgeKind::Defines => "defines",
-        EdgeKind::Imports => "imports",
-        EdgeKind::Calls => "calls",
-        EdgeKind::References => "references",
-        EdgeKind::Documents => "documents",
-        EdgeKind::Configures => "configures",
-        EdgeKind::EntrypointFor => "entrypoint_for",
-        EdgeKind::Authorizes => "authorizes",
-        EdgeKind::Exposes => "exposes",
-        EdgeKind::ForwardsTo => "forwards_to",
-        EdgeKind::InstallsMiddleware => "installs_middleware",
-        EdgeKind::IssuesCredential => "issues_credential",
-        EdgeKind::StoresCredential => "stores_credential",
-        EdgeKind::UsesCredential => "uses_credential",
-        EdgeKind::ValidatesCredential => "validates_credential",
-        EdgeKind::RewritesHeader => "rewrites_header",
-        EdgeKind::TestedBy => "tested_by",
-        EdgeKind::Tests => "tests",
-    }
-}
-
 fn area_score(map: &RepositoryMap, area_id: &str, area_name: &str) -> i32 {
     let files = map
         .files
@@ -500,7 +487,7 @@ fn config_score(map: &RepositoryMap, config_id: &str, config_path: &str, config_
     relationship_score + config_weight(config_type) + path_bonus
 }
 
-fn config_weight(config_type: &str) -> i32 {
+pub(super) fn config_weight(config_type: &str) -> i32 {
     match config_type {
         "manifest" => 12,
         "project" => 10,
@@ -513,12 +500,12 @@ fn config_weight(config_type: &str) -> i32 {
     }
 }
 
-fn config_family_key(config_type: &str, path: &str) -> String {
+pub(super) fn config_family_key(config_type: &str, path: &str) -> String {
     let basename = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
     format!("{config_type}:{basename}")
 }
 
-fn config_is_overview_eligible(path: &str, config_type: &str) -> bool {
+pub(super) fn config_is_overview_eligible(path: &str, config_type: &str) -> bool {
     let lowered = path.to_ascii_lowercase();
     if lowered.contains("autosave") || lowered.contains("/cache/") || lowered.contains("/tmp/") {
         return false;
@@ -626,7 +613,7 @@ fn select_top_areas(
     selected
 }
 
-fn is_code_like_path(path: &str) -> bool {
+pub(super) fn is_code_like_path(path: &str) -> bool {
     path.ends_with(".py")
         || path.ends_with(".rs")
         || path.ends_with(".ts")
@@ -637,7 +624,7 @@ fn is_code_like_path(path: &str) -> bool {
         || path.ends_with(".go")
 }
 
-fn is_doc_like_path(path: &str) -> bool {
+pub(super) fn is_doc_like_path(path: &str) -> bool {
     path.ends_with(".md")
         || path.ends_with(".mdx")
         || path.contains("documentation/")
@@ -650,6 +637,12 @@ mod tests {
 
     use super::{build_repo_overview, repo_overview_seed};
     use crate::map::RepositoryMap;
+
+    #[test]
+    fn seed_deduplicates_without_sorting() {
+        let paths = super::overview_seed(&[], &[], &[], ["z", "z", "a", "m", "a"]);
+        assert_eq!(paths, ["z", "a", "m"]);
+    }
 
     #[test]
     fn overview_key_configs_prefers_diverse_roles_over_duplicate_project_files() {
