@@ -1,6 +1,6 @@
 """Conservative Rust checks on the Git index. Run after staging, before Cargo."""
 import os
-import runpy
+import argparse
 import re
 import subprocess
 import sys
@@ -11,19 +11,22 @@ EXPORT = re.compile(rb"(?m)^[ \t]*pub (?:async |unsafe |const )?(?:fn|struct|enu
 PATH = re.compile(rb'#\[path\s*=\s*"([^"]+\.rs)"\]')
 
 
-def staged_files():
+def staged_blobs(root, pattern):
     # One batch avoids thousands of worktree reads on external volumes.
-    entries = subprocess.check_output(["git", "ls-files", "-sz", "--", ROOT])
+    entries = subprocess.check_output(["git", "ls-files", "-sz", "--", root])
     files = {}
     for entry in entries.split(b"\0"):
         if not entry:
             continue
         meta, path = entry.split(b"\t", 1)
-        relative = os.fsdecode(path)[len(ROOT):]
-        if re.fullmatch(r"[^/]+/(Cargo\.toml|build\.rs|(?:src|tests|examples|benches)/.+\.rs)", relative):
-            files[relative] = meta.split()[1]
+        relative = os.fsdecode(path)[len(root):]
+        if re.fullmatch(pattern, relative):
+            mode, oid, stage = meta.split()
+            if stage != b"0" or mode not in {b"100644", b"100755"}:
+                raise SystemExit(f"Expected resolved regular file: {root}{relative}")
+            files[relative] = oid
     if not files:
-        raise SystemExit("No staged Rust workspace. Run from the repository root.")
+        raise SystemExit("No staged files under " + root + ". Run from the repository root.")
     batch = subprocess.check_output(["git", "cat-file", "--batch"],
                                     input=b"\n".join(files.values()) + b"\n")
     offset = 0
@@ -35,6 +38,21 @@ def staged_files():
         offset = end + 1 + int(size)
         yield path, batch[end + 1:offset]
         offset += 1
+
+
+def staged_files():
+    return staged_blobs(ROOT, r"[^/]+/(Cargo\.toml|build\.rs|(?:src|tests|examples|benches)/.+\.rs)")
+
+
+def staged_rules():
+    # A partially staged rule must run exactly the version CI will load.
+    root = ".github/scripts/rust_checks/"
+    for name, data in staged_blobs(root, r"[\w-]+\.py"):
+        path = root + name
+        rule = {"__file__": path, "__name__": name[:-3]}
+        exec(compile(data, path, "exec"), rule)
+        rule["self_test"]()
+        yield rule["audit"]
 
 
 def redundant_dev_dependencies(config):
@@ -130,16 +148,18 @@ def self_test():
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--self-test", action="store_true", help="run synthetic controls only")
+    args = parser.parse_args()
     self_test()
+    rules = list(staged_rules())
+    if args.self_test:
+        print(f"Reachability and {len(rules)} staged rule suites passed")
+        sys.exit(0)
     files = dict(staged_files())
     errors = list(audit(files))
-    # Discover only tracked rules, without importing test fixtures or local files.
-    rules = subprocess.check_output(["git", "ls-files", "-z", "--", ".github/scripts/rust_checks/*.py"])
-    for path in rules.split(b"\0"):
-        if path:
-            rule = runpy.run_path(os.fsdecode(path))
-            rule["self_test"]()
-            errors.extend(rule["audit"](files))
+    for check in rules:
+        errors.extend(check(files))
     for error in errors:
         print(ROOT + error, file=sys.stderr)
     sys.exit(bool(errors))
