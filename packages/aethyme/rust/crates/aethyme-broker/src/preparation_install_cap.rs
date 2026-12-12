@@ -497,9 +497,16 @@ fn active_install_lease(coordinator: &HostResourceCoordinator, lease_id: &str) -
     })
 }
 
+#[derive(Debug)]
+pub(crate) enum InstallSlotError {
+    Cache(HostResourceError),
+    Refused(InstallSlotRefusal),
+}
+
 /// Wait in arrival order, up to `wait`, for one install slot. `parent_slot`
 /// is the inherited [`PARENT_SLOT_ENV`]: while that lease is active, this
 /// preparation runs under it and takes no slot.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn acquire_install_slot(
     resource_db_path: &Path,
     host_state: Option<&Path>,
@@ -508,16 +515,18 @@ pub(crate) fn acquire_install_slot(
     worktree: &Path,
     wait: Duration,
     parent_slot: Option<&str>,
-) -> Result<(InstallSlot, InstallSlotReport), InstallSlotRefusal> {
+    mut renew_cache: impl FnMut() -> Result<(), HostResourceError>,
+) -> Result<(InstallSlot, InstallSlotReport), InstallSlotError> {
     let started = Instant::now();
-    let refusal =
-        |reason: String, timed_out: bool, holders: usize, limit: u32| InstallSlotRefusal {
+    let refusal = |reason: String, timed_out: bool, holders: usize, limit: u32| {
+        InstallSlotError::Refused(InstallSlotRefusal {
             limit,
             holders,
             waited_ms: elapsed_ms(started),
             timed_out,
             reason,
-        };
+        })
+    };
     let mut coordinator = HostResourceCoordinator::open(resource_db_path).map_err(|error| {
         refusal(
             format!("cannot open the host resource database: {error}"),
@@ -573,7 +582,8 @@ pub(crate) fn acquire_install_slot(
         let request = install_slot_request(repository, session_id, worktree, choice.limit);
         let mut announced = false;
         let limit = choice.limit;
-        let result = coordinator.acquire_with_wait(
+        let mut cache_failed = false;
+        let result = coordinator.acquire_with_wait_checked(
             &request,
             wait.saturating_sub(started.elapsed()),
             |message| {
@@ -583,9 +593,14 @@ pub(crate) fn acquire_install_slot(
                         "preparation: waiting for one of {limit} host install slot(s): {message}"
                     );
                 }
+                renew_cache().inspect_err(|_| cache_failed = true)
             },
         );
         match result {
+            Err(error) if cache_failed => {
+                crate::phase_telemetry::add("install_slot_wait", started.elapsed());
+                return Err(InstallSlotError::Cache(error));
+            }
             Ok(grant) => {
                 crate::phase_telemetry::add("install_slot_wait", started.elapsed());
                 crate::phase_telemetry::add("install_slot_admitted", Duration::ZERO);
@@ -754,7 +769,9 @@ mod tests {
                 &worktree,
                 Duration::ZERO,
                 parent,
+                || Ok(()),
             )
+            .map_err(expect_slot_refusal)
         };
         let (mut slot, report) = acquire("repository-a", 1, None).unwrap();
         assert_eq!(report.limit, 1);
@@ -811,6 +828,13 @@ mod tests {
             .unwrap();
     }
 
+    fn expect_slot_refusal(error: InstallSlotError) -> InstallSlotRefusal {
+        match error {
+            InstallSlotError::Refused(refusal) => refusal,
+            InstallSlotError::Cache(error) => panic!("unexpected cache error: {error}"),
+        }
+    }
+
     fn acquire_for(
         host: &Path,
         db: &Path,
@@ -825,7 +849,9 @@ mod tests {
             &host.join("checkout"),
             Duration::ZERO,
             None,
+            || Ok(()),
         )
+        .map_err(expect_slot_refusal)
     }
 
     #[test]

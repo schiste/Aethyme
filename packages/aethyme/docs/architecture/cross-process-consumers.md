@@ -7059,6 +7059,13 @@ uncertain outcome installed again from the start. The changes:
   database).
   - Counter `prepare_storage_refused_before_dispatch`: a step not started
     because a watched path was below the build reserve.
+- **Cache renewal during install admission.** The `install_slot_cache_renewal`
+  span counts and times attempts to renew the existing preparation cache
+  grant while waiting for an install slot and at admission. A conflict callback
+  checks the remaining lifetime outside the queue transaction. Renewal is due
+  when one third of the lifetime has elapsed. The waiter keeps its original
+  ticket and deadline. A failed renewal withdraws the waiter or releases the
+  admitted slot before dispatch. The span is absent when no renewal was due.
 - **A quarantined lease no longer stops a running step.** A renewal that
   finds the step's lease quarantined (its expiry passed while the process was
   starved or suspended) lets the step continue: while the holder runs, a
