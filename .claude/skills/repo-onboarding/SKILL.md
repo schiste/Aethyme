@@ -32,10 +32,10 @@ description: Use when starting work in an unfamiliar repository, when the task a
 
 ## Start Here
 
-- `install`: `python -m pip install -e packages/aethyme-eval`
+- `install`: `cargo install --locked --path packages/aethyme/rust/crates/aethyme-cli && cargo install --locked --path packages/aethyme/rust/crates/aethyme-engine`
 - `fast_test`: `packages/aethyme/scripts/test-like-ci.sh`
 - `full_test`: `packages/aethyme/scripts/test-like-ci.sh --full`
-- `build`: `cargo build --manifest-path packages/aethyme/rust/Cargo.toml --workspace`
+- `build`: `packages/aethyme/scripts/with-host-capacity.sh -- cargo build --manifest-path packages/aethyme/rust/Cargo.toml --workspace`
 
 ## Supporting Commands
 
@@ -43,7 +43,9 @@ description: Use when starting work in an unfamiliar repository, when the task a
   Workspace: `packages/aethyme/rust`
 - `packages/aethyme/scripts/test-like-ci.sh --full` (full_test; high confidence from `manual-override`)
   Workspace: `packages/aethyme/rust`
-- `cargo build --manifest-path packages/aethyme/rust/Cargo.toml --workspace` (build; high confidence from `manual-override`)
+- `packages/aethyme/scripts/with-host-capacity.sh -- cargo build --manifest-path packages/aethyme/rust/Cargo.toml --workspace` (build; high confidence from `manual-override`)
+  Workspace: `packages/aethyme/rust`
+- `cargo install --locked --path packages/aethyme/rust/crates/aethyme-cli && cargo install --locked --path packages/aethyme/rust/crates/aethyme-engine` (install; high confidence from `manual-override`)
   Workspace: `packages/aethyme/rust`
 - `python -m pip install -e packages/aethyme-eval` (install; medium confidence from `manual-override`)
   Workspace: `packages/aethyme-eval`
