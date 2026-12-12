@@ -438,14 +438,22 @@ lines plus a `related` field of at most 8 KB in `push --json`. A missing map,
 a timeout or any error omits both; the push never fails or waits on it.
 
 - **Spans** (`phase_timings_ms`, no arguments in names): `push_related` (wall,
-  including the wait), `push_related_resolve`, `push_related_load` (map read
-  and `rev-list --count`), `push_related_overlay_diff` (`diff-tree`),
-  `push_related_overlay_parse` (`ls-tree`, blob reads, extract, resolve),
+  including the wait), `push_related_resolve`, `push_related_load` (everything
+  read before the answer, side by side, so its inner spans overlap: the map
+  decode `main_graph_related_load`; `main_graph_tracking`,
+  `push_related_merge_base` and `push_related_overlay_diff` (the agent's own
+  `diff-tree`); `main_graph_related_behind` (`rev-list --count`);
+  `push_related_overlay_raw` (`diff-tree` from the map's commit to HEAD);
+  `push_related_readers_spawn` (the two `git cat-file` readers, started before the other reads begin)),
+  `push_related_overlay_parse` (`push_related_overlay_sizes`, and
+  `push_related_overlay_patch` with `push_related_overlay_blob_read`,
+  `push_related_overlay_extract` and `push_related_overlay_re_resolve`),
   `push_related_query` (the importer walk to tests, which follows imports up to 16 hops
   and 50,000 files per changed file, so it is the span to read when a push is slow),
-  `push_related_render`. The worker thread carries no
-  recorder, so it hands its step times back and the caller records them. The
-  push's own `phase_timings_ms` also gets `related` (the caller's wall time).
+  `push_related_render`. Repository identity is split into
+  `main_graph_locate_discover`, `main_graph_locate_main_root` and
+  `main_graph_locate_identity`. Each worker thread carries the command's
+  recorder. The push's own `phase_timings_ms` also gets `related` (the caller's wall time).
 - **Counters**: `push_related_unavailable`, `push_related_timeout`.
 - **Attachment** `push_related`: `status` (`complete`, `partial`,
   `unavailable`), `reason`, `changed_files`, `overlay_files`, `tests` (listed,

@@ -211,6 +211,33 @@ fn the_map_is_corrected_for_the_pushed_head() {
 }
 
 #[test]
+fn an_overlay_resolves_aliases_with_the_configs_the_map_carries() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "tsconfig.json",
+        "{\"compilerOptions\":{\"baseUrl\":\".\",\"paths\":{\"@/*\":[\"src/*\"]}}}\n",
+    );
+    fixture.write("src/lib/a.ts", "export const a = 1;\n");
+    fixture.write("src/lib/a.test.ts", "import { a } from '@/lib/a';\n");
+    fixture.publish_main("main");
+    // Only the pushed head has this importer; its alias needs the tsconfig,
+    // which the overlay must find without asking Git for it again.
+    fixture.write("src/lib/b.ts", "import { a } from '@/lib/a';\n");
+    fixture.write("src/lib/a.ts", "export const a = 2;\n");
+    let head = fixture.commit("add b");
+
+    let block = fixture.block(&head).expect("a block");
+    let file = entry(&block, "src/lib/a.ts");
+    assert_eq!(block.json["status"], "complete", "{}", block.json);
+    assert_eq!(paths(&file["tests"]), vec!["src/lib/a.test.ts"]);
+    assert!(
+        paths(&file["importers"]).contains(&"src/lib/b.ts".to_string()),
+        "{}",
+        block.json
+    );
+}
+
+#[test]
 fn a_deleted_file_that_is_still_imported_is_a_warning() {
     let fixture = base_repo();
     fixture.remove("src/a.ts");
@@ -726,7 +753,16 @@ fn replay_against_a_repository() {
                 .unwrap();
             }
         }
-        replay_pushes(&repo, id, base, head, &graph_path, build_ms, repeats, &mut out);
+        replay_pushes(
+            &repo,
+            id,
+            base,
+            head,
+            &graph_path,
+            build_ms,
+            repeats,
+            &mut out,
+        );
     }
 }
 
@@ -742,37 +778,37 @@ fn replay_pushes(
     out: &mut std::fs::File,
 ) {
     use std::io::Write as _;
-        for run in 0..repeats {
-            let recorder = crate::phase_telemetry::Recorder::default();
-            let started = Instant::now();
-            let answer = {
-                let _installed = crate::phase_telemetry::install(recorder.clone());
-                try_for_push(
-                    repo,
-                    head,
-                    Some(graph_path.to_path_buf()),
-                    Duration::from_secs(30),
-                )
-            };
-            let (_, span_counts) = recorder.totals();
-            let (block, error) = match answer {
-                Ok(block) => (block, None),
-                Err(reason) => (None, Some(reason)),
-            };
-            let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
-            let row = json!({
-                "id": id, "base": base, "head": head, "run": run,
-                "build_ms": build_ms, "wall_ms": wall_ms, "error": error,
-                "block": block.as_ref().map(|block| &block.json),
-                "lines": block.as_ref().map(|block| &block.lines),
-                "tests": block.as_ref().map(|block| &block.tests),
-                "tests_reached": block.as_ref().map(|block| &block.tests_reached),
-                "steps": block.as_ref().map(|block| &block.steps),
-                "spans_us": recorder.totals_micros(),
-                "span_counts": span_counts,
-            });
-            writeln!(out, "{row}").unwrap();
-        }
+    for run in 0..repeats {
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let started = Instant::now();
+        let answer = {
+            let _installed = crate::phase_telemetry::install(recorder.clone());
+            try_for_push(
+                repo,
+                head,
+                Some(graph_path.to_path_buf()),
+                Duration::from_secs(30),
+            )
+        };
+        let (_, span_counts) = recorder.totals();
+        let (block, error) = match answer {
+            Ok(block) => (block, None),
+            Err(reason) => (None, Some(reason)),
+        };
+        let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let row = json!({
+            "id": id, "base": base, "head": head, "run": run,
+            "build_ms": build_ms, "wall_ms": wall_ms, "error": error,
+            "block": block.as_ref().map(|block| &block.json),
+            "lines": block.as_ref().map(|block| &block.lines),
+            "tests": block.as_ref().map(|block| &block.tests),
+            "tests_reached": block.as_ref().map(|block| &block.tests_reached),
+            "steps": block.as_ref().map(|block| &block.steps),
+            "spans_us": recorder.totals_micros(),
+            "span_counts": span_counts,
+        });
+        writeln!(out, "{row}").unwrap();
+    }
 }
 
 #[test]

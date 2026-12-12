@@ -743,7 +743,7 @@ fn compute_inner(
         loaded.map
     } else {
         timed("review_boundary_imports_baseline", deadline, || {
-            overlay_to_head(main_root, &base, loaded.map, &to_base)
+            overlay_to_head(main_root, loaded.map, &to_base)
         })?
         .0
     };
@@ -759,7 +759,7 @@ fn compute_inner(
         base_map
     } else {
         timed("review_boundary_imports_overlay", deadline, || {
-            overlay_to_head(main_root, head, base_map, &to_head)
+            overlay_to_head(main_root, base_map, &to_head)
         })?
         .0
     };

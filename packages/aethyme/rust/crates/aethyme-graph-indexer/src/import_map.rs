@@ -28,6 +28,7 @@
 //! followed), workspace packages from `package.json`, extension and `index`
 //! probing, and Python source roots.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -57,6 +58,8 @@ const CHUNK_BYTES: u64 = 32 << 20;
 const CHUNK_FILES: usize = 4096;
 const MAX_CONFIG_BYTES: u64 = 512 << 10;
 const MAX_CONFIG_FILES: usize = 2000;
+/// An overlay of at most this many parsed files is extracted on one thread.
+const INLINE_EXTRACT_FILES: usize = 24;
 
 /// One blob of the commit's tree.
 #[derive(Debug, Clone)]
@@ -848,8 +851,11 @@ fn collect_strings(value: &serde_json::Value, out: &mut Vec<String>) {
     }
 }
 
-struct Resolver {
-    index: HashMap<String, u32>,
+struct Resolver<'a> {
+    /// Owned when the map is being built (its files are then rewritten),
+    /// borrowed for an overlay, which must not copy 15,000 paths to resolve a
+    /// handful of references.
+    index: HashMap<Cow<'a, str>, u32>,
     ts_chain: HashMap<String, Vec<usize>>,
     ts_configs: Vec<TsConfig>,
     packages: HashMap<String, Package>,
@@ -857,12 +863,12 @@ struct Resolver {
     python_conftest_roots: Vec<String>,
 }
 
-impl Resolver {
+impl<'a> Resolver<'a> {
     fn new(
-        index: HashMap<String, u32>,
+        index: HashMap<Cow<'a, str>, u32>,
         configs: &HashMap<String, Vec<u8>>,
         options: &BuildOptions,
-        ts_directories: &HashSet<String>,
+        ts_directories: &HashSet<&str>,
     ) -> Self {
         let mut ts_configs: Vec<TsConfig> = Vec::new();
         let mut packages: HashMap<String, Package> = HashMap::new();
@@ -890,7 +896,7 @@ impl Resolver {
         let mut ts_chain: HashMap<String, Vec<usize>> = HashMap::new();
         for directory in ts_directories {
             let mut chain = Vec::new();
-            let mut current = directory.as_str();
+            let mut current: &str = directory;
             loop {
                 if let Some(found) = by_dir.get(current) {
                     chain.extend(found);
@@ -900,7 +906,7 @@ impl Resolver {
                 }
                 current = dirname(current);
             }
-            ts_chain.insert(directory.clone(), chain);
+            ts_chain.insert((*directory).to_string(), chain);
         }
 
         let mut python_global_roots: Vec<String> = vec![String::new()];
@@ -1546,15 +1552,15 @@ pub fn build_import_map(
 
     // Resolve every reference against the final file set.
     let resolve_started = Instant::now();
-    let index: HashMap<String, u32> = files
+    let index: HashMap<Cow<'_, str>, u32> = files
         .iter()
         .enumerate()
-        .map(|(position, file)| (file.path.clone(), position as u32))
+        .map(|(position, file)| (Cow::Owned(file.path.clone()), position as u32))
         .collect();
-    let ts_directories: HashSet<String> = files
+    let ts_directories: HashSet<&str> = files
         .iter()
         .filter(|file| matches!(file.lang, Lang::TypeScript | Lang::JavaScript))
-        .map(|file| dirname(&file.path).to_string())
+        .map(|file| dirname(&file.path))
         .collect();
     let resolver = Resolver::new(index, &configs, options, &ts_directories);
     pool.install(|| {
@@ -1592,11 +1598,16 @@ pub fn build_import_map(
         }
     }
 
+    // The blobs every reference was resolved with ride along in the map, so
+    // an overlay need not read them from Git again.
+    let mut config_blobs: Vec<(String, Vec<u8>)> = configs.into_iter().collect();
+    config_blobs.sort_by(|a, b| a.0.cmp(&b.0));
     Ok((
         ImportMap {
             schema: MAIN_GRAPH_SCHEMA_VERSION,
             config_fingerprint: fingerprint,
             files,
+            config_blobs,
         },
         stats,
     ))
@@ -1745,14 +1756,13 @@ pub fn overlay_import_map(
         for (position, file) in map.files.iter_mut().enumerate() {
             for (slot, reference) in file.refs.iter_mut().enumerate() {
                 let before = reference.targets.len();
-                reference.targets = reference
-                    .targets
-                    .iter()
-                    .filter_map(|target| {
-                        let renumbered = renumber[*target as usize];
-                        (renumbered != u32::MAX).then_some(renumbered)
-                    })
-                    .collect();
+                // In place: the references of a 15,000-file map are not
+                // reallocated to move a few indexes.
+                reference.targets.retain_mut(|target| {
+                    let renumbered = renumber[*target as usize];
+                    *target = renumbered;
+                    renumbered != u32::MAX
+                });
                 if reference.targets.len() != before {
                     lost.insert((position, slot));
                 }
@@ -1785,11 +1795,9 @@ pub fn overlay_import_map(
     }
     // Always extract on a thread with the large stack: the calling thread (a
     // push worker) has the default one, which deeply nested input can overflow.
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(options.threads.max(1))
-        .stack_size(EXTRACT_STACK_BYTES)
-        .build()
-        .map_err(|error| format!("cannot build the extraction pool: {error}"))?;
+    // A push changes a handful of files: one thread with the large stack parses
+    // them. The pool (a thread per core) is built only for a big overlay.
+    let mut pool: Option<rayon::ThreadPool> = None;
     let mut cursor = 0;
     while cursor < to_read.len() {
         let mut end = cursor;
@@ -1820,7 +1828,32 @@ pub fn overlay_import_map(
             let file = &map.files[*position];
             extract_refs(&file.path, file.lang, blob)
         };
-        let extracted: Vec<Vec<RawRef>> = pool.install(|| work.par_iter().map(extract).collect());
+        let extracted: Vec<Vec<RawRef>> = if work.len() <= INLINE_EXTRACT_FILES {
+            std::thread::scope(|scope| {
+                std::thread::Builder::new()
+                    .stack_size(EXTRACT_STACK_BYTES)
+                    .spawn_scoped(scope, || {
+                        work.iter().map(extract).collect::<Vec<Vec<RawRef>>>()
+                    })
+                    .map_err(|error| format!("cannot start the extraction thread: {error}"))?
+                    .join()
+                    .map_err(|_| "the extraction thread panicked".to_string())
+            })?
+        } else {
+            if pool.is_none() {
+                pool = Some(
+                    rayon::ThreadPoolBuilder::new()
+                        .num_threads(options.threads.max(1))
+                        .stack_size(EXTRACT_STACK_BYTES)
+                        .build()
+                        .map_err(|error| format!("cannot build the extraction pool: {error}"))?,
+                );
+            }
+            match &pool {
+                Some(pool) => pool.install(|| work.par_iter().map(extract).collect()),
+                None => Vec::new(),
+            }
+        };
         stats.extract += started.elapsed();
         for ((position, _), refs) in work.iter().zip(extracted) {
             map.files[*position].refs = refs;
@@ -1849,17 +1882,17 @@ pub fn overlay_import_map(
     }
     stats.refs_resolved = pending.len();
     if !pending.is_empty() {
-        let index: HashMap<String, u32> = map
+        let index: HashMap<Cow<'_, str>, u32> = map
             .files
             .iter()
             .enumerate()
-            .map(|(position, file)| (file.path.clone(), position as u32))
+            .map(|(position, file)| (Cow::Borrowed(file.path.as_str()), position as u32))
             .collect();
-        let ts_directories: HashSet<String> = map
+        let ts_directories: HashSet<&str> = map
             .files
             .iter()
             .filter(|file| matches!(file.lang, Lang::TypeScript | Lang::JavaScript))
-            .map(|file| dirname(&file.path).to_string())
+            .map(|file| dirname(&file.path))
             .collect();
         let resolver = Resolver::new(index, config_blobs, options, &ts_directories);
         let resolved: Vec<Vec<u32>> = pending
@@ -1869,6 +1902,7 @@ pub fn overlay_import_map(
                 resolver.resolve(&file.path, file.lang, &file.refs[*slot])
             })
             .collect();
+        drop(resolver);
         for ((position, slot), targets) in pending.into_iter().zip(resolved) {
             map.files[position].refs[slot].targets = targets;
         }

@@ -20,11 +20,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use aethyme_graph_indexer::import_map::{
-    BlobReader, BuildOptions, TreeChange, affects_resolution, is_resolution_config,
-    overlay_import_map,
+    BuildOptions, TreeChange, affects_resolution, overlay_import_map,
 };
 use aethyme_graph_storage::main_graph::{
-    EdgeKind, FileClass, ImportMap, Lang, MAX_RELATED_PER_LIST, ScopeWide, reached_rank,
+    EdgeKind, FileClass, ImportMap, Lang, MAX_RELATED_PER_LIST, MainGraph, ScopeWide, reached_rank,
     reason_rank,
 };
 use serde_json::json;
@@ -48,10 +47,6 @@ const MAX_EXAMINED: usize = 500;
 const PATHS_PER_LIST: usize = 8;
 const TESTS_UNION: usize = 25;
 const UNSUPPORTED_LISTED: usize = 8;
-/// A config blob above this is not read (matches the builder).
-const MAX_CONFIG_BYTES: u64 = 512 << 10;
-/// Bytes of config blobs read in one overlay.
-const MAX_CONFIG_TOTAL_BYTES: u64 = 32 << 20;
 
 /// What the push prints and reports.
 #[derive(Debug, Clone)]
@@ -258,43 +253,14 @@ fn compute(
     let locator = step(timings, "push_related_resolve", deadline, || {
         main_graph::locate_in(main_root, root_override)
     })?;
-    let mut loaded = step(timings, "push_related_load", deadline, || {
-        main_graph::load_for(locator)
-    })?
-    .ok_or_else(|| "no main import map has been built yet".to_string())?;
-    let graph_commit = loaded.graph.meta.commit.clone();
-
-    // Two reads of Git that do not depend on each other: the agent's own
-    // change (against the fetched default branch, else the map) and what
-    // differs between the map's commit and the pushed HEAD.
-    let base_ref = loaded
-        .tracking_commit
-        .clone()
-        .unwrap_or_else(|| graph_commit.clone());
-    let (changed, raw) = step(timings, "push_related_overlay_diff", deadline, || {
-        std::thread::scope(|scope| {
-            let recorder = phase_telemetry::active();
-            let own = scope.spawn(|| {
-                let _installed = recorder.map(phase_telemetry::install);
-                let base = {
-                    let _span = phase_telemetry::span("push_related_merge_base");
-                    merge_base(main_root, &base_ref, head)
-                        .unwrap_or_else(|| graph_commit.clone())
-                };
-                let _span = phase_telemetry::span("push_related_diff_own");
-                diff_name_status(main_root, &base, head)
-            });
-            let raw = if graph_commit == head {
-                Ok(Vec::new())
-            } else {
-                let _span = phase_telemetry::span("push_related_diff_overlay");
-                diff_raw(main_root, &graph_commit, head)
-            };
-            let own = own
-                .join()
-                .map_err(|_| "the diff worker panicked".to_string())??;
-            Ok((own, raw?))
-        })
+    // The map and the Git reads that do not depend on it, side by side.
+    let Gathered {
+        mut loaded,
+        changed,
+        raw,
+        readers,
+    } = step(timings, "push_related_load", deadline, || {
+        gather(locator, main_root, head)
     })?;
     let overlay_paths: Vec<&str> = raw.iter().map(|entry| entry.path()).collect();
 
@@ -317,7 +283,7 @@ fn compute(
     if partial.is_none() && !raw.is_empty() {
         let map = std::mem::replace(&mut loaded.map, ImportMap::empty());
         let patched = step(timings, "push_related_overlay_parse", deadline, || {
-            overlay_to_head(main_root, head, map, &raw)
+            overlay_to_head_with(main_root, map, &raw, readers)
         })?;
         loaded.map = patched.0;
         overlaid = patched.1;
@@ -354,47 +320,151 @@ fn compute(
     Ok(Computed { block, attachment })
 }
 
-/// `map` (the default branch's import map) patched to the tree of `head`:
-/// every file in `raw` is re-read from Git objects. Returns the patched map
-/// and how many files were re-parsed. The caller has already refused an
-/// overlay past [`OVERLAY_CAP`] or one a resolution config changes.
+/// What [`compute`] reads before it can answer.
+struct Gathered {
+    loaded: LoadedMainGraph,
+    /// The agent's own change, against the fetched default branch.
+    changed: Vec<(String, Change)>,
+    /// What differs between the map's commit and the pushed HEAD.
+    raw: Vec<RawChange>,
+    /// Git readers started while the rest was read, for the overlay.
+    readers: Option<OverlayReaders>,
+}
+
+/// Read the map and the Git facts about the push side by side. The reads are
+/// independent: decoding `imports.bin`; the tracking ref, then the merge base
+/// and the agent's own diff; how far the map trails; the diff from the map's
+/// commit to HEAD; and the Git readers the overlay will need, which are
+/// started now so their start-up overlaps the rest. Each thread carries the
+/// command's span recorder (the recorder is per thread); none of them sets a
+/// Git deadline, as the worker itself does not.
+fn gather(locator: main_graph::Locator, main_root: &Path, head: &str) -> Result<Gathered, String> {
+    let main_graph::Locator { repo, root, .. } = locator;
+    let graph = MainGraph::resolve_root(&root)
+        .map_err(|error| format!("cannot read the main import map: {error}"))?
+        .ok_or_else(|| "no main import map has been built yet".to_string())?;
+    let graph_commit = graph.meta.commit.clone();
+    let recorder = phase_telemetry::active();
+    let (graph_ref, commit, repo_ref, recorder_ref) =
+        (&graph, graph_commit.as_str(), &repo, &recorder);
+    // The readers are spawned here, one after the other and before any other
+    // thread starts a process. A child spawned while another thread is between
+    // `pipe()` and setting close-on-exec (not atomic on macOS) inherits that
+    // pipe's write end, and a long-lived reader holding it open makes the
+    // other child's output never end: measured as a 30 s hang in 2 of 450
+    // replays under load 40-50 when the readers started on their own thread.
+    let readers = if graph_commit == head {
+        None
+    } else {
+        let _span = phase_telemetry::span("push_related_readers_spawn");
+        OverlayReaders::spawn(main_root).ok()
+    };
+    let (map, tracking, own, behind, raw) = std::thread::scope(|scope| {
+        let decode = scope.spawn(move || {
+            let _installed = recorder_ref.clone().map(phase_telemetry::install);
+            graph_ref.import_map()
+        });
+        let chain = scope.spawn(move || {
+            let _installed = recorder_ref.clone().map(phase_telemetry::install);
+            let tracking = main_graph::tracking(repo_ref);
+            let behind = tracking.as_ref().map(|(_, tracked)| {
+                let tracked = tracked.clone();
+                scope.spawn(move || {
+                    let _installed = recorder_ref.clone().map(phase_telemetry::install);
+                    main_graph::commits_behind(repo_ref, commit, &tracked)
+                })
+            });
+            let base_ref = tracking
+                .as_ref()
+                .map_or_else(|| commit.to_string(), |(_, tracked)| tracked.clone());
+            let base = {
+                let _span = phase_telemetry::span("push_related_merge_base");
+                merge_base(main_root, &base_ref, head).unwrap_or_else(|| commit.to_string())
+            };
+            let own = {
+                let _span = phase_telemetry::span("push_related_overlay_diff");
+                diff_name_status(main_root, &base, head)
+            };
+            let behind = behind.and_then(|handle| handle.join().ok()).flatten();
+            (tracking, own, behind)
+        });
+        let raw = scope.spawn(move || {
+            let _installed = recorder_ref.clone().map(phase_telemetry::install);
+            if commit == head {
+                return Ok(Vec::new());
+            }
+            let _span = phase_telemetry::span("push_related_overlay_raw");
+            diff_raw(main_root, commit, head)
+        });
+        let panicked = |name: &str| format!("the {name} worker panicked");
+        let map = decode.join().map_err(|_| panicked("map"))?;
+        let (tracking, own, behind) = chain.join().map_err(|_| panicked("diff"))?;
+        let raw = raw.join().map_err(|_| panicked("overlay diff"))?;
+        Ok::<_, String>((map, tracking, own, behind, raw))
+    })?;
+    let map = map.map_err(|error| format!("cannot read the main import map: {error}"))?;
+    MainGraph::touch_last_used(&root);
+    let (tracking_ref, tracking_commit) = match tracking {
+        Some((name, commit)) => (Some(name), Some(commit)),
+        None => (None, None),
+    };
+    Ok(Gathered {
+        loaded: LoadedMainGraph {
+            graph,
+            map,
+            tracking_ref,
+            tracking_commit,
+            commits_behind: behind,
+            repo,
+            root,
+        },
+        changed: own?,
+        raw: raw?,
+        readers,
+    })
+}
+
+/// Git readers an overlay needs: the object reader and the size probe. Started
+/// before the diff that decides whether they are used, so their start-up is
+/// not on the critical path.
+pub(crate) struct OverlayReaders {
+    reader: CatFile,
+    probe: SizeProbe,
+}
+
+impl OverlayReaders {
+    fn spawn(root: &Path) -> Result<Self, String> {
+        Ok(Self {
+            reader: CatFile::spawn(root)?,
+            probe: SizeProbe::spawn(root)?,
+        })
+    }
+}
+
+/// `map` (the default branch's import map) patched to the tree of the commit
+/// `raw` leads to: every file in `raw` is re-read from Git objects. Returns
+/// the patched map and how many files were re-parsed. The caller has already
+/// refused an overlay past [`OVERLAY_CAP`] or one a resolution config changes,
+/// which is what makes the configs the map carries the patched tree's too.
 pub(crate) fn overlay_to_head(
     main_root: &Path,
-    head: &str,
     map: ImportMap,
     raw: &[RawChange],
 ) -> Result<(ImportMap, usize), String> {
-    let config_paths: Vec<&str> = map
-        .files
-        .iter()
-        .map(|file| file.path.as_str())
-        .filter(|path| is_resolution_config(path))
-        .take(2000)
-        .collect();
-    let configs_span = phase_telemetry::span("push_related_overlay_configs");
-    let mut reader = CatFile::spawn(main_root)?;
-    let mut configs: HashMap<String, Vec<u8>> = HashMap::new();
-    let found = tree_oids(main_root, head, &config_paths)?;
-    // Sizes first: nothing over its limit is read or allocated.
-    let config_sizes = blob_sizes(
-        main_root,
-        &found.iter().map(|(_, oid)| *oid).collect::<Vec<_>>(),
-    )?;
-    let mut budget = MAX_CONFIG_TOTAL_BYTES;
-    let mut wanted: Vec<&(String, [u8; 20])> = Vec::new();
-    for (entry, size) in found.iter().zip(&config_sizes) {
-        if *size <= MAX_CONFIG_BYTES && *size <= budget {
-            budget -= *size;
-            wanted.push(entry);
-        }
-    }
-    for chunk in wanted.chunks(128) {
-        let oids: Vec<[u8; 20]> = chunk.iter().map(|(_, oid)| *oid).collect();
-        for ((path, _), blob) in chunk.iter().zip(reader.read_blobs(&oids)?) {
-            configs.insert(path.clone(), blob);
-        }
-    }
-    drop(configs_span);
+    overlay_to_head_with(main_root, map, raw, None)
+}
+
+fn overlay_to_head_with(
+    main_root: &Path,
+    map: ImportMap,
+    raw: &[RawChange],
+    readers: Option<OverlayReaders>,
+) -> Result<(ImportMap, usize), String> {
+    let configs: HashMap<String, Vec<u8>> = map.config_blobs.iter().cloned().collect();
+    let OverlayReaders { mut reader, probe } = match readers {
+        Some(readers) => readers,
+        None => OverlayReaders::spawn(main_root)?,
+    };
     let sizes_span = phase_telemetry::span("push_related_overlay_sizes");
     let upsert_oids: Vec<[u8; 20]> = raw
         .iter()
@@ -404,7 +474,7 @@ pub(crate) fn overlay_to_head(
     let sizes: HashMap<[u8; 20], u64> = upsert_oids
         .iter()
         .copied()
-        .zip(blob_sizes(main_root, &upsert_oids)?)
+        .zip(probe.sizes(&upsert_oids)?)
         .collect();
     let changes = raw
         .iter()
@@ -496,42 +566,80 @@ pub(crate) fn diff_raw(root: &Path, from: &str, to: &str) -> Result<Vec<RawChang
 
 /// Object sizes by `git cat-file --batch-check`; `u64::MAX` for a missing object.
 pub(crate) fn blob_sizes(root: &Path, oids: &[[u8; 20]]) -> Result<Vec<u64>, String> {
-    use std::io::Write as _;
     if oids.is_empty() {
         return Ok(Vec::new());
     }
-    let mut child = git_in(root)
-        .args(["cat-file", "--batch-check=%(objectsize)"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| format!("cannot start git cat-file: {error}"))?;
-    let mut stdin = child.stdin.take().ok_or("git cat-file has no stdin")?;
-    let request: String = oids
-        .iter()
-        .map(|oid| {
-            let mut line = oid
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>();
-            line.push('\n');
-            line
-        })
-        .collect();
-    let writer = std::thread::spawn(move || stdin.write_all(request.as_bytes()));
-    let output = child
-        .wait_with_output()
-        .map_err(|error| format!("git cat-file failed: {error}"))?;
-    writer.join().ok();
-    let sizes: Vec<u64> = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(|line| line.trim().parse().unwrap_or(u64::MAX))
-        .collect();
-    if sizes.len() != oids.len() {
-        return Err("git cat-file --batch-check returned the wrong number of sizes".into());
+    SizeProbe::spawn(root)?.sizes(oids)
+}
+
+/// A started `git cat-file --batch-check=%(objectsize)`, waiting for its oids.
+struct SizeProbe {
+    child: Option<std::process::Child>,
+}
+
+impl SizeProbe {
+    fn spawn(root: &Path) -> Result<Self, String> {
+        let child = git_in(root)
+            .args(["cat-file", "--batch-check=%(objectsize)"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| format!("cannot start git cat-file: {error}"))?;
+        Ok(Self { child: Some(child) })
     }
-    Ok(sizes)
+
+    fn sizes(mut self, oids: &[[u8; 20]]) -> Result<Vec<u64>, String> {
+        use std::io::{BufRead as _, Write as _};
+        if oids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut child = self.child.take().ok_or("git cat-file was already used")?;
+        let mut stdin = child.stdin.take().ok_or("git cat-file has no stdin")?;
+        let request: String = oids
+            .iter()
+            .map(|oid| {
+                let mut line = oid
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>();
+                line.push('\n');
+                line
+            })
+            .collect();
+        let writer = std::thread::spawn(move || stdin.write_all(request.as_bytes()));
+        // Read exactly one line per oid instead of waiting for the end of the
+        // stream. Another child spawned at the same moment on another thread
+        // can inherit this pipe's write end (Rust sets close-on-exec on
+        // macOS after `pipe()`, not atomically), so the stream may not end
+        // when `stdin` is closed.
+        let stdout = child.stdout.take().ok_or("git cat-file has no stdout")?;
+        let mut lines = std::io::BufReader::new(stdout).lines();
+        let mut sizes: Vec<u64> = Vec::with_capacity(oids.len());
+        for _ in oids {
+            match lines.next() {
+                Some(Ok(line)) => sizes.push(line.trim().parse().unwrap_or(u64::MAX)),
+                _ => break,
+            }
+        }
+        child.kill().ok();
+        child.wait().ok();
+        writer.join().ok();
+        if sizes.len() != oids.len() {
+            return Err("git cat-file --batch-check returned the wrong number of sizes".into());
+        }
+        Ok(sizes)
+    }
+}
+
+impl Drop for SizeProbe {
+    fn drop(&mut self) {
+        // Unused (no overlay was needed): do not leave the reader waiting.
+        if let Some(mut child) = self.child.take() {
+            child.kill().ok();
+            child.wait().ok();
+        }
+    }
 }
 
 pub(crate) fn merge_base(root: &Path, a: &str, b: &str) -> Option<String> {
