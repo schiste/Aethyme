@@ -1318,6 +1318,56 @@ mod tests {
     }
 
     #[test]
+    fn busy_writer_retries_only_within_the_original_wait_budget() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("h.db");
+        let mut c = HostResourceCoordinator::open(&path).unwrap();
+        c.conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let request = key("waiter", "shared");
+        let no_wait = c.acquire_with_wait(&request, std::time::Duration::ZERO, |_| unreachable!());
+        assert!(matches!(no_wait, Err(HostResourceError::Sqlite(_))));
+        assert_eq!(c.last_wait_stats().unwrap().attempts, 1);
+
+        // A suspended process must not retry a busy transaction past its deadline.
+        let base = now_ms();
+        let mut ticks = [base, base, base + 2000].into_iter();
+        let expired = c.acquire_with_wait_clocked(
+            &request,
+            std::time::Duration::from_secs(1),
+            false,
+            |_, _| unreachable!(),
+            &mut || ticks.next().unwrap_or(base + 2000),
+        );
+        assert!(matches!(expired, Err(HostResourceError::Sqlite(_))));
+        assert_eq!(c.last_wait_stats().unwrap().attempts, 1);
+
+        // Release on the post-attempt clock read so the first acquisition
+        // deterministically sees SQLITE_BUSY without relying on thread timing.
+        let mut reads = 0;
+        let granted = c
+            .acquire_with_wait_clocked(
+                &request,
+                std::time::Duration::from_secs(5),
+                false,
+                |_, _| unreachable!(),
+                &mut || {
+                    reads += 1;
+                    if reads == 3 {
+                        writer.execute_batch("ROLLBACK").unwrap();
+                    }
+                    if reads > 5 { base + 6000 } else { base }
+                },
+            )
+            .unwrap();
+        assert_eq!(c.last_wait_stats().unwrap().attempts, 2);
+        assert_eq!(c.list(false).unwrap().len(), 1);
+        assert!(waiter_rows(&c).is_empty());
+        release(&mut c, &granted);
+    }
+
+    #[test]
     fn a_wait_whose_wall_clock_deadline_passed_ends_without_a_dead_row() {
         let temp = tempfile::tempdir().unwrap();
         let mut c = HostResourceCoordinator::open(&temp.path().join("h.db")).unwrap();
