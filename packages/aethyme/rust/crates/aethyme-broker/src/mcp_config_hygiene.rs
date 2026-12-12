@@ -6,7 +6,7 @@
 //! worktree, and Codex has no MCP reload: every agent must be restarted. This
 //! module never writes any of the files it reads.
 //!
-//! Sources, each parsed at most once per mtime within a process:
+//! Sources, with a bounded process-local cache keyed by path and file contents:
 //! - `~/.codex/config.toml`: `[mcp_servers.<name>]` with `command`, `args`,
 //!   `cwd`.
 //! - `~/.claude.json`: `mcpServers` at the top level and under
@@ -15,10 +15,12 @@
 //!
 //! `HOME` is the only home resolution, so tests point it at a temp directory.
 
-use std::collections::HashMap;
+use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::SystemTime;
+use std::time::{Duration, Instant};
 
 /// Larger files are skipped, not parsed: `~/.claude.json` is a few MB at most.
 const MAX_CONFIG_BYTES: u64 = 32 * 1024 * 1024;
@@ -326,38 +328,90 @@ fn resolve_lenient(path: &Path) -> PathBuf {
     }
 }
 
-type CacheKey = (SystemTime, u64);
+// A process may inspect many worktrees. Limit retained parses both by
+// count and by their source bytes. Never retain the raw configuration.
+const MAX_PARSES: usize = 32;
+const MAX_CACHED_BYTES: usize = 16 * 1024 * 1024;
+const PARSE_IDLE: Duration = Duration::from_secs(60);
+type Slot = Arc<OnceLock<Option<Parsed>>>;
 
-fn cache() -> &'static Mutex<HashMap<PathBuf, (CacheKey, Parsed)>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (CacheKey, Parsed)>>> = OnceLock::new();
-    CACHE.get_or_init(Mutex::default)
+struct Entry {
+    path: PathBuf,
+    digest: [u8; 32],
+    bytes: usize,
+    last_used: Instant,
+    slot: Slot,
 }
 
-/// Parsed entries of `file`, reusing the last parse while mtime and length
-/// are unchanged. `None` for a missing, oversized or unparsable file: the
-/// check reports configuration hygiene, not syntax.
+#[derive(Default)]
+struct ParseCache(VecDeque<Entry>);
+
+impl ParseCache {
+    fn slot(&mut self, file: &Path, digest: [u8; 32], bytes: usize, now: Instant) -> Slot {
+        self.0
+            .retain(|entry| now.saturating_duration_since(entry.last_used) < PARSE_IDLE);
+        if let Some(i) = self.0.iter().position(|entry| entry.path == file)
+            && let Some(mut entry) = self.0.remove(i)
+            && entry.digest == digest
+            && !matches!(entry.slot.get(), Some(None))
+        {
+            entry.last_used = now;
+            let slot = Arc::clone(&entry.slot);
+            self.0.push_back(entry);
+            return slot;
+        }
+        let slot = Slot::default();
+        if bytes <= MAX_CACHED_BYTES {
+            let mut size = self.0.iter().map(|entry| entry.bytes).sum::<usize>() + bytes;
+            while self.0.len() >= MAX_PARSES || size > MAX_CACHED_BYTES {
+                let Some(entry) = self.0.pop_front() else {
+                    break;
+                };
+                size -= entry.bytes;
+            }
+            self.0.push_back(Entry {
+                path: file.to_owned(),
+                digest,
+                bytes,
+                last_used: now,
+                slot: Arc::clone(&slot),
+            });
+        }
+        slot
+    }
+}
+
+/// Read the same bounded text we hash and parse. A timestamp can survive
+/// an edit or a checkout switch. Parsing runs outside the cache lock.
 fn load(file: &Path) -> Option<Parsed> {
+    static CACHE: OnceLock<Mutex<ParseCache>> = OnceLock::new();
     let metadata = std::fs::metadata(file).ok()?;
     if !metadata.is_file() || metadata.len() > MAX_CONFIG_BYTES {
         return None;
     }
-    let key = (metadata.modified().ok()?, metadata.len());
-    if let Ok(guard) = cache().lock()
-        && let Some((cached, parsed)) = guard.get(file)
-        && *cached == key
-    {
-        return Some(Arc::clone(parsed));
+    let mut text = String::new();
+    std::fs::File::open(file)
+        .ok()?
+        .take(MAX_CONFIG_BYTES + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    if text.len() as u64 > MAX_CONFIG_BYTES {
+        return None;
     }
-    let text = std::fs::read_to_string(file).ok()?;
-    let entries = match file.extension().and_then(|ext| ext.to_str()) {
-        Some("toml") => parse_codex(&text)?,
-        _ => parse_json(&text)?,
-    };
-    let parsed = Arc::new(entries);
-    if let Ok(mut guard) = cache().lock() {
-        guard.insert(file.to_path_buf(), (key, Arc::clone(&parsed)));
-    }
-    Some(parsed)
+    let digest = Sha256::digest(text.as_bytes()).into();
+    let slot = CACHE
+        .get_or_init(Mutex::default)
+        .lock()
+        .map(|mut cache| cache.slot(file, digest, text.len(), Instant::now()))
+        .unwrap_or_default();
+    slot.get_or_init(|| {
+        let entries = match file.extension().and_then(|ext| ext.to_str()) {
+            Some("toml") => parse_codex(&text)?,
+            _ => parse_json(&text)?,
+        };
+        Some(Arc::new(entries))
+    })
+    .clone()
 }
 
 fn string_field(table: &serde_json::Map<String, serde_json::Value>, key: &str) -> Option<String> {
@@ -583,6 +637,56 @@ mod tests {
         let mut no_home = inputs(&fixture, Vec::new());
         no_home.home = None;
         assert!(inspect(&no_home).is_empty());
+    }
+
+    #[test]
+    fn cache_detects_rewrites_with_identical_size_and_mtime() {
+        let fixture = fixture();
+        let config = fixture.home.join(".codex/config.toml");
+        let text = "[mcp_servers.a]\ncommand = \"/gone/one\"\n";
+        std::fs::write(&config, text).unwrap();
+        let stamp = config.metadata().unwrap().modified().unwrap();
+        let first = load(&config).unwrap();
+        std::fs::write(&config, text.replace("one", "two")).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&config)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        let next = load(&config).unwrap();
+        assert_ne!(first[0].command, next[0].command);
+        assert_eq!(next[0].command.as_deref(), Some("/gone/two"));
+    }
+
+    #[test]
+    fn cache_coalesces_by_path_and_content_with_bounded_retention() {
+        let now = Instant::now();
+        let mut cache = ParseCache::default();
+        let path = Path::new("one");
+        let first = cache.slot(path, [0; 32], 1, now);
+        assert!(Arc::ptr_eq(&first, &cache.slot(path, [0; 32], 1, now)));
+        assert!(!Arc::ptr_eq(
+            &first,
+            &cache.slot(Path::new("two"), [0; 32], 1, now)
+        ));
+        assert!(!Arc::ptr_eq(
+            &first,
+            &cache.slot(path, [0; 32], 1, now + PARSE_IDLE)
+        ));
+        for i in 0..=MAX_PARSES {
+            cache.slot(Path::new(&i.to_string()), [0; 32], 1, now);
+        }
+        assert_eq!(cache.0.len(), MAX_PARSES);
+        let full = cache.slot(path, [0; 32], MAX_CACHED_BYTES, now);
+        assert_eq!(cache.0.len(), 1);
+        assert!(full.set(None).is_ok());
+        assert!(!Arc::ptr_eq(
+            &full,
+            &cache.slot(path, [0; 32], MAX_CACHED_BYTES, now)
+        ));
+        cache.slot(path, [1; 32], MAX_CACHED_BYTES + 1, now);
+        assert!(cache.0.is_empty());
     }
 
     #[test]
