@@ -74,6 +74,42 @@ const ATTACH_BUDGET: Duration = Duration::from_secs(10);
 const FAILURE_BACKOFF: Duration = Duration::from_secs(5);
 const LOG_LIMIT: u64 = 8 * 1024 * 1024;
 const START_WAIT: Duration = Duration::from_secs(10);
+/// Overrides [`START_WAIT`], in milliseconds. A test makes `start` give up
+/// at once to prove that a timed-out start leaves no server behind.
+const START_WAIT_ENV: &str = "AETHYME_MCP_FRONT_DOOR_START_WAIT_MS";
+
+fn start_wait() -> Duration {
+    std::env::var(START_WAIT_ENV)
+        .ok()
+        .and_then(|text| text.parse::<u64>().ok())
+        .map_or(START_WAIT, Duration::from_millis)
+}
+
+/// Stops a `serve` child that `start` gave up on. It runs in its own session
+/// (its pid is its group), so a slow start that finished binding after
+/// `start` returned used to stay up for hours, owned by nobody. SIGTERM
+/// first (the state file is removed on the way out), SIGKILL after a grace
+/// period, and always reaped.
+fn stop_unanswered_child(mut child: Child) {
+    let Ok(group) = libc::pid_t::try_from(child.id()) else {
+        drop(child.kill());
+        drop(child.wait());
+        return;
+    };
+    for (signal, wait) in [(libc::SIGTERM, 3), (libc::SIGKILL, 5)] {
+        // SAFETY: killpg takes no pointers; the group is our own child's
+        // (setsid at spawn) and the child is not yet reaped.
+        let _signalled = unsafe { libc::killpg(group, signal) };
+        let deadline = Instant::now() + Duration::from_secs(wait);
+        while Instant::now() < deadline {
+            if child.try_wait().ok().flatten().is_some() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    drop(child.wait());
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -956,17 +992,30 @@ fn process_facts(pid: u32) -> Option<(u32, String)> {
 }
 
 /// Whether `command` is an aethyme binary running `mcp front-door serve`.
+///
+/// `ps` prints the executable path unquoted, so a path with spaces (every
+/// worktree under `Application Support`) is several words. The program is
+/// everything before the `mcp front-door serve` words: one word, or a longer
+/// text only when it names an existing file, so `python3 /x/aethyme mcp ...`
+/// is still refused.
 pub(super) fn is_front_door_command(command: &str) -> bool {
-    let words: Vec<&str> = command.split_whitespace().collect();
-    let program = words
-        .first()
-        .and_then(|program| Path::new(program).file_name())
+    let Some(end) = command.find(" mcp front-door serve") else {
+        return false;
+    };
+    // The words after the program must be exactly `mcp front-door serve`.
+    let rest = &command[end + 1..];
+    let mut after = rest.split_whitespace();
+    if after.by_ref().take(3).collect::<Vec<_>>() != ["mcp", "front-door", "serve"] {
+        return false;
+    }
+    let program = command[..end].trim();
+    if program.contains(char::is_whitespace) && !Path::new(program).is_file() {
+        return false;
+    }
+    Path::new(program)
+        .file_name()
         .and_then(|name| name.to_str())
-        .unwrap_or_default();
-    program.starts_with("aethyme")
-        && words
-            .windows(3)
-            .any(|window| window == ["mcp", "front-door", "serve"])
+        .is_some_and(|name| name.starts_with("aethyme"))
 }
 
 /// Proves that what listens on `port` is this user's own front door: the
@@ -1138,7 +1187,8 @@ pub(super) fn run_start(directory: &Path, port: Option<u16>, json: bool) -> u8 {
             );
         }
     };
-    let deadline = Instant::now() + START_WAIT;
+    let wait = start_wait();
+    let deadline = Instant::now() + wait;
     while Instant::now() < deadline {
         if let Ok(status) = query_status(directory, wanted, &token) {
             // The serve process runs on in its own session.
@@ -1147,12 +1197,13 @@ pub(super) fn run_start(directory: &Path, port: Option<u16>, json: bool) -> u8 {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    stop_unanswered_child(child);
     report_error(
         json,
         "start_timeout",
         &format!(
             "the front door did not answer on port {wanted} within {} s (see {})",
-            START_WAIT.as_secs(),
+            wait.as_secs(),
             log_directory.join("serve.log").display()
         ),
         exit_status::ENVIRONMENT,

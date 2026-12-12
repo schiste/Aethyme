@@ -148,7 +148,13 @@ done
             .lines()
             .filter_map(|line| line.trim().split_once(' '))
             .filter(|(_, command)| command.trim().ends_with(&suffix))
-            .filter(|(_, command)| command.contains(&*aethyme_bin().to_string_lossy()))
+            .filter(|(_, command)| {
+                // `start` launches the canonical path of its own binary.
+                let bin = aethyme_bin();
+                let canonical = bin.canonicalize().unwrap_or_else(|_| bin.clone());
+                command.contains(&*bin.to_string_lossy())
+                    || command.contains(&*canonical.to_string_lossy())
+            })
             .filter_map(|(pid, _)| pid.parse::<libc::pid_t>().ok())
             .find(|pid| *pid > 1)
     }
@@ -632,6 +638,45 @@ fn the_reaper_finds_a_front_door_whose_state_file_is_gone() {
     reaper.reap();
     assert!(!alive(pid), "pid {pid} is still running");
     assert!(port_is_closed(port));
+}
+
+/// A `start` that gives up waiting must not leave the `serve` it launched
+/// behind: on a loaded machine the server finished binding after `start`
+/// returned and, owned by nobody, ran for hours. The wait is cut to 1 ms so
+/// `start` always times out; the server must then never come up.
+#[test]
+fn a_start_that_times_out_leaves_no_front_door_behind() {
+    let mut fixture = Fixture::new();
+    let port = free_port();
+    fixture.reaper = Some(ServeReaper::arm(&fixture.state, port));
+    fixture.port = Some(port);
+    let started = Command::new(aethyme_bin())
+        .args(["mcp", "front-door", "start", "--port", &port.to_string()])
+        .current_dir(&fixture.home)
+        .env("HOME", &fixture.home)
+        .env("CODEX_HOME", fixture.home.join(".codex"))
+        .env("AETHYME_HOST_STATE_DIR", &fixture.state)
+        .env("AETHYME_HOST_CACHE_DIR", fixture.root.join("cache"))
+        .env("AETHYME_MCP_FRONT_DOOR_START_WAIT_MS", "1")
+        .env("PATH", "/usr/bin:/bin")
+        .env_remove("AETHYME_REPO")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!started.status.success(), "{}", stdout(&started));
+    let said = format!("{}{}", stdout(&started), stderr(&started));
+    assert!(said.contains("did not answer"), "{said}");
+    // Without the fix the abandoned `serve` keeps running (and binds as soon
+    // as the machine lets it): its process must be gone, and stay so. The
+    // pause lets an unfixed server finish exec, so this cannot pass early.
+    std::thread::sleep(Duration::from_millis(1500));
+    let gone = wait_until(Duration::from_secs(8), || {
+        fixture.reaper.as_ref().is_some_and(|r| r.find().is_none())
+    });
+    let leftover = fixture.reaper.as_ref().and_then(ServeReaper::find);
+    assert!(gone, "serve pid {leftover:?} outlived start");
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(port_is_closed(port), "the abandoned front door came up");
 }
 
 /// When the test process is killed (a timeout) no destructor runs; the
