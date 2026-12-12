@@ -139,8 +139,7 @@ impl VcsBackend {
         if self == Self::GitOnly {
             return Ok(());
         }
-        let _lock = jj_workspace_lock_within(repository_root, wait)?;
-        run_jj_in_canonical_checkout(repository_root, &["workspace", "forget", name]).map(|_| ())
+        WorkspaceForget::acquire(repository_root, name, wait)?.forget()
     }
 
     /// Forget a broker-created colocated workspace before its Git checkout is
@@ -166,11 +165,41 @@ impl VcsBackend {
         if self == Self::GitOnly {
             return Ok(());
         }
-        let name = branch
-            .strip_prefix("agent/")
-            .filter(|name| !name.is_empty())
-            .ok_or_else(|| format!("spawned JJ workspace has no agent/<slug> branch: {branch}"))?;
-        self.forget_workspace(repository_root, name)
+        self.forget_workspace(repository_root, session_workspace_name(branch)?)
+    }
+}
+
+fn session_workspace_name(branch: &str) -> Result<&str, String> {
+    branch
+        .strip_prefix("agent/")
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| format!("spawned JJ workspace has no agent/<slug> branch: {branch}"))
+}
+
+/// Keep the same workspace lock from admission through the forget command.
+/// Dropping the guard after a refused move leaves JJ metadata untouched.
+pub(crate) struct WorkspaceForget<'a> {
+    root: &'a Path,
+    name: &'a str,
+    _lock: fs::File,
+}
+
+impl<'a> WorkspaceForget<'a> {
+    fn acquire(root: &'a Path, name: &'a str, wait: Duration) -> Result<Self, String> {
+        let lock = jj_workspace_lock_within(root, wait)?;
+        Ok(Self {
+            root,
+            name,
+            _lock: lock,
+        })
+    }
+
+    pub(crate) fn try_retirement(root: &'a Path, branch: &'a str) -> Result<Self, String> {
+        Self::acquire(root, session_workspace_name(branch)?, Duration::ZERO)
+    }
+
+    pub(crate) fn forget(self) -> Result<(), String> {
+        run_jj_in_canonical_checkout(self.root, &["workspace", "forget", self.name]).map(|_| ())
     }
 }
 
