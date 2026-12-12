@@ -1,5 +1,7 @@
 # Host janitor
 
+Last Updated: 2026-12-12
+
 `aethyme storage janitor` keeps the internal disk of a developer machine from
 filling up with things that are regenerated on demand: application caches,
 Xcode build intermediates, Cargo downloads, package-manager caches, and the
