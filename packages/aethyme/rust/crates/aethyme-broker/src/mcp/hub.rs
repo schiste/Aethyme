@@ -367,6 +367,47 @@ struct Lease {
     token: String,
 }
 
+// Process lifetime is separate from the protocol handshake (Init).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProcessPhase {
+    Starting,
+    Running(Instant),
+    Backoff,
+    Stopped,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProcessEvent {
+    Installed(Instant),
+    Exited,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct InvalidStateTransition {
+    from: ProcessPhase,
+    event: ProcessEvent,
+}
+
+impl ProcessPhase {
+    fn apply(&mut self, event: ProcessEvent) -> Result<(), InvalidStateTransition> {
+        *self = match (*self, event) {
+            (Self::Starting | Self::Backoff, ProcessEvent::Installed(at)) => Self::Running(at),
+            (Self::Running(_), ProcessEvent::Exited) => Self::Backoff,
+            (from, event) => return Err(InvalidStateTransition { from, event }),
+        };
+        Ok(())
+    }
+
+    // Shutdown is idempotent and can interrupt any phase, including spawn.
+    fn stop(&mut self) {
+        *self = Self::Stopped;
+    }
+
+    fn stopped(self) -> bool {
+        self == Self::Stopped
+    }
+}
+
 struct UpstreamState {
     writer: Option<Outbox>,
     pid: Option<u32>,
@@ -382,10 +423,8 @@ struct UpstreamState {
     held: Vec<(ClientId, Value)>,
     idle_since: Option<Instant>,
     generation: u64,
-    started_at: Option<Instant>,
-    starting: bool,
+    phase: ProcessPhase,
     backoff: Duration,
-    stopped: bool,
     lease: Option<Lease>,
     record: Option<PathBuf>,
     /// The last generation whose process was reaped: its pid (and process
@@ -399,6 +438,56 @@ struct UpstreamState {
     token: Option<String>,
     /// When a non-JSON stdout line was last logged (rate limit).
     last_noise_log: Option<Instant>,
+}
+
+// A failed thread spawn drops its closure without running it. Until the
+// waiter actually starts, retain responsibility for the published child.
+struct PendingWaiter {
+    child: Option<Child>,
+    upstream: Arc<Upstream>,
+    generation: u64,
+}
+
+impl PendingWaiter {
+    fn new(child: Child, upstream: &Arc<Upstream>, generation: u64) -> Self {
+        Self {
+            child: Some(child),
+            upstream: Arc::clone(upstream),
+            generation,
+        }
+    }
+
+    fn take(mut self) -> Child {
+        self.child
+            .take()
+            .expect("waiter can take ownership only once")
+    }
+}
+
+impl Drop for PendingWaiter {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        send_signal(child.id(), libc::SIGKILL);
+        let _reaped = child.wait();
+        let (lease, record) = {
+            let mut state = lock(&self.upstream.state);
+            state.reaped = state.reaped.max(self.generation);
+            if state.generation != self.generation {
+                return;
+            }
+            state.phase.stop();
+            state.pid = None;
+            state.writer = None;
+            (state.lease.take(), state.record.take())
+        };
+        release_lease(lease);
+        if let Some(record) = record {
+            let _removed = fs::remove_file(record);
+        }
+        self.upstream.ready.notify_all();
+    }
 }
 
 struct Upstream {
@@ -996,7 +1085,7 @@ fn shutdown_on_signal(hub: &Arc<Hub>) {
     let mut groups = Vec::new();
     for upstream in &upstreams {
         let mut state = lock(&upstream.state);
-        state.stopped = true;
+        state.phase.stop();
         state.writer = None;
         if let Some(pid) = state.pid.take() {
             groups.push((Arc::clone(upstream), pid, state.generation));
@@ -1565,10 +1654,8 @@ fn new_upstream_in(hub: &Arc<Hub>, key: &str, family: &str, spec: Spec) -> Arc<U
             // Not idle while its first client attaches.
             idle_since: None,
             generation: 0,
-            started_at: None,
-            starting: true,
+            phase: ProcessPhase::Starting,
             backoff: hub.config.initial_backoff,
-            stopped: false,
             lease: None,
             record: None,
             reaped: 0,
@@ -1765,7 +1852,7 @@ fn attach_spec(
         .chain(attached.as_ref().map(|(_, used)| used))
     {
         let mut upstream_state = lock(&candidate.state);
-        if upstream_state.clients.is_empty() && !upstream_state.stopped {
+        if upstream_state.clients.is_empty() && !upstream_state.phase.stopped() {
             upstream_state.idle_since = Some(Instant::now());
         }
     }
@@ -1805,7 +1892,7 @@ fn attach_http_client(
             if let Init::Failed(reason) = &state.init {
                 break Err(reason.clone());
             }
-            if state.stopped {
+            if state.phase.stopped() {
                 break Err("upstream_stopped".to_string());
             }
             if matches!(state.init, Init::Ready(_)) {
@@ -1866,8 +1953,7 @@ fn first_start(hub: &Arc<Hub>, upstream: &Arc<Upstream>) -> Result<(), String> {
         Err(reason) => {
             let port_lease = {
                 let mut state = lock(&upstream.state);
-                state.starting = false;
-                state.stopped = true;
+                state.phase.stop();
                 state.init = Init::Failed(reason.clone());
                 state.idle_since = Some(Instant::now());
                 state.port = None;
@@ -1922,7 +2008,7 @@ fn settle_unattached_sibling(hub: &Arc<Hub>, sibling: &Arc<Upstream>) {
         return;
     }
     let mut state = lock(&sibling.state);
-    if state.clients.is_empty() && !state.stopped {
+    if state.clients.is_empty() && !state.phase.stopped() {
         state.idle_since = Some(Instant::now());
     }
 }
@@ -2001,7 +2087,7 @@ fn attach_client_to(
             fallback(stream, "protocol_version");
             return None;
         }
-        if state.stopped {
+        if state.phase.stopped() {
             drop(state);
             fallback(stream, "upstream_stopped");
             return None;
@@ -2143,8 +2229,8 @@ fn initialized_result(
     let mut state = lock(&upstream.state);
     loop {
         // While the process starts, wait; the timeout below still applies.
-        if !state.starting && matches!(state.init, Init::NotStarted) {
-            if state.writer.is_none() || state.stopped {
+        if state.phase != ProcessPhase::Starting && matches!(state.init, Init::NotStarted) {
+            if state.writer.is_none() || state.phase.stopped() {
                 return Err("upstream_restarting".into());
             }
             state.protocol = requested.map(str::to_string);
@@ -2252,7 +2338,7 @@ fn dispatch_request(
     }
     if !ready_for_requests(state) {
         // Restarting: hold the request until the upstream is initialized.
-        if !state.stopped && state.held.len() < HELD_LIMIT {
+        if !state.phase.stopped() && state.held.len() < HELD_LIMIT {
             state.held.push((client, message));
             return Dispatch::Handled;
         }
@@ -2380,7 +2466,7 @@ fn client_gone(hub: &Arc<Hub>, upstream: &Arc<Upstream>, client: ClientId, strea
                 let _queued = writer.offer(jsonrpc::encode(&message));
             }
         }
-        if state.clients.is_empty() && !state.stopped {
+        if state.clients.is_empty() && !state.phase.stopped() {
             state.idle_since = Some(Instant::now());
             true
         } else {
@@ -2443,15 +2529,17 @@ fn start_process(hub: &Arc<Hub>, upstream: &Arc<Upstream>) -> Result<(), String>
     let written = Arc::clone(&writer.bytes);
     let installed = {
         let mut state = lock(&upstream.state);
-        if state.stopped {
+        if state
+            .phase
+            .apply(ProcessEvent::Installed(Instant::now()))
+            .is_err()
+        {
             // Stopped (idle or unhealthy) while this one was starting.
             None
         } else {
             state.writer = Some(writer);
             state.pid = Some(pid);
             state.generation = generation;
-            state.started_at = Some(Instant::now());
-            state.starting = false;
             state.lease = lease.take();
             state.record = record.clone();
             if matches!(state.init, Init::NotStarted) && state.initialized_once {
@@ -2474,6 +2562,7 @@ fn start_process(hub: &Arc<Hub>, upstream: &Arc<Upstream>) -> Result<(), String>
         }
         return Err("upstream_stopped".into());
     }
+    let pending = PendingWaiter::new(child, upstream, generation);
     thread::Builder::new()
         .name("mcp-hub-upstream-writer".into())
         .spawn(move || {
@@ -2503,7 +2592,7 @@ fn start_process(hub: &Arc<Hub>, upstream: &Arc<Upstream>) -> Result<(), String>
                     Err(_) => upstream_noise(&reader_hub, &reader_upstream, &line),
                 }
             }
-            let status = child.wait();
+            let status = pending.take().wait();
             upstream_exited(&reader_hub, &reader_upstream, generation, status.ok());
         })
         .map_err(|error| format!("upstream_thread:{error}"))?;
@@ -2714,13 +2803,15 @@ fn start_http_process(hub: &Arc<Hub>, upstream: &Arc<Upstream>, path: &str) -> R
     let record = record_upstream(hub, upstream, pid, generation);
     let installed = {
         let mut state = lock(&upstream.state);
-        if state.stopped {
+        if state
+            .phase
+            .apply(ProcessEvent::Installed(Instant::now()))
+            .is_err()
+        {
             false
         } else {
             state.pid = Some(pid);
             state.generation = generation;
-            state.started_at = Some(Instant::now());
-            state.starting = false;
             state.lease = lease.take();
             state.record = record.clone();
             state.init = Init::Pending;
@@ -2738,12 +2829,13 @@ fn start_http_process(hub: &Arc<Hub>, upstream: &Arc<Upstream>, path: &str) -> R
         }
         return Err("upstream_stopped".into());
     }
+    let pending = PendingWaiter::new(child, upstream, generation);
     let exit_hub = Arc::clone(hub);
     let exit_upstream = Arc::clone(upstream);
     thread::Builder::new()
         .name("mcp-hub-http-upstream".into())
         .spawn(move || {
-            let status = child.wait();
+            let status = pending.take().wait();
             upstream_exited(&exit_hub, &exit_upstream, generation, status.ok());
         })
         .map_err(|error| format!("upstream_thread:{error}"))?;
@@ -2884,7 +2976,7 @@ fn watch_listening(hub: &Arc<Hub>, upstream: &Arc<Upstream>, generation: u64, po
             refusal = probe.refusal();
         }
         let mut state = lock(&upstream.state);
-        if state.generation != generation || state.stopped || state.reaped >= generation {
+        if state.generation != generation || state.phase.stopped() || state.reaped >= generation {
             return;
         }
         if let Some(reason) = refusal.clone()
@@ -2970,7 +3062,7 @@ fn restart_initialize_failed(
     {
         let mut state = lock(&upstream.state);
         if state.generation != generation
-            || state.stopped
+            || state.phase.stopped()
             || !matches!(state.init, Init::Pending)
             || !state.announce_on_ready
         {
@@ -3239,11 +3331,22 @@ fn upstream_exited(
         if state.generation != generation {
             return;
         }
+        // Duplicate or out-of-order exits cannot consume a new lease.
+        let uptime = match state.phase {
+            ProcessPhase::Running(at) => {
+                if state.phase.apply(ProcessEvent::Exited).is_err() {
+                    return;
+                }
+                Some(at.elapsed())
+            }
+            ProcessPhase::Stopped => None,
+            ProcessPhase::Backoff | ProcessPhase::Starting => return,
+        };
         let lease = state.lease.take();
         if let Some(record) = state.record.take() {
             let _removed = fs::remove_file(record);
         }
-        if state.stopped {
+        if state.phase.stopped() {
             drop(state);
             release_lease(lease);
             return;
@@ -3275,13 +3378,7 @@ fn upstream_exited(
             }
         }
         let lost = streams_of(&state, &lost);
-        (
-            failed.len(),
-            state.started_at.map(|at| at.elapsed()),
-            lease,
-            lost,
-            http_ended,
-        )
+        (failed.len(), uptime, lease, lost, http_ended)
     };
     release_lease(lease);
     for stream in lost {
@@ -3329,7 +3426,7 @@ fn upstream_exited(
         .name("mcp-hub-restart".into())
         .spawn(move || {
             thread::sleep(backoff);
-            if lock(&restart_upstream.state).stopped {
+            if lock(&restart_upstream.state).phase.stopped() {
                 return;
             }
             restart_hub.count(&restart_upstream.key, |counters| counters.restarts += 1);
@@ -3342,7 +3439,11 @@ fn upstream_exited(
                 stop_upstream(&restart_hub, &restart_upstream, "restart_failed");
             }
         });
-    crate::warn_unrecorded("schedule an MCP upstream restart", spawned);
+    if let Err(error) = spawned {
+        eprintln!("aethyme mcp hub: scheduling restart failed: {error}");
+        hub.mark_unhealthy(upstream, "restart_thread_failed");
+        stop_upstream(hub, upstream, "restart_thread_failed");
+    }
 }
 
 /// Stop an upstream for good: held requests fail, clients are disconnected,
@@ -3351,8 +3452,7 @@ fn upstream_exited(
 fn stop_upstream(hub: &Arc<Hub>, upstream: &Arc<Upstream>, reason: &str) {
     let (pid, streams, port_lease) = {
         let mut state = lock(&upstream.state);
-        state.stopped = true;
-        state.starting = false;
+        state.phase.stop();
         state.writer = None;
         let held = std::mem::take(&mut state.held);
         for (client, request) in held {
@@ -3393,4 +3493,38 @@ fn stop_upstream(hub: &Arc<Hub>, upstream: &Arc<Upstream>, reason: &str) {
         crate::warn_unrecorded("schedule an MCP upstream kill", spawned);
     }
     hub.audit(upstream, "upstream_stopped", Some(reason));
+}
+
+#[cfg(test)]
+mod process_phase_tests {
+    use super::{Instant, InvalidStateTransition, ProcessEvent, ProcessPhase};
+
+    #[test]
+    fn illegal_transitions_preserve_phase_and_stop_is_terminal() {
+        use ProcessEvent::{Exited, Installed};
+        use ProcessPhase::{Backoff, Running, Starting, Stopped};
+        let now = Instant::now();
+        for (from, installed, exited) in [
+            (Starting, Some(Running(now)), None),
+            (Running(now), None, Some(Backoff)),
+            (Backoff, Some(Running(now)), None),
+            (Stopped, None, None),
+        ] {
+            for (event, expected) in [(Installed(now), installed), (Exited, exited)] {
+                let mut phase = from;
+                let result = phase.apply(event);
+                if let Some(to) = expected {
+                    assert_eq!(result, Ok(()));
+                    assert_eq!(phase, to);
+                } else {
+                    assert_eq!(result, Err(InvalidStateTransition { from, event }));
+                    assert_eq!(phase, from);
+                }
+            }
+            let mut phase = from;
+            phase.stop();
+            phase.stop();
+            assert_eq!(phase, Stopped);
+        }
+    }
 }
