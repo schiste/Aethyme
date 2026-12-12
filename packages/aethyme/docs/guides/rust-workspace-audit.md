@@ -115,6 +115,7 @@ A regression test or synthetic control lives beside each change.
 | broker/main_graph.rs:219, push_related.rs:447, collaboration_cli.rs:1148, collaboration_identity_store.rs:1763 | Multiple identifier codecs for the same values. | Low, preserve bytes | #2316 |
 | broker/broker/status_helpers.rs:1438 and verify_loop.rs:312 | Two log tail implementations allocated all nonempty lines. | Low, preserve whitespace and order | #2316 |
 | engine/pipeline.rs:947, store/redb/graph_store/relations.rs:207, map.rs:1529 and producers/configs.rs:209 | Pipeline and storage copied the label mapping. Two crates independently listed operational config paths. | Medium, preserve serialized values and use the existing crate dependency | #2318 |
+| broker/command_temp.rs:968 | The timeout fixture reaped a shell while its sleep process held the harness pipes open. | Low, test process lifetime only | #2320 |
 
 ### Recheck after #2318
 
@@ -137,6 +138,24 @@ These are operation counts on fixtures. They do not predict production latency.
 | `relative-link-regex-compiles`, 1,000 matches | 2,000 dynamic compilations | 0 |
 | `linkage-queries`, 1,000 IDs in one SQLite database | 1,000 selects | 1 select |
 | `log-tail-allocation`, 10,000 nonempty lines, limit 8 | 10,000 owned line strings | 8 |
+
+## Workspace validation
+
+The [baseline run](https://github.com/schiste/Aethyme/actions/runs/48989609908)
+on `e20aab52b` reproduced three failures. The fixes for the per-version MCP
+client, fixture-owned state paths and CI trigger list landed separately in
+#2302, #2303 and #2305. The first combined run also caught a cache fixture
+that rewrote part of its parent directory name. #2309 now changes only the
+filename and checks equal byte length and modification time.
+
+The [corrected run](https://github.com/schiste/Aethyme/actions/runs/48990633616)
+passed 10,211 tests. Nextest still flagged one inherited process leak, also
+present on the baseline. In #2320 the timeout command replaces its shell
+and the fixture checks each exit or timeout. The
+[follow-up run](https://github.com/schiste/Aethyme/actions/runs/48992142492)
+at `df1640f0f2` passed 10,211 tests across ten shards without leak reports.
+The affected test completed in 2.062 seconds. Counts sum executed tests,
+excluding filtered and ignored tests.
 
 ## Reading the results
 
