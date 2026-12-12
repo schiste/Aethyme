@@ -183,11 +183,18 @@ blocked.
    `[authorization] prepare_session_worktrees = false`, that preparation is a
    standing authorization: it covers every session, so do not ask again per
    session id, and run it as soon as the broker reports preparation required.
-   It applies in your own session worktree only, only through
+   This covers only the preparation in your own session worktree. Run
    `aethyme broker submit prepare --session <your-session-id>` (the frozen,
    pinned installs the repository declares), with lockfiles unchanged -- no
    dependency upgrades, additions or lockfile edits. Anything else still needs
    the owner. When the key is `false`, ask the owner before preparing.
+   `aethyme broker advance` runs the same preparation when policy authorizes it
+   and the session reports required or stale dependencies. If `advance` or
+   `submit prepare` is running for this session, wait for that command to finish
+   before starting another. Memory pressure can reduce the effective install
+   limit below the configured slot count. After an install-slot timeout, recheck
+   preparation status. If it still calls for an authorized install, retry with
+   `aethyme broker submit prepare --session <your-session-id> --wait 30m`.
    If preparation or a gate refuses an untrusted policy, run
    `aethyme broker advanced trust status --repo "<session-worktree>" --json`
    from the primary checkout.
