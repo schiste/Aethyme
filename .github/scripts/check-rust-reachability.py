@@ -1,0 +1,107 @@
+"""Conservative Rust checks on the Git index. Run after staging, before Cargo."""
+import os
+import re
+import subprocess
+import sys
+import tomllib
+
+ROOT = "packages/aethyme/rust/crates/"
+EXPORT = re.compile(rb"(?m)^[ \t]*pub (?:async |unsafe |const )?(?:fn|struct|enum|type|trait|const|static) (\w+)")
+PATH = re.compile(rb'#\[path\s*=\s*"([^"]+\.rs)"\]')
+
+
+def staged_files():
+    # One batch avoids thousands of worktree reads on external volumes.
+    entries = subprocess.check_output(["git", "ls-files", "-sz", "--", ROOT])
+    files = {}
+    for entry in entries.split(b"\0"):
+        if not entry:
+            continue
+        meta, path = entry.split(b"\t", 1)
+        relative = os.fsdecode(path)[len(ROOT):]
+        if re.fullmatch(r"[^/]+/(Cargo\.toml|build\.rs|(?:src|tests|examples|benches)/.+\.rs)", relative):
+            files[relative] = meta.split()[1]
+    if not files:
+        raise SystemExit("No staged Rust workspace. Run from the repository root.")
+    batch = subprocess.check_output(["git", "cat-file", "--batch"],
+                                    input=b"\n".join(files.values()) + b"\n")
+    offset = 0
+    for path, oid in files.items():
+        end = batch.index(b"\n", offset)
+        found, kind, size = batch[offset:end].split()
+        if found != oid or kind != b"blob":
+            raise ValueError(f"Expected blob for {path}")
+        offset = end + 1 + int(size)
+        yield path, batch[end + 1:offset]
+        offset += 1
+
+
+def audit(files):
+    rust = {p: data for p, data in files.items() if p.endswith(".rs")}
+    manifests = {p: tomllib.loads(data.decode()) for p, data in files.items()
+                 if p.endswith("/Cargo.toml")}
+    private = {p.split("/")[0] for p, config in manifests.items()
+               if config["package"].get("publish") is False}
+
+    # Search internal crates and integration tests first, where callers cluster.
+    def priority(p):
+        return (p.split("/")[0] not in private, "/tests/" not in p, len(rust[p]))
+
+    workspace = b"\n".join(rust[p] for p in sorted(rust, key=priority))
+    for path, config in manifests.items():
+        crate = path.split("/")[0] + "/"
+        sources = {p: s for p, s in rust.items() if p.startswith(crate)}
+        # Some binaries compile sibling crates' source modules directly.
+        for p, data in list(sources.items()):
+            for relative in PATH.findall(data):
+                target = os.path.normpath(os.path.join(os.path.dirname(p), os.fsdecode(relative)))
+                if target in rust:
+                    sources[target] = rust[target]
+        code = b"\n".join(sorted(sources.values(), key=len))
+        for table in [config, *config.get("target", {}).values()]:
+            for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+                for dep in table.get(section, {}):
+                    name = dep.replace("-", "_").encode()
+                    if name + b"::" in code:
+                        continue
+                    # Aliases, trait imports and explicit extern declarations.
+                    if not re.search(rb"\b(?:use|extern\s+crate)\s+" + re.escape(name) + rb"\b", code):
+                        yield f"{path}: unused {section} entry {dep}"
+
+        # Published APIs can have downstream users. Only reject names with
+        # no second occurrence anywhere, including tests and macro inputs.
+        if crate[:-1] not in private:
+            continue
+        for p, data in sources.items():
+            if not p.startswith(crate + "src/"):
+                continue
+            for match in EXPORT.finditer(data):
+                name = match[1]
+                first = workspace.find(name)
+                if workspace.find(name, first + 1) < 0:
+                    line = data.count(b"\n", 0, match.start()) + 1
+                    yield f"{p}:{line}: unused export {name.decode()}"
+
+
+def self_test():
+    sample = {
+        "api/Cargo.toml": b'[package]\nname="api"',
+        "api/src/lib.rs": b"pub fn downstream_api() {}",
+        "api/src/shared.rs": b"fn helper() { live_dep::call(); }",
+        "kit/Cargo.toml": b'[package]\npublish=false\n[dependencies]\nlive-dep="1"\nunused="1"',
+        "kit/src/lib.rs": (b'#[path = "../../api/src/shared.rs"] mod shared;\n'
+                           b"pub fn unused_helper() {}\npub fn tested() {}"),
+        "kit/tests/check.rs": b"fn check() { kit::tested(); }",
+    }
+    errors = list(audit(sample))
+    if errors != ["kit/Cargo.toml: unused dependencies entry unused",
+                  "kit/src/lib.rs:2: unused export unused_helper"]:
+        raise SystemExit(f"Unexpected reachability diagnostics: {errors}")
+
+
+if __name__ == "__main__":
+    self_test()
+    errors = list(audit(dict(staged_files())))
+    for error in errors:
+        print(ROOT + error, file=sys.stderr)
+    sys.exit(bool(errors))

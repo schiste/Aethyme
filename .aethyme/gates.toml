@@ -44,7 +44,7 @@
 [[gate]]
 name = "local-preflight"
 triggers = ["**"]
-command = 'set -eu; base="${AETHYME_GATE_BASE_COMMIT:-HEAD^}"; git diff --check "$base" HEAD; cargo fmt --all --check --manifest-path packages/aethyme/rust/Cargo.toml'
+command = 'set -eu; base="${AETHYME_GATE_BASE_COMMIT:-HEAD^}"; git diff --check "$base" HEAD; python3 .github/scripts/check-rust-reachability.py; cargo fmt --all --check --manifest-path packages/aethyme/rust/Cargo.toml'
 cost = 1
 cache = false
 timeout_seconds = 120

@@ -298,6 +298,10 @@ jobs:
           # Same history as the shards, so build scripts see the same tree.
           fetch-depth: 0
 
+      - name: Check Rust dependencies and internal exports
+        working-directory: .
+        run: python3 .github/scripts/check-rust-reachability.py
+
       - name: Set up Rust
         uses: ./.github/actions/setup-rust-toolchain
 
