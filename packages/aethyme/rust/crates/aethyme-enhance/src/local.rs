@@ -7,7 +7,7 @@ use crate::agents::render_agents_document;
 use crate::artifact::{ensure_no_symlink_in_path, TARGETS};
 use crate::bridge::upsert_block;
 pub use crate::bridge::{BRIDGE_BEGIN, BRIDGE_BLOCK, BRIDGE_END};
-use crate::deploy::{ensure_settings_hook, SETTINGS_FILE};
+use crate::deploy::{ensure_settings_hook, is_executable, settings_has_hook, SETTINGS_FILE};
 use crate::onboarding::{
     expected_onboarding_files, ACT_CLAUDE_PATH, ACT_CODEX_PATH, ONBOARDING_CLAUDE_PATH,
     ONBOARDING_CODEX_PATH,
@@ -219,7 +219,8 @@ pub fn verify(repo: &Path) -> Result<Vec<String>, String> {
         }
     }
     match std::fs::read_to_string(repo.join(SETTINGS_FILE)) {
-        Ok(text) if text.contains(".claude/hooks/aethyme-load-context.sh") => {}
+        Ok(text)
+            if crate::pyjson::loads(&text).is_ok_and(|settings| settings_has_hook(&settings)) => {}
         Ok(_) => problems.push(format!(
             "{SETTINGS_FILE} does not wire the SessionStart hook"
         )),
@@ -336,10 +337,6 @@ fn write_file(path: &Path, content: &str) -> Result<(), String> {
             .map_err(|error| format!("{}: {error}", parent.display()))?;
     }
     std::fs::write(path, content).map_err(|error| format!("{}: {error}", path.display()))
-}
-
-fn is_executable(relative: &str) -> bool {
-    relative.ends_with(".sh") || relative.ends_with("aethyme-explore")
 }
 
 fn ensure_executable(path: &Path) -> Result<(), String> {
