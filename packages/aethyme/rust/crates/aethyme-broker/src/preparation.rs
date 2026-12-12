@@ -1746,7 +1746,7 @@ impl Broker {
             Some(record) if running == Some(PreparationState::InProgress) => (
                 PreparationState::InProgress,
                 format!(
-                    "a prior preparation was interrupted; inspect host lease {} generation {} before retrying",
+                    "preparation may still be running under host lease {} generation {}. Wait and recheck status before retrying",
                     record.host_lease_id.as_deref().unwrap_or("none"),
                     record.host_lease_generation.unwrap_or(0)
                 ),
@@ -1830,8 +1830,15 @@ impl Broker {
             missing_outputs,
             hook_required,
             reason,
-            next_action: (state != PreparationState::Current)
-                .then(|| format!("aethyme broker submit prepare --session {session_id}")),
+            next_action: match state {
+                PreparationState::Current => None,
+                PreparationState::InProgress => Some(format!(
+                    "aethyme broker submit prepare status --session {session_id} --json"
+                )),
+                _ => Some(format!(
+                    "aethyme broker submit prepare --session {session_id}"
+                )),
+            },
             authorized_by_policy: state != PreparationState::Current
                 && crate::session_guidance::standing_authorizations(self.main_root())
                     .prepare_session_worktrees,

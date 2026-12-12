@@ -6442,7 +6442,10 @@ still read `not_configured`, and a Landed close of a legacy holder may close
 such a session.
 
 `preparation_judged_interrupted` is counted by two paths: the full status and
-this check.
+this check. While a preparation is still `in_progress`, the status
+`next_action` points to a read-only status check. Wait before polling.
+Only a confirmed interruption permits another preparation attempt for an
+unfinished record.
 
 New phase spans, for the checks after the landing proof:
 `session_close_process_listing`, `session_close_operation_guard`,
