@@ -733,11 +733,36 @@ fn a_client_the_hub_cannot_serve_gets_a_private_server_with_its_initialize_repla
     let (fixture, log) = shared_fixture("");
     let (shared, _) = session(&fixture, "example-shared", "2025-06-18");
     assert!(!shared.is_empty());
-    // Another protocol version: the hub refuses after the initialize was read.
-    let (private, stderr) = session(&fixture, "example-shared", "2024-11-05");
+    // A version the hub never keys an upstream by: it refuses after the
+    // initialize was read, and `connect` replays it to a private server.
+    let (private, stderr) = session(&fixture, "example-shared", "not a version!");
     assert!(!private.is_empty(), "{stderr}");
     assert_ne!(private, shared, "{stderr}");
     assert!(stderr.contains("protocol_version"), "{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(&log)
+            .unwrap()
+            .matches("started ")
+            .count(),
+        2
+    );
+    for pid in hub_pids(&fixture) {
+        Command::new("kill").arg(pid).status().unwrap();
+    }
+}
+
+#[test]
+fn another_valid_protocol_version_is_served_by_a_shared_sibling_upstream() {
+    let (fixture, log) = shared_fixture("");
+    let (first, _) = session(&fixture, "example-shared", "2025-06-18");
+    let (older, stderr) = session(&fixture, "example-shared", "2024-11-05");
+    assert!(!older.is_empty(), "{stderr}");
+    assert_ne!(older, first, "{stderr}");
+    // Not a private server: no fallback, and the next client of that version
+    // reaches the same sibling process.
+    assert!(!stderr.contains("protocol_version"), "{stderr}");
+    let (again, _) = session(&fixture, "example-shared", "2024-11-05");
+    assert_eq!(again, older);
     assert_eq!(
         std::fs::read_to_string(&log)
             .unwrap()
