@@ -152,10 +152,13 @@ fn plan_and_dry_run_list_candidates_and_change_nothing() {
             !SCRATCH_CWDS_KNOWN,
             "{reasons:?}"
         );
-        assert!(
+        // The Aethyme-owned scratchpad (s/222) is recognised by walking it,
+        // which happens only after the process-cwd check has let it through.
+        assert_eq!(
             reasons
                 .iter()
                 .any(|reason| reason.starts_with("aethyme_owned")),
+            SCRATCH_CWDS_KNOWN,
             "{reasons:?}"
         );
     }
