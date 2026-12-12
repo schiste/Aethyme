@@ -4498,7 +4498,13 @@ pub(crate) enum HostWorkerSlot {
 
 /// Try, without waiting, to become the host's one detached artifact worker.
 pub(crate) fn try_host_artifact_worker_slot() -> HostWorkerSlot {
-    let Some(directory) = host_deleter_lock_directory() else {
+    try_host_artifact_worker_slot_in(host_deleter_lock_directory())
+}
+
+/// [`try_host_artifact_worker_slot`] in a directory the caller resolved, so a
+/// broker uses its own captured host state and not the process environment.
+pub(crate) fn try_host_artifact_worker_slot_in(directory: Option<PathBuf>) -> HostWorkerSlot {
+    let Some(directory) = directory else {
         return HostWorkerSlot::Unavailable;
     };
     if std::fs::create_dir_all(&directory).is_err() {
@@ -4515,8 +4521,11 @@ pub(crate) fn try_host_artifact_worker_slot() -> HostWorkerSlot {
 
 /// Whether some detached artifact worker already runs on this host. A probe:
 /// the lock is dropped at once.
-pub(crate) fn host_artifact_worker_is_running() -> bool {
-    matches!(try_host_artifact_worker_slot(), HostWorkerSlot::Busy)
+pub(crate) fn host_artifact_worker_is_running_in(directory: Option<PathBuf>) -> bool {
+    matches!(
+        try_host_artifact_worker_slot_in(directory),
+        HostWorkerSlot::Busy
+    )
 }
 
 /// Lower the detached worker to background CPU and I/O priority. Called first
@@ -9728,7 +9737,17 @@ impl Broker {
         let _launch = crate::phase_telemetry::span("worker_admission_launch");
         // One detached worker for the whole host. The request is already
         // durable: the next open after that worker exits serves it.
-        if host_artifact_worker_is_running() {
+        // The directory is this broker's own captured host state (unit tests
+        // inject theirs through the thread-local seam instead).
+        #[cfg(test)]
+        let worker_directory = host_deleter_lock_directory();
+        #[cfg(not(test))]
+        let worker_directory = self
+            .storage_context()
+            .host_state_dir
+            .as_ref()
+            .map(|directory| directory.join("run"));
+        if host_artifact_worker_is_running_in(worker_directory) {
             crate::phase_telemetry::add("worker_admission_host_worker_running", Duration::ZERO);
             return Ok(());
         }
@@ -16424,19 +16443,25 @@ mod tests {
         HOST_DELETER_DIRECTORY.with(|directory| {
             *directory.borrow_mut() = Some(host.path().to_path_buf());
         });
-        assert!(!host_artifact_worker_is_running());
+        assert!(!host_artifact_worker_is_running_in(
+            host_deleter_lock_directory()
+        ));
         let HostWorkerSlot::Held(first) = try_host_artifact_worker_slot() else {
             panic!("the first worker takes the host slot");
         };
         for _ in 0..8 {
-            assert!(host_artifact_worker_is_running());
+            assert!(host_artifact_worker_is_running_in(
+                host_deleter_lock_directory()
+            ));
             assert!(matches!(
                 try_host_artifact_worker_slot(),
                 HostWorkerSlot::Busy
             ));
         }
         drop(first);
-        assert!(!host_artifact_worker_is_running());
+        assert!(!host_artifact_worker_is_running_in(
+            host_deleter_lock_directory()
+        ));
         assert!(matches!(
             try_host_artifact_worker_slot(),
             HostWorkerSlot::Held(_)
