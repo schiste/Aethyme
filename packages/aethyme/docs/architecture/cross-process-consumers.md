@@ -4559,6 +4559,10 @@ The `submit_collaboration_capture` span measures opt-in contribution
 capture. Required capture runs before verification. Advisory capture runs
 after the gate verdict and can delay the JSON response. A capture verifies and
 publishes each distinct Git blob once across its base and result snapshots.
+The nested `collaboration_archive_blob` span measures reading, verifying and
+retaining each distinct blob. Its count includes streamed blobs. The
+`collaboration_archive_blob_reused` count records verified archive hits that
+avoided a temporary file for bodies up to 64 KiB.
 
 Changed 2026-11-21. A configured or granted duration (a budget, a reserve,
 a retry delay) is no longer recorded as a timing: it is counted in
@@ -4821,6 +4825,8 @@ are CLI metadata carried internally alongside the library reports. Allocation re
 `storage_admission` and `git_worktree_add`. Ordinary starts add
 `session_registration` (including ownership witness and repository-contract
 capture) and `preparation_status`; detached starts add `agent_setup`.
+For colocated JJ workspaces, `jj_workspace_change_id` times the read-only
+workspace creation audit query. It skips working-copy snapshotting.
 CLI reports also record `broker_open`, `session_allocation`,
 `response_preparation` and `total_before_output`, captured before the success
 response is serialized or printed. Earlier warnings may already have been
@@ -6442,7 +6448,10 @@ still read `not_configured`, and a Landed close of a legacy holder may close
 such a session.
 
 `preparation_judged_interrupted` is counted by two paths: the full status and
-this check.
+this check. While a preparation is still `in_progress`, the status
+`next_action` points to a read-only status check. Wait before polling.
+Only a confirmed interruption permits another preparation attempt for an
+unfinished record.
 
 New phase spans, for the checks after the landing proof:
 `session_close_process_listing`, `session_close_operation_guard`,

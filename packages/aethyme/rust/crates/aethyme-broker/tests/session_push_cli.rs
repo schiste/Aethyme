@@ -3403,6 +3403,12 @@ fn colocated_train_and_sync_write_runtime_audit_events() {
         let event = session_event(id, stage);
         assert_eq!(event["outcome"], outcome, "{event}");
         let creation = session_event(id, "workspace_create");
+        assert!(
+            creation["jj_change_id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty()),
+            "missing colocated workspace identity: {creation}"
+        );
         assert!(!creation["trace_id"].as_str().unwrap().is_empty());
         assert_eq!(event["trace_id"], creation["trace_id"]);
         assert_eq!(event["conflicted_files_json"], serde_json::json!(paths));
