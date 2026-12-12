@@ -127,14 +127,13 @@ pub fn load_agents_overrides(repo: &Path) -> Value {
     let Ok(mut payload) = pyjson::loads(&text) else {
         return invalid();
     };
-    if !payload.is_object() {
+    let Some(entries) = payload.as_object() else {
         return invalid();
-    }
-    if payload.as_object().is_some_and(|entries| {
-        entries
-            .iter()
-            .any(|(key, _)| !AGENT_OVERRIDE_KEYS.contains(&key.as_str()))
-    }) {
+    };
+    if entries
+        .iter()
+        .any(|(key, _)| !AGENT_OVERRIDE_KEYS.contains(&key.as_str()))
+    {
         return invalid();
     }
     payload.set("_source", Value::str(AGENTS_OVERRIDE_PATH));
@@ -211,7 +210,7 @@ pub fn validate_agents_overrides(repo: &Path) -> Value {
             ]);
         }
     };
-    if !payload.is_object() {
+    let Some(entries) = payload.as_object() else {
         return obj(vec![
             ("ok", Value::Bool(false)),
             ("exists", Value::Bool(true)),
@@ -221,9 +220,9 @@ pub fn validate_agents_overrides(repo: &Path) -> Value {
                 Value::Array(vec![Value::str("override root must be a JSON object")]),
             ),
         ]);
-    }
+    };
     let mut errors: Vec<Value> = Vec::new();
-    for (key, _) in payload.as_object().expect("validated object") {
+    for (key, _) in entries {
         if !AGENT_OVERRIDE_KEYS.contains(&key.as_str()) {
             errors.push(Value::str(format!(
                 "unknown field $.{key}; allowed keys: {}",
