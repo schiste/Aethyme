@@ -59,6 +59,12 @@ impl ForegroundIoMark {
         Self::enter_in(&marker_directory()?, kind, path)
     }
 
+    /// The marker directory beneath a host state directory the caller already
+    /// holds (a broker's own captured context), never the process environment.
+    pub(crate) fn directory_under(host_state_dir: &Path) -> PathBuf {
+        host_state_dir.join(DIRECTORY)
+    }
+
     pub(crate) fn enter_in(directory: &Path, kind: &str, path: &Path) -> Option<Self> {
         let device = device_of(path)?;
         static NEXT: AtomicU64 = AtomicU64::new(0);
