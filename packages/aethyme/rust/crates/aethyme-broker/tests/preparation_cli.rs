@@ -389,7 +389,7 @@ fn offline_preparation_uses_only_explicit_offline_commands() {
 }
 
 #[test]
-fn failed_and_interrupted_preparation_states_are_explicit() {
+fn failed_and_in_progress_preparation_states_are_explicit() {
     let temp = fixture();
     let state = temp.path().join("host-state");
     let adopted = success_json(run(
@@ -455,7 +455,7 @@ required_for_hooks = true
         .unwrap(),
     )
     .unwrap();
-    let interrupted = success_json(run(
+    let pending = success_json(run(
         temp.path(),
         &state,
         &[
@@ -467,10 +467,15 @@ required_for_hooks = true
             "--json",
         ],
     ));
-    assert_eq!(interrupted["state"], "in_progress");
-    let reason = interrupted["reason"].as_str().unwrap();
+    assert_eq!(pending["state"], "in_progress");
+    let reason = pending["reason"].as_str().unwrap();
     assert!(reason.contains("lease-evidence"), "{reason}");
     assert!(reason.contains("generation 3"), "{reason}");
+    assert!(!reason.contains("interrupted"), "{reason}");
+    assert_eq!(
+        pending["next_action"],
+        format!("aethyme broker submit prepare status --session {session} --json")
+    );
 }
 
 #[test]

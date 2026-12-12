@@ -100,9 +100,20 @@ fn record_workspace_create_event(
 ) {
     let colocated_jj = worktree.root().join(".jj").exists();
     let (jj_change_id, jj_change_id_error) = if colocated_jj {
+        // Registration only needs the ID that workspace add assigned. Avoid
+        // asking JJ to snapshot every file in the just-created checkout.
+        let _span = crate::phase_telemetry::span("jj_workspace_change_id");
         match crate::vcs::run_jj(
             worktree.root(),
-            &["log", "-r", "@", "--no-graph", "-T", "change_id"],
+            &[
+                "--ignore-working-copy",
+                "log",
+                "-r",
+                "@",
+                "--no-graph",
+                "-T",
+                "change_id",
+            ],
         ) {
             Ok(change_id) if !change_id.trim().is_empty() => {
                 (Some(change_id.trim().to_owned()), None)
