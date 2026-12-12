@@ -5,7 +5,7 @@
 //! tree-sitter for PHP). Only files the content search already matched are
 //! parsed, and each result is cached under the host cache directory (never
 //! inside the repository), keyed by the canonical repository path and
-//! invalidated per file by modification time and size. The index therefore
+//! invalidated by modification time, size and the parsed content digest. The index therefore
 //! fills in as Explore is used and is reused by every later call.
 
 use std::collections::HashMap;
@@ -18,7 +18,7 @@ use aethyme_graph_schema::{File, Node};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-const CACHE_SCHEMA_VERSION: u32 = 1;
+const CACHE_SCHEMA_VERSION: u32 = 2;
 /// Larger sources are still content-searched, only not parsed.
 const MAX_PARSE_BYTES: u64 = 512 * 1024;
 const MAX_CACHE_BYTES: u64 = 64 * 1024 * 1024;
@@ -33,6 +33,7 @@ pub(super) struct Definition {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedFile {
+    content_hash: [u8; 32],
     mtime_ns: u128,
     size: u64,
     definitions: Vec<Definition>,
@@ -251,15 +252,17 @@ impl SymbolIndex {
         }
     }
 
-    /// Definitions for one file, from the cache when its stamp still matches,
+    /// Definitions for one file, from the cache when stamp and text match,
     /// otherwise parsed now and queued for persistence.
     pub fn definitions(&self, path: &str, stamp: Stamp, content: &str) -> Vec<Definition> {
         if !supports(path) {
             return Vec::new();
         }
+        let content_hash: [u8; 32] = Sha256::digest(content.as_bytes()).into();
         if let Some(cached) = self.loaded.get(path)
             && cached.mtime_ns == stamp.mtime_ns
             && cached.size == stamp.size
+            && cached.content_hash == content_hash
         {
             self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return cached.definitions.clone();
@@ -286,6 +289,7 @@ impl SymbolIndex {
             updates.insert(
                 path.to_string(),
                 CachedFile {
+                    content_hash,
                     mtime_ns: stamp.mtime_ns,
                     size: stamp.size,
                     definitions: definitions.clone(),
@@ -432,6 +436,17 @@ fn refresh_use_after(location: &Path, after: std::time::Duration) {
     }
 }
 
+// Bincode checks the encoded length before allocating. Use the same
+// fixed-width integer layout as bincode::deserialize on the read path.
+fn encode(cache: &CacheFile, limit: u64) -> std::io::Result<Vec<u8>> {
+    use bincode::Options;
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(limit)
+        .serialize(cache)
+        .map_err(std::io::Error::other)
+}
+
 fn store(location: &Path, files: HashMap<String, CachedFile>) -> std::io::Result<()> {
     let parent = location
         .parent()
@@ -442,7 +457,7 @@ fn store(location: &Path, files: HashMap<String, CachedFile>) -> std::io::Result
         engine_version: env!("CARGO_PKG_VERSION").into(),
         files,
     };
-    let bytes = bincode::serialize(&cache).map_err(std::io::Error::other)?;
+    let bytes = encode(&cache, MAX_CACHE_BYTES)?;
     let temporary = parent.join(format!(
         ".{}.{}.tmp",
         location
@@ -465,6 +480,15 @@ fn store(location: &Path, files: HashMap<String, CachedFile>) -> std::io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encoded_budget_includes_the_header_and_accepts_exact_fit() {
+        let cache = CacheFile::default();
+        let size = bincode::serialized_size(&cache).unwrap();
+        assert!(encode(&cache, size - 1).is_err());
+        let bytes = encode(&cache, size).unwrap();
+        assert_eq!(bytes, bincode::serialize(&cache).unwrap());
+    }
 
     fn stamp(size: u64) -> Stamp {
         Stamp { mtime_ns: 7, size }
@@ -605,18 +629,42 @@ mod tests {
         let source = "def load_token():\n    pass\n";
 
         let index = SymbolIndex::open(&canonical, Some(location.clone()));
-        assert_eq!(index.definitions("a.py", stamp(26), source).len(), 1);
+        assert_eq!(
+            index
+                .definitions("a.py", stamp(source.len() as u64), source)
+                .len(),
+            1
+        );
         let stats = index.finish(None);
         assert_eq!((stats.parsed, stats.hits), (1, 0));
         assert!(stats.persisted && location.is_file());
         assert!(!location.starts_with(&canonical));
 
-        // Same stamp: served from the cache even though the content differs,
-        // which proves no re-parse happened.
         let index = SymbolIndex::open(&canonical, Some(location.clone()));
-        assert_eq!(index.definitions("a.py", stamp(26), "").len(), 1);
+        assert_eq!(
+            index
+                .definitions("a.py", stamp(source.len() as u64), source)
+                .len(),
+            1
+        );
         let stats = index.finish(None);
         assert_eq!((stats.parsed, stats.hits), (0, 1));
+
+        // A same-size edit with preserved mtime must invalidate the entry.
+        let replacement = source.replace("load_token", "read_token");
+        assert_eq!(source.len(), replacement.len());
+        let index = SymbolIndex::open(&canonical, Some(location.clone()));
+        assert_eq!(
+            index.definitions("a.py", stamp(source.len() as u64), &replacement)[0].name,
+            "read_token"
+        );
+        assert!(index.finish(None).persisted);
+        let index = SymbolIndex::open(&canonical, Some(location.clone()));
+        assert_eq!(
+            index.definitions("a.py", stamp(source.len() as u64), &replacement)[0].name,
+            "read_token"
+        );
+        assert_eq!(index.finish(None).hits, 1);
 
         // A changed stamp re-parses. `location` is not read after this point,
         // so the final open can take it.
@@ -626,7 +674,7 @@ mod tests {
             index
                 .definitions("a.py", stamp(changed.len() as u64), changed)
                 .iter()
-                .all(|definition| definition.name != "load_token")
+                .all(|definition| definition.name != "read_token")
         );
         let seen = std::collections::HashSet::from(["a.py".to_string()]);
         assert_eq!(index.finish(Some(&seen)).parsed, 1);
