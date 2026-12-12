@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::deploy::{ensure_no_symlink_in_path, DeployAction};
+use crate::artifact::{ensure_no_symlink_in_path, DeployAction};
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 const MAX_README_BYTES: u64 = 4 * 1024 * 1024;

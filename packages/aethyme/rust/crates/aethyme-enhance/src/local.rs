@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::agents::render_agents_document;
-use crate::deploy::{ensure_no_symlink_in_path, ensure_settings_hook, SETTINGS_FILE, TARGETS};
+use crate::artifact::{ensure_no_symlink_in_path, TARGETS};
+use crate::bridge::upsert_block;
+pub use crate::bridge::{BRIDGE_BEGIN, BRIDGE_BLOCK, BRIDGE_END};
+use crate::deploy::{ensure_settings_hook, SETTINGS_FILE};
 use crate::onboarding::{
     expected_onboarding_files, ACT_CLAUDE_PATH, ACT_CODEX_PATH, ONBOARDING_CLAUDE_PATH,
     ONBOARDING_CODEX_PATH,
@@ -13,18 +16,6 @@ use crate::PLACEHOLDER;
 
 pub const LOCAL_MARKER_PATH: &str = ".aethyme/local/enabled";
 pub const LOCAL_POLICY_PATH: &str = ".aethyme/local/AGENTS.md";
-pub const BRIDGE_BEGIN: &str = "<!-- aethyme-local:begin -->";
-pub const BRIDGE_END: &str = "<!-- aethyme-local:end -->";
-
-pub const BRIDGE_BLOCK: &str = r#"<!-- aethyme-local:begin -->
-## Optional local Aethyme activation
-
-Before repository work, check whether `.aethyme/local/enabled` exists. If it
-does, read `.aethyme/local/AGENTS.md` and follow that complete policy as
-mandatory. If it does not exist, continue normally: do not run Aethyme, probe
-for its binary, install it, or mention its absence.
-<!-- aethyme-local:end -->"#;
-
 const EXCLUDE_BEGIN: &str = "# aethyme-local:begin";
 const EXCLUDE_END: &str = "# aethyme-local:end";
 /// Everything local-only deployment writes into the clone but must never show
@@ -120,42 +111,6 @@ pub fn bridge_installed(repo: &Path) -> bool {
             .map(|text| text.contains(BRIDGE_BLOCK))
             .unwrap_or(false)
     })
-}
-
-/// Remove the exact inert bridge when it is the only appended extension to a
-/// generated policy. The returned policy is normalized to one trailing
-/// newline, matching generated-policy receipt hashing.
-pub(crate) fn strip_appended_bridge(content: &str) -> Option<String> {
-    if content.matches(BRIDGE_BEGIN).count() != 1 || content.matches(BRIDGE_END).count() != 1 {
-        return None;
-    }
-    let start = content.find(BRIDGE_BEGIN)?;
-    let end_start = content.find(BRIDGE_END)?;
-    if end_start < start {
-        return None;
-    }
-    let end = end_start + BRIDGE_END.len();
-    if &content[start..end] != BRIDGE_BLOCK || !content[end..].trim().is_empty() {
-        return None;
-    }
-    let prefix = content[..start].strip_suffix("\n\n")?;
-    Some(normalize_trailing_newline(prefix.trim_end().to_string()))
-}
-
-pub(crate) fn bridge_block_is_valid(content: &str) -> bool {
-    let has_begin = content.contains(BRIDGE_BEGIN);
-    let has_end = content.contains(BRIDGE_END);
-    if !has_begin && !has_end {
-        return true;
-    }
-    strip_appended_bridge(content).is_some()
-}
-
-pub(crate) fn preserve_appended_bridge(existing: &str, generated: &str) -> Result<String, String> {
-    if strip_appended_bridge(existing).is_none() || generated.contains(BRIDGE_BLOCK) {
-        return Ok(generated.to_string());
-    }
-    upsert_block(generated, BRIDGE_BEGIN, BRIDGE_END, BRIDGE_BLOCK)
 }
 
 pub fn prepare(repo: &Path) -> Result<(), String> {
@@ -334,40 +289,6 @@ fn ensure_local_excludes(repo: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn upsert_block(existing: &str, begin: &str, end: &str, block: &str) -> Result<String, String> {
-    match (existing.find(begin), existing.find(end)) {
-        (Some(start), Some(end_start)) if end_start >= start => {
-            let end_index = end_start + end.len();
-            let mut updated = String::with_capacity(existing.len() + block.len());
-            updated.push_str(&existing[..start]);
-            updated.push_str(block);
-            updated.push_str(&existing[end_index..]);
-            Ok(normalize_trailing_newline(updated))
-        }
-        (None, None) => {
-            let mut updated = existing.trim_end().to_string();
-            if !updated.is_empty() {
-                updated.push_str("\n\n");
-            }
-            updated.push_str(block);
-            Ok(normalize_trailing_newline(updated))
-        }
-        _ => Err(format!(
-            "malformed managed block: expected both {begin} and {end}"
-        )),
-    }
-}
-
-fn normalize_trailing_newline(mut text: String) -> String {
-    while text.ends_with("\n\n") {
-        text.pop();
-    }
-    if !text.ends_with('\n') {
-        text.push('\n');
-    }
-    text
-}
-
 fn write_local_target(
     repo: &Path,
     relative: &str,
@@ -455,6 +376,7 @@ fn git_ignored(repo: &Path, relative: &str) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bridge::{bridge_block_is_valid, strip_appended_bridge};
 
     /// A local-only deployment's whole claim is that the clone is unchanged, so
     /// every file it writes has to be excluded. A target that is not is not a

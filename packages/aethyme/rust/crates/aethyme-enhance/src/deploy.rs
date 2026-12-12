@@ -9,6 +9,8 @@ use crate::agents::{
     looks_like_generated_agents_document, policy_sha256, render_agents_document,
     render_broker_reference,
 };
+use crate::artifact::ensure_no_symlink_in_path;
+pub use crate::artifact::{DeployAction, TARGETS};
 use crate::onboarding::{
     expected_onboarding_files, override_freshness, recommendation_summary, ACT_STARTER_JSON_PATH,
     ONBOARDING_JSON_PATH,
@@ -18,83 +20,11 @@ use crate::telemetry::{
     act_summary_payload, append_event, event_payload_from_generated_artifacts,
     onboarding_summary_payload, summarize_events, write_status_artifacts,
 };
-use crate::templates;
 use crate::{AGENTS_OVERRIDE_PATH, PLACEHOLDER};
 
 /// Settings file that gets MERGED rather than templated.
 pub const SETTINGS_FILE: &str = ".claude/settings.local.json";
 const HOOK_COMMAND: &str = ".claude/hooks/aethyme-load-context.sh";
-
-/// Static template targets, in the Python `TARGETS` tuple order.
-/// (relative path, template content). `CLAUDE.md` renders through the
-/// agents document instead of its raw template.
-pub const TARGETS: &[(&str, &str)] = &[
-    ("CLAUDE.md", templates::AGENTS_MD),
-    (".claude/skills/aethyme/SKILL.md", templates::SKILL_MD),
-    (".codex/skills/aethyme/SKILL.md", templates::SKILL_MD),
-    (".claude/skills/aethyme/references/broker.md", ""),
-    (".codex/skills/aethyme/references/broker.md", ""),
-    (
-        ".claude/skills/aethyme/aethyme-explore",
-        templates::AETHYME_EXPLORE,
-    ),
-    (
-        ".codex/skills/aethyme/aethyme-explore",
-        templates::AETHYME_EXPLORE,
-    ),
-    (
-        ".claude/skills/aethyme/references/explore.md",
-        templates::REF_EXPLORE_MD,
-    ),
-    (
-        ".codex/skills/aethyme/references/explore.md",
-        templates::REF_EXPLORE_MD,
-    ),
-    (
-        ".claude/skills/aethyme/references/graph-task.md",
-        templates::REF_GRAPH_TASK_MD,
-    ),
-    (
-        ".codex/skills/aethyme/references/graph-task.md",
-        templates::REF_GRAPH_TASK_MD,
-    ),
-    (
-        ".claude/skills/aethyme/references/dead-code.md",
-        templates::REF_DEAD_CODE_MD,
-    ),
-    (
-        ".codex/skills/aethyme/references/dead-code.md",
-        templates::REF_DEAD_CODE_MD,
-    ),
-    (
-        ".claude/skills/aethyme/references/policy.md",
-        templates::REF_POLICY_MD,
-    ),
-    (
-        ".codex/skills/aethyme/references/policy.md",
-        templates::REF_POLICY_MD,
-    ),
-    (
-        ".claude/skills/aethyme-review-rule-maker/SKILL.md",
-        templates::REVIEW_RULES_SKILL_MD,
-    ),
-    (
-        ".codex/skills/aethyme-review-rule-maker/SKILL.md",
-        templates::REVIEW_RULES_SKILL_MD,
-    ),
-    (
-        ".claude/skills/aethyme-review-rule-maker/references/review-rules.md",
-        templates::REVIEW_RULES_REFERENCE_MD,
-    ),
-    (
-        ".codex/skills/aethyme-review-rule-maker/references/review-rules.md",
-        templates::REVIEW_RULES_REFERENCE_MD,
-    ),
-    (
-        ".claude/hooks/aethyme-load-context.sh",
-        templates::LOAD_CONTEXT_SH,
-    ),
-];
 
 fn render_target(repo: &Path, relative_path: &str, template: &str) -> Result<String, String> {
     match relative_path {
@@ -103,12 +33,6 @@ fn render_target(repo: &Path, relative_path: &str, template: &str) -> Result<Str
         | ".codex/skills/aethyme/references/broker.md" => Ok(render_broker_reference()),
         _ => Ok(template.to_string()),
     }
-}
-
-#[derive(Debug, Clone)]
-pub struct DeployAction {
-    pub relative_path: String,
-    pub action: &'static str, // "created", "updated", "unchanged"
 }
 
 #[derive(Debug, Clone)]
@@ -141,64 +65,6 @@ fn is_executable(relative_path: &str) -> bool {
             .file_name()
             .map(|name| name == "aethyme-explore")
             .unwrap_or(false)
-}
-
-/// Refuse to write through a symbolic link.
-///
-/// A repository can commit `.claude/skills` (or any deploy target, or any
-/// directory above one) as a symlink that points outside the checkout, for
-/// example into `$HOME`. Following it would let `enhance deploy` overwrite
-/// and chmod files the repository does not own. Every component between
-/// `repo` and `path` (inclusive) must therefore be a real file or directory,
-/// and the deepest existing ancestor must canonicalize under the canonical
-/// repository root. `repo` itself may be reached through a link.
-pub(crate) fn ensure_no_symlink_in_path(repo: &Path, path: &Path) -> Result<(), String> {
-    let relative = path.strip_prefix(repo).map_err(|_| {
-        format!(
-            "refusing to write {}: path is outside repository {}",
-            path.display(),
-            repo.display()
-        )
-    })?;
-    let canonical_repo = repo
-        .canonicalize()
-        .map_err(|e| format!("{}: {e}", repo.display()))?;
-    let mut current = repo.to_path_buf();
-    let mut deepest_existing = repo.to_path_buf();
-    for component in relative.components() {
-        match component {
-            std::path::Component::Normal(part) => current.push(part),
-            _ => {
-                return Err(format!(
-                    "refusing to write {}: path must be a plain repository-relative path",
-                    path.display()
-                ));
-            }
-        }
-        match std::fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(format!(
-                    "refusing to write through symlink {}: deploy targets and their parent directories must not be symbolic links",
-                    current.display()
-                ));
-            }
-            Ok(_) => deepest_existing = current.clone(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-            Err(e) => return Err(format!("{}: {e}", current.display())),
-        }
-    }
-    let canonical = deepest_existing
-        .canonicalize()
-        .map_err(|e| format!("{}: {e}", deepest_existing.display()))?;
-    if !canonical.starts_with(&canonical_repo) {
-        return Err(format!(
-            "refusing to write {}: {} resolves outside repository {}",
-            path.display(),
-            deepest_existing.display(),
-            canonical_repo.display()
-        ));
-    }
-    Ok(())
 }
 
 /// Create the parent directories of a repository file after refusing any
@@ -267,7 +133,7 @@ fn deploy_inner(
             let existing = read_text(&path)?;
             if generated_policy_receipt(&existing).is_some_and(|receipt| {
                 !policy_receipt_body_is_intact(&receipt)
-                    || !crate::local::bridge_block_is_valid(&existing)
+                    || !crate::bridge::bridge_block_is_valid(&existing)
             }) {
                 return Err(format!(
                     "customized generated policy {relative} requires reviewed resolution; run `aethyme broker status readiness plan --repo . --diff`, choose preserve, merge, or replace, then apply the confirmed readiness plan"
@@ -315,7 +181,7 @@ fn deploy_inner(
         let mut content = render_target(repo, relative_path, template)?;
         if *relative_path == "CLAUDE.md" && dest.exists() {
             let existing = read_text(&dest)?;
-            content = crate::local::preserve_appended_bridge(&existing, &content)?;
+            content = crate::bridge::preserve_appended_bridge(&existing, &content)?;
         }
         if dest.exists() && !force && read_text(&dest)? == content {
             // Still ensure the executable bit is right on shell scripts.
@@ -382,7 +248,7 @@ fn ensure_agents_document(repo: &Path, force: bool) -> Result<DeployAction, Stri
         });
     }
     let existing = read_text(&dest)?;
-    let content = crate::local::preserve_appended_bridge(&existing, &content)?;
+    let content = crate::bridge::preserve_appended_bridge(&existing, &content)?;
     if !force && existing == content {
         return Ok(DeployAction {
             relative_path: "AGENTS.md".to_string(),
@@ -405,7 +271,7 @@ fn migrate_legacy_agents_content(repo: &Path) -> Result<Option<DeployAction>, St
     }
     let existing = read_text(&agents_path)?;
     let legacy_source =
-        crate::local::strip_appended_bridge(&existing).unwrap_or_else(|| existing.clone());
+        crate::bridge::strip_appended_bridge(&existing).unwrap_or_else(|| existing.clone());
     let legacy_content = extract_legacy_agents_content(&legacy_source)?;
     if legacy_content.is_empty() {
         return Ok(None);
@@ -840,13 +706,13 @@ fn policy_receipt_body_is_intact(receipt: &crate::agents::GeneratedPolicyReceipt
     if policy_sha256(&receipt.policy_body) == receipt.policy_sha256 {
         return true;
     }
-    crate::local::strip_appended_bridge(&receipt.policy_body)
+    crate::bridge::strip_appended_bridge(&receipt.policy_body)
         .is_some_and(|body| policy_sha256(&body) == receipt.policy_sha256)
 }
 
 fn verify_policy_content(actual: &str, canonical: &str) -> (bool, PolicyProvenance) {
     let receipt = generated_policy_receipt(actual);
-    if !crate::local::bridge_block_is_valid(actual) {
+    if !crate::bridge::bridge_block_is_valid(actual) {
         return match receipt {
             Some(receipt) => (
                 false,

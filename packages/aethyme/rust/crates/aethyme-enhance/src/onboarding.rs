@@ -3488,7 +3488,7 @@ fn open_regular_file_nofollow(
     path: &Path,
     max_bytes: u64,
 ) -> Result<(std::fs::File, std::fs::Metadata), String> {
-    crate::deploy::ensure_no_symlink_in_path(repo_path, path)?;
+    crate::artifact::ensure_no_symlink_in_path(repo_path, path)?;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -3508,7 +3508,7 @@ fn open_regular_file_nofollow(
             path.display()
         ));
     }
-    crate::deploy::ensure_no_symlink_in_path(repo_path, path)?;
+    crate::artifact::ensure_no_symlink_in_path(repo_path, path)?;
     let named_metadata =
         std::fs::symlink_metadata(path).map_err(|error| format!("{}: {error}", path.display()))?;
     if !same_file_snapshot(&metadata, &named_metadata) {
@@ -3540,7 +3540,7 @@ fn read_regular_file_nofollow(
     if !same_file_snapshot(&before, &after) {
         return Err(format!("{}: file changed while reading", path.display()));
     }
-    crate::deploy::ensure_no_symlink_in_path(repo_path, path)?;
+    crate::artifact::ensure_no_symlink_in_path(repo_path, path)?;
     let named_after =
         std::fs::symlink_metadata(path).map_err(|error| format!("{}: {error}", path.display()))?;
     if !same_file_snapshot(&before, &named_after) {
@@ -3857,7 +3857,7 @@ fn filesystem_snapshot(repo_path: &Path) -> Result<(String, usize), String> {
 /// hand-written lists below are for paths `deploy` does not own -- generated
 /// state, and whole skill trees whose contents `deploy_skills` fills in.
 fn is_generated_deploy_path(relative: &[u8]) -> bool {
-    crate::deploy::TARGETS
+    crate::artifact::TARGETS
         .iter()
         .any(|(target, _)| target.as_bytes() == relative)
         || GENERATED_DEPLOY_PATHS
