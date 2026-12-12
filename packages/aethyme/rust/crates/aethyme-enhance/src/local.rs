@@ -208,8 +208,8 @@ pub fn verify(repo: &Path) -> Result<Vec<String>, String> {
         Err(_) => problems.push(format!("missing {LOCAL_POLICY_PATH}")),
     }
 
-    for (relative, _) in expected_onboarding_files(repo)? {
-        if !repo.join(&relative).is_file() {
+    for relative in crate::onboarding::ONBOARDING_TARGETS {
+        if !repo.join(relative).is_file() {
             problems.push(format!("missing {relative}"));
         }
     }
@@ -244,9 +244,9 @@ pub fn verify(repo: &Path) -> Result<Vec<String>, String> {
 }
 
 fn refuse_tracked_local_targets(repo: &Path) -> Result<(), String> {
-    let mut targets = expected_onboarding_files(repo)?
+    let mut targets = crate::onboarding::ONBOARDING_TARGETS
         .into_iter()
-        .map(|(path, _)| path)
+        .map(str::to_owned)
         .collect::<Vec<_>>();
     targets.extend(
         TARGETS

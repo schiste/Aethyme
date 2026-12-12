@@ -78,6 +78,17 @@ fn join_items(value: &Value, sep: &str) -> String {
     }
 }
 
+/// The deploy inventory is independent of repository contents. Callers
+/// that only inspect paths must not build or serialize the artifacts.
+pub(crate) const ONBOARDING_TARGETS: [&str; 6] = [
+    ONBOARDING_JSON_PATH,
+    ACT_STARTER_JSON_PATH,
+    ONBOARDING_CLAUDE_PATH,
+    ONBOARDING_CODEX_PATH,
+    ACT_CLAUDE_PATH,
+    ACT_CODEX_PATH,
+];
+
 /// Return deterministic onboarding artifacts for `repo_path` as ordered
 /// (relative path, content) pairs — the Python `expected_onboarding_files`
 /// dict in insertion order.
@@ -100,23 +111,19 @@ fn expected_onboarding_files_from_artifact(
     let onboarding_markdown = render_onboarding_skill(&artifact)?;
     let act_artifact = build_act_starter_artifact(&artifact)?;
     let act_markdown = render_act_skill(&act_artifact)?;
-    Ok(vec![
-        (
-            ONBOARDING_JSON_PATH.to_string(),
-            format!("{}\n", pyjson::dumps_indent2(&artifact)),
-        ),
-        (
-            ACT_STARTER_JSON_PATH.to_string(),
-            format!("{}\n", pyjson::dumps_indent2(&act_artifact)),
-        ),
-        (
-            ONBOARDING_CLAUDE_PATH.to_string(),
-            onboarding_markdown.clone(),
-        ),
-        (ONBOARDING_CODEX_PATH.to_string(), onboarding_markdown),
-        (ACT_CLAUDE_PATH.to_string(), act_markdown.clone()),
-        (ACT_CODEX_PATH.to_string(), act_markdown),
-    ])
+    let contents = [
+        format!("{}\n", pyjson::dumps_indent2(&artifact)),
+        format!("{}\n", pyjson::dumps_indent2(&act_artifact)),
+        onboarding_markdown.clone(),
+        onboarding_markdown,
+        act_markdown.clone(),
+        act_markdown,
+    ];
+    Ok(ONBOARDING_TARGETS
+        .into_iter()
+        .zip(contents)
+        .map(|(path, content)| (path.to_owned(), content))
+        .collect())
 }
 
 /// Build a deterministic onboarding artifact for a repository.
@@ -4000,6 +4007,27 @@ mod tests {
             .set_modified(override_mtime)
             .unwrap();
         override_mtime
+    }
+
+    #[test]
+    fn path_projection_matches_generated_onboarding_pairs() {
+        let repo = fixture_repo("path-projection");
+        let files = expected_onboarding_files(&repo).unwrap();
+        let paths: Vec<_> = files.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(paths, ONBOARDING_TARGETS);
+        for (path, contents) in &files {
+            match path.as_str() {
+                ONBOARDING_JSON_PATH | ACT_STARTER_JSON_PATH => {
+                    assert!(pyjson::loads(contents).unwrap().is_object());
+                }
+                ONBOARDING_CLAUDE_PATH | ONBOARDING_CODEX_PATH => {
+                    assert!(contents.contains("name: repo-onboarding"))
+                }
+                ACT_CLAUDE_PATH | ACT_CODEX_PATH => assert!(contents.contains("name: repo-act")),
+                other => panic!("unexpected target {other}"),
+            }
+        }
+        std::fs::remove_dir_all(repo).unwrap();
     }
 
     fn fixture_repo(tag: &str) -> PathBuf {
