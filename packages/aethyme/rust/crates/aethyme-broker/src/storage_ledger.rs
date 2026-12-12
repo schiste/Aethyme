@@ -225,6 +225,9 @@ pub fn classify(kind: RootKind, name: &str) -> Class {
                 | "environments.db"
                 | "gate-trust"
                 | "gc-sweep-services"
+                | "host-janitor"
+                | "host-janitor-service"
+                | "janitor.toml"
                 | "host-operations.db"
                 | "host-resources.db"
                 | "operation-locks"
@@ -1345,13 +1348,13 @@ impl Usage {
 }
 
 #[cfg(unix)]
-fn allocated(metadata: &fs::Metadata) -> u64 {
+pub(crate) fn allocated(metadata: &fs::Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt;
     metadata.blocks().saturating_mul(512)
 }
 
 #[cfg(not(unix))]
-fn allocated(metadata: &fs::Metadata) -> u64 {
+pub(crate) fn allocated(metadata: &fs::Metadata) -> u64 {
     metadata.len()
 }
 

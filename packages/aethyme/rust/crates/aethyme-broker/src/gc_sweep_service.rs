@@ -63,16 +63,18 @@ pub(crate) struct Plan {
     pub digest: String,
 }
 
+/// The installer-managed immutable router and engine pair a scheduled
+/// service is pinned to (shared with [`crate::host_janitor::service`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct RuntimePair {
-    managed_root: PathBuf,
-    version_directory: PathBuf,
-    runtime_version: String,
-    runtime_build_identity: String,
-    router: PathBuf,
-    engine: PathBuf,
-    router_sha256: String,
-    engine_sha256: String,
+pub(crate) struct RuntimePair {
+    pub(crate) managed_root: PathBuf,
+    pub(crate) version_directory: PathBuf,
+    pub(crate) runtime_version: String,
+    pub(crate) runtime_build_identity: String,
+    pub(crate) router: PathBuf,
+    pub(crate) engine: PathBuf,
+    pub(crate) router_sha256: String,
+    pub(crate) engine_sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -446,7 +448,7 @@ fn render_unit(plan: &Plan) -> io::Result<String> {
     ))
 }
 
-fn runtime_pair(current_executable: &Path) -> io::Result<RuntimePair> {
+pub(crate) fn runtime_pair(current_executable: &Path) -> io::Result<RuntimePair> {
     use std::os::unix::fs::MetadataExt as _;
 
     let current = executable(current_executable)?;

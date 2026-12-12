@@ -113,6 +113,8 @@ mod handoff_cli;
 mod hooks_e2e;
 #[path = "hooks_path_doctor_cli.rs"]
 mod hooks_path_doctor_cli;
+#[path = "host_janitor_cli.rs"]
+mod host_janitor_cli;
 #[path = "insights.rs"]
 mod insights;
 #[path = "insights_cli.rs"]
