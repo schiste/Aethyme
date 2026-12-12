@@ -4043,16 +4043,23 @@ impl HostResourceCoordinator {
         self.reconcile(lease_id, confirmed).map(Some)
     }
 
+    fn inventory_sql(include_released: bool) -> &'static str {
+        if include_released {
+            "SELECT lease_id FROM resource_leases ORDER BY generation"
+        } else {
+            // Name both retained states so SQLite can use the state index.
+            "SELECT lease_id FROM resource_leases
+             WHERE state IN ('active','quarantined')
+             ORDER BY generation"
+        }
+    }
+
     /// Read-only inventory; expired active rows render as quarantined.
     pub fn list(
         &self,
         include_released: bool,
     ) -> Result<Vec<HostResourceLease>, HostResourceError> {
-        let sql = if include_released {
-            "SELECT lease_id FROM resource_leases ORDER BY generation"
-        } else {
-            "SELECT lease_id FROM resource_leases WHERE state!='released' ORDER BY generation"
-        };
+        let sql = Self::inventory_sql(include_released);
         let mut stmt = self.conn.prepare(sql)?;
         let ids = stmt
             .query_map([], |row| row.get::<_, String>(0))?
@@ -4079,11 +4086,7 @@ impl HostResourceCoordinator {
     }
 
     fn quarantined_leases_at(&self, now: i64) -> Result<Vec<HostResourceLease>, HostResourceError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT lease_id FROM resource_leases
-             WHERE state IN ('active','quarantined')
-             ORDER BY generation",
-        )?;
+        let mut stmt = self.conn.prepare(Self::inventory_sql(false))?;
         let ids = stmt
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
@@ -4113,11 +4116,7 @@ impl HostResourceCoordinator {
         entry_budget: usize,
         mut expired: impl FnMut() -> bool,
     ) -> Result<Option<Vec<HostResourceLease>>, HostResourceError> {
-        let sql = if include_released {
-            "SELECT lease_id FROM resource_leases ORDER BY generation"
-        } else {
-            "SELECT lease_id FROM resource_leases WHERE state!='released' ORDER BY generation"
-        };
+        let sql = Self::inventory_sql(include_released);
         let mut stmt = self.conn.prepare(sql)?;
         let mut rows = stmt.query([])?;
         let mut leases = Vec::new();
@@ -10223,6 +10222,26 @@ mod tests {
             &released.ownership_token,
         )
         .unwrap();
+
+        for include_released in [true, false] {
+            let mut expected = vec![&boundary.lease, &future.lease, &quarantined.lease];
+            if include_released {
+                expected.push(&released.lease);
+            }
+            for leases in [
+                c.list(include_released).unwrap(),
+                c.list_until(include_released, 10, || false)
+                    .unwrap()
+                    .unwrap(),
+            ] {
+                assert!(
+                    leases
+                        .iter()
+                        .map(|l| &l.lease_id)
+                        .eq(expected.iter().map(|l| &l.lease_id))
+                );
+            }
+        }
 
         c.conn
             .execute(
