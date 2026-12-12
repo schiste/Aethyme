@@ -8479,9 +8479,18 @@ impl Broker {
         // An agent waits on this checkout: unattended bulk deleters on its
         // volume yield the disk (the same marker a preparation step leaves)
         // until the add is done.
-        let _foreground_io = worktree_path
-            .parent()
-            .and_then(|parent| crate::foreground_io::ForegroundIoMark::enter("start", parent));
+        // The directory comes from this broker's own storage context: a
+        // library broker with fixture-owned host state must never write
+        // into the host state the process environment names.
+        let _foreground_io = self
+            .storage_context
+            .host_state_dir
+            .as_deref()
+            .map(crate::foreground_io::ForegroundIoMark::directory_under)
+            .zip(worktree_path.parent())
+            .and_then(|(directory, parent)| {
+                crate::foreground_io::ForegroundIoMark::enter_in(&directory, "start", parent)
+            });
         let added = timed_start_phase(&mut phase_timings_ms, "git_worktree_add", || {
             if vcs_backend == crate::vcs::VcsBackend::JjColocated {
                 vcs_backend
