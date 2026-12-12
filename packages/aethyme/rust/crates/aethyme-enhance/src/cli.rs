@@ -147,17 +147,11 @@ fn run_verify(rest: &[String]) -> u8 {
         }
     };
     for r in &results {
-        let ok = r.exists && !r.placeholder_present;
-        let strict = matches!(r.relative_path.as_str(), "AGENTS.md" | "CLAUDE.md");
-        let strict_direct_edit = strict && r.exists && !r.matches_canonical;
-        let marker = if !r.required && (!ok || strict_direct_edit) {
-            "WARN"
-        } else if strict_direct_edit {
-            "FAIL"
-        } else if ok {
-            "OK"
-        } else {
-            "FAIL"
+        let strict = r.strict_policy();
+        let marker = match r.verdict() {
+            crate::deploy::Verdict::Ok => "OK",
+            crate::deploy::Verdict::Warn => "WARN",
+            crate::deploy::Verdict::Fail => "FAIL",
         };
         let mut notes: Vec<String> = Vec::new();
         if !r.exists {

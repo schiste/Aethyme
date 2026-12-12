@@ -662,12 +662,13 @@ pub fn verify(repo: &Path) -> Result<Vec<VerifyResult>, String> {
                     Some(v) if v.truthy() => v,
                     _ => &empty_list,
                 };
+                let installed = settings_has_hook_entry(session_start);
                 out.push(VerifyResult {
                     relative_path: settings_label,
                     required: false,
-                    exists: settings_has_hook_entry(session_start),
+                    exists: installed,
                     placeholder_present: false,
-                    matches_canonical: true,
+                    matches_canonical: installed,
                     policy_provenance: None,
                 });
             }
@@ -775,16 +776,38 @@ fn policy_matches_canonical(actual: &str, canonical: &str) -> bool {
     crate::render::splice_generated_block(actual, &managed) == actual
 }
 
+/// Interpret the public verification record once for both the exit code
+/// and the CLI marker. Optional integrations never fail a deployment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Verdict {
+    Ok,
+    Warn,
+    Fail,
+}
+
+impl VerifyResult {
+    pub(crate) fn strict_policy(&self) -> bool {
+        matches!(self.relative_path.as_str(), "AGENTS.md" | "CLAUDE.md")
+    }
+
+    pub(crate) fn verdict(&self) -> Verdict {
+        match (
+            self.exists,
+            self.placeholder_present,
+            self.strict_policy(),
+            self.matches_canonical,
+        ) {
+            (true, false, false, _) | (true, false, true, true) => Verdict::Ok,
+            _ if self.required => Verdict::Fail,
+            _ => Verdict::Warn,
+        }
+    }
+}
+
 /// True iff every target exists and has its placeholder substituted;
 /// content drift is allowed except for the generated root documents.
 pub fn is_ok(results: &[VerifyResult]) -> bool {
-    results.iter().all(|r| {
-        !r.required
-            || (r.exists
-                && !r.placeholder_present
-                && (r.matches_canonical
-                    || !matches!(r.relative_path.as_str(), "AGENTS.md" | "CLAUDE.md")))
-    })
+    results.iter().all(|r| r.verdict() != Verdict::Fail)
 }
 
 /// Small enhancement summary with recommendations.
@@ -831,6 +854,33 @@ pub fn refresh_status(repo: &Path) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verdicts_cover_all_verification_flag_combinations() {
+        for mask in 0..32 {
+            let strict = mask & 1 != 0;
+            let record = VerifyResult {
+                relative_path: if strict { "AGENTS.md" } else { "skill.md" }.into(),
+                required: mask & 2 != 0,
+                exists: mask & 4 != 0,
+                placeholder_present: mask & 8 != 0,
+                matches_canonical: mask & 16 != 0,
+                policy_provenance: None,
+            };
+            let invalid = !record.exists
+                || record.placeholder_present
+                || (strict && !record.matches_canonical);
+            let expected = if !invalid {
+                Verdict::Ok
+            } else if record.required {
+                Verdict::Fail
+            } else {
+                Verdict::Warn
+            };
+            assert_eq!(record.verdict(), expected, "mask {mask}");
+            assert_eq!(is_ok(&[record]), expected != Verdict::Fail);
+        }
+    }
     use std::path::PathBuf;
 
     fn fixture_repo(tag: &str) -> PathBuf {
