@@ -261,7 +261,7 @@ pub(crate) fn restore(
             Ok(()) => placed.push(destination),
             Err(_) => {
                 for done in placed {
-                    let _ = remove_any(done);
+                    remove_best_effort(done);
                 }
                 return RestoreOutcome::Miss(MissReason::CloneFailed);
             }
@@ -289,9 +289,15 @@ fn place(source: &Path, destination: &Path) -> io::Result<()> {
     ));
     let result = clone_tree(source, &temporary).and_then(|()| fs::rename(&temporary, destination));
     if result.is_err() {
-        let _ = remove_any(&temporary);
+        remove_best_effort(&temporary);
     }
     result
+}
+
+/// Cleanup of a temporary or pruned snapshot whose failure changes nothing:
+/// a leftover is retried by the next write and never read as a snapshot.
+fn remove_best_effort(path: &Path) {
+    let _ = remove_any(path);
 }
 
 fn remove_any(path: &Path) -> io::Result<()> {
@@ -341,18 +347,18 @@ pub(crate) fn write(
         )
     })();
     if let Err(error) = built {
-        let _ = remove_any(&temporary);
+        remove_best_effort(&temporary);
         return Err(error);
     }
     match fs::rename(&temporary, &published) {
         Ok(()) => {}
         Err(_) if fs::symlink_metadata(&published).is_ok() => {
             // A concurrent preparation published the same key first.
-            let _ = remove_any(&temporary);
+            remove_best_effort(&temporary);
             return Ok(WriteOutcome::AlreadyPresent);
         }
         Err(error) => {
-            let _ = remove_any(&temporary);
+            remove_best_effort(&temporary);
             return Err(error);
         }
     }
@@ -378,7 +384,7 @@ fn remove_stale_temporaries(directory: &Path) {
             .and_then(|modified| modified.elapsed().ok())
             .is_some_and(|age| age > STALE_TEMPORARY_AGE);
         if stale {
-            let _ = remove_any(&entry.path());
+            remove_best_effort(&entry.path());
         }
     }
 }
