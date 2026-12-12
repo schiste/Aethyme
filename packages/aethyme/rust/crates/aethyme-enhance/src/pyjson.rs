@@ -338,8 +338,8 @@ fn parse_string(text: &str, bytes: &[u8], pos: &mut usize) -> Result<String, Str
                                 let lo = parse_hex4(bytes, pos)?;
                                 if (0xDC00..0xE000).contains(&lo) {
                                     let combined = 0x10000
-                                        + ((hi - 0xD800) << 10) as u32
-                                        + (lo - 0xDC00) as u32;
+                                        + (u32::from(hi - 0xD800) << 10)
+                                        + u32::from(lo - 0xDC00);
                                     out.push(
                                         char::from_u32(combined).ok_or("Invalid surrogate pair")?,
                                     );
@@ -369,6 +369,9 @@ fn parse_hex4(bytes: &[u8], pos: &mut usize) -> Result<u16, String> {
         return Err("Invalid \\uXXXX escape".to_string());
     }
     let hex = std::str::from_utf8(&bytes[*pos..*pos + 4]).map_err(|_| "Invalid \\uXXXX escape")?;
+    if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("Invalid \\uXXXX escape".to_string());
+    }
     let value = u16::from_str_radix(hex, 16).map_err(|_| "Invalid \\uXXXX escape")?;
     *pos += 4;
     Ok(value)
@@ -654,6 +657,17 @@ mod tests {
     fn empty_containers_stay_compact() {
         assert_eq!(dumps_indent2(&loads("{}").unwrap()), "{}");
         assert_eq!(dumps_indent2(&loads("[]").unwrap()), "[]");
+    }
+
+    #[test]
+    fn escaped_scalars_round_trip_across_all_supplementary_planes() {
+        for code in [0x10000, 0x1ffff, 0x20000, 0x30000, 0x10ffff] {
+            let value = Value::str(char::from_u32(code).unwrap().to_string());
+            assert_eq!(loads(&dumps_compact(&value)).unwrap(), value);
+        }
+        for invalid in [r#""\u+123""#, r#""\ud800""#, r#""\udc00""#] {
+            assert!(loads(invalid).is_err());
+        }
     }
 
     #[test]
