@@ -297,6 +297,7 @@ agent to the host's hub instead of starting its own server:
   marked unhealthy (its slot under the cap is freed; clients of that version
   then get `fallback` with reason `unhealthy`); one nobody is attached to is
   reaped when idle.
+- A spawn that fails for the moment (`upstream_spawn_failed:*`, `lease_unavailable`) is retried up to four times with backoff, on the first start and on restarts, before the key is marked unhealthy (a mark lasts ten minutes).
 - The hub initializes every upstream itself, with `capabilities: {}` and its
   own `clientInfo` (`aethyme-mcp-hub`), whatever the first client declared,
   and answers every client's `initialize` from the cached result (the

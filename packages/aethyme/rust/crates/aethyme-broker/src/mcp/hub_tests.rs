@@ -882,6 +882,82 @@ fn an_absent_protocol_version_and_the_word_none_are_different_upstreams() {
 }
 
 #[test]
+fn one_failed_spawn_is_retried_instead_of_marking_the_server_unhealthy() {
+    let hub = TestHub::start(|config| config.idle_timeout = Duration::from_secs(5));
+    let log = hub.log("spawn-retry");
+    let mut hello = hub.hello(&key('4'), &log, &[]);
+    // The server does not exist yet: the first spawn fails, as it does when
+    // the OS refuses one for a moment.
+    let late = hub.root.join("late-server.sh");
+    hello["argv"] = json!([late.to_string_lossy()]);
+    let script = hub.script.clone();
+    let installer = thread::spawn({
+        let late = late.clone();
+        move || {
+            thread::sleep(Duration::from_millis(30));
+            std::fs::copy(&script, &late).unwrap();
+        }
+    });
+    let mut client = Client::connect(&hub);
+    client.send(&hello);
+    assert_eq!(client.recv().unwrap()["ok"], true);
+    client.send(&json!({
+        "jsonrpc": "2.0", "id": "init", "method": "initialize",
+        "params": {"protocolVersion": PROTOCOL, "capabilities": {},
+                   "clientInfo": {"name": "test", "version": "1"}}
+    }));
+    let answer = client.recv().unwrap();
+    installer.join().unwrap();
+    assert!(answer.get("result").is_some(), "{answer}");
+    let report = hub.status();
+    assert!(
+        report["counters"][&key('4')[..12]]["start_retries"]
+            .as_u64()
+            .unwrap()
+            >= 1,
+        "{report}"
+    );
+    assert!(
+        report["unhealthy"].as_object().unwrap().is_empty(),
+        "{report}"
+    );
+    let events = read_log(&hub.root.join(super::telemetry::EVENTS_FILE));
+    assert!(events.contains("upstream_start_retry"), "{events}");
+    drop(client);
+}
+
+#[test]
+fn a_start_that_keeps_failing_still_ends_unhealthy() {
+    let hub = TestHub::start(|_| {});
+    let log = hub.log("spawn-fails");
+    let mut hello = hub.hello(&key('5'), &log, &[]);
+    hello["argv"] = json!([hub.root.join("never-there.sh").to_string_lossy()]);
+    let mut client = Client::connect(&hub);
+    client.send(&hello);
+    let reply = client.recv().unwrap();
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(
+        reply["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("upstream_spawn_failed"),
+        "{reply}"
+    );
+    assert!(hub.status()["unhealthy"][&key('5')[..12]].is_object());
+}
+
+#[test]
+fn a_lease_request_id_differs_for_every_spawned_process() {
+    let first = super::hub::lease_request_name(10, "abcdef012345", 1, 500);
+    let retry = super::hub::lease_request_name(10, "abcdef012345", 1, 501);
+    assert_ne!(first, retry);
+    assert_eq!(
+        first,
+        super::hub::lease_request_name(10, "abcdef012345", 1, 500)
+    );
+}
+
+#[test]
 fn a_server_past_its_protocol_upstream_cap_falls_back_to_a_private_server() {
     let hub = TestHub::start(|config| {
         config.idle_timeout = Duration::from_secs(5);
