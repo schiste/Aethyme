@@ -4,6 +4,16 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.243] - 2026-12-12
+
+Background cleanup no longer saturates the worktree disk or blocks agents behind a dead lock holder, MCP clients on different protocol versions share servers instead of getting a 503, and front-door servers started from a path with spaces can be stopped again.
+
+### Fixed
+
+- **One artifact cleanup worker per host, zombie-proof liveness** (#2281). A host-wide lock (`gc-artifact-worker-host.lock`) lets only one detached artifact worker run at a time across all repositories; a second repository's worker exits at once and its request stays durable (span `worker_admission_host_worker_running`). Lifecycle lock records, queue tickets, writer holders, foreground-I/O markers and the resource reaper now treat an exited-but-unreaped (zombie) holder as dead, so waiters no longer queue behind a ghost. `broker start` marks `git worktree add` as foreground I/O so unattended deleters on that volume yield the disk.
+- **MCP hub shares upstreams per protocol version** (#2280). A client whose `initialize` asks a different `protocolVersion` than the shared upstream is attached to a sibling upstream for that version (at most `max_protocol_upstreams`, default 3 per server), instead of a `protocol_version` fallback the front door turned into a 503. Versions must match `[0-9A-Za-z._-]{1,32}`; a sibling whose initialize fails is stopped and frees its slot. The front door serves a hub fallback for `protocol_version` or `upstream_restarting` with a private per-session process, capped at 8 per server; other fallback reasons stay 503. New span `mcp_hub_protocol_split`, hub event `protocol_split`, counter `protocol_splits`, span `mcp_front_door_hub_fallback`.
+- **Front-door servers under a spaced path are recognised** (#2282). The process matcher accepted only space-free binary paths, so `front-door stop`, the verifier and the test reaper could not stop a server started from `.../Application Support/...`; `start` also now stops the server it launched when its own wait times out.
+
 ## [0.8.242] - 2026-12-11
 
 Pull requests can now declare and enforce backend/frontend separation (`[review.boundaries]`: path groups, and forbidden imports between them), and the related-tests list at `broker push` follows imports to any depth and ranks what it shows.
