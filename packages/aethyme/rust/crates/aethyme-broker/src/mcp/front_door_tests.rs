@@ -1436,6 +1436,20 @@ fn the_command_line_check_is_exact() {
         "/Users/me/.cargo/bin/aethyme mcp front-door serve --port 47290"
     ));
     assert!(is_front_door_command("aethyme-dev mcp front-door serve"));
+    // An executable under a path with spaces (a worktree on the T7 volume).
+    let spaced = tempfile::tempdir().unwrap();
+    let directory = spaced.path().join("Application Support");
+    std::fs::create_dir_all(&directory).unwrap();
+    let binary = directory.join("aethyme");
+    std::fs::write(&binary, b"").unwrap();
+    assert!(is_front_door_command(&format!(
+        "{} mcp front-door serve --port 47290",
+        binary.display()
+    )));
+    assert!(!is_front_door_command(&format!(
+        "{}/nothing here/aethyme mcp front-door serve",
+        directory.display()
+    )));
     for no in [
         "/usr/bin/python3 aethyme mcp front-door serve",
         "/usr/local/bin/aethyme mcp front-door status",
