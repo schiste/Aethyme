@@ -4559,6 +4559,10 @@ The `submit_collaboration_capture` span measures opt-in contribution
 capture. Required capture runs before verification. Advisory capture runs
 after the gate verdict and can delay the JSON response. A capture verifies and
 publishes each distinct Git blob once across its base and result snapshots.
+The nested `collaboration_archive_blob` span measures reading, verifying and
+retaining each distinct blob. Its count includes streamed blobs. The
+`collaboration_archive_blob_reused` count records verified archive hits that
+avoided a temporary file for bodies up to 64 KiB.
 
 Changed 2026-11-21. A configured or granted duration (a budget, a reserve,
 a retry delay) is no longer recorded as a timing: it is counted in
