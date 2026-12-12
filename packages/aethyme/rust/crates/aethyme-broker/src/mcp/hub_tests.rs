@@ -112,6 +112,7 @@ fn test_config(paths: HubPaths, events: PathBuf) -> HubConfig {
         register_leases: false,
         handle_signals: false,
         http_port: None,
+        max_protocol_upstreams: super::hub::DEFAULT_MAX_PROTOCOL_UPSTREAMS,
     }
 }
 
@@ -714,20 +715,92 @@ fn different_keys_and_env_files_get_separate_upstreams_with_their_own_env() {
 }
 
 #[test]
-fn another_protocol_version_or_another_spec_means_a_private_server() {
+fn another_spec_means_a_private_server() {
     let hub = TestHub::start(|config| config.idle_timeout = Duration::from_secs(5));
     let log = hub.log("protocol");
     let (_first, _, _) = Client::attach(&hub, &key('3'), &log, &[], PROTOCOL);
-    let (_, hello, answer) = Client::attach(&hub, &key('3'), &log, &[], "2024-11-05");
+    // Same key, different argv/cwd/env: refused before anything starts.
+    let (_, hello, _) = Client::attach(&hub, &key('3'), &log, &[("EXTRA", "1")], PROTOCOL);
+    assert_eq!(hello["ok"], false);
+    assert_eq!(hello["reason"], "spec_mismatch");
+}
+
+const OLDER_PROTOCOL: &str = "2024-11-05";
+
+fn pid_of(client: &mut Client, id: u64) -> String {
+    client.call(json!(id), "pid");
+    let reply = client.recv().unwrap();
+    assert_eq!(reply["id"], id, "{reply}");
+    reply["result"]["text"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn clients_on_different_protocol_versions_each_get_a_shared_upstream() {
+    let hub = TestHub::start(|config| config.idle_timeout = Duration::from_secs(5));
+    let log = hub.log("split");
+    let (mut first, _, answer) = Client::attach(&hub, &key('3'), &log, &[], PROTOCOL);
+    assert!(answer.unwrap().get("result").is_some());
+    let (mut older, hello, answer) = Client::attach(&hub, &key('3'), &log, &[], OLDER_PROTOCOL);
+    assert_eq!(hello["ok"], true);
+    let answer = answer.unwrap();
+    assert!(answer.get("result").is_some(), "refused: {answer}");
+    let (mut older_too, _, answer) = Client::attach(&hub, &key('3'), &log, &[], OLDER_PROTOCOL);
+    assert!(answer.unwrap().get("result").is_some());
+
+    let current_pid = pid_of(&mut first, 1);
+    let older_pid = pid_of(&mut older, 2);
+    // Same version: one process, however many clients.
+    assert_eq!(pid_of(&mut older_too, 3), older_pid);
+    // Another version: its own process.
+    assert_ne!(current_pid, older_pid);
+    let log_text = read_log(&log);
+    assert_eq!(log_text.matches("started ").count(), 2, "{log_text}");
+
+    let report = hub.status();
+    let upstreams = report["upstreams"].as_array().unwrap();
+    assert_eq!(upstreams.len(), 2, "{report}");
+    let mut clients: Vec<u64> = upstreams
+        .iter()
+        .map(|upstream| upstream["clients"].as_u64().unwrap())
+        .collect();
+    clients.sort_unstable();
+    assert_eq!(clients, [1, 2]);
+    let events = read_log(&hub.root.join(super::telemetry::EVENTS_FILE));
+    assert_eq!(events.matches("protocol_split").count(), 1, "{events}");
+    assert!(events.contains("protocol_version=2024-11-05"), "{events}");
+
+    drop((first, older, older_too));
+    assert!(
+        hub.join(Duration::from_secs(10)),
+        "the idle hub did not stop"
+    );
+}
+
+#[test]
+fn a_server_past_its_protocol_upstream_cap_falls_back_to_a_private_server() {
+    let hub = TestHub::start(|config| {
+        config.idle_timeout = Duration::from_secs(5);
+        config.max_protocol_upstreams = 2;
+    });
+    let log = hub.log("cap");
+    let (first, _, _) = Client::attach(&hub, &key('3'), &log, &[], PROTOCOL);
+    let (second, _, answer) = Client::attach(&hub, &key('3'), &log, &[], OLDER_PROTOCOL);
+    assert!(answer.unwrap().get("result").is_some());
+    let (third, hello, answer) = Client::attach(&hub, &key('3'), &log, &[], "2024-10-07");
     assert_eq!(hello["ok"], true);
     assert_eq!(
         answer.unwrap(),
         json!({"aethyme_hub": "fallback", "reason": "protocol_version"})
     );
-    // Same key, different argv/cwd/env: refused before anything starts.
-    let (_, hello, _) = Client::attach(&hub, &key('3'), &log, &[("EXTRA", "1")], PROTOCOL);
-    assert_eq!(hello["ok"], false);
-    assert_eq!(hello["reason"], "spec_mismatch");
+    let report = hub.status();
+    assert_eq!(report["upstreams"].as_array().unwrap().len(), 2, "{report}");
+    let log_text = read_log(&log);
+    assert_eq!(log_text.matches("started ").count(), 2, "{log_text}");
+    drop((first, second, third));
+    assert!(
+        hub.join(Duration::from_secs(10)),
+        "the idle hub did not stop"
+    );
 }
 
 #[test]

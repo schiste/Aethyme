@@ -198,6 +198,10 @@ pub struct HubConfig {
     pub handle_signals: bool,
     /// Tests: run HTTP upstreams on this port instead of a leased one.
     pub http_port: Option<u16>,
+    /// How many upstream processes one server may have at once, one per MCP
+    /// protocol version its clients ask for (the first plus the splits). A
+    /// client past the cap falls back to a private server.
+    pub max_protocol_upstreams: usize,
 }
 
 impl HubConfig {
@@ -226,9 +230,13 @@ impl HubConfig {
             register_leases: true,
             handle_signals: true,
             http_port: None,
+            max_protocol_upstreams: DEFAULT_MAX_PROTOCOL_UPSTREAMS,
         }
     }
 }
+
+/// Upstreams one server may have for different protocol versions.
+pub const DEFAULT_MAX_PROTOCOL_UPSTREAMS: usize = 3;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -293,6 +301,9 @@ pub struct KeyCounters {
     /// Upstream responses to an id the hub never forwarded (dropped).
     pub mcp_upstream_unmatched_response: u64,
     pub fallbacks: BTreeMap<String, u64>,
+    /// Clients served by a per-protocol-version upstream instead of being
+    /// refused for asking another version than the first client.
+    pub protocol_splits: u64,
     pub memory_kib: Option<u64>,
     /// HTTP upstreams: how long the last start took to listen.
     pub last_listen_ms: Option<u64>,
@@ -392,6 +403,9 @@ struct UpstreamState {
 
 struct Upstream {
     key: String,
+    /// The server's own key: equal to `key` except for a per-protocol-version
+    /// upstream, which shares its family with the first one.
+    family: String,
     key_short: String,
     spec: Spec,
     state: Mutex<UpstreamState>,
@@ -1528,8 +1542,13 @@ fn spec_from_hello(hello: &Value) -> Option<(String, Spec)> {
 }
 
 fn new_upstream(hub: &Arc<Hub>, key: &str, spec: Spec) -> Arc<Upstream> {
+    new_upstream_in(hub, key, key, spec)
+}
+
+fn new_upstream_in(hub: &Arc<Hub>, key: &str, family: &str, spec: Spec) -> Arc<Upstream> {
     Arc::new(Upstream {
         key: key.to_string(),
+        family: family.to_string(),
         key_short: key[..12].to_string(),
         spec,
         state: Mutex::new(UpstreamState {
@@ -1736,18 +1755,22 @@ fn attach_spec(
     }
     let http = upstream.spec.http_path.is_some();
     let attached = if http {
-        attach_http_client(hub, &upstream, &mut stream)
+        attach_http_client(hub, &upstream, &mut stream).map(|id| (id, Arc::clone(&upstream)))
     } else {
         attach_client(hub, &upstream, &mut stream, &mut reader)
     };
-    if attached.is_none() {
-        let mut upstream_state = lock(&upstream.state);
+    // A split client left its first upstream without a client of its own.
+    for candidate in [&upstream]
+        .into_iter()
+        .chain(attached.as_ref().map(|(_, used)| used))
+    {
+        let mut upstream_state = lock(&candidate.state);
         if upstream_state.clients.is_empty() && !upstream_state.stopped {
             upstream_state.idle_since = Some(Instant::now());
         }
     }
     release_attaching(hub);
-    let Some(client) = attached else {
+    let Some((client, upstream)) = attached else {
         return;
     };
     if http {
@@ -1864,14 +1887,16 @@ fn first_start(hub: &Arc<Hub>, upstream: &Arc<Upstream>) -> Result<(), String> {
     }
 }
 
-/// Accept the client, answer its `initialize`, and register it. `None` when
-/// it must start a private server instead (the control line says why).
+/// Accept the client, answer its `initialize`, and register it with the
+/// upstream that serves its protocol version (the given one, or a sibling
+/// started for that version). `None` when it must start a private server
+/// instead (the control line says why).
 fn attach_client(
     hub: &Arc<Hub>,
     upstream: &Arc<Upstream>,
     stream: &mut UnixStream,
     reader: &mut BufReader<UnixStream>,
-) -> Option<ClientId> {
+) -> Option<(ClientId, Arc<Upstream>)> {
     stream.write_all(&hello_reply(true, None)).ok()?;
     stream.set_read_timeout(Some(FIRST_MESSAGE_TIMEOUT)).ok()?;
     let line = read_message(reader).ok()??;
@@ -1893,13 +1918,33 @@ fn attach_client(
             )),
         );
     };
-    let result = match initialized_result(hub, upstream, requested.as_deref()) {
-        Ok(result) => result,
-        Err(reason) => {
-            fallback(stream, &reason);
-            return None;
+    let mut upstream = Arc::clone(upstream);
+    let mut split = false;
+    let result = loop {
+        let result = match initialized_result(hub, &upstream, requested.as_deref()) {
+            Ok(result) => result,
+            Err(reason) => {
+                fallback(stream, &reason);
+                return None;
+            }
+        };
+        if split || lock(&upstream.state).protocol == requested {
+            break result;
+        }
+        // Another client's version: it gets an upstream of its own instead of
+        // being refused (and, behind the front door, answered with a 503).
+        match protocol_upstream(hub, &upstream, requested.as_deref()) {
+            Ok(sibling) => {
+                upstream = sibling;
+                split = true;
+            }
+            Err(reason) => {
+                fallback(stream, &reason);
+                return None;
+            }
         }
     };
+    let upstream = &upstream;
     stream.set_read_timeout(None).ok()?;
     let (outbox, receiver) = Outbox::new(hub.config.client_queue, hub.config.client_queue_bytes);
     let id = hub.next_client.fetch_add(1, Ordering::Relaxed);
@@ -1952,7 +1997,71 @@ fn attach_client(
         .offer(jsonrpc::encode(
             &json!({"jsonrpc": "2.0", "id": client_id, "result": result}),
         ))
-        .then_some(id)
+        .then_some((id, Arc::clone(upstream)))
+}
+
+/// A client-supplied token kept short and printable for an audit event.
+fn printable(text: &str) -> String {
+    text.chars()
+        .filter(char::is_ascii_graphic)
+        .take(32)
+        .collect()
+}
+
+/// The upstream of `base`'s server that speaks `requested`: started on the
+/// first request for that version and shared by every later client of it,
+/// under the same idle reaping, crash backoff and unhealthy marks as any
+/// upstream. `Err(reason)` when the server already has its cap of them, or
+/// the sibling cannot start: the client then falls back as before.
+fn protocol_upstream(
+    hub: &Arc<Hub>,
+    base: &Arc<Upstream>,
+    requested: Option<&str>,
+) -> Result<Arc<Upstream>, String> {
+    let _span = crate::phase_telemetry::span("mcp_hub_protocol_split");
+    let version = requested.unwrap_or("none");
+    let digest = Sha256::digest(format!("{}\0{version}", base.family).as_bytes());
+    let key = format!("{digest:x}")[..16].to_string() + "~" + &base.family;
+    let created = {
+        let mut state = lock(&hub.state);
+        if state
+            .unhealthy
+            .get(&key)
+            .is_some_and(|(until, _)| *until > Instant::now())
+        {
+            return Err("unhealthy".into());
+        }
+        if let Some(found) = state.upstreams.get(&key) {
+            lock(&found.state).idle_since = None;
+            (Arc::clone(found), false)
+        } else {
+            let siblings = state
+                .upstreams
+                .values()
+                .filter(|upstream| upstream.family == base.family)
+                .count();
+            if siblings >= hub.config.max_protocol_upstreams {
+                return Err("protocol_version".into());
+            }
+            let upstream = new_upstream_in(hub, &key, &base.family, base.spec.clone());
+            state.upstreams.insert(key.clone(), Arc::clone(&upstream));
+            (upstream, true)
+        }
+    };
+    let (upstream, created) = created;
+    if created {
+        first_start(hub, &upstream)?;
+        hub.audit(
+            &upstream,
+            "protocol_split",
+            Some(&format!("protocol_version={}", printable(version))),
+        );
+    }
+    hub.count(&upstream.key, |counters| {
+        counters.name = upstream.spec.name.clone();
+        counters.protocol_splits += 1;
+    });
+    Ok(upstream)
 }
 
 /// The params the hub initializes an upstream with: no client capabilities

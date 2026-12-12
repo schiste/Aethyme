@@ -19,7 +19,8 @@ use super::front_door::{
     StopHandle, TokenStore, TrustedServerResolver, UpstreamAddr, constant_time_eq,
 };
 use super::front_door_host::{
-    HostResolver, http_identity, is_front_door_command, run_start, run_stop, verify_front_door,
+    HostResolver, HubFailure, http_identity, is_front_door_command, or_private, run_start,
+    run_stop, verify_front_door,
 };
 use super::jsonrpc::read_message;
 use super::listen::Listeners;
@@ -764,6 +765,52 @@ fn a_server_that_cannot_be_shared_is_503_with_the_reason() {
         reply.body
     );
     assert_eq!(door.status()["sessions"], 0);
+}
+
+/// The hub's answer to every session, then the front door's private server.
+struct HubSaying {
+    failure: fn() -> HubFailure,
+    private: Arc<FakeConnector>,
+}
+
+impl StdioConnector for HubSaying {
+    fn connect(&self, initialize: &[u8]) -> Result<(StdioChannel, Vec<u8>), String> {
+        or_private(Err((self.failure)()), self.private.as_ref(), initialize)
+    }
+}
+
+#[test]
+fn a_hub_fallback_serves_the_session_privately_instead_of_a_503() {
+    let private = FakeConnector::new();
+    let connector: Arc<dyn StdioConnector> = Arc::new(HubSaying {
+        failure: || HubFailure::Fallback("protocol_version".into()),
+        private: Arc::clone(&private),
+    });
+    let resolver = StubResolver::new(vec![("mordor-staging", ServerLaunch::Stdio(connector))]);
+    let door = Door::start(resolver);
+    let (session, reply) = door.initialize("/mcp/mordor-staging");
+    assert!(!session.is_empty());
+    assert_eq!(reply["result"]["upstream"], 1, "{reply}");
+    assert_eq!(private.attaches.load(Ordering::SeqCst), 1);
+    assert_eq!(door.status()["sessions"], 1);
+}
+
+#[test]
+fn a_hub_refusal_is_still_a_503_and_starts_no_private_server() {
+    let private = FakeConnector::new();
+    let connector: Arc<dyn StdioConnector> = Arc::new(HubSaying {
+        failure: || HubFailure::Refused("unhealthy".into()),
+        private: Arc::clone(&private),
+    });
+    let resolver = StubResolver::new(vec![("mordor-staging", ServerLaunch::Stdio(connector))]);
+    let door = Door::start(resolver);
+    let reply = door.post(
+        "/mcp/mordor-staging",
+        None,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+    );
+    assert_eq!(reply.status, 503);
+    assert_eq!(private.attaches.load(Ordering::SeqCst), 0);
 }
 
 #[test]

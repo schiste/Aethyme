@@ -281,9 +281,16 @@ agent to the host's hub instead of starting its own server:
   completely, or the entry sets `require_client_features = true`, `connect`
   execs a private server exactly as for a direct entry. Once the agent's
   `initialize` has been read it cannot be given back, so a later refusal
-  (another protocol version, an initialize that never answers) runs the
-  private server as a child and replays that message; only then does a
-  `connect` process remain.
+  (an initialize that never answers, a server already at its cap of
+  protocol-version upstreams) runs the private server as a child and replays
+  that message; only then does a `connect` process remain.
+- Clients that ask for different MCP protocol versions are never refused for
+  it. An upstream is initialized with the version of its first client; a client
+  asking another version is attached to a sibling upstream of the same server
+  for that version (started on first use, shared by every later client of that
+  version, and reaped, backed off and marked unhealthy like any upstream). A
+  server has at most three such upstreams at once; a client past the cap gets
+  `fallback` with reason `protocol_version` and runs privately as above.
 - The hub initializes every upstream itself, with `capabilities: {}` and its
   own `clientInfo` (`aethyme-mcp-hub`), whatever the first client declared,
   and answers every client's `initialize` from the cached result (the
@@ -582,8 +589,12 @@ refuses to bind anything but a loopback address.
 **Sessions.** A shared stdio server is reached through the hub's
 multiplexer: the front door issues its own `Mcp-Session-Id` at `initialize`,
 one HTTP session is one hub client of the single upstream, and the id works
-only on its own path. There is no server-initiated stream for these (`GET` is
-405). A lost upstream answers the waiting request with a retryable JSON-RPC
+only on its own path. When the hub answers `fallback` (a server already at
+its cap of protocol-version upstreams, an upstream restarting), the front door
+runs the server privately for that one session, as it does for
+`front_door_upstream = "process"`, instead of answering 503; a refusal or an
+unreachable hub is still 503 with the reason. There is no server-initiated
+stream for these (`GET` is 405). A lost upstream answers the waiting request with a retryable JSON-RPC
 error and ends the session; the client's next request gets 404 and it
 initializes again.
 
