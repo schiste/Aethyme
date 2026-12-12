@@ -4952,7 +4952,10 @@ where
                         "{message}; pre-dispatch artifact-use marker remains unknown: {settlement_error}"
                     ),
                 };
-                let _ = std::fs::write(&log_path, format!("aethyme {message}\n"));
+                crate::warn_unrecorded(
+                    "write the gate environment error log",
+                    std::fs::write(&log_path, format!("aethyme {message}\n")),
+                );
                 progress.report(&format!("gate {} environment error: {message}", gate.name));
                 if let Some(runtime) = resource_runtime.as_mut() {
                     crate::warn_unrecorded(
