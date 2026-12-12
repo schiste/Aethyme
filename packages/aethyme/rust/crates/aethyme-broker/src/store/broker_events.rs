@@ -12,8 +12,14 @@ impl BrokerStore {
     pub fn record_broker_event(
         &mut self,
         repository_root: &Path,
-        event: NewBrokerEvent,
+        mut event: NewBrokerEvent,
     ) -> Result<BrokerEvent, BrokerError> {
+        if let Some(metadata) = event.metadata.as_object_mut() {
+            metadata.insert(
+                "aethyme_version".into(),
+                Value::from(env!("CARGO_PKG_VERSION")),
+            );
+        }
         let now = utc_now_ms();
         let session_identity = match event.session_id {
             Some(session_id) => self

@@ -37,12 +37,35 @@ pub struct SizeBounds {
     pub max_changed_lines: u64,
 }
 
-/// `[review] pr_size` (#239): the advisory size above which a pull request is
-/// `large`, and above which `broker push --pr` warns.
+/// How Aethyme reports a pull request that exceeds its configured size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PrSizeLevel {
+    /// Report the size after `broker push --pr` succeeds.
+    #[default]
+    Warning,
+    /// Refuse `broker push --pr` before it publishes an oversized change.
+    Error,
+    /// Suppress the size finding while retaining the `large` classification.
+    Off,
+}
+
+/// `[review] pr_size` (#239): the size above which a pull request is `large`.
+/// Exceeding it warns by default.
 pub const DEFAULT_PR_SIZE: SizeBounds = SizeBounds {
-    max_files: 30,
-    max_changed_lines: 800,
+    max_files: 14,
+    max_changed_lines: 999,
 };
+
+/// The configurable `[review] pr_size` table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrSizeConfig {
+    max_files: u64,
+    max_changed_lines: u64,
+    #[serde(default)]
+    level: PrSizeLevel,
+}
 
 /// The largest change still called `trivial`.
 pub const DEFAULT_TRIVIAL: SizeBounds = SizeBounds {
@@ -144,14 +167,20 @@ pub struct ChangeClassificationPolicy {
     pub contract_doc_configured: bool,
     /// Filled from `[review] pr_size`, not from this table: the boundary above
     /// which a change is `large`. One definition, shared with the
-    /// `broker push --pr` warning.
+    /// `broker push --pr` size finding.
     #[serde(skip, default = "default_pr_size")]
     pub pr_size: SizeBounds,
     /// Whether `[review] pr_size` was written, as opposed to defaulted.
-    /// Generated guidance and the push warning only state thresholds a
-    /// repository chose.
+    /// Generated guidance only states thresholds a repository chose.
     #[serde(skip)]
     pub pr_size_configured: bool,
+    /// Severity from `[review] pr_size.level`.
+    #[serde(skip, default = "default_pr_size_level")]
+    pub pr_size_level: PrSizeLevel,
+    /// `[review.boundaries]`: named path groups a pull request must not mix.
+    /// `None` when the repository wrote no such table.
+    #[serde(skip)]
+    pub boundaries: Option<crate::BoundaryPolicy>,
 }
 
 fn default_schema_version() -> u32 {
@@ -172,6 +201,9 @@ fn default_contract_doc() -> String {
 fn default_pr_size() -> SizeBounds {
     DEFAULT_PR_SIZE
 }
+fn default_pr_size_level() -> PrSizeLevel {
+    PrSizeLevel::Warning
+}
 
 impl Default for ChangeClassificationPolicy {
     fn default() -> Self {
@@ -186,6 +218,8 @@ impl Default for ChangeClassificationPolicy {
             contract_doc_configured: false,
             pr_size: DEFAULT_PR_SIZE,
             pr_size_configured: false,
+            pr_size_level: PrSizeLevel::Warning,
+            boundaries: None,
         }
     }
 }
@@ -220,6 +254,8 @@ pub enum ChangeClassificationError {
          must not exceed `[review] pr_size`"
     )]
     InvalidBounds { path: String, key: &'static str },
+    #[error("{path}: invalid [review.boundaries]: {message}")]
+    Boundaries { path: String, message: String },
 }
 
 impl ChangeClassificationPolicy {
@@ -262,7 +298,7 @@ impl ChangeClassificationPolicy {
             .and_then(|table| table.get("contract_doc"))
             .is_some();
         if let Some(pr_size) = review.and_then(|review| review.get("pr_size")) {
-            policy.pr_size =
+            let pr_size: PrSizeConfig =
                 pr_size
                     .clone()
                     .try_into()
@@ -270,7 +306,21 @@ impl ChangeClassificationPolicy {
                         path: display.to_string(),
                         source,
                     })?;
+            policy.pr_size = SizeBounds {
+                max_files: pr_size.max_files,
+                max_changed_lines: pr_size.max_changed_lines,
+            };
+            policy.pr_size_level = pr_size.level;
             policy.pr_size_configured = true;
+        }
+        if let Some(table) = review.and_then(|review| review.get("boundaries")) {
+            policy.boundaries =
+                Some(crate::BoundaryPolicy::from_value(table).map_err(|message| {
+                    ChangeClassificationError::Boundaries {
+                        path: display.to_string(),
+                        message,
+                    }
+                })?);
         }
         policy.validate(display)?;
         Ok(policy)
@@ -355,6 +405,9 @@ pub struct ChangeInputs {
     pub extra_signal_paths: Vec<String>,
     /// The highest `Risk:` the commits declared.
     pub declared_risk: Option<String>,
+    /// Pull request labels and the `Boundary-Exempt:` trailer, which exempt a
+    /// crossing of `[review.boundaries]`.
+    pub boundary_evidence: crate::BoundaryEvidence,
 }
 
 /// How large the change is, counting only the files that count.
@@ -513,6 +566,9 @@ pub struct ChangeClassification {
     pub reasons: Vec<String>,
     /// The size thresholds this was measured against.
     pub thresholds: Thresholds,
+    /// The `[review.boundaries]` finding; absent when none are configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary: Option<crate::BoundaryFinding>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -713,6 +769,29 @@ pub fn classify(
     };
     let risky = risk_rank(&risk) >= risk_rank("high");
 
+    // Counted paths: every path the change touches, a rename's source and
+    // destination both, minus what the size leaves out (generated files,
+    // lockfiles, `exclude_paths`).
+    let boundary = policy.boundaries.as_ref().map(|boundaries| {
+        let generated = |path: &str| {
+            inputs
+                .generated
+                .as_ref()
+                .is_some_and(|generated| generated.contains(path))
+        };
+        let counted: Vec<String> = signal_paths
+            .iter()
+            .filter(|path| !generated(path) && !policy.excluded_from_size(path))
+            .map(|path| path.to_string())
+            .collect();
+        crate::boundaries::measure(
+            boundaries,
+            &counted,
+            inputs.files_complete,
+            &inputs.boundary_evidence,
+        )
+    });
+
     ChangeClassification {
         size,
         signals,
@@ -725,6 +804,7 @@ pub fn classify(
             trivial: policy.trivial,
             pr_size: policy.pr_size,
         },
+        boundary,
     }
 }
 
@@ -751,7 +831,7 @@ pub fn summary_line(classification: &ChangeClassification) -> String {
     line
 }
 
-/// The `broker push --pr` view of `[review] pr_size` (#239). Advisory only.
+/// The `broker push --pr` view of `[review] pr_size` (#239).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrSizeReport {
     pub max_files: u64,
@@ -759,6 +839,8 @@ pub struct PrSizeReport {
     pub files: u64,
     pub changed_lines: u64,
     pub over_threshold: bool,
+    /// Effective reporting/enforcement mode: `warning`, `error` or `off`.
+    pub level: PrSizeLevel,
     /// Whether the repository wrote `[review] pr_size` or the default applied.
     pub configured: bool,
     /// `files` and `changed_lines` apply review-policy exclusions.
@@ -808,6 +890,7 @@ pub fn pr_size_report(
         files: classification.size.files_changed,
         changed_lines: classification.size.churn,
         over_threshold: classification.tier == SizeTier::Large,
+        level: policy.pr_size_level,
         configured: policy.pr_size_configured,
         excluded: classification.size.excluded.clone(),
         diff_totals: None,
@@ -1186,11 +1269,90 @@ mod tests {
         assert_eq!(c.size.churn, 4);
     }
 
+    fn policy_from(pr_size: &str) -> Result<ChangeClassificationPolicy, ChangeClassificationError> {
+        ChangeClassificationPolicy::from_toml_str(
+            &format!("[review]\npr_size = {pr_size}\n"),
+            ".aethyme/config.toml",
+        )
+    }
+
+    #[test]
+    fn pr_size_defaults_are_14_files_and_999_lines_at_warning_level() {
+        assert_eq!(DEFAULT_PR_SIZE.max_files, 14);
+        assert_eq!(DEFAULT_PR_SIZE.max_changed_lines, 999);
+        let policy = ChangeClassificationPolicy::default();
+        assert_eq!(policy.pr_size, DEFAULT_PR_SIZE);
+        assert_eq!(policy.pr_size_level, PrSizeLevel::Warning);
+        let parsed = ChangeClassificationPolicy::from_toml_str("", ".aethyme/config.toml").unwrap();
+        assert_eq!(parsed.pr_size, DEFAULT_PR_SIZE);
+        assert_eq!(parsed.pr_size_level, PrSizeLevel::Warning);
+        assert!(!parsed.pr_size_configured);
+    }
+
+    #[test]
+    fn pr_size_level_defaults_to_warning_and_parses_error_and_off() {
+        let omitted = policy_from("{ max_files = 5, max_changed_lines = 50 }").unwrap();
+        assert_eq!(omitted.pr_size_level, PrSizeLevel::Warning);
+        assert!(omitted.pr_size_configured);
+        for (text, level) in [
+            ("warning", PrSizeLevel::Warning),
+            ("error", PrSizeLevel::Error),
+            ("off", PrSizeLevel::Off),
+        ] {
+            let policy = policy_from(&format!(
+                "{{ max_files = 5, max_changed_lines = 50, level = \"{text}\" }}"
+            ))
+            .unwrap();
+            assert_eq!(policy.pr_size_level, level, "{text}");
+            assert_eq!(policy.pr_size.max_files, 5);
+            assert_eq!(policy.pr_size.max_changed_lines, 50);
+        }
+    }
+
+    #[test]
+    fn an_unknown_pr_size_level_or_key_is_a_parse_error() {
+        for bad in [
+            "{ max_files = 5, max_changed_lines = 50, level = \"fatal\" }",
+            "{ max_files = 5, max_changed_lines = 50, level = \"Error\" }",
+            "{ max_files = 5, max_changed_lines = 50, level = true }",
+            "{ max_files = 5, max_changed_lines = 50, severity = \"error\" }",
+        ] {
+            assert!(
+                matches!(
+                    policy_from(bad),
+                    Err(ChangeClassificationError::Parse { .. })
+                ),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_size_report_carries_level_and_over_threshold_in_every_mode() {
+        for (text, level) in [
+            ("warning", PrSizeLevel::Warning),
+            ("error", PrSizeLevel::Error),
+            ("off", PrSizeLevel::Off),
+        ] {
+            let policy = policy_from(&format!(
+                "{{ max_files = 5, max_changed_lines = 50, level = \"{text}\" }}"
+            ))
+            .unwrap();
+            let over = classify(&policy, &inputs(vec![file("src/a.rs", 51, 0)]));
+            let report = pr_size_report(&policy, &over);
+            assert_eq!(report.level, level, "{text}");
+            assert!(report.over_threshold, "{text}: over stays flagged");
+            assert_eq!(over.tier, SizeTier::Large, "{text}");
+            let within = classify(&policy, &inputs(vec![file("src/a.rs", 50, 0)]));
+            assert!(!pr_size_report(&policy, &within).over_threshold, "{text}");
+        }
+    }
+
     #[test]
     fn exceeding_pr_size_is_large_and_low_risk() {
         let c = classify(
             &ChangeClassificationPolicy::default(),
-            &inputs(vec![file("src/a.rs", 900, 0)]),
+            &inputs(vec![file("src/a.rs", 1000, 0)]),
         );
         assert_eq!(c.tier, SizeTier::Large);
         assert_eq!(c.computed_risk, "low");
@@ -1484,6 +1646,125 @@ mod tests {
             .expect("base attributes should be readable");
         assert_eq!(generated.len(), paths.len());
         assert!(paths.iter().all(|path| generated.contains(path)));
+    }
+
+    fn boundary_policy(extra: &str) -> ChangeClassificationPolicy {
+        ChangeClassificationPolicy::from_toml_str(
+            &format!(
+                "[review.boundaries]\nlevel = \"error\"\n\
+                 groups = {{ backend = [\"backend/**\"], frontend = [\"frontend/**\"] }}\n\
+                 shared = [\"contracts/**\"]\n{extra}"
+            ),
+            ".aethyme/config.toml",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn boundaries_are_absent_without_the_table_and_measured_with_it() {
+        let change = classify(
+            &ChangeClassificationPolicy::default(),
+            &inputs(vec![
+                file("backend/a.rs", 1, 0),
+                file("frontend/b.ts", 1, 0),
+            ]),
+        );
+        assert!(change.boundary.is_none());
+        let change = classify(
+            &boundary_policy(""),
+            &inputs(vec![
+                file("backend/a.rs", 1, 0),
+                file("frontend/b.ts", 1, 0),
+            ]),
+        );
+        let boundary = change.boundary.expect("boundaries configured");
+        assert_eq!(boundary.status, crate::BoundaryStatus::Crossed);
+        assert_eq!(boundary.groups_touched, ["backend", "frontend"]);
+    }
+
+    #[test]
+    fn a_rename_counts_both_its_source_and_its_destination() {
+        let mut renamed = file("frontend/moved.ts", 0, 0);
+        renamed.old_path = Some("backend/moved.ts".into());
+        let change = classify(&boundary_policy(""), &inputs(vec![renamed]));
+        let boundary = change.boundary.unwrap();
+        assert_eq!(boundary.status, crate::BoundaryStatus::Crossed);
+        assert_eq!(boundary.groups_touched, ["backend", "frontend"]);
+    }
+
+    #[test]
+    fn lockfiles_generated_files_and_excluded_paths_never_count_toward_a_group() {
+        let policy = boundary_policy("");
+        let mut generated_inputs = inputs(vec![
+            file("backend/a.rs", 1, 0),
+            file("frontend/package-lock.json", 5, 5),
+            file("frontend/gen/client.ts", 5, 5),
+        ]);
+        generated_inputs.generated = Some(["frontend/gen/client.ts".to_string()].into());
+        let boundary = classify(&policy, &generated_inputs).boundary.unwrap();
+        assert_eq!(boundary.groups_touched, ["backend"]);
+        assert_eq!(boundary.status, crate::BoundaryStatus::Allowed);
+
+        let mut excluded = boundary_policy("");
+        excluded.exclude_paths = vec!["frontend/snapshots/**".into()];
+        let boundary = classify(
+            &excluded,
+            &inputs(vec![
+                file("backend/a.rs", 1, 0),
+                file("frontend/snapshots/x.snap", 1, 0),
+            ]),
+        )
+        .boundary
+        .unwrap();
+        assert_eq!(boundary.groups_touched, ["backend"]);
+    }
+
+    #[test]
+    fn a_rename_out_of_a_generated_path_does_not_hide_a_crossing_source() {
+        // The source of a rename is counted unless it is itself excluded.
+        let mut renamed = file("backend/a.rs", 0, 0);
+        renamed.old_path = Some("frontend/a.rs".into());
+        let boundary = classify(&boundary_policy(""), &inputs(vec![renamed]))
+            .boundary
+            .unwrap();
+        assert_eq!(boundary.status, crate::BoundaryStatus::Crossed);
+    }
+
+    #[test]
+    fn an_incomplete_provider_file_list_is_unknown() {
+        let mut partial = inputs(vec![file("backend/a.rs", 1, 0)]);
+        partial.files_complete = false;
+        let boundary = classify(&boundary_policy(""), &partial).boundary.unwrap();
+        assert_eq!(boundary.status, crate::BoundaryStatus::Unknown);
+    }
+
+    #[test]
+    fn exemption_evidence_reaches_the_finding_through_the_inputs() {
+        let mut exempt = inputs(vec![
+            file("backend/a.rs", 1, 0),
+            file("frontend/b.ts", 1, 0),
+        ]);
+        exempt.boundary_evidence = crate::BoundaryEvidence {
+            labels: vec!["aethyme/boundary-exempt".into()],
+            trailer_reason: None,
+        };
+        let policy = boundary_policy("exempt_labels = [\"aethyme/boundary-exempt\"]\n");
+        let boundary = classify(&policy, &exempt).boundary.unwrap();
+        assert_eq!(boundary.exemptions.len(), 1);
+        assert!(!boundary.refuses_in_error_mode());
+    }
+
+    #[test]
+    fn an_invalid_boundaries_table_is_a_load_error_naming_the_file() {
+        let error = ChangeClassificationPolicy::from_toml_str(
+            "[review.boundaries]\ngroups = { a = [\"a/*.ts\"] }\n",
+            ".aethyme/config.toml",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(".aethyme/config.toml"), "{error}");
+        assert!(error.contains("[review.boundaries]"), "{error}");
+        assert!(error.contains("a/*.ts"), "{error}");
     }
 
     #[cfg(unix)]

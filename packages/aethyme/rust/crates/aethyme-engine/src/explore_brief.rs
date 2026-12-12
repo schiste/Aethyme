@@ -247,7 +247,7 @@ mod tests {
             "safe_to_use_as_answer": false,
             "trust_policy": {
                 "trust_policy": "verify_before_use",
-                "reason": "The graph is unavailable. Ranked source-search hints are navigation only."
+                "reason": "Text-search ranking (no symbol graph): navigation hints, not caller evidence."
             },
             "subsystems": [{
                 "rank": 1,
@@ -284,7 +284,10 @@ mod tests {
             first.contains("readiness=ready (bounded_content_search)"),
             "{text}"
         );
-        assert!(text.contains("Why: The graph is unavailable."), "{text}");
+        assert!(
+            text.contains("Why: Text-search ranking (no symbol graph)"),
+            "{text}"
+        );
         assert!(
             text.contains("  1. Source locations to verify [navigation_only, confidence 0.70, 1 coverage warning(s)]"),
             "{text}"

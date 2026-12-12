@@ -102,7 +102,7 @@ impl SessionPullRequestPolicy {
 const SESSION_BRANCH_PREFIX: &str = "agent/";
 
 /// `meta` key recording the last oid this broker pushed for one session.
-fn pushed_oid_key(session_id: i64) -> String {
+pub(crate) fn pushed_oid_key(session_id: i64) -> String {
     format!("session_push.{session_id}.oid")
 }
 
@@ -159,7 +159,7 @@ pub(crate) const PUSH_FETCH_SKIP_UNMOVED_ENV: &str = "AETHYME_PUSH_FETCH_SKIP_UN
 
 /// Whether `push` may skip the default-branch fetch on proof that the remote
 /// default branch is where the tracking ref already is; read once.
-fn push_fetch_skip_unmoved_enabled() -> bool {
+pub(crate) fn push_fetch_skip_unmoved_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         !matches!(
@@ -176,7 +176,7 @@ fn push_fetch_skip_unmoved_enabled() -> bool {
 /// rewrites, before any redaction) does what the push read stand for what the
 /// fetch would bring. A `pushurl` that differs, several push URLs, or a URL
 /// Git cannot report all mean "not the same".
-fn fetch_and_push_share_endpoint(repo: &GitRepo, remote: &str) -> bool {
+pub(crate) fn fetch_and_push_share_endpoint(repo: &GitRepo, remote: &str) -> bool {
     let Ok(fetch_url) = repo.remote_url(remote) else {
         return false;
     };
@@ -357,14 +357,30 @@ pub struct SessionPushReport {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub default_branch_fetch_skipped_unmoved: bool,
     /// With `--pr`: the change measured against `[review] pr_size` (#239).
-    /// Advisory only -- a push is never refused for its size. Omitted without
-    /// `--pr`, or when the change could not be measured.
+    /// Error mode refuses an oversized change before publishing it. Omitted
+    /// without `--pr`, or when a warning/off-mode change could not be measured.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_size: Option<crate::PrSizeReport>,
+    /// With `--pr` and `[review.boundaries]`: the change measured against the
+    /// boundaries. Error mode refuses an unexempted crossing before
+    /// publishing it. Omitted without `--pr`, without the table, or when a
+    /// warning-mode change could not be measured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub boundary: Option<crate::BoundaryFinding>,
+    /// With `--pr` and `[review.boundaries] forbid_imports`: the imports the
+    /// change adds across a forbidden direction. Error mode refuses a new,
+    /// unexempted one before publishing; a graph that could not answer is
+    /// `unavailable` and never refuses. Omitted without `--pr`, or without
+    /// `forbid_imports`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub boundary_imports: Option<crate::ImportBoundaryFinding>,
     /// With `[review] run_on_push`: what the review run for `pr` did, or why
     /// it did not run or failed. The push itself succeeded either way.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review_run: Option<serde_json::Value>,
+    /// What freshening did before the push (see `session_freshen`): whether the
+    /// branch was stale, what caught it up, or why that was skipped.
+    pub freshened: Option<crate::FreshenReport>,
     /// Internal phase timings for command telemetry.
     #[serde(skip)]
     pub phase_timings_ms: std::collections::BTreeMap<String, u64>,
@@ -600,6 +616,17 @@ fn journal_records_push(details: &str, branch_ref: &str, oid: &str) -> bool {
             })
 }
 
+/// Why a push does not freshen: a read-only snapshot never rewrites a branch,
+/// and a push its own checks would refuse leaves the branch untouched.
+fn freshen_not_run_reason(freshen: bool, admitted: bool, locked: bool) -> Option<&'static str> {
+    match (freshen, admitted, locked) {
+        (true, true, true) => None,
+        (true, false, _) => Some("push_not_admitted"),
+        (true, true, false) => Some("locked"),
+        (false, ..) => Some("read_only"),
+    }
+}
+
 /// The refusal for a remote tip this session neither contains nor pushed.
 fn foreign_remote_tip_refusal(
     session_id: i64,
@@ -744,7 +771,7 @@ fn push_failure_output(
 }
 
 /// Why `branch` may not be published by `broker push`, if it may not.
-fn branch_refusal(branch: &str, default_branch: &str) -> Option<String> {
+pub(crate) fn branch_refusal(branch: &str, default_branch: &str) -> Option<String> {
     let Some(name) = branch.strip_prefix(SESSION_BRANCH_PREFIX) else {
         return Some(format!(
             "{branch:?} is not a session branch; broker push publishes only \
@@ -782,14 +809,17 @@ pub(crate) fn push_authorized(
     push_authorized_by(policy_text(repo, default)?.as_deref())
 }
 
-fn policy_text(repo: &GitRepo, default: &TrackedDefault) -> Result<Option<String>, BrokerOpError> {
+pub(crate) fn policy_text(
+    repo: &GitRepo,
+    default: &TrackedDefault,
+) -> Result<Option<String>, BrokerOpError> {
     repo.config_at_resolved_commit_checked(&default.commit, "config")?
         .map(|text| text.toml_text().map(|text| text.into_owned()))
         .transpose()
         .map_err(|error| crate::GitError::from(error).into())
 }
 
-fn push_authorized_by(text: Option<&str>) -> Result<bool, BrokerOpError> {
+pub(crate) fn push_authorized_by(text: Option<&str>) -> Result<bool, BrokerOpError> {
     let Some(text) = text else {
         return Ok(false);
     };
@@ -919,7 +949,49 @@ impl Broker {
         session_id: i64,
         open_pr: bool,
     ) -> Result<SessionPushReport, BrokerOpError> {
+        self.push_session_with(session_id, open_pr, true)
+    }
+
+    /// [`Self::push_session`]; `freshen: false` never rewrites the branch
+    /// first (a read-only snapshot open).
+    pub fn push_session_with(
+        &mut self,
+        session_id: i64,
+        open_pr: bool,
+        freshen: bool,
+    ) -> Result<SessionPushReport, BrokerOpError> {
+        use crate::session_freshen::{FreshenReport, FreshenStage};
         let push_started = std::time::Instant::now();
+        // One catch-up at a time per session, held through the push. Freshen
+        // only a branch this push would be allowed to publish: an unauthorized
+        // push or a non-session branch is refused untouched.
+        let freshen_lock = if freshen {
+            self.session_freshen_lock(session_id)
+        } else {
+            None
+        };
+        let admitted = freshen && self.push_admission_allows_freshen(session_id);
+        let freshened = match freshen_not_run_reason(freshen, admitted, freshen_lock.is_some()) {
+            None => {
+                let outcome = self.freshen_session_branch(session_id, FreshenStage::Push);
+                if let Some(reason) = outcome.refusal {
+                    let error = refused(reason);
+                    if open_pr {
+                        self.record_failed_session_pr_push(
+                            session_id,
+                            push_started.elapsed(),
+                            &error,
+                        );
+                    }
+                    return Err(error);
+                }
+                outcome.report
+            }
+            Some(reason) => {
+                crate::session_freshen::forget_freshening_fetch();
+                FreshenReport::not_run(FreshenStage::Push, reason)
+            }
+        };
         let result = (|| {
             let tip = match self.push_session_attempt(session_id, open_pr, None)? {
                 PushAttempt::Pushed(report) => return Ok(*report),
@@ -947,7 +1019,32 @@ impl Broker {
         if open_pr && let Err(error) = &result {
             self.record_failed_session_pr_push(session_id, push_started.elapsed(), error);
         }
-        result
+        result.map(|mut report| {
+            report.freshened = Some(freshened);
+            report
+        })
+    }
+
+    /// Whether `broker push` would pass its own branch and authorization
+    /// checks, so freshening never rewrites a branch the push then refuses.
+    fn push_admission_allows_freshen(&mut self, session_id: i64) -> bool {
+        let Ok(session) = self.store().session(session_id) else {
+            return false;
+        };
+        if session.status.is_closed() || !Path::new(&session.worktree_path).is_dir() {
+            return false;
+        }
+        let repo = self.repo_handle();
+        let Some(default) = tracked_default(repo) else {
+            return false;
+        };
+        if branch_refusal(&session.branch, &default.branch).is_some() {
+            return false;
+        }
+        matches!(
+            policy_text(repo, &default).and_then(|text| push_authorized_by(text.as_deref())),
+            Ok(true)
+        )
     }
 
     fn record_failed_session_pr_push(
@@ -1189,6 +1286,19 @@ impl Broker {
         } else {
             None
         };
+        let review_size_policy = if open_pr {
+            Some(
+                crate::ChangeClassificationPolicy::from_toml_str(
+                    policy
+                        .as_deref()
+                        .expect("authorized policy has committed text"),
+                    ".aethyme/config.toml",
+                )
+                .map_err(|error| refused(format!("{error}; nothing was pushed")))?,
+            )
+        } else {
+            None
+        };
         // A stacked session's pull request targets its parent branch, which
         // must already be published; refuse before anything is pushed.
         let stacked_base = if open_pr {
@@ -1208,7 +1318,137 @@ impl Broker {
             && fetch_and_push_share_endpoint(repo, &default.remote);
         let branch_ref = format!("refs/heads/{}", session.branch);
         let (head, tracking) = self.session_push_tips(&session, Some(&default))?;
-        let new_commits = repo.commits_not_on_remotes(&head)?.len();
+        let size_error = review_size_policy
+            .as_ref()
+            .is_some_and(|policy| policy.pr_size_level == crate::PrSizeLevel::Error);
+        let boundary_error = review_size_policy
+            .as_ref()
+            .and_then(|policy| policy.boundaries.as_ref())
+            .is_some_and(|boundaries| boundaries.level == crate::BoundaryLevel::Error);
+        // A stacked session's pull request is measured against its parent
+        // branch, the same base the pull request targets, so the parent's
+        // crossing is not charged to the child and the parent's exemption does
+        // not cover it.
+        let boundary_base: String = stacked_base.as_ref().map_or_else(
+            || default.tracking_ref.clone(),
+            |stacked| stacked.compare_ref.clone(),
+        );
+        let mut measured_boundary: Option<crate::BoundaryFinding> = None;
+        let mut measured_imports: Option<crate::ImportBoundaryFinding> = None;
+        if size_error || boundary_error {
+            let enforced = match (size_error, boundary_error) {
+                (true, true) => "[review] pr_size and [review.boundaries]",
+                (true, false) => "[review] pr_size",
+                _ => "[review.boundaries]",
+            };
+            self.fetch_default_branch(session_id, &default, Some(&target), &main_root)
+                .map_err(|error| {
+                    refused(format!(
+                        "could not refresh the default branch to enforce {enforced} in error mode: \
+                         {error}; nothing was pushed"
+                    ))
+                })?;
+        }
+        if let Some(size_policy) = review_size_policy.as_ref().filter(|_| size_error) {
+            let size = measure_pr_size(
+                &main_root,
+                &default.tracking_ref,
+                &head,
+                size_policy,
+            )
+            .map_err(|error| {
+                refused(format!(
+                    "could not measure [review] pr_size in error mode: {error}; nothing was pushed"
+                ))
+            })?;
+            if size.over_threshold {
+                return Err(refused(format!(
+                    "pull request size exceeds the [review] pr_size error limit after review-policy exclusions \
+                     ({} files, {} changed lines; limit {} files and {} lines); split the change or \
+                     raise the limits in .aethyme/config.toml. Nothing was pushed",
+                    size.files, size.changed_lines, size.max_files, size.max_changed_lines
+                )));
+            }
+        }
+        if let Some(size_policy) = review_size_policy.as_ref().filter(|_| boundary_error) {
+            let _span = crate::phase_telemetry::span("review_boundary_enforce");
+            let boundaries = size_policy
+                .boundaries
+                .as_ref()
+                .expect("boundary error mode implies a boundary policy");
+            let measure = |labels: &[String]| {
+                measure_boundary(&main_root, &boundary_base, &head, size_policy, labels).map_err(
+                    |error| {
+                        refused(format!(
+                            "could not measure [review.boundaries] in error mode: {error}; \
+                             nothing was pushed"
+                        ))
+                    },
+                )
+            };
+            let mut finding = measure(&[])?.ok_or_else(|| {
+                refused("could not measure [review.boundaries] in error mode; nothing was pushed")
+            })?;
+            if finding.is_unexempted_crossing() && !boundaries.exempt_labels.is_empty() {
+                // The pull request may already exist and carry an exemption
+                // label. Read it only now, on the refusal path, so the common
+                // push pays for no provider read.
+                if let Some(labels) = read_branch_pull_request_labels(
+                    &main_root,
+                    &target.display_slug,
+                    &session.branch,
+                    self.recorded_open_pull_request(session_id, &target.display_slug),
+                ) {
+                    finding = measure(&labels)?.unwrap_or(finding);
+                }
+            }
+            if finding.refuses_in_error_mode() {
+                return Err(refused(format!(
+                    "{}\nNothing was pushed.",
+                    finding.refusal_message(boundaries)
+                )));
+            }
+            measured_boundary = Some(finding);
+            // Imports the change adds across a forbidden direction. A graph
+            // that cannot answer reports `unavailable` and lets the push
+            // through; a violation it saw, or a change it cannot check
+            // because of the change itself (`unknown`), refuses.
+            let mut imports =
+                measure_import_boundary(&main_root, &boundary_base, &head, size_policy, &[])
+                    .map_err(|error| {
+                        refused(format!(
+                            "could not read the exemptions for [review.boundaries] in error mode: \
+                     {error}; nothing was pushed"
+                        ))
+                    })?;
+            if imports
+                .as_ref()
+                .is_some_and(|finding| finding.needs_exemption())
+                && !boundaries.exempt_labels.is_empty()
+                && let Some(labels) = read_branch_pull_request_labels(
+                    &main_root,
+                    &target.display_slug,
+                    &session.branch,
+                    self.recorded_open_pull_request(session_id, &target.display_slug),
+                )
+            {
+                // Same as the group check: read the pull request's labels only
+                // on the refusal path, so the common push pays for no read.
+                // The graph answer is kept; only the exemptions are redone.
+                if let Ok(evidence) = boundary_evidence(&main_root, &boundary_base, &head, &labels)
+                {
+                    imports = imports.map(|finding| finding.with_exemptions(boundaries, &evidence));
+                }
+            }
+            if let Some(finding) = imports.as_ref().filter(|f| f.refuses_in_error_mode()) {
+                return Err(refused(format!(
+                    "{}\nNothing was pushed.",
+                    finding.refusal_message(boundaries)
+                )));
+            }
+            measured_imports = imports;
+        }
+        let new_commits = self.repo_handle().commits_not_on_remotes(&head)?.len();
         let uncommitted = session_worktree
             .is_dir()
             .then(|| GitRepo::discover(session_worktree).ok())
@@ -1445,7 +1685,9 @@ impl Broker {
         // proved it moved, a fetch any broker command made within the last
         // minute is reused, except with `--pr`, whose size measurement should
         // see the current default branch.
-        let proof = if observe_default {
+        let fetched_by_freshening =
+            crate::session_freshen::fetched_by_freshening(&default.tracking_ref);
+        let proof = if observe_default && !fetched_by_freshening {
             let _span = crate::phase_telemetry::span("default_branch_unmoved_check");
             let tracking_oid = self.repo_handle().resolve_ref(&default.tracking_ref);
             default_branch_proof(
@@ -1457,6 +1699,15 @@ impl Broker {
             DefaultBranchProof::Unavailable
         };
         let reused_fetch_age_ms = match proof {
+            // Freshening fetched moments ago in this command: that is this
+            // push's fetch, so it is neither repeated nor reported as reused.
+            _ if fetched_by_freshening => {
+                crate::phase_telemetry::add(
+                    "default_branch_fetch_shared_with_freshening",
+                    std::time::Duration::ZERO,
+                );
+                None
+            }
             DefaultBranchProof::Unmoved { read_started_at_ms } => {
                 crate::phase_telemetry::add(
                     "default_branch_fetch_skipped_unmoved",
@@ -1483,18 +1734,19 @@ impl Broker {
             }
         };
         let skipped_unmoved = matches!(proof, DefaultBranchProof::Unmoved { .. });
-        let (default_branch, default_branch_note, _) = if reused_fetch_age_ms.is_some() {
-            self.measure_default_branch(session_id, &session.branch, &default, &head, None)
-        } else {
-            self.fetch_and_measure_default_branch(
-                session_id,
-                &session.branch,
-                &default,
-                Some(&target),
-                &head,
-                &main_root,
-            )
-        };
+        let (default_branch, default_branch_note, _) =
+            if fetched_by_freshening || reused_fetch_age_ms.is_some() {
+                self.measure_default_branch(session_id, &session.branch, &default, &head, None)
+            } else {
+                self.fetch_and_measure_default_branch(
+                    session_id,
+                    &session.branch,
+                    &default,
+                    Some(&target),
+                    &head,
+                    &main_root,
+                )
+            };
 
         phase_timings_ms.insert(
             "push_default_branch".into(),
@@ -1590,7 +1842,33 @@ impl Broker {
         }
 
         let pr_size = if open_pr {
-            measure_pr_size(&main_root, &default.tracking_ref, &head)
+            review_size_policy.as_ref().and_then(|policy| {
+                measure_pr_size(&main_root, &default.tracking_ref, &head, policy).ok()
+            })
+        } else {
+            None
+        };
+        let boundary = if open_pr {
+            measured_boundary.or_else(|| {
+                let _span = crate::phase_telemetry::span("review_boundary_warning_measure");
+                review_size_policy.as_ref().and_then(|policy| {
+                    measure_boundary(&main_root, &boundary_base, &head, policy, &[])
+                        .ok()
+                        .flatten()
+                })
+            })
+        } else {
+            None
+        };
+        let boundary_imports = if open_pr {
+            measured_imports.or_else(|| {
+                let _span = crate::phase_telemetry::span("review_boundary_warning_measure");
+                review_size_policy.as_ref().and_then(|policy| {
+                    measure_import_boundary(&main_root, &boundary_base, &head, policy, &[])
+                        .ok()
+                        .flatten()
+                })
+            })
         } else {
             None
         };
@@ -1628,7 +1906,10 @@ impl Broker {
             pr_lookup_listing_age_seconds,
             default_branch_fetch_skipped_unmoved: skipped_unmoved,
             pr_size,
+            boundary,
+            boundary_imports,
             review_run: None,
+            freshened: None,
             phase_timings_ms,
             repository: target.display_slug.clone(),
         })))
@@ -1685,7 +1966,11 @@ impl Broker {
 
     /// Record that the tracking ref was proven current at `proven_at_ms`, as
     /// a fetch started then would have: see [`record_after_unmoved_proof`].
-    fn record_default_branch_unmoved(&mut self, default: &TrackedDefault, proven_at_ms: i64) {
+    pub(crate) fn record_default_branch_unmoved(
+        &mut self,
+        default: &TrackedDefault,
+        proven_at_ms: i64,
+    ) {
         let key = default_branch_fetch_key(&default.tracking_ref);
         let recorded = self.store_ref().meta_get(&key).ok().flatten();
         if let Some(record) = record_after_unmoved_proof(recorded.as_deref(), proven_at_ms) {
@@ -1698,7 +1983,10 @@ impl Broker {
 
     /// How old the last recorded default-branch fetch is, when `push` may
     /// compare against the tracking ref it left instead of fetching again.
-    fn reusable_default_branch_fetch_age_ms(&self, default: &TrackedDefault) -> Option<i64> {
+    pub(crate) fn reusable_default_branch_fetch_age_ms(
+        &self,
+        default: &TrackedDefault,
+    ) -> Option<i64> {
         if !push_fetch_reuse_enabled() {
             return None;
         }
@@ -1832,7 +2120,7 @@ impl Broker {
             );
         };
         let reference = format!("{}/{}", default.remote, default.branch);
-        let catch_up = crate::main_drift::CatchUp::for_branch(repo, &default.remote, branch);
+        let catch_up = self.session_catch_up(session_id, &default.remote, branch);
         let drift = match crate::main_drift::measure(repo, &reference, &commit, head, catch_up) {
             Ok(mut drift) => {
                 if fetch_error.is_none()
@@ -2020,6 +2308,19 @@ impl Broker {
         Ok(created)
     }
 
+    /// The newest unmerged pull request the broker recorded for this session.
+    fn recorded_open_pull_request(&self, session_id: i64, repository: &str) -> Option<i64> {
+        self.store_ref()
+            .session_pull_request_merges(session_id)
+            .ok()?
+            .iter()
+            .filter(|(recorded, _, merged)| {
+                merged.is_none() && recorded.eq_ignore_ascii_case(repository)
+            })
+            .map(|(_, number, _)| *number)
+            .max()
+    }
+
     pub(crate) fn find_session_pull_request(
         &mut self,
         session_id: i64,
@@ -2124,19 +2425,20 @@ fn parse_complete_pull_request_list(
     Ok(parse_pull_request_list(stdout, branch))
 }
 
-/// Measure a pushed change against `[review] pr_size` (#239).
-///
-/// Best-effort and advisory: an unreadable policy or diff yields `None`, and a
-/// push that already happened is never failed over its size.
-fn measure_pr_size(main_root: &Path, base_ref: &str, head: &str) -> Option<crate::PrSizeReport> {
-    let policy = crate::ChangeClassificationPolicy::load(main_root).ok()?;
+/// Measure a change against the trusted `[review] pr_size` policy (#239).
+fn measure_pr_size(
+    main_root: &Path,
+    base_ref: &str,
+    head: &str,
+    policy: &crate::ChangeClassificationPolicy,
+) -> Result<crate::PrSizeReport, String> {
     let output = crate::git::git_command()
         .current_dir(main_root)
         .args(["diff", "--numstat", "-z", &format!("{base_ref}...{head}")])
         .output()
-        .ok()?;
+        .map_err(|error| format!("could not run git diff: {error}"))?;
     if !output.status.success() {
-        return None;
+        return Err(format!("git diff exited with {}", output.status));
     }
     let files = crate::parse_numstat_z(&String::from_utf8_lossy(&output.stdout));
     let paths: Vec<String> = files.iter().map(|file| file.path.clone()).collect();
@@ -2145,13 +2447,247 @@ fn measure_pr_size(main_root: &Path, base_ref: &str, head: &str) -> Option<crate
         files,
         ..Default::default()
     };
-    let classification = crate::classify_change(&policy, &inputs);
-    Some(crate::pr_size_report(&policy, &classification).with_diff_totals(&inputs.files))
+    let classification = crate::classify_change(policy, &inputs);
+    Ok(crate::pr_size_report(policy, &classification).with_diff_totals(&inputs.files))
+}
+
+/// Measure a change against the trusted `[review.boundaries]` policy.
+///
+/// `Ok(None)` when the repository configured no boundaries. `labels` are the
+/// pull request's labels when the caller has them; the commits' own
+/// `Boundary-Exempt:` trailers are always read.
+pub(crate) fn measure_boundary(
+    main_root: &Path,
+    base_ref: &str,
+    head: &str,
+    policy: &crate::ChangeClassificationPolicy,
+    labels: &[String],
+) -> Result<Option<crate::BoundaryFinding>, String> {
+    if policy.boundaries.is_none() {
+        return Ok(None);
+    }
+    let output = {
+        let _span = crate::phase_telemetry::span("review_boundary_diff");
+        crate::git::git_command()
+            .current_dir(main_root)
+            .args(["diff", "--numstat", "-z", &format!("{base_ref}...{head}")])
+            .output()
+            .map_err(|error| format!("could not run git diff: {error}"))?
+    };
+    if !output.status.success() {
+        return Err(format!("git diff exited with {}", output.status));
+    }
+    let files = crate::parse_numstat_z(&String::from_utf8_lossy(&output.stdout));
+    let paths: Vec<String> = files.iter().map(|file| file.path.clone()).collect();
+    let evidence = boundary_evidence(main_root, base_ref, head, labels)?;
+    let generated = {
+        let _span = crate::phase_telemetry::span("review_boundary_attrs");
+        crate::linguist_generated_paths(main_root, base_ref, &paths)
+    };
+    let inputs = crate::ChangeInputs {
+        generated,
+        files,
+        // `git diff` lists the whole change.
+        files_complete: true,
+        boundary_evidence: evidence,
+        ..Default::default()
+    };
+    Ok(crate::classify_change(policy, &inputs).boundary)
+}
+
+/// What exempts a change: the pull request's `labels` as the caller has them,
+/// and the `Boundary-Exempt:` trailers of the commits between `base_ref` and `head`.
+fn boundary_evidence(
+    main_root: &Path,
+    base_ref: &str,
+    head: &str,
+    labels: &[String],
+) -> Result<crate::BoundaryEvidence, String> {
+    let messages = {
+        let _span = crate::phase_telemetry::span("review_boundary_evidence_log");
+        crate::git::git_command()
+            .current_dir(main_root)
+            .args(["log", "--format=%B%x00", &format!("{base_ref}..{head}")])
+            .output()
+            .map_err(|error| format!("could not run git log: {error}"))?
+    };
+    if !messages.status.success() {
+        return Err(format!("git log exited with {}", messages.status));
+    }
+    let declared = crate::CommitClassification::merge(
+        String::from_utf8_lossy(&messages.stdout)
+            .split('\0')
+            .filter(|message| !message.trim().is_empty())
+            .map(crate::parse_classification),
+    );
+    Ok(crate::BoundaryEvidence {
+        labels: labels.to_vec(),
+        trailer_reason: declared.boundary_exempt,
+    })
+}
+
+/// The imports a change adds across a `[review.boundaries] forbid_imports`
+/// direction, with the exemptions that apply.
+///
+/// `Ok(None)` when the repository forbids no imports. The graph question never
+/// fails: an unavailable graph is a finding. `Err` is only the read of the
+/// commits' exemption trailers.
+pub(crate) fn measure_import_boundary(
+    main_root: &Path,
+    base_ref: &str,
+    head: &str,
+    policy: &crate::ChangeClassificationPolicy,
+    labels: &[String],
+) -> Result<Option<crate::ImportBoundaryFinding>, String> {
+    let Some(boundaries) = policy
+        .boundaries
+        .as_ref()
+        .filter(|boundaries| !boundaries.forbid_imports.is_empty())
+    else {
+        return Ok(None);
+    };
+    let evidence = boundary_evidence(main_root, base_ref, head, labels)?;
+    let finding = crate::import_boundaries::check_new_imports(
+        main_root,
+        base_ref,
+        head,
+        boundaries,
+        None,
+        crate::import_boundaries::IMPORT_CHECK_DEADLINE,
+    );
+    Ok(Some(finding.with_exemptions(boundaries, &evidence)))
+}
+
+/// The labels of this session's open pull request, read-only; `None` when
+/// they cannot be read.
+///
+/// `gh pr list --head <branch>` matches the branch name in any repository, so
+/// a fork's pull request with the same branch name could stand in for ours and
+/// lend its labels. The pull request number the broker recorded is looked up
+/// directly; with none recorded, only a same-repository pull request is taken.
+fn read_branch_pull_request_labels(
+    main_root: &Path,
+    repository: &str,
+    branch: &str,
+    recorded: Option<i64>,
+) -> Option<Vec<String>> {
+    let mut command = std::process::Command::new("gh");
+    command.current_dir(main_root);
+    match recorded {
+        Some(number) => command.args([
+            "pr",
+            "view",
+            &number.to_string(),
+            "--repo",
+            repository,
+            "--json",
+            "labels,headRefName,isCrossRepository,state",
+        ]),
+        None => command.args([
+            "pr",
+            "list",
+            "--repo",
+            repository,
+            "--head",
+            branch,
+            "--state",
+            "open",
+            "--json",
+            "labels,headRefName,isCrossRepository,state",
+            "--limit",
+            "30",
+        ]),
+    };
+    let output = command
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    labels_of_same_repository_pull_request(&value, branch)
+}
+
+/// The labels of the first same-repository open pull request on `branch` in
+/// `gh pr view` (an object) or `gh pr list` (an array) output.
+fn labels_of_same_repository_pull_request(
+    value: &serde_json::Value,
+    branch: &str,
+) -> Option<Vec<String>> {
+    let candidates: Vec<&serde_json::Value> = match value {
+        serde_json::Value::Array(items) => items.iter().collect(),
+        object => vec![object],
+    };
+    candidates.into_iter().find_map(|pr| {
+        let ours = pr["headRefName"].as_str() == Some(branch)
+            && pr["isCrossRepository"].as_bool() == Some(false)
+            && pr["state"]
+                .as_str()
+                .is_some_and(|state| state.eq_ignore_ascii_case("open"));
+        ours.then(|| {
+            pr.get("labels")?.as_array().map(|labels| {
+                labels
+                    .iter()
+                    .filter_map(|label| label.get("name")?.as_str().map(String::from))
+                    .collect()
+            })
+        })
+        .flatten()
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_read_only_or_unadmitted_push_is_never_freshened() {
+        assert_eq!(freshen_not_run_reason(true, true, true), None);
+        assert_eq!(
+            freshen_not_run_reason(true, false, true),
+            Some("push_not_admitted")
+        );
+        assert_eq!(
+            freshen_not_run_reason(false, true, false),
+            Some("read_only")
+        );
+        assert_eq!(
+            freshen_not_run_reason(false, false, false),
+            Some("read_only")
+        );
+    }
+
     use super::*;
+
+    #[test]
+    fn a_fork_pull_request_with_our_branch_name_lends_no_labels() {
+        let list = serde_json::json!([
+            {"headRefName": "agent/x", "isCrossRepository": true, "state": "OPEN",
+             "labels": [{"name": "aethyme/boundary-exempt"}]},
+            {"headRefName": "agent/x", "isCrossRepository": false, "state": "OPEN",
+             "labels": [{"name": "bug"}]}
+        ]);
+        assert_eq!(
+            labels_of_same_repository_pull_request(&list, "agent/x"),
+            Some(vec!["bug".to_string()])
+        );
+        let only_fork = serde_json::json!([
+            {"headRefName": "agent/x", "isCrossRepository": true, "state": "OPEN",
+             "labels": [{"name": "aethyme/boundary-exempt"}]}
+        ]);
+        assert_eq!(
+            labels_of_same_repository_pull_request(&only_fork, "agent/x"),
+            None
+        );
+        let view = serde_json::json!(
+            {"headRefName": "agent/x", "isCrossRepository": false, "state": "OPEN",
+             "labels": [{"name": "a"}]}
+        );
+        assert_eq!(
+            labels_of_same_repository_pull_request(&view, "agent/x"),
+            Some(vec!["a".to_string()])
+        );
+        assert_eq!(
+            labels_of_same_repository_pull_request(&view, "agent/other"),
+            None
+        );
+    }
 
     #[test]
     fn push_reuses_only_a_successful_default_branch_fetch_inside_the_window() {

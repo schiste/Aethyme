@@ -1685,7 +1685,14 @@ pub(super) fn run_gc(parsed: Parsed) -> Result<(), UsageError> {
             ));
         }
         if action == "sweep" {
-            preflight_managed_gc_tick(&parsed)?
+            let tick = preflight_managed_gc_tick(&parsed)?;
+            if tick.is_some() {
+                // The launchd tick is the one periodic, broker-owned process
+                // on the host: it keeps releases flowing to machines with no
+                // agent sessions starting. Detached and rate limited.
+                crate::auto_update::maybe_start_background();
+            }
+            tick
         } else {
             None
         }
@@ -2824,6 +2831,13 @@ fn run_artifact_sweep_continuation_worker(parsed: Parsed) -> Result<(), UsageErr
     )?
     else {
         return Ok(());
+    };
+    // One detached worker for the whole host: a second repository's worker,
+    // spawned in the same instant, leaves at once. Its request is durable.
+    let _host_worker = match crate::gc::try_host_artifact_worker_slot() {
+        crate::gc::HostWorkerSlot::Busy => return Ok(()),
+        crate::gc::HostWorkerSlot::Held(lock) => Some(lock),
+        crate::gc::HostWorkerSlot::Unavailable => None,
     };
     let discovered = crate::GitRepo::discover(&requested_root)?;
     let repository_root = std::fs::canonicalize(discovered.main_root()?)?;

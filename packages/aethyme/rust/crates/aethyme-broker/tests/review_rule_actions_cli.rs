@@ -290,7 +290,7 @@ fn plan_shows_the_mention_for_a_large_change_only_and_never_promises_a_waiver() 
         "{refused}"
     );
 
-    let lines: String = (0..900).map(|line| format!("line {line}\n")).collect();
+    let lines: String = (0..1000).map(|line| format!("line {line}\n")).collect();
     std::fs::write(root.join("big.rs"), lines).unwrap();
     git(root, &["add", "-A"]);
     git(root, &["commit", "-qm", "large"]);

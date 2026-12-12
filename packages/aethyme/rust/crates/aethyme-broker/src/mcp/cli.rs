@@ -73,6 +73,14 @@ Usage:
       detached by the first `connect` that needs it (never at boot). One
       upstream server per key, multiplexed; it exits when nothing has used
       it for a while. A client that cannot share starts a private server.
+  aethyme mcp hub service install|uninstall|status [--json]
+      macOS only, explicit and per user: install writes
+      ~/Library/LaunchAgents/dev.aethyme.mcp-hub.plist and loads it. That
+      hub runs outside any agent's sandbox, so it never runs a command a
+      client sends: `connect` names the server, and the hub refuses
+      sandboxed peers, reads trusted configuration itself and runs only a
+      trusted entry. `connect` uses it when it is installed and current.
+      uninstall removes it. status shows the unit, launchd and hub.
 ";
 
 fn json_requested(args: &[String]) -> bool {
@@ -93,7 +101,12 @@ fn report_error(json: bool, code: &str, message: &str, exit: u8) -> u8 {
 
 pub fn run(args: &[String]) -> u8 {
     let Some((command, rest)) = args.split_first() else {
-        print!("{USAGE}{}", super::managed_cli::USAGE);
+        print!(
+            "{USAGE}{}{}{}",
+            super::front_door_host::USAGE,
+            super::front_door_wiring::USAGE,
+            super::managed_cli::USAGE
+        );
         return exit_status::USAGE;
     };
     // Help anywhere before `--` answers help and does nothing else, so the
@@ -104,7 +117,12 @@ pub fn run(args: &[String]) -> u8 {
             .take_while(|arg| *arg != "--")
             .any(|arg| arg == "-h" || arg == "--help")
     {
-        print!("{USAGE}{}", super::managed_cli::USAGE);
+        print!(
+            "{USAGE}{}{}{}",
+            super::front_door_host::USAGE,
+            super::front_door_wiring::USAGE,
+            super::managed_cli::USAGE
+        );
         return exit_status::SUCCESS;
     }
     match command.as_str() {
@@ -113,6 +131,7 @@ pub fn run(args: &[String]) -> u8 {
         "status" => run_status(rest),
         "trust" => run_trust(rest),
         "hub" => run_hub(rest),
+        "front-door" => super::front_door_host::run(rest),
         "manage" => super::managed_cli::run_manage(rest),
         "intercept" => super::managed_cli::run_intercept(rest),
         "repair" => super::managed_cli::run_repair(rest),
@@ -952,7 +971,12 @@ fn confirm_on_terminal(sha256: &str) -> Result<&'static str, (&'static str, Stri
 
 /// `aethyme mcp hub serve <directory>`: the hub process `connect` starts.
 fn run_hub(args: &[String]) -> u8 {
-    let [command, directory] = args else {
+    if args.first().is_some_and(|command| command == "service") {
+        return super::hub_service::run(&args[1..]);
+    }
+    let launchd = args.len() == 3 && args[2] == "--launchd";
+    let hub_args = if launchd { &args[..2] } else { args };
+    let [command, directory] = hub_args else {
         return report_error(
             false,
             "usage",
@@ -977,7 +1001,28 @@ fn run_hub(args: &[String]) -> u8 {
             exit_status::USAGE,
         );
     }
-    let config = super::hub::HubConfig::production(std::path::Path::new(directory));
+    let mut config = super::hub::HubConfig::production(std::path::Path::new(directory));
+    // Outside every sandbox: never run what a client sends. Clients attach
+    // by name instead, and the hub resolves trusted configuration itself.
+    config.accept_client_commands = !launchd;
+    if launchd {
+        config.trusted = Some(super::hub_trust::TrustedAttach::production());
+    }
+    // A hub that is itself unsandboxed (the launchd agent, or a hub an
+    // unsandboxed `connect` started) must not serve a sandboxed peer: the
+    // check runs on every attach. A hub started inside a sandbox shares it
+    // with its clients and cannot do that check meaningfully.
+    if super::hub_trust::hub_checks_peers(
+        launchd,
+        crate::sandbox_context::current_process_sandboxed(),
+    ) {
+        config.peers = Some(std::sync::Arc::new(super::hub_trust::SystemPeers));
+    }
+    // Every Git command this process runs (repository discovery, source
+    // identity) ignores the fsmonitor and hooks a repository configures.
+    if launchd {
+        crate::git::harden_git_for_this_process();
+    }
     match super::hub::serve(config) {
         Ok(()) => exit_status::SUCCESS,
         Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {

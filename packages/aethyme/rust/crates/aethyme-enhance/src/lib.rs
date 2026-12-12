@@ -14,7 +14,9 @@
 //! (Phase 2 flip, 2026-07-29); the Python `enhance` group is deleted.
 
 pub mod agents;
+mod artifact;
 pub mod authorization;
+mod bridge;
 pub mod cli;
 pub mod deploy;
 pub mod explore_summary_cli;

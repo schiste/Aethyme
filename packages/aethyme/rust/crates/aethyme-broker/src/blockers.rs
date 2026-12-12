@@ -527,12 +527,27 @@ impl Broker {
         }
 
         let repository = self.origin_fingerprint();
-        let sessions = {
+        // Recorded path digests answer almost every lease. The canonical
+        // form of each checkout costs a `stat` chain per live session, so it
+        // is added only once a lease of this repository names no recorded
+        // path.
+        let mut sessions = {
             let _span = crate::phase_telemetry::span("blockers_resource_lease_owners");
-            self.sessions_by_worktree_fingerprint()?
+            self.sessions_by_worktree_fingerprint(false)?
         };
+        let mut canonical_added = false;
         let mut found = Vec::new();
         for lease in leases {
+            if !canonical_added
+                && lease.repository == repository
+                && !sessions
+                    .iter()
+                    .any(|(fp, _)| *fp == lease.worktree_fingerprint)
+            {
+                let _span = crate::phase_telemetry::span("blockers_resource_lease_owners");
+                sessions = self.sessions_by_worktree_fingerprint(true)?;
+                canonical_added = true;
+            }
             if lease.repository != repository
                 && !sessions
                     .iter()
@@ -1313,12 +1328,16 @@ impl Broker {
     /// session that owned the worktree.
     fn sessions_by_worktree_fingerprint(
         &self,
+        include_canonical: bool,
     ) -> Result<Vec<(String, crate::Session)>, BrokerOpError> {
         let mut sessions = self.store_ref().live_sessions()?;
         sessions.extend(self.store_ref().cleaned_sessions()?);
         let mut mapped = Vec::new();
         for session in sessions {
             mapped.push((sha256_text(&session.worktree_path), session.clone()));
+            if !include_canonical {
+                continue;
+            }
             // Most recorded checkouts are long gone. One `stat` says so for
             // a fraction of what resolving every component of a missing
             // path costs, and a path that does not resolve has no canonical
@@ -1624,8 +1643,12 @@ fn short(tree: &str) -> &str {
     &tree[..12.min(tree.len())]
 }
 
-/// Whether `pid` names a process that still exists. `EPERM` means it exists
-/// under another user, which is still alive for every purpose here.
+/// Whether `pid` names a process that still exists and has not exited.
+/// `EPERM` means it exists under another user, which is still alive for every
+/// purpose here. A zombie (exited, not yet reaped by a parent that is itself
+/// stuck) answers `kill(pid, 0)` like a live process, yet it holds nothing and
+/// will never act: it reads as dead, so a lifecycle lock record, ticket or
+/// writer holder naming one is not waited behind.
 pub(crate) fn process_alive(pid: i64) -> bool {
     let Ok(pid) = i32::try_from(pid) else {
         return false;
@@ -1637,7 +1660,7 @@ pub(crate) fn process_alive(pid: i64) -> bool {
     // delivering a signal, taking the pid by value. It dereferences no pointer
     // this crate owns, so `pid` only has to be a valid i32.
     if unsafe { libc::kill(pid, 0) } == 0 {
-        return true;
+        return crate::broker::pid_alive(i64::from(pid));
     }
     std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
@@ -1831,7 +1854,7 @@ mod tests {
         let recorder = crate::phase_telemetry::Recorder::default();
         let mapped = {
             let _installed = crate::phase_telemetry::install(recorder.clone());
-            broker.sessions_by_worktree_fingerprint().unwrap()
+            broker.sessions_by_worktree_fingerprint(true).unwrap()
         };
         let canonical = std::fs::canonicalize(&present.worktree_path).unwrap();
         let fingerprints = |id: i64| {
@@ -1856,6 +1879,32 @@ mod tests {
         assert_eq!(
             counts.get("blockers_resource_lease_owner_canonicalized"),
             Some(&1),
+            "{counts:?}"
+        );
+
+        // The recorded path digests alone never touch the filesystem for a
+        // canonical form: a lease that matches one pays nothing extra.
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let plain = {
+            let _installed = crate::phase_telemetry::install(recorder.clone());
+            broker.sessions_by_worktree_fingerprint(false).unwrap()
+        };
+        assert!(
+            plain
+                .iter()
+                .any(|(fingerprint, _)| *fingerprint == sha256_text(&present.worktree_path)),
+            "the recorded path digest is always present"
+        );
+        assert!(
+            !plain.iter().any(|(fingerprint, _)| *fingerprint
+                == sha256_text(&canonical.to_string_lossy())
+                && *fingerprint != sha256_text(&present.worktree_path)),
+            "no canonical-only digest without include_canonical"
+        );
+        let (_, counts) = recorder.totals();
+        assert_eq!(
+            counts.get("blockers_resource_lease_owner_canonicalized"),
+            None,
             "{counts:?}"
         );
     }

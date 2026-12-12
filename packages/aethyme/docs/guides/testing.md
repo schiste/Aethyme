@@ -194,26 +194,40 @@ autofix, the deployed SessionStart hook, indexing, and the explore chain.
 
 ## Where CI Runs
 
-CI runs on merged `main`, not on pull requests. Aethyme Gates runs the workspace
-suite, examples and doctests there, and OSS CI adds lint, the product path and
-the broker performance controls. Windows smoke runs on every push to `main`. The
-release-targets build and the Homebrew rehearsal run on a push to `main` that
-touches their paths. The rehearsal never writes to the tap.
+Heavy tests run only when a release is cut, not on a merge to `main` and not on
+pull requests. Pushing a `v*` tag starts `release.yml`, which runs, in
+parallel, the fast gates (rustfmt, clippy, the `FAST_GUARD_SUITES` guards and
+`ci_validation`; a failure cancels the run), the workspace suite (it dispatches
+OSS CI on the tag and waits for it) and every platform build; the attach job
+needs all of them. Nothing merging to `main` starts it. Aethyme Gates, OSS CI
+(lint, the product path, the broker performance controls and the whole suite),
+Windows smoke and the release-targets build run on request only. The Homebrew
+rehearsal is the one thing a push to `main` still starts: a single read-only
+Ubuntu job, only when the publication path changes; it never writes to the tap.
+
+`.github/workflows/release-cache-warm.yml` runs on `main` (dispatched by the
+last job of a successful release, or by hand; no schedule) and saves the
+Rust build caches that a release run restores (per-target release builds, the
+fast-gate builds and the workspace-suite build). It compiles and runs no tests.
+A cache saved on a tag or branch is visible to that ref alone, which is why
+only a `main` run can warm a release.
 
 Pull requests run one check, the cross-process contract check, because it reads
 the PR body and its verdict is only useful before the merge.
 
-To run the pull-request suite on a branch before merging:
+To run the suite on a branch before merging, or on a commit with no tag:
 
 ```bash
 gh workflow run oss-ci.yml --ref <branch>
 gh workflow run windows-release.yml --ref <branch>
 gh workflow run release-targets.yml --ref <branch>
+gh workflow run aethyme-gates.yml --ref <branch>
 ```
 
-A broken change is therefore found on `main` after it lands, so read main's runs
-before cutting a release. The release workflow requires Aethyme Gates to have
-passed on the tagged commit.
+A broken change that only the heavy suites catch is therefore found when the
+release tag runs them, so dispatch OSS CI on the release branch before merging
+it (see `releasing.md`). The release workflow requires the tag's Aethyme Gates
+run to have passed the full suite on the tagged commit.
 
 ## What The Suite Proves
 

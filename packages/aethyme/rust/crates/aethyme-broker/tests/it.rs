@@ -145,6 +145,8 @@ mod merge_chain_cli;
 mod merge_e2e;
 #[path = "notes_cli.rs"]
 mod notes_cli;
+#[path = "outcome_reason_cli.rs"]
+mod outcome_reason_cli;
 #[path = "outcomes_cli.rs"]
 mod outcomes_cli;
 #[path = "output_measurement_cli.rs"]
@@ -203,6 +205,8 @@ mod resolution_boundaries;
 mod resolution_fixtures;
 #[path = "resources_cli.rs"]
 mod resources_cli;
+#[path = "review_boundaries_cli.rs"]
+mod review_boundaries_cli;
 #[path = "review_classification_cli.rs"]
 mod review_classification_cli;
 #[path = "review_cli.rs"]
@@ -225,6 +229,8 @@ mod service_transport;
 mod service_worker;
 #[path = "session_abandonment.rs"]
 mod session_abandonment;
+#[path = "session_freshen_cli.rs"]
+mod session_freshen_cli;
 #[path = "session_guidance_cli.rs"]
 mod session_guidance_cli;
 #[path = "session_holder_cli.rs"]

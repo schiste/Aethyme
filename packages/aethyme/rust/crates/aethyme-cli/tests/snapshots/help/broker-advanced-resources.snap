@@ -6,10 +6,15 @@ exit: 0
   aethyme broker advanced resources explain <request.json> [--json]
       Read-only diagnosis joining each blocked resource to its exact lease,
       holder process, liveness, and wait/reconcile guidance.
-  aethyme broker advanced resources pressure [--json]
+  aethyme broker advanced resources pressure [--json] [--reclaim-mcp --idle-hours <n> [--apply]]
       Read-only inactive-agent diagnosis, grouped by recorded holder identity.
       RSS sums are observational, shared pages may repeat; swap is unmeasured.
-      Unknown evidence stays null. Never signals processes or reaps resources.
+      Unknown evidence stays null. Never reaps resources. Adds `mcp`: MCP server
+      processes and their browser children per owning agent and server kind.
+      --reclaim-mcp plans, and with --apply performs, SIGTERM then SIGKILL of
+      the MCP server trees of agents idle at least --idle-hours (exact PIDs
+      re-verified just before each signal; never the agent). Dry run by
+      default; an agent may need a restart to regain its servers.
   aethyme broker advanced resources acquire <request.json> [--wait <duration>] [--grant-out <path>] [--json]
       Atomically reserve the full bundle. --wait bounds contention retries.
       --grant-out atomically creates a mode-0600 private grant and keeps the

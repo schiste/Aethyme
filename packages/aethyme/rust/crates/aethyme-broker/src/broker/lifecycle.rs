@@ -100,9 +100,20 @@ fn record_workspace_create_event(
 ) {
     let colocated_jj = worktree.root().join(".jj").exists();
     let (jj_change_id, jj_change_id_error) = if colocated_jj {
+        // Registration only needs the ID that workspace add assigned. Avoid
+        // asking JJ to snapshot every file in the just-created checkout.
+        let _span = crate::phase_telemetry::span("jj_workspace_change_id");
         match crate::vcs::run_jj(
             worktree.root(),
-            &["log", "-r", "@", "--no-graph", "-T", "change_id"],
+            &[
+                "--ignore-working-copy",
+                "log",
+                "-r",
+                "@",
+                "--no-graph",
+                "-T",
+                "change_id",
+            ],
         ) {
             Ok(change_id) if !change_id.trim().is_empty() => {
                 (Some(change_id.trim().to_owned()), None)
@@ -5209,7 +5220,14 @@ impl Broker {
         // identity, so a separate pinned cache root can be initialized without
         // selecting or creating a worktree root. Legacy-unbound stores defer
         // this initialization and root maintenance.
-        if broker.validate_bound_repository_worktree_root()?.is_none() {
+        // Each step has its own span: a stalled open (hours in this phase on
+        // the busiest repository, with almost no CPU) is attributed to the
+        // step that waited, not to the phase.
+        let validated_root = {
+            let _span = crate::phase_telemetry::span("open_worktree_root_validation");
+            broker.validate_bound_repository_worktree_root()?
+        };
+        if validated_root.is_none() {
             let binding = broker.store.repository_worktree_binding()?;
             if binding.state
                 == crate::store::repository_binding::RepositoryWorktreeBindingState::FreshUnbound
@@ -5218,22 +5236,30 @@ impl Broker {
                         crate::store::repository_binding::RepositoryWorktreeBindingOrigin::Fresh,
                     )
             {
+                let _span = crate::phase_telemetry::span("open_preparation_cache_root");
                 broker
                     .storage_context
                     .initialize_preparation_cache_root(&broker.repo)?;
             }
             // The committed collaboration capture fence is independent of
             // worktree-root binding and must also protect unbound stores.
+            let _span = crate::phase_telemetry::span("open_collaboration_fence");
             broker.collaboration_fence_state(FenceTrigger::Open);
             return Ok(broker);
         }
-        broker
-            .storage_context
-            .initialize_preparation_cache_root(&broker.repo)?;
+        {
+            let _span = crate::phase_telemetry::span("open_preparation_cache_root");
+            broker
+                .storage_context
+                .initialize_preparation_cache_root(&broker.repo)?;
+        }
         // Fence pre-#660 binaries out of a repository whose committed config
         // requires collaboration capture. Best effort: the open never fails
         // because of it.
-        broker.collaboration_fence_state(FenceTrigger::Open);
+        {
+            let _span = crate::phase_telemetry::span("open_collaboration_fence");
+            broker.collaboration_fence_state(FenceTrigger::Open);
+        }
         drop(setup);
         let _recovery = crate::phase_telemetry::span("broker_open_recovery");
         {
@@ -7221,7 +7247,7 @@ impl Broker {
                 );
             }
         };
-        let catch_up = crate::main_drift::CatchUp::for_branch(checkout, remote, &session.branch);
+        let catch_up = self.session_catch_up(session.id, remote, &session.branch);
         match crate::main_drift::measure(checkout, &refresh.display_ref, commit, &head, catch_up) {
             Ok(drift) => (Some(drift), prefetched.note.clone()),
             Err(error) => {
@@ -8461,6 +8487,21 @@ impl Broker {
         // reservation guarantees no other start uses this path or branch.
         crate::start_reservation::run_before_add_hook(&worktree_path, &branch);
         let add_started = std::time::Instant::now();
+        // An agent waits on this checkout: unattended bulk deleters on its
+        // volume yield the disk (the same marker a preparation step leaves)
+        // until the add is done.
+        // The directory comes from this broker's own storage context: a
+        // library broker with fixture-owned host state must never write
+        // into the host state the process environment names.
+        let _foreground_io = self
+            .storage_context
+            .host_state_dir
+            .as_deref()
+            .map(crate::foreground_io::ForegroundIoMark::directory_under)
+            .zip(worktree_path.parent())
+            .and_then(|(directory, parent)| {
+                crate::foreground_io::ForegroundIoMark::enter_in(&directory, "start", parent)
+            });
         let added = timed_start_phase(&mut phase_timings_ms, "git_worktree_add", || {
             if vcs_backend == crate::vcs::VcsBackend::JjColocated {
                 vcs_backend
@@ -8482,6 +8523,7 @@ impl Broker {
             }
         });
         let add_elapsed = add_started.elapsed();
+        drop(_foreground_io);
         let split = |rollback: Option<&str>| {
             serde_json::json!({
                 "reserve_held_ms": u64::try_from(reserve_held.as_millis()).unwrap_or(u64::MAX),

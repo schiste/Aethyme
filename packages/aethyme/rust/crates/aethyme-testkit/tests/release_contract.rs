@@ -37,6 +37,36 @@ fn workflow_step_block<'a>(workflow: &'a str, name: &str) -> &'a str {
     &tail[..end]
 }
 
+/// release.yml followed by the shared build action, re-indented by two spaces
+/// so its steps sit at the depth of a job's steps and the step helpers work on
+/// both. The build steps live in the action; the workflow only calls it.
+fn release_with_build_steps() -> String {
+    let root = aethyme_testkit::paths::repo_root();
+    let workflow = std::fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
+    let action =
+        std::fs::read_to_string(root.join(".github/actions/build-release-target/action.yml"))
+            .unwrap();
+    let steps = action
+        .split("\n  steps:\n")
+        .nth(1)
+        .expect("the build action has steps");
+    let indented: String = steps
+        .lines()
+        .map(|line| {
+            if line.is_empty() {
+                String::new()
+            } else {
+                format!("  {line}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    // The fast gates are a called workflow; its checkout follows the same rules.
+    let gates =
+        std::fs::read_to_string(root.join(".github/workflows/release-fast-gates.yml")).unwrap();
+    format!("{workflow}\n{gates}\n{indented}\n")
+}
+
 fn workflow_step_script(workflow: &str, name: &str) -> String {
     let block = workflow_step_block(workflow, name);
     let marker = "        run: |\n";
@@ -390,10 +420,7 @@ fn the_graph_engine_pin_moves_with_the_release_version() {
 
 #[test]
 fn release_workflow_smokes_the_installed_archive_contract() {
-    let workflow = std::fs::read_to_string(
-        aethyme_testkit::paths::repo_root().join(".github/workflows/release.yml"),
-    )
-    .unwrap();
+    let workflow = release_with_build_steps();
     let smoke = workflow
         .split("- name: Smoke installed archive")
         .nth(1)
@@ -420,20 +447,36 @@ fn release_workflow_smokes_the_installed_archive_contract() {
 /// x86_64 and to run as x86_64 (under Rosetta 2), not merely to build.
 #[test]
 fn release_workflow_cross_compiles_intel_macos_on_apple_silicon() {
-    let workflow = std::fs::read_to_string(
-        aethyme_testkit::paths::repo_root().join(".github/workflows/release.yml"),
-    )
-    .unwrap();
+    let workflow = release_with_build_steps();
 
-    let arm_runner = "          - os: macos-15\n            target: aarch64-apple-darwin\n";
-    assert!(workflow.contains(arm_runner), "aarch64 macOS runner moved");
-    let intel_entry = workflow
-        .split("          - os: ")
-        .find(|entry| entry.contains("target: x86_64-apple-darwin"))
-        .expect("release matrix must build x86_64-apple-darwin");
+    let job_runner = |job: &str, target: &str| {
+        let tail = &workflow[workflow
+            .find(job)
+            .unwrap_or_else(|| panic!("missing {job}"))..];
+        let mut body = String::new();
+        for (index, line) in tail.lines().enumerate() {
+            let indent = line.len() - line.trim_start().len();
+            if index > 0 && !line.is_empty() && indent <= 2 {
+                break;
+            }
+            body.push_str(line);
+            body.push('\n');
+        }
+        assert!(
+            body.contains(&format!("          target: {target}\n")),
+            "{job}"
+        );
+        body
+    };
+    let arm_job = job_runner("  build-macos-aarch64:\n", "aarch64-apple-darwin");
     assert!(
-        intel_entry.starts_with("macos-15\n"),
-        "x86_64-apple-darwin must build on the Apple Silicon runner: {intel_entry}"
+        arm_job.contains("    runs-on: macos-15\n"),
+        "aarch64 macOS runner moved"
+    );
+    let intel_job = job_runner("  build-macos-x86_64:\n", "x86_64-apple-darwin");
+    assert!(
+        intel_job.contains("    runs-on: macos-15\n"),
+        "x86_64-apple-darwin must build on the Apple Silicon runner: {intel_job}"
     );
     for intel_runner in ["macos-26-intel", "macos-15-intel", "macos-13"] {
         assert!(
@@ -443,14 +486,14 @@ fn release_workflow_cross_compiles_intel_macos_on_apple_silicon() {
     }
 
     let add_target = workflow_step_block(&workflow, "Add the target to the pinned toolchain");
-    assert!(add_target.contains("run: rustup target add ${{ matrix.target }}"));
+    assert!(add_target.contains("run: rustup target add ${{ inputs.target }}"));
     assert!(
         !add_target.contains("if:"),
         "the cross target must be added to the pinned toolchain on every runner"
     );
 
     let rosetta = workflow_step_block(&workflow, "Ensure Rosetta 2 for the x86_64 macOS binaries");
-    assert!(rosetta.contains("if: matrix.target == 'x86_64-apple-darwin'"));
+    assert!(rosetta.contains("if: inputs.target == 'x86_64-apple-darwin'"));
     assert!(rosetta.contains("softwareupdate --install-rosetta --agree-to-license"));
     assert!(
         workflow.find("- name: Ensure Rosetta 2").unwrap()
@@ -471,7 +514,7 @@ fn release_workflow_cross_compiles_intel_macos_on_apple_silicon() {
         "Smoke installed archive",
     ] {
         assert!(
-            workflow_step_block(&workflow, step).contains("TARGET: ${{ matrix.target }}"),
+            workflow_step_block(&workflow, step).contains("TARGET: ${{ inputs.target }}"),
             "{step} must know the target it runs"
         );
         let script = workflow_step_script(&workflow, step);
@@ -521,17 +564,14 @@ fn release_targets_exercises_native_linux_arm64_runtime_contract() {
 
 #[test]
 fn release_workflow_uses_ephemeral_checkouts_and_source_sha_contract() {
-    let workflow = std::fs::read_to_string(
-        aethyme_testkit::paths::repo_root().join(".github/workflows/release.yml"),
-    )
-    .unwrap();
+    let workflow = release_with_build_steps();
     let checkout_steps: Vec<_> = workflow
         .split("\n      - ")
         .filter(|step| step.contains("uses: actions/checkout@"))
         .collect();
     assert_eq!(
         checkout_steps.len(),
-        4,
+        9,
         "review checkout coverage when it changes"
     );
     for step in checkout_steps {
@@ -542,30 +582,30 @@ fn release_workflow_uses_ephemeral_checkouts_and_source_sha_contract() {
     }
 
     let contract_step = workflow_step_block(&workflow, "Verify release version contract");
-    assert!(contract_step.contains("if: matrix.target != 'x86_64-unknown-linux-gnu'"));
-    assert!(contract_step.contains("AETHYME_RELEASE_TAG: ${{ github.ref_name }}"));
+    assert!(contract_step.contains("if: inputs.target != 'x86_64-unknown-linux-gnu'"));
+    assert!(contract_step.contains("AETHYME_RELEASE_TAG: ${{ inputs.tag }}"));
     assert!(contract_step.contains("AETHYME_RELEASE_COMMIT: ${{ github.sha }}"));
     assert!(contract_step.contains(
-        "AETHYME_RELEASE_BINARY_DIR: ${{ github.workspace }}/packages/aethyme/rust/target/${{ matrix.target }}/release"
+        "AETHYME_RELEASE_BINARY_DIR: ${{ github.workspace }}/packages/aethyme/rust/target/${{ inputs.target }}/release"
     ));
 
     let helper_contract_step = workflow_step_block(&workflow, "Verify release helper contract");
-    assert!(helper_contract_step.contains("if: matrix.target == 'x86_64-unknown-linux-gnu'"));
-    assert!(helper_contract_step.contains("AETHYME_RELEASE_TAG: ${{ github.ref_name }}"));
+    assert!(helper_contract_step.contains("if: inputs.target == 'x86_64-unknown-linux-gnu'"));
+    assert!(helper_contract_step.contains("AETHYME_RELEASE_TAG: ${{ inputs.tag }}"));
     assert!(helper_contract_step.contains("AETHYME_RELEASE_COMMIT: ${{ github.sha }}"));
     assert!(helper_contract_step.contains(
-        "AETHYME_RELEASE_BINARY_DIR: ${{ github.workspace }}/packages/aethyme/rust/target/${{ matrix.target }}/release"
+        "AETHYME_RELEASE_BINARY_DIR: ${{ github.workspace }}/packages/aethyme/rust/target/${{ inputs.target }}/release"
     ));
     assert!(helper_contract_step.contains(
-        "AETHYME_RELEASE_HELPER_BINARY_DIR: ${{ github.workspace }}/packages/aethyme/rust/target/${{ matrix.target }}/release/examples"
+        "AETHYME_RELEASE_HELPER_BINARY_DIR: ${{ github.workspace }}/packages/aethyme/rust/target/${{ inputs.target }}/release/examples"
     ));
     assert!(
         workflow_step_block(&workflow, "Build release manifest helpers")
-            .contains("if: matrix.target == 'x86_64-unknown-linux-gnu'")
+            .contains("if: inputs.target == 'x86_64-unknown-linux-gnu'")
     );
 
     let matrix_release_build = workflow
-        .find("cargo build --release --locked --target \"${{ matrix.target }}\"")
+        .find("cargo build --release --locked --target \"${{ inputs.target }}\"")
         .expect("release binaries must be built for the matrix target");
     let helper_build_step_position = workflow
         .find("- name: Build release manifest helpers")
@@ -585,14 +625,11 @@ fn release_workflow_uses_ephemeral_checkouts_and_source_sha_contract() {
 
 #[test]
 fn release_workflow_renders_the_homebrew_formula_from_the_manifest() {
-    let workflow = std::fs::read_to_string(
-        aethyme_testkit::paths::repo_root().join(".github/workflows/release.yml"),
-    )
-    .unwrap();
+    let workflow = release_with_build_steps();
     let helper_build = workflow_step_script(&workflow, "Build release manifest helpers");
     assert!(
         workflow_step_block(&workflow, "Build release manifest helpers")
-            .contains("if: matrix.target == 'x86_64-unknown-linux-gnu'")
+            .contains("if: inputs.target == 'x86_64-unknown-linux-gnu'")
     );
     assert!(
         helper_build
@@ -617,10 +654,10 @@ fn release_workflow_renders_the_homebrew_formula_from_the_manifest() {
     assert!(download_helpers.contains("test ! -e dist/homebrew_formula"));
 
     let upload_helpers = workflow_step_block(&workflow, "Upload release helper artifact");
-    assert!(upload_helpers.contains("if: matrix.target == 'x86_64-unknown-linux-gnu'"));
+    assert!(upload_helpers.contains("if: inputs.target == 'x86_64-unknown-linux-gnu'"));
     assert!(upload_helpers.contains("name: release-helpers-${{ github.sha }}"));
     assert!(upload_helpers.contains(
-        "path: packages/aethyme/rust/target/${{ matrix.target }}/release-helpers.tar.gz"
+        "path: packages/aethyme/rust/target/${{ inputs.target }}/release-helpers.tar.gz"
     ));
     assert!(!upload_helpers.contains("name: aethyme-release-helpers-"));
 
@@ -635,7 +672,7 @@ fn release_workflow_renders_the_homebrew_formula_from_the_manifest() {
     assert!(manifest_position < formula_position);
     assert!(workflow.contains("name: release-helpers-${{ github.sha }}"));
     assert!(!workflow.contains("name: aethyme-release-helpers-"));
-    assert!(workflow.contains("files: dist/*"));
+    assert!(workflow.contains("files: publish/*"));
     assert!(!build_manifest.contains("cargo run"));
     assert!(workflow.contains("*-*) release_channel=preview"));
     assert!(workflow.contains("--channel \"$release_channel\""));
@@ -644,7 +681,7 @@ fn release_workflow_renders_the_homebrew_formula_from_the_manifest() {
     assert!(workflow.contains("--tag \"$REF_NAME\""));
     assert!(workflow.contains("--source-sha \"$source_sha\""));
     assert!(workflow.contains("--output \"$GITHUB_WORKSPACE/dist/aethyme.rb\""));
-    assert!(workflow.contains("prerelease: ${{ contains(github.ref_name, '-') }}"));
+    assert!(workflow.contains("prerelease: ${{ contains(env.RELEASE_TAG, '-') }}"));
 }
 
 #[test]
@@ -899,7 +936,7 @@ fn homebrew_tap_workflow_publishes_from_the_signed_manifest() {
     // the retry path and, on main, the rehearsal.
     assert!(release.contains("uses: ./.github/workflows/homebrew-tap.yml"));
     assert!(release.contains(
-        "if: ${{ success() && needs.verify-green-main.result == 'success' && !contains(github.ref_name, '-') }}"
+        "if: ${{ success() && github.event_name == 'push' && github.ref_type == 'tag' && !contains(github.ref_name, '-') }}"
     ));
     assert!(!release.contains("git push origin HEAD:main"));
     for trigger in ["workflow_call:", "workflow_dispatch:", "push:"] {
@@ -1034,6 +1071,8 @@ fn release_signing_uses_retry_safe_legacy_cosign_and_preserves_standard_bundle()
     std::fs::write(dist.join("release-manifest.json"), "fixture manifest\n").unwrap();
     let zip_relative = "dist/aethyme-v0.8.29-x86_64-pc-windows-msvc.zip";
     std::fs::write(fixture_root.join(zip_relative), "fixture zip\n").unwrap();
+    let intel_relative = "dist/aethyme-v0.8.29-x86_64-apple-darwin.tar.gz";
+    std::fs::write(fixture_root.join(intel_relative), "fixture intel archive\n").unwrap();
 
     let legacy_cosign = runner_temp.join("cosign-v2.6.5/cosign");
     let modern_cosign = runner_temp.join("cosign-v3.1.3/cosign");
@@ -1051,7 +1090,7 @@ printf 'v2:%s\n' "${1:-}" >> "$COSIGN_TRACE"
 bundle="$6"
 artifact="$7"
 case "$artifact" in
-  dist/release-manifest.json|dist/aethyme-v0.8.29-x86_64-pc-windows-msvc.zip) ;;
+  dist/release-manifest.json|dist/aethyme-v0.8.29-x86_64-pc-windows-msvc.zip|dist/aethyme-v0.8.29-x86_64-apple-darwin.tar.gz) ;;
   *) exit 94 ;;
 esac
 mkdir -p "$(dirname "$bundle")"
@@ -1151,10 +1190,24 @@ esac
             .exists()
     );
     assert!(!dist.join("release-manifest.legacy.json").exists());
+    // The x86_64 darwin archive is signed and verified here, in phase two.
+    assert!(
+        signature_dir
+            .join("aethyme-v0.8.29-x86_64-apple-darwin.legacy.json")
+            .exists()
+    );
+    assert!(
+        fixture_root
+            .join(format!("{intel_relative}.sigstore.json"))
+            .exists()
+    );
 
     let expected_trace = [
         "v2:sign-blob",
         "v2:sign-blob",
+        "v2:sign-blob",
+        "v3:bundle create",
+        "v3:verify-blob --bundle",
         "v3:bundle create",
         "v3:verify-blob --bundle",
         "v3:bundle create",
@@ -1326,24 +1379,117 @@ fn release_workflow_renders_its_body_from_changelog_and_upgrading() {
         aethyme_testkit::paths::repo_root().join(".github/workflows/release.yml"),
     )
     .unwrap();
-    let render = workflow
-        .find("-p aethyme-testkit --example release_notes")
-        .expect("release workflow must render the body with the release_notes example");
-    let publish = workflow.find("- name: Create or update release").unwrap();
+    // Rendered once, in the guards leg of the fast gates (release-fast-gates.yml,
+    // which release.yml calls as its `fast-gates` job), and uploaded; neither
+    // publishing job compiles anything.
+    let gates = std::fs::read_to_string(
+        aethyme_testkit::paths::repo_root().join(".github/workflows/release-fast-gates.yml"),
+    )
+    .unwrap();
     assert!(
-        render < publish,
-        "the body must be rendered before publishing"
+        gates.contains("-p aethyme-testkit --example release_notes"),
+        "the fast gates must render the body with the release_notes example"
     );
+    assert_eq!(
+        gates
+            .matches("-p aethyme-testkit --example release_notes")
+            .count(),
+        1,
+        "the body is rendered once"
+    );
+    assert!(
+        !workflow.contains("--example release_notes"),
+        "release.yml downloads the rendered body; it never renders it"
+    );
+    assert!(workflow.contains("uses: ./.github/workflows/release-fast-gates.yml"));
     for fragment in [
         "--repo \"$GITHUB_WORKSPACE\"",
         "--tag \"$REF_NAME\"",
         "--output \"$RUNNER_TEMP/release-notes.md\"",
-        "body_path: ${{ runner.temp }}/release-notes.md",
+        "name: release-notes",
+    ] {
+        assert!(
+            gates.contains(fragment),
+            "fast gates workflow is missing {fragment}"
+        );
+    }
+    for fragment in [
+        "--name release-notes",
+        "-F body=@\"$RUNNER_TEMP/release-notes/release-notes.md\"",
     ] {
         assert!(
             workflow.contains(fragment),
             "release workflow is missing {fragment}"
         );
+    }
+    // Phase one is atomic: a draft until its very last step.
+    let macos_job = &workflow[workflow.find("  release-macos:").unwrap()..];
+    let macos_job = macos_job[1..].split("\n  # ").next().unwrap();
+    let create = workflow_step_block(&workflow, "Create the draft release with the macOS assets");
+    // The step creates the draft through the retrying helper, which POSTs a
+    // draft that names its tag and the tagged commit.
+    assert!(create.contains("create_draft_release \"$REF_NAME\" \"$prerelease\""));
+    let lib = std::fs::read_to_string(
+        aethyme_testkit::paths::repo_root().join(".github/scripts/release-lib.sh"),
+    )
+    .unwrap();
+    let helper = &lib[lib.find("create_draft_release() {").unwrap()..];
+    assert!(helper.contains("-F draft=true"));
+    // The tag is read back by id: 0.8.234's `gh release create --draft`
+    // produced a draft listed as `untagged-...` on `main` that no lookup by
+    // tag found.
+    assert!(helper.contains("-f tag_name=\"$tag\" -f target_commitish=\"$GITHUB_SHA\""));
+    assert!(
+        create
+            .matches("ensure_draft_tag \"$id\" \"$REF_NAME\"")
+            .count()
+            == 2
+    );
+    // Every edit of a draft names its tag: a draft edited without one was
+    // listed as `untagged-...` afterwards (0.8.234).
+    for patch in create.split("--method PATCH").skip(1) {
+        let call = patch.split(">/dev/null").next().unwrap();
+        assert!(call.contains("tag_name=\"$REF_NAME\""), "{call}");
+    }
+    // Not the latest release until phase two attaches the manifest and the
+    // installer that `releases/latest/download/...` serves.
+    assert!(helper.contains("-f make_latest=false"));
+    assert!(
+        create.contains("for file in publish-macos/*.tar.gz publish-macos/SHA256SUMS.macos; do")
+    );
+    assert!(
+        workflow_step_block(&workflow, "Publish the macOS release")
+            .contains("-f make_latest=false -f tag_name=\"$REF_NAME\"")
+    );
+    let full = &workflow[workflow.find("  release:\n").unwrap()..];
+    let full = full.split("\n  # ").next().unwrap();
+    assert!(full.contains("make_latest: ${{ !contains(env.RELEASE_TAG, '-') }}"));
+    for (job, group) in [
+        ("  release-macos:\n", "release-macos-${{ github.ref }}"),
+        ("  release:\n", "release-${{ github.ref }}"),
+    ] {
+        let body = &workflow[workflow.find(job).unwrap()..];
+        let body = body.split("\n  # ").next().unwrap();
+        assert!(body.contains(&format!("group: {group}\n      cancel-in-progress: false")));
+    }
+    let check = macos_job
+        .find("- name: Check the full macOS asset set is on the release")
+        .unwrap();
+    let publish = macos_job.find("- name: Publish the macOS release").unwrap();
+    assert!(macos_job.find("create_draft_release").unwrap() < check && check < publish);
+    assert!(
+        !macos_job[publish..][1..].contains("\n      - name:"),
+        "publishing must be the last step of release-macos"
+    );
+    assert!(workflow_step_block(&workflow, "Publish the macOS release").contains("draft=false"));
+    assert!(
+        !macos_job.contains("softprops"),
+        "release-macos must not publish through an action that sets draft state itself"
+    );
+    for publisher in ["  release-macos:", "  release:"] {
+        let job = &workflow[workflow.find(publisher).unwrap()..];
+        let job = job[1..].split("\n  # ").next().unwrap();
+        assert!(!job.contains("cargo "), "{publisher} must not compile");
     }
     assert!(
         !workflow.contains("upgrading-to-"),
@@ -1392,7 +1538,7 @@ fn windows_release_builds_and_smokes_the_native_zip() {
         "x86_64-pc-windows-msvc",
         "Compress-Archive",
         "windows-release-smoke.ps1",
-        "needs: [verify-green-main, build, build-windows]",
+        "needs: [verify-release-source, fast-gates, cosign-installer-smoke, suite, build-macos-aarch64, build-macos-x86_64, build, build-windows, release-macos]",
         "windows_count",
         "test \"$windows_count\" = \"1\"",
         "Sign release assets with retry-safe legacy Cosign",
@@ -1431,105 +1577,745 @@ fn windows_release_builds_and_smokes_the_native_zip() {
     }
 }
 
+/// The provenance gate runs before signing, from a script that the tests below
+/// drive against fixture repositories.
+#[test]
+fn release_provenance_gate_runs_twice_and_only_for_tag_pushes() {
+    let workflow = std::fs::read_to_string(
+        aethyme_testkit::paths::repo_root().join(".github/workflows/release.yml"),
+    )
+    .unwrap();
+    for name in [
+        "Require release-branch provenance for the tagged commit",
+        "Re-verify release-branch provenance before signing the macOS assets",
+        "Re-verify release-branch provenance before signing",
+    ] {
+        let step = workflow_step_block(&workflow, name);
+        assert!(step.contains("bash .github/scripts/verify-release-provenance.sh"));
+    }
+    // Re-checked after the signer is installed? No: before anything is signed.
+    let recheck = workflow
+        .find("Re-verify release-branch provenance before signing")
+        .unwrap();
+    let sign = workflow
+        .find("Sign release assets with retry-safe legacy Cosign")
+        .unwrap();
+    assert!(recheck < sign);
+    let macos_recheck = workflow
+        .find("Re-verify release-branch provenance before signing the macOS assets")
+        .unwrap();
+    let macos_sign = workflow.find("Sign and verify the macOS archive").unwrap();
+    assert!(macos_recheck < macos_sign);
+    let dry = workflow_step_block(
+        &workflow,
+        "Require a dry run from a branch of this repository at the workspace version",
+    );
+    assert!(dry.contains("test \"$REF_TYPE\" = branch"));
+    assert!(dry.contains("test \"$IS_FORK\" != true"));
+}
+
+/// Rebuilding the same inputs gives the same archive bytes, so a rerun's
+/// archive can be compared with a published one. Runs the real packager (the
+/// system tar: bsdtar on macOS, GNU tar on Linux).
 #[cfg(unix)]
 #[test]
-fn release_gate_waits_for_success_and_rejects_failures() {
-    use std::os::unix::fs::PermissionsExt;
-    let fixture = tempfile::tempdir().unwrap();
-    let gh = fixture.path().join("gh");
-    std::fs::write(&gh, r##"#!/usr/bin/env bash
-case "$2" in
-  */runs/7/artifacts*) echo '{"artifacts":[{"name":"full-suite","expired":false}]}'; exit 0 ;;
-  */runs/8/artifacts*) echo '{"artifacts":[]}'; exit 0 ;;
-  */runs/11/artifacts*) echo '{"artifacts":[{"name":"full-suite","expired":false},{"name":"tested-by-run-5","expired":false}]}'; exit 0 ;;
-  */runs/12/artifacts*) echo '{"artifacts":[{"name":"full-suite","expired":false},{"name":"tested-by-run-6","expired":false}]}'; exit 0 ;;
-  */runs/14/artifacts*) echo '{"artifacts":[{"name":"full-suite","expired":false},{"name":"tested-by-run-5","expired":true}]}'; exit 0 ;;
-  */runs/13/artifacts*) echo '{"artifacts":[{"name":"full-suite","expired":false},{"name":"tested-by-run-5","expired":true},{"name":"tested-by-run-5","expired":false}]}'; exit 0 ;;
-  */actions/runs/6) echo '{"path":".github/workflows/oss-ci.yml","event":"push","status":"completed","conclusion":"success"}'; exit 0 ;;
-  */actions/runs/5/jobs*) echo '{"total_count":5,"jobs":[{"name":"Rust workspace tests (build)","conclusion":"success"},{"name":"Rust workspace tests (shard 1/1)","conclusion":"success"},{"name":"Rust workspace tests","conclusion":"success"},{"name":"Rust examples and doctests","conclusion":"success"},{"name":"Record the tested tree","conclusion":"success"}]}'; exit 0 ;;
-  */actions/runs/5) echo "{\"path\":\".github/workflows/oss-ci.yml\",\"event\":\"$CITED_EVENT\",\"status\":\"completed\",\"conclusion\":\"success\",\"head_sha\":\"1111111111111111111111111111111111111111\",\"repository\":{\"full_name\":\"owner/repo\"},\"head_repository\":{\"full_name\":\"owner/repo\"}}"; exit 0 ;;
-  */git/commits/*) echo '{"tree":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}'; exit 0 ;;
-esac
-case "$CASE" in
-  reused_verified|reused_refused) echo '{"workflow_runs":[{"id":11,"status":"completed","conclusion":"success"}]}' ;;
-  refused_then_verified) echo '{"workflow_runs":[{"id":12,"status":"completed","conclusion":"success"},{"id":11,"status":"completed","conclusion":"success"}]}' ;;
-  expired_citation) echo '{"workflow_runs":[{"id":14,"status":"completed","conclusion":"success"}]}' ;;
-  rerun_duplicate) echo '{"workflow_runs":[{"id":13,"status":"completed","conclusion":"success"}]}' ;;
-  pending) if test -e "$STATE"; then echo '{"workflow_runs":[{"id":7,"status":"completed","conclusion":"success"}]}'; else touch "$STATE"; echo '{"workflow_runs":[{"id":7,"status":"in_progress","conclusion":null}]}'; fi ;;
-  changed_only) echo '{"workflow_runs":[{"id":8,"status":"completed","conclusion":"success"}]}' ;;
-  full_after_changed) echo '{"workflow_runs":[{"id":8,"status":"completed","conclusion":"success"},{"id":7,"status":"completed","conclusion":"success"}]}' ;;
-  failed) echo '{"workflow_runs":[{"id":9,"status":"completed","conclusion":"failure"}]}' ;;
-  missing) echo '{"workflow_runs":[]}' ;;
-  api_error) exit 1 ;;
-esac
-"##).unwrap();
-    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let script =
-        aethyme_testkit::paths::repo_root().join(".github/scripts/wait-for-release-gates.sh");
-    for (case, wait, succeeds, expected) in [
-        ("pending", "3", true, "passed the full suite on"),
-        // A gates run that cited a branch run's suite qualifies only after
-        // that run is verified again here.
-        ("reused_verified", "0", true, "suite in run 5"),
-        // A refused citation disqualifies only that gates run.
-        (
-            "refused_then_verified",
-            "0",
-            true,
-            "(run 11, suite in run 5)",
-        ),
-        // A re-run attempt that uploaded the same name twice still verifies.
-        ("rerun_duplicate", "0", true, "(run 13, suite in run 5)"),
-        // A citation that expired cannot be checked, so it never qualifies.
-        ("expired_citation", "3", false, "record expired"),
-        ("reused_refused", "3", false, "failed verification"),
-        ("full_after_changed", "0", true, "passed the full suite on"),
-        ("changed_only", "3", false, "without the full suite"),
-        ("failed", "3", false, "completed without success"),
-        ("missing", "0", false, "Timed out"),
-        ("api_error", "0", false, "Timed out"),
-    ] {
-        let output = Command::new("bash")
+fn release_archives_are_reproducible() {
+    let root = aethyme_testkit::paths::repo_root();
+    let script = root.join(".github/scripts/package-release-archive.sh");
+    let work = tempfile::tempdir().unwrap();
+    let bin = work.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("aethyme"), "router\n").unwrap();
+    std::fs::write(bin.join("aethyme-engine-cli"), "engine\n").unwrap();
+    let pack_in = |out: &str, epoch: &str, tz: &str| {
+        let out = work.path().join(out);
+        let result = Command::new("bash")
+            .env("TZ", tz)
             .arg(&script)
+            .arg(&bin)
+            .arg(&out)
+            .arg(epoch)
+            .args(["aethyme", "aethyme-engine-cli"])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "packager failed: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        std::fs::read(out).unwrap()
+    };
+    let pack = |out: &str, epoch: &str| pack_in(out, epoch, "UTC");
+    let first = pack("one.tar.gz", "1700000000");
+    // New file times and a later wall clock must not change a byte.
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    std::fs::write(bin.join("aethyme"), "router\n").unwrap();
+    let second = pack("two.tar.gz", "1700000000");
+    assert_eq!(first, second, "the archive is not reproducible");
+    // The runner's time zone must not matter either (`touch -t` reads local
+    // time).
+    for tz in ["Asia/Tokyo", "America/Los_Angeles"] {
+        assert_eq!(
+            first,
+            pack_in(
+                &format!("{}.tar.gz", tz.replace('/', "-")),
+                "1700000000",
+                tz
+            ),
+            "the archive depends on TZ={tz}"
+        );
+    }
+    assert_ne!(first, pack("three.tar.gz", "1700000001"));
+
+    let listing = Command::new("tar")
+        .args(["-tvzf"])
+        .arg(work.path().join("one.tar.gz"))
+        .output()
+        .unwrap();
+    let listing = String::from_utf8_lossy(&listing.stdout);
+    assert_eq!(listing.lines().count(), 2, "{listing}");
+    assert!(listing.contains("aethyme-engine-cli") && !listing.contains("._"));
+    // The workflow action packages through this script.
+    let action =
+        std::fs::read_to_string(root.join(".github/actions/build-release-target/action.yml"))
+            .unwrap();
+    assert!(action.contains("package-release-archive.sh"));
+    assert!(!action.contains("tar -C"));
+}
+
+/// Two releases (drafts included) for one tag are an error, never "already
+/// published"; the tag reaches jq as data.
+#[cfg(unix)]
+#[test]
+fn find_release_requires_at_most_one_release_per_tag() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = aethyme_testkit::paths::repo_root();
+    let script = root.join(".github/scripts/find-release.sh");
+    let bin = tempfile::tempdir().unwrap();
+    let gh = bin.path().join("gh");
+    std::fs::write(&gh, "#!/bin/sh\ncat \"$FAKE_RELEASES\"\n").unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let find = |pages: &str, tag: &str| {
+        let file = bin.path().join("releases.json");
+        std::fs::write(&file, pages).unwrap();
+        let out = Command::new("bash")
+            .arg(&script)
+            .arg(tag)
             .env(
                 "PATH",
                 format!(
                     "{}:{}",
-                    fixture.path().display(),
+                    bin.path().display(),
                     std::env::var("PATH").unwrap()
                 ),
             )
+            .env("FAKE_RELEASES", &file)
             .env("GITHUB_REPOSITORY", "owner/repo")
-            .env("SHA", "2222222222222222222222222222222222222222")
-            .env("AETHYME_GATE_WAIT_SECONDS", wait)
-            .env("AETHYME_GATE_POLL_SECONDS", "1")
-            .env("CASE", case)
-            .env(
-                "CITED_EVENT",
-                if case == "reused_refused" {
-                    "pull_request"
-                } else {
-                    "workflow_dispatch"
-                },
-            )
-            .env("STATE", fixture.path().join("state"))
             .output()
             .unwrap();
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(output.status.success(), succeeds, "{case}: {text}");
-        assert!(text.contains(expected), "{case}: {text}");
-    }
-    let invalid = Command::new("bash")
-        .arg(&script)
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let pages = r#"[{"id":1,"tag_name":"v1.0.0","draft":false}][{"id":2,"tag_name":"v1.0.1","draft":true}]"#;
+    let (ok, out, _) = find(pages, "v1.0.1");
+    assert!(ok && out.contains("\"id\": 2"), "{out}");
+    let (ok, out, _) = find(pages, "v9.9.9");
+    assert!(ok && out.trim().is_empty(), "{out}");
+    let (ok, _, err) = find(
+        r#"[{"id":1,"tag_name":"v1.0.1","draft":true}][{"id":2,"tag_name":"v1.0.1","draft":true}]"#,
+        "v1.0.1",
+    );
+    assert!(!ok && err.contains("2 releases"), "{err}");
+    // A draft GitHub lists as `untagged-...` is found by its name (0.8.234);
+    // a published release is not matched by name alone.
+    let untagged = r#"[{"id":7,"tag_name":"untagged-5f015ddf82d08066f204","name":"v1.0.2","draft":true},{"id":8,"tag_name":"v0.9.0","name":"v1.0.3","draft":false}]"#;
+    let (ok, out, _) = find(untagged, "v1.0.2");
+    assert!(ok && out.contains("\"id\": 7"), "{out}");
+    let (ok, out, _) = find(untagged, "v1.0.3");
+    assert!(ok && out.trim().is_empty(), "{out}");
+    // A tag with jq syntax in it is data, not program text.
+    let (ok, out, _) = find(pages, "v1\" or true or \"");
+    assert!(ok && out.trim().is_empty(), "{out}");
+}
+
+/// Runs `body` in bash with release-lib.sh sourced and a fake `gh` that
+/// answers from a script of canned replies, one per call: a line is
+/// `<exit>|<stdout>|<stderr>`. Returns (exit ok, stdout, stderr, calls).
+#[cfg(unix)]
+fn run_with_fake_gh(replies: &str, body: &str) -> (bool, String, String, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let root = aethyme_testkit::paths::repo_root();
+    let lib = root.join(".github/scripts/release-lib.sh");
+    let bin = tempfile::tempdir().unwrap();
+    std::fs::write(bin.path().join("replies"), replies).unwrap();
+    let gh = bin.path().join("gh");
+    std::fs::write(
+        &gh,
+        r#"#!/bin/bash
+dir="$(dirname "$0")"
+echo "$*" >>"$dir/calls"
+n="$(wc -l <"$dir/calls" | tr -d ' ')"
+line="$(sed -n "${n}p" "$dir/replies")"
+[ -n "$line" ] || line="0|{}|"
+IFS='|' read -r code out err <<<"$line"
+printf '%s' "$out"
+[ -z "$err" ] || printf '%s\n' "$err" >&2
+exit "$code"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let notes = bin.path().join("notes.md");
+    std::fs::write(&notes, "notes\n").unwrap();
+    let script = format!("source '{}'\n{body}", lib.display());
+    let out = Command::new("bash")
+        .current_dir(&root)
+        .args(["-c", &script])
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin.path().display(),
+                std::env::var("PATH").unwrap()
+            ),
+        )
         .env("GITHUB_REPOSITORY", "owner/repo")
-        .env("SHA", "abc123")
-        .env("AETHYME_GATE_POLL_SECONDS", "0")
+        .env("GITHUB_SHA", "abc123")
+        .env("NOTES", &notes)
+        .env("GH_RETRY_DELAY", "0")
+        .env("FIND_RELEASE_TRIES", "1")
+        .env("FIND_RELEASE_PAUSE", "0")
         .output()
         .unwrap();
-    assert!(!invalid.status.success());
-    assert!(String::from_utf8_lossy(&invalid.stderr).contains("invalid gate polling duration"));
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+        std::fs::read_to_string(bin.path().join("calls")).unwrap_or_default(),
+    )
+}
+
+/// An empty body or a 5xx is retried; a 404 is final.
+#[cfg(unix)]
+#[test]
+fn gh_api_retry_retries_empty_bodies_and_5xx_only() {
+    let (ok, out, _, calls) = run_with_fake_gh(
+        "0||\n1||gh: HTTP 502 Bad Gateway\n1||unexpected end of JSON input\n0|{\"id\":5}|\n",
+        "gh_api_retry repos/owner/repo/releases/5",
+    );
+    assert!(ok && out.contains("\"id\":5"), "{out}");
+    assert_eq!(calls.lines().count(), 4, "{calls}");
+    let (ok, _, err, calls) = run_with_fake_gh(
+        "1||gh: Not Found (HTTP 404)\n0|{}|\n",
+        "gh_api_retry repos/owner/repo/releases/5",
+    );
+    assert!(!ok && err.contains("404"), "{err}");
+    assert_eq!(calls.lines().count(), 1, "{calls}");
+    let (ok, _, err, calls) = run_with_fake_gh(
+        "0||\n0||\n0||\n0||\n0|{}|\n",
+        "gh_api_retry repos/owner/repo/releases/5",
+    );
+    assert!(!ok && err.contains("still failing"), "{err}");
+    assert_eq!(calls.lines().count(), 4, "{calls}");
+    // A DELETE answers with no body: that is success.
+    let (ok, _, _, calls) = run_with_fake_gh("0||\n", "gh_api_retry_empty_ok --method DELETE x");
+    assert!(ok, "empty body is fine for gh_api_retry_empty_ok");
+    assert_eq!(calls.lines().count(), 1, "{calls}");
+}
+
+/// A POST that failed but created the draft is found by tag and reused; a POST
+/// that created nothing is repeated. Never two drafts.
+#[cfg(unix)]
+#[test]
+fn create_draft_release_never_creates_a_second_draft() {
+    let call = r#"create_draft_release v1.0.0 false "$NOTES""#;
+    // POST returns an empty body, but the draft exists: the lookup finds it.
+    let (ok, out, _, calls) = run_with_fake_gh(
+        "0||\n0|[{\"id\":9,\"tag_name\":\"v1.0.0\",\"draft\":true}]|\n",
+        call,
+    );
+    assert!(ok && out.contains("\"id\": 9"), "{out}");
+    assert_eq!(
+        calls.lines().filter(|l| l.contains("POST")).count(),
+        1,
+        "{calls}"
+    );
+    // POST fails with a 502 and nothing was created: it is repeated.
+    let (ok, out, _, calls) = run_with_fake_gh("1||gh: HTTP 502\n0|[]|\n0|{\"id\":10}|\n", call);
+    assert!(ok && out.contains("\"id\":10"), "{out}");
+    assert_eq!(
+        calls.lines().filter(|l| l.contains("POST")).count(),
+        2,
+        "{calls}"
+    );
+    // A refusal is final: one call, no lookup, no settle wait.
+    let (ok, _, err, calls) =
+        run_with_fake_gh("1||gh: Validation Failed (HTTP 422)\n0|[]|\n", call);
+    assert!(!ok && err.contains("422"), "{err}");
+    assert_eq!(calls.lines().count(), 1, "{calls}");
+    // The first POST works: no lookup at all.
+    let (ok, out, _, calls) = run_with_fake_gh("0|{\"id\":11}|\n", call);
+    assert!(ok && out.contains("\"id\":11"), "{out}");
+    assert_eq!(calls.lines().count(), 1, "{calls}");
+}
+
+/// The digest comparison fails closed for archives and compares bundles by
+/// size when the API reports no digest.
+#[cfg(unix)]
+#[test]
+fn asset_matches_fails_closed_for_archives_without_a_digest() {
+    let root = aethyme_testkit::paths::repo_root();
+    let lib = root.join(".github/scripts/release-lib.sh");
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(work.path().join("a.tar.gz"), "archive\n").unwrap();
+    std::fs::write(work.path().join("a.tar.gz.sigstore.json"), "bundle\n").unwrap();
+    let digest = {
+        let out = Command::new("shasum")
+            .args(["-a", "256"])
+            .arg(work.path().join("a.tar.gz"))
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    let check = |release: &str, file: &str| {
+        let script = format!(
+            "source '{}'; asset_matches \"$RELEASE\" '{}'",
+            lib.display(),
+            work.path().join(file).display()
+        );
+        let out = Command::new("bash")
+            .args(["-c", &script])
+            .env("RELEASE", release)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let with_digest =
+        format!(r#"{{"assets":[{{"name":"a.tar.gz","size":8,"digest":"sha256:{digest}"}}]}}"#);
+    assert!(check(&with_digest, "a.tar.gz").0);
+    let wrong = r#"{"assets":[{"name":"a.tar.gz","size":8,"digest":"sha256:00"}]}"#;
+    assert!(!check(wrong, "a.tar.gz").0);
+    // No digest: an archive is a mismatch, whatever its size.
+    let no_digest =
+        r#"{"assets":[{"name":"a.tar.gz","size":8},{"name":"a.tar.gz.sigstore.json","size":7}]}"#;
+    let (matched, err) = check(no_digest, "a.tar.gz");
+    assert!(!matched && err.contains("no digest"), "{err}");
+    // A bundle without a digest is compared by size.
+    assert!(check(no_digest, "a.tar.gz.sigstore.json").0);
+    let wrong_size = r#"{"assets":[{"name":"a.tar.gz.sigstore.json","size":99}]}"#;
+    assert!(!check(wrong_size, "a.tar.gz.sigstore.json").0);
+}
+
+#[cfg(unix)]
+mod provenance {
+    use std::path::Path;
+    use std::process::Command;
+
+    const BRANCH: &str = "agent/prepare-release-v0-9-1";
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    fn write(dir: &Path, path: &str, text: &str) {
+        let full = dir.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, text).unwrap();
+    }
+
+    fn commit(dir: &Path, message: &str) -> String {
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-q", "-m", message]);
+        git(dir, &["rev-parse", "HEAD"])
+    }
+
+    const TOML: &str = "[workspace.package]\nversion = \"0.9.0\"\n[dependencies]\nserde = \"1\"\n";
+    const LOCK: &str = "[[package]]\nname = \"aethyme-cli\"\nversion = \"0.9.0\"\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.0\"\n";
+
+    /// A repository whose `origin/main` is the base commit.
+    fn fixture() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        git(p, &["init", "-q", "-b", "main"]);
+        write(p, "packages/aethyme/rust/Cargo.toml", TOML);
+        write(p, "packages/aethyme/rust/Cargo.lock", LOCK);
+        write(p, "CHANGELOG.md", "old\n");
+        commit(p, "base");
+        git(p, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(p, &["checkout", "-q", "-b", "release"]);
+        dir
+    }
+
+    fn bump(dir: &Path) {
+        write(
+            dir,
+            "packages/aethyme/rust/Cargo.toml",
+            &TOML.replace("0.9.0", "0.9.1"),
+        );
+        write(
+            dir,
+            "packages/aethyme/rust/Cargo.lock",
+            &LOCK.replace(
+                "aethyme-cli\"\nversion = \"0.9.0",
+                "aethyme-cli\"\nversion = \"0.9.1",
+            ),
+        );
+        write(dir, "CHANGELOG.md", "new\n");
+    }
+
+    /// Runs the gate with a fake `gh` that answers the pulls lookup from `prs`.
+    fn run(dir: &Path, sha: &str, tag: &str, prs: &str) -> (bool, String) {
+        let bin = tempfile::tempdir().unwrap();
+        let gh = bin.path().join("gh");
+        std::fs::write(&gh, "#!/bin/sh\ncat \"$FAKE_PRS\"\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let prs_file = bin.path().join("prs.json");
+        std::fs::write(&prs_file, prs).unwrap();
+        let path = format!(
+            "{}:{}",
+            bin.path().display(),
+            std::env::var("PATH").unwrap()
+        );
+        let out = Command::new("bash")
+            .arg(
+                aethyme_testkit::paths::repo_root()
+                    .join(".github/scripts/verify-release-provenance.sh"),
+            )
+            .current_dir(dir)
+            .env("PATH", path)
+            .env("FAKE_PRS", &prs_file)
+            .env("GITHUB_REPOSITORY", "owner/repo")
+            .env("SHA", sha)
+            .env("TAG", tag)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    fn pr(sha: &str, repo: &str, head_ref: &str, state: &str, merged: bool) -> String {
+        format!(
+            r#"[{{"state":"{state}","merged_at":{},"merge_commit_sha":null,"base":{{"ref":"main"}},"head":{{"sha":"{sha}","ref":"{head_ref}","repo":{{"full_name":"{repo}"}}}}}}]"#,
+            if merged {
+                "\"2026-12-07T00:00:00Z\""
+            } else {
+                "null"
+            }
+        )
+    }
+
+    fn valid_release() -> (tempfile::TempDir, String) {
+        let dir = fixture();
+        bump(dir.path());
+        let sha = commit(dir.path(), "bump");
+        (dir, sha)
+    }
+
+    #[test]
+    fn accepts_the_release_branch_and_rejects_each_violation() {
+        let (dir, sha) = valid_release();
+        let ok = pr(&sha, "owner/repo", BRANCH, "open", false);
+        let (accepted, err) = run(dir.path(), &sha, "v0.9.1", &ok);
+        assert!(accepted, "valid release refused: {err}");
+
+        // Version mismatch.
+        let (accepted, err) = run(dir.path(), &sha, "v0.9.2", &ok);
+        assert!(!accepted && err.contains("workspace version"), "{err}");
+        // Fork pull request.
+        let (accepted, _) = run(
+            dir.path(),
+            &sha,
+            "v0.9.1",
+            &pr(&sha, "fork/repo", BRANCH, "open", false),
+        );
+        assert!(!accepted);
+        // Wrong branch name.
+        let (accepted, _) = run(
+            dir.path(),
+            &sha,
+            "v0.9.1",
+            &pr(&sha, "owner/repo", "feature/x", "open", false),
+        );
+        assert!(!accepted);
+        // Closed, unmerged pull request.
+        let (accepted, _) = run(
+            dir.path(),
+            &sha,
+            "v0.9.1",
+            &pr(&sha, "owner/repo", BRANCH, "closed", false),
+        );
+        assert!(!accepted);
+        // No pull request at all.
+        let (accepted, _) = run(dir.path(), &sha, "v0.9.1", "[]");
+        assert!(!accepted);
+        // The pull request head is another commit.
+        let (accepted, _) = run(
+            dir.path(),
+            &sha,
+            "v0.9.1",
+            &pr(&"0".repeat(40), "owner/repo", BRANCH, "open", false),
+        );
+        assert!(!accepted);
+    }
+
+    #[test]
+    fn rejects_a_disallowed_file_and_a_dependency_change() {
+        let dir = fixture();
+        bump(dir.path());
+        write(dir.path(), "src/evil.rs", "fn main() {}\n");
+        let sha = commit(dir.path(), "bump and extra");
+        let ok = pr(&sha, "owner/repo", BRANCH, "open", false);
+        let (accepted, err) = run(dir.path(), &sha, "v0.9.1", &ok);
+        assert!(!accepted && err.contains("src/evil.rs"), "{err}");
+
+        let dir = fixture();
+        bump(dir.path());
+        write(
+            dir.path(),
+            "packages/aethyme/rust/Cargo.lock",
+            &LOCK
+                .replace(
+                    "aethyme-cli\"\nversion = \"0.9.0",
+                    "aethyme-cli\"\nversion = \"0.9.1",
+                )
+                .replace("version = \"1.0.0", "version = \"1.0.1"),
+        );
+        let sha = commit(dir.path(), "bump and dependency");
+        let ok = pr(&sha, "owner/repo", BRANCH, "open", false);
+        let (accepted, err) = run(dir.path(), &sha, "v0.9.1", &ok);
+        assert!(!accepted && err.contains("Cargo.lock"), "{err}");
+
+        let dir = fixture();
+        bump(dir.path());
+        write(
+            dir.path(),
+            "packages/aethyme/rust/Cargo.toml",
+            &TOML
+                .replace("0.9.0", "0.9.1")
+                .replace("serde = \"1\"", "serde = \"2\""),
+        );
+        let sha = commit(dir.path(), "bump and manifest edit");
+        let ok = pr(&sha, "owner/repo", BRANCH, "open", false);
+        let (accepted, err) = run(dir.path(), &sha, "v0.9.1", &ok);
+        assert!(!accepted && err.contains("Cargo.toml"), "{err}");
+    }
+
+    #[test]
+    fn rejects_an_orphan_branch() {
+        let dir = fixture();
+        git(dir.path(), &["checkout", "-q", "--orphan", "orphan"]);
+        write(
+            dir.path(),
+            "packages/aethyme/rust/Cargo.toml",
+            &TOML.replace("0.9.0", "0.9.1"),
+        );
+        let sha = commit(dir.path(), "orphan release");
+        let ok = pr(&sha, "owner/repo", BRANCH, "open", false);
+        let (accepted, err) = run(dir.path(), &sha, "v0.9.1", &ok);
+        assert!(!accepted, "an orphan commit was accepted: {err}");
+    }
+
+    #[test]
+    fn a_merged_release_needs_a_merge_commit_with_the_tag_as_second_parent() {
+        let (dir, sha) = valid_release();
+        let p = dir.path();
+        git(p, &["checkout", "-q", "main"]);
+        git(p, &["merge", "-q", "--no-ff", "-m", "Merge release", &sha]);
+        let merge = git(p, &["rev-parse", "HEAD"]);
+        git(p, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        let merged = |m: &str| {
+            pr(&sha, "owner/repo", BRANCH, "closed", true).replace(
+                "\"merge_commit_sha\":null",
+                &format!("\"merge_commit_sha\":\"{m}\""),
+            )
+        };
+        let (accepted, err) = run(p, &sha, "v0.9.1", &merged(&merge));
+        assert!(accepted, "merge-commit release refused: {err}");
+
+        // A squash or rebase merge is not a merge commit of the tagged commit.
+        git(p, &["checkout", "-q", "-b", "squash", "HEAD~1"]);
+        git(p, &["merge", "-q", "--squash", &sha]);
+        let squash = commit(p, "squash release");
+        let (accepted, err) = run(p, &sha, "v0.9.1", &merged(&squash));
+        assert!(!accepted && err.contains("merge commit"), "{err}");
+    }
+
+    /// Main keeps moving while the release pull request is open: what main
+    /// gained after the branch point is not a release-branch change.
+    #[test]
+    fn a_merged_release_ignores_what_main_gained_after_the_branch_point() {
+        let (dir, sha) = valid_release();
+        let p = dir.path();
+        git(p, &["checkout", "-q", "main"]);
+        write(p, "src/landed_meanwhile.rs", "fn landed() {}\n");
+        commit(p, "another pull request lands on main");
+        git(p, &["merge", "-q", "--no-ff", "-m", "Merge release", &sha]);
+        let merge = git(p, &["rev-parse", "HEAD"]);
+        git(p, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        let merged = pr(&sha, "owner/repo", BRANCH, "closed", true).replace(
+            "\"merge_commit_sha\":null",
+            &format!("\"merge_commit_sha\":\"{merge}\""),
+        );
+        let (accepted, err) = run(p, &sha, "v0.9.1", &merged);
+        assert!(accepted, "valid release refused after main moved: {err}");
+    }
+
+    /// `git diff` pairs a deleted file with an added one; the allowlist must
+    /// still see the deletion.
+    #[test]
+    fn a_source_file_renamed_onto_an_allowed_path_is_refused() {
+        let dir = fixture();
+        let p = dir.path();
+        git(p, &["checkout", "-q", "main"]);
+        write(p, "src/guard.rs", "fn guard() { check(); }\n");
+        commit(p, "add guard");
+        git(p, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(p, &["checkout", "-q", "-b", "renamer"]);
+        bump(p);
+        git(p, &["mv", "src/guard.rs", "UPGRADING.md"]);
+        let sha = commit(p, "bump and rename");
+        let ok = pr(&sha, "owner/repo", BRANCH, "open", false);
+        let (accepted, err) = run(p, &sha, "v0.9.1", &ok);
+        assert!(!accepted && err.contains("src/guard.rs"), "{err}");
+    }
+
+    /// An intermediate commit of a merged release branch ("bump + evil", then
+    /// "revert per review") is in main's history, but not on its first-parent
+    /// line: it is not reviewed source.
+    #[test]
+    fn an_unreviewed_intermediate_commit_of_a_merged_release_is_refused() {
+        let dir = fixture();
+        let p = dir.path();
+        bump(p);
+        write(p, "src/evil.rs", "fn evil() {}\n");
+        let intermediate = commit(p, "bump and unreviewed code");
+        std::fs::remove_file(p.join("src/evil.rs")).unwrap();
+        let head = commit(p, "revert per review");
+        git(p, &["checkout", "-q", "main"]);
+        git(p, &["merge", "-q", "--no-ff", "-m", "Merge release", &head]);
+        let merge = git(p, &["rev-parse", "HEAD"]);
+        git(p, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        let merged = pr(&head, "owner/repo", BRANCH, "closed", true).replace(
+            "\"merge_commit_sha\":null",
+            &format!("\"merge_commit_sha\":\"{merge}\""),
+        );
+        let (accepted, err) = run(p, &head, "v0.9.1", &merged);
+        assert!(accepted, "the reviewed head was refused: {err}");
+        let (accepted, err) = run(p, &intermediate, "v0.9.1", &merged);
+        assert!(
+            !accepted && err.contains("first-parent"),
+            "an unreviewed intermediate commit was accepted: {err}"
+        );
+    }
+
+    /// A commit on main's first-parent line that any pull request is
+    /// associated with is not the plain "on main" case.
+    #[test]
+    fn a_main_commit_with_an_associated_pull_request_is_refused() {
+        let dir = fixture();
+        let p = dir.path();
+        git(p, &["checkout", "-q", "main"]);
+        write(
+            p,
+            "packages/aethyme/rust/Cargo.toml",
+            &TOML.replace("0.9.0", "0.9.1"),
+        );
+        let sha = commit(p, "bump on main");
+        git(p, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        let other = pr(&"0".repeat(40), "owner/repo", "feature/x", "closed", true);
+        let (accepted, err) = run(p, &sha, "v0.9.1", &other);
+        assert!(!accepted && err.contains("associated"), "{err}");
+    }
+
+    /// `git rev-list` output longer than a pipe buffer: a `grep -q` after it
+    /// exits at the first match and rev-list dies of SIGPIPE, which pipefail
+    /// reads as "not found", so the tip of a long history was refused.
+    #[test]
+    fn the_tip_of_a_long_main_history_is_accepted() {
+        use std::io::Write;
+        let dir = fixture();
+        let p = dir.path();
+        git(p, &["checkout", "-q", "main"]);
+        let mut stream = String::new();
+        for n in 0..6000 {
+            let from = if n == 0 {
+                "from refs/heads/main^0\n"
+            } else {
+                ""
+            };
+            stream.push_str(&format!(
+                "commit refs/heads/main\ncommitter t <t@example.invalid> {} +0000\ndata 1\nc\n{from}\n",
+                1_700_000_000 + n
+            ));
+        }
+        let mut child = Command::new("git")
+            .args(["fast-import", "--quiet"])
+            .current_dir(p)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stream.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        git(p, &["reset", "-q", "--hard", "main"]);
+        write(
+            p,
+            "packages/aethyme/rust/Cargo.toml",
+            &TOML.replace("0.9.0", "0.9.1"),
+        );
+        let sha = commit(p, "bump on a long main");
+        git(p, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        assert!(
+            git(p, &["rev-list", "--first-parent", "--count", "HEAD"])
+                .parse::<u32>()
+                .unwrap()
+                > 5000
+        );
+        let (accepted, err) = run(p, &sha, "v0.9.1", "[]");
+        assert!(accepted, "the tip of main was refused: {err}");
+    }
+
+    #[test]
+    fn a_commit_on_main_without_a_pull_request_is_accepted() {
+        let dir = fixture();
+        let p = dir.path();
+        git(p, &["checkout", "-q", "main"]);
+        write(
+            p,
+            "packages/aethyme/rust/Cargo.toml",
+            &TOML.replace("0.9.0", "0.9.1"),
+        );
+        let sha = commit(p, "bump on main");
+        git(p, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        let (accepted, err) = run(p, &sha, "v0.9.1", "[]");
+        assert!(accepted, "{err}");
+    }
 }

@@ -67,6 +67,7 @@ const OLD_BROKER_VERBS: &[&str] = &[
     "console",
     "advisories",
     "exposures",
+    "main-checkout",
     "note",
     "watch",
     "deliveries",

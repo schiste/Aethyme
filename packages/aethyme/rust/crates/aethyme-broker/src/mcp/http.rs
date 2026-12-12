@@ -990,7 +990,7 @@ pub fn run_private(plan: &Plan, path: &str, auth: &HttpAuth) -> u8 {
 }
 
 /// SIGTERM the child's process group, then SIGKILL if it lingers; reap it.
-fn stop_child(child: &mut Child) {
+pub(crate) fn stop_child(child: &mut Child) {
     if let Ok(group) = libc::pid_t::try_from(child.id()) {
         // SAFETY: killpg takes no pointers; the group is our own child's
         // (process_group(0) at spawn) and the child is not yet reaped.

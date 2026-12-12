@@ -86,6 +86,14 @@ fn local_destination(destination: &str) -> bool {
         || destination.starts_with("file:///")
 }
 
+// The same literal path may also occur later in a comment on this line.
+fn comment_mentions(line: &str, path: &str) -> bool {
+    ["#", "//"].iter().any(|marker| {
+        line.split_once(*marker)
+            .is_some_and(|(_, tail)| tail.contains(path))
+    })
+}
+
 fn markdown_destination_ranges(line: &str) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     for pattern in [
@@ -243,14 +251,7 @@ impl RelativeLinksDetector {
                             continue;
                         }
                         let absolute_path = matched_path.as_str();
-                        // Python skipped matches referenced after a `#` or
-                        // `//` anywhere earlier in the line (dynamic
-                        // `#.*<escaped>` / `//.*<escaped>` searches).
-                        let escaped = regex::escape(absolute_path);
-                        let hash_re = Regex::new(&format!("#.*{escaped}")).unwrap();
-                        let slash_re = Regex::new(&format!("//.*{escaped}")).unwrap();
-                        if !inspect_markdown && (hash_re.is_match(line) || slash_re.is_match(line))
-                        {
+                        if !inspect_markdown && comment_mentions(line, absolute_path) {
                             continue;
                         }
                         findings.push(Finding {
@@ -301,6 +302,16 @@ mod tests {
     use super::super::Detector;
     use super::*;
     use crate::testsupport::{build_good_scorecard_repo, build_problematic_scorecard_repo, tmpdir};
+
+    #[test]
+    fn comment_matching_is_literal_and_line_local() {
+        let path = "/home/a+b[1]";
+        assert!(comment_mentions("é # /home/a+b[1]", path));
+        assert!(comment_mentions("/home/a+b[1] // /home/a+b[1]", path));
+        assert!(comment_mentions(r"// C:\Users\me", r"C:\Users\me"));
+        assert!(!comment_mentions("/home/a+b[1] # /home/ab1", path));
+        assert!(!comment_mentions("//home/a+b[1]", path));
+    }
 
     // Translated from tests/scorecard/test_detectors.py::TestRelativeLinksDetector.
 

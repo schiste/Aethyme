@@ -203,10 +203,9 @@ fn classify_non_code(path: &str) -> Option<NonCodeFormat> {
     Some(format_for_config_path(&lower))
 }
 
-/// Allow-list predicate for operational config paths. Mirrors
-/// engine's `passes/structure.rs::is_operational_config_path`
-/// byte-for-byte.
-fn is_operational_config_path(lower_path: &str) -> bool {
+/// Shared predicate for operational configuration. Both the producer and
+/// the repository map pass a lowercased repository-relative path.
+pub fn is_operational_config_path(lower_path: &str) -> bool {
     let file_name = lower_path.rsplit('/').next().unwrap_or(lower_path);
 
     if matches!(

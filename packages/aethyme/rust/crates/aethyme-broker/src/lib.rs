@@ -30,8 +30,10 @@ mod artifact_use_reconcile;
 mod atomic_file;
 pub mod attribution;
 pub mod audit;
+mod background_config;
 pub mod base_incidents;
 mod blockers;
+pub mod boundaries;
 mod bounded_output;
 mod broker;
 mod cargo_target_prune;
@@ -66,6 +68,8 @@ pub mod composition;
 mod disk_headroom;
 mod duplicate_work;
 pub mod exit_status;
+pub mod mcp_config_hygiene;
+mod mcp_processes;
 mod resource_pressure;
 mod root_generation;
 mod system_programs;
@@ -111,6 +115,7 @@ pub use gate_debris::{
 };
 pub mod agent_supervisor;
 mod auto_cleanup;
+mod auto_update;
 pub mod environments;
 pub mod execution_resources;
 pub mod execution_snapshot;
@@ -135,6 +140,7 @@ mod host_boot;
 pub(crate) mod host_janitor;
 mod host_operations;
 mod host_state;
+pub mod import_boundaries;
 pub mod init;
 pub(crate) mod inline_exec_supervisor;
 pub mod insights;
@@ -160,8 +166,10 @@ pub mod local_target;
 pub mod local_wave;
 mod main_checkout_sync;
 mod main_drift;
+pub mod main_graph;
 pub mod managed_services;
 mod merged_branches;
+pub mod push_related;
 mod sandbox_context;
 // Opt-in MCP server launching without launcher chains (`aethyme mcp`).
 pub mod mcp;
@@ -227,6 +235,7 @@ mod pr_watch_service;
 #[cfg(any(target_os = "macos", all(test, unix)))]
 mod pr_watch_service_install;
 mod preparation;
+mod primary_checkout;
 mod quality_report;
 mod quick_test;
 mod readiness;
@@ -294,6 +303,7 @@ mod schema;
 mod session_abandonment;
 mod session_auto_close;
 mod session_churn;
+mod session_freshen;
 mod session_push;
 mod session_rescue;
 mod session_scratch;
@@ -334,6 +344,10 @@ pub use blockers::{
     BlockerSourceError, PairedRecovery, UnblockOutcome, UnblockRefusal, UnblockReport,
     UnblockRequest,
 };
+pub use boundaries::{
+    BOUNDARY_EXEMPT_TRAILER, BoundaryEvidence, BoundaryExemption, BoundaryFinding, BoundaryLevel,
+    BoundaryPolicy, BoundaryStatus,
+};
 pub use broker::{
     AdoptBaseFreshness, AdoptBaseFreshnessRelation, AdoptCarriedOwnership, AdoptIntegrationDrift,
     AdoptIntegrationRelation, AdoptIntegrationSync, AdoptIntegrationSyncOutcome, AdoptMode,
@@ -361,8 +375,8 @@ pub use broker::{
 pub use change_classification::{
     CHANGE_CLASSIFICATION_SCHEMA_VERSION, ChangeClassification, ChangeClassificationError,
     ChangeClassificationPolicy, ChangeInputs, ChangeSize, ChangedFile, ContractSurface,
-    DEFAULT_PR_SIZE, DEFAULT_TRIVIAL, PrSizeReport, RiskSignals, SIGNAL_NAMES, SizeBounds,
-    SizeTier, classify as classify_change, linguist_generated_paths, parse_numstat_z,
+    DEFAULT_PR_SIZE, DEFAULT_TRIVIAL, PrSizeLevel, PrSizeReport, RiskSignals, SIGNAL_NAMES,
+    SizeBounds, SizeTier, classify as classify_change, linguist_generated_paths, parse_numstat_z,
     pr_size_report, summary_line as change_summary_line,
 };
 pub use cleanup_audit::{
@@ -461,6 +475,7 @@ pub use host_operations::{
     HostOperation, HostOperationError, HostOperationGuard, default_host_operation_db_path,
     host_operation, reconcile_host_operation,
 };
+pub use import_boundaries::{ImportBoundaryFinding, ImportCheckStatus};
 /// The insights report's own pull request input, distinct from the review
 /// trigger's provider snapshot of the same name.
 pub use insights::PullRequestObservation as InsightsPullRequest;
@@ -721,6 +736,7 @@ pub use session_abandonment::{
     decide as decide_abandonment, survey as survey_abandonment,
 };
 pub use session_churn::{ChurnDay, SessionChurnView};
+pub use session_freshen::{FreshenOutcome, FreshenReport};
 pub use session_push::{
     SESSION_PUSH_POLICY_KEY, SessionPullRequest, SessionPushPlan, SessionPushReport,
     SessionPushState, UncommittedCounts,

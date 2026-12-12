@@ -5,12 +5,20 @@
 //! parse the same flags and produce the same answer-json. This module owns
 //! that parsing and dispatch so the two front ends cannot drift; the
 //! binaries translate [`ExploreCliOutcome`] into their own exit-code
-//! contracts. Explore reads the redb graph store directly; it never needs
-//! the engine daemon.
+//! contracts. Explore is a ranked text search over the working tree: it does
+//! not read the symbol graph store unless `--use-graph` asks for that
+//! experimental path (measured worse on 4 of 4 requests and about 10x
+//! slower, `docs/architecture/main-graph.md`). It never needs the engine
+//! daemon.
 
 use std::path::PathBuf;
 
 use crate::explore;
+
+/// Status and reason the default text-search answer reports in place of a
+/// graph store state (`observability.graph_store`).
+const TEXT_SEARCH_STATUS: &str = "not_used";
+const TEXT_SEARCH_REASON: &str = "explore ranks source text and does not read the symbol graph; pass --use-graph for the experimental graph path";
 
 /// Result of one explore CLI invocation. No process exits happen inside
 /// this module — the caller owns exit codes and fallback policy.
@@ -146,7 +154,22 @@ pub fn run(args: &[String]) -> ExploreCliOutcome {
         return ExploreCliOutcome::BadUsage(format!("--repo path is not a directory: {repo_str}"));
     }
 
-    match explore::explore_with_intent(&repo, &request, intent, intent_source, &params) {
+    if !has_flag(args, "--use-graph") {
+        return print_graph_unavailable(
+            &repo,
+            &request,
+            (intent.as_str(), intent_source.as_str()),
+            (TEXT_SEARCH_STATUS, TEXT_SEARCH_REASON.to_string()),
+            detail_enum,
+            show_observability,
+            format,
+        );
+    }
+
+    let graph_query = crate::phase_spans::span("explore_graph_query");
+    let outcome = explore::explore_with_intent(&repo, &request, intent, intent_source, &params);
+    drop(graph_query);
+    match outcome {
         Ok(response) => emit(&repo, format, &response),
         Err(explore::ExploreError::GraphUnavailable { status, reason }) => print_graph_unavailable(
             &repo,
@@ -242,11 +265,11 @@ fn print_graph_unavailable(
     show_observability: bool,
     format: Format,
 ) -> ExploreCliOutcome {
-    let response = explore::project_graph_free_output(
-        explore::graph_unavailable_response(repo, request, intent, intent_source, status, reason),
-        detail,
-        show_observability,
-    );
+    let search = crate::phase_spans::span("explore_source_search");
+    let response =
+        explore::graph_unavailable_response(repo, request, intent, intent_source, status, reason);
+    drop(search);
+    let response = explore::project_graph_free_output(response, detail, show_observability);
     emit(repo, format, &response)
 }
 
@@ -261,10 +284,16 @@ fn emit<T: serde::Serialize>(
     format: Format,
     response: &T,
 ) -> ExploreCliOutcome {
-    let Some(staleness) = crate::source_staleness::detect(repo) else {
+    let staleness_probe = crate::phase_spans::span("explore_staleness_probe");
+    let staleness = crate::source_staleness::detect(repo);
+    drop(staleness_probe);
+    let Some(staleness) = staleness else {
         return emit_document(repo, format, response);
     };
-    eprintln!("{}", staleness.warning_line());
+    // The brief prints the same banner inside its text: once is enough.
+    if format != Format::Brief {
+        eprintln!("{}", staleness.warning_line());
+    }
     match serde_json::to_value(response) {
         Ok(mut answer) => {
             staleness.apply(&mut answer);
@@ -279,6 +308,7 @@ fn emit_document<T: serde::Serialize>(
     format: Format,
     response: &T,
 ) -> ExploreCliOutcome {
+    let _render = crate::phase_spans::span("explore_render");
     match format {
         Format::AnswerJson => match serde_json::to_string_pretty(response) {
             Ok(json) => {

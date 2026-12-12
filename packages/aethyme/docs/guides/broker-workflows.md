@@ -1230,6 +1230,46 @@ ship, still parses, is ignored, and `broker status` reports one
   and names `aethyme broker push --session <id>` as the next step.
   Run it before resuming a reused session and whenever `push` reports the
   branch is behind.
+- **`broker push` and `broker submit` freshen a stale branch first.** When the
+  session branch is more than 10 first-parent commits, or has missed a
+  default-branch commit for more than 2 hours, they fetch the default branch
+  (reusing a push fetch made in the last 60 seconds) and catch the branch up
+  with the same machinery as `broker sync` (git and colocated jj), then
+  publish or verify. Like `sync`, an unpublished branch is rebased and a
+  published one gets the default branch merged into it, so a published branch
+  is only fast-forwarded and never force-pushed. Only a conflict refuses: the
+  error names the conflicted paths and the `broker sync --session <id>`
+  command (with the manual or jj steps) to resolve it, and nothing is
+  published. Everything else skips with a notice and the command continues as
+  before: uncommitted changes or an operation in progress, a stacked session
+  (use `broker sync`), a worktree that does not have the session branch
+  checked out (`branch_mismatch`, on git), a push the repository policy would
+  refuse (an unauthorized push or a non-session branch is never rewritten), a
+  failed fetch or any other failure. "Published" means a remote-tracking ref
+  exists or the broker recorded pushing the branch, so a pruned tracking ref
+  never turns the merge into a rebase and a force push. A colocated jj
+  catch-up that newly conflicts any rewritten commit (conflicts already in
+  its history are ignored) is undone by reverting only the operation it made
+  (`jj op revert`, so another workspace's work is untouched) and refused; a git rebase that fails midway is aborted and the
+  push continues unfreshened. One catch-up runs at a time per session (a
+  per-session lock held through the push or submit; a push or submit that
+  finds it busy skips freshening with `locked`, `broker sync` refuses and
+  `broker sync --all` skips that session). A read-only snapshot open
+  never freshens. On a conflict `broker push --json` prints one object with
+  `pushed: false`, `freshened` and `error`, like `submit`. Expect the cost: on a
+  busy repository a session more than 2 hours behind gets a merge commit
+  (published branch) or a rebase (unpublished) on most pushes and submits. `--json` reports
+  `freshened` (`status`, `before_behind`, `after_behind`, `reason`,
+  `skipped_reason`, `strategy`, `conflicts`, `notice`). Configure it in the
+  default branch's `.aethyme/config.toml` (committed, so a session cannot turn
+  it off for itself):
+
+  ```toml
+  [session_freshen]
+  mode = "auto"                 # or "off"
+  behind_threshold_commits = 10 # freshen when more than this many behind
+  behind_threshold_hours = 2    # ...or behind at all for more than this long
+  ```
 - **`broker status` shows `session.behind-main`** per live session: `info`
   while the branch still merges cleanly, `warning` when it would conflict. It
   uses only fetched refs and the verdict cached by the last push or status,
@@ -1369,7 +1409,26 @@ sync_interval_minutes = 15     # 0: no background attempts
 behind_threshold_commits = 50
 behind_threshold_hours = 24
 allow_filters = false          # true: let clean/smudge filters run
+stuck_hold_hours = 24          # held and behind this long: advice becomes blocked
+stuck_behind_commits = 500     # ...or held and this many commits behind
+regenerable_outputs = []       # owner policy: globs of tracked generated files
 ```
+
+A hold that lasts more than `stuck_hold_hours`, or leaves the checkout more
+than `stuck_behind_commits` behind, raises `main-checkout.behind` from
+`warning` to `blocked`: the summary names the reason, how long it has lasted,
+the blocking paths and the recovery commands, and agents see it in the hook's
+repository information, not only in `status`. `status` also compares the
+recorded state with the checkout's real HEAD, so a checkout you moved by hand
+reads `current` at once.
+
+`regenerable_outputs` is owner policy for files your own tooling rewrites
+(design-system manifests, generated indexes). An unstaged modification of a
+tracked file matching one of these globs (`*` one segment, `**` any number;
+never under `.aethyme/`) no longer holds the fast-forward: it is copied to
+`.aethyme/run/main-checkout-replaced/<epoch-ms>/<path>`, reset to its
+committed content, and the checkout moves. Staged changes, untracked files in
+the way, and any other modified file still hold it.
 
 ## Finish With A Durable Handoff
 

@@ -5088,6 +5088,26 @@ impl Broker {
         // Split the budget a read spent by phase, so a timeout says whether
         // the broker or the provider used it (#555).
         let preparation_ms = admission.elapsed_ms();
+        // A push that holds its lanes gets the whole process budget it asked
+        // for. The queue wait spent part of `admission`; charging the git
+        // process (its hook and its transfer) with what the lock wait left
+        // killed pushes mid-hook right after a long wait. Refusing a push
+        // whose queue wait ran out stays in the `admission.check` above.
+        let process_budget_restarted = push_stages && admission.budget.is_some();
+        let process_deadline = if process_budget_restarted {
+            crate::phase_telemetry::add("push_process_budget_restarted", Duration::ZERO);
+            AdmissionDeadline::start_with_budget(admission.budget)
+        } else {
+            admission
+        };
+        // `provider_wait_ms` is measured on the deadline that bounded the
+        // process: from its own start for a restarted one, after preparation
+        // for the shared one.
+        let provider_wait_baseline_ms = if process_budget_restarted {
+            0
+        } else {
+            preparation_ms
+        };
         let process_span = push_stage_span(push_stages, "push_git_process");
         let process_started = std::time::Instant::now();
         let provider_output = {
@@ -5123,7 +5143,7 @@ impl Broker {
             };
             output_within_observed(
                 command,
-                admission,
+                process_deadline,
                 &repository,
                 "executing coordinated operation",
                 operation_heartbeat.as_ref(),
@@ -5228,7 +5248,7 @@ impl Broker {
                                 "not_applicable"
                             },
                             "preparation_ms": preparation_ms,
-                            "provider_wait_ms": admission.elapsed_ms().saturating_sub(preparation_ms),
+                            "provider_wait_ms": process_deadline.elapsed_ms().saturating_sub(provider_wait_baseline_ms),
                         }),
                         &push_planning,
                     ),
@@ -5294,7 +5314,9 @@ impl Broker {
                         repository,
                         budget,
                         preparation_ms,
-                        provider_wait_ms: admission.elapsed_ms().saturating_sub(preparation_ms),
+                        provider_wait_ms: process_deadline
+                            .elapsed_ms()
+                            .saturating_sub(provider_wait_baseline_ms),
                     });
                 }
                 if killed_in_hook && operation.status == OperationStatus::Failed {

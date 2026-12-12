@@ -30,6 +30,16 @@
 //! and its own `clientInfo`, so no server ever sends a client request meant
 //! for one agent to another (see [`super::mux`]).
 //!
+//! Trust: an attach carries the argv, cwd and environment the hub will run,
+//! with the privileges of the hub process. That is safe only because the hub
+//! was started by the same agent environment as its clients. A hub started
+//! outside every sandbox (`serve <directory> --launchd`, the launchd agent)
+//! therefore refuses every such attach (`client_commands_refused`) and takes
+//! `{"hub":1,"op":"attach_by_name","build","name","scope","repo_root"}`
+//! instead: it refuses a sandboxed or foreign peer, loads the configuration
+//! itself, runs only a trusted entry and recomputes the key (see
+//! [`super::hub_trust`]).
+//!
 //! Lifecycle: an upstream stops [`HubConfig::idle_timeout`] after its last
 //! client leaves; the hub exits when it has had no upstream for
 //! [`HubConfig::empty_grace`] (before its first attach,
@@ -43,8 +53,11 @@
 //! or SIGHUP the hub stops every upstream process group before exiting; each
 //! upstream's pid, process group and start time are recorded, and a new hub
 //! stops the groups an earlier one left behind (only when pid and start time
-//! both match). Nothing polls while idle: the lifecycle thread sleeps until
-//! its next deadline.
+//! both match). The lifecycle thread sleeps until its next deadline; the
+//! accept loop wakes every [`HubConfig::state_check_every`] only to confirm
+//! that its socket is still the one it bound. When the state directory (or
+//! the socket) is gone nobody can reach the hub again, so it stops its
+//! upstreams and exits instead of running on for hours.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
@@ -66,6 +79,7 @@ use sha2::{Digest, Sha256};
 
 use super::config::HttpAuth;
 use super::http;
+use super::hub_trust::{ByName, PeerInspector, Resolved, TrustedAttach};
 use super::jsonrpc::{self, Kind, read_message};
 use super::listen::{self, Listeners};
 use super::mux::{Action, ClientId, HUB_INITIALIZE_ID, INVALID_REQUEST, Route, Router};
@@ -76,10 +90,14 @@ use crate::service::transport;
 const CRASH_WINDOW: Duration = Duration::from_secs(300);
 const CRASHES_UNHEALTHY: usize = 5;
 pub(crate) const UNHEALTHY_FOR: Duration = Duration::from_secs(600);
+/// The whole hello (not each read) must arrive within this long.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_HELLO_BYTES: usize = 8 * 1024 * 1024;
 const FIRST_MESSAGE_TIMEOUT: Duration = Duration::from_secs(60);
 const STOP_GRACE: Duration = Duration::from_secs(5);
 const LOG_LIMIT: u64 = 8 * 1024 * 1024;
+/// Non-JSON upstream stdout lines reach the hub log at most this often.
+const NOISE_LOG_INTERVAL: Duration = Duration::from_secs(10);
 const MEMORY_SAMPLE_EVERY: Duration = Duration::from_secs(60);
 /// Client requests held per upstream while it restarts.
 const HELD_LIMIT: usize = 1024;
@@ -138,6 +156,26 @@ pub struct HubConfig {
     pub empty_grace: Duration,
     /// How long a fresh hub waits for its first attach.
     pub startup_grace: Duration,
+    /// How often an idle hub looks for its socket: one that is gone (its
+    /// state directory was deleted, or the socket replaced) can never be
+    /// reached again, so the hub stops its upstreams and exits.
+    pub state_check_every: Duration,
+    /// Run the argv, cwd and environment an attaching client sends. A hub
+    /// that runs outside every agent's sandbox (the launchd agent) sets this
+    /// false and refuses every attach: a sandboxed client could otherwise
+    /// have it run any command with the user's full privileges.
+    pub accept_client_commands: bool,
+    /// Who may attach: when set, the peer of every connection is checked the
+    /// moment it is accepted (before its hello is read) and an attach from a
+    /// peer that is not this user's, or is sandboxed, or cannot be
+    /// identified, is refused. A hub that runs outside every sandbox (the
+    /// launchd agent, or any hub started unsandboxed) sets it: it must not
+    /// serve a sandboxed process the way it serves the user's own agents.
+    pub peers: Option<Arc<dyn PeerInspector>>,
+    /// Resolve trusted configuration by name (`attach_by_name`) for peers
+    /// that pass the peer check. `None`: such attaches are refused
+    /// (`by_name_unsupported`).
+    pub trusted: Option<TrustedAttach>,
     pub initial_backoff: Duration,
     pub max_backoff: Duration,
     pub init_timeout: Duration,
@@ -160,6 +198,10 @@ pub struct HubConfig {
     pub handle_signals: bool,
     /// Tests: run HTTP upstreams on this port instead of a leased one.
     pub http_port: Option<u16>,
+    /// How many upstream processes one server may have at once, one per MCP
+    /// protocol version its clients ask for (the first plus the splits). A
+    /// client past the cap falls back to a private server.
+    pub max_protocol_upstreams: usize,
 }
 
 impl HubConfig {
@@ -171,6 +213,10 @@ impl HubConfig {
             idle_timeout: Duration::from_secs(600),
             empty_grace: Duration::from_secs(60),
             startup_grace: Duration::from_secs(60),
+            state_check_every: Duration::from_secs(10),
+            accept_client_commands: true,
+            peers: None,
+            trusted: None,
             initial_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(60),
             init_timeout: Duration::from_secs(30),
@@ -184,9 +230,13 @@ impl HubConfig {
             register_leases: true,
             handle_signals: true,
             http_port: None,
+            max_protocol_upstreams: DEFAULT_MAX_PROTOCOL_UPSTREAMS,
         }
     }
 }
+
+/// Upstreams one server may have for different protocol versions.
+pub const DEFAULT_MAX_PROTOCOL_UPSTREAMS: usize = 3;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -246,7 +296,17 @@ pub struct KeyCounters {
     pub dropped_log_messages: u64,
     pub dropped_notifications: u64,
     pub failed_resubscribes: u64,
+    /// Non-JSON lines an upstream wrote on stdout (ignored).
+    pub mcp_upstream_non_json_line: u64,
+    /// Upstream responses to an id the hub never forwarded (dropped).
+    pub mcp_upstream_unmatched_response: u64,
     pub fallbacks: BTreeMap<String, u64>,
+    /// Start attempts repeated after a transient failure (a spawn error, a
+    /// lease that could not be registered).
+    pub start_retries: u64,
+    /// Clients served by a per-protocol-version upstream instead of being
+    /// refused for asking another version than the first client.
+    pub protocol_splits: u64,
     pub memory_kib: Option<u64>,
     /// HTTP upstreams: how long the last start took to listen.
     pub last_listen_ms: Option<u64>,
@@ -310,6 +370,47 @@ struct Lease {
     token: String,
 }
 
+// Process lifetime is separate from the protocol handshake (Init).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProcessPhase {
+    Starting,
+    Running(Instant),
+    Backoff,
+    Stopped,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProcessEvent {
+    Installed(Instant),
+    Exited,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct InvalidStateTransition {
+    from: ProcessPhase,
+    event: ProcessEvent,
+}
+
+impl ProcessPhase {
+    fn apply(&mut self, event: ProcessEvent) -> Result<(), InvalidStateTransition> {
+        *self = match (*self, event) {
+            (Self::Starting | Self::Backoff, ProcessEvent::Installed(at)) => Self::Running(at),
+            (Self::Running(_), ProcessEvent::Exited) => Self::Backoff,
+            (from, event) => return Err(InvalidStateTransition { from, event }),
+        };
+        Ok(())
+    }
+
+    // Shutdown is idempotent and can interrupt any phase, including spawn.
+    fn stop(&mut self) {
+        *self = Self::Stopped;
+    }
+
+    fn stopped(self) -> bool {
+        self == Self::Stopped
+    }
+}
+
 struct UpstreamState {
     writer: Option<Outbox>,
     pid: Option<u32>,
@@ -325,10 +426,8 @@ struct UpstreamState {
     held: Vec<(ClientId, Value)>,
     idle_since: Option<Instant>,
     generation: u64,
-    started_at: Option<Instant>,
-    starting: bool,
+    phase: ProcessPhase,
     backoff: Duration,
-    stopped: bool,
     lease: Option<Lease>,
     record: Option<PathBuf>,
     /// The last generation whose process was reaped: its pid (and process
@@ -340,10 +439,65 @@ struct UpstreamState {
     port_lease: Option<Lease>,
     /// The bearer token of the running HTTP upstream (new for every start).
     token: Option<String>,
+    /// When a non-JSON stdout line was last logged (rate limit).
+    last_noise_log: Option<Instant>,
+}
+
+// A failed thread spawn drops its closure without running it. Until the
+// waiter actually starts, retain responsibility for the published child.
+struct PendingWaiter {
+    child: Option<Child>,
+    upstream: Arc<Upstream>,
+    generation: u64,
+}
+
+impl PendingWaiter {
+    fn new(child: Child, upstream: &Arc<Upstream>, generation: u64) -> Self {
+        Self {
+            child: Some(child),
+            upstream: Arc::clone(upstream),
+            generation,
+        }
+    }
+
+    fn take(mut self) -> Child {
+        self.child
+            .take()
+            .expect("waiter can take ownership only once")
+    }
+}
+
+impl Drop for PendingWaiter {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        send_signal(child.id(), libc::SIGKILL);
+        let _reaped = child.wait();
+        let (lease, record) = {
+            let mut state = lock(&self.upstream.state);
+            state.reaped = state.reaped.max(self.generation);
+            if state.generation != self.generation {
+                return;
+            }
+            state.phase.stop();
+            state.pid = None;
+            state.writer = None;
+            (state.lease.take(), state.record.take())
+        };
+        release_lease(lease);
+        if let Some(record) = record {
+            let _removed = fs::remove_file(record);
+        }
+        self.upstream.ready.notify_all();
+    }
 }
 
 struct Upstream {
     key: String,
+    /// The server's own key: equal to `key` except for a per-protocol-version
+    /// upstream, which shares its family with the first one.
+    family: String,
     key_short: String,
     spec: Spec,
     state: Mutex<UpstreamState>,
@@ -363,6 +517,9 @@ struct HubState {
     /// token (for example a sandbox hiding the socket table); `None` once
     /// one verified.
     http_unverifiable: Option<String>,
+    /// Attaches refused before any upstream was known, by reason (peer,
+    /// trust and request refusals); shown in `status` as `refusals`.
+    refusals: BTreeMap<String, u64>,
 }
 
 /// Spawns every upstream from one long-lived thread, so Linux's
@@ -795,6 +952,42 @@ impl Hub {
         );
     }
 
+    /// Refuse an attach before any upstream is involved: tell the client,
+    /// count the reason (`status` shows `refusals`) and leave one audit event
+    /// in `events.jsonl`. The name is the client's claim, kept short.
+    fn refuse_attach(&self, stream: &mut UnixStream, name: &str, reason: &str) {
+        crate::warn_unrecorded(
+            "refuse an MCP hub attach",
+            stream.write_all(&hello_reply(false, Some(reason))),
+        );
+        *lock(&self.state)
+            .refusals
+            .entry(reason.to_string())
+            .or_default() += 1;
+        let Some(directory) = &self.config.events_dir else {
+            return;
+        };
+        crate::warn_unrecorded(
+            "record an MCP hub refusal",
+            telemetry::append(
+                directory,
+                &Event {
+                    at_ms: telemetry::now_ms(),
+                    command: "hub".into(),
+                    name: name.chars().filter(|c| !c.is_control()).take(64).collect(),
+                    outcome: "refused".into(),
+                    reason: Some(reason.to_string()),
+                    copy: None,
+                    key: None,
+                    phases_ms: BTreeMap::new(),
+                    shadowed: false,
+                    fallback: false,
+                    warnings: Vec::new(),
+                },
+            ),
+        );
+    }
+
     fn count(&self, key: &str, update: impl FnOnce(&mut KeyCounters)) {
         let mut state = lock(&self.state);
         update(state.counters.entry(key.to_string()).or_default());
@@ -895,7 +1088,7 @@ fn shutdown_on_signal(hub: &Arc<Hub>) {
     let mut groups = Vec::new();
     for upstream in &upstreams {
         let mut state = lock(&upstream.state);
-        state.stopped = true;
+        state.phase.stop();
         state.writer = None;
         if let Some(pid) = state.pid.take() {
             groups.push((Arc::clone(upstream), pid, state.generation));
@@ -1002,6 +1195,7 @@ pub fn serve(config: HubConfig) -> io::Result<()> {
             last_activity: Instant::now(),
             stopping: false,
             http_unverifiable: None,
+            refusals: BTreeMap::new(),
         }),
         wake: Condvar::new(),
         next_client: AtomicU64::new(1),
@@ -1017,13 +1211,36 @@ pub fn serve(config: HubConfig) -> io::Result<()> {
         .name("mcp-hub-lifecycle".into())
         .spawn(move || lifecycle(&lifecycle_hub))?;
 
-    for stream in listener.incoming() {
+    listener.set_nonblocking(true)?;
+    let listener_fd = std::os::fd::AsRawFd::as_raw_fd(&listener);
+    loop {
         if lock(&hub.state).stopping {
             break;
         }
-        let Ok(stream) = stream else {
+        match wait_readable(listener_fd, hub.config.state_check_every) {
+            Ok(true) => {}
+            Ok(false) => {
+                if socket_lost(&paths.socket, socket_identity) {
+                    stop_for_lost_state(&hub);
+                    break;
+                }
+                continue;
+            }
+            Err(_) => {
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        }
+        let Ok((stream, _)) = listener.accept() else {
             continue;
         };
+        // Accepted sockets may inherit the listener's non-blocking mode.
+        if stream.set_nonblocking(false).is_err() {
+            continue;
+        }
+        if lock(&hub.state).stopping {
+            break;
+        }
         // Same user only, on every connection.
         if peer_uid(&stream).ok() != Some(transport::owner()) {
             continue;
@@ -1043,6 +1260,57 @@ pub fn serve(config: HubConfig) -> io::Result<()> {
     }
     crate::warn_unrecorded("remove the MCP hub pid file", fs::remove_file(&paths.pid));
     Ok(())
+}
+
+/// Whether `descriptor` has a connection to accept within `timeout`.
+fn wait_readable(descriptor: std::os::fd::RawFd, timeout: Duration) -> io::Result<bool> {
+    let mut poll = libc::pollfd {
+        fd: descriptor,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let millis = libc::c_int::try_from(timeout.as_millis()).unwrap_or(libc::c_int::MAX);
+    // SAFETY: `poll` is one valid pollfd and the count says so.
+    match unsafe { libc::poll(&raw mut poll, 1, millis) } {
+        -1 => {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                Ok(false)
+            } else {
+                Err(error)
+            }
+        }
+        0 => Ok(false),
+        _ => Ok(true),
+    }
+}
+
+/// The hub's socket is gone or is no longer the one it bound. Any other
+/// failure to look (a transient error) is not a reason to exit.
+fn socket_lost(socket: &Path, identity: (u64, u64)) -> bool {
+    match fs::symlink_metadata(socket) {
+        Ok(metadata) => (metadata.dev(), metadata.ino()) != identity,
+        Err(error) => error.kind() == io::ErrorKind::NotFound,
+    }
+}
+
+/// Stop every upstream of a hub nobody can reach any more.
+fn stop_for_lost_state(hub: &Arc<Hub>) {
+    let _span = crate::phase_telemetry::span("mcp_hub_state_lost_stop");
+    eprintln!("aethyme mcp hub: its socket is gone; stopping upstreams and exiting");
+    let upstreams: Vec<Arc<Upstream>> = {
+        let mut state = lock(&hub.state);
+        state.stopping = true;
+        state
+            .upstreams
+            .drain()
+            .map(|(_, upstream)| upstream)
+            .collect()
+    };
+    for upstream in upstreams {
+        stop_upstream(hub, &upstream, "state_lost");
+    }
+    hub.wake.notify_all();
 }
 
 fn sooner(deadline: Instant, next: &mut Option<Instant>) {
@@ -1128,19 +1396,69 @@ impl Drop for ConnectionSlot<'_> {
     }
 }
 
+/// The hello line within `deadline` overall: every read gets only the time
+/// that is left, so a client dripping bytes cannot hold a connection (or
+/// anything waiting behind it) open.
+fn read_hello(
+    stream: &UnixStream,
+    reader: &mut BufReader<UnixStream>,
+    deadline: Instant,
+) -> io::Result<Option<Vec<u8>>> {
+    use std::io::BufRead;
+    let mut line = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::from(io::ErrorKind::TimedOut));
+        }
+        stream.set_read_timeout(Some(left))?;
+        let available = match reader.fill_buf() {
+            Ok(available) => available,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if available.is_empty() {
+            return Ok((!line.is_empty()).then_some(line));
+        }
+        if let Some(position) = available.iter().position(|byte| *byte == b'\n') {
+            line.extend_from_slice(&available[..position]);
+            reader.consume(position + 1);
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            return Ok(Some(line));
+        }
+        let length = available.len();
+        line.extend_from_slice(available);
+        reader.consume(length);
+        if line.len() > MAX_HELLO_BYTES {
+            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        }
+    }
+}
+
 fn handle_connection(hub: &Arc<Hub>, mut stream: UnixStream) {
     let open = hub.connections.fetch_add(1, Ordering::AcqRel) + 1;
     let _slot = ConnectionSlot(&hub.connections);
-    if stream.set_read_timeout(Some(HELLO_TIMEOUT)).is_err() {
-        return;
-    }
+    let deadline = Instant::now() + HELLO_TIMEOUT;
+    // The peer is judged first, while it is certainly the process that
+    // connected, and before it can delay anything by being slow to speak.
+    let peer: Result<(), &'static str> = match &hub.config.peers {
+        Some(peers) => peers.inspect(&stream, transport::owner()),
+        None => Ok(()),
+    };
     let Ok(read_half) = stream.try_clone() else {
         return;
     };
     let mut reader = BufReader::new(read_half);
-    let Ok(Some(line)) = read_message(&mut reader) else {
+    let Ok(Some(line)) = read_hello(&stream, &mut reader, deadline) else {
         return;
     };
+    // The deadline covered the hello; later reads wait as long as a client
+    // takes between messages.
+    if stream.set_read_timeout(None).is_err() {
+        return;
+    }
     let Ok(hello) = serde_json::from_slice::<Value>(&line) else {
         return;
     };
@@ -1156,12 +1474,19 @@ fn handle_connection(hub: &Arc<Hub>, mut stream: UnixStream) {
     }
     match hello.get("op").and_then(Value::as_str) {
         Some("status") => {
+            // The counters name servers and refusals: only a peer that may
+            // attach may read them.
+            if let Err(reason) = peer {
+                hub.refuse_attach(&mut stream, "status", reason);
+                return;
+            }
             crate::warn_unrecorded(
                 "answer an MCP hub status request",
                 stream.write_all(&jsonrpc::encode(&status(hub))),
             );
         }
-        Some("attach") => attach(hub, stream, reader, &hello),
+        Some("attach") => attach(hub, stream, reader, &hello, peer),
+        Some("attach_by_name") => attach_by_name(hub, stream, reader, &hello, peer),
         _ => {}
     }
 }
@@ -1242,6 +1567,8 @@ fn status(hub: &Arc<Hub>) -> Value {
         "connections": hub.connections.load(Ordering::Acquire),
         "upstreams": upstreams,
         "http_unverifiable": state.http_unverifiable,
+        "trusted_attach": hub.config.trusted.is_some(),
+        "refusals": state.refusals,
         "unhealthy": unhealthy,
         "counters": counters,
     })
@@ -1307,8 +1634,13 @@ fn spec_from_hello(hello: &Value) -> Option<(String, Spec)> {
 }
 
 fn new_upstream(hub: &Arc<Hub>, key: &str, spec: Spec) -> Arc<Upstream> {
+    new_upstream_in(hub, key, key, spec)
+}
+
+fn new_upstream_in(hub: &Arc<Hub>, key: &str, family: &str, spec: Spec) -> Arc<Upstream> {
     Arc::new(Upstream {
         key: key.to_string(),
+        family: family.to_string(),
         key_short: key[..12].to_string(),
         spec,
         state: Mutex::new(UpstreamState {
@@ -1325,16 +1657,15 @@ fn new_upstream(hub: &Arc<Hub>, key: &str, spec: Spec) -> Arc<Upstream> {
             // Not idle while its first client attaches.
             idle_since: None,
             generation: 0,
-            started_at: None,
-            starting: true,
+            phase: ProcessPhase::Starting,
             backoff: hub.config.initial_backoff,
-            stopped: false,
             lease: None,
             record: None,
             reaped: 0,
             port: None,
             port_lease: None,
             token: None,
+            last_noise_log: None,
         }),
         ready: Condvar::new(),
     })
@@ -1343,22 +1674,118 @@ fn new_upstream(hub: &Arc<Hub>, key: &str, spec: Spec) -> Arc<Upstream> {
 fn attach(
     hub: &Arc<Hub>,
     mut stream: UnixStream,
-    mut reader: BufReader<UnixStream>,
+    reader: BufReader<UnixStream>,
     hello: &Value,
+    peer: Result<(), &'static str>,
+) {
+    let name = hello.get("name").and_then(Value::as_str).unwrap_or("");
+    // A hub outside every sandbox runs a client's argv only for a peer that
+    // is not sandboxed itself (and never when it accepts no commands).
+    if let Err(code) = peer {
+        hub.refuse_attach(&mut stream, name, code);
+        return;
+    }
+    if hello.get("build").and_then(Value::as_str) != Some(build_identity().as_str()) {
+        hub.refuse_attach(&mut stream, name, "build_mismatch");
+        return;
+    }
+    if !hub.config.accept_client_commands {
+        hub.refuse_attach(&mut stream, name, "client_commands_refused");
+        return;
+    }
+    let Some((key, spec)) = spec_from_hello(hello) else {
+        hub.refuse_attach(&mut stream, name, "invalid_attach");
+        return;
+    };
+    attach_spec(hub, stream, reader, key, spec);
+}
+
+/// Attach by name: the client names a server and the hub resolves it from
+/// trusted configuration. The peer is checked first, and nothing the client
+/// sent is ever run (see [`super::hub_trust`]).
+fn attach_by_name(
+    hub: &Arc<Hub>,
+    mut stream: UnixStream,
+    reader: BufReader<UnixStream>,
+    hello: &Value,
+    peer: Result<(), &'static str>,
+) {
+    let name = hello.get("name").and_then(Value::as_str).unwrap_or("");
+    // The peer first: a refused peer learns nothing about the configuration.
+    if let Err(code) = peer {
+        hub.refuse_attach(&mut stream, name, code);
+        return;
+    }
+    let Some(trusted) = &hub.config.trusted else {
+        hub.refuse_attach(&mut stream, name, "by_name_unsupported");
+        return;
+    };
+    if hello.get("build").and_then(Value::as_str) != Some(build_identity().as_str()) {
+        hub.refuse_attach(&mut stream, name, "build_mismatch");
+        return;
+    }
+    let request = match ByName::from_hello(hello) {
+        Ok(request) => request,
+        Err(code) => {
+            hub.refuse_attach(&mut stream, name, code);
+            return;
+        }
+    };
+    let resolved = match trusted.resolver.resolve(&request) {
+        Ok(resolved) => resolved,
+        Err(refusal) => {
+            if !refusal.detail.is_empty() {
+                eprintln!(
+                    "aethyme mcp hub: refused {:?}: {} ({})",
+                    request.name, refusal.detail, refusal.code
+                );
+            }
+            hub.refuse_attach(&mut stream, &request.name, refusal.code);
+            return;
+        }
+    };
+    let Resolved {
+        key,
+        name,
+        argv,
+        cwd,
+        env,
+        http,
+    } = resolved;
+    let (http_path, http_auth) = match http {
+        Some((path, auth)) => (Some(path), Some(auth)),
+        None => (None, None),
+    };
+    let digest = spec_digest(&argv, &cwd, &env, http_path.as_deref(), http_auth.as_ref());
+    attach_spec(
+        hub,
+        stream,
+        reader,
+        key,
+        Spec {
+            name,
+            argv,
+            cwd,
+            env,
+            digest,
+            http_path,
+            http_auth,
+        },
+    );
+}
+
+fn attach_spec(
+    hub: &Arc<Hub>,
+    mut stream: UnixStream,
+    mut reader: BufReader<UnixStream>,
+    key: String,
+    spec: Spec,
 ) {
     let refuse = |stream: &mut UnixStream, reason: &str| {
         crate::warn_unrecorded(
             "refuse an MCP hub attach",
             stream.write_all(&hello_reply(false, Some(reason))),
         );
-    };
-    if hello.get("build").and_then(Value::as_str) != Some(build_identity().as_str()) {
-        refuse(&mut stream, "build_mismatch");
-        return;
-    }
-    let Some((key, spec)) = spec_from_hello(hello) else {
-        refuse(&mut stream, "invalid_attach");
-        return;
     };
     let name = spec.name.clone();
     let digest = spec.digest.clone();
@@ -1418,18 +1845,22 @@ fn attach(
     }
     let http = upstream.spec.http_path.is_some();
     let attached = if http {
-        attach_http_client(hub, &upstream, &mut stream)
+        attach_http_client(hub, &upstream, &mut stream).map(|id| (id, Arc::clone(&upstream)))
     } else {
         attach_client(hub, &upstream, &mut stream, &mut reader)
     };
-    if attached.is_none() {
-        let mut upstream_state = lock(&upstream.state);
-        if upstream_state.clients.is_empty() && !upstream_state.stopped {
+    // A split client left its first upstream without a client of its own.
+    for candidate in [&upstream]
+        .into_iter()
+        .chain(attached.as_ref().map(|(_, used)| used))
+    {
+        let mut upstream_state = lock(&candidate.state);
+        if upstream_state.clients.is_empty() && !upstream_state.phase.stopped() {
             upstream_state.idle_since = Some(Instant::now());
         }
     }
     release_attaching(hub);
-    let Some(client) = attached else {
+    let Some((client, upstream)) = attached else {
         return;
     };
     if http {
@@ -1464,7 +1895,7 @@ fn attach_http_client(
             if let Init::Failed(reason) = &state.init {
                 break Err(reason.clone());
             }
-            if state.stopped {
+            if state.phase.stopped() {
                 break Err("upstream_stopped".to_string());
             }
             if matches!(state.init, Init::Ready(_)) {
@@ -1520,13 +1951,12 @@ fn attach_http_client(
 /// Start a new upstream, outside the hub lock. On failure the key is marked
 /// unhealthy (a later attach starts privately) and waiters are woken.
 fn first_start(hub: &Arc<Hub>, upstream: &Arc<Upstream>) -> Result<(), String> {
-    match start_process(hub, upstream) {
+    match start_with_retry(hub, upstream) {
         Ok(()) => Ok(()),
         Err(reason) => {
             let port_lease = {
                 let mut state = lock(&upstream.state);
-                state.starting = false;
-                state.stopped = true;
+                state.phase.stop();
                 state.init = Init::Failed(reason.clone());
                 state.idle_since = Some(Instant::now());
                 state.port = None;
@@ -1546,14 +1976,53 @@ fn first_start(hub: &Arc<Hub>, upstream: &Arc<Upstream>) -> Result<(), String> {
     }
 }
 
-/// Accept the client, answer its `initialize`, and register it. `None` when
-/// it must start a private server instead (the control line says why).
+/// Accept the client, answer its `initialize`, and register it with the
+/// upstream that serves its protocol version (the given one, or a sibling
+/// started for that version). `None` when it must start a private server
+/// instead (the control line says why).
 fn attach_client(
     hub: &Arc<Hub>,
     upstream: &Arc<Upstream>,
     stream: &mut UnixStream,
     reader: &mut BufReader<UnixStream>,
-) -> Option<ClientId> {
+) -> Option<(ClientId, Arc<Upstream>)> {
+    let mut sibling = None;
+    let attached = attach_client_to(hub, upstream, stream, reader, &mut sibling);
+    if attached.is_none()
+        && let Some(sibling) = sibling
+    {
+        settle_unattached_sibling(hub, &sibling);
+    }
+    attached
+}
+
+/// A sibling a client failed to attach to (it fell back, or the stream
+/// broke) must not outlive its use: one whose initialize failed is stopped
+/// and marked unhealthy, which frees its slot under the cap; any other starts
+/// its idle clock when nothing is attached, so the reaper stops it.
+fn settle_unattached_sibling(hub: &Arc<Hub>, sibling: &Arc<Upstream>) {
+    let failed = match &lock(&sibling.state).init {
+        Init::Failed(reason) => Some(reason.clone()),
+        _ => None,
+    };
+    if let Some(reason) = failed {
+        hub.mark_unhealthy(sibling, &reason);
+        stop_upstream(hub, sibling, &reason);
+        return;
+    }
+    let mut state = lock(&sibling.state);
+    if state.clients.is_empty() && !state.phase.stopped() {
+        state.idle_since = Some(Instant::now());
+    }
+}
+
+fn attach_client_to(
+    hub: &Arc<Hub>,
+    upstream: &Arc<Upstream>,
+    stream: &mut UnixStream,
+    reader: &mut BufReader<UnixStream>,
+    sibling: &mut Option<Arc<Upstream>>,
+) -> Option<(ClientId, Arc<Upstream>)> {
     stream.write_all(&hello_reply(true, None)).ok()?;
     stream.set_read_timeout(Some(FIRST_MESSAGE_TIMEOUT)).ok()?;
     let line = read_message(reader).ok()??;
@@ -1575,13 +2044,42 @@ fn attach_client(
             )),
         );
     };
-    let result = match initialized_result(hub, upstream, requested.as_deref()) {
-        Ok(result) => result,
-        Err(reason) => {
-            fallback(stream, &reason);
-            return None;
+    if requested
+        .as_deref()
+        .is_some_and(|version| !valid_protocol(version))
+    {
+        // Never a key, an event or a process for a value no client sends.
+        fallback(stream, "protocol_version");
+        return None;
+    }
+    let mut upstream = Arc::clone(upstream);
+    let mut split = false;
+    let result = loop {
+        let result = match initialized_result(hub, &upstream, requested.as_deref()) {
+            Ok(result) => result,
+            Err(reason) => {
+                fallback(stream, &reason);
+                return None;
+            }
+        };
+        if split || lock(&upstream.state).protocol == requested {
+            break result;
+        }
+        // Another client's version: it gets an upstream of its own instead of
+        // being refused (and, behind the front door, answered with a 503).
+        match protocol_upstream(hub, &upstream, requested.as_deref()) {
+            Ok(found) => {
+                *sibling = Some(Arc::clone(&found));
+                upstream = found;
+                split = true;
+            }
+            Err(reason) => {
+                fallback(stream, &reason);
+                return None;
+            }
         }
     };
+    let upstream = &upstream;
     stream.set_read_timeout(None).ok()?;
     let (outbox, receiver) = Outbox::new(hub.config.client_queue, hub.config.client_queue_bytes);
     let id = hub.next_client.fetch_add(1, Ordering::Relaxed);
@@ -1592,7 +2090,7 @@ fn attach_client(
             fallback(stream, "protocol_version");
             return None;
         }
-        if state.stopped {
+        if state.phase.stopped() {
             drop(state);
             fallback(stream, "upstream_stopped");
             return None;
@@ -1634,7 +2132,82 @@ fn attach_client(
         .offer(jsonrpc::encode(
             &json!({"jsonrpc": "2.0", "id": client_id, "result": result}),
         ))
-        .then_some(id)
+        .then_some((id, Arc::clone(upstream)))
+}
+
+/// What a client may send as `protocolVersion` and still get an upstream of
+/// its own: 1 to 32 of `[0-9A-Za-z._-]` (real versions are dates).
+fn valid_protocol(version: &str) -> bool {
+    (1..=32).contains(&version.len())
+        && version
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+/// A client-supplied token kept short and printable for an audit event.
+fn printable(text: &str) -> String {
+    text.chars()
+        .filter(char::is_ascii_graphic)
+        .take(32)
+        .collect()
+}
+
+/// The upstream of `base`'s server that speaks `requested`: started on the
+/// first request for that version and shared by every later client of it,
+/// under the same idle reaping, crash backoff and unhealthy marks as any
+/// upstream. `Err(reason)` when the server already has its cap of them, or
+/// the sibling cannot start: the client then falls back as before.
+fn protocol_upstream(
+    hub: &Arc<Hub>,
+    base: &Arc<Upstream>,
+    requested: Option<&str>,
+) -> Result<Arc<Upstream>, String> {
+    let _span = crate::phase_telemetry::span("mcp_hub_protocol_split");
+    // An absent version and a client's literal "none" are different keys.
+    let encoded = requested.map_or_else(|| "-".to_string(), |version| format!("v:{version}"));
+    let version = requested.unwrap_or("none");
+    let digest = Sha256::digest(format!("{}\0{encoded}", base.family).as_bytes());
+    let key = format!("{digest:x}")[..16].to_string() + "~" + &base.family;
+    let created = {
+        let mut state = lock(&hub.state);
+        if state
+            .unhealthy
+            .get(&key)
+            .is_some_and(|(until, _)| *until > Instant::now())
+        {
+            return Err("unhealthy".into());
+        }
+        if let Some(found) = state.upstreams.get(&key) {
+            lock(&found.state).idle_since = None;
+            (Arc::clone(found), false)
+        } else {
+            let siblings = state
+                .upstreams
+                .values()
+                .filter(|upstream| upstream.family == base.family)
+                .count();
+            if siblings >= hub.config.max_protocol_upstreams {
+                return Err("protocol_version".into());
+            }
+            let upstream = new_upstream_in(hub, &key, &base.family, base.spec.clone());
+            state.upstreams.insert(key.clone(), Arc::clone(&upstream));
+            (upstream, true)
+        }
+    };
+    let (upstream, created) = created;
+    if created {
+        first_start(hub, &upstream)?;
+        hub.audit(
+            &upstream,
+            "protocol_split",
+            Some(&format!("protocol_version={}", printable(version))),
+        );
+    }
+    hub.count(&upstream.key, |counters| {
+        counters.name = upstream.spec.name.clone();
+        counters.protocol_splits += 1;
+    });
+    Ok(upstream)
 }
 
 /// The params the hub initializes an upstream with: no client capabilities
@@ -1659,8 +2232,8 @@ fn initialized_result(
     let mut state = lock(&upstream.state);
     loop {
         // While the process starts, wait; the timeout below still applies.
-        if !state.starting && matches!(state.init, Init::NotStarted) {
-            if state.writer.is_none() || state.stopped {
+        if state.phase != ProcessPhase::Starting && matches!(state.init, Init::NotStarted) {
+            if state.writer.is_none() || state.phase.stopped() {
                 return Err("upstream_restarting".into());
             }
             state.protocol = requested.map(str::to_string);
@@ -1768,7 +2341,7 @@ fn dispatch_request(
     }
     if !ready_for_requests(state) {
         // Restarting: hold the request until the upstream is initialized.
-        if !state.stopped && state.held.len() < HELD_LIMIT {
+        if !state.phase.stopped() && state.held.len() < HELD_LIMIT {
             state.held.push((client, message));
             return Dispatch::Handled;
         }
@@ -1896,7 +2469,7 @@ fn client_gone(hub: &Arc<Hub>, upstream: &Arc<Upstream>, client: ClientId, strea
                 let _queued = writer.offer(jsonrpc::encode(&message));
             }
         }
-        if state.clients.is_empty() && !state.stopped {
+        if state.clients.is_empty() && !state.phase.stopped() {
             state.idle_since = Some(Instant::now());
             true
         } else {
@@ -1907,6 +2480,57 @@ fn client_gone(hub: &Arc<Hub>, upstream: &Arc<Upstream>, client: ClientId, strea
     if became_idle {
         hub.wake.notify_all();
     }
+}
+
+/// Attempts at starting one upstream before it is marked unhealthy.
+const MAX_START_ATTEMPTS: u32 = 4;
+
+/// A failure a second try can cure: the OS refused a spawn for the moment
+/// (process or memory pressure), or the host lease registry was busy.
+fn transient_start_failure(reason: &str) -> bool {
+    reason.starts_with("upstream_spawn_failed") || reason == "lease_unavailable"
+}
+
+/// [`start_process`], repeated with backoff after a transient failure, so one
+/// bad moment never marks a server unhealthy (that mark lasts ten minutes
+/// and outlives the hub).
+fn start_with_retry(hub: &Arc<Hub>, upstream: &Arc<Upstream>) -> Result<(), String> {
+    let mut backoff = hub.config.initial_backoff;
+    let mut attempt = 1;
+    loop {
+        let _span = crate::phase_telemetry::span("mcp_hub_start_attempt");
+        match start_process(hub, upstream) {
+            Err(reason)
+                if attempt < MAX_START_ATTEMPTS
+                    && transient_start_failure(&reason)
+                    && !lock(&upstream.state).phase.stopped() =>
+            {
+                drop(_span);
+                hub.count(&upstream.key, |counters| {
+                    counters.name = upstream.spec.name.clone();
+                    counters.start_retries += 1;
+                });
+                hub.audit(upstream, "upstream_start_retry", Some(&reason));
+                thread::sleep(backoff);
+                backoff = (backoff * 2).min(hub.config.max_backoff);
+                attempt += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
+/// The host-lease request id of one start attempt. The pid is part of it:
+/// a start that failed after the generation was chosen is retried with the
+/// same generation, and a registry that remembers the earlier request must
+/// not see the same id with different contents.
+pub(super) fn lease_request_name(
+    hub_pid: u32,
+    key_short: &str,
+    generation: u64,
+    pid: u32,
+) -> String {
+    format!("mcp-upstream-{hub_pid}-{key_short}-{generation}-{pid}")
 }
 
 /// Start (or restart) the upstream process, register its lease and record
@@ -1959,15 +2583,17 @@ fn start_process(hub: &Arc<Hub>, upstream: &Arc<Upstream>) -> Result<(), String>
     let written = Arc::clone(&writer.bytes);
     let installed = {
         let mut state = lock(&upstream.state);
-        if state.stopped {
+        if state
+            .phase
+            .apply(ProcessEvent::Installed(Instant::now()))
+            .is_err()
+        {
             // Stopped (idle or unhealthy) while this one was starting.
             None
         } else {
             state.writer = Some(writer);
             state.pid = Some(pid);
             state.generation = generation;
-            state.started_at = Some(Instant::now());
-            state.starting = false;
             state.lease = lease.take();
             state.record = record.clone();
             if matches!(state.init, Init::NotStarted) && state.initialized_once {
@@ -1990,6 +2616,7 @@ fn start_process(hub: &Arc<Hub>, upstream: &Arc<Upstream>) -> Result<(), String>
         }
         return Err("upstream_stopped".into());
     }
+    let pending = PendingWaiter::new(child, upstream, generation);
     thread::Builder::new()
         .name("mcp-hub-upstream-writer".into())
         .spawn(move || {
@@ -2014,11 +2641,12 @@ fn start_process(hub: &Arc<Hub>, upstream: &Arc<Upstream>) -> Result<(), String>
         .spawn(move || {
             let mut reader = BufReader::new(stdout);
             while let Ok(Some(line)) = read_message(&mut reader) {
-                if let Ok(message) = serde_json::from_slice::<Value>(&line) {
-                    upstream_message(&reader_hub, &reader_upstream, message);
+                match serde_json::from_slice::<Value>(&line) {
+                    Ok(message) => upstream_message(&reader_hub, &reader_upstream, message),
+                    Err(_) => upstream_noise(&reader_hub, &reader_upstream, &line),
                 }
             }
-            let status = child.wait();
+            let status = pending.take().wait();
             upstream_exited(&reader_hub, &reader_upstream, generation, status.ok());
         })
         .map_err(|error| format!("upstream_thread:{error}"))?;
@@ -2229,13 +2857,15 @@ fn start_http_process(hub: &Arc<Hub>, upstream: &Arc<Upstream>, path: &str) -> R
     let record = record_upstream(hub, upstream, pid, generation);
     let installed = {
         let mut state = lock(&upstream.state);
-        if state.stopped {
+        if state
+            .phase
+            .apply(ProcessEvent::Installed(Instant::now()))
+            .is_err()
+        {
             false
         } else {
             state.pid = Some(pid);
             state.generation = generation;
-            state.started_at = Some(Instant::now());
-            state.starting = false;
             state.lease = lease.take();
             state.record = record.clone();
             state.init = Init::Pending;
@@ -2253,12 +2883,13 @@ fn start_http_process(hub: &Arc<Hub>, upstream: &Arc<Upstream>, path: &str) -> R
         }
         return Err("upstream_stopped".into());
     }
+    let pending = PendingWaiter::new(child, upstream, generation);
     let exit_hub = Arc::clone(hub);
     let exit_upstream = Arc::clone(upstream);
     thread::Builder::new()
         .name("mcp-hub-http-upstream".into())
         .spawn(move || {
-            let status = child.wait();
+            let status = pending.take().wait();
             upstream_exited(&exit_hub, &exit_upstream, generation, status.ok());
         })
         .map_err(|error| format!("upstream_thread:{error}"))?;
@@ -2399,7 +3030,7 @@ fn watch_listening(hub: &Arc<Hub>, upstream: &Arc<Upstream>, generation: u64, po
             refusal = probe.refusal();
         }
         let mut state = lock(&upstream.state);
-        if state.generation != generation || state.stopped || state.reaped >= generation {
+        if state.generation != generation || state.phase.stopped() || state.reaped >= generation {
             return;
         }
         if let Some(reason) = refusal.clone()
@@ -2485,7 +3116,7 @@ fn restart_initialize_failed(
     {
         let mut state = lock(&upstream.state);
         if state.generation != generation
-            || state.stopped
+            || state.phase.stopped()
             || !matches!(state.init, Init::Pending)
             || !state.announce_on_ready
         {
@@ -2521,7 +3152,7 @@ fn register_lease(
         return Ok(None);
     }
     let hub_pid = std::process::id();
-    let name = format!("mcp-upstream-{hub_pid}-{}-{generation}", upstream.key_short);
+    let name = lease_request_name(hub_pid, &upstream.key_short, generation, pid);
     let request = crate::HostResourceRequest {
         schema_version: crate::HOST_RESOURCE_REQUEST_SCHEMA_VERSION,
         request_id: name.clone(),
@@ -2566,11 +3197,41 @@ fn release_lease(lease: Option<Lease>) {
     );
 }
 
+/// A line on an upstream's stdout that is not JSON: ignored, counted, and
+/// logged at most once per [`NOISE_LOG_INTERVAL`].
+fn upstream_noise(hub: &Arc<Hub>, upstream: &Arc<Upstream>, line: &[u8]) {
+    hub.count(&upstream.key, |counters| {
+        counters.mcp_upstream_non_json_line += 1;
+    });
+    let due = {
+        let mut state = lock(&upstream.state);
+        let due = state
+            .last_noise_log
+            .is_none_or(|at| at.elapsed() >= NOISE_LOG_INTERVAL);
+        if due {
+            state.last_noise_log = Some(Instant::now());
+        }
+        due
+    };
+    if due {
+        hub.audit(
+            upstream,
+            "upstream_non_json_line",
+            // Never the text: it may hold tokens. Length only.
+            Some(&format!("non_json_line bytes={}", line.len())),
+        );
+    }
+}
+
 /// Route one upstream message (the hub's own initialize reply included).
 fn upstream_message(hub: &Arc<Hub>, upstream: &Arc<Upstream>, message: Value) {
     let mut state = lock(&upstream.state);
+    // Only while the hub's own initialize is outstanding: a later id 0 (a
+    // server answering `notifications/initialized` with an error) is an
+    // unmatched response, never a failed initialize.
     if jsonrpc::kind(&message) == Kind::Response
         && message.get("id").and_then(Value::as_u64) == Some(HUB_INITIALIZE_ID)
+        && matches!(state.init, Init::Pending)
     {
         if message.get("error").is_some() && state.announce_on_ready {
             // A restart that cannot initialize: handled like a crash.
@@ -2669,6 +3330,13 @@ fn upstream_message(hub: &Arc<Hub>, upstream: &Arc<Upstream>, message: Value) {
     let dropped_logs = after.log_messages - before.log_messages;
     let dropped_notifications = after.notifications - before.notifications;
     let failed_resubscribes = after.failed_resubscribes - before.failed_resubscribes;
+    let unmatched = after.unmatched_responses - before.unmatched_responses;
+    if unmatched > 0 {
+        hub.count(&upstream.key, |counters| {
+            counters.mcp_upstream_unmatched_response += unmatched;
+        });
+    }
+    let is_error = is_error && unmatched == 0;
     if is_error
         || refused > 0
         || dropped_logs > 0
@@ -2717,11 +3385,22 @@ fn upstream_exited(
         if state.generation != generation {
             return;
         }
+        // Duplicate or out-of-order exits cannot consume a new lease.
+        let uptime = match state.phase {
+            ProcessPhase::Running(at) => {
+                if state.phase.apply(ProcessEvent::Exited).is_err() {
+                    return;
+                }
+                Some(at.elapsed())
+            }
+            ProcessPhase::Stopped => None,
+            ProcessPhase::Backoff | ProcessPhase::Starting => return,
+        };
         let lease = state.lease.take();
         if let Some(record) = state.record.take() {
             let _removed = fs::remove_file(record);
         }
-        if state.stopped {
+        if state.phase.stopped() {
             drop(state);
             release_lease(lease);
             return;
@@ -2753,13 +3432,7 @@ fn upstream_exited(
             }
         }
         let lost = streams_of(&state, &lost);
-        (
-            failed.len(),
-            state.started_at.map(|at| at.elapsed()),
-            lease,
-            lost,
-            http_ended,
-        )
+        (failed.len(), uptime, lease, lost, http_ended)
     };
     release_lease(lease);
     for stream in lost {
@@ -2807,11 +3480,11 @@ fn upstream_exited(
         .name("mcp-hub-restart".into())
         .spawn(move || {
             thread::sleep(backoff);
-            if lock(&restart_upstream.state).stopped {
+            if lock(&restart_upstream.state).phase.stopped() {
                 return;
             }
             restart_hub.count(&restart_upstream.key, |counters| counters.restarts += 1);
-            if let Err(reason) = start_process(&restart_hub, &restart_upstream) {
+            if let Err(reason) = start_with_retry(&restart_hub, &restart_upstream) {
                 eprintln!(
                     "aethyme mcp hub: {}: restart failed: {reason}",
                     restart_upstream.spec.name
@@ -2820,7 +3493,11 @@ fn upstream_exited(
                 stop_upstream(&restart_hub, &restart_upstream, "restart_failed");
             }
         });
-    crate::warn_unrecorded("schedule an MCP upstream restart", spawned);
+    if let Err(error) = spawned {
+        eprintln!("aethyme mcp hub: scheduling restart failed: {error}");
+        hub.mark_unhealthy(upstream, "restart_thread_failed");
+        stop_upstream(hub, upstream, "restart_thread_failed");
+    }
 }
 
 /// Stop an upstream for good: held requests fail, clients are disconnected,
@@ -2829,8 +3506,7 @@ fn upstream_exited(
 fn stop_upstream(hub: &Arc<Hub>, upstream: &Arc<Upstream>, reason: &str) {
     let (pid, streams, port_lease) = {
         let mut state = lock(&upstream.state);
-        state.stopped = true;
-        state.starting = false;
+        state.phase.stop();
         state.writer = None;
         let held = std::mem::take(&mut state.held);
         for (client, request) in held {
@@ -2871,4 +3547,38 @@ fn stop_upstream(hub: &Arc<Hub>, upstream: &Arc<Upstream>, reason: &str) {
         crate::warn_unrecorded("schedule an MCP upstream kill", spawned);
     }
     hub.audit(upstream, "upstream_stopped", Some(reason));
+}
+
+#[cfg(test)]
+mod process_phase_tests {
+    use super::{Instant, InvalidStateTransition, ProcessEvent, ProcessPhase};
+
+    #[test]
+    fn illegal_transitions_preserve_phase_and_stop_is_terminal() {
+        use ProcessEvent::{Exited, Installed};
+        use ProcessPhase::{Backoff, Running, Starting, Stopped};
+        let now = Instant::now();
+        for (from, installed, exited) in [
+            (Starting, Some(Running(now)), None),
+            (Running(now), None, Some(Backoff)),
+            (Backoff, Some(Running(now)), None),
+            (Stopped, None, None),
+        ] {
+            for (event, expected) in [(Installed(now), installed), (Exited, exited)] {
+                let mut phase = from;
+                let result = phase.apply(event);
+                if let Some(to) = expected {
+                    assert_eq!(result, Ok(()));
+                    assert_eq!(phase, to);
+                } else {
+                    assert_eq!(result, Err(InvalidStateTransition { from, event }));
+                    assert_eq!(phase, from);
+                }
+            }
+            let mut phase = from;
+            phase.stop();
+            phase.stop();
+            assert_eq!(phase, Stopped);
+        }
+    }
 }

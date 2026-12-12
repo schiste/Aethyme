@@ -61,6 +61,7 @@ impl GraphStore {
     /// `.aethyme/` or initialize an empty DB. Query commands should fail with
     /// a clear error if the materialized store has not been built yet.
     pub fn open_read_only(repo_root: &Path) -> Result<ReadOnlyGraphStore, GraphStoreError> {
+        let _span = crate::phase_spans::span("graph_store_open");
         ReadOnlyGraphStore::open(repo_root)
     }
 

@@ -1435,18 +1435,7 @@ pub(super) fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-pub(super) fn tail_lines(text: &str, limit: usize) -> Vec<String> {
-    let mut lines: Vec<String> = text
-        .lines()
-        .map(str::trim_end)
-        .filter(|line| !line.is_empty())
-        .map(str::to_string)
-        .collect();
-    if lines.len() > limit {
-        lines = lines.split_off(lines.len() - limit);
-    }
-    lines
-}
+pub(super) use crate::bounded_output::tail_lines;
 
 #[derive(Clone)]
 pub(super) struct RepairStepSpec {

@@ -44,7 +44,7 @@
 [[gate]]
 name = "local-preflight"
 triggers = ["**"]
-command = 'set -eu; base="${AETHYME_GATE_BASE_COMMIT:-HEAD^}"; git diff --check "$base" HEAD; cargo fmt --all --check --manifest-path packages/aethyme/rust/Cargo.toml'
+command = 'set -eu; base="${AETHYME_GATE_BASE_COMMIT:-HEAD^}"; git diff --check "$base" HEAD; python3 .github/scripts/check-rust-reachability.py; cargo fmt --all --check --manifest-path packages/aethyme/rust/Cargo.toml'
 cost = 1
 cache = false
 timeout_seconds = 120
@@ -114,9 +114,8 @@ triggers = ["packages/aethyme-eval/**"]
 #     `packages/aethyme/scripts/prepush-selection.sh` picks: the repository
 #     lint suites, the modules with the most failing CI runs per second, and
 #     the modules the change touches, within 15% of suite time;
-#   push to main (Aethyme Gates): the changed crates and their reverse
-#     dependencies, sharded, plus lint, examples and doctests;
-#   release (a version bump, or a dispatch): the whole workspace.
+#   Aethyme Gates (a release tag push, or a dispatch): the whole workspace,
+#     sharded, plus lint, examples and doctests; a merge to main runs none;
 # Measured on 845 failing pull-request runs (2026-09-10 to 2026-11-08): 45%
 # failed before any test ran (293 compile, 44 fmt, 42 clippy), which the
 # compile and format steps here catch, and the test selection caught 89% of
@@ -320,7 +319,7 @@ cost = 1
 timeout_seconds = 600
 # Outwaits the longest holder of rust-workspace-v3; see `fast-guards`.
 resource_wait_seconds = 7500
-triggers = [".github/workflows/**"]
+triggers = [".github/workflows/**", ".github/actions/**"]
 
 [gate.managed_cache]
 key = "rust-workspace-v3"

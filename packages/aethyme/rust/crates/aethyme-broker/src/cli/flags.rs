@@ -45,6 +45,7 @@ pub(super) const VALUE_FLAGS: &[&str] = &[
     "--grant-out",
     "--head",
     "--id",
+    "--idle-hours",
     "--keep-days",
     "--key",
     "--kind",
@@ -296,6 +297,18 @@ pub(super) const FLAG_RULES: &[(&str, &[&str])] = &[
             "--dry-run",
         ],
     ),
+    (
+        "review boundary-check",
+        &[
+            "--base",
+            "--head",
+            "--pr",
+            "--repo",
+            "--label",
+            "--worktree-policy",
+            "--report-existing",
+        ],
+    ),
     ("review ledger", &["--repo", "--pr"]),
     (
         "review state",
@@ -364,7 +377,10 @@ pub(super) const FLAG_RULES: &[(&str, &[&str])] = &[
     ),
     ("resources plan", &["--wait", "--grant-out"]),
     ("resources explain", &["--wait", "--grant-out"]),
-    ("resources pressure", &[]),
+    (
+        "resources pressure",
+        &["--reclaim-mcp", "--idle-hours", "--apply"],
+    ),
     ("resources acquire", &["--wait", "--grant-out"]),
     ("resources run", &["--wait", "--cleanup-command", "--"]),
     (
@@ -485,6 +501,7 @@ pub(super) const FLAG_RULES: &[(&str, &[&str])] = &[
     ("advisories metrics", &[]),
     ("exposures plan", &[]),
     ("exposures apply", &["--session", "--confirm"]),
+    ("main-checkout rescue", &["--apply", "--fetch"]),
     (
         "note send",
         &[

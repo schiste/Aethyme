@@ -133,10 +133,6 @@ serde_json = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-# serde_json is used by tests to inspect the JSON shape of produced
-# Node values (e.g., to assert visibility="private" without exposing
-# accessors on every per-kind struct just for testing).
-serde_json = { workspace = true }
 
 [lints]
 workspace = true

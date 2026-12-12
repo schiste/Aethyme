@@ -1144,25 +1144,7 @@ fn mint_project_id() -> Result<String, Failure> {
     Ok(base32_lower(&bytes))
 }
 
-/// RFC 4648 base32, lowercase, unpadded.
-fn base32_lower(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
-    let mut out = String::new();
-    let mut buffer = 0_u32;
-    let mut bits = 0;
-    for byte in bytes {
-        buffer = (buffer << 8) | u32::from(*byte);
-        bits += 8;
-        while bits >= 5 {
-            bits -= 5;
-            out.push(ALPHABET[((buffer >> bits) & 31) as usize] as char);
-        }
-    }
-    if bits > 0 {
-        out.push(ALPHABET[((buffer << (5 - bits)) & 31) as usize] as char);
-    }
-    out
-}
+use crate::collaboration_identity_store::base32_lower;
 
 /// The worktree `aethyme collab` runs in: `--repo` or the current
 /// directory's checkout (a session worktree or the main checkout).

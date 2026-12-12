@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::agents::render_agents_document;
-use crate::deploy::{ensure_no_symlink_in_path, ensure_settings_hook, SETTINGS_FILE, TARGETS};
+use crate::artifact::{ensure_no_symlink_in_path, TARGETS};
+use crate::bridge::upsert_block;
+pub use crate::bridge::{BRIDGE_BEGIN, BRIDGE_BLOCK, BRIDGE_END};
+use crate::deploy::{ensure_settings_hook, is_executable, settings_has_hook, SETTINGS_FILE};
 use crate::onboarding::{
     expected_onboarding_files, ACT_CLAUDE_PATH, ACT_CODEX_PATH, ONBOARDING_CLAUDE_PATH,
     ONBOARDING_CODEX_PATH,
@@ -13,18 +16,6 @@ use crate::PLACEHOLDER;
 
 pub const LOCAL_MARKER_PATH: &str = ".aethyme/local/enabled";
 pub const LOCAL_POLICY_PATH: &str = ".aethyme/local/AGENTS.md";
-pub const BRIDGE_BEGIN: &str = "<!-- aethyme-local:begin -->";
-pub const BRIDGE_END: &str = "<!-- aethyme-local:end -->";
-
-pub const BRIDGE_BLOCK: &str = r#"<!-- aethyme-local:begin -->
-## Optional local Aethyme activation
-
-Before repository work, check whether `.aethyme/local/enabled` exists. If it
-does, read `.aethyme/local/AGENTS.md` and follow that complete policy as
-mandatory. If it does not exist, continue normally: do not run Aethyme, probe
-for its binary, install it, or mention its absence.
-<!-- aethyme-local:end -->"#;
-
 const EXCLUDE_BEGIN: &str = "# aethyme-local:begin";
 const EXCLUDE_END: &str = "# aethyme-local:end";
 /// Everything local-only deployment writes into the clone but must never show
@@ -93,7 +84,7 @@ pub fn install_bridge(repo: &Path) -> Result<Vec<LocalAction>, String> {
         .into_iter()
         .map(|relative| {
             let path = repo.join(relative);
-            let existing = std::fs::read_to_string(&path).unwrap_or_default();
+            let existing = read_optional(&path)?.unwrap_or_default();
             let updated = upsert_block(&existing, BRIDGE_BEGIN, BRIDGE_END, BRIDGE_BLOCK)?;
             let action = if existing == updated {
                 "unchanged"
@@ -120,42 +111,6 @@ pub fn bridge_installed(repo: &Path) -> bool {
             .map(|text| text.contains(BRIDGE_BLOCK))
             .unwrap_or(false)
     })
-}
-
-/// Remove the exact inert bridge when it is the only appended extension to a
-/// generated policy. The returned policy is normalized to one trailing
-/// newline, matching generated-policy receipt hashing.
-pub(crate) fn strip_appended_bridge(content: &str) -> Option<String> {
-    if content.matches(BRIDGE_BEGIN).count() != 1 || content.matches(BRIDGE_END).count() != 1 {
-        return None;
-    }
-    let start = content.find(BRIDGE_BEGIN)?;
-    let end_start = content.find(BRIDGE_END)?;
-    if end_start < start {
-        return None;
-    }
-    let end = end_start + BRIDGE_END.len();
-    if &content[start..end] != BRIDGE_BLOCK || !content[end..].trim().is_empty() {
-        return None;
-    }
-    let prefix = content[..start].strip_suffix("\n\n")?;
-    Some(normalize_trailing_newline(prefix.trim_end().to_string()))
-}
-
-pub(crate) fn bridge_block_is_valid(content: &str) -> bool {
-    let has_begin = content.contains(BRIDGE_BEGIN);
-    let has_end = content.contains(BRIDGE_END);
-    if !has_begin && !has_end {
-        return true;
-    }
-    strip_appended_bridge(content).is_some()
-}
-
-pub(crate) fn preserve_appended_bridge(existing: &str, generated: &str) -> Result<String, String> {
-    if strip_appended_bridge(existing).is_none() || generated.contains(BRIDGE_BLOCK) {
-        return Ok(generated.to_string());
-    }
-    upsert_block(generated, BRIDGE_BEGIN, BRIDGE_END, BRIDGE_BLOCK)
 }
 
 pub fn prepare(repo: &Path) -> Result<(), String> {
@@ -253,8 +208,8 @@ pub fn verify(repo: &Path) -> Result<Vec<String>, String> {
         Err(_) => problems.push(format!("missing {LOCAL_POLICY_PATH}")),
     }
 
-    for (relative, _) in expected_onboarding_files(repo)? {
-        if !repo.join(&relative).is_file() {
+    for relative in crate::onboarding::ONBOARDING_TARGETS {
+        if !repo.join(relative).is_file() {
             problems.push(format!("missing {relative}"));
         }
     }
@@ -264,30 +219,34 @@ pub fn verify(repo: &Path) -> Result<Vec<String>, String> {
         }
     }
     match std::fs::read_to_string(repo.join(SETTINGS_FILE)) {
-        Ok(text) if text.contains(".claude/hooks/aethyme-load-context.sh") => {}
+        Ok(text)
+            if crate::pyjson::loads(&text).is_ok_and(|settings| settings_has_hook(&settings)) => {}
         Ok(_) => problems.push(format!(
             "{SETTINGS_FILE} does not wire the SessionStart hook"
         )),
         Err(_) => problems.push(format!("missing {SETTINGS_FILE}")),
     }
-    for relative in [
+    let checks = [
         LOCAL_MARKER_PATH,
         LOCAL_POLICY_PATH,
         ".codex/skills/aethyme/SKILL.md",
         ".claude/skills/aethyme/SKILL.md",
         SETTINGS_FILE,
-    ] {
-        if repo.join(relative).exists() && !git_ignored(repo, relative)? {
-            problems.push(format!("local artifact is not Git-ignored: {relative}"));
-        }
+    ];
+    let existing: Vec<_> = checks
+        .into_iter()
+        .filter(|path| repo.join(path).exists())
+        .collect();
+    for relative in unignored_targets(repo, &existing)? {
+        problems.push(format!("local artifact is not Git-ignored: {relative}"));
     }
     Ok(problems)
 }
 
 fn refuse_tracked_local_targets(repo: &Path) -> Result<(), String> {
-    let mut targets = expected_onboarding_files(repo)?
+    let mut targets = crate::onboarding::ONBOARDING_TARGETS
         .into_iter()
-        .map(|(path, _)| path)
+        .map(str::to_owned)
         .collect::<Vec<_>>();
     targets.extend(
         TARGETS
@@ -297,10 +256,7 @@ fn refuse_tracked_local_targets(repo: &Path) -> Result<(), String> {
     );
     targets.extend([LOCAL_MARKER_PATH.into(), LOCAL_POLICY_PATH.into()]);
     targets.push(SETTINGS_FILE.into());
-    let tracked = targets
-        .into_iter()
-        .filter(|path| git_tracked(repo, path).unwrap_or(false))
-        .collect::<Vec<_>>();
+    let tracked = tracked_targets(repo, &targets)?;
     if tracked.is_empty() {
         Ok(())
     } else {
@@ -326,46 +282,12 @@ fn ensure_local_excludes(repo: &Path) -> Result<(), String> {
     } else {
         repo.join(reported)
     };
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let existing = read_optional(&path)?.unwrap_or_default();
     let updated = upsert_block(&existing, EXCLUDE_BEGIN, EXCLUDE_END, &exclude_block())?;
     if existing != updated {
         write_file(&path, &updated)?;
     }
     Ok(())
-}
-
-fn upsert_block(existing: &str, begin: &str, end: &str, block: &str) -> Result<String, String> {
-    match (existing.find(begin), existing.find(end)) {
-        (Some(start), Some(end_start)) if end_start >= start => {
-            let end_index = end_start + end.len();
-            let mut updated = String::with_capacity(existing.len() + block.len());
-            updated.push_str(&existing[..start]);
-            updated.push_str(block);
-            updated.push_str(&existing[end_index..]);
-            Ok(normalize_trailing_newline(updated))
-        }
-        (None, None) => {
-            let mut updated = existing.trim_end().to_string();
-            if !updated.is_empty() {
-                updated.push_str("\n\n");
-            }
-            updated.push_str(block);
-            Ok(normalize_trailing_newline(updated))
-        }
-        _ => Err(format!(
-            "malformed managed block: expected both {begin} and {end}"
-        )),
-    }
-}
-
-fn normalize_trailing_newline(mut text: String) -> String {
-    while text.ends_with("\n\n") {
-        text.pop();
-    }
-    if !text.ends_with('\n') {
-        text.push('\n');
-    }
-    text
 }
 
 fn write_local_target(
@@ -377,7 +299,7 @@ fn write_local_target(
 ) -> Result<LocalAction, String> {
     let path = repo.join(relative);
     ensure_no_symlink_in_path(repo, &path)?;
-    let existing = std::fs::read_to_string(&path).ok();
+    let existing = read_optional(&path)?;
     let action = if existing.as_deref() == Some(content) {
         "unchanged"
     } else if path.exists() {
@@ -401,16 +323,20 @@ fn write_local_target(
     })
 }
 
+fn read_optional(path: &Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
+}
+
 fn write_file(path: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("{}: {error}", parent.display()))?;
     }
     std::fs::write(path, content).map_err(|error| format!("{}: {error}", path.display()))
-}
-
-fn is_executable(relative: &str) -> bool {
-    relative.ends_with(".sh") || relative.ends_with("aethyme-explore")
 }
 
 fn ensure_executable(path: &Path) -> Result<(), String> {
@@ -434,27 +360,113 @@ fn ensure_executable(path: &Path) -> Result<(), String> {
     }
 }
 
-fn git_tracked(repo: &Path, relative: &str) -> Result<bool, String> {
+fn tracked_targets(repo: &Path, targets: &[String]) -> Result<Vec<String>, String> {
     let output = Command::new("git")
-        .args(["ls-files", "--error-unmatch", "--", relative])
+        .args(["ls-files", "-z", "--"])
+        .args(targets)
         .current_dir(repo)
         .output()
-        .map_err(|error| format!("inspect tracked path {relative}: {error}"))?;
-    Ok(output.status.success())
+        .map_err(|error| format!("inspect tracked targets: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "inspect tracked targets: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let names: Vec<_> = output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+        .collect();
+    Ok(targets
+        .iter()
+        .filter(|target| {
+            names.iter().any(|name| {
+                *name == target.as_bytes()
+                    || name
+                        .strip_prefix(target.as_bytes())
+                        .is_some_and(|suffix| suffix.starts_with(b"/"))
+            })
+        })
+        .cloned()
+        .collect())
 }
 
-fn git_ignored(repo: &Path, relative: &str) -> Result<bool, String> {
-    let status = Command::new("git")
-        .args(["check-ignore", "--quiet", "--", relative])
+// All names here are fixed ASCII deploy targets. Status 1 means no
+// matches, while other nonzero statuses indicate a Git failure.
+fn unignored_targets<'a>(repo: &Path, targets: &[&'a str]) -> Result<Vec<&'a str>, String> {
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let output = Command::new("git")
+        .args(["check-ignore", "--"])
+        .args(targets)
         .current_dir(repo)
-        .status()
-        .map_err(|error| format!("inspect ignored path {relative}: {error}"))?;
-    Ok(status.success())
+        .output()
+        .map_err(|error| format!("inspect ignored targets: {error}"))?;
+    if !matches!(output.status.code(), Some(0 | 1)) {
+        return Err(format!(
+            "inspect ignored targets: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let ignored = String::from_utf8(output.stdout)
+        .map_err(|error| format!("inspect ignored targets: {error}"))?;
+    Ok(targets
+        .iter()
+        .copied()
+        .filter(|target| !ignored.lines().any(|name| name == *target))
+        .collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tracked_targets_preserve_request_order_and_fail_on_git_errors() {
+        let dir = std::env::temp_dir().join(format!("tracked-targets-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let paths = vec!["z".to_owned(), "not tracked".to_owned(), "a".to_owned()];
+        assert!(tracked_targets(&dir, &paths).is_err());
+        assert!(unignored_targets(&dir, &["a"]).is_err());
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&dir)
+            .status()
+            .unwrap()
+            .success());
+        for path in &paths {
+            std::fs::write(dir.join(path), "").unwrap();
+        }
+        assert!(Command::new("git")
+            .args(["add", "--", "a", "z"])
+            .current_dir(&dir)
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(tracked_targets(&dir, &paths).unwrap(), ["z", "a"]);
+        std::fs::write(dir.join(".gitignore"), "private").unwrap();
+        assert_eq!(unignored_targets(&dir, &["private", "z"]).unwrap(), ["z"]);
+        assert_eq!(unignored_targets(&dir, &["a"]).unwrap(), ["a"]);
+        assert!(unignored_targets(&dir, &[]).unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unreadable_policy_is_never_replaced() {
+        let dir = std::env::temp_dir().join(format!("bridge-read-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("AGENTS.md");
+        std::fs::write(&path, [255]).unwrap();
+        assert!(install_bridge(&dir).unwrap_err().contains("AGENTS.md"));
+        assert!(write_local_target(&dir, "AGENTS.md", "replacement", true, false).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), [255]);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(read_optional(&path).unwrap(), None);
+        std::fs::remove_dir(&dir).unwrap();
+    }
+    use crate::bridge::{bridge_block_is_valid, strip_appended_bridge};
 
     /// A local-only deployment's whole claim is that the clone is unchanged, so
     /// every file it writes has to be excluded. A target that is not is not a

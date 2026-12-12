@@ -965,7 +965,13 @@ mod tests {
         let (_owner, deep) = long_scratch();
         let base = short_base();
         let bases = [base.path().to_path_buf()];
-        for script in ["exit 0", "exit 3", "sleep 5"] {
+        // Replace the shell for the timeout case. Killing only a waiting
+        // shell leaves sleep holding the test harness output descriptors.
+        for (script, expected_code) in [
+            ("exit 0", Some(0)),
+            ("exit 3", Some(3)),
+            ("exec sleep 5", None),
+        ] {
             let empty = CommandTemp::create_in(&deep, &bases, false).unwrap();
             let empty_run = empty.run_dir();
             let full = CommandTemp::create_in(&deep, &bases, false).unwrap();
@@ -978,18 +984,18 @@ mod tests {
             full.apply(&mut child);
             let mut child = child.spawn().unwrap();
             let deadline = Instant::now() + Duration::from_secs(2);
-            loop {
-                if child.try_wait().unwrap().is_some() {
-                    break;
+            let (status, timed_out) = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break (status, false);
                 }
                 if Instant::now() >= deadline {
-                    // The timeout path: kill and reap, then drop.
                     child.kill().unwrap();
-                    child.wait().unwrap();
-                    break;
+                    break (child.wait().unwrap(), true);
                 }
                 std::thread::sleep(Duration::from_millis(20));
-            }
+            };
+            assert_eq!(timed_out, expected_code.is_none(), "{script}");
+            assert_eq!(status.code(), expected_code, "{script}");
             drop(empty);
             drop(full);
             assert!(!empty_run.exists(), "{script}: empty run removed");

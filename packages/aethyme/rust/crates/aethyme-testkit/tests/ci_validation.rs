@@ -25,8 +25,9 @@ fn block<'a>(text: &'a str, header: &str) -> Vec<&'a str> {
         .collect()
 }
 
-/// CI runs on merged main. The contract check is the one exception, because its
-/// verdict is only useful before the merge.
+/// Heavy CI runs only when a release is cut. The pull-request lanes are the
+/// ones whose verdict is only useful before the merge: the contract check, and
+/// the secret scan of the added lines (one light Gitleaks job).
 #[test]
 fn pull_requests_trigger_only_the_contract_check() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -45,18 +46,21 @@ fn pull_requests_trigger_only_the_contract_check() {
             triggered.push(path.file_name().unwrap().to_string_lossy().into_owned());
         }
     }
-    assert_eq!(triggered, ["cross-process-contract.yml"]);
+    triggered.sort();
+    assert_eq!(
+        triggered,
+        ["cross-process-contract.yml", "secret-check.yml"]
+    );
 
-    // Each workflow that left the pull-request lane can still be run by hand on
-    // a branch, and on main. The tap's dispatch publishes, so its branch-free
-    // rehearsal stays on push.
-    for name in ["oss-ci.yml", "release-targets.yml"] {
+    // Heavy work runs only when a release is cut, never on a merge to main.
+    // OSS CI, Aethyme Gates and the release targets run by hand on a branch;
+    // release.yml dispatches OSS CI as its suite. The tap's dispatch publishes, so its
+    // branch-free rehearsal (one light job, path-filtered) stays on push.
+    for name in ["oss-ci.yml", "release-targets.yml", "aethyme-gates.yml"] {
         let text = workflow(name);
-        let on = block(&text, "on:");
-        assert!(on.contains(&"  workflow_dispatch:"), "{name}");
-        assert!(on.contains(&"  push:"), "{name}");
+        assert_eq!(block(&text, "on:"), ["  workflow_dispatch:"], "{name}");
     }
-    // Merges to main run Linux only. The Windows smoke runs on request; a
+    // The Windows smoke runs on request; a
     // release tag builds and smokes the Windows zip in release.yml.
     assert_eq!(
         block(&workflow("windows-release.yml"), "on:"),
@@ -107,14 +111,7 @@ fn main_guards_the_generated_policy_on_push() {
 #[test]
 fn main_has_one_automatic_full_workspace_owner() {
     let oss = workflow("oss-ci.yml");
-    assert_eq!(
-        block(&oss, "on:"),
-        [
-            "  push:",
-            "    branches: [\"main\", \"master\"]",
-            "  workflow_dispatch:"
-        ]
-    );
+    assert_eq!(block(&oss, "on:"), ["  workflow_dispatch:"]);
     // `rust-tests` keeps the required check name. The suite itself is built
     // once into a nextest archive and run in ten hash partitions; the verdict
     // job requires the build, every shard and the performance controls.
@@ -238,14 +235,10 @@ fn main_has_one_automatic_full_workspace_owner() {
     );
 
     let gates = workflow("aethyme-gates.yml");
-    assert_eq!(
-        block(&gates, "on:"),
-        [
-            "  push:",
-            "    branches: [\"main\", \"master\"]",
-            "  workflow_dispatch:"
-        ]
-    );
+    assert_eq!(block(&gates, "on:"), ["  workflow_dispatch:"]);
+    // Nothing picks a narrower scope: no event or ref decides it.
+    assert!(gates.contains("echo \"scope=full\" >> \"$GITHUB_OUTPUT\""));
+    assert!(!gates.contains("scope=changed"));
     let job = block(&gates, "  gates:");
     // Unless a pull-request run already tested this exact tree, every gate
     // runs (`main_skips_only_the_gates_a_pr_run_tested_on_the_same_tree`), and
@@ -513,11 +506,7 @@ fn main_skips_only_the_gates_a_pr_run_tested_on_the_same_tree() {
     // and every non-PR event runs the full suite.
     assert_eq!(
         block(&oss, "on:"),
-        [
-            "  push:",
-            "    branches: [\"main\", \"master\"]",
-            "  workflow_dispatch:"
-        ],
+        ["  workflow_dispatch:"],
         "workflow_dispatch must declare no inputs"
     );
     for line in oss
@@ -942,18 +931,24 @@ fn macos_nightly_warms_the_release_test_cache() {
     assert!(!warm.contains("needs:"));
 }
 
-/// The release builds start beside the gate wait, so publication is gated by
-/// what the publishing jobs need, not by what the builds wait for.
+/// The fast gates, the suite and the builds all start with the run, so
+/// publication is gated by what the publishing jobs need, not by what the
+/// builds wait for.
 #[test]
-fn release_builds_overlap_the_gate_wait_and_publication_requires_it() {
+fn release_builds_overlap_the_gates_and_publication_requires_them() {
     let release = workflow("release.yml");
-    for job in ["  build:", "  build-windows:"] {
+    for job in [
+        "  build-macos-aarch64:",
+        "  build-macos-x86_64:",
+        "  build:",
+        "  build-windows:",
+    ] {
         let body = block(&release, job);
         assert!(
             !body
                 .iter()
                 .any(|line| line.trim_start().starts_with("needs:")),
-            "{job} must not wait for verify-green-main"
+            "{job} must not wait for the gates"
         );
         // Builds publish nothing: no secrets, no OIDC, no write scope, no
         // release upload; artifacts go to the workflow run only.
@@ -977,17 +972,177 @@ fn release_builds_overlap_the_gate_wait_and_publication_requires_it() {
         ["  actions: read", "  contents: read"]
     );
 
-    let attach = block(&release, "  release:");
-    assert!(attach.contains(&"    needs: [verify-green-main, build, build-windows]"));
+    // Two-phase publication: macOS arm64 first, from the gates and the aarch64
+    // darwin build alone; the full release signs and attaches the Intel
+    // archive and the rest, with the signed manifest, once every target is
+    // built and the macOS release exists.
+    let publish_if =
+        &"    if: ${{ success() && github.event_name == 'push' && github.ref_type == 'tag' }}";
+    let macos_release = block(&release, "  release-macos:");
+    assert!(macos_release.contains(
+        &"    needs: [verify-release-source, fast-gates, cosign-installer-smoke, suite, build-macos-aarch64]"
+    ));
+    assert!(macos_release.contains(publish_if));
     assert!(
-        attach.contains(&"    if: ${{ success() && needs.verify-green-main.result == 'success' }}")
+        !macos_release.iter().any(|line| line.contains("needs:")
+            && (line.contains("build,")
+                || line.contains("build-windows")
+                || line.contains("build-macos-x86_64")
+                || line.contains(", build]"))),
+        "the macOS release must not wait for the Intel, Linux or Windows builds"
     );
+    let attach = block(&release, "  release:");
+    assert!(attach.contains(
+        &"    needs: [verify-release-source, fast-gates, cosign-installer-smoke, suite, build-macos-aarch64, build-macos-x86_64, build, build-windows, release-macos]"
+    ));
+    assert!(attach.contains(publish_if));
+    // The five-target requirement of the signed manifest is unchanged.
+    assert!(
+        attach
+            .iter()
+            .any(|line| line.contains("test \"$tar_count\" = \"5\""))
+    );
+    // Each darwin build is its own job (matrix entries cannot be depended on
+    // one by one, and phase one must need the aarch64 build alone), and the
+    // Linux builds hold no darwin target.
+    let aarch64_build = block(&release, "  build-macos-aarch64:").join("\n");
+    assert!(aarch64_build.contains("target: aarch64-apple-darwin"));
+    assert!(!aarch64_build.contains("x86_64"));
+    let intel_build = block(&release, "  build-macos-x86_64:").join("\n");
+    assert!(intel_build.contains("target: x86_64-apple-darwin"));
+    assert!(!intel_build.contains("aarch64"));
+    for darwin_build in [&aarch64_build, &intel_build] {
+        assert!(!darwin_build.contains("linux") && !darwin_build.contains("windows"));
+        assert!(!darwin_build.contains("matrix"));
+    }
+    // Phase two signs and attaches the Intel archive with the same cosign
+    // steps; phase one carries the aarch64 archive only.
+    let phase_one = block(&release, "  release-macos:").join("\n");
+    assert!(phase_one.contains("--name aethyme-aarch64-apple-darwin"));
+    assert!(!phase_one.contains("x86_64-apple-darwin"));
+    assert!(attach.join("\n").contains("-x86_64-apple-darwin.tar.gz"));
+    let linux_build = block(&release, "  build:").join("\n");
+    assert!(!linux_build.contains("apple-darwin"));
+    // Every heavy job has a timeout, and no job asks for a larger runner.
+    for job in [
+        "  build-macos-aarch64:",
+        "  build-macos-x86_64:",
+        "  build:",
+        "  build-windows:",
+        "  release-macos:",
+        "  release:",
+    ] {
+        assert!(
+            block(&release, job)
+                .iter()
+                .any(|line| line.trim_start().starts_with("timeout-minutes:")),
+            "{job} needs a timeout"
+        );
+    }
+    for line in release.lines().filter(|line| line.contains("runs-on:")) {
+        for paid in [
+            "xlarge", "-large", "-4-core", "-8-core", "-16-core", "-cores", "larger",
+        ] {
+            assert!(!line.contains(paid), "paid or larger runner: {line}");
+        }
+    }
+
+    // The gates themselves start with the run and publish nothing.
+    for job in [
+        "  fast-gates:",
+        "  cosign-installer-smoke:",
+        "  suite:",
+        "  verify-release-source:",
+    ] {
+        assert!(
+            !block(&release, job)
+                .iter()
+                .any(|line| line.trim_start().starts_with("needs:")),
+            "{job} must start with the run"
+        );
+    }
+    // A failed fast gate takes the whole run down, including the suite, from a
+    // job of its own: the gates hold no write scope.
+    // The gates' steps live in release-fast-gates.yml, which release.yml calls
+    // as its `fast-gates` job and a branch dispatch runs before the tag.
+    let call = block(&release, "  fast-gates:").join("\n");
+    assert!(call.contains("uses: ./.github/workflows/release-fast-gates.yml"));
+    assert!(!call.contains("actions: write") && !call.contains("secrets"));
+    let gates_file = workflow("release-fast-gates.yml");
+    assert_eq!(
+        block(&gates_file, "on:")
+            .iter()
+            .filter(|line| line.starts_with("  w"))
+            .collect::<Vec<_>>(),
+        [&"  workflow_call:", &"  workflow_dispatch:"],
+        "the fast gates are callable and dispatchable on a branch, nothing else"
+    );
+    assert_eq!(block(&gates_file, "permissions:"), ["  contents: read"]);
+    assert!(
+        gates_file.contains("save-if: false") && !gates_file.contains("save-if: true"),
+        "the fast gates restore caches and never write them"
+    );
+    let fast = block(&gates_file, "  fast-gates:").join("\n");
+    assert!(fast.contains("fail-fast: true"));
+    assert!(!fast.contains("actions: write") && !fast.contains("gh run cancel"));
+    // Fail fast: one canceller per watched job, each needing only that job, so
+    // the first failure cancels the run at once instead of after the slowest
+    // job. A single canceller needing everything would wait for all of them.
+    for watched in [
+        "fast-gates",
+        "cosign-installer-smoke",
+        "suite",
+        "verify-release-source",
+        "build-macos-aarch64",
+        "build-macos-x86_64",
+        "build",
+        "build-windows",
+    ] {
+        let cancel = block(&release, &format!("  cancel-after-{watched}:")).join("\n");
+        assert!(
+            cancel.contains(&format!("needs: [{watched}]\n"))
+                || cancel.contains(&format!("needs: [{watched}]")),
+            "cancel-after-{watched} must need only {watched}"
+        );
+        assert!(cancel.contains("if: ${{ failure() }}"));
+        assert!(cancel.contains("actions: write"));
+        assert!(cancel.contains("gh run cancel \"$GITHUB_RUN_ID\""));
+        assert_eq!(
+            cancel.matches("needs:").count(),
+            1,
+            "cancel-after-{watched} must have a single needs line"
+        );
+        assert!(
+            !cancel
+                .lines()
+                .any(|line| line.contains("needs:") && line.contains(',')),
+            "cancel-after-{watched} must not wait for several jobs"
+        );
+    }
+    assert!(!release.contains("cancel-on-failure:"));
+    assert!(fast.contains("cargo fmt --all -- --check"));
+    assert!(fast.contains("cargo clippy --locked --workspace --all-targets -- -D warnings"));
+    let suite = block(&release, "  suite:").join("\n");
+    assert!(suite.contains("gh workflow run oss-ci.yml"));
+    assert!(suite.contains("gh run cancel \"$run_id\""));
+    // The run it waits for and cancels must be on the tagged commit.
+    assert!(suite.contains("--json headSha --jq .headSha"));
+    assert!(suite.contains("\"$head_sha\" != \"$GITHUB_SHA\""));
+    // The gates of .aethyme/gates.toml that Aethyme Gates no longer runs for a
+    // release run beside the others, at no cost in wall time.
+    assert!(fast.contains("check: [fmt, clippy, guards, contract, eval]"));
+    assert!(fast.contains(
+        "-p aethyme-contract-check -- --base \"$BASE\" --committed --commit-messages --merged-pr"
+    ));
+    assert!(fast.contains("PYTHONPATH=src .venv/bin/python -m pytest -q tests"));
+    assert!(fast.contains("pytest==9.1.1"));
 
     let tap = block(&release, "  homebrew-tap:");
-    assert!(tap.contains(&"    needs: [verify-green-main, release]"));
+    assert!(tap.contains(&"    needs: [release]"));
     assert!(tap.iter().any(|line| {
         line.trim_start().starts_with("if:")
-            && line.contains("needs.verify-green-main.result == 'success'")
+            && line.contains("github.event_name == 'push'")
+            && line.contains("github.ref_type == 'tag'")
     }));
 
     // Only `release` and `homebrew-tap` write; any other job with write scope,
@@ -1007,8 +1162,17 @@ fn release_builds_overlap_the_gate_wait_and_publication_requires_it() {
                 || line.contains("secrets."))
         {
             assert!(
-                job == "release:" || job == "homebrew-tap:",
+                job == "release-macos:" || job == "release:" || job == "homebrew-tap:",
                 "{job} must not publish"
+            );
+        }
+        // Run-control scope is held by the suite dispatcher and the canceller only.
+        if !line.trim_start().starts_with('#') && line.contains("actions: write") {
+            assert!(
+                job == "suite:"
+                    || job.starts_with("cancel-after-")
+                    || job == "warm-caches-for-next-release:",
+                "{job} must not hold actions: write"
             );
         }
     }
@@ -1044,14 +1208,14 @@ fn macos_tests_run_the_workspace_suite_per_release() {
         call,
         [
             "    name: macOS tests",
-            "    needs: [verify-green-main, build]",
-            "    if: ${{ !cancelled() && needs.verify-green-main.result == 'success' }}",
+            "    needs: [verify-release-source, fast-gates, suite, build-macos-aarch64, build-macos-x86_64]",
+            "    if: ${{ !cancelled() && needs.verify-release-source.result == 'success' && needs.fast-gates.result == 'success' && needs.suite.result == 'success' && github.ref_type == 'tag' }}",
             "    permissions:",
             "      contents: read",
             "    uses: ./.github/workflows/macos-tests.yml",
         ]
     );
-    for job in ["  release:", "  homebrew-tap:"] {
+    for job in ["  release-macos:", "  release:", "  homebrew-tap:"] {
         assert!(
             !block(&release, job)
                 .iter()
@@ -1462,7 +1626,7 @@ fn workflow_only_changes_run_this_contract() {
         .find(|gate| gate.contains("name = \"workflow-contract\""))
         .unwrap();
     assert!(gate.contains("--test ci_validation"));
-    assert!(gate.contains("triggers = [\".github/workflows/**\"]"));
+    assert!(gate.contains("triggers = [\".github/workflows/**\", \".github/actions/**\"]"));
 }
 
 /// `--print-selection` reports what `--changed` would test, which is what the
@@ -2234,4 +2398,20 @@ fn oss_ci_installs_the_pinned_toolchain_not_stable() {
         1,
         "only the cargo-free parity job may install stable"
     );
+}
+
+/// Caches are warmed after a release, never on a schedule: platform builds run
+/// only when a release is cut, and a tag's own caches are invisible to the
+/// next release, so the release dispatches the warm-up on main.
+#[test]
+fn release_caches_are_warmed_after_a_release_not_on_a_schedule() {
+    let warm = workflow("release-cache-warm.yml");
+    assert_eq!(block(&warm, "on:"), ["  workflow_dispatch:"]);
+    let release = workflow("release.yml");
+    let job = block(&release, "  warm-caches-for-next-release:").join("\n");
+    assert!(job.contains("needs: [release]"));
+    assert!(job.contains("github.event_name == 'push' && github.ref_type == 'tag'"));
+    assert!(job.contains("gh workflow run release-cache-warm.yml"));
+    assert!(job.contains("--ref main"));
+    assert!(job.contains("actions: write"));
 }

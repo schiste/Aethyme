@@ -1,6 +1,6 @@
 exit: 0
 --- stdout
-aethyme analyze — repository analyzers
+aethyme analyze — experimental repository analyzers (read the symbol graph store)
 
 Usage:
   aethyme analyze dead-code --repo <path> --scope <prefix> [--roots <a,b,...>]

@@ -52,11 +52,27 @@ pub(super) fn queue_status_is_current(status: crate::MergeStatus) -> bool {
 /// agent its work was verified. ENVIRONMENT already means "free the resource
 /// and retry without changing code".
 fn submission_exit_code(outcome: &crate::SubmitOutcome) -> u8 {
-    if outcome.gate_verification.status == crate::SubmissionGateVerificationStatus::Deferred {
-        crate::exit_status::ENVIRONMENT
+    let (code, reason) = if outcome.gate_verification.status
+        == crate::SubmissionGateVerificationStatus::Deferred
+    {
+        (
+            crate::exit_status::ENVIRONMENT,
+            "gate_verification_deferred",
+        )
     } else {
-        crate::exit_status::for_submission(outcome.entry.status, &outcome.gate_outcomes)
+        let code = crate::exit_status::for_submission(outcome.entry.status, &outcome.gate_outcomes);
+        let reason = match code {
+            crate::exit_status::REFUSED => "submission_conflict",
+            crate::exit_status::ENVIRONMENT => "gate_environment_failure",
+            crate::exit_status::VERIFICATION_FAILED => "gate_failed",
+            _ => "",
+        };
+        (code, reason)
+    };
+    if code != crate::exit_status::SUCCESS {
+        super::telemetry::set_outcome_reason(reason);
     }
+    code
 }
 
 pub(super) fn render_queue_history(page: &crate::MergeQueueHistoryPage) {
@@ -451,6 +467,48 @@ pub(super) fn run_submit(parsed: Parsed, coordinator: Option<i64>) -> Result<(),
         "broker_open": open_ms, "contract_preflight": preflight_ms,
     }}));
     preflight?;
+    // A stale session branch is caught up with the default branch before it
+    // is verified. Only a conflict refuses; see `session_freshen`.
+    // One catch-up at a time per session, held through the submission.
+    let freshen_lock = if parsed.read_only_snapshot {
+        None
+    } else {
+        broker.session_freshen_lock(session)
+    };
+    let freshened = if parsed.read_only_snapshot {
+        None
+    } else if freshen_lock.is_none() {
+        // Another push, submit or sync is catching this session up: do not
+        // race it; submit proceeds without freshening.
+        Some(crate::FreshenReport::not_run(
+            crate::session_freshen::FreshenStage::Submit,
+            "locked",
+        ))
+    } else {
+        let outcome =
+            broker.freshen_session_branch(session, crate::session_freshen::FreshenStage::Submit);
+        if let Some(reason) = outcome.refusal {
+            if parsed.json {
+                out!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "submitted": false,
+                        "freshened": outcome.report,
+                    }))?
+                );
+            }
+            return Err(UsageError::Exit {
+                message: reason,
+                code: crate::exit_status::REFUSED,
+            });
+        }
+        if !parsed.json
+            && let Some(notice) = &outcome.report.notice
+        {
+            out!("{notice}");
+        }
+        Some(outcome.report)
+    };
     // Preflight (dogfood feedback 2026-07-14): show exactly what
     // will be submitted before anything runs — and warn about
     // uncommitted work, which never integrates.
@@ -546,6 +604,7 @@ pub(super) fn run_submit(parsed: Parsed, coordinator: Option<i64>) -> Result<(),
             out!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
+                    "freshened": freshened,
                     "queued_batch": batch,
                     "landed": false,
                     "next_action": if session == batch.coordinator {
@@ -579,13 +638,22 @@ pub(super) fn run_submit(parsed: Parsed, coordinator: Option<i64>) -> Result<(),
     }
     if parsed.json {
         match capture {
-            None => out!("{}", serde_json::to_string_pretty(&outcome)?),
+            None => out!(
+                "{}",
+                serde_json::to_string_pretty(&WithFreshened {
+                    outcome: &outcome,
+                    freshened: &freshened,
+                })?
+            ),
             Some(capture) => {
                 let report = capture.finish(&broker);
                 out!(
                     "{}",
                     serde_json::to_string_pretty(&crate::collaboration_submit::WithCapture {
-                        outcome: &outcome,
+                        outcome: &WithFreshened {
+                            outcome: &outcome,
+                            freshened: &freshened,
+                        },
                         collaboration_capture: &report,
                     })?
                 );
@@ -888,6 +956,17 @@ fn prepare_next_line(command: &str) -> String {
     )
 }
 
+/// `outcome` with what freshening did, under `freshened`. Flattened rather
+/// than inserted into a JSON value, which would sort the outcome's keys: the
+/// legacy fields keep their order and `freshened` follows them.
+#[derive(serde::Serialize)]
+struct WithFreshened<'a, T: serde::Serialize> {
+    #[serde(flatten)]
+    outcome: &'a T,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    freshened: &'a Option<crate::FreshenReport>,
+}
+
 /// `report` with `preparation_next_action` when there is one.
 fn with_prepare_next(mut report: serde_json::Value, next: Option<&str>) -> serde_json::Value {
     if let (Some(next), Some(object)) = (next, report.as_object_mut()) {
@@ -913,6 +992,24 @@ pub(super) fn run_sync(parsed: Parsed) -> Result<(), UsageError> {
         let mut reports = Vec::new();
         let mut failures = Vec::new();
         for session_id in sessions {
+            // Skip a session another invocation is catching up right now.
+            let _lock = if parsed.read_only_snapshot {
+                None
+            } else {
+                match broker
+                    .session_freshen_lock_within(session_id, std::time::Duration::from_millis(500))
+                {
+                    Some(lock) => Some(lock),
+                    None => {
+                        failures.push(serde_json::json!({
+                            "session_id": session_id,
+                            "error": "skipped: another push, submit or sync is catching \
+                                      this session up",
+                        }));
+                        continue;
+                    }
+                }
+            };
             match broker.sync_session_with(session_id, parsed.unstack) {
                 Ok(report) => reports.push(report),
                 Err(error) => failures.push(serde_json::json!({
@@ -959,6 +1056,21 @@ pub(super) fn run_sync(parsed: Parsed) -> Result<(), UsageError> {
         "sync requires --session <id> or --all".into(),
     ))?;
     let mut broker = open_broker(parsed.read_only_snapshot)?;
+    // Do not move a branch another push or submit is catching up.
+    let freshen_lock = if parsed.read_only_snapshot {
+        None
+    } else {
+        broker.session_freshen_lock(session)
+    };
+    if !parsed.read_only_snapshot && freshen_lock.is_none() {
+        return Err(UsageError::Exit {
+            message: format!(
+                "session {session} is being caught up by another push, submit or sync; \
+                 nothing was changed. Retry when it finishes"
+            ),
+            code: crate::exit_status::REFUSED,
+        });
+    }
     let report = broker.sync_session_with(session, parsed.unstack)?;
     let conflict = report.outcome == crate::SyncOutcome::Conflict;
     let prepare_next = stripped_next_action(&broker, session);
@@ -1109,44 +1221,72 @@ pub(super) fn run_push(parsed: Parsed) -> Result<(), UsageError> {
     let mut broker = open_broker(parsed.read_only_snapshot)?;
     let open_ms = open_started.elapsed().as_millis() as u64;
     let push_started = std::time::Instant::now();
-    let mut report = match broker.push_session(session, parsed.open_pr) {
-        Ok(report) => report,
-        Err(crate::BrokerOpError::CoordinatedOperationBlocked { recovery, .. }) => {
-            return Err(UsageError::Exit {
-                message: recovery.to_string(),
-                code: crate::exit_status::OUTCOME_UNKNOWN,
-            });
-        }
-        Err(crate::BrokerOpError::InvalidCoordinatedOperation { reason }) => {
-            return Err(crate::BrokerOpError::InvalidCoordinatedOperation {
-                reason: crate::session_push::with_pre_push_path_hint(&reason),
+    let mut report =
+        match broker.push_session_with(session, parsed.open_pr, !parsed.read_only_snapshot) {
+            Ok(report) => report,
+            Err(crate::BrokerOpError::CoordinatedOperationBlocked { recovery, .. }) => {
+                return Err(UsageError::Exit {
+                    message: recovery.to_string(),
+                    code: crate::exit_status::OUTCOME_UNKNOWN,
+                });
             }
-            .into());
-        }
-        Err(error) => return Err(error.into()),
-    };
+            Err(crate::BrokerOpError::InvalidCoordinatedOperation { reason }) => {
+                return Err(crate::BrokerOpError::InvalidCoordinatedOperation {
+                    reason: crate::session_push::with_pre_push_path_hint(&reason),
+                }
+                .into());
+            }
+            Err(error) => {
+                // A conflict refusal from freshening is printed like submit's:
+                // one JSON object carrying `freshened`.
+                if parsed.json
+                    && let Some(freshened) = crate::session_freshen::take_refusal_report()
+                {
+                    out!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "pushed": false,
+                            "freshened": freshened,
+                            "error": error.to_string(),
+                        }))?
+                    );
+                    super::telemetry::set_outcome_reason(
+                        crate::exit_status::reason_for_broker_error(&error),
+                    );
+                    return Err(UsageError::SilentExit(
+                        crate::exit_status::for_broker_error(&error),
+                    ));
+                }
+                return Err(error.into());
+            }
+        };
     let push_ms = push_started.elapsed().as_millis() as u64;
     let review_started = std::time::Instant::now();
     report.review_run = review_on_push(broker.main_root(), &report);
     let review_ms = review_started.elapsed().as_millis() as u64;
+    let related_started = std::time::Instant::now();
+    let related = crate::push_related::for_push(broker.main_root(), &report.pushed_oid);
+    let related_ms = related_started.elapsed().as_millis() as u64;
     let mut phases = report.phase_timings_ms.clone();
+    phases.insert("related".into(), related_ms);
     phases.insert("broker_open".into(), open_ms);
     phases.insert("push_session".into(), push_ms);
     phases.insert("review_on_push".into(), review_ms);
     telemetry::set_command_metric_details(serde_json::json!({"phase_timings_ms": phases}));
     let prepare_next = stripped_next_action(&broker, session);
     if parsed.json {
-        out!(
-            "{}",
-            serde_json::to_string_pretty(&with_prepare_next(
-                serde_json::to_value(&report)?,
-                prepare_next.as_deref()
-            ))?
-        );
+        let mut value = with_prepare_next(serde_json::to_value(&report)?, prepare_next.as_deref());
+        if let (Some(block), Some(object)) = (&related, value.as_object_mut()) {
+            object.insert("related".into(), block.json.clone());
+        }
+        out!("{}", serde_json::to_string_pretty(&value)?);
         return Ok(());
     }
     if let Some(next) = &prepare_next {
         out!("{}", prepare_next_line(next));
+    }
+    if let Some(notice) = report.freshened.as_ref().and_then(|f| f.notice.as_ref()) {
+        out!("{notice}");
     }
     let previous = report
         .previous_remote_oid
@@ -1274,6 +1414,9 @@ pub(super) fn run_push(parsed: Parsed) -> Result<(), UsageError> {
             "  Warning: open-PR overlap check unavailable; the listing could not be read completely"
         );
     }
+    for line in related.iter().flat_map(|block| &block.lines) {
+        out!("{line}");
+    }
     match &report.pr {
         Some(pr) if pr.created => {
             out!(
@@ -1304,6 +1447,7 @@ pub(super) fn run_push(parsed: Parsed) -> Result<(), UsageError> {
     }
     if let Some(size) = &report.pr_size
         && size.over_threshold
+        && size.level == crate::PrSizeLevel::Warning
     {
         out!(
             "  Warning: this change is large after review-policy exclusions ({} files, {} changed lines; [review] pr_size is {} \
@@ -1314,12 +1458,61 @@ pub(super) fn run_push(parsed: Parsed) -> Result<(), UsageError> {
             size.max_changed_lines
         );
     }
+    if let Some(boundary) = &report.boundary
+        && boundary.is_reportable()
+        && boundary.level == crate::BoundaryLevel::Warning
+    {
+        out!(
+            "  Warning: {} The push was not refused; split it by group, or exempt it with a \
+             `Boundary-Exempt: <reason>` trailer.",
+            boundary.summary_line().replace("**", "")
+        );
+    }
+    if let Some(boundary) = &report.boundary
+        && boundary.level == crate::BoundaryLevel::Error
+        && boundary.status == crate::BoundaryStatus::Crossed
+    {
+        out!(
+            "  Boundary crossing exempted ({}): {}",
+            boundary.groups_touched.join(", "),
+            boundary
+                .exemptions
+                .iter()
+                .map(|e| format!(
+                    "{} `{}`",
+                    crate::boundaries::printable(&e.source),
+                    crate::boundaries::printable(&e.detail)
+                ))
+                .collect::<Vec<_>>()
+                .join("; ")
+        );
+    }
+    if let Some(imports) = &report.boundary_imports
+        && imports.is_reportable()
+    {
+        match imports.status {
+            crate::ImportCheckStatus::Violations | crate::ImportCheckStatus::Unknown
+                if imports.level == crate::BoundaryLevel::Warning =>
+            {
+                out!(
+                    "  Warning: {} The push was not refused; invert the dependency, move the \
+                     shared code to a `shared` path, or exempt it with a `Boundary-Exempt: \
+                     <reason>` trailer.",
+                    imports.summary_line()
+                );
+            }
+            crate::ImportCheckStatus::Violations | crate::ImportCheckStatus::Unknown => {
+                out!("  Forbidden imports exempted: {}", imports.summary_line());
+            }
+            _ => out!("  Note: {}", imports.summary_line()),
+        }
+    }
     if let Some(size) = &report.pr_size
         && let Some(diff) = &size.diff_totals
         && !size.excluded.is_empty()
     {
         out!(
-            "  Full diff: {} files, {} changed lines; review policy excludes {} file(s) from its size advisory.",
+            "  Full diff: {} files, {} changed lines; review policy excludes {} file(s) from its PR-size count.",
             diff.files,
             diff.changed_lines,
             size.excluded.len()
@@ -1772,7 +1965,10 @@ mod review_on_push_tests {
             pr_watch_id: None,
             pr_watch_note: None,
             pr_size: None,
+            boundary: None,
+            boundary_imports: None,
             review_run: None,
+            freshened: None,
             phase_timings_ms: Default::default(),
             repository: "acme/product".into(),
         }

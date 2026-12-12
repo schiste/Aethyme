@@ -287,7 +287,8 @@ impl crate::Broker {
                 Some(drift) => drift,
                 None if budget > 0 => {
                     budget -= 1;
-                    let catch_up = CatchUp::for_branch(repo, &default.remote, &session.branch);
+                    let catch_up =
+                        self.session_catch_up(session.id, &default.remote, &session.branch);
                     let Ok(drift) = measure(repo, &reference, &default.commit, &head, catch_up)
                     else {
                         continue;
@@ -304,7 +305,7 @@ impl crate::Broker {
             };
             drift.sync_impact = SyncImpact::Unknown;
             if drift.behind > 0 {
-                let catch_up = CatchUp::for_branch(repo, &default.remote, &session.branch);
+                let catch_up = self.session_catch_up(session.id, &default.remote, &session.branch);
                 drift.suggested_command = Some(catch_up.command(&default.remote, &reference));
                 if graph_budget > 0 {
                     graph_budget -= 1;

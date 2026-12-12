@@ -17,6 +17,209 @@ artifacts and their exact source revision are recorded in each signed
   - **Service:** the opt-in LaunchAgent `com.aethyme.host-janitor` (`storage janitor service plan|install|activate|deactivate|uninstall|refresh`), pinned to the installer-managed runtime and rebound by `aethyme update`. It reports a remaining `com.aeptus.disk-janitor` agent with the commands that remove it.
   - **Telemetry:** spans `host_janitor_*`, recorded in the receipt as `phase_timings_ms`. Guide: `docs/guides/host-janitor.md`.
 
+## [0.8.243] - 2026-12-12
+
+Background cleanup no longer saturates the worktree disk or blocks agents behind a dead lock holder, MCP clients on different protocol versions share servers instead of getting a 503, and front-door servers started from a path with spaces can be stopped again.
+
+### Fixed
+
+- **One artifact cleanup worker per host, zombie-proof liveness** (#2281). A host-wide lock (`gc-artifact-worker-host.lock`) lets only one detached artifact worker run at a time across all repositories; a second repository's worker exits at once and its request stays durable (span `worker_admission_host_worker_running`). Lifecycle lock records, queue tickets, writer holders, foreground-I/O markers and the resource reaper now treat an exited-but-unreaped (zombie) holder as dead, so waiters no longer queue behind a ghost. `broker start` marks `git worktree add` as foreground I/O so unattended deleters on that volume yield the disk.
+- **MCP hub shares upstreams per protocol version** (#2280). A client whose `initialize` asks a different `protocolVersion` than the shared upstream is attached to a sibling upstream for that version (at most `max_protocol_upstreams`, default 3 per server), instead of a `protocol_version` fallback the front door turned into a 503. Versions must match `[0-9A-Za-z._-]{1,32}`; a sibling whose initialize fails is stopped and frees its slot. The front door serves a hub fallback for `protocol_version` or `upstream_restarting` with a private per-session process, capped at 8 per server; other fallback reasons stay 503. New span `mcp_hub_protocol_split`, hub event `protocol_split`, counter `protocol_splits`, span `mcp_front_door_hub_fallback`.
+- **Front-door servers under a spaced path are recognised** (#2282). The process matcher accepted only space-free binary paths, so `front-door stop`, the verifier and the test reaper could not stop a server started from `.../Application Support/...`; `start` also now stops the server it launched when its own wait times out.
+- **Fixture brokers keep their own foreground-marker and worker-lock paths** (#2303). The #2281 marker and host-worker lock directories were resolved from the process environment, so a fixture or library broker reopened under an isolated host-state directory wrote into the inherited one; they now come from the broker's storage context.
+
+## [0.8.242] - 2026-12-11
+
+Pull requests can now declare and enforce backend/frontend separation (`[review.boundaries]`: path groups, and forbidden imports between them), and the related-tests list at `broker push` follows imports to any depth and ranks what it shows.
+
+### Added
+
+- **Boundary groups for pull requests** (#2274). `[review.boundaries]` names path groups (`groups`), paths that never count (`shared`), allowed combinations (`allow`) and exemption labels (`exempt_labels`), with `level = "warning" | "error" | "off"`. A change is allowed, crossed or unknown; renames count both paths, generated files and lockfiles follow the classification excludes. In error mode `broker push --pr` refuses a crossed or unmeasurable change before publishing, naming the groups, the paths and how to split it with `--stack-on`; a stacked session is measured against its parent. `aethyme broker advanced review boundary-check --base <ref> [--pr N] [--json]` runs the same check as a CI job, reading policy through the push path's loader and failing closed on an unresolvable base. Exemption is a PR label or a `Boundary-Exempt: <reason>` commit trailer (trailer block only), always recorded; review rules gain `groups_any`/`groups_all`, a crossing never enables an automatic waiver, and no rule may apply an exemption label. Printed paths and reasons are stripped of control characters.
+- **Forbidden imports between groups** (#2277). `forbid_imports = [["frontend","backend"]]` refuses, in error mode, only import edges a change adds, measured against the main import map patched to the merge base and then to the pushed head; a rename into a group brings its imports with it. A change that touches resolution config, is too large to patch, or contains a file too large to read is unknown and refuses like the path check; a missing or stale map, or a missed 2 s deadline, is unavailable and never blocks. `boundary-check --report-existing` lists the violations already on main.
+- **Related tests follow imports to any depth** (#2276). The importer walk is breadth-first through barrels up to 16 hops and 50,000 files per query (Python stays at 2 hops), with a new `transitive` reason. On held-out Mockup PRs, Vitest recall rose from 0.09 to 0.55 for import-reached tests at precision 1.00, and from 0.19 to 0.93 over all tiers.
+
+### Changed
+
+- **Related tests are ranked and manifest reads dropped** (#2275). The push list is ordered by tier, then by position in the best file's own list, and second-hop data tests by how narrow their reader is; string-literal reads of scope-wide manifests and tool configs no longer create data edges. On the 20-PR dev replay the ten shown at push went from 0.73 to 0.74 correct, data-tier precision from 0.29 to 0.36, recall unchanged.
+
+## [0.8.241] - 2026-12-11
+
+`broker push` now shows the tests, docs and importers related to what you changed, read from the main import map and corrected for the pushed commit; the map follows data files and marks config files that affect a whole directory; and two release and test reliability fixes.
+
+### Added
+
+- **Related tests, docs and importers at `broker push`** (#2268). After the push, a block of at most 10 lines (and a `related` JSON field of at most 8 KB) lists, per changed file, the tests, importers and docs that reach it, and warns when a deleted file is still imported. It reads the main import map and corrects it for the pushed HEAD by re-reading up to 400 changed files (`overlay_import_map`), checking blob sizes before reading. It runs on its own thread under a 250 ms deadline; a missing map, a timeout or any error leaves the block out and never fails or slows the push. Labelled with the map's commit and how far behind main it is. Paths are escaped for control and bidirectional characters. Measured over 20 Mockup PRs: p50 146 ms, p95 281 ms. Spans and the `push_related` attachment are in `cross-process-consumers.md`.
+- **Data-file edges and config scope in the import map** (#2272). A TS/JS or Python string literal that resolves to a tracked data file becomes an edge (`DataRef`; map schema 2, older maps are rebuilt, never misread). Changes to `package.json`, lockfiles, tsconfig, Vite/Vitest/Jest/Babel/webpack/Playwright config, `pyproject.toml`, `pytest.ini`, `setup.cfg`, `tox.ini` or `conftest.py` return a `scope_wide` marker with the governed scope and test count instead of a list. Every related hit carries `reached` (`import`, `data`, `data_2hop`); lists are ranked by tier, then import distance, capped at 1,000 with totals. A deleted data file still read by code warns "still read by" (`still_read_by`). On the 20-PR replay, Vitest recall rose from 0.23 to 0.46; import-reached tests stay at 0.94 precision and rank first, and precision of the ten shown at push rose from 0.65 to 0.69.
+
+### Fixed
+
+- **Front-door tests stop the servers they start** (#2271). `front-door start` runs `serve` in its own session, so a test that timed out before the state file existed, or was killed, left the server running for hours. Tests now reap the exact server they started (by state-file pid, or by their own random port and binary path), a watchdog stops it if the test process dies, and a panicking test leaves nothing behind.
+
+### Build and release
+
+- **The draft-release step retries transient GitHub API failures** (#2270). Lookups, PATCH and DELETE retry up to 4 times with backoff on an empty body, a 5xx, a 429 or a dropped connection; the draft-creating POST re-checks by tag before retrying, so a retry never creates a second draft; a refused POST (401, 403, 422) fails at once. 0.8.240's macOS publish failed once on an empty API response.
+- **The pre-tag suite starts when the batch merges.** The full suite is dispatched on main right after a batch merges, so the release script reuses that run instead of starting one on the release branch (0.8.240 waited about 10 minutes for it).
+
+## [0.8.240] - 2026-12-10
+
+A main-only import map that answers "what tests, docs and importers touch this file" in milliseconds, honest guidance for `explore` (now a ranked text search that no longer reads the symbol graph), an MCP hub that tolerates noisy servers, and a release suite job that survives an unreadable dispatched run.
+
+### Added
+
+- **Main-only import map and `aethyme graph related`** (#2267). The broker builds one map per repository from the tracked main ref's Git objects (never a worktree): file → imports, importers, tests and docs for TypeScript/TSX/JavaScript (ESM imports, re-exports, `index.ts` barrels, tsconfig paths) and Python (absolute, relative and package imports). It is stored once under the host cache by repository id (two generations, atomic swap, `main_graphs` storage class with a 256 MiB budget and 24 h expiry), rebuilt at most every 10 minutes from the per-repository watch tick and only when main moved, incrementally from changed blobs, at background priority and one host-capacity unit that skips rather than queues. Every answer is labelled with the map's commit and how far behind main it is. Measured on Mockup's main: full build 2.8–3.4 s (the symbol graph took 11.5 min and 2.9 GB), update after 19 merges 0.6 s, TypeScript importer recall 0.989 against import statements. Parsing is bounded (1 MiB per file, nesting depth 256, tsconfig `extends` depth and load caps, 1 KiB specifiers, 64 MiB extraction stacks, attempts recorded before extraction so a crash backs off). `aethyme broker advanced main-graph build|status`. Spans `main_graph_build_*`, `main_graph_related_resolve`, `_load`, `_query`.
+- **Metrics for engine commands** (#2266). `explore` and `graph`, `task`, `query`, `facts` and `analyze` subcommands write a `command-metrics.jsonl` row with allowlisted labels (no arguments) and phase spans (`explore_source_search`, `explore_staleness_probe`, `explore_render`, `explore_graph_query`, `graph_store_open`, `engine_metric_enrollment`), only in repositories enrolled with the broker by the git-dir identity marker. The shared metrics writer refuses symlinked `.aethyme` or `logs` directories and opens the log with `O_NOFOLLOW` (`command_metrics_unsafe_path_skipped`).
+
+### Changed
+
+- **`explore` is a ranked text search** (#2266). It no longer opens the symbol graph store, which made it slower and worse on every measured request; `--use-graph` keeps the old path as experimental. Generated guidance says to use `rg` for names you know, describes `explore` as a ranked text search of about 1–2 s, groups the symbol-graph commands as experimental, and drops the rule against falling back to `rg`. Design and measurements: `docs/architecture/main-graph.md`.
+
+### Fixed
+
+- **MCP hub and front door tolerate noisy stdio servers** (#2265). A server that answered the `notifications/initialized` notification with an id-0 error flipped a ready upstream to failed, so every later request waited for the 60 s timeout (`google-mcp-server` 0.3.0); id-0 replies now count as the handshake only during startup. The front door skips non-JSON lines before the initialize reply. Stray lines and responses nobody waits for are dropped and counted (`mcp_upstream_non_json_line`, `mcp_upstream_unmatched_response`), logged with a fixed reason and length only, never their text, throttled per server.
+
+### Build and release
+
+- **The release suite job survives an unreadable dispatched run** (#2264). It reuses an OSS CI run already in progress or green on the same commit, waits about 5 minutes with backoff for a newly dispatched run to become readable, falls back to listing runs on the commit, and cancels only a run it dispatched itself. 0.8.239's release failed twice on a run GitHub reported as missing for minutes.
+- **The full suite runs before the tag.** The release script reuses a green or running OSS CI run on the release's base commit, or runs the suite on the release branch alongside the fast gates, and tags only when it passes. 0.8.238 was lost to a test failure the post-tag suite found; the same failure now costs a branch fix.
+
+## [0.8.239] - 2026-12-09
+
+0.8.238 was tagged but never published: its release run's Linux suite failed on a test that hard-coded the macOS path `/usr/sbin/lsof` (see Fixed). Upgrading from 0.8.237 brings everything below.
+
+One host-wide MCP hub instead of a copy of every MCP server per worktree, with a trust model that keeps sandboxed agents from choosing what the unsandboxed hub runs; a check for MCP configs that point into retired worktrees; lease guidance that no longer reads as blocking; and release fast gates that run before the tag.
+
+### Added
+
+- **MCP entry point (`aethyme mcp front-door`)** (#2257). One loopback endpoint, `127.0.0.1:47290/mcp/<server>`, for every shared MCP server, with a per-user bearer token in a 0600 file (`front-door token rotate`), constant-time comparison, Host and Origin checks, and no client-chosen commands: a client names a server, and the set comes from trusted host config. Stdio servers are reached through the hub by name. Playwright defaults to one stdio process per session with no TCP port (`front_door_upstream = "process"`); an unauthenticated HTTP upstream needs the explicit `http_unauthenticated = true` and shows a warning in `front-door status`. `status`, `start` and `stop` verify the state file, owner, command line and listener before sending the token or signalling a pid. Spans `mcp_front_door_route`, `_resolve`, `_session_open`, `_upstream_start`, `_upstream_stop`, `_command`, `_token_rotate`, `_wiring`; counters `mcp_front_door_auth_refused`, `mcp_front_door_request_refused`.
+- **`aethyme mcp repair --front-door`** (#2257) rewires one server at a time (`--server`) to the entry point for Codex and Claude, keeps a per-agent `<name>-repo` stdio entry for checkout-acting tools (`--repo-entry`), and can replace the plugin's Playwright with one user entry (`--replace-plugin-playwright`). `--check` prints the exact diff with every argument value, env value, header and URL secret masked; `--apply` backs up first, and refuses to write a literal token into a file others can read.
+- **Opt-in launchd hub (`aethyme mcp hub service install|uninstall|status`)** (#2256, #2258). A launchd-started hub never runs a client-supplied argv, cwd or env: clients attach by name (`attach_by_name`), the hub loads `services.toml` and the main checkout's `.aethyme/mcp.toml` itself, verifies repository entries against the trust store digest and recomputes the key. Peers are judged at accept by audit token (same uid; `sandbox_check_by_audit_token`; every unknown refuses), before the hello, which has a 2 s overall deadline; `status` is gated the same way. The hub never runs from or reads a session worktree (`worktree_copy_refused`, `session_worktree_refused`), checks paths against host-wide session roots, hardens every Git call (no fsmonitor, hooks, system config or attributes) and computes source identity without `git status` (`git-v2`). An unsandboxed `hub launch` hub on macOS applies the same peer check to legacy argv attaches. Refusal codes include `client_commands_refused`, `untrusted_server_entry`, `peer_sandboxed`, `peer_uid_mismatch`, `trust_store_unsafe`. Spans `mcp_hub_peer_check`, `mcp_hub_trusted_resolve`, `mcp_hub_trusted_config_load`, `mcp_hub_host_session_roots`, `mcp_hub_service_ready`, `mcp_hub_service_kickstart`, `mcp_connect_attach_by_name`, `mcp_hub_state_lost_stop`.
+- **MCP config hygiene** (#2255). `deploy verify` warns, `broker status --full --json` reports `mcp.config-broken-path`, and checkout retirement warns when `~/.codex/config.toml`, `~/.claude.json` or the repository's `.mcp.json` point a server's `cwd`, `command` or path arguments into a session worktree or at a path that no longer exists. Never blocks. Span `mcp_config_inspect`; counter `checkout_retirement_mcp_config_reference`.
+- **MCP process attribution and reclaim in `resources pressure`** (#2255). The `mcp` field reports per-agent and per-kind server counts and RSS (`mcp-mordor`, `google-mcp-server`, `playwright-mcp`, `chrome-devtools-mcp`, `chau7`, `other-mcp`, plus `unattributed`). `--reclaim-mcp --idle-hours N` is a dry run unless `--apply`, and signals only exact, re-verified server trees of idle agents. Spans `mcp_process_attribution`, `mcp_reclaim_idle_sample`, `mcp_reclaim_signal`, `mcp_reclaim_grace_wait`.
+
+### Fixed
+
+- **Leases read as information, not locks** (#2254). Generated guidance and lease and release-request output say overlapping paths never block, claims are optional, and nobody waits on a release request.
+- **The MCP hub's listener check works on macOS 27** (#2256), where `netstat` prints nothing: it reads the listener table, falling back to `lsof` over this user's processes.
+- **MCP hubs exit when their state is gone** (#2256). A hub whose socket file is removed or replaced stops its upstreams and exits within about 10 s, and test hubs stop on drop, so leaked hubs no longer accumulate.
+
+- **Release blockers caught by the new pre-tag gates** (#2259, #2260, #2262): the merged MCP modules are rustfmt-clean, the macOS-only launchd unit helpers no longer fail Linux clippy as dead code, and the front-door no-TCP-port test finds `lsof` wherever the host installs it (still required on macOS).
+
+### Build and release
+
+- **The release fast gates run before the tag** (#2252). `release-fast-gates.yml` is the single definition of rustfmt, clippy, the guard suites, the contract check and the eval tests; `release.yml` calls it, and the release script now dispatches it on the release branch alongside `release-prepare` and tags only when it is green. 0.8.236 failed its guards gate 173 s after the tag and cost a version number; the same failure now costs a branch fix.
+  On this release it stopped two cuts before tagging (rustfmt, then Linux clippy), so neither cost a version number. The suite and the builds still run only after the tag; 0.8.238 is the case that remains.
+
+## [0.8.237] - 2026-12-09
+
+0.8.236 was tagged but never published: its release run stopped at the guards fast gate 173 s after the tag, because the batch added 18 discarded `let _ =` results to broker code (see Fixed). Upgrading from 0.8.235 brings everything below.
+
+Fixes from analysing a week of Aethyme usage on the busiest repository: cleanup churn, slow `status`/`exec`, dependency preparation, start/finish time, binaries that lagged releases by days, and main checkouts that stayed stuck.
+
+### Added
+
+- **Signature-verified automatic updates** (#2239). Managed installs check for a newer release at most once per rate-limit window and apply it only when its signature verifies (`SignatureMode::Require`); an unverified release or a release override is refused, never applied. Opt out in the config. Counters `self_update_refused_unverified`, `self_update_skipped_release_override`, `self_update_refused_release_override`, `self_update_skipped_opt_out`, `self_update_skipped_not_managed`, `self_update_skipped_rate_limited`; spans `self_update_decide`, `self_update_check`, `self_update_applied`.
+- **Agents are warned when they edit or commit in the main checkout** (#2240). The agent hook warns at the edit or commit instead of after the sync is held. Counters `primary_checkout_edit_warned`, `primary_checkout_commit_warned`.
+- **Stuck main checkouts escalate** (#2246). A checkout held longer than `[main_checkout] stuck_hold_hours` (default 24) or more than `stuck_behind_commits` behind (default 500) is reported as `blocked`, with the reason, duration, the files in the way and the recovery commands, and agents are told at prompt boundaries (`main_checkout_stuck`). `regenerable_outputs` names generated files whose local edits are backed up and reset instead of holding the sync. `status` re-measures from already fetched refs when HEAD moved since the last attempt (span `main_checkout_state_refresh`).
+- **`aethyme broker advanced main-checkout rescue`** (#2247). A dry run by default; `--apply` saves every local commit, staged, unstaged and untracked change into a `rescue/main-checkout-<date>-<head7>` branch, verifies it against the worktree, writes a verified bundle under `.git/aethyme-rescue/`, resets to the fetched upstream and removes only untracked files the snapshot provably holds. It never pushes, never deletes ignored files and never touches `.aethyme/` runtime state; it refuses off the default branch, with a live session, or during a merge or rebase. Spans `main_checkout_rescue_snapshot`, `_verify`, `_bundle`, `_reset`, `_clean`.
+- **Commands record why they failed** (#2245): `outcome_reason` in `command-metrics.jsonl`.
+
+### Fixed
+
+- **Less cleanup churn** (#2238). Laps owned by a lane no longer count as busy (`checkout_retirement_next_run_lane_owned`), and trash catch-up backs off while busy (`checkout_trash_catchup_busy_backoff`).
+- **Cheaper `status` and `exec`** (#2241). `broker advanced exec` returns the command's exit code and records spawn errors (`exec_command_spawn_error`); blockers canonicalise paths lazily; `status` records spans; `grant_stale` resolves only pending requests and leaves resolved history alone.
+- **Dependency install slots no longer expire mid-install** (#2242): a 300 s slot TTL, non-fatal renewal and re-acquire.
+- **Upgrade plans stop reporting false customized-policy blockers** (#2244) when the policy file is the unedited generated one.
+- **The discarded-result guard is back at its baseline** (#2251). The rescue command's text output appends lines to a `String` without discarding `fmt::Result`s, and the install-slot fallback reports a failed release of the lost slot through `warn_unrecorded` instead of dropping it.
+- **Faster `finish`** (#2245): the head delivery-plan walk is bounded at 1024 commits (`head_delivery_plan_skipped_unbounded`).
+
+### Build and release
+
+- **The macOS arm64 release no longer waits for the Intel macOS build** (#2248). Phase one ("Publish the macOS release") now needs only `build-macos-aarch64`; `build-macos-x86_64` is its own job with its own fail-fast canceller, and its archive is signed with the same cosign identity and attached in phase two, before the release is marked latest. On 0.8.235 the arm64 build did not start until 604 s into the run (it queued for a free macOS runner while the Intel build held one) and phase one published at 1,753 s; phase one now needs a single macOS runner.
+
+## [0.8.235] - 2026-12-08
+
+0.8.232, 0.8.233 and 0.8.234 were tagged but never published: their release runs stopped at the guards fast gate, at the workspace suite, and at publishing the macOS draft (see Fixed). Upgrading from 0.8.231 brings everything below.
+
+### Added
+
+- **`broker push` and `broker submit` catch up a stale session branch first** (#2226).
+  - **When:** the branch is further behind the default branch than `[session_freshen]` allows (`behind_threshold_commits`, `behind_threshold_hours`). The default `mode` is `auto`; set `mode = "off"` to turn it off.
+  - **How:** an unpublished branch is rebased. A branch that is already published (it has a remote-tracking ref, or the broker recorded a push of it) is merged instead, never rebased, so no force push follows.
+  - **When it doesn't:** it is skipped when the worktree has uncommitted changes or an operation in progress, when HEAD is not on the session branch, and when the session lock stays busy for 30 s.
+  - **On a conflict:** the catch-up is undone and the command refuses with the conflicting files. In a jj repository, only the session's own rebase or merge operation is reverted (`jj op revert`), so other workspaces' work is kept.
+  - **New outputs:**
+    - `broker push --json` and `broker submit --json` carry a `freshened` object.
+    - New spans: `push_freshen_check`, `submit_freshen_check`, `push_freshen_rebase`, `submit_freshen_rebase` and `session_freshen_lock_wait`.
+    - New counters: `session_freshen_applied`, `_skipped_dirty`, `_refused_conflict`, `_failed` and `_lock_timeout`.
+    - All are documented in `cross-process-consumers.md`.
+  - **`broker sync`:** `--session` refuses while a catch-up holds the session lock, and `--all` reports such a session as skipped.
+
+### Fixed
+
+- **The guard on discarded results passes again.** #2226 cleared a thread-local slot with a discarded `let _ =` binding, one above the `broker_discarded_results` baseline. It now calls a dedicated clear function (#2231).
+- **Freshening no longer adds a default-branch fetch to every push** (#2233). Freshening now reads the remote default branch first and fetches only when it moved, under the same rules push uses to skip an unmoved fetch. A fetch it makes counts as push's own, so push neither fetches twice nor reports a reused fetch age. New counter `default_branch_fetch_shared_with_freshening` and span `freshen_default_branch_unmoved_check`.
+- **`broker submit --json` keeps its field order with collaboration off** (#2233). Adding `freshened` had re-sorted the legacy submit object; the legacy fields now come first, then `freshened`, then `collaboration_capture`.
+- **The macOS release draft stays attached to its tag** (#2235). The draft is created through the API with its tag and commit, every edit names the tag, and lookups retry while GitHub's release list catches up; 0.8.234's draft was listed as `untagged-...` and its publish step could not find it.
+
+### Build and release
+
+- **One parallel release run that fails fast and publishes macOS first** (#2229). The `v*` tag now goes on the release branch head.
+  - **Parallel start:** the tag push starts `release.yml`, which runs these together:
+    - fast gates: rustfmt, clippy, the guard suites, the cross-process contract check and the aethyme-eval tests;
+    - the full workspace suite, dispatched as OSS CI on the tagged commit;
+    - a provenance check;
+    - all platform builds.
+  - **Fail fast:** each job has its own canceller, so the first failure cancels the whole run. A formatting or lint mistake now stops a release in about 3-4 minutes instead of after the full suite.
+  - **Phase one:** the macOS release is published once the gates, the suite, provenance and the two darwin builds pass. It goes up as a draft and is made public only when every macOS file is present. It is not marked latest.
+  - **Phase two:** Linux, Windows and the signed all-targets manifest are attached next, and the release becomes latest, so `install.sh` and `aethyme self-update` pick it up only when it is complete. The Homebrew tap updates last.
+  - **Provenance:** a tagged commit must be either:
+    - the head of an `agent/prepare-release-v*` pull request whose changes are limited to version, changelog and generated files; or
+    - a first-parent commit on `main` with no pull request associated with it.
+    A merged release pull request must have been merged with a merge commit.
+  - **Archives:** release archives are now byte-reproducible.
+  - **Build cache:** `release-cache-warm.yml` warms the build caches on `main` after each successful release. Set `WARM_PLATFORM_CACHES=off` to skip the platform builds.
+  - **Preflight:** `packages/aethyme/scripts/release-preflight.sh` checks formatting, workflow syntax and the guard-suite list in seconds, before anything is pushed.
+  - **Removed:** `wait-for-release-gates.sh` and the separate Aethyme Gates run on tags.
+  - **Dry run:** a cold-cache dry run had the macOS aarch64 build ready in about 8 minutes, against 32-35 minutes for the previous pipeline.
+
+## [0.8.231] - 2026-12-07
+
+0.8.230 was tagged but its binaries were never published: the tagged commit failed Aethyme Gates (see Fixed). Upgrading from 0.8.229 brings everything listed under 0.8.230 as well.
+
+### Added
+
+- **`[review] pr_size` has a `level`: `warning` (default), `error` or `off`** (#2176).
+  - **`warning`:** `broker push --pr` publishes and then warns when either limit is exceeded, as before.
+  - **`error`:** `broker push --pr` refreshes the default branch, measures the change and refuses before publishing when it is over either limit or cannot be measured.
+  - **`off`:** no warning; oversized changes are still classified `large` for review routing.
+  - Generated agent guidance states the configured level's behavior.
+- **Broker audit events record who acted.** Coordinated Git and GitHub writes carry attribution fields in the audit log; additive, documented in `cross-process-consumers.md` (#2191).
+- **Merge evidence for coordinated merges.** A repository can require gate and review records for the exact merge candidate. The policy is read from the committed base, and the provider refs are checked again after the write lane is acquired. See `guides/merge-acceptance.md` (#2212).
+
+### Changed
+
+- **Default `[review] pr_size` limits are 14 files and 999 changed lines** (were 30 files and 800 lines). Repositories that set their own limits keep them (#2176).
+- **A malformed `[review]` table now refuses `broker push --pr`.** The refusal names `.aethyme/config.toml` and states that nothing was pushed (#2176).
+
+### Fixed
+
+- **Session pushes in repositories using `extensions.relativeWorktrees` no longer serialize behind each other.** That extension forced every push onto the wide repository lane, so each session's pre-push hook ran while holding the repository lock. It now takes the narrow lane and the hook runs outside the lock. The `git push` itself also gets a fresh time budget once the lanes are held, so time spent waiting for the lock no longer eats into it (new counter `push_process_budget_restarted`). Two concurrent pushes with 20 s hooks: the slower finished in 42.6 s before, 22.4 s after (#2225).
+
+- **Aethyme Gates is green on main again.** The `gh` test shims answer the GraphQL PR-ref read that #2212 introduced, and the merge-acceptance guide carries its `Last Updated` line. This failure blocked publishing 0.8.230 (#2221).
+
+### Dependencies
+
+- `blake3` 1.8.7 → 1.8.9 and `zstd` patch update (#2169).
+- CI actions: `taiki-e/install-action` 2.90.8 → 2.90.11 and `EmbarkStudios/cargo-deny-action` update (#2168). The `cargo-deny-action` update broke the lint job and is pinned back; `serde_json` is updated for RUSTSEC-2026-0649 and RUSTSEC-2026-0650 (#2222).
+
+### Build and release
+
+- **Heavy CI runs only when a release is cut.** Aethyme Gates now runs on `v*` tags (always the full suite) and on manual dispatch; OSS CI and the release-target builds run on dispatch only. Merges to main no longer start them. Pull requests still run the cross-process contract check, and the release workflow still waits for a green full-suite Gates run on the tagged commit (#2223).
+
+### Documentation
+
+- Release attribution when sampling is documented (#2192).
+
 ## [0.8.230] - 2026-12-06
 
 ### Fixed

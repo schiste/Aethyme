@@ -127,9 +127,19 @@ impl Fixture {
 }
 
 fn report(output: &Output) -> serde_json::Value {
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    serde_json::from_slice(&output.stdout)
-        .expect("one completed-exec report, not a second error object")
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .expect("one completed-exec report, not a second error object");
+    // A command that failed on its own exits with its own code; every other
+    // failure of the guard is a plain failure.
+    let expected = if value["outcome"] == "command_failed" {
+        value["exit_code"]
+            .as_i64()
+            .and_then(|code| i32::try_from(code).ok())
+    } else {
+        Some(1)
+    };
+    assert_eq!(output.status.code(), expected, "{output:?}");
+    value
 }
 
 #[test]

@@ -71,16 +71,7 @@ fn is_real_directory(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
 }
 
-fn confirmed_absent_until(path: &Path, expired: &mut impl FnMut() -> bool) -> Option<bool> {
-    if expired() {
-        return None;
-    }
-    let absent = matches!(
-        std::fs::symlink_metadata(path),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound
-    );
-    (!expired()).then_some(absent)
-}
+use crate::gates::confirmed_absent_until;
 
 fn cache_directory_status(
     metadata: std::io::Result<std::fs::Metadata>,

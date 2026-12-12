@@ -1,3 +1,4 @@
+use crate::graph::analyzers::confidence_summary;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,9 +12,9 @@ use std::time::{Duration, Instant};
 
 use crate::graph::facts::classify_exposure;
 use crate::model::analysis::{
-    AnswerStatus, DeadCodeAnswer, DeadCodeCandidate, DeadCodeConfidenceSummary, DeadCodeFactCounts,
-    DeadCodeGraphCounts, DeadCodeObservability, DeadCodeQuery, DeadCodeSummary, EvidencePacket,
-    ExposureKind, FunctionFact,
+    AnswerStatus, DeadCodeAnswer, DeadCodeCandidate, DeadCodeFactCounts, DeadCodeGraphCounts,
+    DeadCodeObservability, DeadCodeQuery, DeadCodeSummary, EvidencePacket, ExposureKind,
+    FunctionFact,
 };
 use crate::model::class::ClassNode;
 use crate::model::edge::EdgeKind;
@@ -1422,38 +1423,6 @@ fn confidence_for(status: &AnswerStatus, usage: &UsageEvidence) -> f32 {
             }
         }
         AnswerStatus::Used => 0.98,
-    }
-}
-
-fn confidence_summary<'a, I>(items: I) -> DeadCodeConfidenceSummary
-where
-    I: Iterator<Item = &'a DeadCodeCandidate>,
-{
-    let mut high = 0;
-    let mut medium = 0;
-    let mut low = 0;
-    let mut min = None::<f32>;
-    let mut max = None::<f32>;
-
-    for item in items {
-        let confidence = item.confidence;
-        if confidence >= 0.8 {
-            high += 1;
-        } else if confidence >= 0.5 {
-            medium += 1;
-        } else {
-            low += 1;
-        }
-        min = Some(min.map_or(confidence, |value| value.min(confidence)));
-        max = Some(max.map_or(confidence, |value| value.max(confidence)));
-    }
-
-    DeadCodeConfidenceSummary {
-        high,
-        medium,
-        low,
-        min,
-        max,
     }
 }
 

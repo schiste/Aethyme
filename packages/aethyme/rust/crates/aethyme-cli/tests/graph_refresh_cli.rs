@@ -413,6 +413,7 @@ fn materialize_rebuilds_only_the_local_store_from_verified_committed_fragments()
             "--format",
             "answer-json",
             "--show-observability",
+            "--use-graph",
         ],
     )))
     .unwrap();
@@ -640,6 +641,7 @@ fn explore_returns_structured_degradation_when_the_opt_in_store_is_missing() {
             "--format",
             "answer-json",
             "--show-observability",
+            "--use-graph",
         ],
     )))
     .unwrap();
@@ -727,6 +729,7 @@ fn explore_degradation_uses_the_typed_graph_policy() {
             "--format",
             "answer-json",
             "--show-observability",
+            "--use-graph",
         ],
     )))
     .unwrap();
@@ -757,6 +760,7 @@ fn explore_degradation_keeps_graph_enrollment_optional() {
             "orient me",
             "--format",
             "answer-json",
+            "--use-graph",
         ],
     )))
     .unwrap();

@@ -18,7 +18,9 @@ use crate::model::class::ClassNode;
 use crate::model::config::ConfigNode;
 use crate::model::directory::DirectoryNode;
 use crate::model::doc::DocNode;
-use crate::model::edge::{Edge, EdgeKind};
+#[cfg(test)]
+use crate::model::edge::EdgeKind;
+use crate::model::edge::{Edge, edge_kind_label as edge_kind};
 use crate::model::file::{FileNode, FileRole};
 use crate::model::function::FunctionNode;
 use crate::model::graph::{GraphAnnotation, GraphNode, GraphNodeKind};
@@ -243,31 +245,6 @@ fn task_kind(kind: &TaskKind) -> &'static str {
         TaskKind::TraceImpact => "trace_impact",
         TaskKind::NavigateConfigOwnership => "navigate_config_ownership",
         TaskKind::Unknown => "unknown",
-    }
-}
-
-fn edge_kind(kind: &EdgeKind) -> &'static str {
-    match kind {
-        EdgeKind::Contains => "contains",
-        EdgeKind::BelongsTo => "belongs_to",
-        EdgeKind::Defines => "defines",
-        EdgeKind::Imports => "imports",
-        EdgeKind::Calls => "calls",
-        EdgeKind::References => "references",
-        EdgeKind::Documents => "documents",
-        EdgeKind::Configures => "configures",
-        EdgeKind::EntrypointFor => "entrypoint_for",
-        EdgeKind::Authorizes => "authorizes",
-        EdgeKind::Exposes => "exposes",
-        EdgeKind::ForwardsTo => "forwards_to",
-        EdgeKind::InstallsMiddleware => "installs_middleware",
-        EdgeKind::IssuesCredential => "issues_credential",
-        EdgeKind::StoresCredential => "stores_credential",
-        EdgeKind::UsesCredential => "uses_credential",
-        EdgeKind::ValidatesCredential => "validates_credential",
-        EdgeKind::RewritesHeader => "rewrites_header",
-        EdgeKind::TestedBy => "tested_by",
-        EdgeKind::Tests => "tests",
     }
 }
 

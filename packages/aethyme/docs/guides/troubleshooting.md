@@ -99,7 +99,9 @@ shadows them — `which -a aethyme` shows the order, and a Homebrew copy in
 
 The `SessionStart` hook reports a split pair to the agent as well, so an agent
 session that starts on a skewed machine is told before it does any work. Set
-`AETHYME_UPDATE_CHECK=off` to silence that notice.
+`AETHYME_UPDATE_CHECK=off` to silence that notice. Set
+`AETHYME_AUTO_UPDATE=off` to stop an installer-managed install from updating
+itself in the background.
 
 ## Checkout Count Keeps Growing
 

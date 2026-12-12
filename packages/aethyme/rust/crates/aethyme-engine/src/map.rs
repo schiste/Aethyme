@@ -1526,68 +1526,7 @@ fn classify_doc_type(path: &str, title: &str) -> String {
     }
 }
 
-fn is_operational_config_path(lower_path: &str) -> bool {
-    let file_name = lower_path.rsplit('/').next().unwrap_or(lower_path);
-
-    if matches!(
-        file_name,
-        "cargo.toml"
-            | "package.json"
-            | "pyproject.toml"
-            | "project.godot"
-            | "dockerfile"
-            | "docker-compose.yml"
-            | "docker-compose.yaml"
-            | "tsconfig.json"
-            | "jsconfig.json"
-            | "turbo.json"
-            | "biome.json"
-            | "deno.json"
-            | "deno.jsonc"
-            | "pnpm-workspace.yaml"
-            | "pnpm-workspace.yml"
-    ) {
-        return true;
-    }
-
-    if file_name.starts_with(".env")
-        || file_name.starts_with(".gitignore")
-        || file_name.starts_with(".dockerignore")
-        || file_name.starts_with(".npmrc")
-        || file_name.starts_with(".yarnrc")
-        || file_name.starts_with(".prettierrc")
-        || file_name.starts_with(".eslintrc")
-        || file_name.starts_with(".stylelintrc")
-        || file_name.starts_with(".editorconfig")
-    {
-        return true;
-    }
-
-    if lower_path.starts_with(".github/workflows/")
-        || lower_path.contains("/.github/workflows/")
-        || lower_path.starts_with("config/")
-        || lower_path.contains("/config/")
-        || lower_path.starts_with("configs/")
-        || lower_path.contains("/configs/")
-        || lower_path.starts_with("deploy/")
-        || lower_path.contains("/deploy/")
-        || lower_path.starts_with("deployment/")
-        || lower_path.contains("/deployment/")
-        || lower_path.starts_with("infra/")
-        || lower_path.contains("/infra/")
-        || lower_path.starts_with("k8s/")
-        || lower_path.contains("/k8s/")
-        || lower_path.starts_with("helm/")
-        || lower_path.contains("/helm/")
-    {
-        return lower_path.ends_with(".yaml")
-            || lower_path.ends_with(".yml")
-            || lower_path.ends_with(".toml")
-            || lower_path.ends_with(".json");
-    }
-
-    lower_path.ends_with(".env")
-}
+use aethyme_producers::configs::is_operational_config_path;
 
 #[cfg(test)]
 fn ensure_test_fragments(root: &Path) -> Result<(), String> {

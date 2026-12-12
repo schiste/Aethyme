@@ -106,7 +106,7 @@ fn skill_md_is_concise_auto_load_card() {
 fn generated_agents_template_prescribes_one_verified_explore_call() {
     let text = read(agents_path());
     for needle in [
-        "aethyme explore --request \"<question>\" --format brief",
+        "aethyme explore --request \"<keywords>\" --format brief",
         "navigation aid, not an answer",
         "Verify the spans",
         ".claude/skills/aethyme/SKILL.md",

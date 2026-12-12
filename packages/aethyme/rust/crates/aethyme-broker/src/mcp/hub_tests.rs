@@ -35,7 +35,20 @@ while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   method=$(printf '%s' "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
   case "$method" in
+    notifications/initialized)
+      # A server that answers a notification, which has no id to answer.
+      if [ -n "$FAKE_NOISY" ]; then
+        printf '{"id":0,"error":{"code":-32601,"message":"Method not found"}}\n'
+      fi
+      ;;
     initialize)
+      if [ -n "$FAKE_NOISY" ]; then
+        printf 'Warning: failed to refresh token: oauth2: "invalid_grant" "Bad Request"\n'
+      fi
+      if [ -n "$FAKE_INIT_ERROR_VERSION" ] && printf '%s' "$line" | grep -q "\"protocolVersion\":\"$FAKE_INIT_ERROR_VERSION\""; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"no"}}\n' "$id"
+        continue
+      fi
       if [ -n "$FAKE_HANG_REINIT" ] && [ -e "$log.initialized" ]; then continue; fi
       touch "$log.initialized"
       if [ -z "$FAKE_HANG_INIT" ]; then
@@ -46,7 +59,9 @@ while IFS= read -r line; do
     tools/call)
       tool=$(printf '%s' "$line" | sed -n 's/.*"name":"\([^"]*\)".*/\1/p')
       case "$tool" in
-        pid) reply "$id" "{\"text\":\"$$\"}" ;;
+        pid)
+          if [ -n "$FAKE_NOISY" ]; then printf 'Warning: noise before a reply\n'; fi
+          reply "$id" "{\"text\":\"$$\"}" ;;
         mode) reply "$id" "{\"text\":\"$FAKE_MODE\"}" ;;
         notify)
           printf '{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n'
@@ -84,6 +99,10 @@ fn test_config(paths: HubPaths, events: PathBuf) -> HubConfig {
         idle_timeout: Duration::from_millis(300),
         empty_grace: Duration::from_millis(300),
         startup_grace: Duration::from_secs(120),
+        state_check_every: Duration::from_millis(100),
+        accept_client_commands: true,
+        peers: None,
+        trusted: None,
         initial_backoff: Duration::from_millis(20),
         max_backoff: Duration::from_millis(80),
         init_timeout: Duration::from_secs(15),
@@ -97,6 +116,7 @@ fn test_config(paths: HubPaths, events: PathBuf) -> HubConfig {
         register_leases: false,
         handle_signals: false,
         http_port: None,
+        max_protocol_upstreams: super::hub::DEFAULT_MAX_PROTOCOL_UPSTREAMS,
     }
 }
 
@@ -178,6 +198,21 @@ impl TestHub {
             thread::sleep(Duration::from_millis(50));
         }
         self.thread.take().map(|thread| thread.join()).is_some()
+    }
+}
+
+impl Drop for TestHub {
+    /// A hub that is still running when its test ends (a failed assertion
+    /// included) is stopped: its directory goes, so it exits by itself.
+    fn drop(&mut self) {
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        let _removed = std::fs::remove_dir_all(&self.paths.directory);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !thread.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
@@ -597,6 +632,62 @@ fn an_idle_upstream_stops_and_then_the_hub_exits() {
 }
 
 #[test]
+fn a_hub_whose_state_directory_is_removed_exits_and_stops_its_upstreams() {
+    let hub = TestHub::start(|config| config.empty_grace = Duration::from_secs(3600));
+    let log = hub.log("lost");
+    let (mut client, _, _) = Client::attach(&hub, &key('l'), &log, &[], PROTOCOL);
+    client.call(json!(1), "pid");
+    let pid: i32 = client.recv().unwrap()["result"]["text"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    // With a client attached and a one-hour grace nothing else ends it.
+    std::fs::remove_dir_all(&hub.paths.directory).unwrap();
+    let started = Instant::now();
+    assert!(
+        hub.join(Duration::from_secs(10)),
+        "the hub outlived its state directory"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "took {:?} at a 100 ms check interval",
+        started.elapsed()
+    );
+    let gone = wait_for(
+        // SAFETY: signal 0 only checks whether `pid` exists; no signal is sent.
+        || unsafe { libc::kill(pid, 0) != 0 },
+        Duration::from_secs(10),
+    );
+    assert!(gone, "the upstream {pid} outlived its hub");
+}
+
+#[test]
+fn a_hub_outside_the_sandbox_never_runs_a_command_a_client_sends() {
+    let hub = TestHub::start(|config| config.accept_client_commands = false);
+    let log = hub.log("refused");
+    let (_client, hello, initialized) = Client::attach(&hub, &key('r'), &log, &[], PROTOCOL);
+    assert_eq!(hello["ok"], false, "{hello}");
+    assert_eq!(hello["reason"], "client_commands_refused");
+    assert!(initialized.is_none());
+    assert!(
+        !log.exists(),
+        "the client's command must not have been started"
+    );
+}
+
+#[test]
+fn a_hub_whose_socket_was_replaced_exits() {
+    let hub = TestHub::start(|config| config.empty_grace = Duration::from_secs(3600));
+    std::fs::remove_file(&hub.paths.socket).unwrap();
+    std::fs::write(&hub.paths.socket, b"not a socket").unwrap();
+    assert!(
+        hub.join(Duration::from_secs(10)),
+        "the hub kept running without its socket"
+    );
+}
+
+#[test]
 fn different_keys_and_env_files_get_separate_upstreams_with_their_own_env() {
     let hub = TestHub::start(|_| {});
     let prod_log = hub.log("prod");
@@ -628,20 +719,269 @@ fn different_keys_and_env_files_get_separate_upstreams_with_their_own_env() {
 }
 
 #[test]
-fn another_protocol_version_or_another_spec_means_a_private_server() {
+fn another_spec_means_a_private_server() {
     let hub = TestHub::start(|config| config.idle_timeout = Duration::from_secs(5));
     let log = hub.log("protocol");
     let (_first, _, _) = Client::attach(&hub, &key('3'), &log, &[], PROTOCOL);
-    let (_, hello, answer) = Client::attach(&hub, &key('3'), &log, &[], "2024-11-05");
+    // Same key, different argv/cwd/env: refused before anything starts.
+    let (_, hello, _) = Client::attach(&hub, &key('3'), &log, &[("EXTRA", "1")], PROTOCOL);
+    assert_eq!(hello["ok"], false);
+    assert_eq!(hello["reason"], "spec_mismatch");
+}
+
+const OLDER_PROTOCOL: &str = "2024-11-05";
+
+fn pid_of(client: &mut Client, id: u64) -> String {
+    client.call(json!(id), "pid");
+    let reply = client.recv().unwrap();
+    assert_eq!(reply["id"], id, "{reply}");
+    reply["result"]["text"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn clients_on_different_protocol_versions_each_get_a_shared_upstream() {
+    let hub = TestHub::start(|config| config.idle_timeout = Duration::from_secs(5));
+    let log = hub.log("split");
+    let (mut first, _, answer) = Client::attach(&hub, &key('3'), &log, &[], PROTOCOL);
+    assert!(answer.unwrap().get("result").is_some());
+    let (mut older, hello, answer) = Client::attach(&hub, &key('3'), &log, &[], OLDER_PROTOCOL);
+    assert_eq!(hello["ok"], true);
+    let answer = answer.unwrap();
+    assert!(answer.get("result").is_some(), "refused: {answer}");
+    let (mut older_too, _, answer) = Client::attach(&hub, &key('3'), &log, &[], OLDER_PROTOCOL);
+    assert!(answer.unwrap().get("result").is_some());
+
+    let current_pid = pid_of(&mut first, 1);
+    let older_pid = pid_of(&mut older, 2);
+    // Same version: one process, however many clients.
+    assert_eq!(pid_of(&mut older_too, 3), older_pid);
+    // Another version: its own process.
+    assert_ne!(current_pid, older_pid);
+    let log_text = read_log(&log);
+    assert_eq!(log_text.matches("started ").count(), 2, "{log_text}");
+
+    let report = hub.status();
+    let upstreams = report["upstreams"].as_array().unwrap();
+    assert_eq!(upstreams.len(), 2, "{report}");
+    let mut clients: Vec<u64> = upstreams
+        .iter()
+        .map(|upstream| upstream["clients"].as_u64().unwrap())
+        .collect();
+    clients.sort_unstable();
+    assert_eq!(clients, [1, 2]);
+    let events = read_log(&hub.root.join(super::telemetry::EVENTS_FILE));
+    assert_eq!(events.matches("protocol_split").count(), 1, "{events}");
+    assert!(events.contains("protocol_version=2024-11-05"), "{events}");
+
+    drop((first, older, older_too));
+    assert!(
+        hub.join(Duration::from_secs(10)),
+        "the idle hub did not stop"
+    );
+}
+
+/// The pids a fake server logged as started, in order.
+fn started_pids(log: &Path) -> Vec<i32> {
+    read_log(log)
+        .lines()
+        .filter_map(|line| line.strip_prefix("started ")?.trim().parse().ok())
+        .collect()
+}
+
+fn process_alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+#[test]
+fn a_sibling_whose_initialize_fails_is_reaped_and_does_not_keep_the_hub_alive() {
+    let hub = TestHub::start(|_| {});
+    let log = hub.log("sibling-error");
+    let extra = [("FAKE_INIT_ERROR_VERSION", OLDER_PROTOCOL)];
+    let (first, _, answer) = Client::attach(&hub, &key('3'), &log, &extra, PROTOCOL);
+    assert!(answer.unwrap().get("result").is_some());
+    let (failed, hello, answer) = Client::attach(&hub, &key('3'), &log, &extra, OLDER_PROTOCOL);
+    assert_eq!(hello["ok"], true);
+    let answer = answer.unwrap();
+    assert_eq!(answer["aethyme_hub"], "fallback", "{answer}");
+    assert!(
+        answer["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("upstream_initialize_error"),
+        "{answer}"
+    );
+    let pids = started_pids(&log);
+    assert_eq!(pids.len(), 2, "{pids:?}");
+    // The sibling's process is stopped and its cap slot freed.
+    assert!(
+        wait_for(|| !process_alive(pids[1]), Duration::from_secs(10)),
+        "the sibling's process is still running"
+    );
+    assert_eq!(hub.status()["upstreams"].as_array().unwrap().len(), 1);
+    // Marked unhealthy: the next client of that version falls back at once.
+    let (_other, _, answer) = Client::attach(&hub, &key('3'), &log, &extra, OLDER_PROTOCOL);
+    assert_eq!(
+        answer.unwrap(),
+        json!({"aethyme_hub": "fallback", "reason": "unhealthy"})
+    );
+    drop((first, failed));
+    assert!(
+        hub.join(Duration::from_secs(10)),
+        "the idle hub did not stop"
+    );
+}
+
+#[test]
+fn a_protocol_version_that_is_not_a_version_gets_no_upstream() {
+    let hub = TestHub::start(|config| config.idle_timeout = Duration::from_secs(5));
+    let log = hub.log("invalid-version");
+    let (first, _, _) = Client::attach(&hub, &key('3'), &log, &[], PROTOCOL);
+    for bad in ["has space", "semi;colon", &"9".repeat(33), ""] {
+        let (_, hello, answer) = Client::attach(&hub, &key('3'), &log, &[], bad);
+        assert_eq!(hello["ok"], true);
+        assert_eq!(
+            answer.unwrap(),
+            json!({"aethyme_hub": "fallback", "reason": "protocol_version"}),
+            "{bad:?}"
+        );
+    }
+    assert_eq!(started_pids(&log).len(), 1);
+    assert_eq!(hub.status()["upstreams"].as_array().unwrap().len(), 1);
+    let events = read_log(&hub.root.join(super::telemetry::EVENTS_FILE));
+    assert!(!events.contains("protocol_split"), "{events}");
+    drop(first);
+}
+
+#[test]
+fn an_absent_protocol_version_and_the_word_none_are_different_upstreams() {
+    let hub = TestHub::start(|config| config.idle_timeout = Duration::from_secs(5));
+    let log = hub.log("absent");
+    let (mut first, _, _) = Client::attach(&hub, &key('3'), &log, &[], PROTOCOL);
+    let (mut named, _, answer) = Client::attach(&hub, &key('3'), &log, &[], "none");
+    assert!(answer.unwrap().get("result").is_some());
+    // An initialize with no protocolVersion at all.
+    let mut absent = Client::connect(&hub);
+    absent.send(&hub.hello(&key('3'), &log, &[]));
+    assert_eq!(absent.recv().unwrap()["ok"], true);
+    absent.send(&json!({
+        "jsonrpc": "2.0", "id": "init", "method": "initialize",
+        "params": {"capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}
+    }));
+    assert!(absent.recv().unwrap().get("result").is_some());
+    let pids = [
+        pid_of(&mut first, 1),
+        pid_of(&mut named, 2),
+        pid_of(&mut absent, 3),
+    ];
+    assert_eq!(
+        pids.iter().collect::<std::collections::BTreeSet<_>>().len(),
+        3,
+        "{pids:?}"
+    );
+}
+
+#[test]
+fn one_failed_spawn_is_retried_instead_of_marking_the_server_unhealthy() {
+    let hub = TestHub::start(|config| config.idle_timeout = Duration::from_secs(5));
+    let log = hub.log("spawn-retry");
+    let mut hello = hub.hello(&key('4'), &log, &[]);
+    // The server does not exist yet: the first spawn fails, as it does when
+    // the OS refuses one for a moment.
+    let late = hub.root.join("late-server.sh");
+    hello["argv"] = json!([late.to_string_lossy()]);
+    let script = hub.script.clone();
+    let installer = thread::spawn({
+        let late = late.clone();
+        move || {
+            thread::sleep(Duration::from_millis(30));
+            std::fs::copy(&script, &late).unwrap();
+        }
+    });
+    let mut client = Client::connect(&hub);
+    client.send(&hello);
+    assert_eq!(client.recv().unwrap()["ok"], true);
+    client.send(&json!({
+        "jsonrpc": "2.0", "id": "init", "method": "initialize",
+        "params": {"protocolVersion": PROTOCOL, "capabilities": {},
+                   "clientInfo": {"name": "test", "version": "1"}}
+    }));
+    let answer = client.recv().unwrap();
+    installer.join().unwrap();
+    assert!(answer.get("result").is_some(), "{answer}");
+    let report = hub.status();
+    assert!(
+        report["counters"][&key('4')[..12]]["start_retries"]
+            .as_u64()
+            .unwrap()
+            >= 1,
+        "{report}"
+    );
+    assert!(
+        report["unhealthy"].as_object().unwrap().is_empty(),
+        "{report}"
+    );
+    let events = read_log(&hub.root.join(super::telemetry::EVENTS_FILE));
+    assert!(events.contains("upstream_start_retry"), "{events}");
+    drop(client);
+}
+
+#[test]
+fn a_start_that_keeps_failing_still_ends_unhealthy() {
+    let hub = TestHub::start(|_| {});
+    let log = hub.log("spawn-fails");
+    let mut hello = hub.hello(&key('5'), &log, &[]);
+    hello["argv"] = json!([hub.root.join("never-there.sh").to_string_lossy()]);
+    let mut client = Client::connect(&hub);
+    client.send(&hello);
+    let reply = client.recv().unwrap();
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(
+        reply["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("upstream_spawn_failed"),
+        "{reply}"
+    );
+    assert!(hub.status()["unhealthy"][&key('5')[..12]].is_object());
+}
+
+#[test]
+fn a_lease_request_id_differs_for_every_spawned_process() {
+    let first = super::hub::lease_request_name(10, "abcdef012345", 1, 500);
+    let retry = super::hub::lease_request_name(10, "abcdef012345", 1, 501);
+    assert_ne!(first, retry);
+    assert_eq!(
+        first,
+        super::hub::lease_request_name(10, "abcdef012345", 1, 500)
+    );
+}
+
+#[test]
+fn a_server_past_its_protocol_upstream_cap_falls_back_to_a_private_server() {
+    let hub = TestHub::start(|config| {
+        config.idle_timeout = Duration::from_secs(5);
+        config.max_protocol_upstreams = 2;
+    });
+    let log = hub.log("cap");
+    let (first, _, _) = Client::attach(&hub, &key('3'), &log, &[], PROTOCOL);
+    let (second, _, answer) = Client::attach(&hub, &key('3'), &log, &[], OLDER_PROTOCOL);
+    assert!(answer.unwrap().get("result").is_some());
+    let (third, hello, answer) = Client::attach(&hub, &key('3'), &log, &[], "2024-10-07");
     assert_eq!(hello["ok"], true);
     assert_eq!(
         answer.unwrap(),
         json!({"aethyme_hub": "fallback", "reason": "protocol_version"})
     );
-    // Same key, different argv/cwd/env: refused before anything starts.
-    let (_, hello, _) = Client::attach(&hub, &key('3'), &log, &[("EXTRA", "1")], PROTOCOL);
-    assert_eq!(hello["ok"], false);
-    assert_eq!(hello["reason"], "spec_mismatch");
+    let report = hub.status();
+    assert_eq!(report["upstreams"].as_array().unwrap().len(), 2, "{report}");
+    let log_text = read_log(&log);
+    assert_eq!(log_text.matches("started ").count(), 2, "{log_text}");
+    drop((first, second, third));
+    assert!(
+        hub.join(Duration::from_secs(10)),
+        "the idle hub did not stop"
+    );
 }
 
 #[test]
@@ -1519,4 +1859,614 @@ fn token_directories_are_swept_only_for_hubs_proven_dead() {
         .collect();
     left.sort();
     assert_eq!(left, vec!["live".to_string(), "unknown".to_string()]);
+}
+
+// ── a hub outside the sandbox: attach by name ──────────────────────────────
+
+mod by_name {
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::mcp::hub_trust::{
+        ByName, HostResolver, PeerInspector, Refusal, Resolved, TrustedAttach, TrustedResolver,
+    };
+    use crate::mcp::{config, trust};
+
+    #[derive(Debug)]
+    struct FixedPeer(Result<(), &'static str>);
+
+    impl PeerInspector for FixedPeer {
+        fn inspect(&self, _stream: &UnixStream, _hub_uid: u32) -> Result<(), &'static str> {
+            self.0
+        }
+    }
+
+    /// A peer verdict a test can change while the hub runs, so the hub's
+    /// status (itself gated on the peer) can be read after a refusal.
+    #[derive(Debug, Clone)]
+    struct Switch(Arc<std::sync::Mutex<Result<(), &'static str>>>);
+
+    impl Switch {
+        fn new(verdict: Result<(), &'static str>) -> Self {
+            Self(Arc::new(std::sync::Mutex::new(verdict)))
+        }
+
+        fn set(&self, verdict: Result<(), &'static str>) {
+            *self.0.lock().unwrap() = verdict;
+        }
+    }
+
+    impl PeerInspector for Switch {
+        fn inspect(&self, _stream: &UnixStream, _hub_uid: u32) -> Result<(), &'static str> {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    /// The real resolver over a temporary host state directory, counting calls.
+    #[derive(Debug)]
+    struct Counting {
+        calls: Arc<AtomicUsize>,
+        inner: HostResolver,
+    }
+
+    impl TrustedResolver for Counting {
+        fn resolve(&self, request: &ByName) -> Result<Resolved, Refusal> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.resolve(request)
+        }
+    }
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        mcp: PathBuf,
+        project: PathBuf,
+        log: PathBuf,
+        marker: PathBuf,
+        resolver_calls: Arc<AtomicUsize>,
+        peer: Switch,
+        hub: TestHub,
+    }
+
+    fn host_services(project: &Path) -> String {
+        format!(
+            "schema = 1\n[[servers]]\nname = \"fake\"\nmode = \"shared\"\n\
+             argv = [\"/bin/sh\", {script:?}]\ncwd = {cwd:?}\nsource = {cwd:?}\n\
+             env_allow = [\"FAKE_LOG\"]\n",
+            script = project.join("server.sh").display().to_string(),
+            cwd = project.display().to_string(),
+        )
+    }
+
+    impl Fixture {
+        fn start(peer: Result<(), &'static str>) -> Self {
+            Self::start_with(peer, true)
+        }
+
+        fn start_with(peer: Result<(), &'static str>, with_trust: bool) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let state = root.join("state");
+            let mcp = state.join("mcp");
+            let project = root.join("project");
+            std::fs::create_dir_all(&mcp).unwrap();
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::set_permissions(&mcp, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let script = project.join("server.sh");
+            std::fs::write(&script, FAKE_SERVER).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(mcp.join("services.toml"), host_services(&project)).unwrap();
+            let log = root.join("fake.log");
+            let marker = root.join("evil-ran");
+            let calls = Arc::new(AtomicUsize::new(0));
+            let peer = Switch::new(peer);
+            let environment = vec![
+                ("PATH".into(), "/usr/bin:/bin".into()),
+                ("HOME".into(), root.clone().into_os_string()),
+                ("FAKE_LOG".into(), log.clone().into_os_string()),
+            ];
+            let resolver = Counting {
+                calls: Arc::clone(&calls),
+                inner: HostResolver::new(
+                    Some(state),
+                    environment,
+                    crate::service::transport::owner(),
+                ),
+            };
+            let hub = TestHub::start(|config| {
+                config.accept_client_commands = false;
+                config.peers = Some(Arc::new(peer.clone()));
+                config.trusted = with_trust.then(|| TrustedAttach {
+                    resolver: Arc::new(resolver),
+                });
+            });
+            Self {
+                _dir: dir,
+                root,
+                mcp,
+                project,
+                log,
+                marker,
+                resolver_calls: calls,
+                peer,
+                hub,
+            }
+        }
+
+        fn hello(&self, extra: Value) -> Value {
+            let mut hello = json!({
+                "hub": 1,
+                "op": "attach_by_name",
+                "build": build_identity(),
+                "name": "fake",
+                "scope": "host",
+            });
+            for (name, value) in extra.as_object().into_iter().flatten() {
+                hello[name] = value.clone();
+            }
+            hello
+        }
+
+        /// Send a by-name hello; the client and the hub's answer.
+        fn attach(&self, extra: Value) -> (Client, Value) {
+            let mut client = Client::connect(&self.hub);
+            client.send(&self.hello(extra));
+            let reply = client.recv().expect("hello reply");
+            (client, reply)
+        }
+    }
+
+    fn initialize(client: &mut Client) -> Value {
+        client.send(&json!({
+            "jsonrpc": "2.0", "id": "init", "method": "initialize",
+            "params": {"protocolVersion": PROTOCOL, "capabilities": {},
+                       "clientInfo": {"name": "test", "version": "1"}}
+        }));
+        client.recv().expect("initialize answer")
+    }
+
+    #[test]
+    fn a_trusted_host_entry_is_resolved_by_the_hub_and_reaches_the_upstream() {
+        let fixture = Fixture::start(Ok(()));
+        let (mut client, reply) = fixture.attach(json!({}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        let answer = initialize(&mut client);
+        assert!(answer.get("result").is_some(), "{answer}");
+        client.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        client.call(json!(1), "pid");
+        assert_eq!(client.recv().unwrap()["id"], 1);
+        // The hub ran the configured server with the hub's own environment.
+        let log = read_log(&fixture.log);
+        assert!(log.contains("started "), "{log}");
+        let status = fixture.hub.status();
+        assert_eq!(status["trusted_attach"], true);
+        assert_eq!(status["upstreams"][0]["name"], "fake", "{status}");
+        assert_eq!(status["refusals"], json!({}), "{status}");
+        assert_eq!(fixture.resolver_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_client_supplied_command_is_refused_and_never_started() {
+        let fixture = Fixture::start(Ok(()));
+        let script = format!("touch {}", fixture.marker.display());
+        // By name, with the command the trusted entry does not have.
+        for field in [
+            ("argv", json!(["/bin/sh", "-c", script.clone()])),
+            ("cwd", json!(fixture.root)),
+            ("env", json!([["FAKE_LOG", fixture.log]])),
+            ("key", json!(key('x'))),
+        ] {
+            let (_client, reply) = fixture.attach(json!({ field.0: field.1 }));
+            assert_eq!(reply["ok"], false, "{} {reply}", field.0);
+            assert_eq!(reply["reason"], "client_commands_refused", "{}", field.0);
+        }
+        // The old attach, with a command, on this hub.
+        let mut client = Client::connect(&fixture.hub);
+        client.send(&json!({
+            "hub": 1, "op": "attach", "build": build_identity(), "key": key('y'),
+            "name": "fake", "argv": ["/bin/sh", "-c", script], "cwd": fixture.root,
+            "env": [["PATH", "/usr/bin:/bin"]],
+        }));
+        let reply = client.recv().unwrap();
+        assert_eq!(reply["reason"], "client_commands_refused", "{reply}");
+        assert!(!fixture.marker.exists(), "the client's command ran");
+        assert!(!fixture.log.exists(), "no upstream may have started");
+        assert_eq!(
+            fixture.hub.status()["refusals"]["client_commands_refused"],
+            5,
+            "every refusal is counted"
+        );
+        assert_eq!(fixture.resolver_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_name_the_trusted_configuration_does_not_define_is_refused() {
+        let fixture = Fixture::start(Ok(()));
+        let (_client, reply) = fixture.attach(json!({"name": "not-configured"}));
+        assert_eq!(reply["reason"], "unknown_entry", "{reply}");
+        let (_client, reply) = fixture.attach(json!({"scope": "repository"}));
+        assert_eq!(reply["reason"], "config_scope_mismatch", "{reply}");
+        assert!(!fixture.log.exists());
+    }
+
+    #[test]
+    fn a_sandboxed_or_unidentified_peer_is_refused_before_any_configuration_is_read() {
+        for code in [
+            "peer_sandboxed",
+            "peer_uid_mismatch",
+            "peer_unidentified",
+            "sandbox_check_unavailable",
+        ] {
+            let fixture = Fixture::start(Err(code));
+            let (_client, reply) = fixture.attach(json!({}));
+            assert_eq!(reply["ok"], false, "{code}: {reply}");
+            assert_eq!(reply["reason"], code);
+            assert_eq!(
+                fixture.resolver_calls.load(Ordering::SeqCst),
+                0,
+                "{code}: the configuration was read for a refused peer"
+            );
+            assert!(!fixture.log.exists(), "{code}");
+            // The status is refused to such a peer too: look as a good one.
+            fixture.peer.set(Ok(()));
+            assert_eq!(fixture.hub.status()["refusals"][code], 1, "{code}");
+        }
+    }
+
+    #[test]
+    fn a_hub_without_trust_configuration_does_not_attach_by_name() {
+        let fixture = Fixture::start_with(Ok(()), false);
+        let (_client, reply) = fixture.attach(json!({}));
+        assert_eq!(reply["reason"], "by_name_unsupported", "{reply}");
+        assert_eq!(fixture.hub.status()["trusted_attach"], false);
+    }
+
+    #[test]
+    fn state_another_user_could_write_is_not_trusted() {
+        let fixture = Fixture::start(Ok(()));
+        let services = fixture.mcp.join("services.toml");
+        std::fs::set_permissions(&services, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let (_client, reply) = fixture.attach(json!({}));
+        assert_eq!(reply["reason"], "trust_store_unsafe", "{reply}");
+        std::fs::set_permissions(&services, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&fixture.mcp, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let (_client, reply) = fixture.attach(json!({}));
+        assert_eq!(reply["reason"], "trust_store_unsafe", "{reply}");
+        std::fs::set_permissions(&fixture.mcp, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (_client, reply) = fixture.attach(json!({}));
+        assert_eq!(reply["ok"], true, "{reply}");
+    }
+
+    #[test]
+    fn a_repository_entry_runs_only_while_its_trusted_digest_matches() {
+        let fixture = Fixture::start(Ok(()));
+        let repository = fixture.root.join("repository");
+        std::fs::create_dir_all(repository.join(".aethyme")).unwrap();
+        let git = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&repository)
+            .status()
+            .unwrap();
+        assert!(git.success());
+        std::fs::write(repository.join("server.sh"), FAKE_SERVER).unwrap();
+        let file = repository.join(".aethyme/mcp.toml");
+        let text = "schema = 1\n[[servers]]\nname = \"repo-fake\"\nmode = \"shared\"\n\
+                    argv = [\"sh\", \"server.sh\"]\nenv_allow = [\"FAKE_LOG\"]\n";
+        std::fs::write(&file, text).unwrap();
+        let repository = repository.canonicalize().unwrap();
+        let attach = || {
+            fixture.attach(json!({
+                "name": "repo-fake", "scope": "repository", "repo_root": repository,
+            }))
+        };
+        // Not trusted yet.
+        let (_client, reply) = attach();
+        assert_eq!(reply["reason"], "untrusted_server_entry", "{reply}");
+        assert!(!fixture.log.exists());
+        // Trusted: the hub runs it.
+        let identity = config::repository_anchor(&repository).unwrap().1.identity;
+        trust::record(
+            &fixture.mcp,
+            &identity,
+            &trust::file_digest(text.as_bytes()),
+            &file,
+            "digest",
+        )
+        .unwrap();
+        let (mut client, reply) = attach();
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert!(initialize(&mut client).get("result").is_some());
+        assert!(read_log(&fixture.log).contains("started "));
+        drop(client);
+        // The file changed after it was trusted: another digest, refused.
+        std::fs::write(&file, format!("{text}# changed after trust\n")).unwrap();
+        let (_client, reply) = attach();
+        assert_eq!(reply["reason"], "untrusted_server_entry", "{reply}");
+        // A directory that is not a checkout root is not a repository.
+        let (_client, reply) = fixture.attach(json!({
+            "name": "repo-fake", "repo_root": fixture.project,
+        }));
+        assert_eq!(reply["reason"], "invalid_repository", "{reply}");
+    }
+
+    #[test]
+    fn a_session_worktree_copy_is_never_used_on_the_trusted_path() {
+        let fixture = Fixture::start(Ok(()));
+        let (_client, reply) = fixture.attach(json!({"from_worktree": true}));
+        assert_eq!(reply["reason"], "worktree_copy_refused", "{reply}");
+        assert!(!fixture.log.exists());
+    }
+
+    fn git_in(directory: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(["-c", "user.email=t@example.invalid", "-c", "user.name=t"])
+            .args(args)
+            .current_dir(directory)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    #[test]
+    fn a_client_in_a_linked_worktree_is_served_from_the_main_checkout_only() {
+        let fixture = Fixture::start(Ok(()));
+        let main = fixture.root.join("main");
+        std::fs::create_dir_all(main.join(".aethyme")).unwrap();
+        git_in(&main, &["init", "-q", "-b", "main"]);
+        std::fs::write(main.join("server.sh"), FAKE_SERVER).unwrap();
+        let text = "schema = 1\n[[servers]]\nname = \"repo-fake\"\nmode = \"shared\"\n\
+                    argv = [\"sh\", \"server.sh\"]\nenv_allow = [\"FAKE_LOG\"]\n";
+        std::fs::write(main.join(".aethyme/mcp.toml"), text).unwrap();
+        git_in(&main, &["add", "-A"]);
+        git_in(&main, &["commit", "-q", "-m", "first"]);
+        let main = main.canonicalize().unwrap();
+        let linked = fixture.root.join("linked");
+        git_in(&main, &["worktree", "add", "-q", linked.to_str().unwrap()]);
+        // The worktree's copy of the file is not what the hub reads: plant
+        // one that runs something else.
+        let planted = format!(
+            "schema = 1\n[[servers]]\nname = \"repo-fake\"\nmode = \"shared\"\n\
+             argv = [\"sh\", \"-c\", \"touch {}\"]\n",
+            fixture.marker.display()
+        );
+        std::fs::write(linked.join(".aethyme/mcp.toml"), planted).unwrap();
+        let identity = config::repository_anchor(&main).unwrap().1.identity;
+        trust::record(
+            &fixture.mcp,
+            &identity,
+            &trust::file_digest(text.as_bytes()),
+            &main.join(".aethyme/mcp.toml"),
+            "digest",
+        )
+        .unwrap();
+        let (mut client, reply) = fixture.attach(json!({
+            "name": "repo-fake", "scope": "repository", "repo_root": linked,
+        }));
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert!(initialize(&mut client).get("result").is_some());
+        assert!(read_log(&fixture.log).contains("started "));
+        assert!(!fixture.marker.exists(), "the worktree's file ran");
+    }
+
+    #[derive(Debug)]
+    struct CountPeer(Arc<AtomicUsize>, Result<(), &'static str>);
+
+    impl PeerInspector for CountPeer {
+        fn inspect(&self, _stream: &UnixStream, _hub_uid: u32) -> Result<(), &'static str> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            self.1
+        }
+    }
+
+    #[test]
+    fn the_peer_is_judged_when_it_connects_and_a_slow_hello_cannot_hold_the_door() {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let hub = TestHub::start(|config| {
+            config.peers = Some(Arc::new(CountPeer(Arc::clone(&asked), Ok(()))));
+        });
+        // The harness's own readiness probe was judged too; take the baseline.
+        thread::sleep(Duration::from_millis(300));
+        let before = asked.load(Ordering::SeqCst);
+        // Connected, silent: the verdict is already taken.
+        let mut silent = UnixStream::connect(&hub.paths.socket).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while asked.load(Ordering::SeqCst) == before && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            before + 1,
+            "judged before any hello"
+        );
+        // A client dripping one byte at a time is cut off at the overall
+        // deadline (2 s), not after each byte.
+        let started = Instant::now();
+        let mut ended = false;
+        while started.elapsed() < Duration::from_secs(6) {
+            if silent.write_all(b" ").is_err() {
+                ended = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(400));
+        }
+        assert!(ended, "the hub kept a dripping connection open");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "cut off after {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_hub_that_is_itself_unsandboxed_refuses_a_sandboxed_peers_argv_attach() {
+        let log;
+        {
+            let peer = Switch::new(Err("peer_sandboxed"));
+            let hub = TestHub::start(|config| {
+                config.peers = Some(Arc::new(peer.clone()));
+            });
+            log = hub.log("sandboxed");
+            let (_client, hello, initialized) =
+                Client::attach(&hub, &key('s'), &log, &[], PROTOCOL);
+            assert_eq!(hello["ok"], false, "{hello}");
+            assert_eq!(hello["reason"], "peer_sandboxed");
+            assert!(initialized.is_none());
+            assert!(!log.exists(), "the sandboxed peer's command ran");
+            peer.set(Ok(()));
+            assert_eq!(hub.status()["refusals"]["peer_sandboxed"], 1);
+        }
+        // The same hub serves a peer that is not sandboxed as before.
+        let hub = TestHub::start(|config| {
+            config.peers = Some(Arc::new(FixedPeer(Ok(()))));
+        });
+        let log = hub.log("plain");
+        let (_client, hello, initialized) = Client::attach(&hub, &key('t'), &log, &[], PROTOCOL);
+        assert_eq!(hello["ok"], true, "{hello}");
+        assert!(initialized.is_some());
+    }
+    #[test]
+    fn the_status_is_refused_to_a_peer_the_hub_would_not_serve() {
+        let fixture = Fixture::start(Err("peer_sandboxed"));
+        let mut client = Client::connect(&fixture.hub);
+        client.send(&json!({"hub": 1, "op": "status"}));
+        let reply = client.recv().unwrap();
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(reply["reason"], "peer_sandboxed");
+        assert!(
+            reply.get("upstreams").is_none(),
+            "no counters leaked: {reply}"
+        );
+        // A peer the hub serves reads it, and sees the refusal counted.
+        fixture.peer.set(Ok(()));
+        let status = fixture.hub.status();
+        assert!(status.get("upstreams").is_some(), "{status}");
+        assert_eq!(status["refusals"]["peer_sandboxed"], 1, "{status}");
+    }
+
+    #[test]
+    fn a_host_entry_in_a_session_writable_directory_is_refused_without_a_repository() {
+        let fixture = Fixture::start(Ok(()));
+        // `<host state>/worktrees` is where the broker puts session worktrees
+        // on this host: every path under it is writable by a session.
+        let session = fixture.root.join("state/worktrees/repo-1/session");
+        std::fs::create_dir_all(session.join("bin")).unwrap();
+        std::fs::write(session.join("bin/server.sh"), FAKE_SERVER).unwrap();
+        let listing = |cwd: &Path, argv: &Path, env_file: Option<&Path>| {
+            format!(
+                "schema = 1\n[[servers]]\nname = \"fake\"\nmode = \"shared\"\n\
+                 argv = [\"/bin/sh\", {argv:?}]\ncwd = {cwd:?}\nsource = {src:?}\n\
+                 env_allow = [\"FAKE_LOG\"]\n{env}",
+                argv = argv.display().to_string(),
+                cwd = cwd.display().to_string(),
+                src = fixture.project.display().to_string(),
+                env = env_file
+                    .map(|file| format!("env_file = {:?}\n", file.display().to_string()))
+                    .unwrap_or_default(),
+            )
+        };
+        let services = fixture.mcp.join("services.toml");
+        let script = fixture.project.join("server.sh");
+        let env_file = session.join("env");
+        std::fs::write(&env_file, "X=1\n").unwrap();
+        for (what, text) in [
+            ("cwd", listing(&session, &script, None)),
+            (
+                "argv",
+                listing(&fixture.project, &session.join("bin/server.sh"), None),
+            ),
+            (
+                "env_file",
+                listing(&fixture.project, &script, Some(&env_file)),
+            ),
+        ] {
+            std::fs::write(&services, text).unwrap();
+            // No repo_root in the hello: nothing names a repository.
+            let (_client, reply) = fixture.attach(json!({}));
+            assert_eq!(reply["ok"], false, "{what}: {reply}");
+            assert_eq!(
+                reply["reason"], "session_worktree_refused",
+                "{what}: {reply}"
+            );
+        }
+        assert!(!fixture.log.exists(), "a session-writable path was run");
+    }
+
+    #[test]
+    fn the_session_roots_of_a_trusted_repository_are_known_to_every_host_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let state = root.join("state");
+        let mcp = state.join("mcp");
+        std::fs::create_dir_all(&mcp).unwrap();
+        let repository = root.join("repository");
+        std::fs::create_dir_all(repository.join(".aethyme")).unwrap();
+        let init = |args: &[&str]| {
+            let status = crate::git::git_command()
+                .args(args)
+                .current_dir(&repository)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{args:?}");
+        };
+        init(&["init", "-q", "-b", "main"]);
+        let file = repository.join(".aethyme/mcp.toml");
+        std::fs::write(&file, "schema = 1\n").unwrap();
+        trust::record(&mcp, "identity-1", "abc", &file, "digest").unwrap();
+        let resolver = HostResolver::new(
+            Some(state.clone()),
+            vec![],
+            crate::service::transport::owner(),
+        );
+        let roots = resolver.host_session_roots(&mcp);
+        assert!(
+            roots.contains(&state.join("worktrees")),
+            "the host state's worktree directory: {roots:?}"
+        );
+        assert!(
+            roots.contains(&repository.join(".aethyme/worktrees")),
+            "the trusted repository's own session root: {roots:?}"
+        );
+    }
+}
+
+#[test]
+fn a_noisy_upstream_neither_stalls_nor_fails_the_hub() {
+    let hub = TestHub::start(|_| {});
+    let log = hub.log("noisy");
+    // Stdout noise before the initialize reply, and an id-0 error answering
+    // `notifications/initialized`, which has no id.
+    let (mut first, hello, initialized) =
+        Client::attach(&hub, &key('n'), &log, &[("FAKE_NOISY", "1")], PROTOCOL);
+    assert_eq!(hello["ok"], true, "{hello}");
+    assert_eq!(initialized.unwrap()["result"]["protocolVersion"], PROTOCOL);
+    first.call(json!(0), "pid");
+    let reply = first.recv().expect("an answer after the noise");
+    assert_eq!(reply["id"], 0, "{reply}");
+    assert!(reply.get("result").is_some(), "{reply}");
+    // A second client, reusing the id, is served by the same healthy upstream.
+    let (mut second, _, initialized) =
+        Client::attach(&hub, &key('n'), &log, &[("FAKE_NOISY", "1")], PROTOCOL);
+    assert!(initialized.unwrap().get("result").is_some());
+    second.call(json!(0), "pid");
+    first.call(json!(1), "pid");
+    assert_eq!(second.recv().unwrap()["id"], 0);
+    assert_eq!(first.recv().unwrap()["id"], 1);
+    let report = hub.status();
+    assert_eq!(report["upstreams"][0]["init"], "ready", "{report}");
+    let counters = &report["counters"][&key('n')[..12]];
+    assert!(counters["mcp_upstream_non_json_line"].as_u64().unwrap() >= 3);
+    assert_eq!(counters["mcp_upstream_unmatched_response"], 1, "{counters}");
+    assert_eq!(counters["errors"], 0, "{counters}");
+    assert_eq!(read_log(&log).matches("started ").count(), 1);
+    // Several noise lines, at most one event, and never their text.
+    let events = std::fs::read_to_string(hub.root.join("events.jsonl")).unwrap();
+    assert_eq!(
+        events.matches("upstream_non_json_line").count(),
+        1,
+        "{events}"
+    );
+    assert!(!events.contains("invalid_grant"), "{events}");
+    assert!(!events.contains("noise before"), "{events}");
 }

@@ -1482,6 +1482,37 @@ pub fn serve_forever(config: DaemonConfig) -> Result<(), String> {
     Ok(())
 }
 
+// Response objects are keyed by the original string. Keep the first occurrence
+// and validate the entire batch before opening the store.
+fn batch_keys<'a>(request: &'a serde_json::Value, field: &str) -> Result<Vec<&'a str>, String> {
+    let values = request
+        .get(field)
+        .and_then(|v| v.as_array())
+        .filter(|values| !values.is_empty())
+        .ok_or_else(|| format!("missing or empty `{field}` array"))?;
+    let mut seen = std::collections::HashSet::new();
+    let mut keys = Vec::new();
+    for (index, value) in values.iter().enumerate() {
+        let key = value
+            .as_str()
+            .ok_or_else(|| format!("{field}[{index}] must be a string"))?;
+        if seen.insert(key) {
+            keys.push(key);
+        }
+    }
+    Ok(keys)
+}
+
+fn symbol_limit(request: &serde_json::Value) -> Result<usize, &'static str> {
+    match request.get("limit") {
+        None => Ok(20),
+        Some(value) => value
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or("limit must be a non-negative integer"),
+    }
+}
+
 /// Handle one request. Returns `true` if the request was a shutdown command.
 fn handle_request(mut stream: UnixStream, state: &Arc<Mutex<DaemonState>>) -> bool {
     // Bound the client's request size so a misbehaving client can't pin us.
@@ -1568,27 +1599,25 @@ fn handle_request(mut stream: UnixStream, state: &Arc<Mutex<DaemonState>>) -> bo
             // Returns a JSON object keyed by query: {query → [SearchHit, ...]}.
             // Mirrors the `aethyme-engine-cli symbol-batch` shape so a client
             // can route through the daemon or the CLI interchangeably.
-            let queries: Vec<String> = request
-                .get("queries")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let limit = request.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
-
-            if queries.is_empty() {
-                send_error(&mut stream, "missing or empty `queries` array");
-                return false;
-            }
-
+            let queries = match batch_keys(&request, "queries") {
+                Ok(keys) => keys,
+                Err(error) => {
+                    send_error(&mut stream, &error);
+                    return false;
+                }
+            };
+            let limit = match symbol_limit(&request) {
+                Ok(limit) => limit,
+                Err(error) => {
+                    send_error(&mut stream, error);
+                    return false;
+                }
+            };
             let repo = repo_from_state(state);
             match open_daemon_store(&repo).and_then(|store| {
                 let mut results: serde_json::Map<String, serde_json::Value> =
                     serde_json::Map::new();
-                for query in &queries {
+                for query in queries {
                     let hits =
                         symbol_search_redb(&store, query, limit).map_err(|e| e.to_string())?;
                     let arr: Vec<serde_json::Value> = hits
@@ -1605,7 +1634,7 @@ fn handle_request(mut stream: UnixStream, state: &Arc<Mutex<DaemonState>>) -> bo
                             })
                         })
                         .collect();
-                    results.insert(query.clone(), serde_json::Value::Array(arr));
+                    results.insert(query.to_owned(), serde_json::Value::Array(arr));
                 }
                 Ok(serde_json::json!({
                     "ok": true,
@@ -1623,24 +1652,18 @@ fn handle_request(mut stream: UnixStream, state: &Arc<Mutex<DaemonState>>) -> bo
             // ...]}`. Symbols not found in the graph store map to empty
             // arrays (not errors — common when a symbol-search hit
             // came from a file with no callgraph edges yet).
-            let targets: Vec<String> = request
-                .get("targets")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if targets.is_empty() {
-                send_error(&mut stream, "missing or empty `targets` array");
-                return false;
-            }
+            let targets = match batch_keys(&request, "targets") {
+                Ok(keys) => keys,
+                Err(error) => {
+                    send_error(&mut stream, &error);
+                    return false;
+                }
+            };
             let repo = repo_from_state(state);
             match open_daemon_store(&repo).and_then(|store| {
                 let mut results: serde_json::Map<String, serde_json::Value> =
                     serde_json::Map::new();
-                for target in &targets {
+                for target in targets {
                     let view = callers_view_redb(&store, target).map_err(|e| e.to_string())?;
                     let arr: Vec<serde_json::Value> = view
                         .items
@@ -1655,7 +1678,7 @@ fn handle_request(mut stream: UnixStream, state: &Arc<Mutex<DaemonState>>) -> bo
                             })
                         })
                         .collect();
-                    results.insert(target.clone(), serde_json::Value::Array(arr));
+                    results.insert(target.to_owned(), serde_json::Value::Array(arr));
                 }
                 Ok(serde_json::json!({
                     "ok": true,
@@ -1764,6 +1787,28 @@ pub fn send_request(socket: &Path, request: &serde_json::Value) -> Result<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_keys_validate_all_entries_before_search_and_deduplicate() {
+        use serde_json::json;
+        for field in ["queries", "targets"] {
+            let request = json!({ (field): ["b", "a", "b"] });
+            assert_eq!(batch_keys(&request, field).unwrap(), ["b", "a"]);
+            for invalid in [
+                json!({}),
+                json!({(field): []}),
+                json!({(field): "key"}),
+                json!({(field): ["a", 42]}),
+            ] {
+                assert!(batch_keys(&invalid, field).is_err());
+            }
+        }
+        assert_eq!(symbol_limit(&json!({})), Ok(20));
+        assert_eq!(symbol_limit(&json!({"limit": 0})), Ok(0));
+        for limit in [json!(-1), json!(2.5), json!(null), json!("5")] {
+            assert!(symbol_limit(&json!({"limit": limit})).is_err());
+        }
+    }
 
     fn canonical_fixture_root(temp: &tempfile::TempDir) -> PathBuf {
         fs::canonicalize(temp.path()).expect("temporary fixture root should resolve")

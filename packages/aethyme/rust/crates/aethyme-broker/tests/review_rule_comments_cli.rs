@@ -479,7 +479,7 @@ fn plan_shows_the_rendered_comment_and_its_decision_without_writing() {
     let fixture = Fixture::new(COMMENT_LARGE);
     let root = fixture.root.path();
     git(root, &["checkout", "-q", "-b", "change"]);
-    let lines: String = (0..900).map(|line| format!("line {line}\n")).collect();
+    let lines: String = (0..1000).map(|line| format!("line {line}\n")).collect();
     std::fs::write(root.join("big.rs"), lines).unwrap();
     git(root, &["add", "-A"]);
     git(root, &["commit", "-qm", "large"]);
