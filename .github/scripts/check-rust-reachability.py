@@ -50,6 +50,9 @@ def audit(files):
                  "aethyme-broker/src/environments/prebuild.rs"):
         if re.search(rb"\benv::var(?:_os)?\s*\(\s*(?:MAINTENANCE_ENV|\x22AETHYME_PREBUILD_NUDGE\x22)", files.get(path, b"")):
             yield f"{path}: parse job switches through background_config"
+    parser = "aethyme-enhance/src/pyjson.rs"
+    if re.search(rb"<<\s*10\s*\)\s*as\s+u32", files.get(parser, b"")):
+        yield f"{parser}: widen surrogate offsets before shifting"
     rust = {p: data for p, data in files.items() if p.endswith(".rs")}
     manifests = {p: tomllib.loads(data.decode()) for p, data in files.items()
                  if p.endswith("/Cargo.toml")}
@@ -99,6 +102,8 @@ def audit(files):
 
 
 def self_test():
+    if not list(audit({"aethyme-enhance/src/pyjson.rs": b"(offset << 10) as u32"})):
+        raise SystemExit("Late surrogate widening was accepted")
     if not list(audit({"aethyme-broker/src/object_store.rs": b"std::env::var(MAINTENANCE_ENV)"})):
         raise SystemExit("Unparsed background switch was accepted")
     duplicate = {
