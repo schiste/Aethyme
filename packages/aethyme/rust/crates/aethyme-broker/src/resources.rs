@@ -3268,7 +3268,7 @@ impl HostResourceCoordinator {
         }))
     }
 
-    /// Acquire a bundle, waiting only for ordinary contention. All other
+    /// Acquire a bundle, waiting for resource contention or a busy SQLite writer. Other
     /// failures are returned immediately. The same request id is reused for
     /// every attempt so a successful acquire remains idempotent.
     pub fn acquire_with_wait<F>(
@@ -3343,6 +3343,30 @@ impl HostResourceCoordinator {
             let attempt =
                 match self.acquire_attempt(request, supervised, registration.as_ref(), now) {
                     Ok(attempt) => attempt,
+                    // An immediate transaction may lose the writer race, including
+                    // when settling a waiter. Retry only after SQLite has left
+                    // the transaction, before the caller's original deadline.
+                    Err(HostResourceError::Sqlite(error))
+                        if registration.is_some()
+                            && self.conn.is_autocommit()
+                            && error.sqlite_error_code()
+                                == Some(rusqlite::ErrorCode::DatabaseBusy) =>
+                    {
+                        let remaining = deadline_at.saturating_sub(clock());
+                        if remaining <= 0 {
+                            break Err(error.into());
+                        }
+                        let _retry = crate::phase_telemetry::span("resource_wait_db_backoff");
+                        std::thread::sleep(
+                            wait_queue::POLL_TICK
+                                .min(std::time::Duration::from_millis(remaining as u64)),
+                        );
+                        stats.poll_ticks = stats.poll_ticks.saturating_add(1);
+                        if clock() >= deadline_at {
+                            break Err(error.into());
+                        }
+                        continue;
+                    }
                     Err(error) => break Err(error),
                 };
             stats.reaped_dead_waiters = stats.reaped_dead_waiters.saturating_add(attempt.reaped);
