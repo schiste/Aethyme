@@ -2948,26 +2948,28 @@ fn run_inner(args: &[String], mode: &CompatibilityMode) -> Result<(), UsageError
     };
     // Validate submit's optional exact-candidate requests before
     // advisory delivery or session admission touches broker state.
-    let (early_verification, batch_verification, queued_coordinator) = if subcommand == "submit" {
+    enum SubmitMode {
+        Direct,
+        Queued(i64),
+        Batch(crate::merge::BatchRequest),
+        Preverify,
+    }
+    let submit_mode = if subcommand == "submit" {
         match parsed.positional.as_slice() {
-            [] => (false, None, None),
-            [action, base, members @ ..] if action == "batch" => (
-                false,
-                Some(crate::merge::BatchRequest::parse(base, members).ok_or_else(|| {
+            [] => SubmitMode::Direct,
+            [action, base, members @ ..] if action == "batch" => SubmitMode::Batch(
+                crate::merge::BatchRequest::parse(base, members).ok_or_else(|| {
                     UsageError::Exit {
                         message: "submit batch requires an exact fetched base and two to sixteen distinct session=head pairs".into(),
                         code: crate::exit_status::USAGE,
                     }
-                })?),
-                None,
+                })?,
             ),
-            [action, id] if action == "queued" => (
-                false,
-                None,
-                Some(id.parse::<i64>().ok().filter(|id| *id > 0).ok_or_else(|| UsageError::Exit {
+            [action, id] if action == "queued" => SubmitMode::Queued(
+                id.parse::<i64>().ok().filter(|id| *id > 0).ok_or_else(|| UsageError::Exit {
                     message: "submit queued requires a positive coordinator session ID".into(),
                     code: crate::exit_status::USAGE,
-                })?),
+                })?,
             ),
             [action, head, base]
                 if action == "preverify"
@@ -2976,7 +2978,7 @@ fn run_inner(args: &[String], mode: &CompatibilityMode) -> Result<(), UsageError
                             && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
                     }) =>
             {
-                (true, None, None)
+                SubmitMode::Preverify
             }
             [unknown, ..] => {
                 return Err(UsageError::Exit {
@@ -2992,7 +2994,7 @@ fn run_inner(args: &[String], mode: &CompatibilityMode) -> Result<(), UsageError
             }
         }
     } else {
-        (false, None, None)
+        SubmitMode::Direct
     };
     if subcommand == "advance" && !parsed.positional.is_empty() {
         return Err(UsageError::Exit {
@@ -3153,11 +3155,12 @@ fn run_inner(args: &[String], mode: &CompatibilityMode) -> Result<(), UsageError
         "watch" => run_pull_request_watch(parsed)?,
         "pr" => run_pr(parsed)?,
         "hooks" => run_hooks(parsed)?,
-        "submit" if early_verification => advance::run_preverify(parsed)?,
-        "submit" if batch_verification.is_some() => {
-            submit::run_submit_batch(parsed, batch_verification.expect("validated batch request"))?
-        }
-        "submit" => run_submit(parsed, queued_coordinator)?,
+        "submit" => match submit_mode {
+            SubmitMode::Direct => run_submit(parsed, None)?,
+            SubmitMode::Queued(id) => run_submit(parsed, Some(id))?,
+            SubmitMode::Batch(request) => submit::run_submit_batch(parsed, request)?,
+            SubmitMode::Preverify => advance::run_preverify(parsed)?,
+        },
         "advance" => advance::run_advance(parsed)?,
         "push" => run_push(parsed)?,
         "sync" => run_sync(parsed)?,
