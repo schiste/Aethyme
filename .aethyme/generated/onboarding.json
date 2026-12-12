@@ -563,7 +563,14 @@
     },
     {
       "kind": "build",
-      "command": "cargo build --manifest-path packages/aethyme/rust/Cargo.toml --workspace",
+      "command": "packages/aethyme/scripts/with-host-capacity.sh -- cargo build --manifest-path packages/aethyme/rust/Cargo.toml --workspace",
+      "source": "manual-override",
+      "confidence": "high",
+      "workspace_root": "packages/aethyme/rust"
+    },
+    {
+      "kind": "install",
+      "command": "cargo install --locked --path packages/aethyme/rust/crates/aethyme-cli && cargo install --locked --path packages/aethyme/rust/crates/aethyme-engine",
       "source": "manual-override",
       "confidence": "high",
       "workspace_root": "packages/aethyme/rust"
@@ -584,10 +591,10 @@
     }
   ],
   "primary_commands": {
-    "install": "python -m pip install -e packages/aethyme-eval",
+    "install": "cargo install --locked --path packages/aethyme/rust/crates/aethyme-cli && cargo install --locked --path packages/aethyme/rust/crates/aethyme-engine",
     "fast_test": "packages/aethyme/scripts/test-like-ci.sh",
     "full_test": "packages/aethyme/scripts/test-like-ci.sh --full",
-    "build": "cargo build --manifest-path packages/aethyme/rust/Cargo.toml --workspace"
+    "build": "packages/aethyme/scripts/with-host-capacity.sh -- cargo build --manifest-path packages/aethyme/rust/Cargo.toml --workspace"
   },
   "areas": [
     {
