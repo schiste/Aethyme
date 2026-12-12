@@ -17,7 +17,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OpenFlags};
 
 use super::eligibility::{CheckoutState, Linkage, LinkedSession};
 use super::index::{Index, Link};
@@ -331,6 +331,8 @@ pub(crate) fn link_live_holders<P: OpenFileProbe>(
 #[derive(Default)]
 pub(crate) struct BrokerDbs {
     open: BTreeMap<PathBuf, Option<Connection>>,
+    #[cfg(test)]
+    session_queries: usize,
 }
 
 impl BrokerDbs {
@@ -346,38 +348,109 @@ impl BrokerDbs {
         if links.is_empty() {
             return Linkage::Unlinked;
         }
-        let mut sessions = Vec::new();
-        for (db, session_id) in links {
+        let mut groups = BTreeMap::<&Path, Vec<i64>>::new();
+        for (db, id) in links {
+            groups.entry(db).or_default().push(*id);
+        }
+        let mut sessions = BTreeMap::new();
+        for (db, ids) in groups {
+            let Ok(keys) = serde_json::to_string(&ids) else {
+                return Linkage::Unreadable;
+            };
+            #[cfg(test)]
+            {
+                self.session_queries += 1;
+            }
             let Some(conn) = self.connection(db) else {
                 return Linkage::Unreadable;
             };
-            // `last_activity_at` has been in `sessions` since the first
-            // broker schema; a database without it is unreadable here.
-            let row = conn
-                .query_row(
-                    "SELECT cleanup_state, worktree_path, last_activity_at
-                     FROM sessions WHERE id = ?1",
-                    [session_id],
-                    |row| {
-                        Ok((
-                            row.get::<_, Option<String>>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, Option<i64>>(2)?,
-                        ))
-                    },
-                )
-                .optional();
-            let Ok(Some((cleanup_state, worktree_path, last_activity_ms))) = row else {
+            // One bound parameter even for histories beyond SQLite's variable limit.
+            let Ok(mut statement) = conn.prepare(
+                "SELECT id, cleanup_state, worktree_path, last_activity_at
+                 FROM sessions WHERE id IN (SELECT value FROM json_each(?1))",
+            ) else {
                 return Linkage::Unreadable;
             };
-            sessions.push(LinkedSession {
-                cleanup_state,
-                checkout: checkout_state(Path::new(&worktree_path)),
-                last_activity_ms,
-            });
+            let Ok(rows) = statement.query_map([keys], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                ))
+            }) else {
+                return Linkage::Unreadable;
+            };
+            let Ok(rows) = rows.collect::<Result<Vec<_>, _>>() else {
+                return Linkage::Unreadable;
+            };
+            // Finish reading before probing checkouts on the filesystem.
+            for (id, cleanup_state, worktree, last_activity_ms) in rows {
+                sessions.insert(
+                    (db, id),
+                    LinkedSession {
+                        cleanup_state,
+                        checkout: checkout_state(Path::new(&worktree)),
+                        last_activity_ms,
+                    },
+                );
+            }
         }
-        Linkage::Linked(sessions)
+        // Keep input order and multiplicity. A single missing row invalidates the batch.
+        links
+            .iter()
+            .map(|(db, id)| sessions.get(&(db.as_path(), *id)).cloned())
+            .collect::<Option<Vec<_>>>()
+            .map_or(Linkage::Unreadable, Linkage::Linked)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn session_queries_scale_with_databases_and_preserve_links() {
+    let mut dbs = BrokerDbs::default();
+    let a = PathBuf::from("a");
+    let b = PathBuf::from("b");
+    for (db, offset) in [(&a, 0), (&b, 1000)] {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (id INTEGER PRIMARY KEY,
+            cleanup_state TEXT, worktree_path TEXT, last_activity_at INTEGER)",
+        )
+        .unwrap();
+        conn.execute(
+            "WITH RECURSIVE ids(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM ids WHERE i<1000)
+            INSERT INTO sessions SELECT i, NULL, '.', i + ?1 FROM ids",
+            [offset],
+        )
+        .unwrap();
+        dbs.open.insert(db.clone(), Some(conn));
+    }
+    assert_eq!(dbs.linkage(&[]), Linkage::Unlinked);
+    for size in [1, 1000] {
+        let links: Vec<_> = (1..=size).map(|id| (a.clone(), id)).collect();
+        dbs.session_queries = 0;
+        assert!(
+            matches!(dbs.linkage(&links), Linkage::Linked(rows) if rows.len() == size as usize)
+        );
+        assert_eq!(dbs.session_queries, 1);
+    }
+    dbs.session_queries = 0;
+    let Linkage::Linked(rows) = dbs.linkage(&[(b.clone(), 2), (a.clone(), 1), (b, 2)]) else {
+        panic!("missing sessions");
+    };
+    assert_eq!(dbs.session_queries, 2);
+    assert_eq!(
+        rows.iter().map(|s| s.last_activity_ms).collect::<Vec<_>>(),
+        [Some(1002), Some(1), Some(1002)]
+    );
+    assert_eq!(
+        dbs.linkage(&[(a.clone(), 1), (a.clone(), 1001)]),
+        Linkage::Unreadable
+    );
+    dbs.open
+        .insert(a.clone(), Some(Connection::open_in_memory().unwrap()));
+    assert_eq!(dbs.linkage(&[(a, 1)]), Linkage::Unreadable);
 }
 
 /// Whether a checkout directory exists. Never follows a symbolic link: a
