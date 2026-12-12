@@ -390,7 +390,7 @@ fn a_store_whose_current_names_an_older_schema_is_never_read_and_is_rebuilt() {
         load_main_graph_at(&fixture.locator()).is_none(),
         "a schema 1 generation was read as the current schema"
     );
-    // The next build starts from nothing (a full build), then serves s2.
+    // The next build starts from nothing (a full build), then serves the current schema.
     let report = fixture.build(BuildRequest {
         force: true,
         full: false,
@@ -399,9 +399,9 @@ fn a_store_whose_current_names_an_older_schema_is_never_read_and_is_rebuilt() {
     assert!(!report.incremental, "{report:?}");
     let served = load_main_graph_at(&fixture.locator()).expect("a current generation");
     assert_eq!(served.graph.meta.schema, MAIN_GRAPH_SCHEMA_VERSION);
-    assert_eq!(MAIN_GRAPH_SCHEMA_VERSION, 2);
+    assert_eq!(MAIN_GRAPH_SCHEMA_VERSION, 3);
     assert!(
-        served.graph.dir.to_string_lossy().ends_with("-s2"),
+        served.graph.dir.to_string_lossy().ends_with("-s3"),
         "{:?}",
         served.graph.dir
     );

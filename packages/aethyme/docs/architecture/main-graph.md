@@ -339,8 +339,19 @@ precision would make a push-time block noisy, which teaches agents to ignore it.
 
 **Telemetry spans** (names carry no argument data), via `crate::phase_telemetry::span` (`phase_telemetry.rs:173`):
 
-- spans: `push_related_resolve` (CURRENT plus meta), `push_related_load` (`imports.bin`), `push_related_overlay_diff`,
-  `push_related_overlay_parse`, `push_related_query`, `push_related_render`;
+- steps: `push_related_resolve` (repository identity), `push_related_load` (everything read before the answer, side by
+  side: `imports.bin` decode as `main_graph_related_load`; `main_graph_tracking`, `push_related_merge_base` and
+  `push_related_overlay_diff` (the agent's own `diff-tree`) in one chain; `main_graph_related_behind`
+  (`rev-list --count`); `push_related_overlay_raw` (`diff-tree` from the map's commit to HEAD); and
+  `push_related_readers_spawn`, which starts the two `git cat-file` readers the overlay will use before the other
+  reads begin, so their start-up overlaps them without sharing a spawn window), `push_related_overlay_parse` (`push_related_overlay_sizes`, then `push_related_overlay_patch`
+  with its `push_related_overlay_blob_read`, `push_related_overlay_extract` and `push_related_overlay_re_resolve`),
+  `push_related_query`, `push_related_render`. Spans under `push_related_load` overlap, so their sum can exceed the
+  step; read the step for wall time and the spans for what each part costs;
+- resolve inputs: the tsconfig, jsconfig and package.json blobs the map was resolved with are stored in `imports.bin`
+  (`config_blobs`), so an overlay does not read them from Git; an overlay only runs when none of them differs;
+- on disk (schema 3): `imports.bin` is columnar (interned string pool, CSR references and targets, fixed-width
+  columns) and every offset is validated on read; older generations are not read and are rebuilt;
 - values via `phase_telemetry::value`/`add`: `push_related_changed_files`, `push_related_overlay_files`,
   `push_related_tests`, `push_related_commits_behind`, `push_related_unavailable`.
 
@@ -352,7 +363,7 @@ They are also added to the push `phase_timings_ms` (`cli/submit.rs:1267-1271`) a
 | phase | estimate |
 |---|---|
 | CURRENT plus meta | < 2 ms |
-| map read (≤ 10 MB; mmap, or bincode into vectors) | ≤ 30 ms |
+| map read (≤ 10 MB; one read, columnar decode) | ≤ 30 ms |
 | `diff-tree` | ≤ 30 ms |
 | overlay parse of ≤ 400 blobs (oxc parses roughly MB/s per thread) | ≤ 80 ms |
 | query | < 5 ms |
