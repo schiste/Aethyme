@@ -967,8 +967,24 @@ fn unknown_config_keys(value: &toml::Value) -> Vec<String> {
     unknown
 }
 
+// Only a missing file can be initialized from an empty document.
+fn read_gitignore(path: &Path, id: &'static str) -> Result<Option<String>, Check> {
+    match std::fs::read_to_string(path) {
+        Ok(contents) => Ok(Some(contents)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(Check {
+            id,
+            status: CheckStatus::Fail,
+            detail: format!("cannot read .gitignore: {error}"),
+        }),
+    }
+}
+
 fn check_gitignore_contract(main_root: &Path) -> Check {
-    let existing = std::fs::read_to_string(main_root.join(".gitignore")).unwrap_or_default();
+    let existing = match read_gitignore(&main_root.join(".gitignore"), "certify.gitignore") {
+        Ok(contents) => contents.unwrap_or_default(),
+        Err(check) => return check,
+    };
     let managed_block = crate::runtime_paths::managed_gitignore_block();
     let satisfied = gitignore_contract_satisfied(&existing, &managed_block);
     if satisfied {
@@ -1186,6 +1202,27 @@ fn existing_counterpart(
     Ok(path.exists().then(|| path.to_path_buf()))
 }
 
+// Publish a complete draft only if the destination is still free.
+// Preserve normal create permissions (including the process umask).
+fn publish_new(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let mut temp = builder.prefix(".aethyme-init-").tempfile_in(parent)?;
+    temp.write_all(contents.as_bytes())?;
+    temp.persist_noclobber(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
 fn ensure_file(path: &Path, id: &'static str, generate: impl FnOnce() -> String) -> Check {
     let existing = match existing_counterpart(path) {
         Ok(existing) => existing,
@@ -1204,10 +1241,8 @@ fn ensure_file(path: &Path, id: &'static str, generate: impl FnOnce() -> String)
             detail: format!("{} present (never overwritten)", rel(&existing)),
         };
     }
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    match std::fs::write(path, generate()) {
+    let draft = generate();
+    match publish_new(path, &draft) {
         Ok(()) => Check {
             id,
             status: CheckStatus::Created,
@@ -1236,7 +1271,12 @@ fn rel(path: &Path) -> String {
 
 fn ensure_gitignore_block(main_root: &Path) -> Check {
     let path = main_root.join(".gitignore");
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let original = match read_gitignore(&path, "scaffold.gitignore") {
+        Ok(contents) => contents,
+        Err(check) => return check,
+    };
+    let creating = original.is_none();
+    let existing = original.unwrap_or_default();
     let managed_block = crate::runtime_paths::managed_gitignore_block();
     // A hand-maintained file without a managed block may still qualify when
     // every runtime path is ignored. A present managed block is always upgraded.
@@ -1272,7 +1312,12 @@ fn ensure_gitignore_block(main_root: &Path) -> Check {
             updated.push_str(&managed_block);
             (updated, "appended the aethyme-broker block to .gitignore")
         };
-    match std::fs::write(&path, updated) {
+    let written = if creating {
+        publish_new(&path, &updated)
+    } else {
+        std::fs::write(&path, updated)
+    };
+    match written {
         Ok(()) => Check {
             id: "scaffold.gitignore",
             status: CheckStatus::Created,
@@ -2187,6 +2232,35 @@ body = "example"
 #[cfg(test)]
 mod config_counterpart_tests {
     use super::{CheckStatus, ensure_file};
+
+    #[test]
+    fn invalid_gitignore_is_preserved_and_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(".gitignore");
+        std::fs::write(&path, [255, 0]).unwrap();
+        assert_eq!(
+            super::ensure_gitignore_block(tmp.path()).status,
+            CheckStatus::Fail
+        );
+        assert_eq!(
+            super::check_gitignore_contract(tmp.path()).status,
+            CheckStatus::Fail
+        );
+        assert_eq!(std::fs::read(path).unwrap(), [255, 0]);
+    }
+
+    #[test]
+    fn concurrent_creator_keeps_its_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("draft.toml");
+        let check = ensure_file(&path, "test.config", || {
+            std::fs::write(&path, "owner").unwrap();
+            "draft".into()
+        });
+        assert_eq!(check.status, CheckStatus::Fail);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "owner");
+        assert_eq!(tmp.path().read_dir().unwrap().count(), 1);
+    }
 
     #[test]
     fn scaffolding_keeps_an_existing_format_twin_without_writing_toml() {
