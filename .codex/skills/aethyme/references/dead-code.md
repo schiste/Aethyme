@@ -64,3 +64,7 @@ Dead-code answers require source-backed evidence. Verify returned definitions,
 callers, docs/config references, and boundary classification with targeted
 reads or narrow grep. Do not use eval baselines, prior reports, or generated
 reference artifacts as evidence for benchmark answers.
+
+For Rust, follow `#[path]` modules into sibling crates before dropping a
+dependency. Search child modules for field reads before deleting storage
+behind an unused accessor. A private field can still have other readers.

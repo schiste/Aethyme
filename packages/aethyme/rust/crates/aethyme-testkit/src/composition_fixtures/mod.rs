@@ -222,10 +222,6 @@ impl CaseInput {
         case
     }
 
-    pub fn is_held_out(&self) -> bool {
-        self.kind == "held-out"
-    }
-
     pub fn contribution(&self, id: &str) -> &ContributionInput {
         self.contributions
             .iter()
