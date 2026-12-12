@@ -45,6 +45,10 @@ def redundant_dev_dependencies(config):
 
 
 def audit(files):
+    for path in ("aethyme-broker/src/object_store.rs",
+                 "aethyme-broker/src/environments/prebuild.rs"):
+        if re.search(rb"\benv::var(?:_os)?\s*\(\s*(?:MAINTENANCE_ENV|\x22AETHYME_PREBUILD_NUDGE\x22)", files.get(path, b"")):
+            yield f"{path}: parse job switches through background_config"
     rust = {p: data for p, data in files.items() if p.endswith(".rs")}
     manifests = {p: tomllib.loads(data.decode()) for p, data in files.items()
                  if p.endswith("/Cargo.toml")}
@@ -94,6 +98,8 @@ def audit(files):
 
 
 def self_test():
+    if not list(audit({"aethyme-broker/src/object_store.rs": b"std::env::var(MAINTENANCE_ENV)"})):
+        raise SystemExit("Unparsed background switch was accepted")
     duplicate = {
         "dependencies": {"shared": {"workspace": True}, "extra": "1"},
         "dev-dependencies": {"shared": {"workspace": True},

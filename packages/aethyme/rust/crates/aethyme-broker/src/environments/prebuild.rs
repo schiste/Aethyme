@@ -964,7 +964,7 @@ pub fn supervised_roots(lifecycle: &Lifecycle) -> std::collections::BTreeSet<Pat
 /// supervisor looks at this repository, and start the supervisor if none
 /// runs. Never fails the caller; `AETHYME_PREBUILD_NUDGE=0` turns it off.
 pub fn nudge_after_fetch(main_root: &Path) {
-    if std::env::var_os("AETHYME_PREBUILD_NUDGE").is_some_and(|value| value == "0") {
+    if !crate::background_config::enabled("AETHYME_PREBUILD_NUDGE") {
         return;
     }
     let Ok(Some(file)) = super::shared::declared_file(main_root) else {
