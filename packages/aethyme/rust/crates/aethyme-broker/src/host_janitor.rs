@@ -37,7 +37,32 @@ pub mod policy;
 pub mod receipt;
 pub mod rules;
 pub mod scratch;
+/// The launchd service installs, plans and rebinds only where its shared
+/// service modules exist; elsewhere `service` has no schedule to manage.
+#[cfg(any(target_os = "macos", all(test, unix)))]
 pub mod service;
+#[cfg(not(any(target_os = "macos", all(test, unix))))]
+mod service {
+    use serde::Serialize;
+
+    #[derive(Serialize)]
+    pub(super) struct LegacyService {
+        pub advice: String,
+    }
+
+    pub(super) fn legacy_service() -> Option<LegacyService> {
+        None
+    }
+
+    pub(super) fn verify_scheduled_tick() -> std::io::Result<()> {
+        Ok(())
+    }
+
+    pub(super) fn cli(_args: &[String]) -> u8 {
+        eprintln!("Error: the janitor service is a macOS LaunchAgent and is unavailable here");
+        crate::exit_status::REFUSED
+    }
+}
 pub mod toolgc;
 
 use policy::{Policy, TickDecision, Tier};
