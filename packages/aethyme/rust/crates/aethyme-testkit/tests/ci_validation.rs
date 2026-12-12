@@ -25,8 +25,9 @@ fn block<'a>(text: &'a str, header: &str) -> Vec<&'a str> {
         .collect()
 }
 
-/// Heavy CI runs only when a release is cut. The contract check is the one
-/// pull-request lane, because its verdict is only useful before the merge.
+/// Heavy CI runs only when a release is cut. The pull-request lanes are the
+/// ones whose verdict is only useful before the merge: the contract check, and
+/// the secret scan of the added lines (one light Gitleaks job).
 #[test]
 fn pull_requests_trigger_only_the_contract_check() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -45,7 +46,8 @@ fn pull_requests_trigger_only_the_contract_check() {
             triggered.push(path.file_name().unwrap().to_string_lossy().into_owned());
         }
     }
-    assert_eq!(triggered, ["cross-process-contract.yml"]);
+    triggered.sort();
+    assert_eq!(triggered, ["cross-process-contract.yml", "secret-check.yml"]);
 
     // Heavy work runs only when a release is cut, never on a merge to main.
     // OSS CI, Aethyme Gates and the release targets run by hand on a branch;
