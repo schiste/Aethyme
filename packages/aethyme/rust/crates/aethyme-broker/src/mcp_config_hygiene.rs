@@ -647,13 +647,16 @@ mod tests {
         std::fs::write(&config, text).unwrap();
         let stamp = config.metadata().unwrap().modified().unwrap();
         let first = load(&config).unwrap();
-        std::fs::write(&config, text.replace("one", "two")).unwrap();
+        let updated = text.replace("/gone/one", "/gone/two");
+        assert_eq!(text.len(), updated.len());
+        std::fs::write(&config, updated).unwrap();
         std::fs::File::options()
             .write(true)
             .open(&config)
             .unwrap()
             .set_modified(stamp)
             .unwrap();
+        assert_eq!(config.metadata().unwrap().modified().unwrap(), stamp);
         let next = load(&config).unwrap();
         assert_ne!(first[0].command, next[0].command);
         assert_eq!(next[0].command.as_deref(), Some("/gone/two"));
