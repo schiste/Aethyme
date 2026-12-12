@@ -4821,6 +4821,8 @@ are CLI metadata carried internally alongside the library reports. Allocation re
 `storage_admission` and `git_worktree_add`. Ordinary starts add
 `session_registration` (including ownership witness and repository-contract
 capture) and `preparation_status`; detached starts add `agent_setup`.
+For colocated JJ workspaces, `jj_workspace_change_id` times the read-only
+workspace creation audit query. It skips working-copy snapshotting.
 CLI reports also record `broker_open`, `session_allocation`,
 `response_preparation` and `total_before_output`, captured before the success
 response is serialized or printed. Earlier warnings may already have been
