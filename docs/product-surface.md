@@ -1,6 +1,6 @@
 # Aethyme Public Product Surface
 
-Status: current public surface, 2026-08-24
+Status: current public surface, 2026-12-12
 
 Aethyme is a local-first CLI for coordinating AI coding agents and for
 answering bounded repository-navigation questions. The product surface is
@@ -16,20 +16,16 @@ Use this when adding Aethyme to a repository for the first time.
 ```bash
 brew install schiste/tap/aethyme
 cd /path/to/repo
-aethyme deploy --repo .
+aethyme deploy plan --repo . --diff
+# Review the proposed changes before authorizing shared enrollment.
+aethyme deploy execute --repo . --confirm <plan-sha256>
 aethyme deploy verify --repo .
 aethyme broker quick-test
-aethyme broker advanced verify-loop
 ```
 
-What this proves:
-
-- `aethyme deploy` installs and certifies the mandatory agent and broker policy
-  in the target repository; `deploy verify` is its read-only CI contract.
-- `aethyme broker quick-test` proves the local broker loop in a disposable
-  repo without touching the target repo.
-- `aethyme broker advanced verify-loop` snapshots the integration tip, runs the smoke,
-  checks doctor output, and reports if integration moved during the run.
+For offline enrollment, use `aethyme deploy --repo .` in place of plan and
+execute. It leaves publication to you. See the [installation guide](../README.md#quick-start)
+for local-only enrollment and the optional graph.
 
 ### 2. Coordinate Agent Work
 
@@ -38,29 +34,20 @@ Use this as the daily operator loop when agents work concurrently.
 ```bash
 aethyme broker status
 aethyme broker start --task "Describe the task" --short-name "Short label"
+# Change into the worktree printed by start.
+aethyme broker submit prepare status --session <id> --json
+# Follow next_action before running commands that need dependencies.
 aethyme broker advanced leases claim <path> --session <id>
-aethyme broker advanced exec --session <id> -- <command>
-aethyme broker advanced git --session <id> [--repo <owner/name>] [--reason <text>] -- <git-args>
-aethyme broker advanced gh --session <id> --repo <owner/name> [--reason <text>] -- <gh-args>
-aethyme broker advanced operations
-# edit and commit in the session worktree
+# Edit, test and commit. Run broad rewrites through broker advanced exec.
 aethyme broker push --session <id> --pr
 aethyme broker submit --session <id>
-aethyme broker advanced repair --session <id>
+# After verification and required reviews, merge on GitHub.
 aethyme broker finish --session <id>
-aethyme broker advanced handoff --session <id>
 ```
 
-What this provides:
-
-- broker-created worktrees, with `start --adopt` available for existing worktrees
-- dirty-worktree visibility, explicit leases, and overlap warnings
-- guarded command execution for broad rewrites
-- durable, repository-serialized Git and GitHub mutations with crash recovery
-- merge simulation against the default branch before merging
-- repo-owned gates on the merged tree
-- promoted-but-unmerged integration visibility
-- written recovery steps for rejected submits
+In verify-only mode, overlapping leases warn. Check the named sessions
+before duplicating work. Submit runs affected gates on the simulated merge.
+If the base moves, verify the current candidate before merging.
 
 The [broker follow-up workflows guide](../packages/aethyme/docs/guides/broker-workflows.md)
 connects the safe reuse, gate cache, lease planning, and durable handoff paths
@@ -102,6 +89,7 @@ These commands are the public product path and should stay easy to explain:
 - `aethyme broker advanced git`
 - `aethyme broker advanced gh`
 - `aethyme broker advanced operations`
+- `aethyme broker push`
 - `aethyme broker submit`
 - `aethyme broker advanced repair`
 - `aethyme broker finish`
@@ -179,7 +167,7 @@ sessions, diffs, files, commits, gates, and outcomes over time.
 Highest-value improvements:
 
 - **Structure advice in status.** Summarize active work by area, overlap risk,
-  stale sessions, unsubmitted commits, and promoted-but-unmerged files.
+  stale sessions, unsubmitted commits, and pending pull requests.
 - **Ownership-free hygiene signals.** Detect recurring conflict paths, noisy
   generated files, oversized commits, high-churn modules, and gates that fail
   only after merge simulation.
