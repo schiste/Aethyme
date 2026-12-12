@@ -3268,7 +3268,7 @@ impl HostResourceCoordinator {
         }))
     }
 
-    /// Acquire a bundle, waiting only for ordinary contention. All other
+    /// Acquire a bundle, waiting for resource contention or a busy SQLite writer. Other
     /// failures are returned immediately. The same request id is reused for
     /// every attempt so a successful acquire remains idempotent.
     pub fn acquire_with_wait<F>(
@@ -3343,6 +3343,30 @@ impl HostResourceCoordinator {
             let attempt =
                 match self.acquire_attempt(request, supervised, registration.as_ref(), now) {
                     Ok(attempt) => attempt,
+                    // An immediate transaction may lose the writer race, including
+                    // when settling a waiter. Retry only after SQLite has left
+                    // the transaction, before the caller's original deadline.
+                    Err(HostResourceError::Sqlite(error))
+                        if registration.is_some()
+                            && self.conn.is_autocommit()
+                            && error.sqlite_error_code()
+                                == Some(rusqlite::ErrorCode::DatabaseBusy) =>
+                    {
+                        let remaining = deadline_at.saturating_sub(clock());
+                        if remaining <= 0 {
+                            break Err(error.into());
+                        }
+                        let _retry = crate::phase_telemetry::span("resource_wait_db_backoff");
+                        std::thread::sleep(
+                            wait_queue::POLL_TICK
+                                .min(std::time::Duration::from_millis(remaining as u64)),
+                        );
+                        stats.poll_ticks = stats.poll_ticks.saturating_add(1);
+                        if clock() >= deadline_at {
+                            break Err(error.into());
+                        }
+                        continue;
+                    }
                     Err(error) => break Err(error),
                 };
             stats.reaped_dead_waiters = stats.reaped_dead_waiters.saturating_add(attempt.reaped);
@@ -4019,16 +4043,23 @@ impl HostResourceCoordinator {
         self.reconcile(lease_id, confirmed).map(Some)
     }
 
+    fn inventory_sql(include_released: bool) -> &'static str {
+        if include_released {
+            "SELECT lease_id FROM resource_leases ORDER BY generation"
+        } else {
+            // Name both retained states so SQLite can use the state index.
+            "SELECT lease_id FROM resource_leases
+             WHERE state IN ('active','quarantined')
+             ORDER BY generation"
+        }
+    }
+
     /// Read-only inventory; expired active rows render as quarantined.
     pub fn list(
         &self,
         include_released: bool,
     ) -> Result<Vec<HostResourceLease>, HostResourceError> {
-        let sql = if include_released {
-            "SELECT lease_id FROM resource_leases ORDER BY generation"
-        } else {
-            "SELECT lease_id FROM resource_leases WHERE state!='released' ORDER BY generation"
-        };
+        let sql = Self::inventory_sql(include_released);
         let mut stmt = self.conn.prepare(sql)?;
         let ids = stmt
             .query_map([], |row| row.get::<_, String>(0))?
@@ -4055,11 +4086,7 @@ impl HostResourceCoordinator {
     }
 
     fn quarantined_leases_at(&self, now: i64) -> Result<Vec<HostResourceLease>, HostResourceError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT lease_id FROM resource_leases
-             WHERE state IN ('active','quarantined')
-             ORDER BY generation",
-        )?;
+        let mut stmt = self.conn.prepare(Self::inventory_sql(false))?;
         let ids = stmt
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
@@ -4089,11 +4116,7 @@ impl HostResourceCoordinator {
         entry_budget: usize,
         mut expired: impl FnMut() -> bool,
     ) -> Result<Option<Vec<HostResourceLease>>, HostResourceError> {
-        let sql = if include_released {
-            "SELECT lease_id FROM resource_leases ORDER BY generation"
-        } else {
-            "SELECT lease_id FROM resource_leases WHERE state!='released' ORDER BY generation"
-        };
+        let sql = Self::inventory_sql(include_released);
         let mut stmt = self.conn.prepare(sql)?;
         let mut rows = stmt.query([])?;
         let mut leases = Vec::new();
@@ -10199,6 +10222,26 @@ mod tests {
             &released.ownership_token,
         )
         .unwrap();
+
+        for include_released in [true, false] {
+            let mut expected = vec![&boundary.lease, &future.lease, &quarantined.lease];
+            if include_released {
+                expected.push(&released.lease);
+            }
+            for leases in [
+                c.list(include_released).unwrap(),
+                c.list_until(include_released, 10, || false)
+                    .unwrap()
+                    .unwrap(),
+            ] {
+                assert!(
+                    leases
+                        .iter()
+                        .map(|l| &l.lease_id)
+                        .eq(expected.iter().map(|l| &l.lease_id))
+                );
+            }
+        }
 
         c.conn
             .execute(

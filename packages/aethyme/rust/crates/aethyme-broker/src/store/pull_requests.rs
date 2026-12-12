@@ -1294,7 +1294,7 @@ impl BrokerStore {
         session_id: i64,
     ) -> Result<Vec<Event>, BrokerError> {
         let mut stmt = self.conn.prepare(
-            "WITH requests AS (
+            "WITH requests AS MATERIALIZED (
                 SELECT id FROM events WHERE kind = ?1 AND CASE WHEN json_valid(payload_json)
                     THEN json_extract(payload_json, '$.requester_session_id') = ?2
                       OR json_extract(payload_json, '$.holder_session_id') = ?2

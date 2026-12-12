@@ -119,6 +119,14 @@ fn pair_key_string((a, b): PairKey) -> String {
     format!("{a}-{b}")
 }
 
+fn retain_live_pairs(
+    cache: &mut BTreeMap<String, CachedPair>,
+    grouped: &BTreeMap<PairKey, Vec<String>>,
+) {
+    let live: BTreeSet<_> = grouped.keys().copied().map(pair_key_string).collect();
+    cache.retain(|key, _| live.contains(key));
+}
+
 /// Group per-path overlaps into pairs, keeping each pair's paths sorted.
 pub fn group_overlaps(overlaps: &[Overlap]) -> BTreeMap<PairKey, Vec<String>> {
     let mut pairs: BTreeMap<PairKey, BTreeSet<String>> = BTreeMap::new();
@@ -237,7 +245,7 @@ fn session_state(checkout: &GitRepo, paths: &[String]) -> Result<SessionState, S
         .commit_tree_id(&commit)
         .map_err(|error| error.to_string())?;
     let untracked = checkout
-        .untracked_paths_readonly()
+        .untracked_candidates_readonly(paths)
         .map_err(|error| error.to_string())?
         .into_iter()
         .filter(|path| paths.contains(path))
@@ -393,7 +401,7 @@ impl Broker {
     ) -> Result<(), BrokerOpError> {
         let grouped = group_overlaps(overlaps);
         let mut cache = self.overlap_pair_cache();
-        cache.retain(|key, _| grouped.keys().any(|pair| pair_key_string(*pair) == *key));
+        retain_live_pairs(&mut cache, &grouped);
         for key in grouped.keys() {
             let entry = cache.entry(pair_key_string(*key)).or_default();
             entry.input_key.clear();
@@ -451,7 +459,7 @@ impl Broker {
         // A pair that stopped overlapping is forgotten, so overlapping again
         // later counts as a new start.
         if full {
-            cache.retain(|key, _| grouped.keys().any(|pair| pair_key_string(*pair) == *key));
+            retain_live_pairs(&mut cache, &grouped);
         }
         let order = self.classify_into(&grouped, budget, &mut cache)?;
 
