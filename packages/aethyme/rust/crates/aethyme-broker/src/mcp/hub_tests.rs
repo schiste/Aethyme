@@ -17,8 +17,9 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::hub::{
-    HubConfig, HubPaths, UNHEALTHY_FILE, UNHEALTHY_FOR, UpstreamRecord, build_identity,
-    process_start, reap_recorded_upstreams, serve, unhealthy_left, unhealthy_reason, write_record,
+    FIRST_START_RETRY_BUDGET, HubConfig, HubPaths, UNHEALTHY_FILE, UNHEALTHY_FOR, UpstreamRecord,
+    build_identity, process_start, reap_recorded_upstreams, serve, start_retry_sleeps,
+    unhealthy_left, unhealthy_reason, write_record,
 };
 use super::jsonrpc::{self, read_message};
 use super::mux::{INVALID_REQUEST, METHOD_NOT_FOUND};
@@ -944,6 +945,29 @@ fn a_start_that_keeps_failing_still_ends_unhealthy() {
         "{reply}"
     );
     assert!(hub.status()["unhealthy"][&key('5')[..12]].is_object());
+}
+
+#[test]
+fn first_start_retries_end_inside_the_clients_attach_budget() {
+    // Production backoff. The first-start path runs before the hello reply,
+    // and the client gives up after ATTACH_BUDGET.
+    let config = HubConfig::production(Path::new("/unused"));
+    let first = start_retry_sleeps(
+        config.initial_backoff,
+        config.max_backoff,
+        Some(FIRST_START_RETRY_BUDGET),
+    );
+    assert!(!first.is_empty(), "a first start still retries once");
+    assert!(
+        first.iter().sum::<Duration>() < super::hub_client::ATTACH_BUDGET,
+        "{first:?}"
+    );
+    // A restart has no waiting client and keeps the full ladder.
+    let restart = start_retry_sleeps(config.initial_backoff, config.max_backoff, None);
+    assert_eq!(restart.len(), 3);
+    // Without the budget the ladder would outlast the client, so the budget
+    // is what keeps the first start inside it.
+    assert!(restart.iter().sum::<Duration>() >= super::hub_client::ATTACH_BUDGET);
 }
 
 #[test]
