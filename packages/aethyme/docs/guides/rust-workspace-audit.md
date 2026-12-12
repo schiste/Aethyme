@@ -1,5 +1,7 @@
 # Rust workspace audit and regression checks
 
+Last Updated: 2026-12-12
+
 ## Scope and reproduction
 
 The discovery snapshot is `e20aab52b`, after the first 15 changes. The path
