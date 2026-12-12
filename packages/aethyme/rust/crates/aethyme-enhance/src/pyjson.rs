@@ -212,11 +212,12 @@ fn parse_literal(
 
 fn parse_object(text: &str, bytes: &[u8], pos: &mut usize) -> Result<Value, String> {
     *pos += 1; // consume '{'
-    let mut object = Value::object();
+    let mut entries: Vec<(String, Value)> = Vec::new();
+    let mut positions = std::collections::HashMap::<String, usize>::new();
     skip_ws(bytes, pos);
     if bytes.get(*pos) == Some(&b'}') {
         *pos += 1;
-        return Ok(object);
+        return Ok(Value::Object(entries));
     }
     loop {
         skip_ws(bytes, pos);
@@ -235,7 +236,24 @@ fn parse_object(text: &str, bytes: &[u8], pos: &mut usize) -> Result<Value, Stri
         skip_ws(bytes, pos);
         let value = parse_value(text, bytes, pos)?;
         // dict semantics: duplicate keys replace in place.
-        object.set(&key, value);
+        // Avoid allocating an index for small objects. Once the object
+        // grows, build the index once and keep the original insertion order.
+        if entries.len() == 16 && positions.is_empty() {
+            positions.extend(entries.iter().enumerate().map(|(i, (k, _))| (k.clone(), i)));
+        }
+        let existing = if positions.is_empty() {
+            entries.iter().position(|(k, _)| k == &key)
+        } else {
+            positions.get(&key).copied()
+        };
+        if let Some(i) = existing {
+            entries[i].1 = value;
+        } else {
+            if !positions.is_empty() {
+                positions.insert(key.clone(), entries.len());
+            }
+            entries.push((key, value));
+        }
         skip_ws(bytes, pos);
         match bytes.get(*pos) {
             Some(&b',') => {
@@ -243,7 +261,7 @@ fn parse_object(text: &str, bytes: &[u8], pos: &mut usize) -> Result<Value, Stri
             }
             Some(&b'}') => {
                 *pos += 1;
-                return Ok(object);
+                return Ok(Value::Object(entries));
             }
             _ => return Err(format!("Expecting ',' delimiter: char {}", *pos)),
         }
@@ -602,6 +620,19 @@ fn format_exponent(digits: &str, exp: i32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_duplicates_preserve_the_first_key_position() {
+        let fields = (0..40)
+            .map(|i| format!(r#""item{i}":{i}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let object = loads(&format!(r#"{{{fields},"item0":80,"item33":99}}"#)).unwrap();
+        let entries = object.as_object().unwrap();
+        assert_eq!(entries.len(), 40);
+        assert_eq!(entries[0], ("item0".to_owned(), Value::Int(80)));
+        assert_eq!(entries[33], ("item33".to_owned(), Value::Int(99)));
+    }
 
     #[test]
     fn parses_and_reemits_ordered_object() {
