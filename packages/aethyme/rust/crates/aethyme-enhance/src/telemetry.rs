@@ -28,7 +28,7 @@
 
 use std::path::Path;
 
-use crate::deploy::ensure_no_symlink_in_path;
+use crate::artifact::ensure_no_symlink_in_path;
 use crate::onboarding::{
     override_freshness, validate_onboarding_schema, ACT_STARTER_JSON_PATH, ONBOARDING_JSON_PATH,
 };
