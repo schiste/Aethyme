@@ -66,3 +66,26 @@ fn non_agent_pids_are_never_alive() {
     assert!(!pid_alive(-1));
     assert!(!pid_alive(i64::from(i32::MAX) + 1));
 }
+
+/// The lifecycle lock, its queue tickets and the writer holders judge a
+/// recorded pid with `blockers::process_alive`. A finished child its stuck
+/// parent never reaped answers `kill(pid, 0)` yet holds nothing: it must read
+/// as dead there too, or every waiter queues behind a ghost.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_zombie_holder_is_dead_for_lock_liveness() {
+    let mut child = std::process::Command::new("true").spawn().unwrap();
+    let pid = i64::from(child.id());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while kernel_pid_alive(pid) != Some(false) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // SAFETY: signal 0 only probes; it succeeds on an unreaped zombie.
+    let probe = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    assert_eq!(probe, 0, "the child must be an unreaped zombie");
+    assert!(!crate::blockers::process_alive(pid));
+    child.wait().unwrap();
+    assert!(crate::blockers::process_alive(
+        i64::from(std::process::id())
+    ));
+}
