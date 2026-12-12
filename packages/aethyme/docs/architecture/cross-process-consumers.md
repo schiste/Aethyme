@@ -7190,6 +7190,41 @@ uncertain outcome installed again from the start. The changes:
   - Counter `preparation_step_output_drain_timed_out`: a stream stayed open
     2 s after the step (a descendant kept it); the tail so far was kept.
 
+### Preparation survives a saturated worktree volume (2026-12-12)
+
+On the busiest repository on 2026-12-12 the worktree volume saturated (Git
+status p50 from 2 s to 30-60 s) and preparations stopped converging. Two
+broker faults turned the slowdown into repeated work:
+
+- **A step is judged by its own exit.** The guarded exec's ownership audit
+  charges to a step every tracked path that changed in the checkout while it
+  ran, and a step's agent keeps editing its checkout. 26 preparations whose
+  command exited 0 were recorded `step ... failed with exit Some(0)` (each
+  matched by a `guard.out_of_lease_write` of the agent's own files) and
+  installed again from the start. A step now fails only when its command
+  fails or times out; the declared outputs are still verified, and the
+  audit's paths are printed as a warning.
+  - Counter `prepare_step_ownership_audit_ignored`: a succeeding step whose
+    audit found tracked paths changed outside its leases.
+- **The cache lease is renewed from its own thread.** The 30 s
+  shared-cache lease was renewed only by the step heartbeat (while a command
+  ran) and the output-sharing pass. The census before and after each step
+  (up to 205 s and 84 s that day), storage checks and record writes run on
+  the same thread outside both, so the host quarantined the lease, and every
+  one of 193 such preparations shared none of its outputs ("the shared-cache
+  lease could not be renewed"). A keeper thread with its own host-resource
+  connection now renews the lease every 10 s from before the first step
+  until the outputs are shared.
+  - Span `prepare_lease_keeper_renew`: one renewal by the keeper.
+  - Counter `prepare_lease_keeper_renew_failed`: the keeper could not open
+    the database or renew; it retries on a fresh connection.
+  - Counter `prepare_lease_keeper_lease_inactive`: the lease was quarantined
+    anyway; the keeper stops (a released lease stops it silently).
+  - Counter `prepare_lease_keeper_unavailable`: the keeper thread could not
+    be started.
+  - Attachment `prepare_lease_keeper`: `renewals`, `failures` and
+    `stopped_inactive` for the preparation.
+
 The optional phase span `content_gate_v2_final_newline_check` measures native
 portable-verdict final-newline comparisons when a phase recorder is installed.
 Its name contains no source text, paths, gate IDs or entity IDs.

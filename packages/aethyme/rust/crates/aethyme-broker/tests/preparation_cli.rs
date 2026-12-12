@@ -478,6 +478,76 @@ required_for_hooks = true
     );
 }
 
+/// A session's agent keeps editing its checkout while a preparation step
+/// runs. The guarded exec's ownership audit charges those edits to the step;
+/// a step whose command exited 0 must still succeed, not be recorded as
+/// "failed with exit Some(0)" and installed again.
+#[test]
+fn edits_made_while_a_step_runs_do_not_fail_a_succeeding_step() {
+    let temp = fixture();
+    let state = temp.path().join("host-state");
+    let adopted = success_json(run(
+        temp.path(),
+        &state,
+        &[
+            "start",
+            "--adopt",
+            ".",
+            "--task",
+            "concurrent edit",
+            "--json",
+        ],
+    ));
+    let session = adopted["id"].as_i64().unwrap().to_string();
+    std::fs::write(
+        temp.path().join(".aethyme/prepare.toml"),
+        r#"schema_version = 1
+
+[[steps]]
+name = "install-while-agent-edits"
+command = ["sh", "-c", "echo agent-edit >> work.txt && mkdir -p target"]
+inputs = ["Cargo.lock"]
+outputs = ["target/"]
+"#,
+    )
+    .unwrap();
+    let prepared = run(
+        temp.path(),
+        &state,
+        &["submit", "prepare", "--session", &session, "--json"],
+    );
+    let stderr = String::from_utf8_lossy(&prepared.stderr).to_string();
+    assert!(
+        prepared.status.success(),
+        "stdout={}\nstderr={stderr}",
+        String::from_utf8_lossy(&prepared.stdout)
+    );
+    assert!(stderr.contains("work.txt"), "{stderr}");
+    let status = success_json(run(
+        temp.path(),
+        &state,
+        &[
+            "submit",
+            "prepare",
+            "status",
+            "--session",
+            &session,
+            "--json",
+        ],
+    ));
+    assert_eq!(status["state"], "current", "{status}");
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("work.txt")).unwrap(),
+        "initial\nagent-edit\n",
+        "the edit is kept as it is"
+    );
+    let metric = last_prepare_metric(temp.path());
+    assert_eq!(
+        metric["phase_counts"]["prepare_step_ownership_audit_ignored"], 1,
+        "{metric}"
+    );
+}
+
 #[test]
 fn prepare_metric_and_record_time_each_configured_step() {
     let temp = fixture();
