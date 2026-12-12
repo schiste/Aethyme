@@ -211,6 +211,33 @@ fn the_map_is_corrected_for_the_pushed_head() {
 }
 
 #[test]
+fn an_overlay_resolves_aliases_with_the_configs_the_map_carries() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "tsconfig.json",
+        "{\"compilerOptions\":{\"baseUrl\":\".\",\"paths\":{\"@/*\":[\"src/*\"]}}}\n",
+    );
+    fixture.write("src/lib/a.ts", "export const a = 1;\n");
+    fixture.write("src/lib/a.test.ts", "import { a } from '@/lib/a';\n");
+    fixture.publish_main("main");
+    // Only the pushed head has this importer; its alias needs the tsconfig,
+    // which the overlay must find without asking Git for it again.
+    fixture.write("src/lib/b.ts", "import { a } from '@/lib/a';\n");
+    fixture.write("src/lib/a.ts", "export const a = 2;\n");
+    let head = fixture.commit("add b");
+
+    let block = fixture.block(&head).expect("a block");
+    let file = entry(&block, "src/lib/a.ts");
+    assert_eq!(block.json["status"], "complete", "{}", block.json);
+    assert_eq!(paths(&file["tests"]), vec!["src/lib/a.test.ts"]);
+    assert!(
+        paths(&file["importers"]).contains(&"src/lib/b.ts".to_string()),
+        "{}",
+        block.json
+    );
+}
+
+#[test]
 fn a_deleted_file_that_is_still_imported_is_a_warning() {
     let fixture = base_repo();
     fixture.remove("src/a.ts");
@@ -598,7 +625,26 @@ fn replay_against_a_repository() {
         };
         // The fetched default branch as it was when the head was pushed.
         git(&repo, &["update-ref", "refs/remotes/origin/main", tracking]);
-        let graph = tempfile::tempdir().unwrap();
+        // `AETHYME_REPLAY_GRAPH_DIR` keeps each pair's map between runs, so a
+        // later run measures the push alone (peak memory included).
+        let kept = std::env::var("AETHYME_REPLAY_GRAPH_DIR")
+            .ok()
+            .map(|dir| PathBuf::from(dir).join(id));
+        let owned;
+        let graph_path: PathBuf = match &kept {
+            Some(path) => {
+                std::fs::create_dir_all(path).unwrap();
+                path.clone()
+            }
+            None => {
+                owned = tempfile::tempdir().unwrap();
+                owned.path().to_path_buf()
+            }
+        };
+        if kept.is_some() && graph_path.join("CURRENT").exists() {
+            replay_pushes(&repo, id, base, head, &graph_path, 0, repeats, &mut out);
+            continue;
+        }
         let built = Instant::now();
         let tree = snapshot(&repo, base).unwrap();
         let mut reader = CatFile::spawn(&repo).unwrap();
@@ -646,7 +692,7 @@ fn replay_against_a_repository() {
             phases_ms: Default::default(),
             coverage: Default::default(),
         };
-        publish_generation(graph.path(), &meta, &map).unwrap();
+        publish_generation(&graph_path, &meta, &map).unwrap();
         // Optionally dump the base map's related answer for every changed path,
         // with each file's fan-in, to analyse false positives offline.
         if let Ok(path) = std::env::var("AETHYME_REPLAY_RELATED_DUMP") {
@@ -707,30 +753,61 @@ fn replay_against_a_repository() {
                 .unwrap();
             }
         }
-        for run in 0..repeats {
-            let started = Instant::now();
-            let answer = try_for_push(
-                &repo,
+        replay_pushes(
+            &repo,
+            id,
+            base,
+            head,
+            &graph_path,
+            build_ms,
+            repeats,
+            &mut out,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replay_pushes(
+    repo: &Path,
+    id: &str,
+    base: &str,
+    head: &str,
+    graph_path: &Path,
+    build_ms: u64,
+    repeats: usize,
+    out: &mut std::fs::File,
+) {
+    use std::io::Write as _;
+    for run in 0..repeats {
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let started = Instant::now();
+        let answer = {
+            let _installed = crate::phase_telemetry::install(recorder.clone());
+            try_for_push(
+                repo,
                 head,
-                Some(graph.path().to_path_buf()),
+                Some(graph_path.to_path_buf()),
                 Duration::from_secs(30),
-            );
-            let (block, error) = match answer {
-                Ok(block) => (block, None),
-                Err(reason) => (None, Some(reason)),
-            };
-            let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
-            let row = json!({
-                "id": id, "base": base, "head": head, "run": run,
-                "build_ms": build_ms, "wall_ms": wall_ms, "error": error,
-                "block": block.as_ref().map(|block| &block.json),
-                "lines": block.as_ref().map(|block| &block.lines),
-                "tests": block.as_ref().map(|block| &block.tests),
-                "tests_reached": block.as_ref().map(|block| &block.tests_reached),
-                "steps": block.as_ref().map(|block| &block.steps),
-            });
-            writeln!(out, "{row}").unwrap();
-        }
+            )
+        };
+        let (_, span_counts) = recorder.totals();
+        let (block, error) = match answer {
+            Ok(block) => (block, None),
+            Err(reason) => (None, Some(reason)),
+        };
+        let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let row = json!({
+            "id": id, "base": base, "head": head, "run": run,
+            "build_ms": build_ms, "wall_ms": wall_ms, "error": error,
+            "block": block.as_ref().map(|block| &block.json),
+            "lines": block.as_ref().map(|block| &block.lines),
+            "tests": block.as_ref().map(|block| &block.tests),
+            "tests_reached": block.as_ref().map(|block| &block.tests_reached),
+            "steps": block.as_ref().map(|block| &block.steps),
+            "spans_us": recorder.totals_micros(),
+            "span_counts": span_counts,
+        });
+        writeln!(out, "{row}").unwrap();
     }
 }
 

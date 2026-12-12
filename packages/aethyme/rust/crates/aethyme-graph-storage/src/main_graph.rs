@@ -13,7 +13,7 @@
 //!   CURRENT                  one line: "gen-<sha40>-s<schema>", replaced by rename(2)
 //!   gen-<sha40>-s1/
 //!     meta.json              commit, build facts, per-language coverage
-//!     imports.bin            the bincode-encoded [`ImportMap`]
+//!     imports.bin            the compact columnar [`ImportMap`] (see `import_map_codec`)
 //!   gen-<previous>/          kept so an in-flight reader never loses its generation
 //!   build.lock               builder lifecycle lock
 //!   last-used                mtime touched by readers (at most once a minute)
@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped when the on-disk layout of [`ImportMap`] changes. A map written
 /// under another schema is never read; the next build replaces it.
-pub const MAIN_GRAPH_SCHEMA_VERSION: u32 = 2;
+pub const MAIN_GRAPH_SCHEMA_VERSION: u32 = 3;
 /// Environment override for the `main-graphs` root, for tests and ephemeral CI
 /// builds. When set, the repository UUID is not appended.
 pub const MAIN_GRAPH_DIR_ENV: &str = "AETHYME_MAIN_GRAPH_DIR";
@@ -141,6 +141,12 @@ pub struct ImportMap {
     /// markers). A change forces a full re-extraction.
     pub config_fingerprint: String,
     pub files: Vec<MapFile>,
+    /// The `tsconfig*.json`, `jsconfig*.json` and `package.json` blobs the map
+    /// was resolved with, by path. A push reads them from here instead of
+    /// asking Git for them again: an overlay is only applied when none of them
+    /// differs from the map's commit, so these are also the pushed commit's.
+    #[serde(default)]
+    pub config_blobs: Vec<(String, Vec<u8>)>,
 }
 
 impl ImportMap {
@@ -149,6 +155,7 @@ impl ImportMap {
             schema: MAIN_GRAPH_SCHEMA_VERSION,
             config_fingerprint: String::new(),
             files: Vec::new(),
+            config_blobs: Vec::new(),
         }
     }
 
@@ -180,31 +187,13 @@ impl ImportMap {
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, MainGraphError> {
-        bincode::serialize(self).map_err(|error| MainGraphError::Format(error.to_string()))
+        crate::import_map_codec::encode(self)
     }
 
+    /// Decode a map written by [`ImportMap::encode`]; any other layout or
+    /// schema is an error, so the caller rebuilds rather than misreads.
     pub fn decode(bytes: &[u8]) -> Result<Self, MainGraphError> {
-        let map: ImportMap = bincode::deserialize(bytes)
-            .map_err(|error| MainGraphError::Format(error.to_string()))?;
-        if map.schema != MAIN_GRAPH_SCHEMA_VERSION {
-            return Err(MainGraphError::Format(format!(
-                "import map schema {} is not {MAIN_GRAPH_SCHEMA_VERSION}",
-                map.schema
-            )));
-        }
-        let count = map.files.len();
-        let in_range = map
-            .files
-            .iter()
-            .flat_map(|file| &file.refs)
-            .flat_map(|reference| &reference.targets)
-            .all(|target| (*target as usize) < count);
-        if !in_range {
-            return Err(MainGraphError::Format(
-                "import map holds an out-of-range target".into(),
-            ));
-        }
-        Ok(map)
+        crate::import_map_codec::decode(bytes)
     }
 
     /// Build the reverse index used by [`Related`] queries.
@@ -1175,6 +1164,7 @@ mod tests {
         ImportMap {
             schema: MAIN_GRAPH_SCHEMA_VERSION,
             config_fingerprint: String::new(),
+            config_blobs: Vec::new(),
             files: vec![
                 file("src/a.ts", FileClass::Source, vec![]),
                 file(
@@ -1463,6 +1453,7 @@ mod tests {
         ImportMap {
             schema: MAIN_GRAPH_SCHEMA_VERSION,
             config_fingerprint: String::new(),
+            config_blobs: Vec::new(),
             files,
         }
     }
@@ -1551,6 +1542,7 @@ mod tests {
         let map = ImportMap {
             schema: MAIN_GRAPH_SCHEMA_VERSION,
             config_fingerprint: String::new(),
+            config_blobs: Vec::new(),
             files: vec![
                 file("budgets.test.ts", FileClass::Test, vec![read(1)]),
                 file("config/budgets.json", FileClass::Config, vec![]),
@@ -1598,6 +1590,7 @@ mod tests {
         let map = ImportMap {
             schema: MAIN_GRAPH_SCHEMA_VERSION,
             config_fingerprint: String::new(),
+            config_blobs: Vec::new(),
             files: vec![
                 file("a.json", FileClass::Config, vec![]),
                 file("b.json", FileClass::Config, vec![]),

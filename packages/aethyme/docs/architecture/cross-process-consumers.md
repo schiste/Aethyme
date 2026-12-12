@@ -228,7 +228,7 @@ answers on the socket) only when the unit file is current; every refusal
 ends in its private server. Hub `status` JSON adds `trusted_attach` and
 `refusals` (reason to count of attaches refused before any upstream was
 known); each such refusal also appends a `hub` event with outcome `refused`
-to `events.jsonl`. A client whose `initialize` asks another MCP protocol version than the key's first client is served by a sibling upstream for that version (at most 3 per server; past that the attach answers `fallback` with reason `protocol_version`): span `mcp_hub_protocol_split` (resolving or starting the sibling), a `hub` event with outcome `protocol_split` and reason `protocol_version=<version>` (at most 32 printable characters, no path or id) when a sibling is started, and the per-key counter `protocol_splits` in `status`. Sibling keys differ from the server's in their first 12 characters, so `key_short`, log and token directories stay distinct, and `protocol_splits` is counted under the sibling's own key (`status` lists siblings as separate upstream rows and counter entries). A `protocolVersion` outside `[0-9A-Za-z._-]{1,32}` falls back with `protocol_version` before any sibling exists; a sibling in `unhealthy` falls back with reason `unhealthy`. In the front door only the fallback reasons `protocol_version` and `upstream_restarting` get a private process, at most 8 live per server (`private_cap` is a 503). Phase spans: `mcp_hub_service_install`,
+to `events.jsonl`. A start (or restart) of an upstream that fails with `upstream_spawn_failed:*` or `lease_unavailable` is retried up to 4 times with the crash backoff before the key is marked unhealthy: span `mcp_hub_start_attempt` per attempt, a `hub` event `upstream_start_retry` (reason: the failure, no path or id) and the per-key counter `start_retries` in `status`. Each attempt's host-lease request id carries the spawned pid (`mcp-upstream-<hub pid>-<key_short>-<generation>-<pid>`), so a retry never reuses an id with different contents. A client whose `initialize` asks another MCP protocol version than the key's first client is served by a sibling upstream for that version (at most 3 per server; past that the attach answers `fallback` with reason `protocol_version`): span `mcp_hub_protocol_split` (resolving or starting the sibling), a `hub` event with outcome `protocol_split` and reason `protocol_version=<version>` (at most 32 printable characters, no path or id) when a sibling is started, and the per-key counter `protocol_splits` in `status`. Sibling keys differ from the server's in their first 12 characters, so `key_short`, log and token directories stay distinct, and `protocol_splits` is counted under the sibling's own key (`status` lists siblings as separate upstream rows and counter entries). A `protocolVersion` outside `[0-9A-Za-z._-]{1,32}` falls back with `protocol_version` before any sibling exists; a sibling in `unhealthy` falls back with reason `unhealthy`. In the front door only the fallback reasons `protocol_version` and `upstream_restarting` get a private process, at most 8 live per server (`private_cap` is a 503). Phase spans: `mcp_hub_service_install`,
 `mcp_hub_service_uninstall`, `mcp_hub_service_status`,
 `mcp_hub_service_ready` (the unit-file check `connect` makes),
 `mcp_hub_service_kickstart`, `mcp_hub_peer_check`,
@@ -438,14 +438,22 @@ lines plus a `related` field of at most 8 KB in `push --json`. A missing map,
 a timeout or any error omits both; the push never fails or waits on it.
 
 - **Spans** (`phase_timings_ms`, no arguments in names): `push_related` (wall,
-  including the wait), `push_related_resolve`, `push_related_load` (map read
-  and `rev-list --count`), `push_related_overlay_diff` (`diff-tree`),
-  `push_related_overlay_parse` (`ls-tree`, blob reads, extract, resolve),
+  including the wait), `push_related_resolve`, `push_related_load` (everything
+  read before the answer, side by side, so its inner spans overlap: the map
+  decode `main_graph_related_load`; `main_graph_tracking`,
+  `push_related_merge_base` and `push_related_overlay_diff` (the agent's own
+  `diff-tree`); `main_graph_related_behind` (`rev-list --count`);
+  `push_related_overlay_raw` (`diff-tree` from the map's commit to HEAD);
+  `push_related_readers_spawn` (the two `git cat-file` readers, started before the other reads begin)),
+  `push_related_overlay_parse` (`push_related_overlay_sizes`, and
+  `push_related_overlay_patch` with `push_related_overlay_blob_read`,
+  `push_related_overlay_extract` and `push_related_overlay_re_resolve`),
   `push_related_query` (the importer walk to tests, which follows imports up to 16 hops
   and 50,000 files per changed file, so it is the span to read when a push is slow),
-  `push_related_render`. The worker thread carries no
-  recorder, so it hands its step times back and the caller records them. The
-  push's own `phase_timings_ms` also gets `related` (the caller's wall time).
+  `push_related_render`. Repository identity is split into
+  `main_graph_locate_discover`, `main_graph_locate_main_root` and
+  `main_graph_locate_identity`. Each worker thread carries the command's
+  recorder. The push's own `phase_timings_ms` also gets `related` (the caller's wall time).
 - **Counters**: `push_related_unavailable`, `push_related_timeout`.
 - **Attachment** `push_related`: `status` (`complete`, `partial`,
   `unavailable`), `reason`, `changed_files`, `overlay_files`, `tests` (listed,

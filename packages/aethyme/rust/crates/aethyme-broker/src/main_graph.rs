@@ -81,14 +81,20 @@ pub fn locate(path: &Path) -> Result<Locator, String> {
 
 /// [`locate`] with an explicit map root, for tests and ephemeral builds.
 pub fn locate_in(path: &Path, root_override: Option<PathBuf>) -> Result<Locator, String> {
-    let repo = GitRepo::discover(path)
-        .map_err(|error| format!("{} is not in a Git repository: {error}", path.display()))?;
-    let main_root = repo
-        .main_root()
-        .map_err(|error| format!("cannot resolve the main checkout: {error}"))?;
+    let repo = {
+        let _span = phase_telemetry::span("main_graph_locate_discover");
+        GitRepo::discover(path)
+            .map_err(|error| format!("{} is not in a Git repository: {error}", path.display()))?
+    };
+    let main_root = {
+        let _span = phase_telemetry::span("main_graph_locate_main_root");
+        repo.main_root()
+            .map_err(|error| format!("cannot resolve the main checkout: {error}"))?
+    };
     let root = match root_override {
         Some(root) => root,
         None => {
+            let _span = phase_telemetry::span("main_graph_locate_identity");
             let common = repo
                 .git_common_dir()
                 .map_err(|error| format!("cannot resolve the Git common directory: {error}"))?;
@@ -129,8 +135,18 @@ fn save_state(root: &Path, state: &MainGraphState) {
 }
 
 /// The tracking ref the map follows: `(<remote>/<branch>, commit)`.
-fn tracking(repo: &GitRepo) -> Option<(String, String)> {
+pub(crate) fn tracking(repo: &GitRepo) -> Option<(String, String)> {
+    let _span = phase_telemetry::span("main_graph_tracking");
     repo.upstream_default()
+}
+
+/// How many commits `tracked` has that the map's `commit` lacks.
+pub(crate) fn commits_behind(repo: &GitRepo, commit: &str, tracked: &str) -> Option<u64> {
+    if tracked == commit {
+        return Some(0);
+    }
+    let _span = phase_telemetry::span("main_graph_related_behind");
+    repo.commit_count_between(commit, tracked).ok()
 }
 
 /// What a planner decided.
@@ -883,16 +899,9 @@ pub fn load_for(locator: Locator) -> Result<Option<LoadedMainGraph>, String> {
         Some((name, commit)) => (Some(name), Some(commit)),
         None => (None, None),
     };
-    let commits_behind = tracking_commit.as_deref().and_then(|tracked| {
-        if tracked == graph.meta.commit {
-            Some(0)
-        } else {
-            locator
-                .repo
-                .commit_count_between(&graph.meta.commit, tracked)
-                .ok()
-        }
-    });
+    let commits_behind = tracking_commit
+        .as_deref()
+        .and_then(|tracked| commits_behind(&locator.repo, &graph.meta.commit, tracked));
     Ok(Some(LoadedMainGraph {
         graph,
         map,
