@@ -611,6 +611,8 @@ fn refresh(home: &Path, uid: u32) -> io::Result<Value> {
 /// After `aethyme update` selected `new_router`: rebind an installed service
 /// of this installation. Returns the bundle cleanup must keep (the old one,
 /// when the rebind failed) and the outcome. Never fails the update.
+/// Only the macOS update path calls it; a unix test build compiles it unused.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn refresh_for_update(
     managed_root: &Path,
     new_router: &Path,
