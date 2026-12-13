@@ -991,12 +991,12 @@ impl Broker {
     /// Run the bound and record what it measured in the storage ledger.
     pub(crate) fn record_recovery_archive_bound(&self, deadline: Instant) {
         let mut usage = self.enforce_recovery_archive_bound(deadline);
-        let Some((host_state, _)) = crate::host_state::resolve_host_state_dir() else {
+        let Some(host_state) = self.storage_context().host_state_dir.as_deref() else {
             return;
         };
         let repository = self.main_root().to_string_lossy().into_owned();
         if let Some(previous) =
-            crate::storage_ledger::recovery_archive_usage(&host_state).get(&repository)
+            crate::storage_ledger::recovery_archive_usage(host_state).get(&repository)
         {
             usage.evicted_total = previous.evicted_total.saturating_add(usage.evicted);
             usage.evicted_bytes_total = previous
@@ -1008,16 +1008,16 @@ impl Broker {
         }
         crate::warn_unrecorded(
             "record recovery archive usage in the storage ledger",
-            crate::storage_ledger::record_recovery_archive_usage(&host_state, &repository, usage),
+            crate::storage_ledger::record_recovery_archive_usage(host_state, &repository, usage),
         );
     }
 
     /// This repository's last recorded bound pass; `None` when none is
     /// recorded.
     pub(crate) fn last_recovery_archive_bound(&self) -> Option<LastArchiveBound> {
-        let (host_state, _) = crate::host_state::resolve_host_state_dir()?;
+        let host_state = self.storage_context().host_state_dir.as_deref()?;
         let repository = self.main_root().to_string_lossy().into_owned();
-        crate::storage_ledger::recovery_archive_usage(&host_state)
+        crate::storage_ledger::recovery_archive_usage(host_state)
             .get(&repository)
             .map(|usage| LastArchiveBound {
                 observed_at_ms: usage.observed_at_ms,

@@ -2001,11 +2001,11 @@ impl Broker {
                 "lap_open": lap.started_ms.is_some(),
             }),
         );
-        if let Some((host_state, _)) = crate::host_state::resolve_host_state_dir() {
+        if let Some(host_state) = self.storage_context().host_state_dir.as_deref() {
             crate::warn_unrecorded(
                 "record session scratch usage in the storage ledger",
                 crate::storage_ledger::record_session_scratch_usage(
-                    &host_state,
+                    host_state,
                     &self.main_root().to_string_lossy(),
                     usage,
                 ),
