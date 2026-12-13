@@ -886,7 +886,11 @@ Usage:
       queue attestations and per-SHA unrecorded-commit dispositions. The
       template option atomically writes a no-clobber schema-v2 document with
       exact identifiers and deliberately invalid null operator judgments.
-  aethyme broker status [--json] [--compact|--full] [--session <id>] [--session-view] [--since-revision <token>] [--summary] [--refresh]
+  aethyme broker status [--compact] [--session <id>] [--json [--since-revision <token>]]
+  aethyme broker status --session <id> --session-view --json [--since-revision <token>]
+  aethyme broker status --full [--refresh] [--json]
+  aethyme broker status --summary [--json]
+  aethyme broker status --refresh [--json]
       Compact by default. In a registered worktree, report the current
       session, its next safe action, and recorded overlaps on its paths or
       declared scopes. --session <id> selects a session from another checkout.
@@ -894,7 +898,9 @@ Usage:
       --compact selects the same default. --json identifies the schema and
       sets form to compact. --session-view is accepted with --session and
       --json as an explicit session view.
-      --full returns per-session evidence and detailed recovery instructions.
+      --full covers the whole repository. Omit --session for this form.
+      For one session use aethyme broker status --session <id> --json.
+      For its lease paths use aethyme broker advanced leases --session <id> --json.
       Advice evidence over 8 KiB is truncated with a drilldown command.
       --summary --json retains its previous brief shape.
       --since-revision returns changed sections of compact JSON; invalid or

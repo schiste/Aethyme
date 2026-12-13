@@ -271,23 +271,31 @@ fn compact_json_is_additive_and_legacy_json_shapes_are_unchanged() {
     ] {
         let output = run_status(fixture.path(), args);
         assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("--compact"));
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(message.contains("--compact"));
+        assert!(message.contains("`aethyme broker status --json`"));
     }
     for args in [
         ["status", "--full", "--compact", "--json"].as_slice(),
         ["status", "--full", "--summary", "--json"].as_slice(),
-        ["status", "--full", "--session", "1", "--json"].as_slice(),
+        ["status", "--full", "--since-revision", "old", "--json"].as_slice(),
     ] {
         let output = run_status(fixture.path(), args);
-        assert!(!output.status.success(), "{args:?}");
-        // A `--json` refusal is a JSON error document on stdout.
-        let message = format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+        let message = status_error_message(output);
+        assert!(
+            message.contains("--full cannot be combined"),
+            "{args:?}: {message}"
         );
-        assert!(message.contains("--full"), "{args:?}: {message}");
+        assert!(message.contains("`aethyme broker status --full --json`"));
     }
+}
+
+fn status_error_message(output: Output) -> String {
+    assert_eq!(output.status.code(), Some(1));
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON refusal");
+    assert_eq!(doc["schema"], "aethyme.broker-error/v1");
+    assert_eq!(doc["error"]["code"], 1);
+    doc["error"]["message"].as_str().unwrap().to_owned()
 }
 
 #[test]
@@ -382,9 +390,23 @@ fn default_status_identifies_the_worktree_session_and_reports_only_its_conflicts
 
     let session_id = session.id.to_string();
     let global = json_status(fixture.path(), &["status", "--compact", "--json"]);
+    for flag in ["--full", "--summary", "--refresh"] {
+        let message = status_error_message(run_status(
+            fixture.path(),
+            &["status", flag, "--session", &session_id, "--json"],
+        ));
+        assert!(message.contains(&format!(
+            "`aethyme broker status --session {session_id} --json`"
+        )));
+        if flag == "--full" {
+            assert!(message.contains("`aethyme broker status --full --json`"));
+            let full = json_status(fixture.path(), &["status", "--full", "--json"]);
+            assert_eq!(full["form"], "full");
+        }
+    }
     let focused = json_status(
         fixture.path(),
-        &["status", "--compact", "--session", &session_id, "--json"],
+        &["status", "--session", &session_id, "--json"],
     );
     assert_eq!(focused["schema"], "aethyme.broker-session-view/v2");
     assert_eq!(focused["peer_state"]["lease_count"], 1);
@@ -609,11 +631,11 @@ fn session_view_ignores_unrelated_sessions_and_resets_other_revision_scopes() {
         changed["changed_sections"]["session"]["head_oid"], first["session"]["head_oid"],
         "{changed}"
     );
-    assert!(
-        !run_status(fixture.path(), &["status", "--session-view", "--json"])
-            .status
-            .success()
-    );
+    let missing_session = status_error_message(run_status(
+        fixture.path(),
+        &["status", "--session-view", "--json"],
+    ));
+    assert!(missing_session.contains("`aethyme broker status --json`"));
     assert!(
         !run_status(
             fixture.path(),

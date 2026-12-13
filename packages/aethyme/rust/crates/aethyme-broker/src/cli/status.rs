@@ -137,6 +137,21 @@ fn record_status_metric(
     }));
 }
 
+fn status_flag_error(parsed: &Parsed, conflict: &str) -> UsageError {
+    let mut message = format!("{conflict}.");
+    if let Some(id) = parsed.session {
+        message = format!(
+            "{message} For this session run `aethyme broker status --session {id} --json`."
+        );
+    } else if !parsed.full {
+        message.push_str(" For compact status run `aethyme broker status --json`.");
+    }
+    if parsed.full {
+        message.push_str(" For the whole repository run `aethyme broker status --full --json`.");
+    }
+    UsageError::Message(message)
+}
+
 /// `broker status`.
 pub(super) fn run_status(parsed: Parsed) -> Result<(), UsageError> {
     // Status reports and never decides, so it may reuse changed-path answers.
@@ -148,7 +163,10 @@ pub(super) fn run_status(parsed: Parsed) -> Result<(), UsageError> {
             || parsed.summary
             || parsed.refresh)
     {
-        return Err(UsageError::Message("--session-view requires --session <id> and --json, and cannot be combined with --full, --summary or --refresh".into()));
+        return Err(status_flag_error(
+            &parsed,
+            "--session-view requires --session <id> and --json, and cannot be combined with --full, --summary or --refresh",
+        ));
     }
     if parsed.full
         && (parsed.compact
@@ -156,34 +174,39 @@ pub(super) fn run_status(parsed: Parsed) -> Result<(), UsageError> {
             || parsed.session.is_some()
             || parsed.status_revision.is_some())
     {
-        return Err(UsageError::Message(
-            "--full cannot be combined with --compact, --summary, --session or --since-revision"
-                .into(),
+        return Err(status_flag_error(
+            &parsed,
+            "--full cannot be combined with --compact, --summary, --session or --since-revision",
         ));
     }
     if parsed.status_revision.is_some() && (!parsed.json || parsed.summary || parsed.refresh) {
-        return Err(UsageError::Message(
-            "--since-revision requires JSON compact status and cannot be combined with --summary or --refresh".into(),
+        return Err(status_flag_error(
+            &parsed,
+            "--since-revision requires JSON compact status and cannot be combined with --summary or --refresh",
         ));
     }
     if parsed.session.is_some() && (parsed.summary || parsed.refresh) {
-        return Err(UsageError::Message(
-            "--session cannot be combined with --summary or --refresh".into(),
+        return Err(status_flag_error(
+            &parsed,
+            "--session cannot be combined with --summary or --refresh",
         ));
     }
     if parsed.refresh && parsed.summary {
-        return Err(UsageError::Message(
-            "--refresh and --summary cannot be combined".into(),
+        return Err(status_flag_error(
+            &parsed,
+            "--refresh and --summary cannot be combined",
         ));
     }
     if parsed.compact && parsed.summary {
-        return Err(UsageError::Message(
-            "--compact and --summary cannot be combined".into(),
+        return Err(status_flag_error(
+            &parsed,
+            "--compact and --summary cannot be combined",
         ));
     }
     if parsed.compact && parsed.refresh {
-        return Err(UsageError::Message(
-            "--compact and --refresh cannot be combined".into(),
+        return Err(status_flag_error(
+            &parsed,
+            "--compact and --refresh cannot be combined",
         ));
     }
     if parsed.refresh && parsed.read_only_snapshot {

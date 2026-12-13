@@ -157,7 +157,8 @@ blocked.
    involving its paths or declared scope. Use `--session <id>` from another
    checkout. Outside a session, routine status shows repository counts.
    Treat deferred checks as unknown. Use `aethyme broker status --full --json`
-   when you need exact session, lease-path or recovery evidence.
+   without `--session` for repository-wide evidence. For one session's lease
+   paths use `aethyme broker advanced leases --session <id> --json`.
 
    If the execution tool reports the start command is still running, poll
    that same command to completion before retrying; a pending result does not

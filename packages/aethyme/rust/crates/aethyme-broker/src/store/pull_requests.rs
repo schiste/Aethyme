@@ -1587,17 +1587,21 @@ impl BrokerStore {
         Ok(true)
     }
 
-    /// Session terminal events after a release request. These resolve
-    /// requests from the requester side in event-id order.
+    /// (Requester, event id, timestamp) in durable event order. Drive the
+    /// lookup from the distinct requesters so SQLite can probe the session,
+    /// kind and id index without reading or sorting terminal-event payloads.
     pub(crate) fn lease_request_closure_events_since(
         &self,
         after_event_id: i64,
-    ) -> Result<Vec<Event>, BrokerError> {
+        requester_ids: &[i64],
+    ) -> Result<Vec<(i64, i64, i64)>, BrokerError> {
+        let _span = crate::phase_telemetry::span("lease_request_closure_events");
         let mut stmt = self.conn.prepare(
-            "SELECT id, schema_version, ts, kind, session_id, payload_json
-             FROM events
-             WHERE id > ?1 AND kind IN (?2, ?3, ?4, ?5)
-             ORDER BY id",
+            "SELECT e.session_id, e.id, e.ts
+             FROM json_each(?6) AS requester CROSS JOIN events AS e
+             WHERE e.session_id = requester.value
+               AND e.kind IN (?2, ?3, ?4, ?5) AND e.id > ?1
+             ORDER BY e.id",
         )?;
         let rows = stmt.query_map(
             params![
@@ -1605,18 +1609,10 @@ impl BrokerStore {
                 "session.closed",
                 "session.cleaned",
                 "session.abandoned",
-                crate::events::SESSION_FINISHED
+                crate::events::SESSION_FINISHED,
+                serde_json::json!(requester_ids).to_string(),
             ],
-            |row| {
-                Ok(Event {
-                    id: row.get(0)?,
-                    schema_version: row.get(1)?,
-                    ts: row.get(2)?,
-                    kind: row.get(3)?,
-                    session_id: row.get(4)?,
-                    payload_json: row.get(5)?,
-                })
-            },
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }

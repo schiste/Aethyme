@@ -463,7 +463,7 @@ changes and changes to repository warning counts at prompt and tool boundaries.
 Use `aethyme broker status --json` in your worktree to inspect the session on
 demand. Add `--session <id>` from another checkout. Reuse its revision with
 `--since-revision <token>` for changes only. Treat deferred checks as unknown.
-Use `aethyme broker status --full --json` for exact session or lease-path
+Use `aethyme broker status --full --json` without `--session` for repository-wide
 evidence. Check overlapping work before duplicating it. Path leases only
 inform: they never block edits or submit. Reconcile before merging and
 resolve blockers and refusals.
@@ -506,7 +506,7 @@ changes and changes to repository warning counts at prompt and tool boundaries.
 Use `aethyme broker status --json` in your worktree to inspect the session on
 demand. Add `--session <id>` from another checkout. Reuse its revision with
 `--since-revision <token>` for changes only. Treat deferred checks as unknown.
-Use `aethyme broker status --full --json` for exact session or lease-path
+Use `aethyme broker status --full --json` without `--session` for repository-wide
 evidence. Check overlapping work before duplicating it. Path leases only
 inform: they never block edits or submit. Reconcile before merging and
 resolve blockers and refusals.
@@ -801,7 +801,8 @@ blocked.
    involving its paths or declared scope. Use `--session <id>` from another
    checkout. Outside a session, routine status shows repository counts.
    Treat deferred checks as unknown. Use `aethyme broker status --full --json`
-   when you need exact session, lease-path or recovery evidence.
+   without `--session` for repository-wide evidence. For one session's lease
+   paths use `aethyme broker advanced leases --session <id> --json`.
 
    If the execution tool reports the start command is still running, poll
    that same command to completion before retrying; a pending result does not
@@ -1836,7 +1837,7 @@ mod tests {
             "## Broker Coordination: before and after an edit",
             "`aethyme broker status --json`",
             "Add `--session <id>` from another checkout",
-            "`aethyme broker status --full --json` for exact session or lease-path",
+            "`aethyme broker status --full --json` without `--session` for repository-wide",
             "`aethyme broker start --task \"<task>\" [--short-name \"<label>\"]`",
             "work only in the worktree it\n   reports",
             "follow the working agreement it prints.",
@@ -1874,7 +1875,8 @@ mod tests {
         for moved in [
             "aethyme broker status --json  # concise coordination summary (compact)",
             "Routine status gives your worktree's session",
-            "when you need exact session, lease-path or recovery evidence.",
+            "without `--session` for repository-wide evidence.",
+            "`aethyme broker advanced leases --session <id> --json`",
             "start command is still running",
             "that same command to completion before retrying",
             "session's reported repository",
@@ -2187,7 +2189,7 @@ mod tests {
             "## Broker Coordination: before and after an edit",
             "`aethyme broker status --json`",
             "Add `--session <id>` from another checkout",
-            "`aethyme broker status --full --json` for exact session or lease-path",
+            "`aethyme broker status --full --json` without `--session` for repository-wide",
             "Run `aethyme broker advance --session <id>`",
             "Add `--pr` after the first meaningful",
             "`aethyme broker push --session <id>` directly",
@@ -2231,7 +2233,7 @@ mod tests {
                 "`aethyme broker status --json`",
                 "`--since-revision <token>` for changes only. Treat deferred checks as unknown.",
                 "changes and changes to repository warning counts at prompt and tool boundaries.",
-                "`aethyme broker status --full --json` for exact session or lease-path",
+                "`aethyme broker status --full --json` without `--session` for repository-wide",
                 "inform: they never block edits or submit. Reconcile before merging and",
                 "resolve blockers and refusals.",
             ] {
