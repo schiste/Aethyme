@@ -120,7 +120,7 @@ pub fn requests(
     store: &BrokerStore,
     holds: impl Fn(i64, &str) -> bool,
 ) -> Result<Vec<LeaseReleaseRequest>, crate::BrokerOpError> {
-    requests_impl(store, holds, false, None)
+    requests_impl(store, holds, RequestView::All)
 }
 
 /// Only requests that can still be pending. Resolved requests and requests
@@ -129,7 +129,7 @@ pub(crate) fn pending_requests(
     store: &BrokerStore,
     holds: impl Fn(i64, &str) -> bool,
 ) -> Result<Vec<LeaseReleaseRequest>, crate::BrokerOpError> {
-    requests_impl(store, holds, true, None)
+    requests_impl(store, holds, RequestView::Pending(None))
 }
 
 pub(crate) fn pending_requests_for_session(
@@ -137,18 +137,36 @@ pub(crate) fn pending_requests_for_session(
     session_id: i64,
     holds: impl Fn(i64, &str) -> bool,
 ) -> Result<Vec<LeaseReleaseRequest>, crate::BrokerOpError> {
-    requests_impl(store, holds, true, Some(session_id))
+    requests_impl(store, holds, RequestView::Pending(Some(session_id)))
+}
+
+const STATUS_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
+
+#[derive(Clone, Copy)]
+enum RequestView {
+    All,
+    Pending(Option<i64>),
+    Status(i64),
+}
+
+/// Full status includes every pending request and the last day of resolutions.
+pub(crate) fn status_requests(
+    store: &BrokerStore,
+    holds: impl Fn(i64, &str) -> bool,
+    now_ms: i64,
+) -> Result<Vec<LeaseReleaseRequest>, crate::BrokerOpError> {
+    requests_impl(store, holds, RequestView::Status(now_ms))
 }
 
 fn requests_impl(
     store: &BrokerStore,
     holds: impl Fn(i64, &str) -> bool,
-    pending_only: bool,
-    session_id: Option<i64>,
+    view: RequestView,
 ) -> Result<Vec<LeaseReleaseRequest>, crate::BrokerOpError> {
-    let events = match session_id {
-        Some(id) => store.session_lease_release_events(id)?,
-        None => store.lease_release_events()?,
+    let pending_only = matches!(view, RequestView::Pending(_));
+    let events = match view {
+        RequestView::Pending(Some(id)) => store.session_lease_release_events(id)?,
+        _ => store.lease_release_events()?,
     };
     let mut requests: Vec<LeaseReleaseRequest> = Vec::new();
     let mut request_ids = HashSet::<i64>::new();
@@ -252,15 +270,62 @@ fn requests_impl(
         }
     }
 
-    // One pass over the release history, not one per holder: a repository with
-    // hundreds of holders scanned the whole history once for each of them on
-    // every status read. Each holder still sees only its own window.
     let first_request_id = requests.iter().map(|request| request.request_id).min();
-    let release_events = match (pending_only, first_request_id) {
-        // Every remaining candidate has an overlapping live lease. Historical
-        // releases cannot resolve it under the full-history rules below.
-        (true, _) | (_, None) => Vec::new(),
-        (false, Some(first)) => store.lease_release_events_since(first)?,
+    let closure_events = match first_request_id {
+        Some(first) => store.lease_request_closure_events_since(first)?,
+        None => Vec::new(),
+    };
+    for event in &closure_events {
+        let Some(requester_requests) = event
+            .session_id
+            .and_then(|session_id| requests_by_requester.get(&session_id))
+        else {
+            continue;
+        };
+        {
+            for request in requester_requests.iter().map(|index| &requests[*index]) {
+                if request.request_id < event.id {
+                    record_resolution(
+                        &mut resolutions,
+                        request.request_id,
+                        RequestResolution {
+                            event_id: event.id,
+                            resolved_at: event.ts,
+                            state: RequestState::Cancelled,
+                            reason: Some("requester_closed".into()),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    let release_events = match (view, first_request_id) {
+        (RequestView::Pending(_), _) | (_, None) => Vec::new(),
+        (RequestView::All, Some(first)) => store.lease_release_events_since(first)?,
+        (RequestView::Status(now_ms), Some(first)) => {
+            let _span = crate::phase_telemetry::span("status_lease_release_candidates");
+            let since = now_ms.saturating_sub(STATUS_WINDOW_MS);
+            // Releases cannot resolve a still-held request. Otherwise a release
+            // can be visible itself, or mask a recent outcome or closure. Load
+            // each candidate holder's entire window to preserve event ordering
+            // even when an expiry was backdated.
+            let mut unheld = HashSet::new();
+            let mut recent = HashSet::new();
+            for request in &requests {
+                if held_by_request[&request.request_id] {
+                    continue;
+                }
+                unheld.insert(request.holder_session_id);
+                if resolutions
+                    .get(&request.request_id)
+                    .is_some_and(|r| r.resolved_at >= since)
+                {
+                    recent.insert(request.holder_session_id);
+                }
+            }
+            store.status_lease_release_events(first, since, &recent, &unheld)?
+        }
     };
     for event in &release_events {
         let Some(holder_session_id) = event.session_id else {
@@ -344,35 +409,6 @@ fn requests_impl(
         record_resolution(&mut resolutions, request_id, resolution);
     }
 
-    let closure_events = match first_request_id {
-        Some(first) => store.lease_request_closure_events_since(first)?,
-        None => Vec::new(),
-    };
-    for event in &closure_events {
-        let Some(requester_requests) = event
-            .session_id
-            .and_then(|session_id| requests_by_requester.get(&session_id))
-        else {
-            continue;
-        };
-        {
-            for request in requester_requests.iter().map(|index| &requests[*index]) {
-                if request.request_id < event.id {
-                    record_resolution(
-                        &mut resolutions,
-                        request.request_id,
-                        RequestResolution {
-                            event_id: event.id,
-                            resolved_at: event.ts,
-                            state: RequestState::Cancelled,
-                            reason: Some("requester_closed".into()),
-                        },
-                    );
-                }
-            }
-        }
-    }
-
     for request in &mut requests {
         if let Some(resolution) = resolutions.remove(&request.request_id) {
             request.state = resolution.state;
@@ -411,8 +447,14 @@ fn requests_impl(
             request.resolution_reason = Some("requester_closed".into());
         }
     }
-    if pending_only {
-        requests.retain(|request| request.state == RequestState::Pending);
+    match view {
+        RequestView::Pending(_) => requests.retain(|r| r.state == RequestState::Pending),
+        RequestView::Status(now_ms) => requests.retain(|r| {
+            r.state == RequestState::Pending
+                || r.resolved_at
+                    .is_some_and(|at| now_ms.saturating_sub(at) < STATUS_WINDOW_MS)
+        }),
+        RequestView::All => {}
     }
     Ok(requests)
 }
@@ -470,6 +512,118 @@ mod tests {
                 Some(&request_payload(path, 2, 1, "need it")),
             )
             .unwrap()
+    }
+
+    #[test]
+    fn status_matches_full_history_with_old_requests_and_backdated_releases() {
+        let (_dir, mut store) = store();
+        let now = 86_400_100;
+        // Only resolutions strictly newer than 100 are visible. A release
+        // before an outcome or closure can hide that recent resolution.
+        for holder in 1..=7 {
+            let requester = holder + 10;
+            let id = store
+                .append_event(
+                    REQUESTED,
+                    Some(requester),
+                    Some(&request_payload("a", requester, holder, "waiting")),
+                )
+                .unwrap();
+            store.set_event_timestamp_for_test(id, 1);
+            if holder <= 5 {
+                let event = release(&mut store, holder, "a");
+                store.set_event_timestamp_for_test(
+                    event,
+                    match holder {
+                        1 | 2 => 99,
+                        3 => 100,
+                        _ => 101,
+                    },
+                );
+            }
+            let event = match holder {
+                1 => store
+                    .append_event(
+                        DECLINED,
+                        Some(holder),
+                        Some(&outcome_payload(id, "a", Some("busy"))),
+                    )
+                    .unwrap(),
+                2 | 6 => store
+                    .append_event("session.closed", Some(requester), None)
+                    .unwrap(),
+                4 => release(&mut store, holder, "a"),
+                _ => continue,
+            };
+            store.set_event_timestamp_for_test(event, if holder == 4 { 90 } else { 102 });
+        }
+        let rows = store
+            .status_lease_release_events(
+                0,
+                100,
+                &HashSet::from([1, 2]),
+                &HashSet::from([1, 2, 4, 5]),
+            )
+            .unwrap();
+        assert_eq!(
+            rows.len(),
+            5,
+            "only candidate holders, including backdated releases"
+        );
+        let holds = |holder: i64, _: &str| holder == 7;
+        let expected = requests(&store, holds)
+            .unwrap()
+            .into_iter()
+            .filter(|r| {
+                r.state == RequestState::Pending || r.resolved_at.is_some_and(|at| at > 100)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            expected
+                .iter()
+                .map(|r| r.holder_session_id)
+                .collect::<Vec<_>>(),
+            [5, 6, 7]
+        );
+        assert_eq!(status_requests(&store, holds, now).unwrap(), expected);
+    }
+
+    #[test]
+    #[ignore = "manual full status history benchmark"]
+    fn benchmark_status_lease_history() {
+        let (_dir, store) = store();
+        store.connection().execute_batch(r#"
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2000)
+            INSERT INTO events(schema_version,ts,kind,session_id,payload_json)
+            SELECT 1, 1, 'lease.release_requested', 3000,
+                json_object('path','a','holder_session_id',i,'requester_session_id',3000,'reason','waiting')
+            FROM n;
+            WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<199999)
+            INSERT INTO events(schema_version,ts,kind,session_id,payload_json)
+            SELECT 1, CASE WHEN i>=199900 THEN 101 ELSE 90 END,
+                'lease.released', 1+(i%2000), '{"path":"a"}' FROM n;
+        "#).unwrap();
+        let mut full = Vec::new();
+        let mut status = Vec::new();
+        for _ in 0..5 {
+            let start = std::time::Instant::now();
+            let expected = requests(&store, |_, _| false)
+                .unwrap()
+                .into_iter()
+                .filter(|r| {
+                    r.state == RequestState::Pending || r.resolved_at.is_some_and(|at| at > 100)
+                })
+                .collect::<Vec<_>>();
+            full.push(start.elapsed());
+            let start = std::time::Instant::now();
+            let visible = status_requests(&store, |_, _| false, 86_400_100).unwrap();
+            status.push(start.elapsed());
+            assert_eq!(expected.len(), 100);
+            assert_eq!(visible, expected);
+        }
+        full.sort();
+        status.sort();
+        eprintln!("median of five: full {:?}, status {:?}", full[2], status[2]);
     }
 
     #[test]

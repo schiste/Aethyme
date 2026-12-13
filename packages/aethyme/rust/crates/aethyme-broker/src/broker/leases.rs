@@ -6685,6 +6685,23 @@ impl Broker {
         })
     }
 
+    pub(super) fn status_lease_release_requests(
+        &self,
+        leases: &[crate::types::Lease],
+        now_ms: i64,
+    ) -> Result<Vec<crate::lease_requests::LeaseReleaseRequest>, BrokerOpError> {
+        let paths_by_holder = index_active_lease_paths_by_holder(
+            leases
+                .iter()
+                .map(|lease| (lease.session_id, lease.path.as_str())),
+        );
+        crate::lease_requests::status_requests(
+            &self.store,
+            |holder, path| holder_has_overlapping_active_lease(&paths_by_holder, holder, path),
+            now_ms,
+        )
+    }
+
     /// Pending requests for routine status, excluding historical resolved work.
     pub(crate) fn pending_lease_release_requests(
         &self,

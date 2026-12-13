@@ -2048,16 +2048,8 @@ impl Broker {
         );
         let lease_release_requests: Vec<_> = {
             let _span = crate::phase_telemetry::span("status_lease_release_requests");
-            self.lease_release_requests()?
-        }
-        .into_iter()
-        .filter(|request| {
-            request.state == crate::lease_requests::RequestState::Pending
-                || request
-                    .resolved_at
-                    .is_some_and(|at| now_ms.saturating_sub(at) < 24 * 60 * 60 * 1000)
-        })
-        .collect();
+            self.status_lease_release_requests(&leases, now_ms)?
+        };
         for request in lease_release_requests
             .iter()
             .filter(|request| request.state == crate::lease_requests::RequestState::Pending)
