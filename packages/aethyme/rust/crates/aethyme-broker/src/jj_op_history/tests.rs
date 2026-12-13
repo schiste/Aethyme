@@ -547,6 +547,97 @@ fn a_busy_working_copy_is_left_unmapped() {
     assert_eq!(fixture.recorded("default"), c);
 }
 
+/// A remap setup: the default workspace at `c`, whose rewritten twin is the
+/// only head.
+#[cfg(unix)]
+fn remap_setup() -> (Fixture, String, Protected, Workspace) {
+    let (fixture, [_, _, c]) = chain();
+    let twin = fixture.op_with_view("d3", &fixture.view_of(&c), &[ROOT], b"a3", false);
+    fixture.heads(&[&twin]);
+    let after = Protected::from_heads(&fixture.repo).unwrap();
+    let workspace = list_workspaces(&fixture.repo).unwrap().remove(0);
+    (fixture, c, after, workspace)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_checkout_or_working_copy_is_refused_and_left_unchanged() {
+    // A linked `checkout`: the target keeps its bytes.
+    let (fixture, c, after, workspace) = remap_setup();
+    let working_copy = fixture.main.join(".jj/working_copy");
+    let target = fixture.main.parent().unwrap().join("elsewhere-checkout");
+    std::fs::rename(working_copy.join("checkout"), &target).unwrap();
+    std::os::unix::fs::symlink(&target, working_copy.join("checkout")).unwrap();
+    let before = std::fs::read(&target).unwrap();
+    let first_twins = twins(&fixture.repo, &after);
+    assert_eq!(
+        remap_workspace(&fixture.repo, &workspace, &after, &first_twins),
+        Remap::Unmapped
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), before);
+    assert!(
+        std::fs::symlink_metadata(working_copy.join("checkout"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    // A linked `working_copy` directory: refused before any lock is taken.
+    let (fixture, _, after, workspace) = remap_setup();
+    let working_copy = fixture.main.join(".jj/working_copy");
+    let moved = fixture.main.parent().unwrap().join("elsewhere-wc");
+    std::fs::rename(&working_copy, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &working_copy).unwrap();
+    let before = std::fs::read(moved.join("checkout")).unwrap();
+    let twins_map = twins(&fixture.repo, &after);
+    assert_eq!(
+        remap_workspace(&fixture.repo, &workspace, &after, &twins_map),
+        Remap::Unmapped
+    );
+    assert_eq!(std::fs::read(moved.join("checkout")).unwrap(), before);
+    assert!(!moved.join("working_copy.lock").exists());
+    let _ = c;
+}
+
+#[cfg(unix)]
+#[test]
+fn a_planted_link_at_a_temporary_or_lock_name_is_never_followed() {
+    // A link at the old fixed temporary name: the remap still succeeds
+    // through its own fresh file and the link's target is untouched.
+    let (fixture, _, after, workspace) = remap_setup();
+    let working_copy = fixture.main.join(".jj/working_copy");
+    let victim = fixture.main.parent().unwrap().join("victim");
+    std::fs::write(&victim, b"keep me").unwrap();
+    std::os::unix::fs::symlink(&victim, working_copy.join("checkout.aethyme-remap.tmp")).unwrap();
+    let twins_map = twins(&fixture.repo, &after);
+    assert_eq!(
+        remap_workspace(&fixture.repo, &workspace, &after, &twins_map),
+        Remap::Moved
+    );
+    assert_eq!(fixture.recorded("default"), id("d3"));
+    assert_eq!(std::fs::read(&victim).unwrap(), b"keep me");
+
+    // A link at the lock name: not opened through, so nothing is remapped.
+    let (fixture, c, after, workspace) = remap_setup();
+    let working_copy = fixture.main.join(".jj/working_copy");
+    let victim = fixture.main.parent().unwrap().join("victim");
+    std::fs::write(&victim, b"keep me").unwrap();
+    std::os::unix::fs::symlink(&victim, working_copy.join("working_copy.lock")).unwrap();
+    let twins_map = twins(&fixture.repo, &after);
+    assert_eq!(
+        remap_workspace(&fixture.repo, &workspace, &after, &twins_map),
+        Remap::Unmapped
+    );
+    assert_eq!(fixture.recorded("default"), c);
+    assert_eq!(std::fs::read(&victim).unwrap(), b"keep me");
+    assert!(
+        std::fs::symlink_metadata(working_copy.join("working_copy.lock"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
 #[test]
 fn the_keep_setting_defaults_to_a_thousand_and_refuses_odd_values() {
     assert_eq!(parse_keep(None), Ok(1_000));

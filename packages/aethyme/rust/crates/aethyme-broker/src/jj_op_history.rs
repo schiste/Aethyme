@@ -381,7 +381,7 @@ impl Workspace {
     }
 }
 
-/// The workspaces of `repo` (`workspace_store/index`: repeated field 1 of
+/// The workspaces JJ itself lists for `repo` (`workspace_store/index`: repeated field 1 of
 /// {1: name, 2: path relative to `repo`}) whose working copy exists. A
 /// workspace whose directory is gone is skipped; JJ cannot load it either.
 pub(crate) fn list_workspaces(repo: &Path) -> Result<Vec<Workspace>, WalkError> {
@@ -749,13 +749,20 @@ fn remap_workspace(
     reachable: &Protected,
     twins: &Twins,
 ) -> Remap {
-    let lock_path = workspace
-        .root
-        .join(".jj")
-        .join("working_copy")
-        .join("working_copy.lock");
+    // Only real directories: a linked `.jj` or `working_copy` could point
+    // the rewrite (or the lock file) at another repository's files.
+    let metadata = workspace.root.join(".jj");
+    let working_copy = metadata.join("working_copy");
+    let real_directory = |path: &Path| {
+        std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_dir())
+    };
+    if !real_directory(&metadata) || !real_directory(&working_copy) {
+        return Remap::Unmapped;
+    }
+    let lock_path = working_copy.join("working_copy.lock");
     with_working_copy_lock(&lock_path, WORKING_COPY_LOCK_WAIT, || {
         let path = workspace.checkout();
+        // `read_bounded` refuses a linked `checkout`.
         let Some(bytes) = read_bounded(&path) else {
             return Remap::Unmapped;
         };
@@ -779,17 +786,46 @@ fn remap_workspace(
         };
         let mut rewritten = bytes.clone();
         rewritten[range].copy_from_slice(&twin_bytes);
-        let temporary = path.with_file_name("checkout.aethyme-remap.tmp");
-        let written = std::fs::write(&temporary, &rewritten)
-            .and_then(|()| std::fs::File::open(&temporary)?.sync_all())
-            .and_then(|()| std::fs::rename(&temporary, &path));
-        if written.is_err() {
-            let _ = std::fs::remove_file(&temporary);
+        if replace_file(&path, &rewritten).is_err() {
             return Remap::Unmapped;
         }
         Remap::Moved
     })
     .unwrap_or(Remap::Unmapped)
+}
+
+/// Options that never follow a link at the final path component.
+fn no_follow(options: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    options
+}
+
+/// Replace `path` with `bytes` atomically: a fresh, uniquely named sibling
+/// (created exclusively, never through a link), synced, then renamed over it.
+fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let temporary = path.with_file_name(format!(
+        ".checkout.aethyme-remap.{}.{nanos}.tmp",
+        std::process::id()
+    ));
+    let mut file =
+        no_follow(std::fs::OpenOptions::new().write(true).create_new(true)).open(&temporary)?;
+    let written = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| std::fs::rename(&temporary, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written
 }
 
 /// Run `body` holding a JJ working copy's lock file the way JJ does on Unix:
@@ -801,12 +837,14 @@ fn with_working_copy_lock<T>(path: &Path, wait: Duration, body: impl FnOnce() ->
 
     let deadline = Instant::now() + wait;
     loop {
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path)
-            .ok()?;
+        let file = no_follow(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true),
+        )
+        .open(path)
+        .ok()?;
         match file.try_lock() {
             Ok(()) => {
                 let same = file
