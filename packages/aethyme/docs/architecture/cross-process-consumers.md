@@ -1250,6 +1250,12 @@ changes the submission verdict.
     uses the watcher in a command that does not otherwise allow reuse.
     Hits and misses keep the existing `changed_files_reused` and
     `changed_files_miss_<reason>` counters.
+- **Detached checkout timing.** The `git_worktree_add_detached` span covers
+  parent directory creation, the Git worker configuration probe, checkout
+  and discovery. During submit this step is part of verification setup.
+  Detached and branch checkouts share a command-local default of four or
+  eight workers on hosts with at least four or eight available CPUs,
+  respectively. An explicit `checkout.workers` setting takes precedence.
 - **The verification slot goes into the trash.** At the end of submit, the
   merge-simulation slot's worktree is moved into the trash of the directory
   holding the slots, with one same-volume rename. Its Git registration is

@@ -8681,23 +8681,8 @@ impl GitRepo {
 
     /// Create a detached worktree at `dest` checked out at `commit`.
     pub fn worktree_add_detached(&self, dest: &Path, commit: &str) -> Result<GitRepo, GitError> {
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent).map_err(|source| GitError::Spawn {
-                args: format!("create_dir_all {}", parent.display()),
-                source,
-            })?;
-        }
-        run_git(
-            &self.root,
-            &[
-                "worktree",
-                "add",
-                "--detach",
-                dest.to_str().unwrap_or_default(),
-                commit,
-            ],
-        )?;
-        GitRepo::discover(dest)
+        let _span = crate::phase_telemetry::span("git_worktree_add_detached");
+        self.worktree_add_full(dest, None, commit)
     }
 
     /// Deterministic tree hash of the checkout's current source working state
@@ -9977,7 +9962,7 @@ impl GitRepo {
     /// Create a linked worktree at `dest` on new branch `branch` starting
     /// from `base`, returning a handle on it.
     pub fn worktree_add(&self, dest: &Path, branch: &str, base: &str) -> Result<GitRepo, GitError> {
-        self.worktree_add_full(dest, branch, base)
+        self.worktree_add_full(dest, Some(branch), base)
     }
 
     /// Attach the conventional broker branch to a JJ-created colocated Git
@@ -10021,10 +10006,12 @@ impl GitRepo {
         )
     }
 
+    // Detached verification slots materialize the same full tree as a new
+    // session. Keep both paths on the same command-local worker policy.
     fn worktree_add_full(
         &self,
         dest: &Path,
-        branch: &str,
+        branch: Option<&str>,
         base: &str,
     ) -> Result<GitRepo, GitError> {
         if let Some(parent) = dest.parent() {
@@ -10038,14 +10025,13 @@ impl GitRepo {
         if let Some(default) = self.checkout_worker_default(available_cpus) {
             args.extend(["-c", default]);
         }
-        args.extend([
-            "worktree",
-            "add",
-            "-b",
-            branch,
-            dest.to_str().unwrap_or_default(),
-            base,
-        ]);
+        args.extend(["worktree", "add"]);
+        if let Some(branch) = branch {
+            args.extend(["-b", branch]);
+        } else {
+            args.push("--detach");
+        }
+        args.extend([dest.to_str().unwrap_or_default(), base]);
         run_git(&self.root, &args)?;
         GitRepo::discover(dest)
     }
@@ -10090,7 +10076,7 @@ impl GitRepo {
     ) -> Result<(GitRepo, Option<String>), GitError> {
         if sparse_paths.is_empty() {
             return self
-                .worktree_add_full(dest, branch, base)
+                .worktree_add_full(dest, Some(branch), base)
                 .map(|repo| (repo, None));
         }
         if let Some(parent) = dest.parent() {
@@ -16655,6 +16641,30 @@ mod sparse_worktree_tests {
         assert_eq!(repo.checkout_worker_default(2), None);
         git(&root, &["config", "checkout.workers", "invalid"]);
         assert_eq!(repo.checkout_worker_default(8), None);
+    }
+
+    #[test]
+    fn detached_checkout_preserves_revision_contents_and_config() {
+        let (fixture, root) = repository();
+        git(&root, &["config", "checkout.workers", "1"]);
+        let repo = GitRepo::discover(&root).unwrap();
+        let base = repo.head_commit().unwrap();
+        git(&root, &["commit", "--allow-empty", "-qm", "advance"]);
+        let path = fixture.path().join("linked/verify slot");
+        let checkout = repo.worktree_add_detached(&path, &base).unwrap();
+        assert_eq!(checkout.current_branch().unwrap(), "HEAD");
+        assert_eq!(checkout.head_commit().unwrap(), base);
+        assert_eq!(repo.current_branch().unwrap(), "main");
+        assert_eq!(
+            std::fs::read_to_string(path.join("omitted/deep/data.txt")).unwrap(),
+            "omitted source proof"
+        );
+        assert!(checkout.dirty_paths().unwrap().is_empty());
+        assert_eq!(
+            super::run_git(&path, &["config", "--get", "checkout.workers"]).unwrap(),
+            "1"
+        );
+        repo.worktree_remove(&path, false).unwrap();
     }
 
     #[test]
