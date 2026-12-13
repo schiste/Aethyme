@@ -1215,10 +1215,10 @@ and `cat-file blob` of the selected file
 
 ## Submit contract preflight without a consumer inventory (2026-12-13)
 
-When the consumer inventory is absent, submit records one
-`submit_contract_inventory_absent` counter in `phase_counts` and skips
-building a plan for the contract preflight. The existing `contract_preflight`
-timing includes the inventory lookup. Unreadable inventories still produce
+The `submit_contract_planning` span measures checkout discovery, submission
+planning, merge base resolution and pending message reads within the existing
+`contract_preflight` timing. A repository without a consumer inventory skips
+this work and emits no planning span. An unreadable inventory still produces
 an inspection warning. Submission planning and merged-tree gates are unchanged.
 
 ## Submit's conflict report reads integration history in one bounded log (2026-11-26)

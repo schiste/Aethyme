@@ -383,6 +383,7 @@ fn contract_preflight(broker: &mut crate::Broker, session: i64) -> Result<(), Us
             .map_err(|error| format!("cannot load session {session}: {error}"))?;
         let repo_root = std::path::PathBuf::from(&info.worktree_path);
         crate::contract_check::preflight_submit_decision_with(&repo_root, || {
+            let _span = crate::phase_telemetry::span("submit_contract_planning");
             let checkout = crate::GitRepo::discover(&repo_root)
                 .map_err(|error| format!("cannot inspect the session worktree: {error}"))?;
             let plan = broker

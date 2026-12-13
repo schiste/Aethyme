@@ -1056,13 +1056,7 @@ pub(crate) fn preflight_submit_decision_with(
         // The broker is also used in repositories that do not carry Aethyme's
         // consumer inventory. Without that inventory there are no tracked
         // symbols to preflight; the merged-tree gate remains authoritative.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            crate::phase_telemetry::add(
-                "submit_contract_inventory_absent",
-                std::time::Duration::ZERO,
-            );
-            return Ok(Ok(()));
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Ok(())),
         Err(error) => {
             return Err(format!(
                 "could not read {}: {error}",
@@ -2074,7 +2068,11 @@ mod tests {
     fn submit_preflight_reads_inventory_before_planning() {
         let repo = tempfile::tempdir().unwrap();
         let doc = repo.path().join(DEFAULT_CONSUMERS_DOC);
-        std::fs::create_dir_all(doc.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&doc).unwrap();
+        let error =
+            preflight_submit_decision_with(repo.path(), || panic!("unexpected plan")).unwrap_err();
+        assert!(error.contains("could not read"));
+        std::fs::remove_dir(&doc).unwrap();
         std::fs::write(&doc, [0xff]).unwrap();
         let error =
             preflight_submit_decision_with(repo.path(), || panic!("unexpected plan")).unwrap_err();
