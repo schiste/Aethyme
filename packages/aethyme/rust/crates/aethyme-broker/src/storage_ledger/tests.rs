@@ -2272,6 +2272,54 @@ fn unlanded_archive_evidence_names_a_few_and_counts_the_rest() {
     assert!(serde_json::to_vec(&evidence).unwrap().len() < 1024);
 }
 
+#[test]
+fn large_repository_ledgers_read_every_valid_record_and_refresh_after_changes() {
+    let owner = tempfile::tempdir().unwrap();
+    let host = owner.path();
+    for index in 0..80 {
+        let repository = format!("/repo/{index}");
+        super::record_session_scratch_usage(
+            host,
+            &repository,
+            super::SessionScratchUsage {
+                bytes: index,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        super::record_recovery_archive_usage(
+            host,
+            &repository,
+            super::RecoveryArchiveUsage {
+                bound_bytes: index,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    let directory = host.join(super::SESSION_SCRATCH_DIRECTORY);
+    fs::write(directory.join("malformed.json"), b"{").unwrap();
+    fs::create_dir(directory.join("directory.json")).unwrap();
+    let scratch = super::session_scratch_usage(host);
+    let archives = super::recovery_archive_usage(host);
+    assert_eq!((scratch.len(), archives.len()), (80, 80));
+    for index in 0..80 {
+        let repository = format!("/repo/{index}");
+        assert_eq!(scratch[&repository].bytes, index);
+        assert_eq!(archives[&repository].bound_bytes, index);
+    }
+    super::record_session_scratch_usage(
+        host,
+        "/repo/7",
+        super::SessionScratchUsage {
+            bytes: 777,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(super::session_scratch_usage(host)["/repo/7"].bytes, 777);
+}
+
 /// Session scratch usage is its own reported class, never unclassified, and
 /// advises only above its thresholds.
 #[test]
