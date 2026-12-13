@@ -228,7 +228,7 @@ answers on the socket) only when the unit file is current; every refusal
 ends in its private server. Hub `status` JSON adds `trusted_attach` and
 `refusals` (reason to count of attaches refused before any upstream was
 known); each such refusal also appends a `hub` event with outcome `refused`
-to `events.jsonl`. A start (or restart) of an upstream that fails with `upstream_spawn_failed:*` or `lease_unavailable` is retried up to 4 times with the crash backoff before the key is marked unhealthy: span `mcp_hub_start_attempt` per attempt, a `hub` event `upstream_start_retry` (reason: the failure, no path or id) and the per-key counter `start_retries` in `status`. Each attempt's host-lease request id carries the spawned pid (`mcp-upstream-<hub pid>-<key_short>-<generation>-<pid>`), so a retry never reuses an id with different contents. A client whose `initialize` asks another MCP protocol version than the key's first client is served by a sibling upstream for that version (at most 3 per server; past that the attach answers `fallback` with reason `protocol_version`): span `mcp_hub_protocol_split` (resolving or starting the sibling), a `hub` event with outcome `protocol_split` and reason `protocol_version=<version>` (at most 32 printable characters, no path or id) when a sibling is started, and the per-key counter `protocol_splits` in `status`. Sibling keys differ from the server's in their first 12 characters, so `key_short`, log and token directories stay distinct, and `protocol_splits` is counted under the sibling's own key (`status` lists siblings as separate upstream rows and counter entries). A `protocolVersion` outside `[0-9A-Za-z._-]{1,32}` falls back with `protocol_version` before any sibling exists; a sibling in `unhealthy` falls back with reason `unhealthy`. In the front door only the fallback reasons `protocol_version` and `upstream_restarting` get a private process, at most 8 live per server (`private_cap` is a 503). Phase spans: `mcp_hub_service_install`,
+to `events.jsonl`. A start (or restart) of an upstream that fails with `upstream_spawn_failed:*` or `lease_unavailable` is retried before the key is marked unhealthy: up to 4 attempts with a backoff that starts at the hub's initial backoff and doubles on a restart, and only the retries whose cumulative sleep stays under 1.5 s on the first start (a client is waiting on the hello reply and gives up after 2 s): span `mcp_hub_start_attempt` per attempt, a `hub` event `upstream_start_retry` (reason: the failure, no path or id) and the per-key counter `start_retries` in `status`. Each attempt's host-lease request id carries the spawned pid (`mcp-upstream-<hub pid>-<key_short>-<generation>-<pid>`), so a retry never reuses an id with different contents. A client whose `initialize` asks another MCP protocol version than the key's first client is served by a sibling upstream for that version (at most 3 per server; past that the attach answers `fallback` with reason `protocol_version`): span `mcp_hub_protocol_split` (resolving or starting the sibling), a `hub` event with outcome `protocol_split` and reason `protocol_version=<version>` (at most 32 printable characters, no path or id) when a sibling is started, and the per-key counter `protocol_splits` in `status`. Sibling keys differ from the server's in their first 12 characters, so `key_short`, log and token directories stay distinct, and `protocol_splits` is counted under the sibling's own key (`status` lists siblings as separate upstream rows and counter entries). A `protocolVersion` outside `[0-9A-Za-z._-]{1,32}` falls back with `protocol_version` before any sibling exists; a sibling in `unhealthy` falls back with reason `unhealthy`. In the front door only the fallback reasons `protocol_version` and `upstream_restarting` get a private process, at most 8 live per server (`private_cap` is a 503). Phase spans: `mcp_hub_service_install`,
 `mcp_hub_service_uninstall`, `mcp_hub_service_status`,
 `mcp_hub_service_ready` (the unit-file check `connect` makes),
 `mcp_hub_service_kickstart`, `mcp_hub_peer_check`,
@@ -864,6 +864,40 @@ before removing. Counters
 `storage_archive_foreign_entry` (one per foreign entry `storage archives`
 found) and `storage_ledger_foreign_archive_entry` (one per foreign entry a
 worker walk measured outside the children); span `storage_archives_foreign_scan`.
+
+## Host janitor (`aethyme storage janitor`, 2026-12-07)
+
+Operator surfaces: `storage janitor plan|run|status [--json]`
+(`aethyme.host-janitor-pass/v1`, `aethyme.host-janitor-status/v1`) and
+`storage janitor service plan|install|status|activate|deactivate|uninstall|refresh`
+(`aethyme.host-janitor-service-plan/v1`,
+`aethyme.host-janitor-service-control/v1`). The LaunchAgent
+`com.aethyme.host-janitor` runs `storage janitor run --scheduled --json` with
+`AETHYME_HOST_JANITOR_GENERATION` (a tick refuses unless it matches the
+installed plan and runs from its pinned router). Files: `<host
+state>/janitor.toml` (policy), `<host state>/host-janitor/receipt.json`
+(`aethyme.host-janitor-receipt/v1`, at most 64 KiB, atomic replace),
+`<host state>/host-janitor/janitor.lock` (the storage worker's lock record and
+takeover rules), `~/Library/Application
+Support/Aethyme/host-janitor-service/` (`plan.json`, `control.json`) and
+`~/Library/LaunchAgents/com.aethyme.host-janitor.plist`. The storage ledger
+classifies `janitor.toml`, `host-janitor` and `host-janitor-service` as
+coordination. `aethyme update` refreshes an installed service (outcome in the
+update's GC service outcomes; a failed refresh keeps the old bundle).
+
+No repository records the janitor's command metrics, so each pass installs
+its own recorder and writes the span totals into the pass report and receipt
+as `phase_timings_ms`. Spans: `host_janitor_pass` (the pass),
+`host_janitor_tick` (the cadence decision), `host_janitor_discover` (all
+rules' walks), `host_janitor_scratch_discover`, `host_janitor_process_cwds`
+(the bounded `lsof`), `host_janitor_remove` (one candidate),
+`host_janitor_tool_gc`, `host_janitor_top_consumers`, `host_janitor_notify`,
+and `host_janitor_service_refresh_for_update`; child processes add their
+usual spans. Counters: `host_janitor_tick_idle`,
+`host_janitor_budget_exhausted`, `host_janitor_kept_aethyme_owned`,
+`host_janitor_kept_live_cwd`, `host_janitor_refused_at_removal`. Attachment
+`host_janitor_pass` (`tier`, `decision`, `candidates`, `kept`,
+`bytes_reclaimed`, `budget_exhausted`).
 
 ## Build output of kept worktrees
 
@@ -3362,6 +3396,43 @@ loss. New span `install_slot_reacquire`; new counters (zero timing)
 `install_slot_reacquired` and `install_slot_reacquire_refused`;
 `install_slot_renewal_failed` keeps counting each failed renewal, and
 `install_slot.renewal_failures` counts renewals that left no slot held.
+
+### Step snapshots (`restore`)
+
+A `repository_shared` step may set `restore = "clone"` or `restore = "seed"`
+(default `none`, omitted from the serialized configuration so existing
+preparation digests and trusted policies are unchanged; every output must be a
+directory with a trailing `/`). After a clean run (no declared output existed
+before the command) on a volume that clones, the broker publishes a snapshot
+of the outputs by copy-on-write clone under
+`<store>/step-snapshots/<key>/` (`manifest.json` plus `data/<output>`), inside
+the repository's package store: same lease, same cap, same whole-store
+rotation. The key is the SHA-256 of the step definition (`command`,
+`offline_command`, `inputs`, `outputs`, `restore`, caches), the contents of its
+declared inputs, every runtime's verified probe output, the OS and the
+architecture; an unverified runtime forms no key. The next session with the
+same key clones the snapshot into its checkout (outputs published by rename
+from a sibling temporary, all or none, never over an existing output, never
+through a symlinked parent) and, for `clone`, does not run the command; for
+`seed` the command still runs over the cloned tree. The newest two snapshots
+of each step are kept; unpublished temporaries older than an hour are
+removed. Output contract (additive): step timing outcome `restored`
+(`preparation_steps`, the record); spans `prepare_step_restore` (key, look-up
+and clone), `prepare_step_snapshot_write` (clone into the store, manifest,
+publish, prune); counters (zero timing unless noted) `prepare_step_restore_hit`,
+`prepare_step_restore_clone` (the clone's duration), `prepare_step_restore_miss`,
+`prepare_step_snapshot_written` (duration), `prepare_step_snapshot_already_present`,
+`prepare_step_snapshot_pruned`, `prepare_step_snapshot_write_failed`;
+`phase_values_ms.prepare_step_restore_miss_reason` keyed by `absent`,
+`outputs_present`, `invalid`, `clone_failed`, `clone_unsupported`,
+`unverified_runtime` or `no_key`; and the bounded attachment
+`prepare_step_restores` (up to 8 entries: `step`, `mode`, `outcome` `hit` or
+`miss`, `reason`, `key` as its first 12 hex digits, `clone_ms`). No path or
+session id appears in a name or field. A snapshot is a clone, so nothing a
+session writes later reaches it. `clone` is only correct for outputs that are
+complete and relocatable (they hold no absolute path of their checkout); a
+tree that embeds its own path (pnpm's `.bin` shims, a Python virtualenv) is
+`seed`, or stays `none`.
 
 ### Shared package-manager content caches
 
@@ -7118,6 +7189,41 @@ uncertain outcome installed again from the start. The changes:
     opened and the step's streams were inherited as before.
   - Counter `preparation_step_output_drain_timed_out`: a stream stayed open
     2 s after the step (a descendant kept it); the tail so far was kept.
+
+### Preparation survives a saturated worktree volume (2026-12-12)
+
+On the busiest repository on 2026-12-12 the worktree volume saturated (Git
+status p50 from 2 s to 30-60 s) and preparations stopped converging. Two
+broker faults turned the slowdown into repeated work:
+
+- **A step is judged by its own exit.** The guarded exec's ownership audit
+  charges to a step every tracked path that changed in the checkout while it
+  ran, and a step's agent keeps editing its checkout. 26 preparations whose
+  command exited 0 were recorded `step ... failed with exit Some(0)` (each
+  matched by a `guard.out_of_lease_write` of the agent's own files) and
+  installed again from the start. A step now fails only when its command
+  fails or times out; the declared outputs are still verified, and the
+  audit's paths are printed as a warning.
+  - Counter `prepare_step_ownership_audit_ignored`: a succeeding step whose
+    audit found tracked paths changed outside its leases.
+- **The cache lease is renewed from its own thread.** The 30 s
+  shared-cache lease was renewed only by the step heartbeat (while a command
+  ran) and the output-sharing pass. The census before and after each step
+  (up to 205 s and 84 s that day), storage checks and record writes run on
+  the same thread outside both, so the host quarantined the lease, and every
+  one of 193 such preparations shared none of its outputs ("the shared-cache
+  lease could not be renewed"). A keeper thread with its own host-resource
+  connection now renews the lease every 10 s from before the first step
+  until the outputs are shared.
+  - Span `prepare_lease_keeper_renew`: one renewal by the keeper.
+  - Counter `prepare_lease_keeper_renew_failed`: the keeper could not open
+    the database or renew; it retries on a fresh connection.
+  - Counter `prepare_lease_keeper_lease_inactive`: the lease was quarantined
+    anyway; the keeper stops (a released lease stops it silently).
+  - Counter `prepare_lease_keeper_unavailable`: the keeper thread could not
+    be started.
+  - Attachment `prepare_lease_keeper`: `renewals`, `failures` and
+    `stopped_inactive` for the preparation.
 
 The optional phase span `content_gate_v2_final_newline_check` measures native
 portable-verdict final-newline comparisons when a phase recorder is installed.

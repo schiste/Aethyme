@@ -1951,7 +1951,7 @@ fn attach_http_client(
 /// Start a new upstream, outside the hub lock. On failure the key is marked
 /// unhealthy (a later attach starts privately) and waiters are woken.
 fn first_start(hub: &Arc<Hub>, upstream: &Arc<Upstream>) -> Result<(), String> {
-    match start_with_retry(hub, upstream) {
+    match start_with_retry(hub, upstream, Some(FIRST_START_RETRY_BUDGET)) {
         Ok(()) => Ok(()),
         Err(reason) => {
             let port_lease = {
@@ -2491,29 +2491,60 @@ fn transient_start_failure(reason: &str) -> bool {
     reason.starts_with("upstream_spawn_failed") || reason == "lease_unavailable"
 }
 
-/// [`start_process`], repeated with backoff after a transient failure, so one
-/// bad moment never marks a server unhealthy (that mark lasts ten minutes
-/// and outlives the hub).
-fn start_with_retry(hub: &Arc<Hub>, upstream: &Arc<Upstream>) -> Result<(), String> {
-    let mut backoff = hub.config.initial_backoff;
-    let mut attempt = 1;
+/// Sleep budget of the retries on the first-start path. A client is waiting
+/// on the hello reply there and gives up after `ATTACH_BUDGET` (2 s), so the
+/// retries must finish well inside it; the restart path has no waiting client
+/// and keeps the full ladder.
+pub(super) const FIRST_START_RETRY_BUDGET: Duration = Duration::from_millis(1500);
+
+/// The sleeps between start attempts: the backoff doubles from `initial` up
+/// to `max`, at most `MAX_START_ATTEMPTS - 1` of them, and with a `budget`
+/// the schedule ends before the cumulative sleep would pass it.
+pub(super) fn start_retry_sleeps(
+    initial: Duration,
+    max: Duration,
+    budget: Option<Duration>,
+) -> Vec<Duration> {
+    let mut sleeps = Vec::new();
+    let mut total = Duration::ZERO;
+    let mut backoff = initial;
+    while sleeps.len() + 1 < MAX_START_ATTEMPTS as usize {
+        if budget.is_some_and(|budget| total + backoff > budget) {
+            break;
+        }
+        sleeps.push(backoff);
+        total += backoff;
+        backoff = (backoff * 2).min(max);
+    }
+    sleeps
+}
+
+/// [`start_process`], repeated after a transient failure so one bad moment
+/// never marks a server unhealthy (that mark lasts ten minutes and outlives
+/// the hub). The backoff starts at the configured initial backoff and doubles.
+fn start_with_retry(
+    hub: &Arc<Hub>,
+    upstream: &Arc<Upstream>,
+    budget: Option<Duration>,
+) -> Result<(), String> {
+    let sleeps = start_retry_sleeps(hub.config.initial_backoff, hub.config.max_backoff, budget);
+    let mut retries = sleeps.into_iter();
     loop {
         let _span = crate::phase_telemetry::span("mcp_hub_start_attempt");
         match start_process(hub, upstream) {
             Err(reason)
-                if attempt < MAX_START_ATTEMPTS
-                    && transient_start_failure(&reason)
-                    && !lock(&upstream.state).phase.stopped() =>
+                if transient_start_failure(&reason) && !lock(&upstream.state).phase.stopped() =>
             {
                 drop(_span);
+                let Some(sleep) = retries.next() else {
+                    return Err(reason);
+                };
                 hub.count(&upstream.key, |counters| {
                     counters.name = upstream.spec.name.clone();
                     counters.start_retries += 1;
                 });
                 hub.audit(upstream, "upstream_start_retry", Some(&reason));
-                thread::sleep(backoff);
-                backoff = (backoff * 2).min(hub.config.max_backoff);
-                attempt += 1;
+                thread::sleep(sleep);
             }
             other => return other,
         }
@@ -3484,7 +3515,7 @@ fn upstream_exited(
                 return;
             }
             restart_hub.count(&restart_upstream.key, |counters| counters.restarts += 1);
-            if let Err(reason) = start_with_retry(&restart_hub, &restart_upstream) {
+            if let Err(reason) = start_with_retry(&restart_hub, &restart_upstream, None) {
                 eprintln!(
                     "aethyme mcp hub: {}: restart failed: {reason}",
                     restart_upstream.spec.name
