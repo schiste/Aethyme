@@ -4384,6 +4384,17 @@ the budget inventory `bytes_observed` and `outcome` (one of `absent`,
 (`shared_cache_inventory_absent`, `_within_budget`, `_over_budget`,
 `_inconclusive_time_limit`, `_inconclusive_entry_limit`).
 
+After a 30 s foreground timeout, a sharing preparation gives the next
+ordinary due inventory 10 s under the exclusive lease. The counter
+`shared_cache_inventory_short_retry` marks this walk. Broker metadata
+`preparation.shared_cache_inventory_full_timeout` binds the hint to the
+cache root key, store identity digest, byte budget and exact check timestamp.
+The broker consumes the hint atomically before a short retry, even if the
+check timestamp later fails to advance.
+An overdue check, recovery or missing evidence uses the full limit.
+A short timeout still reports an inconclusive inventory and queues background
+measurement. A size decision can therefore take one more hourly check.
+
 Since 2026-11-23 a sharing preparation (`max_concurrent` above 1) that takes
 the cache alone holds it alone only for recovery, the budget check and a
 rotation. Before its steps it releases the exclusive grant and takes a share
