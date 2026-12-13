@@ -14,6 +14,10 @@ aethyme storage — what Aethyme stores on this host, and its budgets
                             a directory other than the host state and cache
   storage archives [--json] recovery archives: landed or not, created,
                             expires, kept
+  storage janitor plan|run|status|service ...
+                            the host janitor: tiered cleanup of regenerable
+                            caches and idle agent scratch outside Aethyme's
+                            own data (`storage janitor --help`)
   storage keep-archive <id> [--unkeep | --dismiss]
                             exempt an archive from expiry by age (a marker
                             beside it), or lift that; --dismiss lets an
