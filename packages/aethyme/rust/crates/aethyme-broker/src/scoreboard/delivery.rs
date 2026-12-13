@@ -1,7 +1,7 @@
 //! Pair milestones only inside one release and one session. Input can arrive
 //! out of order when a child finishes before the enclosing broker command.
 use super::percentile;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
 #[derive(Default)]
