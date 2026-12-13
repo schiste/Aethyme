@@ -1253,6 +1253,9 @@ changes the submission verdict.
 - **Detached checkout timing.** The `git_worktree_add_detached` span covers
   parent directory creation, the Git worker configuration probe, checkout
   and discovery. During submit this step is part of verification setup.
+  The existing Git child bucket `worktree_other` includes the same checkout
+  command. Adding it to the span would count that time twice. The span
+  contains no revision, branch or checkout path.
   Detached and branch checkouts share a command-local default of four or
   eight workers on hosts with at least four or eight available CPUs,
   respectively. An explicit `checkout.workers` setting takes precedence.
