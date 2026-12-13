@@ -1213,6 +1213,14 @@ and `cat-file blob` of the selected file
   `not_a_blob`, `too_large`, `unexpected_target`. Each answered query is one
   `subprocess_git` fewer (`file_at_revision` two: `cat-file -e` and `show`).
 
+## Submit contract preflight without a consumer inventory (2026-12-13)
+
+When the consumer inventory is absent, submit records one
+`submit_contract_inventory_absent` counter in `phase_counts` and skips
+building a plan for the contract preflight. The existing `contract_preflight`
+timing includes the inventory lookup. Unreadable inventories still produce
+an inspection warning. Submission planning and merged-tree gates are unchanged.
+
 ## Submit's conflict report reads integration history in one bounded log (2026-11-26)
 
 When a replayed session commit conflicts, `broker submit` lists, per

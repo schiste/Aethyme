@@ -1039,13 +1039,30 @@ pub fn preflight_submit_decision(
     base: &str,
     pending_commit_messages: &str,
 ) -> Result<Result<(), String>, String> {
+    preflight_submit_decision_with(repo_root, || {
+        Ok((base.to_owned(), pending_commit_messages.to_owned()))
+    })
+}
+
+/// Planning can replay a long history. Ask for the submission base and
+/// pending messages only when there are consumers to check.
+pub(crate) fn preflight_submit_decision_with(
+    repo_root: &Path,
+    plan: impl FnOnce() -> Result<(String, String), String>,
+) -> Result<Result<(), String>, String> {
     let consumers_doc = repo_root.join(DEFAULT_CONSUMERS_DOC);
     let doc_text = match std::fs::read_to_string(&consumers_doc) {
         Ok(doc_text) => doc_text,
         // The broker is also used in repositories that do not carry Aethyme's
         // consumer inventory. Without that inventory there are no tracked
         // symbols to preflight; the merged-tree gate remains authoritative.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Ok(())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            crate::phase_telemetry::add(
+                "submit_contract_inventory_absent",
+                std::time::Duration::ZERO,
+            );
+            return Ok(Ok(()));
+        }
         Err(error) => {
             return Err(format!(
                 "could not read {}: {error}",
@@ -1062,10 +1079,14 @@ pub fn preflight_submit_decision(
     }
     // Committed work only: uncommitted edits never integrate, so they must not
     // decide whether a submission is refused.
-    let diff_lines = read_diff_between(repo_root, base, "HEAD")
+    let (base, pending_commit_messages) = plan()?;
+    let diff_lines = read_diff_between(repo_root, &base, "HEAD")
         .map_err(|message| format!("could not diff {base}..HEAD: {message}"))?;
     let scan = find_touched_symbols(&diff_lines, &tracked);
-    Ok(preflight_decision_after_scan(scan, pending_commit_messages))
+    Ok(preflight_decision_after_scan(
+        scan,
+        &pending_commit_messages,
+    ))
 }
 
 fn validate_submit_decision(
@@ -2042,6 +2063,26 @@ mod tests {
         assert_eq!(
             preflight_submit_decision(repo.path(), "HEAD", ""),
             Ok(Ok(()))
+        );
+        assert_eq!(
+            preflight_submit_decision_with(repo.path(), || panic!("unexpected plan")),
+            Ok(Ok(()))
+        );
+    }
+
+    #[test]
+    fn submit_preflight_reads_inventory_before_planning() {
+        let repo = tempfile::tempdir().unwrap();
+        let doc = repo.path().join(DEFAULT_CONSUMERS_DOC);
+        std::fs::create_dir_all(doc.parent().unwrap()).unwrap();
+        std::fs::write(&doc, [0xff]).unwrap();
+        let error =
+            preflight_submit_decision_with(repo.path(), || panic!("unexpected plan")).unwrap_err();
+        assert!(error.contains("could not read"));
+        std::fs::write(&doc, "Tracked `aethyme-explore`").unwrap();
+        assert_eq!(
+            preflight_submit_decision_with(repo.path(), || Err("planning failed".into())),
+            Err("planning failed".into())
         );
     }
 

@@ -382,22 +382,24 @@ fn contract_preflight(broker: &mut crate::Broker, session: i64) -> Result<(), Us
             .session(session)
             .map_err(|error| format!("cannot load session {session}: {error}"))?;
         let repo_root = std::path::PathBuf::from(&info.worktree_path);
-        let checkout = crate::GitRepo::discover(&repo_root)
-            .map_err(|error| format!("cannot inspect the session worktree: {error}"))?;
-        let plan = broker
-            .submission_plan(session)
-            .map_err(|error| format!("cannot plan the submission: {error}"))?;
-        let base = checkout
-            .merge_base("HEAD", &plan.integration_head)
-            .map_err(|error| format!("cannot find the submission base: {error}"))?;
-        let messages = plan
-            .pending_owned_commit_ids()
-            .iter()
-            .map(|commit| checkout.commit_message(commit))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| format!("cannot read the pending commit messages: {error}"))?
-            .join("\n");
-        crate::contract_check::preflight_submit_decision(&repo_root, &base, &messages)
+        crate::contract_check::preflight_submit_decision_with(&repo_root, || {
+            let checkout = crate::GitRepo::discover(&repo_root)
+                .map_err(|error| format!("cannot inspect the session worktree: {error}"))?;
+            let plan = broker
+                .submission_plan(session)
+                .map_err(|error| format!("cannot plan the submission: {error}"))?;
+            let base = checkout
+                .merge_base("HEAD", &plan.integration_head)
+                .map_err(|error| format!("cannot find the submission base: {error}"))?;
+            let messages = plan
+                .pending_owned_commit_ids()
+                .iter()
+                .map(|commit| checkout.commit_message(commit))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| format!("cannot read the pending commit messages: {error}"))?
+                .join("\n");
+            Ok((base, messages))
+        })
     })();
     match inspected {
         Ok(verdict) => verdict.map_err(UsageError::Message),
