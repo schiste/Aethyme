@@ -13,6 +13,16 @@ thread_local! {
     static BEFORE_MOVE: RefCell<Option<PathHook>> = const { RefCell::new(None) };
 }
 
+/// A guard that never refuses for time or processes.
+const OPEN_GUARD: Guard = Guard {
+    quiet: Duration::ZERO,
+    jj_running: no_jj,
+};
+
+fn no_jj() -> Result<bool, String> {
+    Ok(false)
+}
+
 pub(super) fn before_move(path: &Path) {
     BEFORE_MOVE.with(|hook| {
         if let Some(hook) = hook.borrow_mut().as_mut() {
@@ -1045,6 +1055,8 @@ fn a_locked_working_copy_refuses_the_abandon() {
         &fixture.repo,
         &BTreeSet::from([d.clone()]),
         &workspaces,
+        &OPEN_GUARD,
+        SystemTime::now(),
         || panic!("JJ must not run while a working copy is locked"),
     );
 
@@ -1052,10 +1064,17 @@ fn a_locked_working_copy_refuses_the_abandon() {
     drop(held);
     let _ = std::fs::remove_file(&lock);
     let mut ran = false;
-    let outcome = guarded_abandon(&fixture.repo, &BTreeSet::from([d]), &workspaces, || {
-        ran = true;
-        Ok(())
-    });
+    let outcome = guarded_abandon(
+        &fixture.repo,
+        &BTreeSet::from([d]),
+        &workspaces,
+        &OPEN_GUARD,
+        SystemTime::now(),
+        || {
+            ran = true;
+            Ok(())
+        },
+    );
     assert_eq!(outcome, Ok(Abandon::Abandoned));
     assert!(ran);
 }
@@ -1066,11 +1085,142 @@ fn heads_that_moved_since_the_listing_refuse_the_abandon() {
     let (fixture, [_, _, c, d]) = chain_of_four();
     let workspaces = discover_workspaces(&fixture.repo, &BTreeSet::from([d.clone()])).unwrap();
 
-    let outcome = guarded_abandon(&fixture.repo, &BTreeSet::from([c]), &workspaces, || {
-        panic!("JJ must not run after the heads moved")
-    });
+    let outcome = guarded_abandon(
+        &fixture.repo,
+        &BTreeSet::from([c]),
+        &workspaces,
+        &OPEN_GUARD,
+        SystemTime::now(),
+        || panic!("JJ must not run after the heads moved"),
+    );
 
     assert_eq!(outcome, Ok(Abandon::Refused("heads_moved")));
+}
+
+/// A `jj` process running anywhere, or a process listing that fails,
+/// refuses the abandon immediately before JJ would run.
+#[test]
+fn a_running_jj_or_a_failed_process_listing_refuses_the_abandon() {
+    let (fixture, [_, _, _, d]) = chain_of_four();
+    let workspaces = discover_workspaces(&fixture.repo, &BTreeSet::from([d.clone()])).unwrap();
+    let heads = BTreeSet::from([d]);
+    let refused = |jj_running: fn() -> Result<bool, String>| {
+        guarded_abandon(
+            &fixture.repo,
+            &heads,
+            &workspaces,
+            &Guard {
+                jj_running,
+                ..OPEN_GUARD
+            },
+            SystemTime::now(),
+            || panic!("JJ must not run while another jj may"),
+        )
+    };
+
+    assert_eq!(refused(|| Ok(true)), Ok(Abandon::Refused("jj_running")));
+    assert_eq!(
+        refused(|| Err("no ps".into())),
+        Ok(Abandon::Refused("process_list_failed"))
+    );
+}
+
+/// An operation that landed within the quiet period refuses the abandon;
+/// once every head and operation file is older, it runs.
+#[test]
+fn a_recently_landed_operation_refuses_the_abandon() {
+    let (fixture, [_, _, _, d]) = chain_of_four();
+    let workspaces = discover_workspaces(&fixture.repo, &BTreeSet::from([d.clone()])).unwrap();
+    let heads = BTreeSet::from([d.clone()]);
+    let guard = Guard {
+        quiet: ABANDON_QUIET,
+        ..OPEN_GUARD
+    };
+    // The head file was just written.
+    let outcome = guarded_abandon(
+        &fixture.repo,
+        &heads,
+        &workspaces,
+        &guard,
+        SystemTime::now(),
+        || panic!("JJ must not run right after an operation landed"),
+    );
+    assert_eq!(outcome, Ok(Abandon::Refused("repo_busy")));
+
+    age(&fixture.repo.join("op_heads/heads").join(&d), OLD);
+    let young = fixture.op("c1", &[&d], false);
+    let outcome = guarded_abandon(
+        &fixture.repo,
+        &heads,
+        &workspaces,
+        &guard,
+        SystemTime::now(),
+        || panic!("JJ must not run right after an operation file was written"),
+    );
+    assert_eq!(outcome, Ok(Abandon::Refused("repo_busy")));
+
+    age(&fixture.repo.join("op_store/operations").join(&young), OLD);
+    let mut ran = false;
+    let outcome = guarded_abandon(
+        &fixture.repo,
+        &heads,
+        &workspaces,
+        &guard,
+        SystemTime::now(),
+        || {
+            ran = true;
+            Ok(())
+        },
+    );
+    assert_eq!(outcome, Ok(Abandon::Abandoned));
+    assert!(ran);
+}
+
+/// The process listing names a `jj` process by its command name, with or
+/// without a path.
+#[cfg(unix)]
+#[test]
+fn the_process_listing_finds_a_process_named_jj() {
+    assert!(listing_names_jj("launchd\n/opt/homebrew/bin/jj\nzsh\n"));
+    assert!(listing_names_jj("  jj  \n"));
+    assert!(!listing_names_jj("jjx\n/usr/bin/ajj\nbash\n"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let fake = dir.path().join("jj");
+    std::os::unix::fs::symlink("/bin/sleep", &fake).unwrap();
+    let mut child = Command::new(&fake).arg("30").spawn().unwrap();
+    let seen = jj_process_running();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(seen, Ok(true));
+}
+
+/// While a recorded `concurrent_head` still has several heads, the pass
+/// abandons nothing.
+#[test]
+fn an_unsettled_concurrent_head_keeps_abandons_off() {
+    let (fixture, [_, _, _, _]) = chain_of_four();
+    let mut settings = Settings::new(1, Mode::Apply);
+    settings.abandon_allowed = false;
+    let summary = trim(
+        &Paths {
+            repo: &fixture.repo,
+            marker: &fixture.marker,
+        },
+        &settings,
+        SystemTime::now(),
+        Instant::now() + Duration::from_secs(60),
+        &mut Hooks {
+            abandon: &mut |_, _, _| panic!("no abandon while a concurrent head is unsettled"),
+            before_unlink: &mut |_| true,
+            after_unlink: &mut |_| {},
+        },
+    );
+    assert_eq!(
+        summary.abandon.as_deref(),
+        Some("concurrent_head_unresolved"),
+        "{summary:?}"
+    );
 }
 
 /// An operation committed on the old history while JJ rewrote it leaves two
@@ -1243,6 +1393,63 @@ fn the_lane_is_gated_and_off_when_keep_is_zero() {
     assert!(broker.run_jj_op_history_lane().is_none());
 }
 
+/// A `concurrent_head` is recorded loudly: status advice names the
+/// repository and abandons stay off until the heads are back to one.
+#[test]
+fn a_concurrent_head_is_advised_and_blocks_abandons_until_one_head() {
+    let storage = crate::test_storage::TestStorage::new();
+    let owner = tempfile::tempdir().unwrap();
+    let root = owner.path().join("repository");
+    std::fs::create_dir_all(&root).unwrap();
+    let git = |args: &[&str]| {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    git(&["init", "-q", "-b", "main"]);
+    std::fs::write(root.join(".gitignore"), "/.aethyme/\n/.jj/\n").unwrap();
+    git(&["add", ".gitignore"]);
+    git(&["commit", "-qm", "fixture"]);
+    let broker = storage.open(&root).unwrap();
+    let heads = root.join(".jj/repo/op_heads/heads");
+    std::fs::create_dir_all(&heads).unwrap();
+    std::fs::write(heads.join(id("a1")), b"").unwrap();
+    std::fs::write(heads.join(id("a2")), b"").unwrap();
+
+    assert!(status_advice(broker.store_ref()).is_none());
+    assert!(broker.concurrent_head_settled(1));
+    broker.record_concurrent_head(1_000);
+
+    let advice = status_advice(broker.store_ref()).unwrap();
+    assert_eq!(advice.id, CONCURRENT_HEAD_ADVICE_ID);
+    assert!(
+        advice.summary.contains(&root.display().to_string()),
+        "{advice:?}"
+    );
+    assert!(
+        advice
+            .commands
+            .iter()
+            .any(|command| command.contains("jj op log"))
+    );
+    assert!(
+        !broker.concurrent_head_settled(2_000),
+        "two heads: still off"
+    );
+
+    std::fs::remove_file(heads.join(id("a2"))).unwrap();
+    let now = crate::clock::epoch_ms();
+    assert!(broker.concurrent_head_settled(now), "one head: resumed");
+    assert_eq!(broker.concurrent_head().unwrap().settled_at, Some(now));
+    // Still shown for a while after it settled.
+    assert!(status_advice(broker.store_ref()).is_some());
+}
+
 // --- Real JJ -------------------------------------------------------------
 
 #[cfg(unix)]
@@ -1343,13 +1550,11 @@ fn a_real_jj_repository_and_its_second_workspace_survive_a_trim() {
     jj(&main, &config, &["new", "-m", "last"]);
     let repo = main.join(".jj/repo");
     age_store(&repo);
-    let pass = || {
-        run_pass(
-            &main,
-            &Settings::new(5, Mode::Apply),
-            Instant::now() + Duration::from_secs(60),
-        )
-    };
+    // The operations were just made and other tests may run `jj`: the
+    // quiet period and process guards have their own tests.
+    let mut settings = Settings::new(5, Mode::Apply);
+    settings.guard = OPEN_GUARD;
+    let pass = || run_pass(&main, &settings, Instant::now() + Duration::from_secs(60));
 
     let first = pass();
     assert_eq!(first.rule.skipped, None, "{first:?}");

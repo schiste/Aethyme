@@ -109,6 +109,21 @@ const OP_LOG_LIMIT: Duration = Duration::from_secs(60);
 /// The broker's JJ workspace lock is held only around it, so this bounds
 /// how long a `jj workspace add` can wait behind a trim.
 pub(crate) const ABANDON_LIMIT: Duration = Duration::from_secs(90);
+/// The abandon runs only when no JJ operation landed for this long: the
+/// newest head file and the newest operation file are both older. JJ
+/// commits an operation on the head it loaded, so one that lands while the
+/// abandon rewrites history forks it; agents' commands come in bursts, and
+/// a quiet stretch makes one landing in the next second unlikely.
+pub(crate) const ABANDON_QUIET: Duration = Duration::from_secs(120);
+/// Bound of the process listing taken right before the abandon.
+const PROCESS_LIST_LIMIT: Duration = Duration::from_secs(5);
+/// Broker meta key: a `concurrent_head` outcome, kept until the heads are
+/// back to one (abandons stay off meanwhile) and shown as status advice.
+pub(crate) const CONCURRENT_HEAD_KEY: &str = "jj_op_history.concurrent_head";
+/// Status advice for a recorded `concurrent_head`.
+pub(crate) const CONCURRENT_HEAD_ADVICE_ID: &str = "cleanup.jj-concurrent-head";
+/// How long the advice stays after the heads are back to one.
+const CONCURRENT_HEAD_ADVICE_MS: i64 = 7 * 24 * 3_600_000;
 /// Largest operation, checkout or workspace-index file read.
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// Largest view file read for its workspace map.
@@ -176,6 +191,10 @@ impl TrimSummary {
                 self.abandon.as_deref(),
                 Some(
                     "concurrent_head"
+                        | "concurrent_head_unresolved"
+                        | "repo_busy"
+                        | "jj_running"
+                        | "process_list_failed"
                         | "multiple_heads"
                         | "heads_moved"
                         | "working_copy_busy"
@@ -204,6 +223,28 @@ pub(crate) struct Settings {
     /// Remap sweeps per pass, and the pause between them.
     pub(crate) remap_attempts: u32,
     pub(crate) remap_gap: Duration,
+    /// The checks right before the abandon.
+    pub(crate) guard: Guard,
+    /// Off while a recorded `concurrent_head` still has several heads.
+    pub(crate) abandon_allowed: bool,
+}
+
+/// The checks [`guarded_abandon`] makes besides working copies and heads.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Guard {
+    /// No JJ operation may have landed within this long ([`ABANDON_QUIET`]).
+    pub(crate) quiet: Duration,
+    /// Whether any `jj` process runs; `Err` when that cannot be told.
+    pub(crate) jj_running: fn() -> Result<bool, String>,
+}
+
+impl Default for Guard {
+    fn default() -> Self {
+        Self {
+            quiet: ABANDON_QUIET,
+            jj_running: jj_process_running,
+        }
+    }
 }
 
 impl Settings {
@@ -216,6 +257,8 @@ impl Settings {
             mode,
             remap_attempts: REMAP_ATTEMPTS,
             remap_gap: REMAP_RETRY_GAP,
+            guard: Guard::default(),
+            abandon_allowed: true,
         }
     }
 
@@ -882,6 +925,10 @@ fn prepare(
         summary.abandon = Some("unmapped_workspace".into());
         return Some((reachable, workspaces));
     }
+    if !settings.abandon_allowed {
+        summary.abandon = Some("concurrent_head_unresolved".into());
+        return Some((reachable, workspaces));
+    }
     let pinned: BTreeSet<String> = workspaces
         .iter()
         .map(|workspace| workspace.operation.clone())
@@ -1527,23 +1574,90 @@ fn working_copy_busy(workspace: &Workspace) -> bool {
     .is_none()
 }
 
+/// When the newest JJ operation landed: the latest modification time of
+/// the head files and of the operation files. `None` when unreadable.
+fn last_operation_at(repo: &Path) -> Option<SystemTime> {
+    let mut newest = SystemTime::UNIX_EPOCH;
+    for directory in [
+        repo.join("op_heads").join("heads"),
+        store(repo).join("operations"),
+    ] {
+        for entry in std::fs::read_dir(directory).ok()? {
+            let entry = entry.ok()?;
+            if !entry.file_name().to_str().is_some_and(is_id) {
+                continue;
+            }
+            newest = newest.max(entry.metadata().ok()?.modified().ok()?);
+        }
+    }
+    Some(newest)
+}
+
+/// Whether a `ps` listing (one command name per line, possibly a path)
+/// names a `jj` process.
+pub(crate) fn listing_names_jj(listing: &str) -> bool {
+    listing.lines().any(|line| {
+        let command = line.trim();
+        Path::new(command)
+            .file_name()
+            .and_then(|name| name.to_str())
+            == Some("jj")
+    })
+}
+
+/// Whether any `jj` process runs on this host: `ps -A -o comm=` (no extra
+/// permissions on macOS or Linux). Which repository a process works on is
+/// not reliably visible, so any `jj` counts.
+pub(crate) fn jj_process_running() -> Result<bool, String> {
+    let _span = crate::phase_telemetry::span("jj_op_history_process_check");
+    let mut command = std::process::Command::new(crate::system_programs::ps());
+    command.args(["-A", "-o", "comm="]);
+    let output = crate::bounded_output::output_within(&mut command, PROCESS_LIST_LIMIT)
+        .map_err(|error| format!("could not list processes: {error}"))?
+        .ok_or_else(|| "the process listing timed out".to_string())?;
+    if !output.status.success() {
+        return Err(format!("ps failed: {}", output.status));
+    }
+    Ok(listing_names_jj(&String::from_utf8_lossy(&output.stdout)))
+}
+
 /// The last checks before `run` abandons, done while the caller holds the
-/// broker's JJ workspace lock: no working copy is locked by a JJ command,
-/// and the operation heads are still exactly `listed` (the single head the
-/// cut was chosen from). JJ commits an operation on the head it loaded, so
-/// one committed on the old history during the rewrite becomes a second
-/// head; these checks narrow that window and the caller detects the rest.
+/// broker's JJ workspace lock. JJ commits an operation on the head it
+/// loaded, so one committed on the old history during the rewrite forks
+/// it; each check refuses (nothing abandoned) when one could be under way:
+/// - `repo_busy`: an operation landed within `guard.quiet` (or the times
+///   cannot be read);
+/// - `working_copy_busy`: a JJ command holds a working copy's lock;
+/// - `heads_moved`: the heads are no longer exactly `listed`, the single
+///   head the cut was chosen from;
+/// - `jj_running` / `process_list_failed`: any `jj` process runs, or the
+///   listing failed, checked last, immediately before `run`.
 pub(crate) fn guarded_abandon(
     repo: &Path,
     listed: &BTreeSet<String>,
     workspaces: &[Workspace],
+    guard: &Guard,
+    now: SystemTime,
     run: impl FnOnce() -> Result<(), String>,
 ) -> Result<Abandon, String> {
+    let quiet = last_operation_at(repo)
+        .is_some_and(|at| now.duration_since(at).is_ok_and(|age| age >= guard.quiet));
+    if !quiet {
+        return Ok(Abandon::Refused("repo_busy"));
+    }
     if workspaces.iter().any(working_copy_busy) {
         return Ok(Abandon::Refused("working_copy_busy"));
     }
     if read_heads(repo).ok().as_ref() != Some(listed) {
         return Ok(Abandon::Refused("heads_moved"));
+    }
+    match (guard.jj_running)() {
+        Ok(false) => {}
+        Ok(true) => return Ok(Abandon::Refused("jj_running")),
+        Err(error) => {
+            crate::warn_unrecorded("list processes before a JJ abandon", Err::<(), _>(error));
+            return Ok(Abandon::Refused("process_list_failed"));
+        }
     }
     run()?;
     Ok(Abandon::Abandoned)
@@ -1558,6 +1672,7 @@ pub(crate) fn abandon_with_jj(
     keep: u64,
     pinned: &BTreeSet<String>,
     workspaces: &[Workspace],
+    guard: &Guard,
     held: &mut Duration,
 ) -> Result<Abandon, String> {
     let repo = main_root.join(".jj").join("repo");
@@ -1607,7 +1722,7 @@ pub(crate) fn abandon_with_jj(
         return Ok(Abandon::Refused("workspace_lock_busy"));
     };
     let held_since = Instant::now();
-    let abandoned = guarded_abandon(&repo, &heads, workspaces, || {
+    let abandoned = guarded_abandon(&repo, &heads, workspaces, guard, SystemTime::now(), || {
         crate::vcs::run_jj_in_canonical_checkout_within(
             main_root,
             &[
@@ -1641,7 +1756,14 @@ pub(crate) fn run_pass(main_root: &Path, settings: &Settings, deadline: Instant)
         deadline,
         &mut Hooks {
             abandon: &mut |keep, pinned, workspaces| {
-                abandon_with_jj(main_root, keep, pinned, workspaces, &mut held)
+                abandon_with_jj(
+                    main_root,
+                    keep,
+                    pinned,
+                    workspaces,
+                    &settings.guard,
+                    &mut held,
+                )
             },
             before_unlink: &mut crate::gc::unattended_pacing::before_unattended_unlink,
             after_unlink: &mut crate::gc::unattended_pacing::after_unattended_unlink,
@@ -1711,12 +1833,13 @@ impl crate::Broker {
             return None;
         }
         let _span = crate::phase_telemetry::span("jj_op_history_pass");
-        let mut summary = run_pass(
-            self.main_root(),
-            &Settings::new(keep, Mode::Apply),
-            Instant::now() + PASS_BUDGET,
-        );
+        let mut settings = Settings::new(keep, Mode::Apply);
+        settings.abandon_allowed = self.concurrent_head_settled(now);
+        let mut summary = run_pass(self.main_root(), &settings, Instant::now() + PASS_BUDGET);
         summary.at = now;
+        if summary.abandon.as_deref() == Some("concurrent_head") {
+            self.record_concurrent_head(now);
+        }
         schedule(if summary.busy() {
             BUSY_INTERVAL_MS
         } else {
@@ -1735,6 +1858,112 @@ impl crate::Broker {
         );
         Some(summary)
     }
+}
+
+/// A recorded `concurrent_head`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ConcurrentHead {
+    pub(crate) at: i64,
+    pub(crate) repository: String,
+    /// When a later pass found a single head again (abandons resume).
+    pub(crate) settled_at: Option<i64>,
+}
+
+impl crate::Broker {
+    fn concurrent_head(&self) -> Option<ConcurrentHead> {
+        self.store_ref()
+            .meta_get(CONCURRENT_HEAD_KEY)
+            .ok()
+            .flatten()
+            .and_then(|text| serde_json::from_str(&text).ok())
+    }
+
+    fn write_concurrent_head(&self, record: &ConcurrentHead) {
+        crate::warn_unrecorded(
+            "record the JJ concurrent-head outcome",
+            serde_json::to_string(record)
+                .map_err(|error| error.to_string())
+                .and_then(|text| {
+                    self.store_ref()
+                        .meta_set(CONCURRENT_HEAD_KEY, &text)
+                        .map_err(|error| error.to_string())
+                }),
+        );
+    }
+
+    /// Record a `concurrent_head` and say so loudly: abandons stay off until
+    /// the heads are back to one, and `broker status` shows the advice.
+    fn record_concurrent_head(&self, now: i64) {
+        let repository = self.main_root().display().to_string();
+        crate::phase_telemetry::add("jj_op_history_concurrent_head", Duration::ZERO);
+        eprintln!(
+            "warning: a JJ operation landed in {repository} while aethyme trimmed its operation history; run `jj op log` there and check for divergent changes"
+        );
+        self.write_concurrent_head(&ConcurrentHead {
+            at: now,
+            repository,
+            settled_at: None,
+        });
+    }
+
+    /// Whether abandoning may proceed: no unsettled `concurrent_head`, or
+    /// its heads are back to one (recorded as settled).
+    fn concurrent_head_settled(&self, now: i64) -> bool {
+        let Some(mut record) = self.concurrent_head() else {
+            return true;
+        };
+        if record.settled_at.is_some() {
+            return true;
+        }
+        let repo = self.main_root().join(".jj").join("repo");
+        if !matches!(read_heads(&repo), Ok(heads) if heads.len() == 1) {
+            return false;
+        }
+        record.settled_at = Some(now);
+        self.write_concurrent_head(&record);
+        true
+    }
+}
+
+/// `cleanup.jj-concurrent-head`: a JJ operation landed while the trim
+/// abandoned history, so JJ may have merged forked history. Shown until
+/// seven days after the heads are back to one.
+pub(crate) fn status_advice(store: &crate::BrokerStore) -> Option<crate::StatusAdvice> {
+    let record: ConcurrentHead = store
+        .meta_get(CONCURRENT_HEAD_KEY)
+        .ok()
+        .flatten()
+        .and_then(|text| serde_json::from_str(&text).ok())?;
+    if record
+        .settled_at
+        .is_some_and(|at| crate::clock::epoch_ms() - at > CONCURRENT_HEAD_ADVICE_MS)
+    {
+        return None;
+    }
+    let mut evidence = vec![
+        format!("repository: {}", record.repository),
+        format!("recorded at: {}", record.at),
+    ];
+    evidence.push(match record.settled_at {
+        Some(at) => format!("heads back to one at: {at}; abandons resumed"),
+        None => "several operation heads remain; operation-history abandons are off".into(),
+    });
+    Some(crate::StatusAdvice {
+        id: CONCURRENT_HEAD_ADVICE_ID,
+        severity: crate::StatusAdviceSeverity::Warning,
+        reason: "a JJ operation landed while the operation-history trim abandoned old operations, so JJ may have merged forked history",
+        summary: format!(
+            "a JJ operation landed in {} during an operation-history abandon; check it for divergent changes",
+            record.repository
+        ),
+        session_id: None,
+        queue_entry_id: None,
+        evidence,
+        commands: vec![
+            format!("cd {} && jj op log", record.repository),
+            "jj log   # divergent changes show as `??` beside their change id".into(),
+        ],
+    })
 }
 
 #[cfg(test)]
