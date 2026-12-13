@@ -18,6 +18,8 @@ artifacts and their exact source revision are recorded in each signed
   repository with orphaned workspaces, such as Mockup, it stays blocked until
   those workspaces are forgotten. If it finds diverged operation heads,
   `broker status` warns and the trim stays off until one head remains.
+- The JJ cleanup lanes no longer discard errors silently. A failed step now
+  surfaces in the lane's result instead of being dropped.
 
 ## [0.8.247] - 2026-12-13
 
