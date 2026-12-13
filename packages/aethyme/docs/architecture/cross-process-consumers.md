@@ -7545,6 +7545,14 @@ phase measures the workspace command after acquiring its lock. These phases
 are nested within the existing start and train timings. `broker push --train`
 is an alias for the explicit `broker train` command.
 
+The retirement lane tries the JJ workspace lock once before moving a
+registered checkout to trash and holds it through `jj workspace forget`.
+`checkout_retirement_jj_deferred` counts admission failures, including a busy
+lock, that leave the checkout in place for another pass. The
+`jj_workspace_lock_bounded_wait` span includes these immediate attempts and
+the bounded wait of other forget callers. `jj_workspace_lock_busy_gave_up`
+counts attempts that exhausted their wait while the lock was held.
+
 `aethyme broker metrics [--window 24h] [--format json|table]` derives session
 throughput and PR compression, lead-time and gate/rebase/conflict percentiles,
 conflict rate and file hotspots, bisection counts, and active-session

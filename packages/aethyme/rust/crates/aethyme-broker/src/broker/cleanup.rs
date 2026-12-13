@@ -5117,6 +5117,22 @@ impl Broker {
         // commits that cannot be pinned keep it: never a Git fallback.
         self.prepare_checkout_for_trash(session, worktree)
             .map_err(preserved)?;
+        // Retirement already holds the repository lifecycle claim. Never
+        // queue behind a workspace add or move a checkout before admission.
+        let retirement_forget = if jj_workspace && super::retire::in_retirement_lane() {
+            Some(
+                crate::vcs::WorkspaceForget::try_retirement(self.main_root(), &session.branch)
+                    .map_err(|reason| {
+                        crate::phase_telemetry::add(
+                            "checkout_retirement_jj_deferred",
+                            std::time::Duration::ZERO,
+                        );
+                        preserved(refuse(reason))
+                    })?,
+            )
+        } else {
+            None
+        };
         let moved = self
             .main_git_common_dir()
             .map_err(|error| error.to_string())
@@ -5135,8 +5151,11 @@ impl Broker {
         match moved {
             Ok(trashed) => {
                 if jj_workspace {
-                    crate::vcs::VcsBackend::JjColocated
-                        .forget_session_workspace_by_branch(self.main_root(), &session.branch)
+                    match retirement_forget {
+                        Some(guard) => guard.forget(),
+                        None => crate::vcs::VcsBackend::JjColocated
+                            .forget_session_workspace_by_branch(self.main_root(), &session.branch),
+                    }
                         .map_err(|reason| {
                             preserved(BrokerOpError::DirtyWorktree {
                                 id: session.id,
