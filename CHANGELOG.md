@@ -4,7 +4,23 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
-## [Unreleased]
+## [0.8.244] - 2026-12-13
+
+### Fixed
+
+- Preparation renews the shared cache lease while waiting for an install slot and through storage checks, step execution and output sharing. Status guidance now accounts for an installation that may still be running.
+- A busy SQLite writer no longer ends a host resource wait prematurely. Background retirement defers before moving a checkout when the JJ workspace lock is busy.
+- MCP startup retries use fresh request identifiers and respect the client attach budget. Configuration reads are bounded and refreshed when files change.
+
+### Performance
+
+- Broker status and delivery avoid repeated lease queries, live session reads and unnecessary untracked file scans. Collaboration capture reuses verified small blobs.
+- Workspace creation skips unnecessary working copy snapshots during its audit. The graph import map uses a more compact representation.
+
+### Preparation
+
+- Repositories can opt into shared preparation snapshots to restore matching outputs across worktrees.
+
 
 ### Added
 
