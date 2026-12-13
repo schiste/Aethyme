@@ -7043,6 +7043,10 @@ below. Each step of the summary is now a span:
 - `cleanup_retention_policy`: reading `[retention]` from `.aethyme/broker.toml`.
 - `cleanup_retention_inventory`: the cleanup inventory (observed for routine
   status, recorded-size with eligibility for `--refresh` and `finish`).
+- `cleanup_retention_missing_root` measures root ownership checks for
+  missing checkouts with a retained branch. Routine inventory shares
+  successful checks for that root within one pass. Existing entries and
+  eligibility checks use independent ownership evidence.
 - `cleanup_retention_closed_sessions`: the closed-session store read.
 - `cleanup_retention_inode_summary`: recorded inode totals of retained
   checkouts, including the ownership check per checkout.
