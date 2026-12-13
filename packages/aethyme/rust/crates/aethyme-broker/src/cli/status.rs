@@ -990,25 +990,23 @@ pub(super) fn run_metrics(parsed: Parsed) -> Result<(), UsageError> {
         .join(".aethyme/logs/command-metrics.jsonl");
     let mut by_release = serde_json::Value::Array(Vec::new());
     if let Ok(text) = std::fs::read_to_string(&metrics_path) {
-        by_release = crate::scoreboard::by_release(text.lines());
-        for line in text.lines() {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-                let name = v
-                    .get("command")
-                    .and_then(|c| c.as_str())
-                    .unwrap_or("?")
-                    .to_string();
-                let ms = v.get("duration_ms").and_then(|d| d.as_i64()).unwrap_or(0);
-                let bytes = v.get("output_bytes").and_then(|b| b.as_i64());
-                let entry = commands.entry(name).or_insert((0, 0, 0, 0));
-                entry.0 += 1;
-                entry.1 += ms;
-                if let Some(bytes) = bytes {
-                    entry.2 += bytes;
-                    entry.3 += 1;
-                }
+        let _span = crate::phase_telemetry::span("metrics_command_history");
+        by_release = crate::scoreboard::summarize(text.lines(), |v| {
+            let name = v
+                .get("command")
+                .and_then(|c| c.as_str())
+                .unwrap_or("?")
+                .to_string();
+            let ms = v.get("duration_ms").and_then(|d| d.as_i64()).unwrap_or(0);
+            let bytes = v.get("output_bytes").and_then(|b| b.as_i64());
+            let entry = commands.entry(name).or_insert((0, 0, 0, 0));
+            entry.0 += 1;
+            entry.1 += ms;
+            if let Some(bytes) = bytes {
+                entry.2 += bytes;
+                entry.3 += 1;
             }
-        }
+        });
     }
 
     // Why commands failed over the last week, from the failure events the

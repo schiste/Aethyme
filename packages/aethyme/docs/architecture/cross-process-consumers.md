@@ -7567,6 +7567,33 @@ starvation thresholds from the ledger. Configure those thresholds under
 `[metrics]`. The command's JSON contains the additive
 `aethyme.broker.optimization-metrics/v1` object.
 
+The `metrics_command_history` span times the single pass over command rows
+and aggregation for `broker metrics`. The JSON report's `by_release` covers
+the retained command log independently of the ledger window. Each command
+has a nearest-rank `p90_ms` alongside p50 and p95. Each release's `delivery`
+object counts distinct successful session starts in `started`. All other
+fields include a sample count and nearest-rank p50, p90 and p95 in
+milliseconds, with null percentiles for empty samples. To monitor coverage,
+run `aethyme broker metrics --json | jq '.by_release[] | {aethyme_version, delivery}'`.
+Compare similar workloads and check the sample count for each metric.
+Aim for 50 verified sessions per release before drawing conclusions.
+
+- `ready` measures from the beginning of the first successful start through
+  the first successful preparation before delivery. This approximates when
+  work can begin. `verified` ends at the first successful submit with a
+  recorded gate execution. Each uses only matching release and session IDs.
+  Unfinished sessions contribute only to the milestones they reached.
+- For each verified session, `pre_submit_command` counts the union of logged
+  command intervals before that submit, `pre_submit_unobserved` covers the
+  remaining gaps, and `verified_submit` measures the entire final submit.
+  Gaps can include editing, review or pauses. Timestamps approximate command
+  starts by subtracting durations from recorded completion times.
+- `pre_submit_queue` and `pre_submit_non_queue` split command time into
+  recorded queue waits and other command work only where attribution is
+  complete and no intervals overlap or require clipping. The latter includes
+  broker overhead. Percentiles summarize each distribution separately and
+  cannot be added.
+
 New phase spans are `jj_capability_check` (the bounded JJ availability probe),
 `jj_command` (each bounded JJ subprocess), `jj_conflict_attribution` (conflict
 revision and path lookup), and `jj_colocated_initialize` (serialized root

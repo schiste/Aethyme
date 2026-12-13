@@ -7,6 +7,8 @@
 
 use std::collections::BTreeMap;
 
+mod delivery;
+
 /// The group for rows written before rows named their release.
 pub const UNVERSIONED: &str = "unversioned";
 
@@ -39,6 +41,7 @@ struct CommandTotals {
 
 #[derive(Default)]
 struct ReleaseTotals {
+    sessions: delivery::Sessions,
     first_ts: Option<i64>,
     last_ts: Option<i64>,
     commands: BTreeMap<String, CommandTotals>,
@@ -57,11 +60,19 @@ fn percentile(sorted: &[u64], percent: usize) -> u64 {
 /// Lines that are not JSON objects are skipped, as every reader of this file
 /// does: a torn final line must not hide the rest.
 pub fn by_release<'a>(lines: impl Iterator<Item = &'a str>) -> serde_json::Value {
+    summarize(lines, |_| {})
+}
+
+pub(crate) fn summarize<'a>(
+    lines: impl Iterator<Item = &'a str>,
+    mut observe: impl FnMut(&serde_json::Map<String, serde_json::Value>),
+) -> serde_json::Value {
     let mut releases: BTreeMap<String, ReleaseTotals> = BTreeMap::new();
     for line in lines {
         let Ok(serde_json::Value::Object(row)) = serde_json::from_str(line) else {
             continue;
         };
+        observe(&row);
         let version = row
             .get("aethyme_version")
             .and_then(|version| version.as_str())
@@ -75,6 +86,7 @@ pub fn by_release<'a>(lines: impl Iterator<Item = &'a str>) -> serde_json::Value
             .get("command")
             .and_then(|command| command.as_str())
             .unwrap_or("?");
+        release.sessions.observe(command, &row);
         let totals = release.commands.entry(command.to_string()).or_default();
         totals.durations_ms.push(
             row.get("duration_ms")
@@ -124,6 +136,7 @@ fn release_json(version: &str, release: ReleaseTotals) -> serde_json::Value {
                 "calls": count,
                 "total_ms": sum,
                 "p50_ms": percentile(&totals.durations_ms, 50),
+                "p90_ms": percentile(&totals.durations_ms, 90),
                 "p95_ms": percentile(&totals.durations_ms, 95),
                 "not_ok": count - ok,
                 "exit_classes": totals.exit_classes,
@@ -141,6 +154,7 @@ fn release_json(version: &str, release: ReleaseTotals) -> serde_json::Value {
         "calls": calls,
         "total_ms": total_ms,
         "not_ok": not_ok,
+        "delivery": release.sessions.report(),
         "commands": commands,
     })
 }
