@@ -271,26 +271,22 @@ fn requests_impl(
     }
 
     let first_request_id = requests.iter().map(|request| request.request_id).min();
-    let closure_events = match first_request_id {
-        Some(first) => store.lease_request_closure_events_since(first)?,
-        None => Vec::new(),
-    };
-    for event in &closure_events {
-        let Some(requester_requests) = event
-            .session_id
-            .and_then(|session_id| requests_by_requester.get(&session_id))
-        else {
-            continue;
-        };
+    if let Some(first) = first_request_id {
+        let requester_ids: Vec<_> = requests_by_requester.keys().copied().collect();
+        for (requester, event_id, resolved_at) in
+            store.lease_request_closure_events_since(first, &requester_ids)?
         {
+            let Some(requester_requests) = requests_by_requester.get(&requester) else {
+                continue;
+            };
             for request in requester_requests.iter().map(|index| &requests[*index]) {
-                if request.request_id < event.id {
+                if request.request_id < event_id {
                     record_resolution(
                         &mut resolutions,
                         request.request_id,
                         RequestResolution {
-                            event_id: event.id,
-                            resolved_at: event.ts,
+                            event_id,
+                            resolved_at,
                             state: RequestState::Cancelled,
                             reason: Some("requester_closed".into()),
                         },
@@ -946,6 +942,38 @@ mod tests {
         let all = requests(&store, |_, _| false).unwrap();
         assert_eq!(all[0].state, RequestState::Released);
         assert_eq!(all[0].resolved_at, Some(store_event_ts(&store, released)));
+    }
+
+    #[test]
+    fn closure_evidence_is_scoped_and_uses_event_order_across_terminal_kinds() {
+        let (_dir, mut store) = store();
+        let first = store.append_event("session.closed", Some(1), None).unwrap();
+        request_between(&mut store, "one.rs", 1, 10);
+        request_between(&mut store, "two.rs", 2, 10);
+        store.append_event("session.closed", Some(3), None).unwrap();
+        store.append_event("session.closed", None, None).unwrap();
+        let mut expected = Vec::new();
+        for (requester, kind, timestamp) in [
+            (1, crate::events::SESSION_FINISHED, 400),
+            (2, "session.abandoned", 300),
+            (1, "session.cleaned", 200),
+            (2, "session.closed", 100),
+        ] {
+            let id = store
+                .append_event(kind, Some(requester), Some("{}"))
+                .unwrap();
+            store.set_event_timestamp_for_test(id, timestamp);
+            expected.push((requester, id, timestamp));
+        }
+        let evidence = store
+            .lease_request_closure_events_since(first, &[2, 1])
+            .unwrap();
+        assert_eq!(evidence, expected);
+        let all = requests(&store, |_, _| true).unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().all(|r| r.state == RequestState::Cancelled));
+        assert_eq!(all[0].resolved_at, Some(400));
+        assert_eq!(all[1].resolved_at, Some(300));
     }
 
     #[test]
