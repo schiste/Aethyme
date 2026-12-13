@@ -191,6 +191,7 @@ impl TrimSummary {
                 self.abandon.as_deref(),
                 Some(
                     "concurrent_head"
+                        | "failed"
                         | "concurrent_head_unresolved"
                         | "repo_busy"
                         | "jj_running"
@@ -916,6 +917,13 @@ fn prepare(
     };
     summary.workspaces = workspaces.len() as u64;
     summary.reachable_operations = reachable.operation_count();
+    // Several heads soon after an abandon: an operation may have landed on
+    // the old history after the last look (JJ merges the heads on its next
+    // command). Report it as a concurrent head, not ordinary divergence.
+    if reachable.heads.len() > 1 && abandoned_recently(paths.marker, now, settings.min_age) {
+        summary.abandon = Some("concurrent_head".into());
+        return None;
+    }
     // Every pass: a remap an earlier pass could not finish is retried.
     remap_all(repo, &mut workspaces, &reachable, settings, summary);
     if summary.reachable_operations <= settings.trigger() {
@@ -956,7 +964,13 @@ fn prepare(
         Err(error) => {
             summary.abandon = Some("failed".into());
             crate::warn_unrecorded("trim the JJ operation history", Err::<(), _>(error));
-            return Some((reachable, workspaces));
+            // Killed or failing after JJ already moved the heads, the
+            // abandon may have applied: remap as after a success. The
+            // record stays either way.
+            if read_heads(repo).ok().as_ref() == Some(&reachable.heads) {
+                return Some((reachable, workspaces));
+            }
+            None
         }
     };
     if let Some(outcome) = not_abandoned {
@@ -969,7 +983,9 @@ fn prepare(
         summary.abandon = Some(outcome.into());
         return Some((reachable, workspaces));
     }
-    summary.abandon = Some("abandoned".into());
+    if summary.abandon.is_none() {
+        summary.abandon = Some("abandoned".into());
+    }
     // An operation another process committed on the old history while JJ
     // rewrote it is a second head whose only common ancestor with the new
     // one may be the root: JJ merges them on its next command. Leave the
@@ -993,7 +1009,24 @@ fn prepare(
     summary.reachable_operations = after.operation_count();
     summary.operations_abandoned = before.saturating_sub(summary.reachable_operations);
     remap_all(repo, &mut workspaces, &after, settings, summary);
+    // Once more: an operation that landed after the first look.
+    #[cfg(test)]
+    tests::before_late_heads_check();
+    if !matches!(read_heads(repo), Ok(heads) if heads.len() == 1) {
+        summary.abandon = Some("concurrent_head".into());
+        return None;
+    }
     Some((after, workspaces))
+}
+
+/// Whether the abandon record is younger than `window` (an unreadable one
+/// counts as recent).
+fn abandoned_recently(marker: &Path, now: SystemTime, window: Duration) -> bool {
+    match read_marker(marker) {
+        Ok(Some(at)) => now_ms(now).saturating_sub(at) < window.as_millis() as u64,
+        Ok(None) => false,
+        Err(()) => true,
+    }
 }
 
 /// The dry-run estimate of the abandon, pins considered: distance from the
@@ -1645,12 +1678,19 @@ pub(crate) fn guarded_abandon(
     now: SystemTime,
     run: impl FnOnce() -> Result<(), String>,
 ) -> Result<Abandon, String> {
-    let quiet = last_operation_at(repo)
-        .is_some_and(|at| now.duration_since(at).is_ok_and(|age| age >= guard.quiet));
+    let quiet = {
+        let _span = crate::phase_telemetry::span("jj_op_history_quiet_check");
+        last_operation_at(repo)
+            .is_some_and(|at| now.duration_since(at).is_ok_and(|age| age >= guard.quiet))
+    };
     if !quiet {
         return Ok(Abandon::Refused("repo_busy"));
     }
-    if workspaces.iter().any(working_copy_busy) {
+    let busy = {
+        let _span = crate::phase_telemetry::span("jj_op_history_working_copy_probe");
+        workspaces.iter().any(working_copy_busy)
+    };
+    if busy {
         return Ok(Abandon::Refused("working_copy_busy"));
     }
     if read_heads(repo).ok().as_ref() != Some(listed) {
@@ -1719,15 +1759,7 @@ pub(crate) fn abandon_with_jj(
     if !spared {
         return Ok(Abandon::Pinned);
     }
-    let lock = {
-        let _span = crate::phase_telemetry::span("jj_op_history_lock_wait");
-        crate::vcs::jj_workspace_lock_within(main_root, WORKSPACE_LOCK_WAIT)
-    };
-    let Ok(lock) = lock else {
-        return Ok(Abandon::Refused("workspace_lock_busy"));
-    };
-    let held_since = Instant::now();
-    let abandoned = guarded_abandon(&repo, &heads, workspaces, guard, SystemTime::now(), || {
+    locked_abandon(main_root, &heads, workspaces, guard, held, || {
         crate::vcs::run_jj_in_canonical_checkout_within(
             main_root,
             &[
@@ -1739,7 +1771,29 @@ pub(crate) fn abandon_with_jj(
             ABANDON_LIMIT,
         )
         .map(|_| ())
-    });
+    })
+}
+
+/// [`guarded_abandon`] (every check and `run`) under the broker's JJ
+/// workspace lock; `held` receives how long it was held.
+pub(crate) fn locked_abandon(
+    main_root: &Path,
+    listed: &BTreeSet<String>,
+    workspaces: &[Workspace],
+    guard: &Guard,
+    held: &mut Duration,
+    run: impl FnOnce() -> Result<(), String>,
+) -> Result<Abandon, String> {
+    let lock = {
+        let _span = crate::phase_telemetry::span("jj_op_history_lock_wait");
+        crate::vcs::jj_workspace_lock_within(main_root, WORKSPACE_LOCK_WAIT)
+    };
+    let Ok(lock) = lock else {
+        return Ok(Abandon::Refused("workspace_lock_busy"));
+    };
+    let held_since = Instant::now();
+    let repo = main_root.join(".jj").join("repo");
+    let abandoned = guarded_abandon(&repo, listed, workspaces, guard, SystemTime::now(), run);
     drop(lock);
     *held = held_since.elapsed();
     crate::phase_telemetry::add("jj_op_history_lock_held", *held);

@@ -23,6 +23,23 @@ fn no_jj() -> Result<bool, String> {
     Ok(false)
 }
 
+thread_local! {
+    /// Runs right before the heads are read again after the remap.
+    static LATE_HEADS: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+    /// The repository root the order test's process check works on.
+    static ORDER_ROOT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    /// Whether the broker lock was held when the process check ran.
+    static LOCK_HELD_AT_PS: RefCell<Option<bool>> = const { RefCell::new(None) };
+}
+
+pub(super) fn before_late_heads_check() {
+    LATE_HEADS.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+}
+
 pub(super) fn before_move(path: &Path) {
     BEFORE_MOVE.with(|hook| {
         if let Some(hook) = hook.borrow_mut().as_mut() {
@@ -1230,6 +1247,7 @@ fn an_unsettled_concurrent_head_keeps_abandons_off() {
 fn an_operation_landing_during_the_abandon_stops_the_pass() {
     let (fixture, [a, b, c, d]) = chain_of_four();
     let orphan = fixture.op("b1", &[&a], true);
+    let before = fixture.files();
     let summary = fixture.pass_with(
         1,
         Mode::Apply,
@@ -1240,7 +1258,7 @@ fn an_operation_landing_during_the_abandon_stops_the_pass() {
             fixture.heads(&[&d2, &late]);
             Ok(Abandon::Abandoned)
         },
-        &mut |_| panic!("nothing is deleted after a concurrent head"),
+        &mut |_| true,
     );
 
     assert_eq!(
@@ -1255,6 +1273,185 @@ fn an_operation_landing_during_the_abandon_stops_the_pass() {
             .iter()
             .all(|op| fixture.exists(op))
     );
+    // Only the rewrite and the late operation were added: nothing deleted.
+    assert_eq!(fixture.files(), before + 4, "{summary:?}");
+    assert_eq!(summary.rule.removed, 0);
+}
+
+/// An operation that lands after the first look but before the second
+/// (after the remap) is still a concurrent head.
+#[test]
+fn a_head_landing_after_the_remap_is_a_concurrent_head() {
+    let (fixture, [_, _, c, d]) = chain_of_four();
+    let late_parent = d.clone();
+    let repo = fixture.repo.clone();
+    LATE_HEADS.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            let late = id("c9");
+            std::fs::write(
+                repo.join("op_store/operations").join(&late),
+                operation_bytes(&id("ec9"), &[&late_parent], &meta("c9", None)),
+            )
+            .unwrap();
+            std::fs::write(repo.join("op_heads/heads").join(&late), b"").unwrap();
+        }));
+    });
+    let summary = fixture.pass_with(
+        1,
+        Mode::Apply,
+        1,
+        &mut |_, _, _| {
+            rewrite_c_and_d(&fixture, &c, &d);
+            Ok(Abandon::Abandoned)
+        },
+        &mut |_| true,
+    );
+    LATE_HEADS.with(|hook| *hook.borrow_mut() = None);
+
+    assert_eq!(
+        summary.abandon.as_deref(),
+        Some("concurrent_head"),
+        "{summary:?}"
+    );
+    assert!(fixture.marker.exists());
+}
+
+/// Several heads within the abandon window are reported as a concurrent
+/// head; long after an abandon they are ordinary divergence.
+#[test]
+fn several_heads_soon_after_an_abandon_are_a_concurrent_head() {
+    let (fixture, [a, _, c]) = chain();
+    let e = fixture.op("b1", &[&a], true);
+    fixture.heads(&[&c, &e]);
+    let orphan = fixture.op("b2", &[&a], true);
+    fixture.abandoned_ago(Duration::ZERO);
+
+    let summary = fixture.pass(2, Mode::Apply);
+    assert_eq!(
+        summary.abandon.as_deref(),
+        Some("concurrent_head"),
+        "{summary:?}"
+    );
+    assert!(fixture.exists(&orphan));
+
+    fixture.abandoned_ago(OLD);
+    let summary = fixture.pass(2, Mode::Apply);
+    assert_eq!(summary.abandon, None, "{summary:?}");
+}
+
+/// A failed abandon after which the heads moved (JJ killed after it had
+/// written them) remaps like a success, keeps the record, and comes back
+/// soon.
+#[test]
+fn a_failed_abandon_that_moved_the_heads_still_remaps() {
+    let (fixture, [_, _, c, d]) = chain_of_four();
+    let mut twins = None;
+    let summary = fixture.pass_with(
+        1,
+        Mode::Apply,
+        1,
+        &mut |_, _, _| {
+            twins = Some(rewrite_c_and_d(&fixture, &c, &d));
+            Err("jj op abandon exceeded its 90 s command limit".into())
+        },
+        &mut |_| true,
+    );
+    let (c2, d2) = twins.unwrap();
+
+    assert_eq!(summary.abandon.as_deref(), Some("failed"), "{summary:?}");
+    assert_eq!(summary.workspaces_remapped, 2, "{summary:?}");
+    assert_eq!(fixture.recorded("default"), d2);
+    assert_eq!(fixture.recorded("second"), c2);
+    assert!(fixture.marker.exists());
+    assert!(summary.busy(), "a failed abandon is due again soon");
+}
+
+/// An abandon that fails before JJ runs (its record cannot be written)
+/// still makes the lane due soon: no recent-abandon record or removal in
+/// its summary would.
+#[cfg(unix)]
+#[test]
+fn an_abandon_that_could_not_be_recorded_is_due_again_soon() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (fixture, _) = chain_of_four();
+    let base = fixture.marker.parent().unwrap().to_path_buf();
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let mut ran = false;
+    let summary = fixture.pass_with(
+        1,
+        Mode::Apply,
+        1,
+        &mut |_, _, _| {
+            ran = true;
+            Ok(Abandon::Abandoned)
+        },
+        &mut |_| true,
+    );
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(!ran, "JJ never runs without the abandon record");
+    assert_eq!(summary.abandon.as_deref(), Some("failed"), "{summary:?}");
+    assert!(!fixture.marker.exists());
+    assert_eq!(summary.rule.removed, 0, "{summary:?}");
+    assert_eq!(summary.rule.skipped, None, "{summary:?}");
+    assert!(
+        summary.busy(),
+        "a failed abandon is due again soon: {summary:?}"
+    );
+}
+
+/// The order test's process check: records whether the broker lock is
+/// held, then changes everything an earlier check looks at, so a check
+/// running after it would refuse.
+fn disturbing_process_check() -> Result<bool, String> {
+    let root = ORDER_ROOT.with(|root| root.borrow().clone()).unwrap();
+    let held = crate::vcs::jj_workspace_lock_within(&root, Duration::ZERO).is_err();
+    LOCK_HELD_AT_PS.with(|seen| *seen.borrow_mut() = Some(held));
+    let repo = root.join(".jj/repo");
+    let late = id("c8");
+    std::fs::write(
+        repo.join("op_store/operations").join(&late),
+        operation_bytes(&id("ec8"), &[ROOT], &meta("c8", None)),
+    )
+    .unwrap();
+    std::fs::write(repo.join("op_heads/heads").join(&late), b"").unwrap();
+    Ok(false)
+}
+
+/// The process check runs last, and every check and the abandon run under
+/// the broker's JJ workspace lock.
+#[cfg(unix)]
+#[test]
+fn the_process_check_is_last_and_every_check_runs_under_the_broker_lock() {
+    let (fixture, [_, _, _, d]) = chain_of_four();
+    age(&fixture.repo.join("op_heads/heads").join(&d), OLD);
+    let workspaces = discover_workspaces(&fixture.repo, &BTreeSet::from([d.clone()])).unwrap();
+    ORDER_ROOT.with(|root| *root.borrow_mut() = Some(fixture.main.clone()));
+    let mut held = Duration::ZERO;
+    let mut lock_held_at_run = None;
+    let outcome = locked_abandon(
+        &fixture.main,
+        &BTreeSet::from([d]),
+        &workspaces,
+        &Guard {
+            quiet: ABANDON_QUIET,
+            jj_running: disturbing_process_check,
+        },
+        &mut held,
+        || {
+            lock_held_at_run =
+                Some(crate::vcs::jj_workspace_lock_within(&fixture.main, Duration::ZERO).is_err());
+            Ok(())
+        },
+    );
+    ORDER_ROOT.with(|root| *root.borrow_mut() = None);
+
+    assert_eq!(outcome, Ok(Abandon::Abandoned), "a check ran after ps");
+    assert_eq!(LOCK_HELD_AT_PS.with(|seen| *seen.borrow()), Some(true));
+    assert_eq!(lock_held_at_run, Some(true));
+    // Released afterwards.
+    assert!(crate::vcs::jj_workspace_lock_within(&fixture.main, Duration::ZERO).is_ok());
 }
 
 /// A file JJ rewrites under the same name between the identity check and
