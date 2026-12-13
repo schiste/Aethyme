@@ -75,6 +75,13 @@ description: Use after repo-onboarding or Explore when moving from orientation i
   to that directory for the explicit prepare retry. Check that the retry
   reports `state: current` before using its dependencies.
 
+- To validate a dependency seed, confirm a cache hit in a clean sibling
+  checkout and let the frozen install finish. Verify local workspace links,
+  then scan generated metadata and executable wrappers for absolute paths to
+  the source checkout. Include nested `.bin` directories under pnpm's hidden
+  `.pnpm` tree. Direct links can pass while transitive tools still use the
+  original checkout.
+
 - Run the workspace `cargo fmt --all --check` before submission. If formatting
   one Rust file directly, use its crate edition; workspace crates may differ.
 
