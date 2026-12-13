@@ -3592,6 +3592,7 @@ impl Broker {
         let sessions = self.store.cleaned_sessions()?;
         let started = std::time::Instant::now();
         let mut deferred = 0;
+        let mut missing_roots = std::collections::BTreeSet::new();
         for (index, session) in sessions.iter().enumerate() {
             if started.elapsed() >= budget {
                 deferred = sessions.len() - index;
@@ -3600,12 +3601,9 @@ impl Broker {
             if session.origin != SessionOrigin::Spawned {
                 continue;
             }
-            let Some(item) = self.cleanup_item_not_inspected(
-                session,
-                &records,
-                Some(&tips),
-                "eligibility not inspected by routine status".into(),
-            ) else {
+            let Some(item) =
+                self.routine_inventory_item(session, &records, &tips, &mut missing_roots)
+            else {
                 continue;
             };
             let record = records.get(&session.worktree_path);
@@ -3626,6 +3624,50 @@ impl Broker {
         plan.unmeasured_worktree_count = retained.unmeasured;
         plan.sizes_measured_at_ms = retained.oldest_measured_at_ms.filter(|at| *at != i64::MAX);
         Ok((plan, deferred))
+    }
+
+    // Routine inventory is advisory and has a 250 ms budget. Most rows
+    // have lost both their branch and checkout. For a branch alone, a
+    // confirmed missing checkout needs only the root ownership check.
+    // Share successful checks for this pass only. Existing entries (even
+    // dangling symlinks) and uncertain lookups still take the full path.
+    fn routine_inventory_item(
+        &self,
+        session: &Session,
+        records: &crate::measurement::SizeRecords,
+        tips: &std::collections::BTreeMap<String, String>,
+        missing_roots: &mut std::collections::BTreeSet<PathBuf>,
+    ) -> Option<CleanupWorktreePlan> {
+        const REASON: &str = "eligibility not inspected by routine status";
+        let path = Path::new(&session.worktree_path);
+        if session.origin != SessionOrigin::Spawned || path == self.main_root {
+            return None;
+        }
+        if !matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        {
+            return self.cleanup_item_not_inspected(session, records, Some(tips), REASON.into());
+        }
+        let branch_ref = format!("refs/heads/{}", session.branch);
+        let tip = tips.get(&branch_ref)?;
+        let parent = path.parent()?;
+        if !missing_roots.contains(parent) {
+            let _span = crate::phase_telemetry::span("cleanup_retention_missing_root");
+            if !self
+                .is_broker_owned_worktree_root_checked(session, path)
+                .ok()?
+            {
+                return None;
+            }
+            missing_roots.insert(parent.to_owned());
+        }
+        Some(Self::uninspected_entry(
+            session,
+            records,
+            false,
+            branch_ref,
+            Some(tip.clone()),
+            REASON.into(),
+        ))
     }
 
     /// A plan entry for a closed session's worktree that lists what is on
@@ -3649,6 +3691,19 @@ impl Broker {
         if !present && tip.is_none() {
             return None;
         }
+        Some(Self::uninspected_entry(
+            session, records, present, branch_ref, tip, reason,
+        ))
+    }
+
+    fn uninspected_entry(
+        session: &Session,
+        records: &crate::measurement::SizeRecords,
+        present: bool,
+        branch_ref: String,
+        tip: Option<String>,
+        reason: String,
+    ) -> CleanupWorktreePlan {
         let (estimated_bytes, estimated_inodes) = if present {
             records
                 .get(&session.worktree_path)
@@ -3657,7 +3712,7 @@ impl Broker {
         } else {
             (Some(0), Some(0))
         };
-        Some(CleanupWorktreePlan {
+        CleanupWorktreePlan {
             session_id: session.id,
             worktree_path: session.worktree_path.clone(),
             worktree_present: present,
@@ -3672,7 +3727,7 @@ impl Broker {
             reason,
             inspection_commands: vec!["aethyme broker gc plan".into()],
             force_cleanup_command: String::new(),
-        })
+        }
     }
 
     /// Measure one directory the broker has never sized, or whose recorded
@@ -5151,20 +5206,20 @@ impl Broker {
         match moved {
             Ok(trashed) => {
                 if jj_workspace {
-                    match retirement_forget {
+                    // The checkout already left its place: a failed forget
+                    // is recorded, and the orphan lane forgets it later.
+                    let forgot = match retirement_forget {
                         Some(guard) => guard.forget(),
                         None => crate::vcs::VcsBackend::JjColocated
                             .forget_session_workspace_by_branch(self.main_root(), &session.branch),
+                    };
+                    if let Err(reason) = forgot {
+                        crate::vcs::record_forget_failure(
+                            self.main_root(),
+                            &format!("session {}", session.id),
+                            &reason,
+                        );
                     }
-                        .map_err(|reason| {
-                            preserved(BrokerOpError::DirtyWorktree {
-                                id: session.id,
-                                reason: format!(
-                                    "checkout moved to {} but JJ workspace metadata could not be forgotten before trash removal: {reason}",
-                                    trashed.trash_dir.join(&trashed.entry).display()
-                                ),
-                            })
-                        })?;
                 }
                 self.note_checkout_trashed(&trashed);
                 if super::retire::in_finish_retirement(session.id) {
@@ -5215,6 +5270,8 @@ impl Broker {
         };
         let _orphan = super::retire::OrphanRemovalScope::enter();
         self.prepare_checkout_for_trash(session, worktree)?;
+        let jj_workspace =
+            session.origin == SessionOrigin::Spawned && worktree.join(".jj").exists();
         let moved = self
             .main_git_common_dir()
             .map_err(|error| error.to_string())
@@ -5232,6 +5289,9 @@ impl Broker {
             });
         match moved {
             Ok(trashed) => {
+                if jj_workspace {
+                    self.forget_moved_jj_workspace(session);
+                }
                 self.note_checkout_trashed(&trashed);
                 crate::phase_telemetry::add(
                     "checkout_retirement_orphan_trashed",
@@ -5246,6 +5306,27 @@ impl Broker {
         }
     }
 
+    /// Forget the JJ workspace of a spawned checkout that was just moved out
+    /// of its place. The retirement lane never waits for the workspace lock
+    /// (it holds the lifecycle claim); a busy lock or a failed forget is
+    /// recorded and left to the orphan lane, never a reason to keep anything.
+    fn forget_moved_jj_workspace(&self, session: &Session) {
+        let forgot = if super::retire::in_retirement_lane() {
+            crate::vcs::WorkspaceForget::try_retirement(self.main_root(), &session.branch)
+                .and_then(crate::vcs::WorkspaceForget::forget)
+        } else {
+            crate::vcs::VcsBackend::JjColocated
+                .forget_session_workspace_by_branch(self.main_root(), &session.branch)
+        };
+        if let Err(reason) = forgot {
+            crate::vcs::record_forget_failure(
+                self.main_root(),
+                &format!("session {}", session.id),
+                &reason,
+            );
+        }
+    }
+
     fn forget_jj_workspace_before_cleanup(
         &self,
         session: &Session,
@@ -5254,14 +5335,20 @@ impl Broker {
         if session.origin != SessionOrigin::Spawned || !worktree.join(".jj").exists() {
             return Ok(());
         }
-        crate::vcs::VcsBackend::JjColocated
-            .forget_session_workspace(self.main_root(), &session.branch, worktree)
-            .map_err(|reason| BrokerOpError::DirtyWorktree {
-                id: session.id,
-                reason: format!(
-                    "could not forget the JJ workspace before removing its checkout; preserved the checkout: {reason}"
-                ),
-            })
+        // Never a reason to keep the checkout: the failure is recorded and
+        // the orphan lane forgets the workspace once the directory is gone.
+        if let Err(reason) = crate::vcs::VcsBackend::JjColocated.forget_session_workspace(
+            self.main_root(),
+            &session.branch,
+            worktree,
+        ) {
+            crate::vcs::record_forget_failure(
+                self.main_root(),
+                &format!("session {}", session.id),
+                &reason,
+            );
+        }
+        Ok(())
     }
 
     fn remove_registered_checkout(
@@ -9304,6 +9391,69 @@ mod cleanup_target_snapshot_tests {
         let observed = broker.cleanup_live_checkout_snapshot(None).unwrap();
         assert!(observed.iter().any(|(id, _)| *id == session.id));
         assert!(Path::new(&session.worktree_path).is_dir());
+    }
+
+    #[test]
+    fn routine_inventory_reuses_only_missing_roots_and_preserves_every_entry() {
+        let temp = tempfile::tempdir().unwrap();
+        let repository = initialized_repository(temp.path());
+        let storage = TestStorage::new();
+        let mut broker = storage.open(&repository).unwrap();
+        let session = broker.start_worktree("retained", None).unwrap();
+        let parent = Path::new(&session.worktree_path).parent().unwrap();
+        let records = crate::measurement::SizeRecords::default();
+        let tips = broker.repo.local_branch_tips().unwrap();
+        assert!(tips.contains_key(&format!("refs/heads/{}", session.branch)));
+        let mut roots = std::collections::BTreeSet::new();
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+        let mut row = session.clone();
+        let reason = "eligibility not inspected by routine status";
+        row.worktree_path = parent.join("gone").to_string_lossy().into_owned();
+        assert!(
+            broker
+                .routine_inventory_item(&row, &records, &Default::default(), &mut roots)
+                .is_none()
+        );
+        assert!(roots.is_empty());
+
+        for name in ["gone", "also-gone"] {
+            row.worktree_path = parent.join(name).to_string_lossy().into_owned();
+            let observed = broker
+                .routine_inventory_item(&row, &records, &tips, &mut roots)
+                .unwrap();
+            let independent = broker
+                .cleanup_item_not_inspected(&row, &records, Some(&tips), reason.into())
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(&observed).unwrap(),
+                serde_json::to_value(independent).unwrap()
+            );
+            assert!(!observed.worktree_present && !observed.eligible() && !observed.delete_branch);
+        }
+        assert_eq!(recorder.totals().1["cleanup_retention_missing_root"], 1);
+
+        // A cache hit for a missing sibling must not admit an existing,
+        // unrelated checkout or a branch from another root.
+        let foreign = parent.join("foreign");
+        std::fs::create_dir(&foreign).unwrap();
+        git(&foreign, &["init", "-q"]);
+        row.worktree_path = foreign.to_string_lossy().into_owned();
+        assert!(
+            broker
+                .routine_inventory_item(&row, &records, &tips, &mut roots)
+                .is_none()
+        );
+        row.worktree_path = temp.path().join("elsewhere").to_string_lossy().into_owned();
+        assert!(
+            broker
+                .routine_inventory_item(&row, &records, &tips, &mut roots)
+                .is_none()
+        );
+        let existing = broker
+            .routine_inventory_item(&session, &records, &tips, &mut roots)
+            .unwrap();
+        assert!(existing.worktree_present && !existing.eligible());
     }
 
     #[test]

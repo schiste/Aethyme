@@ -7053,6 +7053,10 @@ below. Each step of the summary is now a span:
 - `cleanup_retention_policy`: reading `[retention]` from `.aethyme/broker.toml`.
 - `cleanup_retention_inventory`: the cleanup inventory (observed for routine
   status, recorded-size with eligibility for `--refresh` and `finish`).
+- `cleanup_retention_missing_root` measures root ownership checks for
+  missing checkouts with a retained branch. Routine inventory shares
+  successful checks for that root within one pass. Existing entries and
+  eligibility checks use independent ownership evidence.
 - `cleanup_retention_closed_sessions`: the closed-session store read.
 - `cleanup_retention_inode_summary`: recorded inode totals of retained
   checkouts, including the ownership check per checkout.
@@ -7349,7 +7353,7 @@ Changed 2026-11-28 (idle strip status look). The idle strip's `git status` look 
 
 Changed 2026-11-28 (idle strip activity look). The fallback `recent_mtime_walk` no longer descends into a directory with a catalogued name (`node_modules`, `.venv`, `.pnpm-store`, `target`) that the checkout's own ignore rules hide (`git --no-optional-locks check-ignore -q --no-index`, bounded at 2 s, span `worktree_ignore_check`; a failed or slow check says no, so the walk looks inside) even when it has no strip witness (a workspace package's `node_modules` without its manager's marker). Its own modification time is still read and still counts. Counter `worktree_mtime_walk_skipped_dependency_root`. On the busiest repository the walk was running out of its 5 s on those trees, so almost every look ended as `activity_unknown`. A refusal `activity_unknown` now backs off 30 minutes (as `recent_file_activity` does), not 2 hours: it is a probe that ran out of time on a loaded volume, which passes. Tracked or unignored files are walked as before.
 
-Changed 2026-11-28 (one fewer Git child in the cleanliness proof, and Git children by subcommand). Every Git child the broker times as `subprocess_git` is also added, by subcommand, to the keyed attachment `git_child_by_subcommand` (`{key: {count, total_ms, max_ms}}`), in the same recorder and under the same lock as `subprocess_git`, so the two cannot diverge. The complete key set is: `worktree_list`, `worktree_remove`, `worktree_prune`, `worktree_other`, `stash_list`, `stash_other`, `status`, `diff`, `diff_index`, `diff_tree`, `ls_files`, `ls_tree`, `rev_parse`, `rev_list`, `merge_base`, `for_each_ref`, `show_ref`, `cat_file`, `log`, `show`, `check_ignore`, `config`, `fetch`, `push`, `branch`, `update_ref`, `symbolic_ref`, `checkout`, `clean`, `rm`, `gc`, `count_objects` and `other` (any other subcommand, or none). Keys name the operation; never a path, ref, session id or argument value. Read it next to `subprocess_git`'s count to attribute the children of a pass. On Mockup (0.8.192, 301 gc rows, last 6 h) `subprocess_git` was 122,474 children in 24,607 s with no breakdown. The proof-3 check that follows a clean `git status` (`in_progress_or_stash_reason`, run by the landed proof, the automatic close, the idle strip's removal re-check and the retirement re-check) used to spend a further child per clean checkout on `rev-parse --absolute-git-dir`. The Git directory now comes from the checkout's `.git` entry (`checked_worktree_git_dir`); a missing, dangling, malformed or unreadable entry is an error that keeps the checkout, as a failed `rev-parse` did. Counter `proof_git_dir_read_directly`. The `stash list` child is unchanged: every check still runs a fresh one. Expected effect: `rev_parse` falls by the number of clean candidate checkouts that reach the check.
+Changed 2026-11-28 (one fewer Git child in the cleanliness proof, and Git children by subcommand). Every Git child the broker times as `subprocess_git` is also added, by subcommand, to the keyed attachment `git_child_by_subcommand` (`{key: {count, total_ms, max_ms}}`), in the same recorder and under the same lock as `subprocess_git`, so the two cannot diverge. The complete key set is: `worktree_list`, `worktree_remove`, `worktree_prune`, `worktree_other`, `stash_list`, `stash_other`, `status`, `diff`, `diff_index`, `diff_tree`, `ls_files`, `ls_tree`, `rev_parse`, `rev_list`, `merge_base`, `for_each_ref`, `show_ref`, `cat_file`, `log`, `show`, `check_ignore`, `config`, `fetch`, `push`, `branch`, `update_ref`, `symbolic_ref`, `checkout`, `switch`, `clean`, `rm`, `gc`, `count_objects` and `other` (any other subcommand, or none). Keys name the operation; never a path, ref, session id or argument value. Read it next to `subprocess_git`'s count to attribute the children of a pass. On Mockup (0.8.192, 301 gc rows, last 6 h) `subprocess_git` was 122,474 children in 24,607 s with no breakdown. The proof-3 check that follows a clean `git status` (`in_progress_or_stash_reason`, run by the landed proof, the automatic close, the idle strip's removal re-check and the retirement re-check) used to spend a further child per clean checkout on `rev-parse --absolute-git-dir`. The Git directory now comes from the checkout's `.git` entry (`checked_worktree_git_dir`); a missing, dangling, malformed or unreadable entry is an error that keeps the checkout, as a failed `rev-parse` did. Counter `proof_git_dir_read_directly`. The `stash list` child is unchanged: every check still runs a fresh one. Expected effect: `rev_parse` falls by the number of clean candidate checkouts that reach the check.
 
 Changed 2026-11-29 (idle strip: reflog evidence reads the newest entry, not the file time). On the busiest repository (v0.8.193) 552 of 568 examined sessions were refused `recent_file_activity` with evidence `git_reflog`, yet the newest entries of 705 of 711 linked checkouts' `logs/HEAD` were weeks old: a bulk rewrite of every reflog (no entries added) had moved the files' modification times. Now the `logs/HEAD` modification time is only a pre-filter (older than the window: no activity, as before); a newer one is evidence (`git_reflog`) only when the committer time of the newest entry is within the window. The tail (at most 4 KiB, never following a link) is read and its last line parsed; an entry time in the future (clock skew) is activity. Failing closed: an empty, unreadable, oversized or malformed newest line counts as activity. Two counters, both without paths: `checkout_idle_strip_activity_reflog_rewritten_uncorroborated` (file time recent, newest entry old: not activity) and `checkout_idle_strip_activity_reflog_unparsable` (the newest line could not be read or parsed: kept as activity). No rules version bump: only refusals change, and `recent_file_activity` is remembered for 30 minutes, not in the done memo. Expected: on that repository the `git_reflog` refusals fall to the sessions with a real recent entry.
 
@@ -7586,7 +7590,10 @@ The `jj_init_lock_wait` and `jj_workspace_lock_wait` command phases measure
 time acquiring the two colocation locks. The colocation status probe reads the
 repository layout without snapshotting the canonical checkout. The
 `jj_workspace_materialize`
-phase measures the workspace command after acquiring its lock. These phases
+phase measures the workspace command after acquiring its lock. On colocated
+starts, `jj_workspace_branch_setup` measures subsequent branch creation
+and attachment, including failed attempts. Its Git child also appears under
+`git_child_by_subcommand.switch`. Count that time only once. These phases
 are nested within the existing start and train timings. `broker push --train`
 is an alias for the explicit `broker train` command.
 
@@ -7597,6 +7604,73 @@ lock, that leave the checkout in place for another pass. The
 `jj_workspace_lock_bounded_wait` span includes these immediate attempts and
 the bounded wait of other forget callers. `jj_workspace_lock_busy_gave_up`
 counts attempts that exhausted their wait while the lock was held.
+
+**Forgetting JJ workspaces whose checkout is gone** (added 2026-12-13).
+
+A forget that fails while a checkout is removed no longer keeps the checkout.
+This covers Git's removal, the trash move, orphan-tree removal, and the trash
+move of an orphaned checkout, which used to skip the forget entirely. The
+failure counts `jj_workspace_forget_failed` and prints one warning. It also
+leaves the marker `.aethyme/run/jj-orphan-workspaces.due`, which makes the
+background lane below run on the next worker run (counter
+`jj_orphan_workspace_pass_requested`) instead of waiting out its interval. The retirement lane still
+defers a registered checkout when the workspace lock is busy at admission
+(`checkout_retirement_jj_deferred`). On the busiest repository 775 of 1,006
+workspaces in the head view named directories that no longer existed.
+
+The detached worker runs `Broker::run_jj_orphan_workspace_lane`
+(`jj_orphan_workspaces.rs`) right after the rerere lane, in a repository with
+a `.jj` directory. Meta key `jj_orphan_workspaces.next_due_ms` gates it: every
+15 minutes while a pass forgets or stops early, every 6 hours after an idle
+pass, and 1 hour after a failure. `[cleanup] forget_orphan_jj_workspaces`
+(default `true`, a cap of 200 per pass) turns the lane off with `false` or `0`;
+a whole number up to 10,000 sets the cap. A workspace is forgotten only when
+all of these hold:
+
+- It is not `default`.
+- JJ recorded an absolute path for it.
+- The path's volume is mounted (`/Volumes/<name>`, `/mnt/<name>`,
+  `/media/<user>/<name>` and `/run/media/<user>/<name>` must sit on another
+  device than their parent).
+- Nothing exists at the path.
+- No open or closed session records the path, compared both as written and
+  with its parent resolved. A closed session is stored with
+  `status = 'cleaned'` and `cleanup_state = 'closed'`, so the check reads both
+  columns.
+
+One workspace on an unmounted volume skips the whole pass
+(`skipped: volume_unmounted`). Known limit: the mount check knows only those
+four mount-point layouts. A volume mounted anywhere else counts as part of
+`/`, so for such a path only the existence check guards the forget.
+
+The listing is a read: `jj --ignore-working-copy --at-op @ workspace list`,
+bounded at 60 s. Forgets run in batches of 25 names per
+`jj --ignore-working-copy workspace forget -- <names>`, which edits only the
+view: no working copy is snapshotted and Git's HEAD and refs are not
+imported. Each batch takes the JJ workspace lock (the lock
+`jj workspace add` holds) with a 2 s wait. Under the lock it lists the view
+again and re-reads the sessions. It forgets a name only if the name still
+maps to the root that was judged, no session records that root now, and
+every guard still holds. A batch is bounded at 120 s and a pass at 180 s.
+Kept reasons are `default`, `no_recorded_path`, `relative_path`,
+`volume_unmounted`, `present`, `owned_by_session`, `no_longer_listed`,
+`changed_since_listing`, `pass_cap`, `pass_budget` and `forget_failed`. `skipped`
+is one of `not_a_jj_repository`, `list_failed`, `session_lookup_failed`,
+`volume_unmounted`, `pass_cap`, `pass_budget` or `forget_failed`.
+
+Meta key `jj_orphan_workspaces.summary` records the last pass. Spans are
+`jj_orphan_workspace_pass`, `jj_orphan_workspace_list`,
+`jj_orphan_workspace_judge` and `jj_orphan_workspace_forget_batch` (one per
+forget call). `jj_orphan_workspace_report` times the read-only
+`aethyme broker finish cleanup jj-workspaces`. The `jj_orphan_workspaces`
+command-metrics attachment carries `examined`, `orphans`, `forgotten`,
+`forget_batches`, `kept_by_reason`, `skipped` and `failed`, with no names or
+paths.
+
+JJ 0.47 also keeps `.jj/repo/workspace_store/index` (name to path).
+`jj workspace forget` leaves its entries. `jj workspace remove` refuses a
+missing directory, and refuses a name that is no longer in the view. No JJ
+command drops an index-only entry, so the lane leaves the index alone.
 
 `aethyme broker metrics [--window 24h] [--format json|table]` derives session
 throughput and PR compression, lead-time and gate/rebase/conflict percentiles,

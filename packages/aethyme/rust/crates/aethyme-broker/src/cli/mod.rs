@@ -980,6 +980,12 @@ Usage:
       bytes, blocker and next action per item, and the cleanup apply digest,
       which binds the same target snapshot. --repo audits the repository at
       <path> instead of the current directory.
+  aethyme broker cleanup jj-workspaces [--repo <path>] [--json]
+      Read-only: list the JJ workspaces the background cleanup would forget
+      because their directory is gone (not `default`, volume mounted, no
+      open or closed session recording the path), with kept counts by reason.
+      `[cleanup] forget_orphan_jj_workspaces` (default true) turns the lane
+      off with false or 0, or sets its per-pass cap.
   aethyme broker representation scan --session <id> [--json]
   aethyme broker representation status --session <id> [--json]
       Read-only: decide whether this session's work is already present on the
@@ -3464,7 +3470,10 @@ fn task_lease_command_class(subcommand: &str, parsed: &Parsed) -> TaskLeaseComma
         "representation" if matches!(action, None | Some("scan" | "status")) => {
             TaskLeaseCommandClass::ObservationOnly
         }
-        "cleanup" if action == Some("audit") || (parsed.all_cleaned && !parsed.apply) => {
+        "cleanup"
+            if matches!(action, Some("audit" | "jj-workspaces"))
+                || (parsed.all_cleaned && !parsed.apply) =>
+        {
             TaskLeaseCommandClass::ObservationOnly
         }
         "cleanup" => TaskLeaseCommandClass::ClosedSessionAdministration,

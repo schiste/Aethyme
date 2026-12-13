@@ -50,4 +50,10 @@ exit: 0
       bytes, blocker and next action per item, and the cleanup apply digest,
       which binds the same target snapshot. --repo audits the repository at
       <path> instead of the current directory.
+  aethyme broker finish cleanup jj-workspaces [--repo <path>] [--json]
+      Read-only: list the JJ workspaces the background cleanup would forget
+      because their directory is gone (not `default`, volume mounted, no
+      open or closed session recording the path), with kept counts by reason.
+      `[cleanup] forget_orphan_jj_workspaces` (default true) turns the lane
+      off with false or 0, or sets its per-pass cap.
 --- stderr

@@ -240,6 +240,29 @@ fn colocation_status_is_enabled(status: &str) -> bool {
         .contains("currently colocated with git")
 }
 
+/// Run `f` holding the JJ workspace lock, waiting at most `wait` for it: the
+/// same lock `jj workspace add` holds, so no workspace is materialized while
+/// `f` decides and forgets.
+pub(crate) fn with_workspace_lock_within<T>(
+    repository_root: &Path,
+    wait: Duration,
+    f: impl FnOnce() -> T,
+) -> Result<T, String> {
+    let _lock = jj_workspace_lock_within(repository_root, wait)?;
+    Ok(f())
+}
+
+/// A forget that failed while its checkout was removed anyway: counted and
+/// reported, never a reason to keep the checkout. The background orphan
+/// lane (`jj_orphan_workspaces`) forgets the workspace on a later pass.
+pub(crate) fn record_forget_failure(repository_root: &Path, what: &str, error: &str) {
+    crate::phase_telemetry::add("jj_workspace_forget_failed", Duration::ZERO);
+    crate::jj_orphan_workspaces::request_pass_soon(repository_root);
+    eprintln!(
+        "warning: aethyme could not forget the JJ workspace of {what}: {error}; the checkout is removed and the background cleanup forgets the workspace later"
+    );
+}
+
 /// How long a forget waits for the workspace lock before reporting it busy.
 const JJ_FORGET_LOCK_WAIT: Duration = Duration::from_secs(10);
 
@@ -301,7 +324,7 @@ pub(crate) fn run_jj(repository_root: &Path, args: &[&str]) -> Result<String, St
     run_jj_within(repository_root, args, Duration::from_secs(10 * 60))
 }
 
-/// [`run_jj_in_canonical_checkout`] killed after `limit`.
+/// [`run_jj_in_canonical_checkout`] with its own time limit.
 pub(crate) fn run_jj_in_canonical_checkout_within(
     repository_root: &Path,
     args: &[&str],

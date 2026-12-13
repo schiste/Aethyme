@@ -229,6 +229,10 @@ fn task_lease_classification_uses_normalized_actions_and_preserves_polling() {
     );
     assert_eq!(classify(&["finish", "cleanup", "audit"]), ObservationOnly);
     assert_eq!(
+        classify(&["finish", "cleanup", "jj-workspaces"]),
+        ObservationOnly
+    );
+    assert_eq!(
         classify(&["finish", "cleanup", "--all-cleaned"]),
         ObservationOnly
     );

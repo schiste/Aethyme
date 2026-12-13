@@ -1457,6 +1457,7 @@ pub(crate) fn git_subcommand_key(args: &[&str]) -> &'static str {
         ("update-ref", _) => "update_ref",
         ("symbolic-ref", _) => "symbolic_ref",
         ("checkout", _) => "checkout",
+        ("switch", _) => "switch",
         ("clean", _) => "clean",
         ("rm", _) => "rm",
         ("gc", _) => "gc",
@@ -10962,12 +10963,17 @@ impl GitRepo {
                         args: format!("jj workspace forget {}", worktree.display()),
                         stderr: "workspace path has no UTF-8 name".into(),
                     })?;
-                crate::vcs::VcsBackend::JjColocated
-                    .forget_workspace(&self.root, &name)
-                    .map_err(|stderr| GitError::Git {
-                        args: format!("jj workspace forget {name}"),
-                        stderr,
-                    })?;
+                // A failed forget never keeps the checkout: Git removes it
+                // below, and the orphan lane forgets the workspace later.
+                if let Err(error) =
+                    crate::vcs::VcsBackend::JjColocated.forget_workspace(&self.root, &name)
+                {
+                    crate::vcs::record_forget_failure(
+                        &self.root,
+                        &worktree.display().to_string(),
+                        &error,
+                    );
+                }
                 // Modern JJ also unregisters the Git worktree when it
                 // forgets a colocated workspace. It may delete the checkout's
                 // .git file too. Never remove a checkout re-registered since
