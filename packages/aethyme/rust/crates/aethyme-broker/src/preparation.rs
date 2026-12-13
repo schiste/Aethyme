@@ -2961,6 +2961,17 @@ impl Broker {
             drop(install_slot.take());
             return Err(PreparationError::from(error).into());
         }
+        // The queue callback has finished updating the grant. Hand it off
+        // before even the first storage probe or record write can stall.
+        // On early return the keeper joins on drop.
+        let mut lease_keeper = match (resource_db_path.as_ref(), grant.as_ref()) {
+            (Some(path), Some(held)) => Some(lease_keeper::LeaseKeeper::start(
+                path.clone(),
+                held.clone(),
+                PREPARATION_LEASE_TTL_SECONDS,
+            )),
+            _ => None,
+        };
         // The slot wait may have been long: no install starts below the
         // free-space reserve.
         if let Err(error) = require_preparation_storage_with_cache_root(
@@ -3009,18 +3020,6 @@ impl Broker {
             },
         )?;
 
-        // Renews the cache lease from its own thread until the outputs are
-        // shared: the guarded-exec census around each step, storage checks
-        // and record writes all run on this thread, outside the step
-        // heartbeat, and on a saturated volume they outlast the lease.
-        let mut lease_keeper = match (resource_db_path.as_ref(), grant.as_ref()) {
-            (Some(path), Some(held)) => Some(lease_keeper::LeaseKeeper::start(
-                path.clone(),
-                held.clone(),
-                PREPARATION_LEASE_TTL_SECONDS,
-            )),
-            _ => None,
-        };
         let mut results = Vec::new();
         let main_root = self.main_root().to_path_buf();
         let mut heartbeat = PreparationHeartbeat::new(Instant::now());
