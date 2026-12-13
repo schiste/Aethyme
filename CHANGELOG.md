@@ -4,6 +4,21 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.248] - 2026-12-14
+
+- The broker forgets JJ workspaces whose worktree directories are gone.
+  Removal paths now forget them too, and a background lane clears existing
+  orphans, at most 200 per pass. Turn it off with
+  `[cleanup] forget_orphan_jj_workspaces = false`. Preview with
+  `aethyme broker finish cleanup jj-workspaces`.
+- The background worker trims JJ operation history automatically. It keeps the
+  newest 1000 operations by default; set `[cleanup] jj_operation_history_keep`
+  to change that, or to `0` to turn it off. It runs only while the repository
+  is quiet, with no `jj` process running and no recent operation. On a
+  repository with orphaned workspaces, such as Mockup, it stays blocked until
+  those workspaces are forgotten. If it finds diverged operation heads,
+  `broker status` warns and the trim stays off until one head remains.
+
 ## [0.8.247] - 2026-12-13
 
 ### Performance
