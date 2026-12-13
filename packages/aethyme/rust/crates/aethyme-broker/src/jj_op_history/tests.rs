@@ -5,9 +5,12 @@ use std::process::Command;
 
 const OLD: Duration = Duration::from_secs(3 * 3600);
 
+/// A hook run with a candidate's path.
+type PathHook = Box<dyn FnMut(&Path)>;
+
 thread_local! {
     /// Runs between a file's last identity check and its move.
-    static BEFORE_MOVE: RefCell<Option<Box<dyn FnMut(&Path)>>> = const { RefCell::new(None) };
+    static BEFORE_MOVE: RefCell<Option<PathHook>> = const { RefCell::new(None) };
 }
 
 pub(super) fn before_move(path: &Path) {
