@@ -2469,6 +2469,7 @@ impl Broker {
         // alone; one that never shares measures at most once an hour, like a
         // sharing one, instead of on every preparation.
         let mut measure_budget = true;
+        let mut exclusive_need = None;
         let mut grant = if let Some(coordinator) = coordinator.as_mut() {
             let budget_need = if config
                 .shared_cache
@@ -2581,6 +2582,7 @@ impl Broker {
                 },
                 Duration::ZERO,
             );
+            exclusive_need = need;
             if let Some(need) = need {
                 crate::phase_telemetry::add(need.phase(), Duration::ZERO);
             }
@@ -2649,6 +2651,25 @@ impl Broker {
                     store,
                 )
             });
+        // Bind a retry to the store identified under this lease. A missing
+        // identity, a changed budget or an unrelated check gets the full scan.
+        let scan_key = measured_store.as_ref().and_then(|(_, root_key, store)| {
+            let budget = config.shared_cache.as_ref()?.max_bytes;
+            Some(format!("{root_key}:{}:{budget}", store.as_ref()?))
+        });
+        let mut scan_limits = SharedCacheScanLimits::default();
+        if exclusive_need == Some(ExclusiveNeed::BudgetCheckDue)
+            && let (Some(key), Some(scan_key)) = (&budget_checked_key, &scan_key)
+        {
+            // Re-read under the lease in case another check finished while
+            // this preparation waited. A failed read can only cost time.
+            let stamp = self.store_ref().meta_get(key).ok().flatten();
+            scan_limits = retry_scan_limits(scan_key, stamp.as_deref(), now_ms(), |expected| {
+                self.store_ref()
+                    .meta_compare_and_set(FULL_TIMEOUT_KEY, Some(expected), "")
+                    .unwrap_or(false)
+            });
+        }
         // Recovery, measurement and rotation move or remove the whole store,
         // so they run only when this preparation holds the cache alone. A
         // sharing holder has already seen that no rotation is unfinished.
@@ -2689,6 +2710,7 @@ impl Broker {
                     .expect("shared cache has a binding"),
                 background_measurement.as_ref(),
                 &mut progress,
+                scan_limits,
             )
         } else {
             Ok(None)
@@ -2710,11 +2732,12 @@ impl Broker {
                 self.end_deadline_wait(repository, root_key, store.as_deref());
             }
         }
+        let checked_at = now_ms();
         if shared
             && cache_mode == SharedCacheMode::Exclusive
             && measure_budget
             && let Some(key) = budget_checked_key.as_deref()
-            && let Err(error) = self.store().meta_set(key, &now_ms().to_string())
+            && let Err(error) = self.store().meta_set(key, &checked_at.to_string())
         {
             // Only the next check's timing depends on this; the check that
             // just ran is unaffected.
@@ -2724,6 +2747,16 @@ impl Broker {
         if let Some(inventory) = cache_activity::last_operation(
             cache_activity::PreparationCacheOperation::BudgetInventory,
         ) {
+            // A short scan never renews the consumed hint, even on timeout.
+            if inventory.outcome == Some("inconclusive_time_limit")
+                && scan_limits.max_elapsed == SHARED_CACHE_SCAN_MAX_ELAPSED
+                && let Some(scan_key) = scan_key
+            {
+                let written = self
+                    .store()
+                    .meta_set(FULL_TIMEOUT_KEY, &format!("{scan_key}:{checked_at}"));
+                crate::warn_unrecorded("record a shared-cache inventory timeout", written);
+            }
             self.record_shared_cache_inventory_outcome(&inventory);
             // An inconclusive check queues a background measurement; a
             // decision taken from one is reported and refreshed.
@@ -2826,8 +2859,15 @@ impl Broker {
                     }
                     Ok(())
                 };
-                let recovered =
-                    shared_cache_budget(None, &digest, self, binding, None, &mut progress);
+                let recovered = shared_cache_budget(
+                    None,
+                    &digest,
+                    self,
+                    binding,
+                    None,
+                    &mut progress,
+                    SharedCacheScanLimits::default(),
+                );
                 cache_activity::leave();
                 let recovered = self.release_grant_after_error(
                     recovered,
@@ -5462,6 +5502,7 @@ fn shared_cache_budget(
     cache_root_binding: &crate::broker::PreparationCacheRootBinding,
     background: Option<&cache_measurement::SharedCacheMeasurement>,
     progress: &mut dyn FnMut(bool) -> Result<(), PreparationError>,
+    scan_limits: SharedCacheScanLimits,
 ) -> Result<Option<SharedCacheRotation>, PreparationError> {
     let cache_root = cache_root_binding.path.clone();
     let resource_db_path = broker
@@ -5485,7 +5526,7 @@ fn shared_cache_budget(
         },
         background,
         progress,
-        SharedCacheScanLimits::default(),
+        scan_limits,
     )
 }
 
@@ -5719,6 +5760,9 @@ fn shared_cache_budget_with_background(
         inventory
     } else {
         let _span = crate::phase_telemetry::span("shared_cache_inventory");
+        if scan_limits.max_elapsed == SHARED_CACHE_RETRY_ELAPSED {
+            crate::phase_telemetry::add("shared_cache_inventory_short_retry", Duration::ZERO);
+        }
         cache_activity::enter(
             cache_activity::PreparationCacheOperation::BudgetInventory,
             None,
@@ -7028,6 +7072,27 @@ pub(crate) fn preparation_cache_root() -> Result<PathBuf, PreparationError> {
         .parent()
         .ok_or_else(|| invalid_config("host state has no parent directory"))?;
     Ok(parent.join("preparation-cache"))
+}
+
+const FULL_TIMEOUT_KEY: &str = "preparation.shared_cache_inventory_full_timeout";
+const SHARED_CACHE_RETRY_ELAPSED: Duration = Duration::from_secs(10);
+
+/// One shorter retry after a full foreground timeout. Keep walking until
+/// the retry deadline so a smaller or faster store can still be decided.
+fn retry_scan_limits(
+    scan_key: &str,
+    stamp: Option<&str>,
+    now: i64,
+    take_hint: impl FnOnce(&str) -> bool,
+) -> SharedCacheScanLimits {
+    let mut limits = SharedCacheScanLimits::default();
+    if let Some(checked) = stamp.and_then(|value| value.parse::<i64>().ok())
+        && budget_check_need(Some(checked), now) == Some(ExclusiveNeed::BudgetCheckDue)
+        && take_hint(&format!("{scan_key}:{checked}"))
+    {
+        limits.max_elapsed = SHARED_CACHE_RETRY_ELAPSED;
+    }
+    limits
 }
 
 #[derive(Clone, Copy)]
@@ -12356,6 +12421,36 @@ cache = "repository_shared"
                 .get("shared_cache_operations")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn only_the_next_due_inventory_retries_a_full_timeout_with_a_shorter_limit() {
+        let due = 1 + SHARED_CACHE_BUDGET_CHECK_INTERVAL_MS;
+        let matching = Some("root:store:128:1");
+        let limit = |stamp, timeout: Option<&str>, now| {
+            retry_scan_limits("root:store:128", stamp, now, |expected| {
+                timeout == Some(expected)
+            })
+            .max_elapsed
+        };
+        assert_eq!(limit(Some("1"), matching, due), Duration::from_secs(10));
+        for (stamp, timeout, now) in [
+            (None, matching, due),
+            (Some("invalid"), matching, due),
+            (Some("1"), None, due),
+            (Some("1"), Some("root:other:128:1"), due),
+            (Some("1"), Some("root:store:64:1"), due),
+            (Some("1"), matching, due - 1),
+            (
+                Some("1"),
+                matching,
+                1 + SHARED_CACHE_BUDGET_CHECK_OVERDUE_MS,
+            ),
+            // A second timeout on the short retry does not renew the hint.
+            (Some("2"), matching, due + 1),
+        ] {
+            assert_eq!(limit(stamp, timeout, now), SHARED_CACHE_SCAN_MAX_ELAPSED);
+        }
     }
 
     #[test]
