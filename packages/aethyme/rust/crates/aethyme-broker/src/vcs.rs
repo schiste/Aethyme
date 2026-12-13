@@ -284,15 +284,36 @@ pub(crate) fn run_jj_in_canonical_checkout(
 }
 
 pub(crate) fn run_jj(repository_root: &Path, args: &[&str]) -> Result<String, String> {
+    run_jj_within(repository_root, args, Duration::from_secs(10 * 60))
+}
+
+/// [`run_jj_in_canonical_checkout`] killed after `limit`.
+pub(crate) fn run_jj_in_canonical_checkout_within(
+    repository_root: &Path,
+    args: &[&str],
+    limit: Duration,
+) -> Result<String, String> {
+    let mut command_args = vec!["--config", "snapshot.auto-track=none()"];
+    command_args.extend_from_slice(args);
+    run_jj_within(repository_root, &command_args, limit)
+}
+
+/// [`run_jj`] killed after `limit`.
+pub(crate) fn run_jj_within(
+    repository_root: &Path,
+    args: &[&str],
+    limit: Duration,
+) -> Result<String, String> {
     let _span = crate::phase_telemetry::span("jj_command");
     let mut command = Command::new("jj");
     command.args(args).current_dir(repository_root);
-    let output = crate::bounded_output::output_within(&mut command, Duration::from_secs(10 * 60))
+    let output = crate::bounded_output::output_within(&mut command, limit)
         .map_err(|error| format!("could not run jj {}: {error}", args.join(" ")))?
         .ok_or_else(|| {
             format!(
-                "jj {} exceeded its ten minute command limit",
-                args.join(" ")
+                "jj {} exceeded its {} s command limit",
+                args.join(" "),
+                limit.as_secs()
             )
         })?;
     if !output.status.success() {

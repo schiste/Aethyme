@@ -7,45 +7,50 @@
 //! days (measured 2026-12-13).
 //!
 //! The rule keeps the newest [`DEFAULT_KEEP`] operations
-//! (`[cleanup] jj_operation_history_keep`, `0` turns it off) and acts only
-//! when the operation files exceed twice that, so it runs rarely. A pass
-//! holds the broker's JJ workspace lock throughout (no `jj workspace add` or
-//! `forget` runs beside it) and goes:
+//! (`[cleanup] jj_operation_history_keep`, `0` turns it off). Every workspace
+//! records the operation its working copy was last updated at
+//! (`.jj/working_copy/checkout`, field 2), and JJ loads that operation and
+//! walks its ancestors before any command in that workspace, so the rule is
+//! built around keeping every workspace loadable. A pass:
 //!
-//! 1. **Count** the files in `op_store/operations/` (one directory read). At
-//!    or below the trigger the pass ends there.
-//! 2. **Walk** every operation reachable from `op_heads/heads`, decoding each
-//!    operation file (protobuf: field 1 the view id, field 2 the repeated
-//!    parent ids, field 3 the metadata) and requiring its view file. A
-//!    reachable operation or view that is missing or unreadable ends the pass
-//!    before anything changes: the store is already damaged.
-//! 3. **Abandon** when more than twice `keep` operations are reachable. Every
-//!    workspace records the operation its working copy was last updated at
-//!    (`.jj/working_copy/checkout`, field 2), and JJ loads that operation, and
-//!    walks its ancestors, before any command in that workspace. So the cut is
-//!    placed below every workspace's operation (never fewer than `keep` kept),
-//!    and skipped (`workspace_pins_history`) when that would abandon fewer
-//!    than `keep`. JJ itself then drops the older operations
-//!    (`jj --ignore-working-copy op abandon ..<cut>`), which rewrites each kept
-//!    operation under a new id with the same view and metadata; each
-//!    workspace's recorded id is then remapped to its rewritten twin, under
-//!    the working copy's own lock (`working_copy.lock`, JJ's protocol). The
-//!    abandoning pass deletes nothing.
-//! 4. **Delete** the files of `operations/` and `views/` that nothing
-//!    protects, last modified at least [`MIN_AGE`] ago, at most
-//!    [`FILES_PER_PASS`] per pass, each asking the unattended pacer first.
-//!    Protected: everything reachable from the heads, and every workspace's
-//!    recorded operation with all its ancestors that still exist (a
-//!    workspace that could not be remapped keeps its history). The heads and
-//!    the workspaces are re-read before every small batch, so an operation
-//!    written meanwhile keeps everything it reaches.
+//! 1. **Restores** anything a crashed earlier pass left in the quarantine.
+//! 2. **Walks** every operation reachable from `op_heads/heads` (protobuf:
+//!    field 1 the view id, field 2 the parent ids, field 3 the metadata),
+//!    requiring each view file, and **finds the workspaces**: every name in
+//!    the head views' working-copy map (view field 8) must have an entry in
+//!    `workspace_store/index`, a real directory and a readable `checkout`.
+//!    Anything missing or unreadable (an unmounted volume included) ends the
+//!    pass before anything changes.
+//! 3. **Remaps** every workspace whose recorded operation no head reaches to
+//!    its rewritten twin (same view and same start, end, description, host
+//!    and user metadata), under that working copy's own `working_copy.lock`
+//!    with JJ's protocol. This runs on every pass, so a remap that an
+//!    earlier pass could not finish (a crash after the abandon, a busy
+//!    working copy) is retried.
+//! 4. **Abandons**, only when more than twice `keep` operations are
+//!    reachable and every workspace is at a reachable operation: the time is
+//!    recorded first, then `jj --ignore-working-copy op abandon ..<cut>` runs
+//!    with the cut at least `keep` deep and below every workspace's operation
+//!    (`pinned` when that would abandon fewer than `keep`), and the workspaces
+//!    are remapped again. JJ rewrites each kept operation under a new id.
+//!    Steps 1 to 4 hold the broker's JJ workspace lock; it is released
+//!    before deleting.
+//! 5. **Deletes**, never within [`MIN_AGE`] of the last recorded abandon
+//!    (abandoned files keep their old modification times), the files of
+//!    `operations/` and `views/` that nothing protects: everything the heads
+//!    reach, and every workspace's operation with all its ancestors. Files
+//!    must be at least [`MIN_AGE`] old; at most [`FILES_PER_PASS`] per pass,
+//!    each paced. Per small batch: re-walk, re-check each file's identity,
+//!    rename it into `op_store/.aethyme-quarantine/`, re-walk again, move
+//!    back anything now protected, and only then unlink. A pinned or failed
+//!    abandon still deletes what is already unprotected.
 //!
-//! Never `jj util gc`: it runs `git gc --prune=<expiry>`, which can delete
-//! objects concurrent agents have just written, and its default two-week
-//! expiry frees nothing in a busy repository. Only `operations/` and `views/`
-//! are deleted from; names that are not hex ids (JJ's temporary files) stay.
+//! A workspace that cannot be remapped keeps its whole history and blocks
+//! abandoning until a later pass remaps it. Never `jj util gc`: it runs
+//! `git gc --prune=<expiry>`, which can delete objects concurrent agents
+//! have just written. Names that are not hex ids (JJ's temporary files) stay.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -55,10 +60,13 @@ use crate::ref_backlog::RuleSummary;
 const DUE_KEY: &str = "jj_op_history.next_due_ms";
 /// Broker meta key: the last pass's summary ([`TrimSummary`]).
 pub(crate) const SUMMARY_KEY: &str = "jj_op_history.summary";
+/// File (under `.aethyme/run/`) recording when the last abandon started.
+const ABANDON_MARKER: &str = "jj-op-history-abandoned-at";
+/// Quarantine directory inside `op_store` (same file system).
+const QUARANTINE: &str = ".aethyme-quarantine";
 /// Re-run gap after a pass that found nothing to do or could not decide.
 const IDLE_INTERVAL_MS: i64 = 6 * 3_600_000;
-/// Re-run gap after a pass that abandoned, deleted, stopped at its cap or
-/// found the workspace lock busy.
+/// Re-run gap after a pass that left work behind.
 const BUSY_INTERVAL_MS: i64 = 3_600_000;
 /// `[cleanup]` key: operations kept; `0` turns the rule off.
 pub(crate) const KEEP_CONFIG_KEY: &str = "jj_operation_history_keep";
@@ -68,21 +76,29 @@ pub(crate) const DEFAULT_KEEP: u64 = 1_000;
 const MIN_KEEP: i64 = 100;
 /// Largest [`KEEP_CONFIG_KEY`].
 const MAX_KEEP: i64 = 1_000_000;
-/// An unprotected file must be at least this old.
+/// An unprotected file must be at least this old, and no file is deleted
+/// within this long of an abandon.
 pub(crate) const MIN_AGE: Duration = Duration::from_secs(2 * 3600);
 /// Files one pass deletes at most.
 pub(crate) const FILES_PER_PASS: usize = 2_000;
-/// Deletions between two re-reads of the heads and workspaces.
+/// Files per quarantine batch.
 pub(crate) const RECHECK_EVERY: usize = 64;
-/// One pass stops starting deletions after this long (it holds the
-/// workspace lock, which `broker start` waits for).
+/// One pass stops starting deletions after this long.
 const PASS_BUDGET: Duration = Duration::from_secs(30);
 /// How long a pass waits for the broker's JJ workspace lock.
 const WORKSPACE_LOCK_WAIT: Duration = Duration::from_secs(10);
 /// How long a remap waits for one working copy's lock.
 const WORKING_COPY_LOCK_WAIT: Duration = Duration::from_secs(2);
+/// All remaps of one step together.
+const REMAP_BUDGET: Duration = Duration::from_secs(20);
+/// Bound of the `jj op log` listing.
+const OP_LOG_LIMIT: Duration = Duration::from_secs(60);
+/// Bound of the `jj op abandon` (killed: the old heads stay, nothing lost).
+const ABANDON_LIMIT: Duration = Duration::from_secs(180);
 /// Largest operation, checkout or workspace-index file read.
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// Largest view file read for its workspace map.
+const MAX_VIEW_BYTES: u64 = 512 * 1024 * 1024;
 
 /// What one pass saw and did.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -96,25 +112,47 @@ pub(crate) struct TrimSummary {
     pub(crate) operation_files: u64,
     /// Operations reachable from the heads (the root operation excluded).
     pub(crate) reachable_operations: u64,
-    /// Workspaces with a working copy.
+    /// Workspaces found (named in the head views, or indexed and present).
     pub(crate) workspaces: u64,
-    /// Operations JJ abandoned (dry: would abandon at least).
+    /// `abandoned`, `pinned`, `unmapped_workspace`, `failed`
+    /// (`would_abandon` dry), or `None` when no abandon was due.
+    pub(crate) abandon: Option<String>,
+    /// Operations JJ abandoned (dry: would abandon, pins considered).
     pub(crate) operations_abandoned: u64,
-    /// Workspaces whose recorded operation was moved to its rewritten twin.
+    /// Workspaces moved to their rewritten twin (dry: that would be).
     pub(crate) workspaces_remapped: u64,
-    /// Workspaces left at an operation no head reaches (their history stays).
+    /// Workspaces left at an operation no head reaches.
     pub(crate) workspaces_unmapped: u64,
+    /// Files moved back from the quarantine.
+    pub(crate) quarantine_restored: u64,
     pub(crate) operation_files_deleted: u64,
     pub(crate) view_files_deleted: u64,
     pub(crate) bytes_deleted: u64,
+    /// How long the broker's JJ workspace lock was held, in milliseconds.
+    pub(crate) lock_held_ms: u64,
 }
 
 impl TrimSummary {
+    fn new(mode: Mode) -> Self {
+        Self {
+            rule: RuleSummary {
+                ran: true,
+                ..RuleSummary::default()
+            },
+            dry_run: mode == Mode::DryRun,
+            ..Self::default()
+        }
+    }
+
     /// Whether more work may remain, so the next pass comes sooner.
     fn busy(&self) -> bool {
         self.operations_abandoned > 0
+            || self.workspaces_unmapped > 0
             || self.rule.removed > 0
-            || self.rule.skipped.as_deref() == Some("workspace_lock_busy")
+            || matches!(
+                self.rule.skipped.as_deref(),
+                Some("workspace_lock_busy" | "recent_abandon")
+            )
             || self.rule.kept_by_reason.contains_key("pass_cap")
             || self.rule.kept_by_reason.contains_key("paced")
     }
@@ -124,7 +162,7 @@ impl TrimSummary {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
     Apply,
-    /// Walk and count; abandon, remap and delete nothing.
+    /// Walk and count; remap, abandon and delete nothing.
     DryRun,
 }
 
@@ -171,8 +209,12 @@ pub(crate) enum WalkError {
     OperationMissing,
     OperationUnreadable,
     ViewMissing,
+    ViewUnreadable,
     WorkspacesUnreadable,
+    WorkspaceNotIndexed,
+    WorkspaceMissing,
     CheckoutUnreadable,
+    QuarantineUnreadable,
 }
 
 impl WalkError {
@@ -181,10 +223,14 @@ impl WalkError {
             Self::HeadsUnreadable => "operation_heads_unreadable",
             Self::NoHeads => "no_operation_heads",
             Self::OperationMissing => "reachable_operation_missing",
-            Self::OperationUnreadable => "reachable_operation_unreadable",
+            Self::OperationUnreadable => "operation_unreadable",
             Self::ViewMissing => "reachable_view_missing",
+            Self::ViewUnreadable => "head_view_unreadable",
             Self::WorkspacesUnreadable => "workspace_store_unreadable",
+            Self::WorkspaceNotIndexed => "workspace_not_indexed",
+            Self::WorkspaceMissing => "workspace_missing",
             Self::CheckoutUnreadable => "workspace_checkout_unreadable",
+            Self::QuarantineUnreadable => "quarantine_unreadable",
         }
     }
 }
@@ -295,12 +341,33 @@ fn length_delimited(bytes: &[u8]) -> Option<Vec<(u64, std::ops::Range<usize>)>> 
     Some(fields)
 }
 
+/// The identity `jj op abandon` keeps when it rewrites an operation.
+type TwinKey = (String, Vec<Vec<u8>>);
+/// Reachable operations by twin key; `None` when two share it.
+type Twins = HashMap<TwinKey, Option<String>>;
+
 /// One decoded operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Operation {
     pub(crate) view: Option<String>,
     pub(crate) parents: Vec<String>,
     pub(crate) metadata: Vec<u8>,
+}
+
+impl Operation {
+    /// The view and the metadata's start time, end time, description, host
+    /// and user (fields 1 to 5, each as encoded), ignoring the rest (tags,
+    /// workspace name) whose encoding may vary. `None` when malformed.
+    fn twin_key(&self) -> Option<TwinKey> {
+        let view = self.view.clone()?;
+        let mut parts: Vec<Vec<u8>> = vec![Vec::new(); 5];
+        for (field, range) in length_delimited(&self.metadata)? {
+            if (1..=5).contains(&field) {
+                parts[field as usize - 1] = self.metadata[range].to_vec();
+            }
+        }
+        Some((view, parts))
+    }
 }
 
 /// An operation file's view id, parent ids (hex) and metadata bytes.
@@ -336,12 +403,34 @@ fn checkout_operation(bytes: &[u8]) -> Option<(String, std::ops::Range<usize>)> 
     found.filter(|(id, _)| is_id(id))
 }
 
-fn read_bounded(path: &Path) -> Option<Vec<u8>> {
+/// The workspace names of a view: the keys of its working-copy map
+/// (field 8, entries {1: name, 2: commit id}).
+fn view_workspace_names(bytes: &[u8]) -> Option<BTreeSet<String>> {
+    let mut names = BTreeSet::new();
+    for (field, range) in length_delimited(bytes)? {
+        if field != 8 {
+            continue;
+        }
+        let entry = &bytes[range];
+        for (key, range) in length_delimited(entry)? {
+            if key == 1 {
+                names.insert(std::str::from_utf8(&entry[range]).ok()?.to_string());
+            }
+        }
+    }
+    Some(names)
+}
+
+fn read_bounded_by(path: &Path, max: u64) -> Option<Vec<u8>> {
     let metadata = regular_file(path)?;
-    if metadata.len() > MAX_FILE_BYTES {
+    if metadata.len() > max {
         return None;
     }
     std::fs::read(path).ok()
+}
+
+fn read_bounded(path: &Path) -> Option<Vec<u8>> {
+    read_bounded_by(path, MAX_FILE_BYTES)
 }
 
 /// A regular file (never a link), or `None`.
@@ -349,6 +438,10 @@ fn regular_file(path: &Path) -> Option<std::fs::Metadata> {
     std::fs::symlink_metadata(path)
         .ok()
         .filter(|metadata| metadata.file_type().is_file())
+}
+
+fn real_directory(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_dir())
 }
 
 fn store(repo: &Path) -> PathBuf {
@@ -364,54 +457,105 @@ fn read_operation(repo: &Path, id: &str) -> Option<Operation> {
 pub(crate) struct Workspace {
     pub(crate) name: String,
     pub(crate) root: PathBuf,
+    /// The operation its working copy was last updated at.
+    pub(crate) operation: String,
 }
 
 impl Workspace {
-    fn checkout(&self) -> PathBuf {
-        self.root.join(".jj").join("working_copy").join("checkout")
+    fn working_copy(root: &Path) -> PathBuf {
+        root.join(".jj").join("working_copy")
     }
 
-    /// The operation its working copy was last updated at.
-    fn operation(&self) -> Result<String, WalkError> {
-        read_bounded(&self.checkout())
-            .as_deref()
-            .and_then(checkout_operation)
-            .map(|(id, _)| id)
-            .ok_or(WalkError::CheckoutUnreadable)
+    fn checkout(&self) -> PathBuf {
+        Self::working_copy(&self.root).join("checkout")
     }
 }
 
-/// The workspaces JJ itself lists for `repo` (`workspace_store/index`: repeated field 1 of
-/// {1: name, 2: path relative to `repo`}) whose working copy exists. A
-/// workspace whose directory is gone is skipped; JJ cannot load it either.
-pub(crate) fn list_workspaces(repo: &Path) -> Result<Vec<Workspace>, WalkError> {
-    let bytes = read_bounded(&repo.join("workspace_store").join("index"))
-        .ok_or(WalkError::WorkspacesUnreadable)?;
-    let mut workspaces = Vec::new();
+/// `workspace_store/index`: repeated field 1 of {1: name, 2: path relative
+/// to `repo`}. A missing index is empty (JJ creates an empty one for older
+/// repositories).
+fn workspace_index(repo: &Path) -> Result<Vec<(String, PathBuf)>, WalkError> {
+    let path = repo.join("workspace_store").join("index");
+    if std::fs::symlink_metadata(&path).is_err() {
+        return Ok(Vec::new());
+    }
+    let bytes = read_bounded(&path).ok_or(WalkError::WorkspacesUnreadable)?;
+    let mut indexed = Vec::new();
     for (field, range) in length_delimited(&bytes).ok_or(WalkError::WorkspacesUnreadable)? {
         if field != 1 {
             continue;
         }
         let entry = &bytes[range];
-        let (mut name, mut path) = (None, None);
+        let (mut name, mut relative) = (None, None);
         for (field, range) in length_delimited(entry).ok_or(WalkError::WorkspacesUnreadable)? {
             let text = std::str::from_utf8(&entry[range])
                 .map_err(|_| WalkError::WorkspacesUnreadable)?
                 .to_string();
             match field {
                 1 => name = Some(text),
-                2 => path = Some(text),
+                2 => relative = Some(text),
                 _ => {}
             }
         }
-        let (Some(name), Some(path)) = (name, path) else {
+        let (Some(name), Some(relative)) = (name, relative) else {
             return Err(WalkError::WorkspacesUnreadable);
         };
-        let root = repo.join(path);
-        let workspace = Workspace { name, root };
-        // `symlink_metadata` (no link followed) on the directory chain is
-        // left to `read_bounded`, which refuses a linked `checkout`.
-        if workspace.root.join(".jj").join("working_copy").is_dir() {
+        indexed.push((name, repo.join(relative)));
+    }
+    Ok(indexed)
+}
+
+/// A workspace's recorded operation, refusing any link on the way.
+fn read_workspace(name: &str, root: &Path) -> Result<Workspace, WalkError> {
+    let working_copy = Workspace::working_copy(root);
+    if !real_directory(&root.join(".jj")) || !real_directory(&working_copy) {
+        return Err(WalkError::WorkspaceMissing);
+    }
+    let operation = read_bounded(&working_copy.join("checkout"))
+        .as_deref()
+        .and_then(checkout_operation)
+        .map(|(id, _)| id)
+        .ok_or(WalkError::CheckoutUnreadable)?;
+    Ok(Workspace {
+        name: name.to_string(),
+        root: root.to_path_buf(),
+        operation,
+    })
+}
+
+/// Every workspace JJ knows: each name in a head view's working-copy map
+/// must be indexed, present and readable (otherwise the pass stops: a
+/// workspace on an unmounted volume is never dropped), and indexed
+/// workspaces the views no longer name are added when they are present.
+pub(crate) fn discover_workspaces(
+    repo: &Path,
+    heads: &BTreeSet<String>,
+) -> Result<Vec<Workspace>, WalkError> {
+    let mut named = BTreeSet::new();
+    for head in heads {
+        if is_root(head) {
+            continue;
+        }
+        let view = read_operation(repo, head)
+            .and_then(|operation| operation.view)
+            .ok_or(WalkError::OperationUnreadable)?;
+        let bytes = read_bounded_by(&store(repo).join("views").join(view), MAX_VIEW_BYTES)
+            .ok_or(WalkError::ViewUnreadable)?;
+        named.extend(view_workspace_names(&bytes).ok_or(WalkError::ViewUnreadable)?);
+    }
+    let indexed = workspace_index(repo)?;
+    let mut workspaces = Vec::new();
+    for name in &named {
+        let (_, root) = indexed
+            .iter()
+            .find(|(known, _)| known == name)
+            .ok_or(WalkError::WorkspaceNotIndexed)?;
+        workspaces.push(read_workspace(name, root)?);
+    }
+    for (name, root) in &indexed {
+        if !named.contains(name)
+            && let Ok(workspace) = read_workspace(name, root)
+        {
             workspaces.push(workspace);
         }
     }
@@ -437,6 +581,7 @@ fn read_heads(repo: &Path) -> Result<BTreeSet<String>, WalkError> {
 /// Operations and views that must stay.
 #[derive(Debug, Default)]
 pub(crate) struct Protected {
+    heads: BTreeSet<String>,
     operations: HashSet<String>,
     views: HashSet<String>,
 }
@@ -452,15 +597,20 @@ impl Protected {
 
     fn extend_from_heads(&mut self, repo: &Path) -> Result<(), WalkError> {
         let heads = read_heads(repo)?;
-        self.extend(repo, heads.into_iter().collect(), true)
+        self.extend(repo, heads.iter().cloned().collect(), true)?;
+        self.heads = heads;
+        Ok(())
     }
 
-    /// Also each workspace's recorded operation with every ancestor that
-    /// still exists: what JJ loads before a command in that workspace.
-    fn extend_from_workspaces(&mut self, repo: &Path) -> Result<(), WalkError> {
-        for workspace in list_workspaces(repo)? {
-            let operation = workspace.operation()?;
-            self.extend(repo, vec![operation], false)?;
+    /// Also each workspace's operation with every ancestor that still
+    /// exists: what JJ loads before a command in that workspace.
+    fn extend_from_workspaces(
+        &mut self,
+        repo: &Path,
+        workspaces: &[Workspace],
+    ) -> Result<(), WalkError> {
+        for workspace in workspaces {
+            self.extend(repo, vec![workspace.operation.clone()], false)?;
         }
         Ok(())
     }
@@ -468,12 +618,13 @@ impl Protected {
     /// Heads and workspaces, re-read.
     fn refresh(&mut self, repo: &Path) -> Result<(), WalkError> {
         self.extend_from_heads(repo)?;
-        self.extend_from_workspaces(repo)
+        let workspaces = discover_workspaces(repo, &self.heads)?;
+        self.extend_from_workspaces(repo, &workspaces)
     }
 
-    /// Walk from `starts`. `strict`: a missing or unreadable operation or
-    /// view is an error. Otherwise the walk protects what exists and stops
-    /// where history is already gone.
+    /// Walk from `starts`. A present operation that cannot be read is an
+    /// error either way. `strict`: a missing operation or view is an error
+    /// too; otherwise the walk stops where history is already gone.
     fn extend(&mut self, repo: &Path, starts: Vec<String>, strict: bool) -> Result<(), WalkError> {
         let views = store(repo).join("views");
         let mut stack = starts;
@@ -482,7 +633,7 @@ impl Protected {
                 continue;
             }
             let path = store(repo).join("operations").join(&id);
-            if regular_file(&path).is_none() {
+            if std::fs::symlink_metadata(&path).is_err() {
                 if is_root(&id) {
                     self.operations.insert(id);
                     continue;
@@ -492,18 +643,11 @@ impl Protected {
                 }
                 continue;
             }
-            let operation = read_operation(repo, &id);
-            let Some(operation) =
-                operation.filter(|operation| operation.view.as_deref().is_some_and(is_id))
-            else {
-                if strict {
-                    return Err(WalkError::OperationUnreadable);
-                }
-                self.operations.insert(id);
-                continue;
-            };
+            let operation = read_operation(repo, &id)
+                .filter(|operation| operation.view.as_deref().is_some_and(is_id))
+                .ok_or(WalkError::OperationUnreadable)?;
             let view = operation.view.unwrap_or_default();
-            if regular_file(&views.join(&view)).is_none() && strict {
+            if strict && regular_file(&views.join(&view)).is_none() {
                 return Err(WalkError::ViewMissing);
             }
             self.views.insert(view);
@@ -558,95 +702,84 @@ pub(crate) type AbandonHook<'a> = dyn FnMut(u64, &BTreeSet<String>) -> Result<Ab
 
 /// The seams of one pass.
 pub(crate) struct Hooks<'a> {
-    /// Drop all but the newest `keep` operations, never abandoning one of
-    /// `pinned` (operations workspaces record).
     pub(crate) abandon: &'a mut AbandonHook<'a>,
     pub(crate) before_unlink: &'a mut dyn FnMut(Option<Instant>) -> bool,
     pub(crate) after_unlink: &'a mut dyn FnMut(u64),
+    /// Called once the steps that need the broker's JJ workspace lock end.
+    pub(crate) release_lock: &'a mut dyn FnMut(),
 }
 
-/// One pass over the JJ repository directory `repo` (`<root>/.jj/repo`).
-/// The caller holds the broker's JJ workspace lock.
+/// Where one pass reads and writes.
+pub(crate) struct Paths<'a> {
+    /// `<root>/.jj/repo`.
+    pub(crate) repo: &'a Path,
+    /// The abandon marker file.
+    pub(crate) marker: &'a Path,
+}
+
+fn now_ms(now: SystemTime) -> u64 {
+    now.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
+
+/// When the last abandon started; `Err` when the marker exists but cannot
+/// be read (treated as recent).
+fn read_marker(marker: &Path) -> Result<Option<u64>, ()> {
+    if std::fs::symlink_metadata(marker).is_err() {
+        return Ok(None);
+    }
+    read_bounded(marker)
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .and_then(|text| text.trim().parse().ok())
+        .map(Some)
+        .ok_or(())
+}
+
+fn write_marker(marker: &Path, now: SystemTime) -> std::io::Result<()> {
+    if let Some(parent) = marker.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    replace_file(marker, now_ms(now).to_string().as_bytes())
+}
+
+/// One pass. The caller holds the broker's JJ workspace lock until
+/// `hooks.release_lock` is called.
 pub(crate) fn trim(
-    repo: &Path,
+    paths: &Paths<'_>,
     settings: &Settings,
     now: SystemTime,
     deadline: Instant,
     hooks: &mut Hooks<'_>,
 ) -> TrimSummary {
-    let mut summary = TrimSummary {
-        rule: RuleSummary {
-            ran: true,
-            ..RuleSummary::default()
-        },
-        dry_run: settings.mode == Mode::DryRun,
-        ..TrimSummary::default()
-    };
-    let count = {
-        let _span = crate::phase_telemetry::span("jj_op_history_count");
-        count_operation_files(repo)
-    };
-    let Some(count) = count else {
-        summary.rule.skip("operations_unreadable");
+    let mut summary = TrimSummary::new(settings.mode);
+    let prepared = locked_steps(paths, settings, now, hooks, &mut summary);
+    (hooks.release_lock)();
+    let Some((mut protected, workspaces)) = prepared else {
         return summary;
     };
-    summary.operation_files = count;
-    if count <= settings.trigger() {
+    if summary.operation_files <= settings.trigger()
+        || summary.abandon.as_deref() == Some("abandoned")
+    {
         return summary;
     }
-    let walked = {
-        let _span = crate::phase_telemetry::span("jj_op_history_walk");
-        Protected::from_heads(repo).and_then(|reachable| {
-            let workspaces = list_workspaces(repo)?;
-            let recorded = workspaces
-                .iter()
-                .map(Workspace::operation)
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok((reachable, workspaces, recorded))
-        })
-    };
-    let (reachable, workspaces, recorded) = match walked {
-        Ok(walked) => walked,
-        Err(error) => {
-            summary.rule.skip(error.reason());
+    match read_marker(paths.marker) {
+        Ok(Some(at)) if now_ms(now).saturating_sub(at) < settings.min_age.as_millis() as u64 => {
+            summary.rule.skip("recent_abandon");
             return summary;
         }
-    };
-    summary.workspaces = workspaces.len() as u64;
-    let reachable_before = reachable.operation_count();
-    summary.reachable_operations = reachable_before;
-    if reachable_before > settings.trigger() {
-        if settings.mode == Mode::DryRun {
-            summary.operations_abandoned = reachable_before - settings.keep;
-        } else {
-            abandon_and_remap(
-                repo,
-                settings,
-                &reachable,
-                &workspaces,
-                &recorded,
-                hooks,
-                &mut summary,
-            );
-            // The abandoned files stay until a later pass (module docs).
+        Ok(_) => {}
+        Err(()) => {
+            summary.rule.skip("abandon_marker_unreadable");
             return summary;
         }
     }
-    let protected = {
-        let _span = crate::phase_telemetry::span("jj_op_history_walk");
-        let mut protected = reachable;
-        protected.extend_from_workspaces(repo).map(|()| protected)
-    };
-    let mut protected = match protected {
-        Ok(protected) => protected,
-        Err(error) => {
-            summary.rule.skip(error.reason());
-            return summary;
-        }
-    };
+    if let Err(error) = protected.extend_from_workspaces(paths.repo, &workspaces) {
+        summary.rule.skip(error.reason());
+        return summary;
+    }
     let _span = crate::phase_telemetry::span("jj_op_history_delete");
     delete_unprotected(
-        repo,
+        paths.repo,
         &mut protected,
         settings,
         now,
@@ -657,20 +790,76 @@ pub(crate) fn trim(
     summary
 }
 
-fn abandon_and_remap(
-    repo: &Path,
+/// Restore, walk, remap and (when due) abandon. `None` when the pass must
+/// stop.
+fn locked_steps(
+    paths: &Paths<'_>,
     settings: &Settings,
-    reachable: &Protected,
-    workspaces: &[Workspace],
-    recorded: &[String],
+    now: SystemTime,
     hooks: &mut Hooks<'_>,
     summary: &mut TrimSummary,
-) {
-    let pinned: BTreeSet<String> = recorded
+) -> Option<(Protected, Vec<Workspace>)> {
+    let repo = paths.repo;
+    if settings.mode == Mode::Apply {
+        let _span = crate::phase_telemetry::span("jj_op_history_quarantine_restore");
+        match restore_quarantine(repo) {
+            Ok(restored) => summary.quarantine_restored = restored,
+            Err(error) => {
+                summary.rule.skip(error.reason());
+                return None;
+            }
+        }
+    }
+    let count = {
+        let _span = crate::phase_telemetry::span("jj_op_history_count");
+        count_operation_files(repo)
+    };
+    let Some(count) = count else {
+        summary.rule.skip("operations_unreadable");
+        return None;
+    };
+    summary.operation_files = count;
+    let walked = {
+        let _span = crate::phase_telemetry::span("jj_op_history_walk");
+        Protected::from_heads(repo).and_then(|reachable| {
+            let workspaces = discover_workspaces(repo, &reachable.heads)?;
+            Ok((reachable, workspaces))
+        })
+    };
+    let (reachable, mut workspaces) = match walked {
+        Ok(walked) => walked,
+        Err(error) => {
+            summary.rule.skip(error.reason());
+            return None;
+        }
+    };
+    summary.workspaces = workspaces.len() as u64;
+    summary.reachable_operations = reachable.operation_count();
+    // Every pass: a remap an earlier pass could not finish is retried.
+    remap_all(repo, &mut workspaces, &reachable, settings.mode, summary);
+    if summary.reachable_operations <= settings.trigger() {
+        return Some((reachable, workspaces));
+    }
+    if summary.workspaces_unmapped > 0 {
+        summary.abandon = Some("unmapped_workspace".into());
+        return Some((reachable, workspaces));
+    }
+    let pinned: BTreeSet<String> = workspaces
         .iter()
-        .filter(|id| reachable.operations.contains(*id))
-        .cloned()
+        .map(|workspace| workspace.operation.clone())
         .collect();
+    if settings.mode == Mode::DryRun {
+        let (abandoned, outcome) = estimate_abandon(repo, &reachable, settings.keep, &pinned);
+        summary.operations_abandoned = abandoned;
+        summary.abandon = Some(outcome.into());
+        return Some((reachable, workspaces));
+    }
+    // Recorded before JJ runs: files it orphans keep their old times.
+    let previous = read_bounded(paths.marker);
+    if write_marker(paths.marker, now).is_err() {
+        summary.abandon = Some("failed".into());
+        return Some((reachable, workspaces));
+    }
     let abandoned = {
         let _span = crate::phase_telemetry::span("jj_op_history_abandon");
         (hooks.abandon)(settings.keep, &pinned)
@@ -678,15 +867,22 @@ fn abandon_and_remap(
     match abandoned {
         Ok(Abandon::Abandoned) => {}
         Ok(Abandon::Pinned) => {
-            summary.rule.skip("workspace_pins_history");
-            return;
+            // Nothing was abandoned: the earlier record stands.
+            let restored = match &previous {
+                Some(bytes) => replace_file(paths.marker, bytes),
+                None => std::fs::remove_file(paths.marker),
+            };
+            crate::warn_unrecorded("restore the JJ abandon record", restored);
+            summary.abandon = Some("pinned".into());
+            return Some((reachable, workspaces));
         }
         Err(error) => {
-            summary.rule.skip("abandon_failed");
+            summary.abandon = Some("failed".into());
             crate::warn_unrecorded("trim the JJ operation history", Err::<(), _>(error));
-            return;
+            return Some((reachable, workspaces));
         }
     }
+    summary.abandon = Some("abandoned".into());
     let rewalked = {
         let _span = crate::phase_telemetry::span("jj_op_history_walk");
         Protected::from_heads(repo)
@@ -695,42 +891,121 @@ fn abandon_and_remap(
         Ok(after) => after,
         Err(error) => {
             summary.rule.skip(error.reason());
-            return;
+            return None;
         }
     };
+    let before = summary.reachable_operations;
     summary.reachable_operations = after.operation_count();
-    summary.operations_abandoned = reachable
-        .operation_count()
-        .saturating_sub(summary.reachable_operations);
-    let _span = crate::phase_telemetry::span("jj_op_history_remap");
-    let twins = twins(repo, &after);
-    for workspace in workspaces {
-        match remap_workspace(repo, workspace, &after, &twins) {
-            Remap::Current => {}
-            Remap::Moved => summary.workspaces_remapped += 1,
-            Remap::Unmapped => summary.workspaces_unmapped += 1,
+    summary.operations_abandoned = before.saturating_sub(summary.reachable_operations);
+    remap_all(repo, &mut workspaces, &after, settings.mode, summary);
+    Some((after, workspaces))
+}
+
+/// The dry-run estimate of the abandon, pins considered: distance from the
+/// heads stands in for `jj op log`'s order.
+fn estimate_abandon(
+    repo: &Path,
+    reachable: &Protected,
+    keep: u64,
+    pinned: &BTreeSet<String>,
+) -> (u64, &'static str) {
+    let mut depth: HashMap<String, usize> = HashMap::new();
+    let mut queue: VecDeque<(String, usize)> = reachable
+        .heads
+        .iter()
+        .map(|head| (head.clone(), 0))
+        .collect();
+    while let Some((id, at)) = queue.pop_front() {
+        if is_root(&id) || depth.contains_key(&id) {
+            continue;
         }
+        depth.insert(id.clone(), at);
+        if let Some(operation) = read_operation(repo, &id) {
+            queue.extend(operation.parents.into_iter().map(|parent| (parent, at + 1)));
+        }
+    }
+    let keep = usize::try_from(keep).unwrap_or(usize::MAX);
+    let deepest_pin = pinned
+        .iter()
+        .filter_map(|id| depth.get(id))
+        .max()
+        .map_or(0, |at| at + 1);
+    let cut = keep.max(deepest_pin);
+    let abandoned = depth.values().filter(|at| **at >= cut).count();
+    if abandoned < keep.max(1) {
+        (0, "pinned")
+    } else {
+        (abandoned as u64, "would_abandon")
     }
 }
 
-/// Reachable operations by (view id, metadata); `None` when ambiguous.
-type Twins = HashMap<(String, Vec<u8>), Option<String>>;
-
-/// Each reachable operation by (view id, metadata), the identity `jj op
-/// abandon` keeps when it rewrites an operation. `None` when two share it.
+/// Each reachable operation by [`Operation::twin_key`].
 fn twins(repo: &Path, reachable: &Protected) -> Twins {
     let mut twins = Twins::new();
     for id in &reachable.operations {
-        let Some(operation) = read_operation(repo, id) else {
+        let Some(key) = read_operation(repo, id).and_then(|operation| operation.twin_key()) else {
             continue;
         };
-        let Some(view) = operation.view else { continue };
         twins
-            .entry((view, operation.metadata))
+            .entry(key)
             .and_modify(|twin| *twin = None)
             .or_insert_with(|| Some(id.clone()));
     }
     twins
+}
+
+/// Move every workspace whose recorded operation no head reaches to its
+/// rewritten twin; dry: count those that would move.
+fn remap_all(
+    repo: &Path,
+    workspaces: &mut [Workspace],
+    reachable: &Protected,
+    mode: Mode,
+    summary: &mut TrimSummary,
+) {
+    summary.workspaces_remapped = 0;
+    summary.workspaces_unmapped = 0;
+    if workspaces
+        .iter()
+        .all(|workspace| reachable.operations.contains(&workspace.operation))
+    {
+        return;
+    }
+    let _span = crate::phase_telemetry::span("jj_op_history_remap");
+    let twins = twins(repo, reachable);
+    let deadline = Instant::now() + REMAP_BUDGET;
+    for workspace in workspaces.iter_mut() {
+        if reachable.operations.contains(&workspace.operation) {
+            continue;
+        }
+        let moved = match mode {
+            Mode::DryRun => {
+                let twin = read_operation(repo, &workspace.operation)
+                    .and_then(|operation| operation.twin_key())
+                    .and_then(|key| twins.get(&key).cloned().flatten());
+                if twin.is_some() {
+                    Remap::Moved
+                } else {
+                    Remap::Unmapped
+                }
+            }
+            Mode::Apply => remap_workspace(repo, workspace, reachable, &twins, deadline),
+        };
+        match moved {
+            Remap::Current => {}
+            Remap::Moved => {
+                summary.workspaces_remapped += 1;
+                if mode == Mode::Apply
+                    && let Some((twin, _)) = read_bounded(&workspace.checkout())
+                        .as_deref()
+                        .and_then(checkout_operation)
+                {
+                    workspace.operation = twin;
+                }
+            }
+            Remap::Unmapped => summary.workspaces_unmapped += 1,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -738,8 +1013,9 @@ enum Remap {
     /// Already at a reachable operation.
     Current,
     Moved,
-    /// No unique twin, an unreadable file or a busy working copy: the
-    /// workspace keeps its history (protected) and JJ reports it stale.
+    /// No unique twin, an unreadable file, a link, or a busy working copy:
+    /// the workspace keeps its history (protected), blocks abandoning, and
+    /// is tried again on the next pass.
     Unmapped,
 }
 
@@ -748,19 +1024,17 @@ fn remap_workspace(
     workspace: &Workspace,
     reachable: &Protected,
     twins: &Twins,
+    deadline: Instant,
 ) -> Remap {
     // Only real directories: a linked `.jj` or `working_copy` could point
     // the rewrite (or the lock file) at another repository's files.
-    let metadata = workspace.root.join(".jj");
-    let working_copy = metadata.join("working_copy");
-    let real_directory = |path: &Path| {
-        std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_dir())
-    };
-    if !real_directory(&metadata) || !real_directory(&working_copy) {
+    let working_copy = Workspace::working_copy(&workspace.root);
+    if !real_directory(&workspace.root.join(".jj")) || !real_directory(&working_copy) {
         return Remap::Unmapped;
     }
+    let wait = WORKING_COPY_LOCK_WAIT.min(deadline.saturating_duration_since(Instant::now()));
     let lock_path = working_copy.join("working_copy.lock");
-    with_working_copy_lock(&lock_path, WORKING_COPY_LOCK_WAIT, || {
+    with_working_copy_lock(&lock_path, wait, || {
         let path = workspace.checkout();
         // `read_bounded` refuses a linked `checkout`.
         let Some(bytes) = read_bounded(&path) else {
@@ -772,13 +1046,11 @@ fn remap_workspace(
         if reachable.operations.contains(&old) {
             return Remap::Current;
         }
-        let Some(operation) = read_operation(repo, &old) else {
+        let Some(key) = read_operation(repo, &old).and_then(|operation| operation.twin_key())
+        else {
             return Remap::Unmapped;
         };
-        let Some(view) = operation.view else {
-            return Remap::Unmapped;
-        };
-        let Some(Some(twin)) = twins.get(&(view, operation.metadata)) else {
+        let Some(Some(twin)) = twins.get(&key) else {
             return Remap::Unmapped;
         };
         let Some(twin_bytes) = unhex(twin).filter(|twin| twin.len() == range.len()) else {
@@ -805,15 +1077,20 @@ fn no_follow(options: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
 }
 
 /// Replace `path` with `bytes` atomically: a fresh, uniquely named sibling
-/// (created exclusively, never through a link), synced, then renamed over it.
+/// (created exclusively, never through a link), synced, renamed over it,
+/// and the directory synced.
 fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
 
     let nanos = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
+    let name = path.file_name().map_or_else(
+        || "file".to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
     let temporary = path.with_file_name(format!(
-        ".checkout.aethyme-remap.{}.{nanos}.tmp",
+        ".{name}.aethyme-replace.{}.{nanos}.tmp",
         std::process::id()
     ));
     let mut file =
@@ -824,13 +1101,28 @@ fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .and_then(|()| std::fs::rename(&temporary, path));
     if written.is_err() {
         let _ = std::fs::remove_file(&temporary);
+        return written;
     }
-    written
+    sync_parent(path);
+    Ok(())
+}
+
+/// Best effort: make a rename in `path`'s directory durable.
+fn sync_parent(path: &Path) {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent()
+        && let Ok(directory) = std::fs::File::open(parent)
+    {
+        let _ = directory.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// Run `body` holding a JJ working copy's lock file the way JJ does on Unix:
 /// `flock` the file, confirm the path still names the locked file, and
-/// unlink it before unlocking. `None` when it stays busy for `wait`.
+/// unlink it before unlocking. `None` when it stays busy for `wait`, or the
+/// name is a link.
 #[cfg(unix)]
 fn with_working_copy_lock<T>(path: &Path, wait: Duration, body: impl FnOnce() -> T) -> Option<T> {
     use std::os::unix::fs::MetadataExt as _;
@@ -850,7 +1142,7 @@ fn with_working_copy_lock<T>(path: &Path, wait: Duration, body: impl FnOnce() ->
                 let same = file
                     .metadata()
                     .ok()
-                    .zip(std::fs::metadata(path).ok())
+                    .zip(std::fs::symlink_metadata(path).ok())
                     .is_some_and(|(held, named)| {
                         held.ino() == named.ino() && held.dev() == named.dev()
                     });
@@ -876,11 +1168,75 @@ fn with_working_copy_lock<T>(_: &Path, _: Duration, _: impl FnOnce() -> T) -> Op
     None
 }
 
+fn quarantine(repo: &Path, kind: Kind) -> PathBuf {
+    store(repo).join(QUARANTINE).join(kind.directory())
+}
+
+/// Move a quarantined file back; when JJ has written the same
+/// (content-addressed) file again meanwhile, drop the quarantined copy.
+fn restore_one(repo: &Path, kind: Kind, id: &str) -> std::io::Result<()> {
+    let held = quarantine(repo, kind).join(id);
+    let home = store(repo).join(kind.directory()).join(id);
+    if std::fs::symlink_metadata(&home).is_ok() {
+        return std::fs::remove_file(&held);
+    }
+    std::fs::rename(&held, &home)
+}
+
+/// Move back everything a crashed pass left in the quarantine.
+fn restore_quarantine(repo: &Path) -> Result<u64, WalkError> {
+    let mut restored = 0;
+    for kind in [Kind::View, Kind::Operation] {
+        let entries = match std::fs::read_dir(quarantine(repo, kind)) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(WalkError::QuarantineUnreadable),
+        };
+        for entry in entries {
+            let name = entry
+                .map_err(|_| WalkError::QuarantineUnreadable)?
+                .file_name();
+            let Some(id) = name.to_str().filter(|name| is_id(name)) else {
+                continue;
+            };
+            restore_one(repo, kind, id).map_err(|_| WalkError::QuarantineUnreadable)?;
+            restored += 1;
+        }
+    }
+    Ok(restored)
+}
+
+/// What must not have changed between choosing a file and moving it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Identity {
+    inode: (u64, u64),
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+impl Identity {
+    fn of(metadata: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let inode = {
+            use std::os::unix::fs::MetadataExt as _;
+            (metadata.dev(), metadata.ino())
+        };
+        #[cfg(not(unix))]
+        let inode = (0, 0);
+        Self {
+            inode,
+            modified: metadata.modified().ok(),
+            len: metadata.len(),
+        }
+    }
+}
+
 struct Candidate {
     kind: Kind,
     id: String,
     path: PathBuf,
     bytes: u64,
+    identity: Identity,
 }
 
 fn candidates(
@@ -932,12 +1288,22 @@ fn candidates(
                 id: id.to_string(),
                 path,
                 bytes: metadata.len(),
+                identity: Identity::of(&metadata),
             });
         }
     }
     // Views first: they hold the bytes.
     found.sort_by(|left, right| (left.kind, &left.id).cmp(&(right.kind, &right.id)));
     Some(found)
+}
+
+fn count_deleted(summary: &mut TrimSummary, candidate: &Candidate) {
+    summary.rule.removed += 1;
+    summary.bytes_deleted += candidate.bytes;
+    match candidate.kind {
+        Kind::View => summary.view_files_deleted += 1,
+        Kind::Operation => summary.operation_files_deleted += 1,
+    }
 }
 
 fn delete_unprotected(
@@ -952,47 +1318,115 @@ fn delete_unprotected(
     let Some(found) = candidates(repo, protected, settings, now, summary) else {
         return;
     };
-    let recheck_every = settings.recheck_every.max(1);
-    for (index, candidate) in found.iter().enumerate() {
-        if index % recheck_every == 0
-            && let Err(error) = protected.refresh(repo)
-        {
-            // Stop: an operation written meanwhile could not be followed.
+    if settings.mode == Mode::Apply && !found.is_empty() {
+        for kind in [Kind::View, Kind::Operation] {
+            if std::fs::create_dir_all(quarantine(repo, kind)).is_err() {
+                summary.rule.skip("quarantine_unwritable");
+                return;
+            }
+        }
+    }
+    let batch_size = settings.recheck_every.max(1);
+    for (batch_index, batch) in found.chunks(batch_size).enumerate() {
+        if let Err(error) = protected.refresh(repo) {
+            // Stop: an operation or workspace could not be followed.
             summary.rule.skip(error.reason());
-            for _ in index..found.len() {
+            for _ in batch_index * batch_size..found.len() {
                 summary.rule.keep("walk_failed");
             }
             return;
         }
-        if protected.holds(candidate.kind, &candidate.id) {
-            summary.rule.keep("protected_now");
-            continue;
-        }
-        if summary.rule.removed as usize >= settings.cap || Instant::now() >= deadline {
-            summary.rule.keep("pass_cap");
-            continue;
-        }
-        if settings.mode == Mode::Apply {
+        let mut moved: Vec<&Candidate> = Vec::new();
+        for candidate in batch {
+            if protected.holds(candidate.kind, &candidate.id) {
+                summary.rule.keep("protected_now");
+                continue;
+            }
+            if summary.rule.removed as usize + moved.len() >= settings.cap
+                || Instant::now() >= deadline
+            {
+                summary.rule.keep("pass_cap");
+                continue;
+            }
+            if !regular_file(&candidate.path)
+                .is_some_and(|metadata| Identity::of(&metadata) == candidate.identity)
+            {
+                summary.rule.keep("changed");
+                continue;
+            }
+            if settings.mode == Mode::DryRun {
+                count_deleted(summary, candidate);
+                continue;
+            }
             if !(hooks.before_unlink)(Some(deadline)) {
                 summary.rule.keep("paced");
                 continue;
             }
-            match std::fs::remove_file(&candidate.path) {
-                Ok(()) => (hooks.after_unlink)(candidate.bytes),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(_) => {
-                    summary.rule.keep("remove_failed");
-                    continue;
-                }
+            match std::fs::rename(
+                &candidate.path,
+                quarantine(repo, candidate.kind).join(&candidate.id),
+            ) {
+                Ok(()) => moved.push(candidate),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => summary.rule.keep("remove_failed"),
             }
         }
-        summary.rule.removed += 1;
-        summary.bytes_deleted += candidate.bytes;
-        match candidate.kind {
-            Kind::View => summary.view_files_deleted += 1,
-            Kind::Operation => summary.operation_files_deleted += 1,
+        if moved.is_empty() {
+            continue;
+        }
+        // Re-walk with the batch out of place: anything something now
+        // reaches goes back before any unlink.
+        if let Err(error) = protected.refresh(repo) {
+            summary.rule.skip(error.reason());
+            for candidate in &moved {
+                if restore_one(repo, candidate.kind, &candidate.id).is_ok() {
+                    summary.quarantine_restored += 1;
+                }
+            }
+            return;
+        }
+        for candidate in moved {
+            if protected.holds(candidate.kind, &candidate.id) {
+                if restore_one(repo, candidate.kind, &candidate.id).is_ok() {
+                    summary.quarantine_restored += 1;
+                }
+                summary.rule.keep("restored");
+                continue;
+            }
+            match std::fs::remove_file(quarantine(repo, candidate.kind).join(&candidate.id)) {
+                Ok(()) => {
+                    (hooks.after_unlink)(candidate.bytes);
+                    count_deleted(summary, candidate);
+                }
+                Err(_) => summary.rule.keep("remove_failed"),
+            }
         }
     }
+}
+
+/// Where the cut goes in `ids` (newest first): at least `keep` deep and
+/// below every pinned operation. `None` when that would abandon fewer than
+/// `keep`.
+pub(crate) fn choose_cut(ids: &[&str], keep: u64, pinned: &BTreeSet<String>) -> Option<usize> {
+    let keep = usize::try_from(keep).unwrap_or(usize::MAX);
+    let deepest_pin = ids
+        .iter()
+        .rposition(|id| pinned.contains(*id))
+        .map_or(0, |position| position + 1);
+    let cut = keep.max(deepest_pin);
+    (ids.len().saturating_sub(cut) >= keep.max(1)).then_some(cut)
+}
+
+/// Whether `..cutoff` (the cutoff and all its ancestors) spares every
+/// pinned operation. Merged histories make list order alone insufficient.
+pub(crate) fn cut_spares(
+    repo: &Path,
+    cutoff: &str,
+    pinned: &BTreeSet<String>,
+) -> Result<bool, WalkError> {
+    let mut doomed = Protected::default();
+    doomed.extend(repo, vec![cutoff.to_string()], true)?;
+    Ok(!pinned.iter().any(|id| doomed.operations.contains(id)))
 }
 
 /// Drop all but the newest `keep` operations of the repository at
@@ -1002,7 +1436,7 @@ pub(crate) fn abandon_with_jj(
     keep: u64,
     pinned: &BTreeSet<String>,
 ) -> Result<Abandon, String> {
-    let listed = crate::vcs::run_jj_in_canonical_checkout(
+    let listed = crate::vcs::run_jj_in_canonical_checkout_within(
         main_root,
         &[
             "--ignore-working-copy",
@@ -1012,6 +1446,7 @@ pub(crate) fn abandon_with_jj(
             "-T",
             "id ++ \"\\n\"",
         ],
+        OP_LOG_LIMIT,
     )?;
     // Newest first; the root operation, last, is never a cut.
     let ids: Vec<&str> = listed
@@ -1019,31 +1454,16 @@ pub(crate) fn abandon_with_jj(
         .map(str::trim)
         .filter(|line| is_id(line) && !is_root(line))
         .collect();
-    let keep = usize::try_from(keep).unwrap_or(usize::MAX);
-    let deepest_pin = ids
-        .iter()
-        .rposition(|id| pinned.contains(*id))
-        .map_or(0, |position| position + 1);
-    let cut = keep.max(deepest_pin);
-    // Abandoning fewer than `keep` would rewrite the history for little.
-    if ids.len().saturating_sub(cut) < keep.max(1) {
+    let Some(cut) = choose_cut(&ids, keep, pinned) else {
         return Ok(Abandon::Pinned);
-    }
+    };
     let cutoff = ids[cut];
-    // `..cutoff` abandons the cutoff and all its ancestors: none may be a
-    // workspace's operation.
-    let mut doomed = Protected::default();
-    doomed
-        .extend(
-            &main_root.join(".jj").join("repo"),
-            vec![cutoff.to_string()],
-            true,
-        )
+    let spared = cut_spares(&main_root.join(".jj").join("repo"), cutoff, pinned)
         .map_err(|error| format!("cannot walk below the cut: {}", error.reason()))?;
-    if pinned.iter().any(|id| doomed.operations.contains(id)) {
+    if !spared {
         return Ok(Abandon::Pinned);
     }
-    crate::vcs::run_jj_in_canonical_checkout(
+    crate::vcs::run_jj_in_canonical_checkout_within(
         main_root,
         &[
             "--ignore-working-copy",
@@ -1051,6 +1471,7 @@ pub(crate) fn abandon_with_jj(
             "abandon",
             &format!("..{cutoff}"),
         ],
+        ABANDON_LIMIT,
     )
     .map(|_| Abandon::Abandoned)
 }
@@ -1058,21 +1479,24 @@ pub(crate) fn abandon_with_jj(
 /// One locked pass on the repository at `main_root` (`.jj/repo` below it).
 pub(crate) fn run_pass(main_root: &Path, settings: &Settings, deadline: Instant) -> TrimSummary {
     let repo = main_root.join(".jj").join("repo");
-    let lock = crate::vcs::jj_workspace_lock_within(main_root, WORKSPACE_LOCK_WAIT);
-    let Ok(_lock) = lock else {
-        let mut summary = TrimSummary {
-            rule: RuleSummary {
-                ran: true,
-                ..RuleSummary::default()
-            },
-            dry_run: settings.mode == Mode::DryRun,
-            ..TrimSummary::default()
-        };
+    let marker = main_root.join(".aethyme").join("run").join(ABANDON_MARKER);
+    let lock = {
+        let _span = crate::phase_telemetry::span("jj_op_history_lock_wait");
+        crate::vcs::jj_workspace_lock_within(main_root, WORKSPACE_LOCK_WAIT)
+    };
+    let Ok(lock) = lock else {
+        let mut summary = TrimSummary::new(settings.mode);
         summary.rule.skip("workspace_lock_busy");
         return summary;
     };
-    trim(
-        &repo,
+    let held_since = Instant::now();
+    let mut lock = Some(lock);
+    let mut held = Duration::ZERO;
+    let mut summary = trim(
+        &Paths {
+            repo: &repo,
+            marker: &marker,
+        },
         settings,
         SystemTime::now(),
         deadline,
@@ -1080,8 +1504,16 @@ pub(crate) fn run_pass(main_root: &Path, settings: &Settings, deadline: Instant)
             abandon: &mut |keep, pinned| abandon_with_jj(main_root, keep, pinned),
             before_unlink: &mut crate::gc::unattended_pacing::before_unattended_unlink,
             after_unlink: &mut crate::gc::unattended_pacing::after_unattended_unlink,
+            release_lock: &mut || {
+                if lock.take().is_some() {
+                    held = held_since.elapsed();
+                    crate::phase_telemetry::add("jj_op_history_lock_held", held);
+                }
+            },
         },
-    )
+    );
+    summary.lock_held_ms = held.as_millis() as u64;
+    summary
 }
 
 fn attach_summary(summary: &TrimSummary) {
@@ -1091,14 +1523,17 @@ fn attach_summary(summary: &TrimSummary) {
             "operation_files": summary.operation_files,
             "reachable_operations": summary.reachable_operations,
             "workspaces": summary.workspaces,
+            "abandon": summary.abandon,
             "operations_abandoned": summary.operations_abandoned,
             "workspaces_remapped": summary.workspaces_remapped,
             "workspaces_unmapped": summary.workspaces_unmapped,
+            "quarantine_restored": summary.quarantine_restored,
             "examined": summary.rule.examined,
             "files_deleted": summary.rule.removed,
             "operation_files_deleted": summary.operation_files_deleted,
             "view_files_deleted": summary.view_files_deleted,
             "bytes_deleted": summary.bytes_deleted,
+            "lock_held_ms": summary.lock_held_ms,
             "kept_by_reason": summary.rule.kept_by_reason,
             "skipped": summary.rule.skipped,
         }),
@@ -1136,8 +1571,7 @@ impl crate::Broker {
                     .meta_set(DUE_KEY, &now.saturating_add(gap).to_string()),
             );
         };
-        let repo = self.main_root().join(".jj").join("repo");
-        if !std::fs::symlink_metadata(&repo).is_ok_and(|metadata| metadata.is_dir()) {
+        if !real_directory(&self.main_root().join(".jj").join("repo")) {
             schedule(IDLE_INTERVAL_MS);
             return None;
         }
