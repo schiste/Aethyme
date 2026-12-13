@@ -7695,6 +7695,22 @@ runs fell from 250 ms to 108 ms. First reads of two separately created
 fixtures measured 212 ms serially and 107 ms in parallel. Filesystem caches
 were left intact. These timings exclude JSON decoding and the rest of status.
 
+## Lease requester closure reads (2026-12-13)
+
+`lease_request_closure_events` measures the terminal-event lookup during
+lease release request resolution. The query reads the requester ID, event ID
+and timestamp for the distinct requesters in the current view. It still
+considers all four terminal kinds in event order, even for old requests
+and backdated closures. Session completion payloads stay in the event log.
+
+The Playground closure benchmark used the broker's event indexes in SQLite
+3.53.4 in memory, with 15,000 sessions, three terminal events per session,
+3,500 bytes of detail per finish and 500 requesters. With Python row
+collection, two seven-run trials reduced median query time from 197 to
+5.8 ms and from 773 to 11.2 ms. Both returned the same 1,500 relevant
+events in the same order. The original query first collected 45,000
+events with 52.7 MB of payloads. These timings cover only the query.
+
 ## Lease release history in full status (2026-12-13)
 
 Within `status_lease_release_requests`, the `status_lease_release_candidates`
