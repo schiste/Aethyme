@@ -49,8 +49,6 @@ description: Use when starting work in an unfamiliar repository, when the task a
   Workspace: `packages/aethyme/rust`
 - `python -m pip install -e packages/aethyme-eval` (install; medium confidence from `manual-override`)
   Workspace: `packages/aethyme-eval`
-- `python -m pytest packages/aethyme-eval` (test; medium confidence from `manual-override`)
-  Workspace: `packages/aethyme-eval`
 
 ## Entrypoints
 
@@ -112,7 +110,7 @@ description: Use when starting work in an unfamiliar repository, when the task a
 
 ## Freshness
 
-- Source digest: `13b503ac88f222d33ef65ccf1680a2a4045089fa9372631cd313c5fea7f0b001`
-- Tracked source files: `4181`
+- Source digest: `40c5666c7c9d5c6b57a6d76c72fa493952ad57fe54d49d1ad680d20b50648955`
+- Tracked source files: `4210`
 - Overrides applied: `True`
 - Sections generated: `repo, workspaces, primary_workspace, commands, areas, entrypoints, caution_zones, generated_paths, dangerous_paths, navigation_recipes, summon, freshness`
