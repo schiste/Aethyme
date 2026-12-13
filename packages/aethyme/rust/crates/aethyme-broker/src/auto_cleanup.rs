@@ -887,6 +887,7 @@ pub(crate) const CLEANUP_CONFIG_KEYS: &[&str] = &[
     IDLE_STRIP_CONFIG_KEY,
     "delete_merged_session_branches",
     PRUNE_STALE_GIT_LITTER_KEY,
+    crate::jj_op_history::KEEP_CONFIG_KEY,
     crate::stale_session_policy::LANDED_KEY,
     crate::stale_session_policy::PUSHED_KEY,
     crate::stale_session_policy::UNPUSHED_KEY,
@@ -1017,6 +1018,10 @@ impl AutoCleanupPolicy {
                     value.as_bool().ok_or_else(|| {
                         format!("[cleanup] {PRUNE_STALE_GIT_LITTER_KEY} must be true or false")
                     })?;
+                }
+                crate::jj_op_history::KEEP_CONFIG_KEY => {
+                    // Read by the JJ operation-history lane; validated here.
+                    crate::jj_op_history::parse_keep(Some(value))?;
                 }
                 ABANDONED_OPERATION_CONFIG_KEY => {
                     // Read by the checkout retirement lane; validated here.
@@ -20896,6 +20901,7 @@ venv_markers = []
 idle_strip_after_hours = 4
 delete_merged_session_branches = true
 prune_stale_git_litter = true
+jj_operation_history_keep = 1000
 stale_landed_close_after_hours = 4
 stale_pushed_close_after_hours = 24
 stale_unpushed_close_after_hours = 24

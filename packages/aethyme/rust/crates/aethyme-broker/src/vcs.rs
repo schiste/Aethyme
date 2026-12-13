@@ -224,7 +224,7 @@ const JJ_FORGET_LOCK_WAIT: Duration = Duration::from_secs(10);
 /// The workspace lock, waiting at most `wait`: `Err` naming the busy lock
 /// after that, so a holder of the lifecycle lock never queues behind a slow
 /// workspace add.
-fn jj_workspace_lock_within(
+pub(crate) fn jj_workspace_lock_within(
     repository_root: &Path,
     wait: Duration,
 ) -> Result<std::fs::File, String> {
