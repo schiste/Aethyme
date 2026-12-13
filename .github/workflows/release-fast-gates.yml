@@ -68,6 +68,14 @@ jobs:
         if: matrix.check == 'fmt'
         run: cargo fmt --all -- --check
 
+      # Catch Unix-only test helpers before tagging. The Windows archive
+      # builds product binaries, so it does not compile the testkit.
+      - name: Check the release contract for Windows
+        if: matrix.check == 'fmt'
+        run: |
+          rustup target add x86_64-pc-windows-msvc
+          cargo check --locked -p aethyme-testkit --test release_contract --target x86_64-pc-windows-msvc
+
       # Restore only: caches are written by release-cache-warm.yml on main.
       - name: Cache Rust build
         if: matrix.check == 'clippy' || matrix.check == 'guards' || matrix.check == 'contract'

@@ -22,6 +22,7 @@
 /// the test, a failed assertion included. A pid is signalled only while its
 /// command line names that state directory, so a stale pid file never hits
 /// another process.
+#[cfg(unix)]
 pub fn stop_hubs(state: &std::path::Path) {
     let Ok(entries) = std::fs::read_dir(state.join("mcp/hub")) else {
         return;
