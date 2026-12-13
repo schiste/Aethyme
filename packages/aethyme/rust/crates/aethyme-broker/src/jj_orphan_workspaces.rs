@@ -208,6 +208,7 @@ pub(crate) fn volume_root(path: &Path) -> PathBuf {
 
 /// A volume root is mounted when it exists on another device than its
 /// parent. A leftover mount-point directory is not a mounted volume.
+#[cfg_attr(not(unix), allow(unused_variables))]
 pub(crate) fn volume_root_mounted(root: &Path) -> bool {
     let Some(parent) = root.parent() else {
         return true;
@@ -222,7 +223,6 @@ pub(crate) fn volume_root_mounted(root: &Path) -> bool {
     }
     #[cfg(not(unix))]
     {
-        let _ = parent;
         here.is_dir()
     }
 }
@@ -494,7 +494,10 @@ fn due_marker(main_root: &Path) -> PathBuf {
 pub(crate) fn request_pass_soon(main_root: &Path) {
     let marker = due_marker(main_root);
     if let Some(parent) = marker.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        crate::warn_unrecorded(
+            "create the JJ orphan workspace marker directory",
+            std::fs::create_dir_all(parent),
+        );
     }
     crate::warn_unrecorded(
         "ask the JJ orphan workspace rule to run soon",
@@ -525,7 +528,10 @@ impl crate::Broker {
         }
         if requested {
             // Consumed before the pass: a forget failing during it asks again.
-            let _ = std::fs::remove_file(&marker);
+            crate::warn_unrecorded(
+                "consume the JJ orphan workspace pass request",
+                std::fs::remove_file(&marker),
+            );
             crate::phase_telemetry::add("jj_orphan_workspace_pass_requested", Duration::ZERO);
         }
         let _span = crate::phase_telemetry::span("jj_orphan_workspace_pass");

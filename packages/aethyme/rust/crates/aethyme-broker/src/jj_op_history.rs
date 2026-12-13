@@ -363,13 +363,13 @@ fn is_root(id: &str) -> bool {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    bytes
-        .iter()
-        .fold(String::with_capacity(bytes.len() * 2), |mut text, byte| {
-            let _ = write!(text, "{byte:02x}");
-            text
-        })
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        text.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        text.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+    }
+    text
 }
 
 fn unhex(text: &str) -> Option<Vec<u8>> {
@@ -1213,7 +1213,10 @@ fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .and_then(|()| file.sync_all())
         .and_then(|()| std::fs::rename(&temporary, path));
     if written.is_err() {
-        let _ = std::fs::remove_file(&temporary);
+        crate::warn_unrecorded(
+            "remove a partly written JJ operation file",
+            std::fs::remove_file(&temporary),
+        );
         return written;
     }
     sync_parent(path);
@@ -1221,15 +1224,14 @@ fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// Best effort: make a rename in `path`'s directory durable.
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn sync_parent(path: &Path) {
     #[cfg(unix)]
     if let Some(parent) = path.parent()
         && let Ok(directory) = std::fs::File::open(parent)
     {
-        let _ = directory.sync_all();
+        crate::warn_unrecorded("sync a JJ operation store directory", directory.sync_all());
     }
-    #[cfg(not(unix))]
-    let _ = path;
 }
 
 /// Run `body` holding a JJ working copy's lock file the way JJ does on Unix:
@@ -1261,7 +1263,10 @@ fn with_working_copy_lock<T>(path: &Path, wait: Duration, body: impl FnOnce() ->
                     });
                 if same {
                     let result = body();
-                    let _ = std::fs::remove_file(path);
+                    crate::warn_unrecorded(
+                        "remove a released JJ working-copy lock file",
+                        std::fs::remove_file(path),
+                    );
                     drop(file);
                     return Some(result);
                 }
