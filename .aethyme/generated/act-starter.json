@@ -24,7 +24,7 @@
     "fast_test": "packages/aethyme/scripts/test-like-ci.sh",
     "full_test": "packages/aethyme/scripts/test-like-ci.sh --full",
     "lint": null,
-    "build": "cargo build --manifest-path packages/aethyme/rust/Cargo.toml --workspace",
+    "build": "packages/aethyme/scripts/with-host-capacity.sh -- cargo build --manifest-path packages/aethyme/rust/Cargo.toml --workspace",
     "dev": null
   },
   "entrypoints": [
