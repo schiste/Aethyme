@@ -20,29 +20,37 @@
 //!    the head views' working-copy map (view field 8) must have an entry in
 //!    `workspace_store/index`, a real directory and a readable `checkout`.
 //!    Anything missing or unreadable (an unmounted volume included) ends the
-//!    pass before anything changes.
+//!    pass before anything changes, as does an indexed workspace that is
+//!    present with an unreadable checkout.
 //! 3. **Remaps** every workspace whose recorded operation no head reaches to
 //!    its rewritten twin (same view and same start, end, description, host
 //!    and user metadata), under that working copy's own `working_copy.lock`
 //!    with JJ's protocol. This runs on every pass, so a remap that an
-//!    earlier pass could not finish (a crash after the abandon, a busy
-//!    working copy) is retried.
+//!    earlier pass could not finish (a crash after the abandon) is retried;
+//!    a busy working copy is also retried within the pass, a few sweeps
+//!    about a minute apart in all.
 //! 4. **Abandons**, only when more than twice `keep` operations are
-//!    reachable and every workspace is at a reachable operation: the time is
-//!    recorded first, then `jj --ignore-working-copy op abandon ..<cut>` runs
-//!    with the cut at least `keep` deep and below every workspace's operation
-//!    (`pinned` when that would abandon fewer than `keep`), and the workspaces
-//!    are remapped again. JJ rewrites each kept operation under a new id.
-//!    Steps 1 to 4 hold the broker's JJ workspace lock; it is released
-//!    before deleting.
+//!    reachable and every workspace is at a reachable operation. With a
+//!    single head, `jj op log` lists the history (no lock held) and the cut
+//!    goes at least `keep` deep and below every workspace's operation
+//!    (`pinned` when that would abandon fewer than `keep`). The time is
+//!    recorded, then, holding the broker's JJ workspace lock only for this:
+//!    no working copy may be locked by a JJ command and the heads must still
+//!    be the one listed, or nothing is abandoned; then
+//!    `jj --ignore-working-copy op abandon ..<cut>` runs. JJ rewrites each
+//!    kept operation under a new id; an operation another process committed
+//!    on the old history meanwhile shows as a second head
+//!    (`concurrent_head`: the pass deletes nothing and the record stays).
+//!    Otherwise the workspaces are remapped again.
 //! 5. **Deletes**, never within [`MIN_AGE`] of the last recorded abandon
 //!    (abandoned files keep their old modification times), the files of
 //!    `operations/` and `views/` that nothing protects: everything the heads
 //!    reach, and every workspace's operation with all its ancestors. Files
 //!    must be at least [`MIN_AGE`] old; at most [`FILES_PER_PASS`] per pass,
-//!    each paced. Per small batch: re-walk, re-check each file's identity,
-//!    rename it into `op_store/.aethyme-quarantine/`, re-walk again, move
-//!    back anything now protected, and only then unlink. A pinned or failed
+//!    each paced. Per small batch: re-walk; per file, pace, re-check its
+//!    identity, rename it into `op_store/.aethyme-quarantine/` and check
+//!    that what moved is still that file; re-walk again, move back anything
+//!    now protected, and only then unlink. A pinned, refused or failed
 //!    abandon still deletes what is already unprotected.
 //!
 //! A workspace that cannot be remapped keeps its whole history and blocks
@@ -85,16 +93,22 @@ pub(crate) const FILES_PER_PASS: usize = 2_000;
 pub(crate) const RECHECK_EVERY: usize = 64;
 /// One pass stops starting deletions after this long.
 const PASS_BUDGET: Duration = Duration::from_secs(30);
-/// How long a pass waits for the broker's JJ workspace lock.
+/// How long the abandon waits for the broker's JJ workspace lock.
 const WORKSPACE_LOCK_WAIT: Duration = Duration::from_secs(10);
 /// How long a remap waits for one working copy's lock.
 const WORKING_COPY_LOCK_WAIT: Duration = Duration::from_secs(2);
-/// All remaps of one step together.
+/// All remaps of one sweep together.
 const REMAP_BUDGET: Duration = Duration::from_secs(20);
-/// Bound of the `jj op log` listing.
+/// Sweeps over workspaces whose working copy was busy, within one pass.
+const REMAP_ATTEMPTS: u32 = 4;
+/// Pause between those sweeps (about a minute in all).
+const REMAP_RETRY_GAP: Duration = Duration::from_secs(15);
+/// Bound of the `jj op log` listing (run without the broker lock).
 const OP_LOG_LIMIT: Duration = Duration::from_secs(60);
 /// Bound of the `jj op abandon` (killed: the old heads stay, nothing lost).
-const ABANDON_LIMIT: Duration = Duration::from_secs(180);
+/// The broker's JJ workspace lock is held only around it, so this bounds
+/// how long a `jj workspace add` can wait behind a trim.
+pub(crate) const ABANDON_LIMIT: Duration = Duration::from_secs(90);
 /// Largest operation, checkout or workspace-index file read.
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// Largest view file read for its workspace map.
@@ -114,8 +128,11 @@ pub(crate) struct TrimSummary {
     pub(crate) reachable_operations: u64,
     /// Workspaces found (named in the head views, or indexed and present).
     pub(crate) workspaces: u64,
-    /// `abandoned`, `pinned`, `unmapped_workspace`, `failed`
-    /// (`would_abandon` dry), or `None` when no abandon was due.
+    /// `abandoned`, `pinned`, `unmapped_workspace`, `failed`, a refusal
+    /// right before JJ ran (`multiple_heads`, `heads_moved`,
+    /// `working_copy_busy`, `workspace_lock_busy`), `concurrent_head` (an
+    /// operation landed on the old history during the abandon), or
+    /// `would_abandon` dry; `None` when no abandon was due.
     pub(crate) abandon: Option<String>,
     /// Operations JJ abandoned (dry: would abandon, pins considered).
     pub(crate) operations_abandoned: u64,
@@ -155,6 +172,16 @@ impl TrimSummary {
             )
             || self.rule.kept_by_reason.contains_key("pass_cap")
             || self.rule.kept_by_reason.contains_key("paced")
+            || matches!(
+                self.abandon.as_deref(),
+                Some(
+                    "concurrent_head"
+                        | "multiple_heads"
+                        | "heads_moved"
+                        | "working_copy_busy"
+                        | "workspace_lock_busy"
+                )
+            )
     }
 }
 
@@ -174,6 +201,9 @@ pub(crate) struct Settings {
     pub(crate) cap: usize,
     pub(crate) recheck_every: usize,
     pub(crate) mode: Mode,
+    /// Remap sweeps per pass, and the pause between them.
+    pub(crate) remap_attempts: u32,
+    pub(crate) remap_gap: Duration,
 }
 
 impl Settings {
@@ -184,6 +214,8 @@ impl Settings {
             cap: FILES_PER_PASS,
             recheck_every: RECHECK_EVERY,
             mode,
+            remap_attempts: REMAP_ATTEMPTS,
+            remap_gap: REMAP_RETRY_GAP,
         }
     }
 
@@ -199,6 +231,9 @@ pub(crate) enum Abandon {
     /// A workspace's operation sits so deep that a cut below it would keep
     /// almost everything: nothing was abandoned.
     Pinned,
+    /// Refused right before JJ would have run, for the named reason
+    /// (another process was active): nothing was abandoned.
+    Refused(&'static str),
 }
 
 /// Why the protected set could not be established; nothing changes.
@@ -525,8 +560,10 @@ fn read_workspace(name: &str, root: &Path) -> Result<Workspace, WalkError> {
 
 /// Every workspace JJ knows: each name in a head view's working-copy map
 /// must be indexed, present and readable (otherwise the pass stops: a
-/// workspace on an unmounted volume is never dropped), and indexed
-/// workspaces the views no longer name are added when they are present.
+/// workspace on an unmounted volume is never dropped). Indexed workspaces
+/// the views no longer name are added when present; one whose directory is
+/// gone is a stale index entry (JJ keeps the entries of forgotten
+/// workspaces), but one present with an unreadable checkout stops the pass.
 pub(crate) fn discover_workspaces(
     repo: &Path,
     heads: &BTreeSet<String>,
@@ -553,10 +590,13 @@ pub(crate) fn discover_workspaces(
         workspaces.push(read_workspace(name, root)?);
     }
     for (name, root) in &indexed {
-        if !named.contains(name)
-            && let Ok(workspace) = read_workspace(name, root)
-        {
-            workspaces.push(workspace);
+        if named.contains(name) {
+            continue;
+        }
+        match read_workspace(name, root) {
+            Ok(workspace) => workspaces.push(workspace),
+            Err(WalkError::WorkspaceMissing) => {}
+            Err(error) => return Err(error),
         }
     }
     Ok(workspaces)
@@ -697,16 +737,16 @@ fn count_operation_files(repo: &Path) -> Option<u64> {
     Some(count)
 }
 
-/// Drop all but the newest `keep` operations, never one of `pinned`.
-pub(crate) type AbandonHook<'a> = dyn FnMut(u64, &BTreeSet<String>) -> Result<Abandon, String> + 'a;
+/// Drop all but the newest `keep` operations, never one of `pinned` (the
+/// operations of `workspaces`), refusing while any of them is busy.
+pub(crate) type AbandonHook<'a> =
+    dyn FnMut(u64, &BTreeSet<String>, &[Workspace]) -> Result<Abandon, String> + 'a;
 
 /// The seams of one pass.
 pub(crate) struct Hooks<'a> {
     pub(crate) abandon: &'a mut AbandonHook<'a>,
     pub(crate) before_unlink: &'a mut dyn FnMut(Option<Instant>) -> bool,
     pub(crate) after_unlink: &'a mut dyn FnMut(u64),
-    /// Called once the steps that need the broker's JJ workspace lock end.
-    pub(crate) release_lock: &'a mut dyn FnMut(),
 }
 
 /// Where one pass reads and writes.
@@ -742,8 +782,7 @@ fn write_marker(marker: &Path, now: SystemTime) -> std::io::Result<()> {
     replace_file(marker, now_ms(now).to_string().as_bytes())
 }
 
-/// One pass. The caller holds the broker's JJ workspace lock until
-/// `hooks.release_lock` is called.
+/// One pass. Only `hooks.abandon` takes the broker's JJ workspace lock.
 pub(crate) fn trim(
     paths: &Paths<'_>,
     settings: &Settings,
@@ -752,8 +791,7 @@ pub(crate) fn trim(
     hooks: &mut Hooks<'_>,
 ) -> TrimSummary {
     let mut summary = TrimSummary::new(settings.mode);
-    let prepared = locked_steps(paths, settings, now, hooks, &mut summary);
-    (hooks.release_lock)();
+    let prepared = prepare(paths, settings, now, hooks, &mut summary);
     let Some((mut protected, workspaces)) = prepared else {
         return summary;
     };
@@ -792,7 +830,7 @@ pub(crate) fn trim(
 
 /// Restore, walk, remap and (when due) abandon. `None` when the pass must
 /// stop.
-fn locked_steps(
+fn prepare(
     paths: &Paths<'_>,
     settings: &Settings,
     now: SystemTime,
@@ -836,7 +874,7 @@ fn locked_steps(
     summary.workspaces = workspaces.len() as u64;
     summary.reachable_operations = reachable.operation_count();
     // Every pass: a remap an earlier pass could not finish is retried.
-    remap_all(repo, &mut workspaces, &reachable, settings.mode, summary);
+    remap_all(repo, &mut workspaces, &reachable, settings, summary);
     if summary.reachable_operations <= settings.trigger() {
         return Some((reachable, workspaces));
     }
@@ -862,27 +900,37 @@ fn locked_steps(
     }
     let abandoned = {
         let _span = crate::phase_telemetry::span("jj_op_history_abandon");
-        (hooks.abandon)(settings.keep, &pinned)
+        (hooks.abandon)(settings.keep, &pinned, &workspaces)
     };
-    match abandoned {
-        Ok(Abandon::Abandoned) => {}
-        Ok(Abandon::Pinned) => {
-            // Nothing was abandoned: the earlier record stands.
-            let restored = match &previous {
-                Some(bytes) => replace_file(paths.marker, bytes),
-                None => std::fs::remove_file(paths.marker),
-            };
-            crate::warn_unrecorded("restore the JJ abandon record", restored);
-            summary.abandon = Some("pinned".into());
-            return Some((reachable, workspaces));
-        }
+    let not_abandoned = match abandoned {
+        Ok(Abandon::Abandoned) => None,
+        Ok(Abandon::Pinned) => Some("pinned"),
+        Ok(Abandon::Refused(reason)) => Some(reason),
         Err(error) => {
             summary.abandon = Some("failed".into());
             crate::warn_unrecorded("trim the JJ operation history", Err::<(), _>(error));
             return Some((reachable, workspaces));
         }
+    };
+    if let Some(outcome) = not_abandoned {
+        // Nothing was abandoned: the earlier record stands.
+        let restored = match &previous {
+            Some(bytes) => replace_file(paths.marker, bytes),
+            None => std::fs::remove_file(paths.marker),
+        };
+        crate::warn_unrecorded("restore the JJ abandon record", restored);
+        summary.abandon = Some(outcome.into());
+        return Some((reachable, workspaces));
     }
     summary.abandon = Some("abandoned".into());
+    // An operation another process committed on the old history while JJ
+    // rewrote it is a second head whose only common ancestor with the new
+    // one may be the root: JJ merges them on its next command. Leave the
+    // record (the next passes wait) and delete nothing now.
+    if !matches!(read_heads(repo), Ok(heads) if heads.len() == 1) {
+        summary.abandon = Some("concurrent_head".into());
+        return None;
+    }
     let rewalked = {
         let _span = crate::phase_telemetry::span("jj_op_history_walk");
         Protected::from_heads(repo)
@@ -897,7 +945,7 @@ fn locked_steps(
     let before = summary.reachable_operations;
     summary.reachable_operations = after.operation_count();
     summary.operations_abandoned = before.saturating_sub(summary.reachable_operations);
-    remap_all(repo, &mut workspaces, &after, settings.mode, summary);
+    remap_all(repo, &mut workspaces, &after, settings, summary);
     Some((after, workspaces))
 }
 
@@ -955,57 +1003,72 @@ fn twins(repo: &Path, reachable: &Protected) -> Twins {
 }
 
 /// Move every workspace whose recorded operation no head reaches to its
-/// rewritten twin; dry: count those that would move.
+/// rewritten twin; dry: count those that would move. A workspace whose
+/// working copy was busy is tried again, up to `settings.remap_attempts`
+/// sweeps `settings.remap_gap` apart, so a remap right after an abandon
+/// does not leave it unloadable until the next pass.
 fn remap_all(
     repo: &Path,
     workspaces: &mut [Workspace],
     reachable: &Protected,
-    mode: Mode,
+    settings: &Settings,
     summary: &mut TrimSummary,
 ) {
     summary.workspaces_remapped = 0;
     summary.workspaces_unmapped = 0;
-    if workspaces
-        .iter()
-        .all(|workspace| reachable.operations.contains(&workspace.operation))
-    {
+    let mut pending: Vec<usize> = (0..workspaces.len())
+        .filter(|at| !reachable.operations.contains(&workspaces[*at].operation))
+        .collect();
+    if pending.is_empty() {
         return;
     }
     let _span = crate::phase_telemetry::span("jj_op_history_remap");
     let twins = twins(repo, reachable);
-    let deadline = Instant::now() + REMAP_BUDGET;
-    for workspace in workspaces.iter_mut() {
-        if reachable.operations.contains(&workspace.operation) {
-            continue;
+    let mut unmapped = 0;
+    for attempt in 0..settings.remap_attempts.max(1) {
+        if attempt > 0 {
+            std::thread::sleep(settings.remap_gap);
         }
-        let moved = match mode {
-            Mode::DryRun => {
-                let twin = read_operation(repo, &workspace.operation)
-                    .and_then(|operation| operation.twin_key())
-                    .and_then(|key| twins.get(&key).cloned().flatten());
-                if twin.is_some() {
-                    Remap::Moved
-                } else {
-                    Remap::Unmapped
+        let deadline = Instant::now() + REMAP_BUDGET;
+        let mut busy = Vec::new();
+        for at in pending {
+            let workspace = &mut workspaces[at];
+            let moved = match settings.mode {
+                Mode::DryRun => {
+                    let twin = read_operation(repo, &workspace.operation)
+                        .and_then(|operation| operation.twin_key())
+                        .and_then(|key| twins.get(&key).cloned().flatten());
+                    if twin.is_some() {
+                        Remap::Moved
+                    } else {
+                        Remap::Unmapped
+                    }
                 }
-            }
-            Mode::Apply => remap_workspace(repo, workspace, reachable, &twins, deadline),
-        };
-        match moved {
-            Remap::Current => {}
-            Remap::Moved => {
-                summary.workspaces_remapped += 1;
-                if mode == Mode::Apply
-                    && let Some((twin, _)) = read_bounded(&workspace.checkout())
-                        .as_deref()
-                        .and_then(checkout_operation)
-                {
-                    workspace.operation = twin;
+                Mode::Apply => remap_workspace(repo, workspace, reachable, &twins, deadline),
+            };
+            match moved {
+                Remap::Current => {}
+                Remap::Moved => {
+                    summary.workspaces_remapped += 1;
+                    if settings.mode == Mode::Apply
+                        && let Some((twin, _)) = read_bounded(&workspace.checkout())
+                            .as_deref()
+                            .and_then(checkout_operation)
+                    {
+                        workspace.operation = twin;
+                    }
                 }
+                Remap::Busy => busy.push(at),
+                Remap::Unmapped => unmapped += 1,
             }
-            Remap::Unmapped => summary.workspaces_unmapped += 1,
         }
+        pending = busy;
+        if pending.is_empty() {
+            break;
+        }
+        crate::phase_telemetry::add("jj_op_history_remap_busy_retry", Duration::ZERO);
     }
+    summary.workspaces_unmapped = unmapped + pending.len() as u64;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1013,9 +1076,12 @@ enum Remap {
     /// Already at a reachable operation.
     Current,
     Moved,
-    /// No unique twin, an unreadable file, a link, or a busy working copy:
-    /// the workspace keeps its history (protected), blocks abandoning, and
-    /// is tried again on the next pass.
+    /// The working copy's lock stayed busy (or could not be taken): tried
+    /// again within the pass.
+    Busy,
+    /// No unique twin, an unreadable file or a link: the workspace keeps
+    /// its history (protected), blocks abandoning, and is tried again on
+    /// the next pass.
     Unmapped,
 }
 
@@ -1063,7 +1129,7 @@ fn remap_workspace(
         }
         Remap::Moved
     })
-    .unwrap_or(Remap::Unmapped)
+    .unwrap_or(Remap::Busy)
 }
 
 /// Options that never follow a link at the final path component.
@@ -1348,6 +1414,12 @@ fn delete_unprotected(
                 summary.rule.keep("pass_cap");
                 continue;
             }
+            // Pace first: the pacer may wait, and the identity check below
+            // must be the last look before the move.
+            if settings.mode == Mode::Apply && !(hooks.before_unlink)(Some(deadline)) {
+                summary.rule.keep("paced");
+                continue;
+            }
             if !regular_file(&candidate.path)
                 .is_some_and(|metadata| Identity::of(&metadata) == candidate.identity)
             {
@@ -1358,18 +1430,29 @@ fn delete_unprotected(
                 count_deleted(summary, candidate);
                 continue;
             }
-            if !(hooks.before_unlink)(Some(deadline)) {
-                summary.rule.keep("paced");
+            #[cfg(test)]
+            tests::before_move(&candidate.path);
+            let held = quarantine(repo, candidate.kind).join(&candidate.id);
+            match std::fs::rename(&candidate.path, &held) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    summary.rule.keep("remove_failed");
+                    continue;
+                }
+            }
+            // JJ may have rewritten the (content-addressed) file between the
+            // check and the move: what moved must be what was chosen.
+            if !regular_file(&held)
+                .is_some_and(|metadata| Identity::of(&metadata) == candidate.identity)
+            {
+                if restore_one(repo, candidate.kind, &candidate.id).is_ok() {
+                    summary.quarantine_restored += 1;
+                }
+                summary.rule.keep("changed");
                 continue;
             }
-            match std::fs::rename(
-                &candidate.path,
-                quarantine(repo, candidate.kind).join(&candidate.id),
-            ) {
-                Ok(()) => moved.push(candidate),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => summary.rule.keep("remove_failed"),
-            }
+            moved.push(candidate);
         }
         if moved.is_empty() {
             continue;
@@ -1429,13 +1512,62 @@ pub(crate) fn cut_spares(
     Ok(!pinned.iter().any(|id| doomed.operations.contains(id)))
 }
 
+/// Whether a working copy's lock is held right now (one non-blocking try,
+/// with JJ's protocol); a link or an unusable directory counts as busy.
+fn working_copy_busy(workspace: &Workspace) -> bool {
+    let working_copy = Workspace::working_copy(&workspace.root);
+    if !real_directory(&workspace.root.join(".jj")) || !real_directory(&working_copy) {
+        return true;
+    }
+    with_working_copy_lock(
+        &working_copy.join("working_copy.lock"),
+        Duration::ZERO,
+        || (),
+    )
+    .is_none()
+}
+
+/// The last checks before `run` abandons, done while the caller holds the
+/// broker's JJ workspace lock: no working copy is locked by a JJ command,
+/// and the operation heads are still exactly `listed` (the single head the
+/// cut was chosen from). JJ commits an operation on the head it loaded, so
+/// one committed on the old history during the rewrite becomes a second
+/// head; these checks narrow that window and the caller detects the rest.
+pub(crate) fn guarded_abandon(
+    repo: &Path,
+    listed: &BTreeSet<String>,
+    workspaces: &[Workspace],
+    run: impl FnOnce() -> Result<(), String>,
+) -> Result<Abandon, String> {
+    if workspaces.iter().any(working_copy_busy) {
+        return Ok(Abandon::Refused("working_copy_busy"));
+    }
+    if read_heads(repo).ok().as_ref() != Some(listed) {
+        return Ok(Abandon::Refused("heads_moved"));
+    }
+    run()?;
+    Ok(Abandon::Abandoned)
+}
+
 /// Drop all but the newest `keep` operations of the repository at
 /// `main_root` with JJ itself, cutting below every operation in `pinned`.
+/// Lists and chooses the cut without the broker's JJ workspace lock, then
+/// holds it only for [`guarded_abandon`]; `held` receives how long.
 pub(crate) fn abandon_with_jj(
     main_root: &Path,
     keep: u64,
     pinned: &BTreeSet<String>,
+    workspaces: &[Workspace],
+    held: &mut Duration,
 ) -> Result<Abandon, String> {
+    let repo = main_root.join(".jj").join("repo");
+    let Ok(heads) = read_heads(&repo) else {
+        return Ok(Abandon::Refused("heads_moved"));
+    };
+    if heads.len() != 1 {
+        // JJ merges divergent heads on its next command; wait for that.
+        return Ok(Abandon::Refused("multiple_heads"));
+    }
     let listed = crate::vcs::run_jj_in_canonical_checkout_within(
         main_root,
         &[
@@ -1454,43 +1586,50 @@ pub(crate) fn abandon_with_jj(
         .map(str::trim)
         .filter(|line| is_id(line) && !is_root(line))
         .collect();
+    // Newest first: the listing must start at the head read before it.
+    if ids.first().is_none_or(|first| !heads.contains(*first)) {
+        return Ok(Abandon::Refused("heads_moved"));
+    }
     let Some(cut) = choose_cut(&ids, keep, pinned) else {
         return Ok(Abandon::Pinned);
     };
     let cutoff = ids[cut];
-    let spared = cut_spares(&main_root.join(".jj").join("repo"), cutoff, pinned)
+    let spared = cut_spares(&repo, cutoff, pinned)
         .map_err(|error| format!("cannot walk below the cut: {}", error.reason()))?;
     if !spared {
         return Ok(Abandon::Pinned);
     }
-    crate::vcs::run_jj_in_canonical_checkout_within(
-        main_root,
-        &[
-            "--ignore-working-copy",
-            "op",
-            "abandon",
-            &format!("..{cutoff}"),
-        ],
-        ABANDON_LIMIT,
-    )
-    .map(|_| Abandon::Abandoned)
-}
-
-/// One locked pass on the repository at `main_root` (`.jj/repo` below it).
-pub(crate) fn run_pass(main_root: &Path, settings: &Settings, deadline: Instant) -> TrimSummary {
-    let repo = main_root.join(".jj").join("repo");
-    let marker = main_root.join(".aethyme").join("run").join(ABANDON_MARKER);
     let lock = {
         let _span = crate::phase_telemetry::span("jj_op_history_lock_wait");
         crate::vcs::jj_workspace_lock_within(main_root, WORKSPACE_LOCK_WAIT)
     };
     let Ok(lock) = lock else {
-        let mut summary = TrimSummary::new(settings.mode);
-        summary.rule.skip("workspace_lock_busy");
-        return summary;
+        return Ok(Abandon::Refused("workspace_lock_busy"));
     };
     let held_since = Instant::now();
-    let mut lock = Some(lock);
+    let abandoned = guarded_abandon(&repo, &heads, workspaces, || {
+        crate::vcs::run_jj_in_canonical_checkout_within(
+            main_root,
+            &[
+                "--ignore-working-copy",
+                "op",
+                "abandon",
+                &format!("..{cutoff}"),
+            ],
+            ABANDON_LIMIT,
+        )
+        .map(|_| ())
+    });
+    drop(lock);
+    *held = held_since.elapsed();
+    crate::phase_telemetry::add("jj_op_history_lock_held", *held);
+    abandoned
+}
+
+/// One pass on the repository at `main_root` (`.jj/repo` below it).
+pub(crate) fn run_pass(main_root: &Path, settings: &Settings, deadline: Instant) -> TrimSummary {
+    let repo = main_root.join(".jj").join("repo");
+    let marker = main_root.join(".aethyme").join("run").join(ABANDON_MARKER);
     let mut held = Duration::ZERO;
     let mut summary = trim(
         &Paths {
@@ -1501,15 +1640,11 @@ pub(crate) fn run_pass(main_root: &Path, settings: &Settings, deadline: Instant)
         SystemTime::now(),
         deadline,
         &mut Hooks {
-            abandon: &mut |keep, pinned| abandon_with_jj(main_root, keep, pinned),
+            abandon: &mut |keep, pinned, workspaces| {
+                abandon_with_jj(main_root, keep, pinned, workspaces, &mut held)
+            },
             before_unlink: &mut crate::gc::unattended_pacing::before_unattended_unlink,
             after_unlink: &mut crate::gc::unattended_pacing::after_unattended_unlink,
-            release_lock: &mut || {
-                if lock.take().is_some() {
-                    held = held_since.elapsed();
-                    crate::phase_telemetry::add("jj_op_history_lock_held", held);
-                }
-            },
         },
     );
     summary.lock_held_ms = held.as_millis() as u64;

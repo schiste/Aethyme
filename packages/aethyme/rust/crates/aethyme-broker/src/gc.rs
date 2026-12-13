@@ -10266,7 +10266,7 @@ impl Broker {
         self.run_snapshot_backfill_lane();
         // Git's rerere cache, which Git itself prunes only in `git gc`: once an hour.
         self.run_rerere_cache_lane();
-        // JJ.s operation history, which JJ never trims: keep the newest
+        // JJ's operation history, which JJ never trims: keep the newest
         // operations, delete unreachable op-store files. Rare and paced.
         self.run_jj_op_history_lane();
         // Gate logs older than 24 h that no gate result row names: once an hour.

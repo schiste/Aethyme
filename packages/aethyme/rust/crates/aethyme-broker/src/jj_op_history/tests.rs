@@ -4,6 +4,19 @@ use std::cell::RefCell;
 use std::process::Command;
 
 const OLD: Duration = Duration::from_secs(3 * 3600);
+
+thread_local! {
+    /// Runs between a file's last identity check and its move.
+    static BEFORE_MOVE: RefCell<Option<Box<dyn FnMut(&Path)>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn before_move(path: &Path) {
+    BEFORE_MOVE.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook(path);
+        }
+    });
+}
 const ROOT: &str = "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
 
 /// A 64-byte id (128 hex) whose sort order follows `tag`.
@@ -231,7 +244,7 @@ impl Fixture {
             keep,
             mode,
             1,
-            &mut |_, _| panic!("no abandon expected"),
+            &mut |_, _, _| panic!("no abandon expected"),
             &mut |_| true,
         )
     }
@@ -246,6 +259,8 @@ impl Fixture {
     ) -> TrimSummary {
         let mut settings = Settings::new(keep, mode);
         settings.recheck_every = recheck_every;
+        settings.remap_attempts = 2;
+        settings.remap_gap = Duration::from_millis(10);
         trim(
             &Paths {
                 repo: &self.repo,
@@ -258,7 +273,6 @@ impl Fixture {
                 abandon,
                 before_unlink: before,
                 after_unlink: &mut |_| {},
-                release_lock: &mut || {},
             },
         )
     }
@@ -519,7 +533,7 @@ fn an_operation_written_mid_pass_keeps_what_it_reaches() {
         2,
         Mode::Apply,
         1,
-        &mut |_, _| panic!("no abandon"),
+        &mut |_, _, _| panic!("no abandon"),
         &mut |_| {
             calls += 1;
             if calls == 1 {
@@ -552,7 +566,7 @@ fn a_quarantined_file_a_new_head_names_is_put_back() {
         2,
         Mode::Apply,
         64,
-        &mut |_, _| panic!("no abandon"),
+        &mut |_, _, _| panic!("no abandon"),
         &mut |_| {
             calls += 1;
             if calls == 1 {
@@ -652,7 +666,7 @@ fn abandoning_remaps_every_workspace_and_waits_before_deleting() {
         1,
         Mode::Apply,
         1,
-        &mut |keep, pinned| {
+        &mut |keep, pinned, _| {
             assert_eq!(keep, 1);
             pinned_seen = pinned.clone();
             twins = Some(rewrite_c_and_d(&fixture, &c, &d));
@@ -753,7 +767,7 @@ fn a_remap_that_timed_out_is_retried_and_blocks_abandoning_meanwhile() {
         1,
         Mode::Apply,
         1,
-        &mut |_, _| {
+        &mut |_, _, _| {
             twins = Some(rewrite_c_and_d(&fixture, &c, &d));
             Ok(Abandon::Abandoned)
         },
@@ -787,7 +801,7 @@ fn a_remap_that_timed_out_is_retried_and_blocks_abandoning_meanwhile() {
         1,
         Mode::Apply,
         1,
-        &mut |_, _| Ok(Abandon::Pinned),
+        &mut |_, _, _| Ok(Abandon::Pinned),
         &mut |_| true,
     );
     assert_eq!(summary.workspaces_remapped, 1, "{summary:?}");
@@ -805,7 +819,7 @@ fn a_pinned_history_abandons_nothing_but_still_deletes_orphans() {
         1,
         Mode::Apply,
         1,
-        &mut |_, pinned| {
+        &mut |_, pinned, _| {
             assert!(pinned.contains(&a));
             Ok(Abandon::Pinned)
         },
@@ -882,7 +896,7 @@ fn a_busy_working_copy_is_left_unmapped() {
         Instant::now() + Duration::from_secs(1),
     );
 
-    assert_eq!(remapped, Remap::Unmapped);
+    assert_eq!(remapped, Remap::Busy);
     assert_eq!(fixture.recorded("default"), c);
 }
 
@@ -968,7 +982,7 @@ fn a_planted_link_at_a_temporary_or_lock_name_is_never_followed() {
     let victim = fixture.main.parent().unwrap().join("victim");
     std::fs::write(&victim, b"keep me").unwrap();
     std::os::unix::fs::symlink(&victim, working_copy.join("working_copy.lock")).unwrap();
-    assert_eq!(remap(&fixture, &after, &workspace), Remap::Unmapped);
+    assert_eq!(remap(&fixture, &after, &workspace), Remap::Busy);
     assert_eq!(fixture.recorded("default"), c);
     assert_eq!(std::fs::read(&victim).unwrap(), b"keep me");
     assert!(
@@ -977,6 +991,205 @@ fn a_planted_link_at_a_temporary_or_lock_name_is_never_followed() {
             .file_type()
             .is_symlink()
     );
+}
+
+/// An indexed workspace the views no longer name: gone from disk, it is a
+/// stale index entry; present with an unreadable checkout, it stops the pass.
+#[test]
+fn an_indexed_workspace_with_an_unreadable_checkout_stops_the_pass() {
+    let (fixture, [a, _, _]) = chain();
+    fixture.record("stale", &a);
+    std::fs::remove_dir_all(fixture.root_of("stale")).unwrap();
+    fixture.record("spare", &a);
+    let lost = fixture.op("b1", &[&a], true);
+    fixture.op("b2", &[&a], true);
+    std::fs::write(
+        fixture.root_of("spare").join(".jj/working_copy/checkout"),
+        b"\x12\xff",
+    )
+    .unwrap();
+
+    let summary = fixture.pass(2, Mode::Apply);
+
+    assert_eq!(
+        summary.rule.skipped.as_deref(),
+        Some("workspace_checkout_unreadable"),
+        "{summary:?}"
+    );
+    assert!(fixture.exists(&lost));
+
+    // Readable again: the stale entry alone does not stop the pass.
+    fixture.record("spare", &a);
+    let summary = fixture.pass(2, Mode::Apply);
+    assert_eq!(summary.rule.skipped, None, "{summary:?}");
+    assert_eq!(summary.workspaces, 2, "{summary:?}");
+}
+
+/// A JJ command holding a working copy's lock refuses the abandon before JJ
+/// runs.
+#[cfg(unix)]
+#[test]
+fn a_locked_working_copy_refuses_the_abandon() {
+    let (fixture, [_, _, _, d]) = chain_of_four();
+    let workspaces = discover_workspaces(&fixture.repo, &BTreeSet::from([d.clone()])).unwrap();
+    let lock = fixture
+        .root_of("second")
+        .join(".jj/working_copy/working_copy.lock");
+    let held = std::fs::File::create(&lock).unwrap();
+    held.lock().unwrap();
+
+    let outcome = guarded_abandon(
+        &fixture.repo,
+        &BTreeSet::from([d.clone()]),
+        &workspaces,
+        || panic!("JJ must not run while a working copy is locked"),
+    );
+
+    assert_eq!(outcome, Ok(Abandon::Refused("working_copy_busy")));
+    drop(held);
+    let _ = std::fs::remove_file(&lock);
+    let mut ran = false;
+    let outcome = guarded_abandon(&fixture.repo, &BTreeSet::from([d]), &workspaces, || {
+        ran = true;
+        Ok(())
+    });
+    assert_eq!(outcome, Ok(Abandon::Abandoned));
+    assert!(ran);
+}
+
+/// Heads that moved since the listing refuse the abandon before JJ runs.
+#[test]
+fn heads_that_moved_since_the_listing_refuse_the_abandon() {
+    let (fixture, [_, _, c, d]) = chain_of_four();
+    let workspaces = discover_workspaces(&fixture.repo, &BTreeSet::from([d.clone()])).unwrap();
+
+    let outcome = guarded_abandon(&fixture.repo, &BTreeSet::from([c]), &workspaces, || {
+        panic!("JJ must not run after the heads moved")
+    });
+
+    assert_eq!(outcome, Ok(Abandon::Refused("heads_moved")));
+}
+
+/// An operation committed on the old history while JJ rewrote it leaves two
+/// heads: the pass records `concurrent_head`, keeps the abandon record, and
+/// deletes and remaps nothing.
+#[test]
+fn an_operation_landing_during_the_abandon_stops_the_pass() {
+    let (fixture, [a, b, c, d]) = chain_of_four();
+    let orphan = fixture.op("b1", &[&a], true);
+    let summary = fixture.pass_with(
+        1,
+        Mode::Apply,
+        1,
+        &mut |_, _, _| {
+            let (_, d2) = rewrite_c_and_d(&fixture, &c, &d);
+            let late = fixture.op("c9", &[&d], false);
+            fixture.heads(&[&d2, &late]);
+            Ok(Abandon::Abandoned)
+        },
+        &mut |_| panic!("nothing is deleted after a concurrent head"),
+    );
+
+    assert_eq!(
+        summary.abandon.as_deref(),
+        Some("concurrent_head"),
+        "{summary:?}"
+    );
+    assert!(fixture.marker.exists(), "the abandon record stays");
+    assert_eq!(fixture.recorded("second"), c);
+    assert!(
+        [&a, &b, &c, &d, &orphan]
+            .iter()
+            .all(|op| fixture.exists(op))
+    );
+}
+
+/// A file JJ rewrites under the same name between the identity check and
+/// the move is put back, not deleted.
+#[test]
+fn a_file_replaced_between_the_check_and_the_move_is_put_back() {
+    let (fixture, [a, _, _]) = chain();
+    let lost = fixture.op("b1", &[&a], true);
+    let lost_view = fixture.view_of(&lost);
+    fixture.op("b2", &[&a], true);
+    let view_path = fixture.repo.join("op_store/views").join(&lost_view);
+    let target = view_path.clone();
+    BEFORE_MOVE.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |path: &Path| {
+            if path == target {
+                // Same name, a new file (new inode and time).
+                std::fs::remove_file(path).unwrap();
+                std::fs::write(path, b"rewritten").unwrap();
+            }
+        }));
+    });
+
+    let summary = fixture.pass(2, Mode::Apply);
+    BEFORE_MOVE.with(|hook| *hook.borrow_mut() = None);
+
+    assert_eq!(
+        std::fs::read(&view_path).unwrap(),
+        b"rewritten",
+        "{summary:?}"
+    );
+    assert!(
+        summary.rule.kept_by_reason.contains_key("changed"),
+        "{summary:?}"
+    );
+    assert_eq!(restore_quarantine(&fixture.repo), Ok(0));
+}
+
+/// A working copy busy for a moment after the abandon is remapped by a
+/// later sweep of the same pass.
+#[cfg(unix)]
+#[test]
+fn a_briefly_busy_working_copy_is_remapped_within_the_pass() {
+    let (fixture, [_, _, c, d]) = chain_of_four();
+    let lock = fixture
+        .root_of("second")
+        .join(".jj/working_copy/working_copy.lock");
+    let mut twins = None;
+    let mut holder = None;
+    let mut settings = Settings::new(1, Mode::Apply);
+    settings.recheck_every = 1;
+    settings.remap_attempts = 4;
+    settings.remap_gap = Duration::from_millis(500);
+    let summary = trim(
+        &Paths {
+            repo: &fixture.repo,
+            marker: &fixture.marker,
+        },
+        &settings,
+        SystemTime::now(),
+        Instant::now() + Duration::from_secs(60),
+        &mut Hooks {
+            abandon: &mut |_, _, _| {
+                twins = Some(rewrite_c_and_d(&fixture, &c, &d));
+                // A JJ command takes the second working copy's lock for
+                // longer than one remap waits.
+                let held = std::fs::File::create(&lock).unwrap();
+                held.lock().unwrap();
+                let lock = lock.clone();
+                holder = Some(std::thread::spawn(move || {
+                    std::thread::sleep(WORKING_COPY_LOCK_WAIT + Duration::from_millis(300));
+                    let _ = std::fs::remove_file(&lock);
+                    drop(held);
+                }));
+                Ok(Abandon::Abandoned)
+            },
+            before_unlink: &mut |_| true,
+            after_unlink: &mut |_| {},
+        },
+    );
+    holder.unwrap().join().unwrap();
+    let (c2, _) = twins.unwrap();
+
+    assert_eq!(
+        (summary.workspaces_remapped, summary.workspaces_unmapped),
+        (2, 0),
+        "{summary:?}"
+    );
+    assert_eq!(fixture.recorded("second"), c2);
 }
 
 #[test]
@@ -1029,9 +1242,25 @@ fn the_lane_is_gated_and_off_when_keep_is_zero() {
 
 // --- Real JJ -------------------------------------------------------------
 
-/// `jj`, or `None` to skip. `AETHYME_REQUIRE_JJ=1` turns the skip into a
-/// failure, so a host that should run these cannot pass them silently.
+#[cfg(unix)]
+/// `jj`, or `None` to skip. CI's Linux test shards install the pinned JJ
+/// off PATH and name it in `AETHYME_TEST_REAL_JJ`: it is then exposed as
+/// `jj` on PATH (the code under test runs `jj`), and a bad path fails.
+/// `AETHYME_REQUIRE_JJ=1` turns a skip into a failure.
 fn jj_or_skip() -> Option<()> {
+    if let Some(real) = std::env::var_os("AETHYME_TEST_REAL_JJ") {
+        let real = std::fs::canonicalize(&real)
+            .unwrap_or_else(|error| panic!("AETHYME_TEST_REAL_JJ {real:?}: {error}"));
+        let bin = tempfile::tempdir().unwrap().keep();
+        std::os::unix::fs::symlink(&real, bin.join("jj")).unwrap();
+        let mut dirs = vec![bin];
+        dirs.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        // SAFETY: only adds a directory in front of the existing PATH
+        // entries, as `session_freshen`'s real-JJ test does.
+        unsafe { std::env::set_var("PATH", std::env::join_paths(dirs).unwrap()) };
+    }
     let found = Command::new("jj")
         .arg("--version")
         .output()
@@ -1047,6 +1276,7 @@ fn jj_or_skip() -> Option<()> {
     None
 }
 
+#[cfg(unix)]
 fn jj(dir: &Path, config: &Path, args: &[&str]) -> String {
     let output = Command::new("jj")
         .args(args)
@@ -1064,6 +1294,7 @@ fn jj(dir: &Path, config: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
+#[cfg(unix)]
 fn age_store(repo: &Path) {
     for kind in ["operations", "views"] {
         for entry in std::fs::read_dir(repo.join("op_store").join(kind)).unwrap() {
@@ -1075,6 +1306,7 @@ fn age_store(repo: &Path) {
 /// A real colocated repository with a second workspace: the trim abandons,
 /// remaps both workspaces, prunes once the abandon is old enough, and JJ
 /// still works in both afterwards.
+#[cfg(unix)]
 #[test]
 fn a_real_jj_repository_and_its_second_workspace_survive_a_trim() {
     if jj_or_skip().is_none() {
@@ -1130,6 +1362,15 @@ fn a_real_jj_repository_and_its_second_workspace_survive_a_trim() {
         "{first:?}"
     );
     assert_eq!(first.rule.removed, 0, "the abandoning pass deletes nothing");
+    // The broker's JJ workspace lock is held only around the abandon.
+    assert!(
+        first.lock_held_ms > 0 && first.lock_held_ms < ABANDON_LIMIT.as_millis() as u64,
+        "{first:?}"
+    );
+    eprintln!(
+        "real JJ: {} operations abandoned, broker lock held {} ms",
+        first.operations_abandoned, first.lock_held_ms
+    );
     // JJ works in both workspaces right after the remap.
     jj(&second, &config, &["st"]);
     jj(&main, &config, &["st"]);
@@ -1182,10 +1423,9 @@ fn dry_run_measurement() {
         SystemTime::now(),
         Instant::now() + Duration::from_secs(600),
         &mut Hooks {
-            abandon: &mut |_, _| panic!("a dry run never abandons"),
+            abandon: &mut |_, _, _| panic!("a dry run never abandons"),
             before_unlink: &mut |_| panic!("a dry run never unlinks"),
             after_unlink: &mut |_| {},
-            release_lock: &mut || {},
         },
     );
     eprintln!(
