@@ -63,6 +63,7 @@ pub fn by_release<'a>(lines: impl Iterator<Item = &'a str>) -> serde_json::Value
     summarize(lines, |_| {})
 }
 
+/// Share a single JSON parse with the all-release output and byte totals.
 pub(crate) fn summarize<'a>(
     lines: impl Iterator<Item = &'a str>,
     mut observe: impl FnMut(&serde_json::Map<String, serde_json::Value>),
