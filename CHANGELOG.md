@@ -4,6 +4,18 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.245] - 2026-12-13
+
+### Performance
+
+- Full broker status reads only the release history needed for pending requests and recent resolutions. Complete history remains available.
+- Verification checkouts use parallel Git workers on capable hosts and respect an explicit checkout.workers setting.
+- Preparation shortens a repeat cache inventory after a timeout. Recovery and overdue checks keep the full budget.
+
+### Measurement
+
+- Broker metrics parses command history once and reports per-release p90 command latency, time to successful preparation and time to verified submission. Sample counts distinguish measured queue time from unobserved gaps.
+
 ## [0.8.244] - 2026-12-13
 
 ### Fixed
