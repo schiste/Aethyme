@@ -84,6 +84,15 @@ fn commit_edit(worktree: &Path, file: &str, content: &str) {
 
 #[test]
 fn submit_reuses_its_preflight_patch_history_plan_when_inputs_stay_fixed() {
+    assert_submit_patch_history_reads(true, 4);
+}
+
+#[test]
+fn submit_without_consumer_inventory_skips_contract_patch_history_reads() {
+    assert_submit_patch_history_reads(false, 2);
+}
+
+fn assert_submit_patch_history_reads(with_inventory: bool, expected_reads: usize) {
     let tmp = common::FixtureRepository::new();
     init_repo(tmp.path());
     // Submission-plan reuse requires the same canonical origin identity used
@@ -144,6 +153,13 @@ fn submit_reuses_its_preflight_patch_history_plan_when_inputs_stay_fixed() {
     )
     .unwrap();
     sh(&session_worktree, &["add", "--", "src/session-only.py"]);
+    if with_inventory {
+        let path = aethyme_broker::contract_check::DEFAULT_CONSUMERS_DOC;
+        let doc = session_worktree.join(path);
+        std::fs::create_dir_all(doc.parent().unwrap()).unwrap();
+        std::fs::write(doc, "Tracked `aethyme-explore`\n").unwrap();
+        sh(&session_worktree, &["add", "--", path]);
+    }
     sh(&session_worktree, &["commit", "-qm", "edit session"]);
 
     let database_path = broker.store().db_path().to_path_buf();
@@ -246,8 +262,8 @@ fn submit_reuses_its_preflight_patch_history_plan_when_inputs_stay_fixed() {
         })
         .count();
     assert_eq!(
-        patch_history_reads, 4,
-        "contract preflight and submit preflight each read session and integration patch histories once; JSON mode skips the separate human render, and simulation must reuse the submit preflight plan; trace:\n{trace}"
+        patch_history_reads, expected_reads,
+        "inventory={with_inventory}: submit reads both patch histories and contract preflight reads them only with an inventory. JSON skips the human render and simulation reuses the submit plan. Trace:\n{trace}"
     );
 }
 
