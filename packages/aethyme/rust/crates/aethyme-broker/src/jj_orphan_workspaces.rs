@@ -11,8 +11,8 @@
 //! The detached worker runs this lane after the rerere lane. A workspace is
 //! forgotten only when every guard holds ([`judge`]): it is not `default`,
 //! JJ recorded an absolute path for it, that path's volume is mounted, the
-//! path does not exist, and no session the broker still holds (any session
-//! not yet cleaned) records that path as its checkout. A workspace on an
+//! path does not exist, and no open or closed session (one whose cleanup is
+//! not complete) records that path as its checkout. A workspace on an
 //! unmounted volume skips the whole pass. Every guard is judged again under
 //! the JJ workspace lock (the lock `jj workspace add` holds) immediately
 //! before each `jj workspace forget`, which names up to [`BATCH`]
@@ -88,7 +88,11 @@ pub(crate) fn configured_per_pass(main_root: &Path) -> usize {
     let Ok(root) = toml::from_str::<toml::Value>(&text) else {
         return 0;
     };
-    parse_per_pass(root.get("cleanup").and_then(|cleanup| cleanup.get(CONFIG_KEY))).unwrap_or(0)
+    parse_per_pass(
+        root.get("cleanup")
+            .and_then(|cleanup| cleanup.get(CONFIG_KEY)),
+    )
+    .unwrap_or(0)
 }
 
 /// One workspace as JJ's head view names it.
@@ -223,7 +227,7 @@ pub(crate) fn volume_root_mounted(root: &Path) -> bool {
     }
 }
 
-/// The real host, with the checkout paths of every session not yet cleaned.
+/// The real host, with the checkout paths of every open or closed session.
 pub(crate) struct HostProbe {
     owned: BTreeSet<PathBuf>,
 }
@@ -329,40 +333,93 @@ pub(crate) fn plan(
     }
 }
 
+/// What a batch re-reads under the JJ workspace lock: the head view's
+/// name-to-root pairs and the checkout paths of open or closed sessions.
+pub(crate) struct Fresh {
+    pub(crate) listing: BTreeMap<String, Option<PathBuf>>,
+    pub(crate) owned: HostProbe,
+}
+
+impl Fresh {
+    pub(crate) fn new(workspaces: Vec<RecordedWorkspace>, owned: Vec<PathBuf>) -> Self {
+        Self {
+            listing: workspaces
+                .into_iter()
+                .map(|workspace| (workspace.name, workspace.root))
+                .collect(),
+            owned: HostProbe::new(owned),
+        }
+    }
+}
+
 /// Forgets named workspaces while holding the JJ workspace lock.
 pub(crate) trait Forgetter {
-    /// Take the lock, run `decide`, forget the names it returns (one call)
-    /// and release the lock; the names forgotten.
+    /// Take the lock, re-read the [`Fresh`] state, run `decide` on it,
+    /// forget the names it returns (one call) and release the lock; the
+    /// names forgotten.
     fn forget_locked(
         &mut self,
-        decide: &mut dyn FnMut() -> Vec<String>,
+        decide: &mut dyn FnMut(&Fresh) -> Vec<String>,
     ) -> Result<Vec<String>, String>;
 }
 
-/// The real forgetter: `jj workspace forget <names>...` in the canonical
-/// checkout, under the workspace lock, bounded in time.
+/// The real forgetter: under the workspace lock, list the head view and
+/// read the sessions again, then `jj --ignore-working-copy workspace forget
+/// -- <names>...` in the canonical checkout, bounded in time. Forgetting
+/// edits only the view: no working copy is snapshotted and Git's HEAD and
+/// refs are not imported.
 pub(crate) struct JjForgetter<'a> {
     pub(crate) main_root: &'a Path,
+    pub(crate) sessions: &'a dyn Fn() -> Result<Vec<PathBuf>, String>,
 }
 
 impl Forgetter for JjForgetter<'_> {
     fn forget_locked(
         &mut self,
-        decide: &mut dyn FnMut() -> Vec<String>,
+        decide: &mut dyn FnMut(&Fresh) -> Vec<String>,
     ) -> Result<Vec<String>, String> {
         let main_root = self.main_root;
+        let sessions = self.sessions;
         crate::vcs::with_workspace_lock_within(main_root, LOCK_WAIT, || {
-            let names = decide();
+            let fresh = Fresh::new(list_workspaces(main_root)?, sessions()?);
+            let names = decide(&fresh);
             if names.is_empty() {
                 return Ok(names);
             }
             let _span = crate::phase_telemetry::span("jj_orphan_workspace_forget_batch");
-            let mut args = vec!["workspace", "forget", "--"];
+            let mut args = vec!["--ignore-working-copy", "workspace", "forget", "--"];
             args.extend(names.iter().map(String::as_str));
             crate::vcs::run_jj_in_canonical_checkout_within(main_root, &args, FORGET_BATCH_LIMIT)
                 .map(|_| names)
         })?
     }
+}
+
+/// The verdict on one planned orphan under the lock: its name must still
+/// name the judged root, no session may record that root now, and the rule
+/// must still hold.
+pub(crate) fn judge_again(
+    orphan: &JjOrphanWorkspace,
+    fresh: &Fresh,
+    probe: &impl Probe,
+) -> Verdict {
+    match fresh.listing.get(&orphan.name) {
+        None => return Verdict::Keep("no_longer_listed"),
+        Some(root) if root.as_deref() != Some(orphan.path.as_path()) => {
+            return Verdict::Keep("changed_since_listing");
+        }
+        Some(_) => {}
+    }
+    if fresh.owned.owned_by_session(&orphan.path) {
+        return Verdict::Keep("owned_by_session");
+    }
+    judge(
+        &RecordedWorkspace {
+            name: orphan.name.clone(),
+            root: Some(orphan.path.clone()),
+        },
+        probe,
+    )
 }
 
 /// Forget the planned orphans: at most `per_pass`, [`BATCH`] per call,
@@ -391,20 +448,15 @@ pub(crate) fn forget_orphans(
             return;
         }
         let mut changed: Vec<&'static str> = Vec::new();
-        let mut decide = || {
+        let mut decide = |fresh: &Fresh| {
+            changed.clear();
             chunk
                 .iter()
-                .filter_map(|orphan| {
-                    let workspace = RecordedWorkspace {
-                        name: orphan.name.clone(),
-                        root: Some(orphan.path.clone()),
-                    };
-                    match judge(&workspace, probe) {
-                        Verdict::Forget => Some(orphan.name.clone()),
-                        Verdict::Keep(reason) => {
-                            changed.push(reason);
-                            None
-                        }
+                .filter_map(|orphan| match judge_again(orphan, fresh, probe) {
+                    Verdict::Forget => Some(orphan.name.clone()),
+                    Verdict::Keep(reason) => {
+                        changed.push(reason);
+                        None
                     }
                 })
                 .collect()
@@ -432,6 +484,24 @@ pub(crate) fn forget_orphans(
     }
 }
 
+/// The marker a failed forget leaves so the next worker run passes at once
+/// instead of waiting out the lane's interval.
+fn due_marker(main_root: &Path) -> PathBuf {
+    main_root.join(".aethyme/run/jj-orphan-workspaces.due")
+}
+
+/// Make the lane due on the next worker run (a removal's forget failed).
+pub(crate) fn request_pass_soon(main_root: &Path) {
+    let marker = due_marker(main_root);
+    if let Some(parent) = marker.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    crate::warn_unrecorded(
+        "ask the JJ orphan workspace rule to run soon",
+        std::fs::write(&marker, b""),
+    );
+}
+
 impl crate::Broker {
     /// One bounded pass of the orphan rule. Cheap when off or not due: a
     /// config read and one meta read.
@@ -448,8 +518,15 @@ impl crate::Broker {
             .flatten()
             .and_then(|text| text.parse::<i64>().ok())
             .is_none_or(|next| next <= now);
-        if !due {
+        let marker = due_marker(self.main_root());
+        let requested = marker.exists();
+        if !due && !requested {
             return None;
+        }
+        if requested {
+            // Consumed before the pass: a forget failing during it asks again.
+            let _ = std::fs::remove_file(&marker);
+            crate::phase_telemetry::add("jj_orphan_workspace_pass_requested", Duration::ZERO);
         }
         let _span = crate::phase_telemetry::span("jj_orphan_workspace_pass");
         // Claim the slot first, so a pass that dies is not retried at once.
@@ -503,6 +580,15 @@ impl crate::Broker {
         self.jj_orphan_workspace_pass(per_pass, true)
     }
 
+    /// The checkout paths of every session whose cleanup is not complete
+    /// (open, stale or closed): each one still owns its path.
+    fn live_session_paths(&self) -> Result<Vec<PathBuf>, String> {
+        self.store_ref()
+            .worktree_paths_not_cleaned()
+            .map(|paths| paths.into_iter().map(PathBuf::from).collect())
+            .map_err(|error| error.to_string())
+    }
+
     fn jj_orphan_workspace_pass(&self, per_pass: usize, dry_run: bool) -> JjOrphanWorkspaceReport {
         let mut report = JjOrphanWorkspaceReport {
             at: crate::clock::epoch_ms(),
@@ -522,15 +608,11 @@ impl crate::Broker {
                 return report;
             }
         };
-        let probe = match self.store_ref().live_sessions() {
-            Ok(sessions) => HostProbe::new(
-                sessions
-                    .into_iter()
-                    .map(|session| PathBuf::from(session.worktree_path)),
-            ),
+        let probe = match self.live_session_paths() {
+            Ok(paths) => HostProbe::new(paths),
             Err(error) => {
                 report.skipped = Some("session_lookup_failed".into());
-                report.error = Some(error.to_string());
+                report.error = Some(error);
                 return report;
             }
         };
@@ -538,8 +620,10 @@ impl crate::Broker {
         if dry_run || report.orphans.is_empty() {
             return report;
         }
+        let sessions = || self.live_session_paths();
         let mut forgetter = JjForgetter {
             main_root: self.main_root(),
+            sessions: &sessions,
         };
         forget_orphans(
             &probe,

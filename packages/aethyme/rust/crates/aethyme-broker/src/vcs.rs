@@ -233,8 +233,9 @@ pub(crate) fn with_workspace_lock_within<T>(
 /// A forget that failed while its checkout was removed anyway: counted and
 /// reported, never a reason to keep the checkout. The background orphan
 /// lane (`jj_orphan_workspaces`) forgets the workspace on a later pass.
-pub(crate) fn record_forget_failure(what: &str, error: &str) {
+pub(crate) fn record_forget_failure(repository_root: &Path, what: &str, error: &str) {
     crate::phase_telemetry::add("jj_workspace_forget_failed", Duration::ZERO);
+    crate::jj_orphan_workspaces::request_pass_soon(repository_root);
     eprintln!(
         "warning: aethyme could not forget the JJ workspace of {what}: {error}; the checkout is removed and the background cleanup forgets the workspace later"
     );

@@ -7593,8 +7593,10 @@ counts attempts that exhausted their wait while the lock was held.
 A forget that fails while a checkout is removed no longer keeps the checkout.
 This covers Git's removal, the trash move, orphan-tree removal, and the trash
 move of an orphaned checkout, which used to skip the forget entirely. The
-failure counts `jj_workspace_forget_failed` and prints one warning, and the
-background lane below forgets the workspace later. The retirement lane still
+failure counts `jj_workspace_forget_failed` and prints one warning. It also
+leaves the marker `.aethyme/run/jj-orphan-workspaces.due`, which makes the
+background lane below run on the next worker run (counter
+`jj_orphan_workspace_pass_requested`) instead of waiting out its interval. The retirement lane still
 defers a registered checkout when the workspace lock is busy at admission
 (`checkout_retirement_jj_deferred`). On the busiest repository 775 of 1,006
 workspaces in the head view named directories that no longer existed.
@@ -7614,19 +7616,28 @@ all of these hold:
   `/media/<user>/<name>` and `/run/media/<user>/<name>` must sit on another
   device than their parent).
 - Nothing exists at the path.
-- No session that is not yet cleaned records the path, compared both as
-  written and with its parent resolved.
+- No open or closed session records the path, compared both as written and
+  with its parent resolved. A closed session is stored with
+  `status = 'cleaned'` and `cleanup_state = 'closed'`, so the check reads both
+  columns.
 
 One workspace on an unmounted volume skips the whole pass
-(`skipped: volume_unmounted`).
+(`skipped: volume_unmounted`). Known limit: the mount check knows only those
+four mount-point layouts. A volume mounted anywhere else counts as part of
+`/`, so for such a path only the existence check guards the forget.
 
 The listing is a read: `jj --ignore-working-copy --at-op @ workspace list`,
 bounded at 60 s. Forgets run in batches of 25 names per
-`jj workspace forget -- <names>`. Each batch takes the JJ workspace lock (the
-lock `jj workspace add` holds) with a 2 s wait and judges every guard again
-under it. A batch is bounded at 120 s and a pass at 180 s. Kept reasons are
-`default`, `no_recorded_path`, `relative_path`, `volume_unmounted`, `present`,
-`owned_by_session`, `pass_cap`, `pass_budget` and `forget_failed`. `skipped`
+`jj --ignore-working-copy workspace forget -- <names>`, which edits only the
+view: no working copy is snapshotted and Git's HEAD and refs are not
+imported. Each batch takes the JJ workspace lock (the lock
+`jj workspace add` holds) with a 2 s wait. Under the lock it lists the view
+again and re-reads the sessions. It forgets a name only if the name still
+maps to the root that was judged, no session records that root now, and
+every guard still holds. A batch is bounded at 120 s and a pass at 180 s.
+Kept reasons are `default`, `no_recorded_path`, `relative_path`,
+`volume_unmounted`, `present`, `owned_by_session`, `no_longer_listed`,
+`changed_since_listing`, `pass_cap`, `pass_budget` and `forget_failed`. `skipped`
 is one of `not_a_jj_repository`, `list_failed`, `session_lookup_failed`,
 `volume_unmounted`, `pass_cap`, `pass_budget` or `forget_failed`.
 

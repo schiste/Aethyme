@@ -983,7 +983,7 @@ Usage:
   aethyme broker cleanup jj-workspaces [--repo <path>] [--json]
       Read-only: list the JJ workspaces the background cleanup would forget
       because their directory is gone (not `default`, volume mounted, no
-      session not yet cleaned recording the path), with kept counts by reason.
+      open or closed session recording the path), with kept counts by reason.
       `[cleanup] forget_orphan_jj_workspaces` (default true) turns the lane
       off with false or 0, or sets its per-pass cap.
   aethyme broker representation scan --session <id> [--json]

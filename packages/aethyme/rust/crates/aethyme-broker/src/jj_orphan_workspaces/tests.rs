@@ -24,22 +24,45 @@ impl Probe for FakeProbe {
 }
 
 /// Records each locked batch; `before_decide` runs as the lock is taken.
+/// The re-read listing is `listing`, or the planned orphans unchanged.
 #[derive(Default)]
 struct FakeForgetter {
     batches: Vec<Vec<String>>,
     fail: bool,
     before_decide: Option<Box<dyn FnMut()>>,
+    listing: Option<Vec<RecordedWorkspace>>,
+    owned: Vec<PathBuf>,
+}
+
+impl FakeForgetter {
+    /// A forgetter whose re-read listing is the planned orphans unchanged.
+    fn mirroring(report: &JjOrphanWorkspaceReport) -> Self {
+        Self {
+            listing: Some(
+                report
+                    .orphans
+                    .iter()
+                    .map(|orphan| RecordedWorkspace {
+                        name: orphan.name.clone(),
+                        root: Some(orphan.path.clone()),
+                    })
+                    .collect(),
+            ),
+            ..Self::default()
+        }
+    }
 }
 
 impl Forgetter for FakeForgetter {
     fn forget_locked(
         &mut self,
-        decide: &mut dyn FnMut() -> Vec<String>,
+        decide: &mut dyn FnMut(&Fresh) -> Vec<String>,
     ) -> Result<Vec<String>, String> {
         if let Some(hook) = self.before_decide.as_mut() {
             hook();
         }
-        let names = decide();
+        let fresh = Fresh::new(self.listing.clone().unwrap_or_default(), self.owned.clone());
+        let names = decide(&fresh);
         if self.fail {
             return Err("jj failed".into());
         }
@@ -140,7 +163,7 @@ fn one_unmounted_volume_skips_the_whole_pass() {
     );
     assert_eq!(report.skipped.as_deref(), Some("volume_unmounted"));
     assert!(report.orphans.is_empty(), "{report:?}");
-    let mut forgetter = FakeForgetter::default();
+    let mut forgetter = FakeForgetter::mirroring(&report);
     forget_orphans(&probe, &mut forgetter, 100, far_deadline(), &mut report);
     assert!(forgetter.batches.is_empty());
 }
@@ -151,7 +174,10 @@ fn volume_roots_are_the_mount_points_of_removable_volumes() {
         volume_root(Path::new("/Volumes/T7/Application Support/pool/w")),
         PathBuf::from("/Volumes/T7")
     );
-    assert_eq!(volume_root(Path::new("/mnt/data/w")), PathBuf::from("/mnt/data"));
+    assert_eq!(
+        volume_root(Path::new("/mnt/data/w")),
+        PathBuf::from("/mnt/data")
+    );
     assert_eq!(
         volume_root(Path::new("/media/me/disk/w")),
         PathBuf::from("/media/me/disk")
@@ -160,7 +186,10 @@ fn volume_roots_are_the_mount_points_of_removable_volumes() {
         volume_root(Path::new("/run/media/me/disk/w")),
         PathBuf::from("/run/media/me/disk")
     );
-    assert_eq!(volume_root(Path::new("/Users/me/pool/w")), PathBuf::from("/"));
+    assert_eq!(
+        volume_root(Path::new("/Users/me/pool/w")),
+        PathBuf::from("/")
+    );
     assert!(volume_root_mounted(Path::new("/")));
     assert!(!volume_root_mounted(Path::new(
         "/Volumes/aethyme-test-volume-that-is-not-mounted"
@@ -200,7 +229,7 @@ fn orphans_are_forgotten_in_batches_and_the_pass_stops_at_its_cap() {
     let mut report = JjOrphanWorkspaceReport::default();
     plan(&orphans(70), &probe, &mut report);
     assert_eq!(report.orphans.len(), 70);
-    let mut forgetter = FakeForgetter::default();
+    let mut forgetter = FakeForgetter::mirroring(&report);
     forget_orphans(&probe, &mut forgetter, 60, far_deadline(), &mut report);
     let sizes: Vec<usize> = forgetter.batches.iter().map(Vec::len).collect();
     assert_eq!(sizes, [BATCH, BATCH, 10]);
@@ -226,9 +255,15 @@ fn a_directory_that_reappears_before_the_forget_is_kept() {
         before_decide: Some(Box::new(move || {
             reappear.present.borrow_mut().insert("/pool/back".into());
         })),
-        ..FakeForgetter::default()
+        ..FakeForgetter::mirroring(&report)
     };
-    forget_orphans(probe.as_ref(), &mut forgetter, 100, far_deadline(), &mut report);
+    forget_orphans(
+        probe.as_ref(),
+        &mut forgetter,
+        100,
+        far_deadline(),
+        &mut report,
+    );
     assert_eq!(forgetter.batches, [vec!["gone".to_string()]]);
     assert_eq!(report.forgotten, ["gone"]);
     assert_eq!(report.kept_by_reason.get("present"), Some(&1));
@@ -241,7 +276,7 @@ fn a_failed_forget_stops_the_pass_and_is_reported() {
     plan(&orphans(30), &probe, &mut report);
     let mut forgetter = FakeForgetter {
         fail: true,
-        ..FakeForgetter::default()
+        ..FakeForgetter::mirroring(&report)
     };
     forget_orphans(&probe, &mut forgetter, 100, far_deadline(), &mut report);
     assert!(report.forgotten.is_empty());
@@ -255,10 +290,75 @@ fn a_spent_budget_forgets_nothing_more() {
     let probe = FakeProbe::default();
     let mut report = JjOrphanWorkspaceReport::default();
     plan(&orphans(3), &probe, &mut report);
-    let mut forgetter = FakeForgetter::default();
+    let mut forgetter = FakeForgetter::mirroring(&report);
     forget_orphans(&probe, &mut forgetter, 100, Instant::now(), &mut report);
     assert!(forgetter.batches.is_empty());
     assert_eq!(report.skipped.as_deref(), Some("pass_budget"));
+}
+
+#[test]
+fn a_name_re_added_at_another_path_mid_pass_is_kept() {
+    let probe = FakeProbe::default();
+    let mut report = JjOrphanWorkspaceReport::default();
+    plan(
+        &[ws("reused", "/pool/old"), ws("gone", "/pool/gone")],
+        &probe,
+        &mut report,
+    );
+    assert_eq!(report.orphans.len(), 2);
+    // A start forgot the stale `reused` and added it again elsewhere.
+    probe.present.borrow_mut().insert("/pool/new".into());
+    let mut forgetter = FakeForgetter {
+        listing: Some(vec![ws("reused", "/pool/new"), ws("gone", "/pool/gone")]),
+        ..FakeForgetter::default()
+    };
+    forget_orphans(&probe, &mut forgetter, 100, far_deadline(), &mut report);
+    assert_eq!(forgetter.batches, [vec!["gone".to_string()]]);
+    assert_eq!(report.kept_by_reason.get("changed_since_listing"), Some(&1));
+}
+
+#[test]
+fn a_name_gone_from_the_view_or_a_path_a_session_took_meanwhile_is_kept() {
+    let probe = FakeProbe::default();
+    let mut report = JjOrphanWorkspaceReport::default();
+    plan(
+        &[
+            ws("forgotten", "/pool/f"),
+            ws("taken", "/pool/t"),
+            ws("gone", "/pool/g"),
+        ],
+        &probe,
+        &mut report,
+    );
+    let mut forgetter = FakeForgetter {
+        listing: Some(vec![ws("taken", "/pool/t"), ws("gone", "/pool/g")]),
+        owned: vec![PathBuf::from("/pool/t")],
+        ..FakeForgetter::default()
+    };
+    forget_orphans(&probe, &mut forgetter, 100, far_deadline(), &mut report);
+    assert_eq!(forgetter.batches, [vec!["gone".to_string()]]);
+    assert_eq!(report.kept_by_reason.get("no_longer_listed"), Some(&1));
+    assert_eq!(report.kept_by_reason.get("owned_by_session"), Some(&1));
+}
+
+#[test]
+fn an_unreadable_path_counts_as_present() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let locked = dir.path().join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let probe = HostProbe::new(Vec::<PathBuf>::new());
+    let inside = locked.join("ws");
+    let denied = std::fs::symlink_metadata(&inside)
+        .is_err_and(|error| error.kind() != std::io::ErrorKind::NotFound);
+    let present = probe.directory_present(&inside);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+    if !denied {
+        eprintln!("skipped: permissions are not enforced for this user");
+        return;
+    }
+    assert!(present, "an EACCES must not read as a missing directory");
 }
 
 // --- Configuration ----------------------------------------------------------
@@ -380,7 +480,13 @@ fn workspace_names(root: &Path) -> Vec<String> {
     run(
         root,
         "jj",
-        &["--ignore-working-copy", "workspace", "list", "-T", "name ++ \"\\n\""],
+        &[
+            "--ignore-working-copy",
+            "workspace",
+            "list",
+            "-T",
+            "name ++ \"\\n\"",
+        ],
     )
     .lines()
     .map(str::to_string)
@@ -413,7 +519,7 @@ fn a_real_pass_forgets_only_the_workspace_whose_directory_is_gone() {
     run(&root, "git", &["commit", "-qm", "fixture"]);
     aethyme_testkit::ensure_origin(&root);
     run(&root, "jj", &["git", "init", "--colocate"]);
-    for name in ["kept-one", "gone", "kept-two"] {
+    for name in ["kept-one", "gone", "kept-two", "closed-owner"] {
         let path = base.join(name);
         run(
             &root,
@@ -429,28 +535,81 @@ fn a_real_pass_forgets_only_the_workspace_whose_directory_is_gone() {
         );
     }
     std::fs::remove_dir_all(base.join("gone")).unwrap();
+    // A closed session (not yet cleaned) still owns its missing checkout.
+    std::fs::remove_dir_all(base.join("closed-owner")).unwrap();
     let storage = crate::test_storage::TestStorage::new();
-    let broker = storage.open(&root).unwrap();
+    let mut broker = storage.open(&root).unwrap();
+    let owner_session = broker
+        .store()
+        .register_session(&crate::NewSession {
+            worktree_path: base.join("closed-owner").to_string_lossy().into_owned(),
+            branch: "agent/closed-owner".into(),
+            origin: crate::SessionOrigin::Spawned,
+            task: Some("closed, not cleaned".into()),
+            diff_base: None,
+            adoption_base: None,
+            adopted_head: None,
+            repository_contract: None,
+            pid: None,
+            command: None,
+            log_path: None,
+            agent_identity: None,
+        })
+        .unwrap();
+    broker
+        .store()
+        .set_session_status(owner_session.id, crate::SessionStatus::Closed, None)
+        .unwrap();
 
     let dry = broker.jj_orphan_workspace_report();
     assert!(dry.dry_run && dry.forgotten.is_empty(), "{dry:?}");
     assert_eq!(
-        dry.orphans.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(),
+        dry.orphans
+            .iter()
+            .map(|o| o.name.as_str())
+            .collect::<Vec<_>>(),
         ["gone"],
         "{dry:?}"
     );
-    assert_eq!(dry.examined, 4);
+    assert_eq!(dry.examined, 5);
     assert_eq!(dry.kept_by_reason.get("present"), Some(&2));
+    assert_eq!(dry.kept_by_reason.get("owned_by_session"), Some(&1));
     assert!(workspace_names(&root).contains(&"gone".to_string()));
 
+    // A pending edit in the main checkout: the forget must not snapshot it.
+    std::fs::write(root.join("base.txt"), "edited, not yet snapshotted\n").unwrap();
+    let default_commit = || {
+        run(
+            &root,
+            "jj",
+            &[
+                "--ignore-working-copy",
+                "log",
+                "--no-graph",
+                "-r",
+                "default@",
+                "-T",
+                "commit_id",
+            ],
+        )
+    };
+    let before = default_commit();
     let report = broker.run_jj_orphan_workspace_lane().expect("a pass runs");
+    assert_eq!(
+        default_commit(),
+        before,
+        "the forget snapshotted the main checkout"
+    );
     assert_eq!(report.forgotten, ["gone"], "{report:?}");
     assert_eq!(report.forget_batches, 1);
-    assert_eq!(workspace_names(&root), ["default", "kept-one", "kept-two"]);
+    assert_eq!(
+        workspace_names(&root),
+        ["closed-owner", "default", "kept-one", "kept-two"]
+    );
     for name in ["kept-one", "kept-two"] {
         run(&base.join(name), "jj", &["st"]);
     }
-    run(&root, "jj", &["st"]);
+    assert!(run(&root, "jj", &["st"]).contains("base.txt"));
     // Not due again right away; nothing is left to forget anyway.
     assert!(broker.run_jj_orphan_workspace_lane().is_none());
 }
@@ -507,12 +666,22 @@ fn a_failed_forget_does_not_keep_a_removed_checkout() {
     std::fs::write(root.join("base.txt"), "base\n").unwrap();
     run(&root, "git", &["add", ".gitignore", "base.txt"]);
     run(&root, "git", &["commit", "-qm", "fixture"]);
-    std::fs::write(root.join(".aethyme/config.toml"), "[vcs]\nbackend = \"jj\"\n").unwrap();
+    std::fs::write(
+        root.join(".aethyme/config.toml"),
+        "[vcs]\nbackend = \"jj\"\n",
+    )
+    .unwrap();
     let worktree = base.join("session-checkout");
     run(
         &root,
         "git",
-        &["worktree", "add", "-q", "--detach", worktree.to_str().unwrap()],
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            worktree.to_str().unwrap(),
+        ],
     );
     std::fs::create_dir(worktree.join(".jj")).unwrap();
     let repo = crate::git::GitRepo::discover(&root).unwrap();
@@ -526,4 +695,27 @@ fn a_failed_forget_does_not_keep_a_removed_checkout() {
         recorder.totals().1.get("jj_workspace_forget_failed"),
         Some(&1)
     );
+}
+
+/// A failed forget during a removal makes the lane due on the next worker
+/// run, whatever its interval says.
+#[test]
+fn a_failed_removal_forget_makes_the_lane_due_at_once() {
+    let owner = tempfile::tempdir().unwrap();
+    let root = owner.path().join("repository");
+    std::fs::create_dir_all(root.join(".jj")).unwrap();
+    run(&root, "git", &["init", "-q", "-b", "main"]);
+    std::fs::write(root.join(".gitignore"), "/.aethyme/\n/.jj/\n").unwrap();
+    run(&root, "git", &["add", ".gitignore"]);
+    run(&root, "git", &["commit", "-qm", "fixture"]);
+    let storage = crate::test_storage::TestStorage::new();
+    let broker = storage.open(&root).unwrap();
+    // The first pass runs (the listing of this bare `.jj` fails) and
+    // schedules the next one an hour away.
+    assert!(broker.run_jj_orphan_workspace_lane().is_some());
+    assert!(broker.run_jj_orphan_workspace_lane().is_none());
+    crate::vcs::record_forget_failure(&root, "a test checkout", "forget refused");
+    assert!(broker.run_jj_orphan_workspace_lane().is_some());
+    // The request is consumed by that pass.
+    assert!(broker.run_jj_orphan_workspace_lane().is_none());
 }

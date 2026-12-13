@@ -805,19 +805,29 @@ workspace. When the broker removes or retires the checkout, it runs
 `jj workspace forget` from the primary checkout. It takes the JJ workspace
 lock first, and the command has a time limit. A forget that fails is
 recorded (`jj_workspace_forget_failed` and a warning) and never keeps the
-checkout.
+checkout. It also makes the background pass below run on the next worker
+run.
 
 Workspaces left behind by older releases, or by a failed forget, are
 forgotten by the background worker. Each pass forgets at most 200, in
 batches of 25 names per `jj workspace forget` call. A workspace is
 forgotten only when every condition holds:
 
-- its recorded directory does not exist, checked again under the JJ
-  workspace lock immediately before the forget;
+- its recorded directory does not exist. Under the JJ workspace lock,
+  immediately before the forget, the workspace list and the sessions are
+  read again: the name must still point at the same directory, and every
+  condition is checked again;
 - it is not `default`;
-- no session that is not yet cleaned records that path as its checkout;
+- no open or closed session records that path as its checkout (a closed
+  session's checkout can still be restored until it is cleaned);
 - the directory's volume is mounted. If any workspace's volume is not
-  mounted, the whole pass is skipped (`volume_unmounted`).
+  mounted, the whole pass is skipped (`volume_unmounted`). Only volumes under
+  `/Volumes/<name>`, `/mnt/<name>`, `/media/<user>/<name>` and
+  `/run/media/<user>/<name>` are recognised. A volume mounted elsewhere is
+  treated as part of `/`.
+
+The forget runs with `--ignore-working-copy`. It changes only JJ's list of
+workspaces: it never snapshots the primary checkout or imports Git refs.
 
 To see the list before anything is forgotten, run the read-only report. It
 reads a snapshot of the broker database and lists the workspace view

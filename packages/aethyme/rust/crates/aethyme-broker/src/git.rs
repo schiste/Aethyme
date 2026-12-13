@@ -10967,7 +10967,11 @@ impl GitRepo {
                 if let Err(error) =
                     crate::vcs::VcsBackend::JjColocated.forget_workspace(&self.root, &name)
                 {
-                    crate::vcs::record_forget_failure(&worktree.display().to_string(), &error);
+                    crate::vcs::record_forget_failure(
+                        &self.root,
+                        &worktree.display().to_string(),
+                        &error,
+                    );
                 }
                 // Modern JJ also unregisters the Git worktree when it
                 // forgets a colocated workspace. It may delete the checkout's

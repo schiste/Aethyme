@@ -1307,6 +1307,22 @@ impl BrokerStore {
         Ok(sessions)
     }
 
+    /// The checkout path of every session whose cleanup is not complete:
+    /// open sessions and closed ones (stored as `status = 'cleaned'` with
+    /// `cleanup_state = 'closed'`), whose checkout may still be restored.
+    pub(crate) fn worktree_paths_not_cleaned(&self) -> Result<Vec<String>, BrokerError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT worktree_path FROM sessions
+             WHERE status <> 'cleaned' OR cleanup_state <> 'cleaned'",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut paths = Vec::new();
+        for row in rows {
+            paths.push(row?);
+        }
+        Ok(paths)
+    }
+
     /// Recorded liveness only, without loading other sessions or worktrees.
     pub(crate) fn recorded_stale_session_count(
         &self,

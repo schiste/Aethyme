@@ -5159,7 +5159,11 @@ impl Broker {
                             .forget_session_workspace_by_branch(self.main_root(), &session.branch),
                     };
                     if let Err(reason) = forgot {
-                        crate::vcs::record_forget_failure(&format!("session {}", session.id), &reason);
+                        crate::vcs::record_forget_failure(
+                            self.main_root(),
+                            &format!("session {}", session.id),
+                            &reason,
+                        );
                     }
                 }
                 self.note_checkout_trashed(&trashed);
@@ -5260,7 +5264,11 @@ impl Broker {
                 .forget_session_workspace_by_branch(self.main_root(), &session.branch)
         };
         if let Err(reason) = forgot {
-            crate::vcs::record_forget_failure(&format!("session {}", session.id), &reason);
+            crate::vcs::record_forget_failure(
+                self.main_root(),
+                &format!("session {}", session.id),
+                &reason,
+            );
         }
     }
 
@@ -5279,7 +5287,11 @@ impl Broker {
             &session.branch,
             worktree,
         ) {
-            crate::vcs::record_forget_failure(&format!("session {}", session.id), &reason);
+            crate::vcs::record_forget_failure(
+                self.main_root(),
+                &format!("session {}", session.id),
+                &reason,
+            );
         }
         Ok(())
     }
