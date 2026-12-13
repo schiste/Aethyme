@@ -687,6 +687,14 @@ mod tests {
             vec!["-C", "/some/path", "status", "--porcelain"],
             vec!["status"],
             vec!["stash", "list"],
+            vec![
+                "-c",
+                "name=secret",
+                "switch",
+                "-c",
+                "secret-branch",
+                "secret-rev",
+            ],
             vec!["frobnicate", "/secret/path"],
         ] {
             let mut command = std::process::Command::new("git");
@@ -696,6 +704,7 @@ mod tests {
         let by = recorder.0.lock().unwrap().attachments["git_child_by_subcommand"].clone();
         assert_eq!(by["status"]["count"], 2);
         assert_eq!(by["stash_list"]["count"], 1);
+        assert_eq!(by["switch"]["count"], 1);
         assert_eq!(by["other"]["count"], 1);
         assert!(!by.to_string().contains("secret"));
     }
