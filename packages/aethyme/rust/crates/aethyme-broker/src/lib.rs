@@ -241,6 +241,7 @@ mod quick_test;
 mod readiness;
 mod recommendations;
 mod reconciliation;
+mod jj_orphan_workspaces;
 mod ref_backlog;
 mod release_compatibility;
 pub mod release_manifest;

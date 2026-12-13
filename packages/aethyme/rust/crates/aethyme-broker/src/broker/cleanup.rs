@@ -5151,20 +5151,16 @@ impl Broker {
         match moved {
             Ok(trashed) => {
                 if jj_workspace {
-                    match retirement_forget {
+                    // The checkout already left its place: a failed forget
+                    // is recorded, and the orphan lane forgets it later.
+                    let forgot = match retirement_forget {
                         Some(guard) => guard.forget(),
                         None => crate::vcs::VcsBackend::JjColocated
                             .forget_session_workspace_by_branch(self.main_root(), &session.branch),
+                    };
+                    if let Err(reason) = forgot {
+                        crate::vcs::record_forget_failure(&format!("session {}", session.id), &reason);
                     }
-                        .map_err(|reason| {
-                            preserved(BrokerOpError::DirtyWorktree {
-                                id: session.id,
-                                reason: format!(
-                                    "checkout moved to {} but JJ workspace metadata could not be forgotten before trash removal: {reason}",
-                                    trashed.trash_dir.join(&trashed.entry).display()
-                                ),
-                            })
-                        })?;
                 }
                 self.note_checkout_trashed(&trashed);
                 if super::retire::in_finish_retirement(session.id) {
@@ -5215,6 +5211,8 @@ impl Broker {
         };
         let _orphan = super::retire::OrphanRemovalScope::enter();
         self.prepare_checkout_for_trash(session, worktree)?;
+        let jj_workspace =
+            session.origin == SessionOrigin::Spawned && worktree.join(".jj").exists();
         let moved = self
             .main_git_common_dir()
             .map_err(|error| error.to_string())
@@ -5232,6 +5230,9 @@ impl Broker {
             });
         match moved {
             Ok(trashed) => {
+                if jj_workspace {
+                    self.forget_moved_jj_workspace(session);
+                }
                 self.note_checkout_trashed(&trashed);
                 crate::phase_telemetry::add(
                     "checkout_retirement_orphan_trashed",
@@ -5246,6 +5247,23 @@ impl Broker {
         }
     }
 
+    /// Forget the JJ workspace of a spawned checkout that was just moved out
+    /// of its place. The retirement lane never waits for the workspace lock
+    /// (it holds the lifecycle claim); a busy lock or a failed forget is
+    /// recorded and left to the orphan lane, never a reason to keep anything.
+    fn forget_moved_jj_workspace(&self, session: &Session) {
+        let forgot = if super::retire::in_retirement_lane() {
+            crate::vcs::WorkspaceForget::try_retirement(self.main_root(), &session.branch)
+                .and_then(crate::vcs::WorkspaceForget::forget)
+        } else {
+            crate::vcs::VcsBackend::JjColocated
+                .forget_session_workspace_by_branch(self.main_root(), &session.branch)
+        };
+        if let Err(reason) = forgot {
+            crate::vcs::record_forget_failure(&format!("session {}", session.id), &reason);
+        }
+    }
+
     fn forget_jj_workspace_before_cleanup(
         &self,
         session: &Session,
@@ -5254,14 +5272,16 @@ impl Broker {
         if session.origin != SessionOrigin::Spawned || !worktree.join(".jj").exists() {
             return Ok(());
         }
-        crate::vcs::VcsBackend::JjColocated
-            .forget_session_workspace(self.main_root(), &session.branch, worktree)
-            .map_err(|reason| BrokerOpError::DirtyWorktree {
-                id: session.id,
-                reason: format!(
-                    "could not forget the JJ workspace before removing its checkout; preserved the checkout: {reason}"
-                ),
-            })
+        // Never a reason to keep the checkout: the failure is recorded and
+        // the orphan lane forgets the workspace once the directory is gone.
+        if let Err(reason) = crate::vcs::VcsBackend::JjColocated.forget_session_workspace(
+            self.main_root(),
+            &session.branch,
+            worktree,
+        ) {
+            crate::vcs::record_forget_failure(&format!("session {}", session.id), &reason);
+        }
+        Ok(())
     }
 
     fn remove_registered_checkout(

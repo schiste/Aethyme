@@ -10266,6 +10266,9 @@ impl Broker {
         self.run_snapshot_backfill_lane();
         // Git's rerere cache, which Git itself prunes only in `git gc`: once an hour.
         self.run_rerere_cache_lane();
+        // JJ workspaces whose checkout directory is gone: bounded batches,
+        // every 15 minutes while there is work, every 6 hours otherwise.
+        self.run_jj_orphan_workspace_lane();
         // Gate logs older than 24 h that no gate result row names: once an hour.
         self.run_gate_log_retention_lane();
         // Aged gate result rows of closed sessions and their logs: once an hour.

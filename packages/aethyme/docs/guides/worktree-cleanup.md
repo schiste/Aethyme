@@ -798,6 +798,47 @@ A retired checkout whose session branch was deleted can no longer be
 recreated with `start --reuse` at its old path; its work is already on the
 default branch, so start a new session instead.
 
+## Forgetting JJ workspaces whose checkout is gone
+
+In a colocated JJ repository, every spawned session checkout is also a JJ
+workspace. When the broker removes or retires the checkout, it runs
+`jj workspace forget` from the primary checkout. It takes the JJ workspace
+lock first, and the command has a time limit. A forget that fails is
+recorded (`jj_workspace_forget_failed` and a warning) and never keeps the
+checkout.
+
+Workspaces left behind by older releases, or by a failed forget, are
+forgotten by the background worker. Each pass forgets at most 200, in
+batches of 25 names per `jj workspace forget` call. A workspace is
+forgotten only when every condition holds:
+
+- its recorded directory does not exist, checked again under the JJ
+  workspace lock immediately before the forget;
+- it is not `default`;
+- no session that is not yet cleaned records that path as its checkout;
+- the directory's volume is mounted. If any workspace's volume is not
+  mounted, the whole pass is skipped (`volume_unmounted`).
+
+To see the list before anything is forgotten, run the read-only report. It
+reads a snapshot of the broker database and lists the workspace view
+without snapshotting a working copy:
+
+```sh
+aethyme broker finish cleanup jj-workspaces [--repo <path>] [--json]
+```
+
+Turn the lane off, or change its per-pass cap:
+
+```toml
+[cleanup]
+forget_orphan_jj_workspaces = false   # or 0; a whole number sets the cap
+```
+
+JJ 0.47 also keeps an index of workspace paths
+(`.jj/repo/workspace_store/index`). `jj workspace forget` leaves its entries.
+No JJ command removes an entry whose directory is gone, so these entries
+stay. JJ reads them only to resolve a named workspace's root.
+
 ## Which copy of `[cleanup]` the background worker reads
 
 The detached background worker resolves once per run where every

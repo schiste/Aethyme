@@ -1,0 +1,529 @@
+use super::*;
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::process::Command;
+
+/// A host described by sets: present paths, owned paths, unmounted roots.
+#[derive(Default)]
+struct FakeProbe {
+    present: RefCell<BTreeSet<PathBuf>>,
+    owned: BTreeSet<PathBuf>,
+    unmounted: BTreeSet<PathBuf>,
+}
+
+impl Probe for FakeProbe {
+    fn volume_mounted(&self, path: &Path) -> bool {
+        !self.unmounted.iter().any(|root| path.starts_with(root))
+    }
+    fn directory_present(&self, path: &Path) -> bool {
+        self.present.borrow().contains(path)
+    }
+    fn owned_by_session(&self, path: &Path) -> bool {
+        self.owned.contains(path)
+    }
+}
+
+/// Records each locked batch; `before_decide` runs as the lock is taken.
+#[derive(Default)]
+struct FakeForgetter {
+    batches: Vec<Vec<String>>,
+    fail: bool,
+    before_decide: Option<Box<dyn FnMut()>>,
+}
+
+impl Forgetter for FakeForgetter {
+    fn forget_locked(
+        &mut self,
+        decide: &mut dyn FnMut() -> Vec<String>,
+    ) -> Result<Vec<String>, String> {
+        if let Some(hook) = self.before_decide.as_mut() {
+            hook();
+        }
+        let names = decide();
+        if self.fail {
+            return Err("jj failed".into());
+        }
+        if !names.is_empty() {
+            self.batches.push(names.clone());
+        }
+        Ok(names)
+    }
+}
+
+fn ws(name: &str, root: &str) -> RecordedWorkspace {
+    RecordedWorkspace {
+        name: name.into(),
+        root: Some(PathBuf::from(root)),
+    }
+}
+
+fn far_deadline() -> Instant {
+    Instant::now() + Duration::from_secs(600)
+}
+
+// --- The orphan predicate --------------------------------------------------
+
+#[test]
+fn a_missing_directory_nobody_owns_is_an_orphan() {
+    let probe = FakeProbe::default();
+    assert_eq!(judge(&ws("gone", "/pool/gone"), &probe), Verdict::Forget);
+}
+
+#[test]
+fn a_present_directory_is_kept() {
+    let probe = FakeProbe::default();
+    probe.present.borrow_mut().insert("/pool/here".into());
+    assert_eq!(
+        judge(&ws("here", "/pool/here"), &probe),
+        Verdict::Keep("present")
+    );
+}
+
+#[test]
+fn a_directory_on_an_unmounted_volume_is_kept() {
+    let probe = FakeProbe {
+        unmounted: BTreeSet::from([PathBuf::from("/Volumes/away")]),
+        ..FakeProbe::default()
+    };
+    assert_eq!(
+        judge(&ws("away", "/Volumes/away/pool/away"), &probe),
+        Verdict::Keep("volume_unmounted")
+    );
+}
+
+#[test]
+fn a_path_a_live_session_owns_is_kept() {
+    let probe = FakeProbe {
+        owned: BTreeSet::from([PathBuf::from("/pool/parked")]),
+        ..FakeProbe::default()
+    };
+    assert_eq!(
+        judge(&ws("parked", "/pool/parked"), &probe),
+        Verdict::Keep("owned_by_session")
+    );
+}
+
+#[test]
+fn the_default_workspace_is_never_an_orphan() {
+    let probe = FakeProbe::default();
+    assert_eq!(
+        judge(&ws("default", "/pool/missing-default"), &probe),
+        Verdict::Keep("default")
+    );
+}
+
+#[test]
+fn a_workspace_without_an_absolute_path_is_kept() {
+    let probe = FakeProbe::default();
+    let unnamed = RecordedWorkspace {
+        name: "x".into(),
+        root: None,
+    };
+    assert_eq!(judge(&unnamed, &probe), Verdict::Keep("no_recorded_path"));
+    assert_eq!(
+        judge(&ws("x", "relative/x"), &probe),
+        Verdict::Keep("relative_path")
+    );
+}
+
+#[test]
+fn one_unmounted_volume_skips_the_whole_pass() {
+    let probe = FakeProbe {
+        unmounted: BTreeSet::from([PathBuf::from("/Volumes/away")]),
+        ..FakeProbe::default()
+    };
+    let mut report = JjOrphanWorkspaceReport::default();
+    plan(
+        &[ws("gone", "/pool/gone"), ws("away", "/Volumes/away/w")],
+        &probe,
+        &mut report,
+    );
+    assert_eq!(report.skipped.as_deref(), Some("volume_unmounted"));
+    assert!(report.orphans.is_empty(), "{report:?}");
+    let mut forgetter = FakeForgetter::default();
+    forget_orphans(&probe, &mut forgetter, 100, far_deadline(), &mut report);
+    assert!(forgetter.batches.is_empty());
+}
+
+#[test]
+fn volume_roots_are_the_mount_points_of_removable_volumes() {
+    assert_eq!(
+        volume_root(Path::new("/Volumes/T7/Application Support/pool/w")),
+        PathBuf::from("/Volumes/T7")
+    );
+    assert_eq!(volume_root(Path::new("/mnt/data/w")), PathBuf::from("/mnt/data"));
+    assert_eq!(
+        volume_root(Path::new("/media/me/disk/w")),
+        PathBuf::from("/media/me/disk")
+    );
+    assert_eq!(
+        volume_root(Path::new("/run/media/me/disk/w")),
+        PathBuf::from("/run/media/me/disk")
+    );
+    assert_eq!(volume_root(Path::new("/Users/me/pool/w")), PathBuf::from("/"));
+    assert!(volume_root_mounted(Path::new("/")));
+    assert!(!volume_root_mounted(Path::new(
+        "/Volumes/aethyme-test-volume-that-is-not-mounted"
+    )));
+    // A directory on the parent's device is a leftover mount point.
+    let leftover = tempfile::tempdir().unwrap();
+    let stub = leftover.path().join("stub");
+    std::fs::create_dir(&stub).unwrap();
+    assert!(!volume_root_mounted(&stub));
+}
+
+#[test]
+fn the_host_probe_matches_a_session_path_through_a_symlinked_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let probe = HostProbe::new([link.join("ws")]);
+    assert!(probe.owned_by_session(&real.canonicalize().unwrap().join("ws")));
+    assert!(!probe.owned_by_session(&real.join("other")));
+    assert!(!probe.directory_present(&real.join("ws")));
+    assert!(probe.directory_present(&real));
+}
+
+// --- Batches, cap and the re-check under the lock --------------------------
+
+fn orphans(count: usize) -> Vec<RecordedWorkspace> {
+    (0..count)
+        .map(|index| ws(&format!("w{index:03}"), &format!("/pool/w{index:03}")))
+        .collect()
+}
+
+#[test]
+fn orphans_are_forgotten_in_batches_and_the_pass_stops_at_its_cap() {
+    let probe = FakeProbe::default();
+    let mut report = JjOrphanWorkspaceReport::default();
+    plan(&orphans(70), &probe, &mut report);
+    assert_eq!(report.orphans.len(), 70);
+    let mut forgetter = FakeForgetter::default();
+    forget_orphans(&probe, &mut forgetter, 60, far_deadline(), &mut report);
+    let sizes: Vec<usize> = forgetter.batches.iter().map(Vec::len).collect();
+    assert_eq!(sizes, [BATCH, BATCH, 10]);
+    assert_eq!(report.forgotten.len(), 60);
+    assert_eq!(report.forget_batches, 3);
+    assert_eq!(report.kept_by_reason.get("pass_cap"), Some(&10));
+    assert_eq!(report.skipped.as_deref(), Some("pass_cap"));
+}
+
+#[test]
+fn a_directory_that_reappears_before_the_forget_is_kept() {
+    let probe = std::rc::Rc::new(FakeProbe::default());
+    let mut report = JjOrphanWorkspaceReport::default();
+    plan(
+        &[ws("back", "/pool/back"), ws("gone", "/pool/gone")],
+        probe.as_ref(),
+        &mut report,
+    );
+    assert_eq!(report.orphans.len(), 2);
+    // A start materializes `back` again before the lane takes the lock.
+    let reappear = std::rc::Rc::clone(&probe);
+    let mut forgetter = FakeForgetter {
+        before_decide: Some(Box::new(move || {
+            reappear.present.borrow_mut().insert("/pool/back".into());
+        })),
+        ..FakeForgetter::default()
+    };
+    forget_orphans(probe.as_ref(), &mut forgetter, 100, far_deadline(), &mut report);
+    assert_eq!(forgetter.batches, [vec!["gone".to_string()]]);
+    assert_eq!(report.forgotten, ["gone"]);
+    assert_eq!(report.kept_by_reason.get("present"), Some(&1));
+}
+
+#[test]
+fn a_failed_forget_stops_the_pass_and_is_reported() {
+    let probe = FakeProbe::default();
+    let mut report = JjOrphanWorkspaceReport::default();
+    plan(&orphans(30), &probe, &mut report);
+    let mut forgetter = FakeForgetter {
+        fail: true,
+        ..FakeForgetter::default()
+    };
+    forget_orphans(&probe, &mut forgetter, 100, far_deadline(), &mut report);
+    assert!(report.forgotten.is_empty());
+    assert_eq!(report.skipped.as_deref(), Some("forget_failed"));
+    assert_eq!(report.kept_by_reason.get("forget_failed"), Some(&30));
+    assert_eq!(report.error.as_deref(), Some("jj failed"));
+}
+
+#[test]
+fn a_spent_budget_forgets_nothing_more() {
+    let probe = FakeProbe::default();
+    let mut report = JjOrphanWorkspaceReport::default();
+    plan(&orphans(3), &probe, &mut report);
+    let mut forgetter = FakeForgetter::default();
+    forget_orphans(&probe, &mut forgetter, 100, Instant::now(), &mut report);
+    assert!(forgetter.batches.is_empty());
+    assert_eq!(report.skipped.as_deref(), Some("pass_budget"));
+}
+
+// --- Configuration ----------------------------------------------------------
+
+#[test]
+fn the_key_is_on_by_default_and_false_or_zero_turns_it_off() {
+    assert_eq!(parse_per_pass(None), Ok(DEFAULT_PER_PASS));
+    assert_eq!(
+        parse_per_pass(Some(&toml::Value::Boolean(true))),
+        Ok(DEFAULT_PER_PASS)
+    );
+    assert_eq!(parse_per_pass(Some(&toml::Value::Boolean(false))), Ok(0));
+    assert_eq!(parse_per_pass(Some(&toml::Value::Integer(0))), Ok(0));
+    assert_eq!(parse_per_pass(Some(&toml::Value::Integer(50))), Ok(50));
+    assert!(parse_per_pass(Some(&toml::Value::Integer(-1))).is_err());
+    assert!(parse_per_pass(Some(&toml::Value::String("yes".into()))).is_err());
+    let policy = crate::AutoCleanupPolicy::from_config_toml(
+        Path::new("config.toml"),
+        "[cleanup]\nforget_orphan_jj_workspaces = 0\n",
+    );
+    assert!(policy.is_ok(), "{policy:?}");
+    assert!(
+        crate::AutoCleanupPolicy::from_config_toml(
+            Path::new("config.toml"),
+            "[cleanup]\nforget_orphan_jj_workspaces = \"no\"\n",
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn the_listing_parses_names_and_roots() {
+    assert_eq!(
+        parse_listing("default\t/r\nw 1\t/p/w 1\nbare\n\n"),
+        vec![
+            ws("default", "/r"),
+            ws("w 1", "/p/w 1"),
+            RecordedWorkspace {
+                name: "bare".into(),
+                root: None,
+            },
+        ]
+    );
+}
+
+// --- Real JJ -------------------------------------------------------------
+
+/// The real `jj` to test with: `AETHYME_TEST_REAL_JJ` (CI keeps its pinned
+/// binary off PATH) or `jj` on PATH; `None` skips. `AETHYME_REQUIRE_JJ=1`
+/// turns the skip into a failure, so a host that should run these cannot
+/// pass them silently.
+fn real_jj_or_skip() -> Option<PathBuf> {
+    let candidate = std::env::var_os("AETHYME_TEST_REAL_JJ")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                .map(|dir| dir.join("jj"))
+                .find(|path| path.is_file())
+        });
+    let found = candidate.filter(|jj| {
+        Command::new(jj)
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+    });
+    if found.is_some() {
+        return found;
+    }
+    assert!(
+        std::env::var_os("AETHYME_REQUIRE_JJ").is_none(),
+        "AETHYME_REQUIRE_JJ is set but jj is not installed"
+    );
+    eprintln!("skipped: jj is not installed on this host (set AETHYME_REQUIRE_JJ=1 to require it)");
+    None
+}
+
+/// Run one test of this module again in a child whose PATH starts with
+/// `bin`; `true` in the child itself.
+fn in_child_with_path(test: &str, bin: &Path, marker: &str) -> bool {
+    if std::env::var_os(marker).is_some() {
+        return true;
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let paths = std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&path));
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("jj_orphan_workspaces::tests::{test}"),
+            "--nocapture",
+        ])
+        .env(marker, "1")
+        .env("PATH", std::env::join_paths(paths).unwrap())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{output:?}"
+    );
+    false
+}
+
+fn run(dir: &Path, program: &str, args: &[&str]) -> String {
+    let output = Command::new(program)
+        .args(args)
+        .current_dir(dir)
+        .env("JJ_USER", "Fixture")
+        .env("JJ_EMAIL", "fixture@example.invalid")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{program} {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn workspace_names(root: &Path) -> Vec<String> {
+    run(
+        root,
+        "jj",
+        &["--ignore-working-copy", "workspace", "list", "-T", "name ++ \"\\n\""],
+    )
+    .lines()
+    .map(str::to_string)
+    .collect()
+}
+
+#[test]
+fn a_real_pass_forgets_only_the_workspace_whose_directory_is_gone() {
+    // The code under test runs `jj` from PATH: expose the real one there.
+    let bin = tempfile::tempdir().unwrap();
+    if std::env::var_os("AETHYME_TEST_REAL_PASS_CHILD").is_none() {
+        let Some(jj) = real_jj_or_skip() else { return };
+        std::os::unix::fs::symlink(jj.canonicalize().unwrap(), bin.path().join("jj")).unwrap();
+    }
+    if !in_child_with_path(
+        "a_real_pass_forgets_only_the_workspace_whose_directory_is_gone",
+        bin.path(),
+        "AETHYME_TEST_REAL_PASS_CHILD",
+    ) {
+        return;
+    }
+    let owner = tempfile::tempdir().unwrap();
+    let base = owner.path().canonicalize().unwrap();
+    let root = base.join("repository");
+    std::fs::create_dir_all(&root).unwrap();
+    run(&root, "git", &["init", "-q", "-b", "main"]);
+    std::fs::write(root.join(".gitignore"), "/.aethyme/\n").unwrap();
+    std::fs::write(root.join("base.txt"), "base\n").unwrap();
+    run(&root, "git", &["add", ".gitignore", "base.txt"]);
+    run(&root, "git", &["commit", "-qm", "fixture"]);
+    aethyme_testkit::ensure_origin(&root);
+    run(&root, "jj", &["git", "init", "--colocate"]);
+    for name in ["kept-one", "gone", "kept-two"] {
+        let path = base.join(name);
+        run(
+            &root,
+            "jj",
+            &[
+                "workspace",
+                "add",
+                "--name",
+                name,
+                "--colocate",
+                path.to_str().unwrap(),
+            ],
+        );
+    }
+    std::fs::remove_dir_all(base.join("gone")).unwrap();
+    let storage = crate::test_storage::TestStorage::new();
+    let broker = storage.open(&root).unwrap();
+
+    let dry = broker.jj_orphan_workspace_report();
+    assert!(dry.dry_run && dry.forgotten.is_empty(), "{dry:?}");
+    assert_eq!(
+        dry.orphans.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(),
+        ["gone"],
+        "{dry:?}"
+    );
+    assert_eq!(dry.examined, 4);
+    assert_eq!(dry.kept_by_reason.get("present"), Some(&2));
+    assert!(workspace_names(&root).contains(&"gone".to_string()));
+
+    let report = broker.run_jj_orphan_workspace_lane().expect("a pass runs");
+    assert_eq!(report.forgotten, ["gone"], "{report:?}");
+    assert_eq!(report.forget_batches, 1);
+    assert_eq!(workspace_names(&root), ["default", "kept-one", "kept-two"]);
+    for name in ["kept-one", "kept-two"] {
+        run(&base.join(name), "jj", &["st"]);
+    }
+    run(&root, "jj", &["st"]);
+    // Not due again right away; nothing is left to forget anyway.
+    assert!(broker.run_jj_orphan_workspace_lane().is_none());
+}
+
+#[test]
+fn the_lane_is_off_with_false_or_zero() {
+    let owner = tempfile::tempdir().unwrap();
+    let root = owner.path().join("repository");
+    std::fs::create_dir_all(root.join(".jj")).unwrap();
+    run(&root, "git", &["init", "-q", "-b", "main"]);
+    std::fs::write(root.join(".gitignore"), "/.aethyme/\n/.jj/\n").unwrap();
+    run(&root, "git", &["add", ".gitignore"]);
+    run(&root, "git", &["commit", "-qm", "fixture"]);
+    let storage = crate::test_storage::TestStorage::new();
+    let broker = storage.open(&root).unwrap();
+    for off in ["false", "0"] {
+        std::fs::create_dir_all(root.join(".aethyme")).unwrap();
+        std::fs::write(
+            root.join(".aethyme/config.toml"),
+            format!("[cleanup]\nforget_orphan_jj_workspaces = {off}\n"),
+        )
+        .unwrap();
+        assert_eq!(configured_per_pass(&root), 0);
+        assert!(broker.run_jj_orphan_workspace_lane().is_none());
+    }
+}
+
+// --- Removal never waits on a failed forget ---------------------------------
+
+/// A checkout's removal goes on when its `jj workspace forget` fails: Git
+/// removes it, and the failure is counted for the orphan lane to repair.
+/// Runs in a child with a failing `jj` first on PATH so other tests keep
+/// theirs.
+#[test]
+fn a_failed_forget_does_not_keep_a_removed_checkout() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let bin = tempfile::tempdir().unwrap();
+    let jj = bin.path().join("jj");
+    std::fs::write(&jj, "#!/bin/sh\necho 'forget refused' >&2\nexit 1\n").unwrap();
+    std::fs::set_permissions(&jj, std::fs::Permissions::from_mode(0o700)).unwrap();
+    if !in_child_with_path(
+        "a_failed_forget_does_not_keep_a_removed_checkout",
+        bin.path(),
+        "AETHYME_TEST_FAILING_JJ_FORGET",
+    ) {
+        return;
+    }
+    let owner = tempfile::tempdir().unwrap();
+    let base = owner.path().canonicalize().unwrap();
+    let root = base.join("repository");
+    std::fs::create_dir_all(root.join(".aethyme")).unwrap();
+    run(&root, "git", &["init", "-q", "-b", "main"]);
+    std::fs::write(root.join(".gitignore"), "/.aethyme/\n").unwrap();
+    std::fs::write(root.join("base.txt"), "base\n").unwrap();
+    run(&root, "git", &["add", ".gitignore", "base.txt"]);
+    run(&root, "git", &["commit", "-qm", "fixture"]);
+    std::fs::write(root.join(".aethyme/config.toml"), "[vcs]\nbackend = \"jj\"\n").unwrap();
+    let worktree = base.join("session-checkout");
+    run(
+        &root,
+        "git",
+        &["worktree", "add", "-q", "--detach", worktree.to_str().unwrap()],
+    );
+    std::fs::create_dir(worktree.join(".jj")).unwrap();
+    let repo = crate::git::GitRepo::discover(&root).unwrap();
+    let recorder = crate::phase_telemetry::Recorder::default();
+    let _installed = crate::phase_telemetry::install(recorder.clone());
+
+    repo.worktree_remove_registered(&worktree, true).unwrap();
+
+    assert!(!worktree.exists());
+    assert_eq!(
+        recorder.totals().1.get("jj_workspace_forget_failed"),
+        Some(&1)
+    );
+}
