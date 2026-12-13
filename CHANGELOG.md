@@ -4,6 +4,15 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.247] - 2026-12-13
+
+### Performance
+
+- Full broker status skips redundant ownership checks for missing checkouts
+  during routine inventory. Cleanup still verifies eligibility independently.
+- Broker start timings separate Git branch setup from JJ workspace creation.
+  The Git child breakdown now identifies switch operations.
+
 ## [0.8.246] - 2026-12-13
 
 - Broker status overlaps independent ledger reads and limits lease release
