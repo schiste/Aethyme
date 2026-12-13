@@ -24,7 +24,7 @@ pub(super) const UNCAPPED_EVIDENCE_COMMAND: &str =
     "AETHYME_STATUS_EVIDENCE_CAP=off aethyme broker status --full --json";
 
 /// The one-line pointer compact JSON carries to the full document.
-pub(super) const COMPACT_HINT: &str = "Compact form (the default). Run `aethyme broker status --full --json` only for exact session or lease-path evidence.";
+pub(super) const COMPACT_HINT: &str = "Compact form (the default). For repository-wide evidence run `aethyme broker status --full --json` without --session.";
 
 fn evidence_cap_enabled() -> bool {
     std::env::var_os(EVIDENCE_CAP_ENV).is_none_or(|value| {
