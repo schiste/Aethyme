@@ -4071,7 +4071,7 @@ impl Broker {
             strip: self.next_checkout_strip_progress(&previous.strip, &report),
         };
         if progress.strip.backlog.observed_at_ms > 0
-            && let Some((host_state, _)) = crate::host_state::resolve_host_state_dir()
+            && let Some(host_state) = self.storage_context().host_state_dir.as_deref()
         {
             let backlog = &progress.strip.backlog;
             let today = progress.strip.days.last_key_value().map(|(_, day)| day);
@@ -4080,7 +4080,7 @@ impl Broker {
             crate::warn_unrecorded(
                 "record checkout counts in the storage ledger",
                 crate::storage_ledger::record_checkout_counts(
-                    &host_state,
+                    host_state,
                     &self.main_root().to_string_lossy(),
                     crate::storage_ledger::CheckoutCounts {
                         folders: backlog.folders,
@@ -6014,6 +6014,46 @@ mod tests {
                         })
             })
             .collect()
+    }
+
+    #[test]
+    fn retirement_uses_the_captured_host_for_all_three_repository_ledgers() {
+        let (_owner, storage, mut broker) = fixture();
+        let host = storage.host_state_dir();
+        let repository = broker.main_root().to_string_lossy().into_owned();
+        let (_session, _worktree) = closed(&mut broker, "private ledger", |_| {});
+
+        // A prior pass in this broker's private state must drive both the
+        // due check and the cumulative counters of the next pass.
+        crate::storage_ledger::record_recovery_archive_usage(
+            &host,
+            &repository,
+            crate::storage_ledger::RecoveryArchiveUsage {
+                observed_at_ms: 1,
+                evicted_total: 7,
+                evicted_bytes_total: 123,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            broker.last_recovery_archive_bound().unwrap().observed_at_ms,
+            1
+        );
+
+        let report = run(&mut broker);
+        let counts = crate::storage_ledger::checkout_counts(&host);
+        assert!(report.strip.backlog.observed_at_ms > 0);
+        assert_eq!(
+            counts[&repository].observed_at_ms,
+            report.strip.backlog.observed_at_ms
+        );
+        assert!(crate::storage_ledger::session_scratch_usage(&host).contains_key(&repository));
+        let archives = crate::storage_ledger::recovery_archive_usage(&host);
+        let usage = &archives[&repository];
+        assert!(usage.observed_at_ms > 1);
+        assert_eq!(usage.evicted_total, 7 + usage.evicted);
+        assert_eq!(usage.evicted_bytes_total, 123 + usage.evicted_bytes);
     }
 
     /// A clean checkout whose commits are all on the default branch is
