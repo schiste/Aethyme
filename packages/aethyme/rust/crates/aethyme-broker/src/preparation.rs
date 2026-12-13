@@ -75,6 +75,35 @@ const SHARED_CACHE_SCAN_MAX_ENTRIES: usize = 2_000_000;
 const SHARED_CACHE_SCAN_MAX_DEPTH: usize = 64;
 const SHARED_CACHE_SCAN_MAX_ELAPSED: Duration = Duration::from_secs(30);
 
+/// The cache lease is already ticking while a preparation waits for a slot.
+/// Match the step heartbeat cadence using the lease's actual expiration,
+/// including time spent setting up the package store before joining the queue.
+fn renew_cache_for_install_slot(
+    coordinator: Option<&mut HostResourceCoordinator>,
+    grant: Option<&mut crate::HostResourceGrant>,
+    now: i64,
+) -> Result<(), crate::HostResourceError> {
+    let Some(grant) = grant else { return Ok(()) };
+    let remaining_ms = grant.lease.expires_at.saturating_sub(now);
+    let renewal_floor_ms = (PREPARATION_LEASE_TTL_SECONDS * 2 / 3 * 1000) as i64;
+    if remaining_ms > renewal_floor_ms {
+        return Ok(());
+    }
+    let _span = crate::phase_telemetry::span("install_slot_cache_renewal");
+    let coordinator = coordinator.ok_or_else(|| {
+        crate::HostResourceError::InvalidRequest(
+            "cache coordinator unavailable during install slot admission".into(),
+        )
+    })?;
+    grant.lease = coordinator.renew(
+        &grant.lease.lease_id,
+        grant.lease.generation,
+        &grant.ownership_token,
+        PREPARATION_LEASE_TTL_SECONDS,
+    )?;
+    Ok(())
+}
+
 /// Keep the recovery reserve observable while a preparation command is running.
 /// This is cooperative pressure detection, not a byte quota: a filesystem call
 /// may stall and a writer may consume space between observations.
@@ -2883,38 +2912,66 @@ impl Broker {
             .ok()
             .filter(|lease| !lease.is_empty());
         let mut slot_renewal_failures = 0_u64;
-        let (mut install_slot, mut install_slot_report) =
-            match self.storage_context().host_resource_db_path.clone() {
-                Some(resource_db_path) => {
-                    let host_state = self.storage_context().host_state_dir.clone();
-                    match install_cap::acquire_install_slot(
-                        &resource_db_path,
-                        host_state.as_deref(),
-                        &repository_identity(self),
-                        session_id,
-                        &root,
-                        wait.saturating_sub(Duration::from_millis(shared_cache_wait_ms)),
-                        // Set when this preparation runs inside another's step.
-                        parent_slot.as_deref(),
-                    ) {
-                        Ok((slot, report)) => (Some(slot), Some(report)),
-                        Err(refusal) => {
-                            release_grant_best_effort(&mut coordinator, &mut grant);
-                            return Err(PreparationError::InstallSlotUnavailable {
-                                session_id,
-                                limit: refusal.limit,
-                                holders: refusal.holders,
-                                waited_ms: refusal.waited_ms,
-                                timed_out: refusal.timed_out,
-                                next_action: refusal.next_action(session_id),
-                                reason: refusal.reason,
-                            }
-                            .into());
+        let (mut install_slot, mut install_slot_report) = match self
+            .storage_context()
+            .host_resource_db_path
+            .clone()
+        {
+            Some(resource_db_path) => {
+                let host_state = self.storage_context().host_state_dir.clone();
+                match install_cap::acquire_install_slot(
+                    &resource_db_path,
+                    host_state.as_deref(),
+                    &repository_identity(self),
+                    session_id,
+                    &root,
+                    wait.saturating_sub(Duration::from_millis(shared_cache_wait_ms)),
+                    // Set when this preparation runs inside another's step.
+                    parent_slot.as_deref(),
+                    || renew_cache_for_install_slot(coordinator.as_mut(), grant.as_mut(), now_ms()),
+                ) {
+                    Ok((slot, report)) => (Some(slot), Some(report)),
+                    Err(install_cap::InstallSlotError::Cache(error)) => {
+                        release_grant_best_effort(&mut coordinator, &mut grant);
+                        return Err(PreparationError::from(error).into());
+                    }
+                    Err(install_cap::InstallSlotError::Refused(refusal)) => {
+                        release_grant_best_effort(&mut coordinator, &mut grant);
+                        return Err(PreparationError::InstallSlotUnavailable {
+                            session_id,
+                            limit: refusal.limit,
+                            holders: refusal.holders,
+                            waited_ms: refusal.waited_ms,
+                            timed_out: refusal.timed_out,
+                            next_action: refusal.next_action(session_id),
+                            reason: refusal.reason,
                         }
+                        .into());
                     }
                 }
-                None => (None, None),
-            };
+            }
+            None => (None, None),
+        };
+        // Admission can follow a long final attempt or reuse a parent slot.
+        // Neither path necessarily called the conflict callback.
+        if let Err(error) =
+            renew_cache_for_install_slot(coordinator.as_mut(), grant.as_mut(), now_ms())
+        {
+            release_grant_best_effort(&mut coordinator, &mut grant);
+            drop(install_slot.take());
+            return Err(PreparationError::from(error).into());
+        }
+        // The queue callback has finished updating the grant. Hand it off
+        // before even the first storage probe or record write can stall.
+        // On early return the keeper joins on drop.
+        let mut lease_keeper = match (resource_db_path.as_ref(), grant.as_ref()) {
+            (Some(path), Some(held)) => Some(lease_keeper::LeaseKeeper::start(
+                path.clone(),
+                held.clone(),
+                PREPARATION_LEASE_TTL_SECONDS,
+            )),
+            _ => None,
+        };
         // The slot wait may have been long: no install starts below the
         // free-space reserve.
         if let Err(error) = require_preparation_storage_with_cache_root(
@@ -2963,18 +3020,6 @@ impl Broker {
             },
         )?;
 
-        // Renews the cache lease from its own thread until the outputs are
-        // shared: the guarded-exec census around each step, storage checks
-        // and record writes all run on this thread, outside the step
-        // heartbeat, and on a saturated volume they outlast the lease.
-        let mut lease_keeper = match (resource_db_path.as_ref(), grant.as_ref()) {
-            (Some(path), Some(held)) => Some(lease_keeper::LeaseKeeper::start(
-                path.clone(),
-                held.clone(),
-                PREPARATION_LEASE_TTL_SECONDS,
-            )),
-            _ => None,
-        };
         let mut results = Vec::new();
         let main_root = self.main_root().to_path_buf();
         let mut heartbeat = PreparationHeartbeat::new(Instant::now());
@@ -8520,6 +8565,68 @@ mod tests {
                 )],
             },
         }
+    }
+
+    #[test]
+    fn install_slot_wait_renews_a_due_cache_lease_without_resetting_its_identity() {
+        let host = tempfile::tempdir().unwrap();
+        std::fs::write(
+            host.path().join(install_cap::INSTALL_CAP_FILE),
+            "[installs]\nmax_concurrent = 1\n",
+        )
+        .unwrap();
+        let db = host.path().join("host-resources.sqlite3");
+        let worktree = host.path().join("checkout");
+        let (holder, _) = install_cap::acquire_install_slot(
+            &db,
+            Some(host.path()),
+            "first",
+            1,
+            &worktree,
+            Duration::ZERO,
+            None,
+            || Ok(()),
+        )
+        .unwrap();
+        let mut holder = Some(holder);
+        let mut coordinator = HostResourceCoordinator::open(&db).unwrap();
+        let mut grant = coordinator
+            .acquire(&cache_test_request(SharedCacheMode::Shared, 4))
+            .unwrap();
+        let identity = (grant.lease.lease_id.clone(), grant.lease.generation);
+        // Model a due renewal in the caller's copy without sleeping or
+        // changing the authoritative lease in the host database.
+        let now = now_ms();
+        grant.lease.expires_at = now + 1000;
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+        let (_slot, _) = install_cap::acquire_install_slot(
+            &db,
+            Some(host.path()),
+            "second",
+            2,
+            &worktree,
+            Duration::from_secs(10),
+            None,
+            || {
+                renew_cache_for_install_slot(Some(&mut coordinator), Some(&mut grant), now)?;
+                // The slot becomes available only after a real wait callback.
+                drop(holder.take());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(holder.is_none());
+        assert_eq!(
+            (grant.lease.lease_id.clone(), grant.lease.generation),
+            identity
+        );
+        assert!(grant.lease.expires_at > now + 1000);
+        renew_cache_for_install_slot(Some(&mut coordinator), Some(&mut grant), now).unwrap();
+        assert_eq!(
+            recorder.totals().1.get("install_slot_cache_renewal"),
+            Some(&1)
+        );
     }
 
     fn acquire_for_test(

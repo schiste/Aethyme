@@ -3283,6 +3283,23 @@ impl HostResourceCoordinator {
         self.acquire_with_wait_inner(request, wait, false, |message, _queue| on_conflict(message))
     }
 
+    /// A caller already holding a separate lease can renew it between
+    /// attempts. A failed renewal withdraws the same waiter as a refusal.
+    pub(crate) fn acquire_with_wait_checked(
+        &mut self,
+        request: &HostResourceRequest,
+        wait: std::time::Duration,
+        mut on_conflict: impl FnMut(&str) -> Result<(), HostResourceError>,
+    ) -> Result<HostResourceGrant, HostResourceError> {
+        self.acquire_with_wait_clocked(
+            request,
+            wait,
+            false,
+            |message, _| on_conflict(message),
+            &mut now_ms,
+        )
+    }
+
     /// Wait in arrival order. The first contended attempt records a durable
     /// waiter row; the row is removed on grant, on a refusal waiting cannot
     /// resolve, on timeout, and (by any other acquirer) once this process is
@@ -3298,12 +3315,21 @@ impl HostResourceCoordinator {
         request: &HostResourceRequest,
         wait: std::time::Duration,
         supervised: bool,
-        on_conflict: F,
+        mut on_conflict: F,
     ) -> Result<HostResourceGrant, HostResourceError>
     where
         F: FnMut(&str, &HostResourceQueueReport),
     {
-        self.acquire_with_wait_clocked(request, wait, supervised, on_conflict, &mut now_ms)
+        self.acquire_with_wait_clocked(
+            request,
+            wait,
+            supervised,
+            |message, queue| {
+                on_conflict(message, queue);
+                Ok(())
+            },
+            &mut now_ms,
+        )
     }
 
     /// The waiting loop with an injectable wall clock. The wait deadline and
@@ -3320,7 +3346,7 @@ impl HostResourceCoordinator {
         clock: &mut dyn FnMut() -> i64,
     ) -> Result<HostResourceGrant, HostResourceError>
     where
-        F: FnMut(&str, &HostResourceQueueReport),
+        F: FnMut(&str, &HostResourceQueueReport) -> Result<(), HostResourceError>,
     {
         let started_at = clock();
         let deadline_at =
@@ -3392,7 +3418,11 @@ impl HostResourceCoordinator {
                 stats.final_queue = Some(queue);
                 break Err(conflict.into());
             }
-            on_conflict(&conflict.message, &queue);
+            // The attempt has ended its transaction. A callback can use a
+            // different connection to the same host database here.
+            if let Err(error) = on_conflict(&conflict.message, &queue) {
+                break Err(error);
+            }
             let head = queue.position == 0;
             if last_position.is_some_and(|last| queue.position < last) {
                 tail_gap = wait_queue::TAIL_POLL_MIN;

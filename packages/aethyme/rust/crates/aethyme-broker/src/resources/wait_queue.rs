@@ -1386,12 +1386,29 @@ mod tests {
                 &key("sleeper", "shared"),
                 std::time::Duration::from_secs(60),
                 false,
-                |_, _| {},
+                |_, _| Ok(()),
                 &mut clock,
             )
             .unwrap_err();
         assert!(matches!(error, HostResourceError::Conflict { .. }));
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert_eq!(c.last_wait_stats().unwrap().attempts, 1);
+        assert!(waiter_rows(&c).is_empty());
+    }
+
+    #[test]
+    fn failing_a_wait_heartbeat_withdraws_the_ticket() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut c = HostResourceCoordinator::open(&temp.path().join("h.db")).unwrap();
+        c.acquire(&capacity("holder", 4)).unwrap();
+        let error = c
+            .acquire_with_wait_checked(
+                &capacity("waiting", 2),
+                std::time::Duration::from_secs(30),
+                |_| Err(HostResourceError::OwnershipMismatch("cache".into())),
+            )
+            .unwrap_err();
+        assert!(matches!(error, HostResourceError::OwnershipMismatch(_)));
         assert_eq!(c.last_wait_stats().unwrap().attempts, 1);
         assert!(waiter_rows(&c).is_empty());
     }
