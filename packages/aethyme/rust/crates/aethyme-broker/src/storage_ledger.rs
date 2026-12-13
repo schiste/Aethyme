@@ -975,17 +975,37 @@ struct CheckoutCountsRecord {
     counts: CheckoutCounts,
 }
 
+/// Read the latest atomic records on every call. Keep the directory order
+/// when collecting duplicate repository keys, even when reads finish out of
+/// order. Small ledgers avoid the thread startup cost.
+fn repository_records<T: serde::de::DeserializeOwned + Send>(directory: PathBuf) -> Vec<T> {
+    let Ok(listing) = fs::read_dir(directory) else {
+        return Vec::new();
+    };
+    let entries: Vec<_> = listing
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".json"))
+        .collect();
+    let read = |entry: &fs::DirEntry| {
+        let bytes = fs::read(entry.path()).ok()?;
+        serde_json::from_slice::<T>(&bytes).ok()
+    };
+    if entries.len() < 64 {
+        entries.iter().filter_map(read).collect()
+    } else {
+        crate::worktree_report::inspect_in_parallel(&entries, read)
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+}
+
 /// The checkout counts of every repository that recorded them, by
 /// repository.
 pub fn checkout_counts(host_state: &Path) -> BTreeMap<String, CheckoutCounts> {
-    let Ok(listing) = fs::read_dir(host_state.join(CHECKOUTS_DIRECTORY)) else {
-        return BTreeMap::new();
-    };
-    listing
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".json"))
-        .filter_map(|entry| fs::read(entry.path()).ok())
-        .filter_map(|bytes| serde_json::from_slice::<CheckoutCountsRecord>(&bytes).ok())
+    let _span = crate::phase_telemetry::span("storage_ledger_checkout_counts");
+    repository_records::<CheckoutCountsRecord>(host_state.join(CHECKOUTS_DIRECTORY))
+        .into_iter()
         .map(|record| (record.repository, record.counts))
         .collect()
 }
@@ -1065,14 +1085,9 @@ struct SessionScratchRecord {
 
 /// The session scratch usage of every repository that recorded it.
 pub fn session_scratch_usage(host_state: &Path) -> BTreeMap<String, SessionScratchUsage> {
-    let Ok(listing) = fs::read_dir(host_state.join(SESSION_SCRATCH_DIRECTORY)) else {
-        return BTreeMap::new();
-    };
-    listing
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".json"))
-        .filter_map(|entry| fs::read(entry.path()).ok())
-        .filter_map(|bytes| serde_json::from_slice::<SessionScratchRecord>(&bytes).ok())
+    let _span = crate::phase_telemetry::span("storage_ledger_session_scratch_usage");
+    repository_records::<SessionScratchRecord>(host_state.join(SESSION_SCRATCH_DIRECTORY))
+        .into_iter()
         .map(|record| (record.repository, record.usage))
         .collect()
 }
@@ -1165,16 +1180,13 @@ struct RecoveryArchiveUsageRecord {
 
 /// The recovery archive usage of every repository that recorded it.
 pub fn recovery_archive_usage(host_state: &Path) -> BTreeMap<String, RecoveryArchiveUsage> {
-    let Ok(listing) = fs::read_dir(host_state.join(RECOVERY_ARCHIVE_USAGE_DIRECTORY)) else {
-        return BTreeMap::new();
-    };
-    listing
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".json"))
-        .filter_map(|entry| fs::read(entry.path()).ok())
-        .filter_map(|bytes| serde_json::from_slice::<RecoveryArchiveUsageRecord>(&bytes).ok())
-        .map(|record| (record.repository, record.usage))
-        .collect()
+    let _span = crate::phase_telemetry::span("storage_ledger_recovery_archive_usage");
+    repository_records::<RecoveryArchiveUsageRecord>(
+        host_state.join(RECOVERY_ARCHIVE_USAGE_DIRECTORY),
+    )
+    .into_iter()
+    .map(|record| (record.repository, record.usage))
+    .collect()
 }
 
 /// Record `repository`'s recovery archive usage in its own file, written

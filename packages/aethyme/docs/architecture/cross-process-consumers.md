@@ -7679,6 +7679,22 @@ Changed 2026-12-08 (background cleanup churn, measured on Mockup 2026-12-02 to 1
 - Retirement rerun. A worker's retirement run that leaves both laps to the live lane process (`closed_stop` = `not_reached_lane_process`) no longer counts those unfinished laps as its own work, so its next run is due in 10 minutes (`RETIRE_IDLE_RECHECK_MS`) instead of 1 minute, unless the trash, a strip pass, the park pass or the scratch pass still has work. A closed session or a trash entry still requests a run at once. Counter `checkout_retirement_next_run_lane_owned`: one event per run whose next run was moved to the idle recheck by this rule.
 - Trash catch-up busy backoff. While another deleter holds the host deleter lock, the catch-up lane's wait between slice attempts grows 1, 2, 4, 8, then 16 seconds (it was a flat 1 s; the 120 s `deleter_busy` bound is unchanged), and resets after a slice that ran. Counter `checkout_trash_catchup_busy_backoff`: one event per lengthened wait. The existing `busy_retries` field of `checkout_trash_catchup` counts the attempts.
 
+## Storage ledger reads during status (2026-12-13)
+
+`storage_ledger_session_scratch_usage` and `storage_ledger_recovery_archive_usage`
+measure the directory listing, reads, decoding and assembly of per-repository
+records for status advice. `storage_ledger_checkout_counts` measures the same
+work for the checkout counts in `aethyme storage status`. Each call reads
+every matching record again. With 64 or more JSON entries, the existing
+inspection pool uses up to eight workers and returns results in directory order.
+
+The Playground ledger read benchmark enumerates two synthetic directories of
+6,573 and 6,548 JSON files (283 and 685 bytes each), reading all 6,345,539
+bytes in both modes. Median enumeration and read time over five alternating
+runs fell from 250 ms to 108 ms. First reads of two separately created
+fixtures measured 212 ms serially and 107 ms in parallel. Filesystem caches
+were left intact. These timings exclude JSON decoding and the rest of status.
+
 ## Lease release history in full status (2026-12-13)
 
 Within `status_lease_release_requests`, the `status_lease_release_candidates`
