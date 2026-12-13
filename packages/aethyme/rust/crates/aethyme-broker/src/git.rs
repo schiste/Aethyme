@@ -1457,6 +1457,7 @@ pub(crate) fn git_subcommand_key(args: &[&str]) -> &'static str {
         ("update-ref", _) => "update_ref",
         ("symbolic-ref", _) => "symbolic_ref",
         ("checkout", _) => "checkout",
+        ("switch", _) => "switch",
         ("clean", _) => "clean",
         ("rm", _) => "rm",
         ("gc", _) => "gc",

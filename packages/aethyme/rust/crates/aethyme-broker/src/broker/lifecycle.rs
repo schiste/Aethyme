@@ -8511,7 +8511,10 @@ impl Broker {
                         stderr,
                     })?;
                 let repo = GitRepo::discover(&worktree_path)?;
-                repo.create_branch_at(&branch, &start_base.commit)?;
+                {
+                    let _span = crate::phase_telemetry::span("jj_workspace_branch_setup");
+                    repo.create_branch_at(&branch, &start_base.commit)?;
+                }
                 Ok((repo, None))
             } else {
                 self.repo.worktree_add_with_sparse_paths(
