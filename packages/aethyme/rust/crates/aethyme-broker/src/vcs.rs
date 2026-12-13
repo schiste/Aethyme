@@ -218,6 +218,29 @@ fn colocation_status_is_enabled(status: &str) -> bool {
         .contains("currently colocated with git")
 }
 
+/// Run `f` holding the JJ workspace lock, waiting at most `wait` for it: the
+/// same lock `jj workspace add` holds, so no workspace is materialized while
+/// `f` decides and forgets.
+pub(crate) fn with_workspace_lock_within<T>(
+    repository_root: &Path,
+    wait: Duration,
+    f: impl FnOnce() -> T,
+) -> Result<T, String> {
+    let _lock = jj_workspace_lock_within(repository_root, wait)?;
+    Ok(f())
+}
+
+/// A forget that failed while its checkout was removed anyway: counted and
+/// reported, never a reason to keep the checkout. The background orphan
+/// lane (`jj_orphan_workspaces`) forgets the workspace on a later pass.
+pub(crate) fn record_forget_failure(repository_root: &Path, what: &str, error: &str) {
+    crate::phase_telemetry::add("jj_workspace_forget_failed", Duration::ZERO);
+    crate::jj_orphan_workspaces::request_pass_soon(repository_root);
+    eprintln!(
+        "warning: aethyme could not forget the JJ workspace of {what}: {error}; the checkout is removed and the background cleanup forgets the workspace later"
+    );
+}
+
 /// How long a forget waits for the workspace lock before reporting it busy.
 const JJ_FORGET_LOCK_WAIT: Duration = Duration::from_secs(10);
 
@@ -284,15 +307,36 @@ pub(crate) fn run_jj_in_canonical_checkout(
 }
 
 pub(crate) fn run_jj(repository_root: &Path, args: &[&str]) -> Result<String, String> {
+    run_jj_within(repository_root, args, Duration::from_secs(10 * 60))
+}
+
+/// [`run_jj_in_canonical_checkout`] with its own time limit.
+pub(crate) fn run_jj_in_canonical_checkout_within(
+    repository_root: &Path,
+    args: &[&str],
+    limit: Duration,
+) -> Result<String, String> {
+    let mut command_args = vec!["--config", "snapshot.auto-track=none()"];
+    command_args.extend_from_slice(args);
+    run_jj_within(repository_root, &command_args, limit)
+}
+
+/// [`run_jj`] killed after `limit`.
+pub(crate) fn run_jj_within(
+    repository_root: &Path,
+    args: &[&str],
+    limit: Duration,
+) -> Result<String, String> {
     let _span = crate::phase_telemetry::span("jj_command");
     let mut command = Command::new("jj");
     command.args(args).current_dir(repository_root);
-    let output = crate::bounded_output::output_within(&mut command, Duration::from_secs(10 * 60))
+    let output = crate::bounded_output::output_within(&mut command, limit)
         .map_err(|error| format!("could not run jj {}: {error}", args.join(" ")))?
         .ok_or_else(|| {
             format!(
-                "jj {} exceeded its ten minute command limit",
-                args.join(" ")
+                "jj {} exceeded its {} s command limit",
+                args.join(" "),
+                limit.as_secs()
             )
         })?;
     if !output.status.success() {

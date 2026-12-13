@@ -687,6 +687,7 @@ pub(super) const FLAG_RULES: &[(&str, &[&str])] = &[
         ],
     ),
     ("cleanup audit", &["--detail", "--repo"]),
+    ("cleanup jj-workspaces", &["--repo"]),
     (
         "cleanup resolve",
         &[

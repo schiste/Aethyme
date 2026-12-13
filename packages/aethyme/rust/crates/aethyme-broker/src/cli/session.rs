@@ -2787,6 +2787,60 @@ fn run_cleanup_audit(parsed: Parsed) -> Result<(), UsageError> {
     Ok(())
 }
 
+/// `broker cleanup jj-workspaces`: read-only, on a snapshot of the broker
+/// database, so it can inspect any repository without writing to it.
+fn run_cleanup_jj_workspaces(parsed: Parsed) -> Result<(), UsageError> {
+    if parsed.positional.len() > 1 {
+        return Err(UsageError::Message(
+            "cleanup jj-workspaces takes no session id; it reports the whole repository".into(),
+        ));
+    }
+    let broker = match parsed.repository.as_deref() {
+        Some(path) => {
+            let path = std::path::Path::new(path);
+            if !path.is_dir() {
+                return Err(UsageError::Message(format!(
+                    "cleanup jj-workspaces --repo takes a local repository path; {} is not a directory",
+                    path.display()
+                )));
+            }
+            crate::Broker::open_snapshot(path)?
+        }
+        None => open_broker(true)?,
+    };
+    let report = {
+        let _span = crate::phase_telemetry::span("jj_orphan_workspace_report");
+        broker.jj_orphan_workspace_report()
+    };
+    if parsed.json {
+        out!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    out!(
+        "JJ workspaces: {} examined, {} would be forgotten (per pass: {})",
+        report.examined,
+        report.orphans.len(),
+        if report.per_pass == 0 {
+            "off".to_string()
+        } else {
+            report.per_pass.to_string()
+        }
+    );
+    for (reason, count) in &report.kept_by_reason {
+        out!("  kept {reason}: {count}");
+    }
+    if let Some(skipped) = &report.skipped {
+        out!("  skipped: {skipped}");
+    }
+    if let Some(error) = &report.error {
+        out!("  error: {error}");
+    }
+    for orphan in &report.orphans {
+        out!("  {}  {}", orphan.name, orphan.path.display());
+    }
+    Ok(())
+}
+
 pub(super) fn render_cleanup_audit(audit: &crate::CleanupAudit, detail: bool) {
     let target = &audit.target;
     out!("Cleanup audit: {}", audit.repository);
@@ -3131,6 +3185,7 @@ fn render_cleanup_resolve_plan(plan: &crate::CleanupResolvePlan) {
 pub(super) fn run_cleanup(parsed: Parsed) -> Result<(), UsageError> {
     match parsed.positional.first().map(String::as_str) {
         Some("audit") => return run_cleanup_audit(parsed),
+        Some("jj-workspaces") => return run_cleanup_jj_workspaces(parsed),
         Some("resolve") => return run_cleanup_resolve(parsed),
         _ => {}
     }

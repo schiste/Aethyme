@@ -7595,6 +7595,73 @@ lock, that leave the checkout in place for another pass. The
 the bounded wait of other forget callers. `jj_workspace_lock_busy_gave_up`
 counts attempts that exhausted their wait while the lock was held.
 
+**Forgetting JJ workspaces whose checkout is gone** (added 2026-12-13).
+
+A forget that fails while a checkout is removed no longer keeps the checkout.
+This covers Git's removal, the trash move, orphan-tree removal, and the trash
+move of an orphaned checkout, which used to skip the forget entirely. The
+failure counts `jj_workspace_forget_failed` and prints one warning. It also
+leaves the marker `.aethyme/run/jj-orphan-workspaces.due`, which makes the
+background lane below run on the next worker run (counter
+`jj_orphan_workspace_pass_requested`) instead of waiting out its interval. The retirement lane still
+defers a registered checkout when the workspace lock is busy at admission
+(`checkout_retirement_jj_deferred`). On the busiest repository 775 of 1,006
+workspaces in the head view named directories that no longer existed.
+
+The detached worker runs `Broker::run_jj_orphan_workspace_lane`
+(`jj_orphan_workspaces.rs`) right after the rerere lane, in a repository with
+a `.jj` directory. Meta key `jj_orphan_workspaces.next_due_ms` gates it: every
+15 minutes while a pass forgets or stops early, every 6 hours after an idle
+pass, and 1 hour after a failure. `[cleanup] forget_orphan_jj_workspaces`
+(default `true`, a cap of 200 per pass) turns the lane off with `false` or `0`;
+a whole number up to 10,000 sets the cap. A workspace is forgotten only when
+all of these hold:
+
+- It is not `default`.
+- JJ recorded an absolute path for it.
+- The path's volume is mounted (`/Volumes/<name>`, `/mnt/<name>`,
+  `/media/<user>/<name>` and `/run/media/<user>/<name>` must sit on another
+  device than their parent).
+- Nothing exists at the path.
+- No open or closed session records the path, compared both as written and
+  with its parent resolved. A closed session is stored with
+  `status = 'cleaned'` and `cleanup_state = 'closed'`, so the check reads both
+  columns.
+
+One workspace on an unmounted volume skips the whole pass
+(`skipped: volume_unmounted`). Known limit: the mount check knows only those
+four mount-point layouts. A volume mounted anywhere else counts as part of
+`/`, so for such a path only the existence check guards the forget.
+
+The listing is a read: `jj --ignore-working-copy --at-op @ workspace list`,
+bounded at 60 s. Forgets run in batches of 25 names per
+`jj --ignore-working-copy workspace forget -- <names>`, which edits only the
+view: no working copy is snapshotted and Git's HEAD and refs are not
+imported. Each batch takes the JJ workspace lock (the lock
+`jj workspace add` holds) with a 2 s wait. Under the lock it lists the view
+again and re-reads the sessions. It forgets a name only if the name still
+maps to the root that was judged, no session records that root now, and
+every guard still holds. A batch is bounded at 120 s and a pass at 180 s.
+Kept reasons are `default`, `no_recorded_path`, `relative_path`,
+`volume_unmounted`, `present`, `owned_by_session`, `no_longer_listed`,
+`changed_since_listing`, `pass_cap`, `pass_budget` and `forget_failed`. `skipped`
+is one of `not_a_jj_repository`, `list_failed`, `session_lookup_failed`,
+`volume_unmounted`, `pass_cap`, `pass_budget` or `forget_failed`.
+
+Meta key `jj_orphan_workspaces.summary` records the last pass. Spans are
+`jj_orphan_workspace_pass`, `jj_orphan_workspace_list`,
+`jj_orphan_workspace_judge` and `jj_orphan_workspace_forget_batch` (one per
+forget call). `jj_orphan_workspace_report` times the read-only
+`aethyme broker finish cleanup jj-workspaces`. The `jj_orphan_workspaces`
+command-metrics attachment carries `examined`, `orphans`, `forgotten`,
+`forget_batches`, `kept_by_reason`, `skipped` and `failed`, with no names or
+paths.
+
+JJ 0.47 also keeps `.jj/repo/workspace_store/index` (name to path).
+`jj workspace forget` leaves its entries. `jj workspace remove` refuses a
+missing directory, and refuses a name that is no longer in the view. No JJ
+command drops an index-only entry, so the lane leaves the index alone.
+
 `aethyme broker metrics [--window 24h] [--format json|table]` derives session
 throughput and PR compression, lead-time and gate/rebase/conflict percentiles,
 conflict rate and file hotspots, bisection counts, and active-session
