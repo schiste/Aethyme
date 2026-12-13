@@ -95,10 +95,32 @@ impl VcsBackend {
         destination: &Path,
         revision: &str,
     ) -> Result<(), String> {
+        self.add_workspace_within(
+            repository_root,
+            name,
+            destination,
+            revision,
+            JJ_ADD_LOCK_WAIT,
+        )
+    }
+
+    /// [`Self::add_workspace`] giving up after `wait` for the workspace lock
+    /// with an error naming it, instead of queueing without end.
+    pub(crate) fn add_workspace_within(
+        self,
+        repository_root: &Path,
+        name: &str,
+        destination: &Path,
+        revision: &str,
+        wait: Duration,
+    ) -> Result<(), String> {
         if self == Self::GitOnly {
             return Err("JJ workspace requested while the Git-only backend is active".into());
         }
-        let _lock = jj_workspace_lock(repository_root)?;
+        let _lock = {
+            let _span = crate::phase_telemetry::span("jj_workspace_lock_wait");
+            jj_workspace_lock_within(repository_root, wait)?
+        };
         let destination = destination
             .to_str()
             .ok_or_else(|| "JJ workspace destination is not valid UTF-8".to_string())?;
@@ -244,10 +266,17 @@ pub(crate) fn record_forget_failure(repository_root: &Path, what: &str, error: &
 /// How long a forget waits for the workspace lock before reporting it busy.
 const JJ_FORGET_LOCK_WAIT: Duration = Duration::from_secs(10);
 
+/// How long a workspace add waits for the workspace lock. Longer than any
+/// holder runs: another add or a forget (a JJ command, killed after 10
+/// minutes) or the operation-history trim (only its abandon, killed after
+/// [`crate::jj_op_history::ABANDON_LIMIT`]), so an add queued behind one of
+/// them still runs, and a lock that never frees fails with a clear error.
+const JJ_ADD_LOCK_WAIT: Duration = Duration::from_secs(11 * 60);
+
 /// The workspace lock, waiting at most `wait`: `Err` naming the busy lock
 /// after that, so a holder of the lifecycle lock never queues behind a slow
 /// workspace add.
-fn jj_workspace_lock_within(
+pub(crate) fn jj_workspace_lock_within(
     repository_root: &Path,
     wait: Duration,
 ) -> Result<std::fs::File, String> {
@@ -269,29 +298,14 @@ fn jj_workspace_lock_within(
         }
         if std::time::Instant::now() >= deadline {
             crate::phase_telemetry::add("jj_workspace_lock_busy_gave_up", Duration::ZERO);
-            return Err(
-                "the JJ workspace lock is busy (a workspace add is running); try again later"
-                    .into(),
-            );
+            return Err(format!(
+                "the JJ workspace lock stayed busy for {} s (a workspace add or forget, or the \
+                 operation-history trim, holds .aethyme/run/jj-workspace.lock); try again later",
+                wait.as_secs()
+            ));
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-}
-
-fn jj_workspace_lock(repository_root: &Path) -> Result<std::fs::File, String> {
-    let lock_dir = repository_root.join(".aethyme/run");
-    fs::create_dir_all(&lock_dir).map_err(|error| error.to_string())?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(lock_dir.join("jj-workspace.lock"))
-        .map_err(|error| error.to_string())?;
-    {
-        let _span = crate::phase_telemetry::span("jj_workspace_lock_wait");
-        lock.lock().map_err(|error| error.to_string())?;
-    }
-    Ok(lock)
 }
 
 /// Administrative commands in the canonical checkout must not turn its
@@ -453,13 +467,34 @@ mod tests {
     #[test]
     fn a_forget_gives_up_while_a_workspace_add_holds_the_lock() {
         let root = tempfile::tempdir().unwrap();
-        let _held = jj_workspace_lock(root.path()).unwrap();
+        let _held = jj_workspace_lock_within(root.path(), Duration::ZERO).unwrap();
         let started = std::time::Instant::now();
         let error = VcsBackend::JjColocated
             .forget_workspace_within(root.path(), "gone", Duration::from_millis(200))
             .unwrap_err();
         assert!(error.contains("busy"), "{error}");
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// An add behind a held workspace lock gives up after its bound with an
+    /// error naming the lock, instead of waiting without end.
+    #[test]
+    fn a_workspace_add_gives_up_after_its_bound_while_the_lock_is_held() {
+        let root = tempfile::tempdir().unwrap();
+        let _held = jj_workspace_lock_within(root.path(), Duration::ZERO).unwrap();
+        let started = std::time::Instant::now();
+        let error = VcsBackend::JjColocated
+            .add_workspace_within(
+                root.path(),
+                "new",
+                &root.path().join("new"),
+                "@",
+                Duration::from_millis(200),
+            )
+            .unwrap_err();
+        assert!(error.contains("jj-workspace.lock"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(JJ_ADD_LOCK_WAIT > crate::jj_op_history::ABANDON_LIMIT);
     }
 
     use super::*;

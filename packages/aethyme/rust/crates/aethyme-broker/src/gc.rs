@@ -10269,6 +10269,9 @@ impl Broker {
         // JJ workspaces whose checkout directory is gone: bounded batches,
         // every 15 minutes while there is work, every 6 hours otherwise.
         self.run_jj_orphan_workspace_lane();
+        // JJ's operation history, which JJ never trims: keep the newest
+        // operations, delete unreachable op-store files. Rare and paced.
+        self.run_jj_op_history_lane();
         // Gate logs older than 24 h that no gate result row names: once an hour.
         self.run_gate_log_retention_lane();
         // Aged gate result rows of closed sessions and their logs: once an hour.
