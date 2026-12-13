@@ -1329,6 +1329,40 @@ impl BrokerStore {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
+    /// Find holders using the time index, then read their history by
+    /// (session_id, kind, id). The unary plus signs exclude SQLite plans
+    /// that walk the complete kind or session index to form the union.
+    pub(crate) fn status_lease_release_events(
+        &self,
+        after: i64,
+        since: i64,
+        recent_resolutions: &std::collections::HashSet<i64>,
+        unheld: &std::collections::HashSet<i64>,
+    ) -> Result<Vec<Event>, BrokerError> {
+        if unheld.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT id, schema_version, ts, kind, session_id, payload_json
+             FROM events WHERE kind = ?1 AND id > ?2 AND session_id IN (
+                 SELECT +session_id FROM events WHERE ts >= ?3 AND +kind = ?1
+                 UNION SELECT value FROM json_each(?4)
+                 INTERSECT SELECT value FROM json_each(?5)
+             )",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                crate::events::LEASE_RELEASED,
+                after,
+                since,
+                serde_json::json!(recent_resolutions).to_string(),
+                serde_json::json!(unheld).to_string()
+            ],
+            event_from_row,
+        )?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
     /// Lease releases after a request event, for every holder in one read.
     /// `lease_requests` applies each holder's own window.
     pub(crate) fn lease_release_events_since(

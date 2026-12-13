@@ -7632,6 +7632,24 @@ Changed 2026-12-08 (background cleanup churn, measured on Mockup 2026-12-02 to 1
 - Retirement rerun. A worker's retirement run that leaves both laps to the live lane process (`closed_stop` = `not_reached_lane_process`) no longer counts those unfinished laps as its own work, so its next run is due in 10 minutes (`RETIRE_IDLE_RECHECK_MS`) instead of 1 minute, unless the trash, a strip pass, the park pass or the scratch pass still has work. A closed session or a trash entry still requests a run at once. Counter `checkout_retirement_next_run_lane_owned`: one event per run whose next run was moved to the idle recheck by this rule.
 - Trash catch-up busy backoff. While another deleter holds the host deleter lock, the catch-up lane's wait between slice attempts grows 1, 2, 4, 8, then 16 seconds (it was a flat 1 s; the 120 s `deleter_busy` bound is unchanged), and resets after a slice that ran. Counter `checkout_trash_catchup_busy_backoff`: one event per lengthened wait. The existing `busy_retries` field of `checkout_trash_catchup` counts the attempts.
 
+## Lease release history in full status (2026-12-13)
+
+Within `status_lease_release_requests`, the `status_lease_release_candidates`
+span measures holder selection and release history reads. Full status includes
+every pending request and resolutions less than 24 hours old. A holder with
+an unheld request can contribute a visible release, or an older release can
+take precedence over a recent outcome or requester closure. The query loads
+all releases after the first request for those candidate holders so backdated
+expirations still resolve in event order. Compact status and the complete
+request history API are unchanged.
+
+The synthetic `benchmark_status_lease_history` fixture has 2,000 requests,
+200,000 releases and 100 recently active holders. An in-memory SQLite 3.53.4
+replay of the two release queries with Python row collection reduced the
+median of five reads from 263 ms (200,000 rows) to 15 ms (10,000 rows).
+The ignored Rust benchmark compares the two complete projections on this
+fixture. These measurements cover the release queries alone.
+
 ## Cheaper `status` and `exec`; a wrapped command's failure is not an Aethyme error (2026-12-08)
 
 Measured on Mockup, 2026-12-02 to 12-08 (`.aethyme/logs/command-metrics.jsonl`): `status` 9,354 calls and 26 h, of which the `--full` form was 2,770 calls and 15.5 h (p50 12.9 s, 2.8 MB of JSON); `exec` 54.8k calls with about 1.8 s of wrapper overhead each.
