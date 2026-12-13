@@ -4,6 +4,16 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.246] - 2026-12-13
+
+- Broker status overlaps independent ledger reads and limits lease release
+  history to relevant requesters. Full status skips unused event payloads.
+- Submit skips a duplicate planning pass in repositories without a consumer
+  inventory. The same verification gates still run.
+- Conflicting status flags now come with a valid command to retry.
+- Fixed Windows compilation of release checks and kept retirement records
+  in the broker's own host state.
+
 ## [0.8.245] - 2026-12-13
 
 ### Performance
