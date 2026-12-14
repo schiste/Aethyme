@@ -549,6 +549,37 @@ fn a_workspace_whose_directory_is_missing_stops_the_pass() {
     assert!(fixture.exists(&x));
 }
 
+/// A pass stopped at a missing workspace retries in 15 minutes, not 6
+/// hours, and asks the orphan workspace rule (which runs before the trim
+/// in a worker run) to forget such workspaces on the next run.
+#[test]
+fn a_missing_workspace_stop_retries_soon_and_requests_an_orphan_pass() {
+    let fixture = Fixture::new();
+    fixture.view_names.borrow_mut().push("second".into());
+    let a = fixture.op("a1", &[ROOT], true);
+    let c = fixture.op("a3", &[&a], true);
+    fixture.heads(&[&c]);
+    fixture.record("default", &c);
+    let x = fixture.op("b1", &[&a], true);
+    fixture.record("second", &x);
+    std::fs::remove_dir_all(fixture.root_of("second")).unwrap();
+    let requested = crate::jj_orphan_workspaces::due_marker(&fixture.main);
+    let stopped = fixture.pass(1, Mode::DryRun);
+    assert_eq!(stopped.rule.skipped.as_deref(), Some("workspace_missing"));
+
+    assert_eq!(
+        next_pass_gap(&fixture.main, &stopped),
+        MISSING_WORKSPACE_RETRY_MS
+    );
+    assert!(requested.exists(), "the orphan rule is asked to run");
+
+    std::fs::remove_file(&requested).unwrap();
+    let mut quiet = TrimSummary::new(Mode::Apply);
+    quiet.rule.skipped = Some("workspace_not_indexed".into());
+    assert_eq!(next_pass_gap(&fixture.main, &quiet), IDLE_INTERVAL_MS);
+    assert!(!requested.exists(), "no request for any other stop");
+}
+
 #[test]
 fn an_operation_written_mid_pass_keeps_what_it_reaches() {
     let (fixture, [a, _, c]) = chain();

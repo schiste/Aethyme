@@ -1324,6 +1324,10 @@ fn run_resolved_with_mode_inner(args: &[String], mode: CompatibilityMode) -> u8 
     let command_output = crate::cli_output::snapshot();
     let spans = crate::phase_telemetry::Recorder::default();
     let _recording = crate::phase_telemetry::install(spans.clone());
+    // Before anything touches a disk: launchd starts the scheduled GC tick
+    // throttled, and the storage check and broker open below then wait on a
+    // busy volume for tens of minutes. Only that tick is raised.
+    crate::gc::raise_scheduled_sweep_priority(args);
     // Names this process in broker-database write-lock holder records.
     crate::db_busy::set_process_command(safe_command_surface(args));
     // The opt-in host service has its own bounded parser and never opens a
@@ -1346,7 +1350,10 @@ fn run_resolved_with_mode_inner(args: &[String], mode: CompatibilityMode) -> u8 
     // summary. Starts the storage worker when a budget or floor is breached;
     // a command that needs space reclaims regenerable data first and refuses
     // only if the volume is still below its floor.
-    if let Some(code) = crate::storage_ledger::check::command_start(args) {
+    let storage_check = crate::phase_telemetry::span("command_start_storage_check");
+    let storage_refusal = crate::storage_ledger::check::command_start(args);
+    drop(storage_check);
+    if let Some(code) = storage_refusal {
         return code;
     }
     if command_can_discard_work(args) {

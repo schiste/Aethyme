@@ -186,6 +186,47 @@ pub(crate) fn raise_for_retirement_lane() -> DeleterPriority {
     platform::raise_for_retirement_lane()
 }
 
+/// Whether a broker command is the scheduled GC service's tick: `gc sweep`
+/// started by its launchd unit, which sets the service markers
+/// (`service_marker`). Only that process is raised; an operator's `gc sweep`
+/// keeps the priority of the shell it came from.
+pub(crate) fn is_scheduled_sweep_tick(args: &[String], service_marker: bool) -> bool {
+    service_marker
+        && args.first().map(String::as_str) == Some("gc")
+        && args.get(1).map(String::as_str) == Some("sweep")
+}
+
+/// The scheduled sweep's priority through the three setters (the platform
+/// calls, or recorders in tests): the retirement lane's (leave the
+/// background band, `IOPOL_IMPORTANT`, CPU niceness 10) for the service
+/// tick, `None` with no call made for any other command.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn raise_for_scheduled_sweep_with(
+    scheduled_tick: bool,
+    set_darwin_bg: impl FnOnce(libc::c_int) -> bool,
+    set_io_policy: impl FnOnce(libc::c_int, libc::c_int) -> bool,
+    set_nice: impl FnOnce(libc::c_int) -> bool,
+) -> Option<DeleterPriority> {
+    scheduled_tick.then(|| raise_for_retirement_lane_with(set_darwin_bg, set_io_policy, set_nice))
+}
+
+/// Lift the scheduled GC service's tick out of launchd's background
+/// throttling, first thing in the process. The unit sets no
+/// `ProcessType`, so launchd starts the tick throttled: measured on a
+/// volume running ~3,500 IOPS of agents' builds, the tick's storage check
+/// and broker open spent ~40 minutes blocked in `open` (0.05 s of CPU),
+/// and `gc storage` took 125 s under `taskpolicy -b` but 12 s once it left
+/// the background band with `IOPOL_IMPORTANT`. Same policy as the
+/// retirement lane, CPU niceness 10 included; the sweep's own budget and
+/// host-pressure pacing still bound how much it does. The detached workers
+/// it starts lower themselves again. `None` for any other command.
+pub(crate) fn raise_for_scheduled_sweep(
+    args: &[String],
+    service_marker: bool,
+) -> Option<DeleterPriority> {
+    platform::raise_for_scheduled_sweep(is_scheduled_sweep_tick(args, service_marker))
+}
+
 /// In a child process between `fork` and `exec` (a Git child of a
 /// throttled worker): leave the macOS background band and set the child's
 /// process-scope disk policy to `IOPOL_IMPORTANT`, an ordinary process's.
@@ -235,6 +276,18 @@ mod platform {
 
     pub(super) fn raise_for_retirement_lane() -> DeleterPriority {
         super::raise_for_retirement_lane_with(
+            // SAFETY: integer-only syscall wrapper; `who = 0` is this process.
+            |band| unsafe { libc::setpriority(libc::PRIO_DARWIN_PROCESS, 0, band) } == 0,
+            // SAFETY: integer-only wrapper changing only this process's policy.
+            |scope, policy| unsafe { setiopolicy_np(IOPOL_TYPE_DISK, scope, policy) } == 0,
+            // SAFETY: integer-only syscall wrapper; `who = 0` is this process.
+            |nice| unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice) } == 0,
+        )
+    }
+
+    pub(super) fn raise_for_scheduled_sweep(scheduled_tick: bool) -> Option<DeleterPriority> {
+        super::raise_for_scheduled_sweep_with(
+            scheduled_tick,
             // SAFETY: integer-only syscall wrapper; `who = 0` is this process.
             |band| unsafe { libc::setpriority(libc::PRIO_DARWIN_PROCESS, 0, band) } == 0,
             // SAFETY: integer-only wrapper changing only this process's policy.
@@ -335,6 +388,11 @@ mod platform {
         raise_for_trash_deleter()
     }
 
+    /// The scheduled tick runs only on macOS; elsewhere nothing changes.
+    pub(super) fn raise_for_scheduled_sweep(_scheduled_tick: bool) -> Option<DeleterPriority> {
+        None
+    }
+
     /// Linux keeps the inherited class (the throttle measured was macOS's).
     pub(super) fn raise_child_before_exec() {}
 
@@ -411,6 +469,10 @@ mod platform {
 
     pub(super) fn current_io_policy() -> &'static str {
         "unknown"
+    }
+
+    pub(super) fn raise_for_scheduled_sweep(_scheduled_tick: bool) -> Option<DeleterPriority> {
+        None
     }
 
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -556,5 +618,62 @@ mod tests {
         assert_eq!(priority.io_policy, "important");
         let refused = raise_for_retirement_lane_with(|_| false, |_, _| false, |_| false);
         assert_eq!(refused.io_policy, "unchanged");
+    }
+
+    /// The scheduled service's `gc sweep` tick leaves launchd's background
+    /// throttling with the retirement lane's calls, niceness 10 included
+    /// (it stays below foreground work); an operator's `gc sweep` and any
+    /// other command under the service markers make no call at all.
+    #[test]
+    fn only_the_scheduled_sweep_tick_leaves_background_throttling() {
+        let args = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let sweep = args(&["gc", "sweep", "--json"]);
+        assert!(is_scheduled_sweep_tick(&sweep, true));
+        assert!(!is_scheduled_sweep_tick(&sweep, false), "operator sweep");
+        assert!(!is_scheduled_sweep_tick(&args(&["gc", "storage"]), true));
+        assert!(!is_scheduled_sweep_tick(&args(&["status", "--json"]), true));
+        assert!(!is_scheduled_sweep_tick(&[], true));
+
+        let calls = std::cell::RefCell::new(Vec::new());
+        let raised = raise_for_scheduled_sweep_with(
+            true,
+            |band| {
+                calls.borrow_mut().push(format!("darwin_bg {band}"));
+                true
+            },
+            |scope, policy| {
+                calls
+                    .borrow_mut()
+                    .push(format!("iopolicy scope {scope} policy {policy}"));
+                true
+            },
+            |nice| {
+                calls.borrow_mut().push(format!("nice {nice}"));
+                true
+            },
+        );
+        assert_eq!(
+            calls.take(),
+            vec!["darwin_bg 0", "iopolicy scope 0 policy 1", "nice 10"]
+        );
+        assert_eq!(raised.map(|p| p.io_policy), Some("important"));
+
+        let untouched = raise_for_scheduled_sweep_with(
+            false,
+            |_| {
+                calls.borrow_mut().push("darwin_bg".into());
+                true
+            },
+            |_, _| {
+                calls.borrow_mut().push("iopolicy".into());
+                true
+            },
+            |_| {
+                calls.borrow_mut().push("nice".into());
+                true
+            },
+        );
+        assert_eq!(untouched, None);
+        assert!(calls.into_inner().is_empty(), "no call outside the tick");
     }
 }

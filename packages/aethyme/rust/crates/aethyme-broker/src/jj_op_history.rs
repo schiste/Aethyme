@@ -76,6 +76,12 @@ const QUARANTINE: &str = ".aethyme-quarantine";
 const IDLE_INTERVAL_MS: i64 = 6 * 3_600_000;
 /// Re-run gap after a pass that left work behind.
 const BUSY_INTERVAL_MS: i64 = 3_600_000;
+/// Re-run gap after a pass stopped at a workspace whose directory is gone:
+/// the orphan workspace rule, asked to run on the next worker run, forgets
+/// such workspaces once it proves them orphaned (its own busy interval is
+/// 15 minutes), and the trim retries right after instead of waiting
+/// [`IDLE_INTERVAL_MS`] for a moment with no checkout just removed.
+const MISSING_WORKSPACE_RETRY_MS: i64 = 15 * 60_000;
 /// `[cleanup]` key: operations kept; `0` turns the rule off.
 pub(crate) const KEEP_CONFIG_KEY: &str = "jj_operation_history_keep";
 /// The default of [`KEEP_CONFIG_KEY`].
@@ -1832,6 +1838,25 @@ pub(crate) fn run_pass(main_root: &Path, settings: &Settings, deadline: Instant)
     summary
 }
 
+/// How long until the next pass after `summary`. A pass stopped at a
+/// missing workspace also asks the orphan workspace rule to run soon: on a
+/// busy repository a session removes its checkout every few minutes, so
+/// the trim almost never meets a moment with none missing, and waiting
+/// [`IDLE_INTERVAL_MS`] after each stop let the op store grow from 4.8 to
+/// 7.5 GB in an afternoon (measured 2026-12-14). The safety rule stands:
+/// the pass still changes nothing while a workspace is missing.
+fn next_pass_gap(main_root: &Path, summary: &TrimSummary) -> i64 {
+    if summary.rule.skipped.as_deref() == Some(WalkError::WorkspaceMissing.reason()) {
+        crate::jj_orphan_workspaces::request_pass_soon(main_root);
+        crate::phase_telemetry::add("jj_op_history_orphan_pass_requested", Duration::ZERO);
+        MISSING_WORKSPACE_RETRY_MS
+    } else if summary.busy() {
+        BUSY_INTERVAL_MS
+    } else {
+        IDLE_INTERVAL_MS
+    }
+}
+
 fn attach_summary(summary: &TrimSummary) {
     crate::phase_telemetry::attach(
         "jj_op_history",
@@ -1899,11 +1924,7 @@ impl crate::Broker {
         if summary.abandon.as_deref() == Some("concurrent_head") {
             self.record_concurrent_head(now);
         }
-        schedule(if summary.busy() {
-            BUSY_INTERVAL_MS
-        } else {
-            IDLE_INTERVAL_MS
-        });
+        schedule(next_pass_gap(self.main_root(), &summary));
         attach_summary(&summary);
         crate::warn_unrecorded(
             "record the JJ operation-history summary",

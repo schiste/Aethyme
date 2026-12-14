@@ -4806,7 +4806,7 @@ impl Broker {
                     .to_str()
                     .ok_or("the verified Git executable path is not UTF-8")?;
                 let git_config = format!("git.executable-path={}", json!(program));
-                let mut command = Command::new("jj");
+                let mut command = crate::vcs::jj_command();
                 command.args(["--config", &git_config]);
                 match transport {
                     JjTransport::FetchBranch(branch) => {
