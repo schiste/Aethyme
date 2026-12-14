@@ -548,7 +548,18 @@ fn internal_help(verb: &str, action: Option<&str>) -> Option<String> {
     } else {
         verb.to_string()
     };
-    let text = blocks(&internal, &public);
+    let mut text = blocks(&internal, &public);
+    // A group can contain actions that moved to a public verb.
+    for (owner, word, path) in MERGED_FORMS {
+        if let [group, action] = *path
+            && *group == verb
+        {
+            text = text.replace(
+                &format!("  {public} {action} "),
+                &format!("  aethyme broker {owner} {word} "),
+            );
+        }
+    }
     if text.trim().is_empty() {
         return Some(format!("  {public} [--json]\n      {summary}\n"));
     }
@@ -747,6 +758,14 @@ mod tests {
         }
         assert!(help_text(&args("no-such-verb --help")).is_none());
         assert!(help_text(&args("readiness --help")).is_none());
+    }
+
+    #[test]
+    fn resource_help_uses_the_public_reap_command() {
+        let text = help_text(&args("advanced resources --help")).unwrap();
+        assert!(text.contains("aethyme broker gc reap [--dry-run] [--json]"));
+        assert!(!text.contains("advanced resources reap"));
+        assert!(text.contains("advanced resources reconcile"));
     }
 
     #[test]
