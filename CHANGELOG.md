@@ -4,6 +4,16 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.252] - 2026-12-14
+
+- The scheduled gc sweep now runs with a `PATH` that includes
+  `/opt/homebrew/bin` and `/usr/local/bin`. Its LaunchAgent had set only
+  `HOME`, so launchd's bare `PATH` could not find a Homebrew `jj`: the
+  removal forget, the orphan-workspace lane and the operation-history trim
+  all failed or skipped unless an agent's shell started gc. On Mockup the
+  trim had stayed blocked while the op store reached 4.8 GB. The unit is
+  rewritten at the next service refresh.
+
 ## [0.8.251] - 2026-12-14
 
 - The JJ operation-history trim no longer stays blocked by the workspaces of
