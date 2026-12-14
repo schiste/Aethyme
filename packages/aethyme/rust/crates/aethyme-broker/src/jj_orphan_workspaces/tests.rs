@@ -466,6 +466,11 @@ fn run(dir: &Path, program: &str, args: &[&str]) -> String {
         .current_dir(dir)
         .env("JJ_USER", "Fixture")
         .env("JJ_EMAIL", "fixture@example.invalid")
+        // A CI runner has no global git identity: `git commit` needs one.
+        .env("GIT_AUTHOR_NAME", "Fixture")
+        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Fixture")
+        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
         .output()
         .unwrap();
     assert!(
