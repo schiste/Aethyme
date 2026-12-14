@@ -1185,10 +1185,15 @@ fn control_with(
         let tick = unanswered_tick(&plan.directory, plan.uid, now, tick_process)
             .map(|tick| tick.describe(now));
         // Until the service runs a verified current pair again, say how.
-        let next_action = (runtime_state != "verified"
+        let refresh_needed = runtime_state != "verified"
             || binding.needs_refresh()
-            || tick_refusing(last_error_at, last_pass_at))
-        .then_some(REFRESH_COMMAND);
+            || tick_refusing(last_error_at, last_pass_at);
+        let next_action = status_next_action(
+            refresh_needed,
+            observation == Observation::Refused,
+            || last_acknowledged_scheduler_state(&plan),
+            &plan.digest,
+        );
         return Ok(json!({
             "schema": CONTROL_SCHEMA,
             "action": "status",
@@ -3194,6 +3199,59 @@ pub(crate) struct RepairAdvice {
     pub(crate) commands: Vec<String>,
 }
 
+/// What `gc service status` names next: `refresh` when the runtime or its
+/// ticks need it; otherwise, when launchd reports the label not loaded
+/// (`not_loaded`) but the last acknowledged control left it loaded, the
+/// exact activation (scheduled sweeps stopped, and `refresh` keeps an
+/// unloaded job unloaded). Nothing is activated here.
+fn status_next_action(
+    refresh_needed: bool,
+    not_loaded: bool,
+    last_acknowledged: impl FnOnce() -> Option<String>,
+    digest: &str,
+) -> Option<String> {
+    if refresh_needed {
+        return Some(REFRESH_COMMAND.to_string());
+    }
+    (not_loaded && last_acknowledged().as_deref() == Some("loaded"))
+        .then(|| activate_command(digest))
+}
+
+/// The command that loads this plan's job again.
+fn activate_command(digest: &str) -> String {
+    format!("aethyme broker gc service activate --confirm {digest}")
+}
+
+/// The scheduler state the newest acknowledged control receipt left the
+/// job in (`loaded` or `unloaded`), from the current record and the
+/// archived ones a refresh moves aside (a refresh publishes a new plan with
+/// no control receipt of its own). Refused, unknown and attempted controls
+/// state no intent and are skipped. `None` when no receipt acknowledged one.
+fn last_acknowledged_scheduler_state(plan: &Plan) -> Option<String> {
+    let archives = fs::read_dir(plan.directory.join(RECORD_ARCHIVE_DIRECTORY))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.parse::<u64>().is_ok())
+        })
+        .map(|entry| entry.path().join("control.json"));
+    std::iter::once(plan.directory.join("control.json"))
+        .chain(archives)
+        .filter_map(|path| {
+            let bytes = read_receipt_bytes(&path, plan.uid).ok()??;
+            serde_json::from_slice::<ControlReceipt>(&bytes).ok()
+        })
+        .filter(|receipt| {
+            receipt.schema == CONTROL_SCHEMA && receipt.operation_result == "acknowledged"
+        })
+        .max_by_key(|receipt| receipt.observed_at_unix_ms)
+        .map(|receipt| receipt.scheduler_state)
+}
+
 /// Whether the last control receipt meant the job to be loaded and nothing
 /// confirmed it: an activation or refresh refused, unknown or interrupted.
 fn load_unconfirmed(control: &ControlReceipt) -> bool {
@@ -3299,10 +3357,7 @@ fn repair_advice_for<'p>(
         )],
         commands: vec![
             "aethyme broker gc service status --json".into(),
-            format!(
-                "aethyme broker gc service activate --confirm {}",
-                plan.digest
-            ),
+            activate_command(&plan.digest),
         ],
     })
 }
@@ -5456,6 +5511,93 @@ mod tests {
         .unwrap();
         assert_eq!(status["plan_digest"], fresh.digest);
         assert_eq!(status["runtime_binding"], "current");
+    }
+
+    /// A job launchd reports not loaded whose newest acknowledged control
+    /// (here archived by a refresh, behind a newer refused one) left it
+    /// loaded gets the exact activation as its next action; a loaded
+    /// observation, no acknowledged control, or an acknowledged deactivation
+    /// gets none, and a needed refresh is named first. Status only observes.
+    #[test]
+    fn an_unloaded_service_meant_to_be_loaded_names_its_activation() {
+        let (_temp, plan) = fixture();
+        install_fixture(&plan);
+        let activate = format!(
+            "aethyme broker gc service activate --confirm {}",
+            plan.digest
+        );
+        let next = |not_loaded: bool| {
+            status_next_action(
+                false,
+                not_loaded,
+                || last_acknowledged_scheduler_state(&plan),
+                &plan.digest,
+            )
+        };
+        assert_eq!(last_acknowledged_scheduler_state(&plan), None);
+        assert_eq!(next(true), None, "no acknowledged control");
+        let receipt = |directory: &Path,
+                       generation: &str,
+                       action: &str,
+                       state: &str,
+                       result: &str,
+                       at: u64| {
+            fs::create_dir_all(directory).unwrap();
+            write_private(
+                &directory.join("control.json"),
+                &serde_json::to_vec(&ControlReceipt {
+                    schema: CONTROL_SCHEMA.into(),
+                    plan_digest: plan.digest.clone(),
+                    generation: generation.into(),
+                    action: action.into(),
+                    scheduler_state: state.into(),
+                    operation_result: result.into(),
+                    observed_at_unix_ms: at,
+                })
+                .unwrap(),
+            );
+        };
+        let archives = plan.directory.join(RECORD_ARCHIVE_DIRECTORY);
+        let older = "e".repeat(64);
+        receipt(
+            &archives.join("1000"),
+            &older,
+            "activate",
+            "loaded",
+            "acknowledged",
+            1_000,
+        );
+        receipt(
+            &archives.join("2000"),
+            &older,
+            "refresh",
+            "unknown",
+            "refused",
+            2_000,
+        );
+        assert_eq!(next(true), Some(activate.clone()));
+        assert_eq!(next(false), None, "launchd has it loaded");
+        assert_eq!(
+            status_next_action(true, true, || Some("loaded".into()), &plan.digest),
+            Some(REFRESH_COMMAND.to_string()),
+            "a needed refresh comes first"
+        );
+        // Through `status`: launchd is only asked to print the label.
+        let status = control_with(&plan.home, &plan.repository_uuid, "status", None, |args| {
+            assert_eq!(args[0], "print", "status only observes");
+            Ok(Observation::Refused)
+        })
+        .unwrap();
+        assert!(status["next_action"].is_string(), "{status}");
+        receipt(
+            &plan.directory,
+            &plan.generation,
+            "deactivate",
+            "unloaded",
+            "acknowledged",
+            3_000,
+        );
+        assert_eq!(next(true), None, "deactivated on purpose");
     }
 
     #[test]
