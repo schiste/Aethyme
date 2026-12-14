@@ -687,8 +687,6 @@ fn release_workflow_renders_the_homebrew_formula_from_the_manifest() {
 #[test]
 #[cfg(unix)]
 fn homebrew_tap_publication_checks_writes_once_and_verifies_readback() {
-    use std::os::unix::fs::PermissionsExt;
-
     // Shaped like the formula release.yml ships: no `version` line, because
     // Homebrew infers it from the URLs.
     fn formula(tag: &str, digest_byte: char) -> String {
@@ -726,8 +724,7 @@ fn homebrew_tap_publication_checks_writes_once_and_verifies_readback() {
     }
 
     fn executable(path: &Path, contents: &str) {
-        std::fs::write(path, contents).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(path, contents);
     }
 
     let fixture = tempfile::tempdir().unwrap();
@@ -973,11 +970,8 @@ fn homebrew_tap_workflow_publishes_from_the_signed_manifest() {
 #[test]
 #[cfg(unix)]
 fn release_signing_uses_retry_safe_legacy_cosign_and_preserves_standard_bundle() {
-    use std::os::unix::fs::PermissionsExt;
-
     fn executable(path: &Path, contents: &str) {
-        std::fs::write(path, contents).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(path, contents);
     }
 
     let repository = aethyme_testkit::paths::repo_root();
@@ -1252,11 +1246,9 @@ fn release_installer_delegates_pair_activation_to_the_native_transaction() {
 #[cfg(unix)]
 fn installer_authenticates_archive_before_running_payload() {
     use sha2::{Digest, Sha256};
-    use std::os::unix::fs::PermissionsExt;
 
     fn script(path: &Path, text: &str) {
-        std::fs::write(path, text).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(path, text);
     }
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();
@@ -1688,13 +1680,11 @@ fn release_archives_are_reproducible() {
 #[cfg(unix)]
 #[test]
 fn find_release_requires_at_most_one_release_per_tag() {
-    use std::os::unix::fs::PermissionsExt;
     let root = aethyme_testkit::paths::repo_root();
     let script = root.join(".github/scripts/find-release.sh");
     let bin = tempfile::tempdir().unwrap();
     let gh = bin.path().join("gh");
-    std::fs::write(&gh, "#!/bin/sh\ncat \"$FAKE_RELEASES\"\n").unwrap();
-    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(&gh, "#!/bin/sh\ncat \"$FAKE_RELEASES\"\n");
     let find = |pages: &str, tag: &str| {
         let file = bin.path().join("releases.json");
         std::fs::write(&file, pages).unwrap();
@@ -1741,18 +1731,46 @@ fn find_release_requires_at_most_one_release_per_tag() {
     assert!(ok && out.trim().is_empty(), "{out}");
 }
 
+/// Writes an executable test fixture from a child process. On Linux, `exec`
+/// fails with ETXTBSY ("Text file busy") while any process holds the file
+/// open for writing, and a child that another test thread forks while this
+/// process has the file open inherits that descriptor until it execs: a fake
+/// `gh` then fails to start and its caller sees empty output (seen once on
+/// the x86_64 Linux release build of v0.8.256). A descriptor opened by a
+/// child process is never inherited by this process's other children.
+#[cfg(unix)]
+fn write_executable(path: &std::path::Path, contents: &str) {
+    use std::io::Write;
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "cat >\"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(contents.as_bytes())
+        .unwrap();
+    assert!(
+        child.wait().unwrap().success(),
+        "writing {}",
+        path.display()
+    );
+}
+
 /// Runs `body` in bash with release-lib.sh sourced and a fake `gh` that
 /// answers from a script of canned replies, one per call: a line is
 /// `<exit>|<stdout>|<stderr>`. Returns (exit ok, stdout, stderr, calls).
 #[cfg(unix)]
 fn run_with_fake_gh(replies: &str, body: &str) -> (bool, String, String, String) {
-    use std::os::unix::fs::PermissionsExt;
     let root = aethyme_testkit::paths::repo_root();
     let lib = root.join(".github/scripts/release-lib.sh");
     let bin = tempfile::tempdir().unwrap();
     std::fs::write(bin.path().join("replies"), replies).unwrap();
     let gh = bin.path().join("gh");
-    std::fs::write(
+    write_executable(
         &gh,
         r#"#!/bin/bash
 dir="$(dirname "$0")"
@@ -1765,9 +1783,7 @@ printf '%s' "$out"
 [ -z "$err" ] || printf '%s\n' "$err" >&2
 exit "$code"
 "#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let notes = bin.path().join("notes.md");
     std::fs::write(&notes, "notes\n").unwrap();
     let script = format!("source '{}'\n{body}", lib.display());
@@ -1833,11 +1849,11 @@ fn gh_api_retry_retries_empty_bodies_and_5xx_only() {
 fn create_draft_release_never_creates_a_second_draft() {
     let call = r#"create_draft_release v1.0.0 false "$NOTES""#;
     // POST returns an empty body, but the draft exists: the lookup finds it.
-    let (ok, out, _, calls) = run_with_fake_gh(
+    let (ok, out, err, calls) = run_with_fake_gh(
         "0||\n0|[{\"id\":9,\"tag_name\":\"v1.0.0\",\"draft\":true}]|\n",
         call,
     );
-    assert!(ok && out.contains("\"id\": 9"), "{out}");
+    assert!(ok && out.contains("\"id\": 9"), "{out}\n{err}\n{calls}");
     assert_eq!(
         calls.lines().filter(|l| l.contains("POST")).count(),
         1,
@@ -1988,9 +2004,7 @@ mod provenance {
     fn run(dir: &Path, sha: &str, tag: &str, prs: &str) -> (bool, String) {
         let bin = tempfile::tempdir().unwrap();
         let gh = bin.path().join("gh");
-        std::fs::write(&gh, "#!/bin/sh\ncat \"$FAKE_PRS\"\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        super::write_executable(&gh, "#!/bin/sh\ncat \"$FAKE_PRS\"\n");
         let prs_file = bin.path().join("prs.json");
         std::fs::write(&prs_file, prs).unwrap();
         let path = format!(
