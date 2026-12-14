@@ -538,7 +538,10 @@ fn a_live_environment_below_the_minimum_is_reported() {
     write(dir, "db/migrations/0002.sql", "alter table t add c int;\n");
     git(dir, &["add", "-A"]);
     git(dir, &["commit", "-qm", "migration"]);
+    let recorder = crate::phase_telemetry::Recorder::default();
+    let _installed = crate::phase_telemetry::install(recorder.clone());
     let found = super::infer::below_minimum(&lifecycle.store, &sessions);
+    assert_eq!(recorder.totals().1["status_environment_changed_paths"], 1);
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!(found[0].session_id, 7);
     assert_eq!(found[0].env_id, cheap);
@@ -553,6 +556,17 @@ fn a_live_environment_below_the_minimum_is_reported() {
         super::infer::below_minimum(&lifecycle.store, &sessions).is_empty(),
         "an environment meeting the minimum now runs"
     );
+    assert_eq!(recorder.totals().1["status_environment_max_rank"], 1);
+    // Explicit ranks override declaration order. The cheaper environment
+    // now ties the highest rank even though the tied backend is absent.
+    let tied = RULES
+        .replace("name = \"static\"", "name = \"static\"\nrank = 8")
+        .replace("name = \"backend\"", "name = \"backend\"\nrank = 8");
+    write(dir, ".aethyme/environments.toml", &tied);
+    assert!(super::infer::below_minimum(&lifecycle.store, &sessions).is_empty());
+    let counts = recorder.totals().1;
+    assert_eq!(counts["status_environment_max_rank"], 2);
+    assert_eq!(counts["status_environment_changed_paths"], 1);
     for id in [cheap, enough] {
         lifecycle.down(&id, None).unwrap();
     }
