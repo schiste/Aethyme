@@ -4,6 +4,16 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.250] - 2026-12-14
+
+- Full broker status skips worktree diffs when the best live environment
+  already matches the highest rank declared by that worktree.
+- Delivery metrics now distinguish successful broker verification from
+  successful submissions that ran a gate command. Verification can succeed
+  even when no gates are selected.
+- Resource help now points to `aethyme broker gc reap`. The broker guide
+  explains how to verify and recover an expired build reservation.
+
 ## [0.8.249] - 2026-12-14
 
 Version 0.8.248 was tagged but never published: its release run failed in the
