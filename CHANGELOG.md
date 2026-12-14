@@ -4,6 +4,27 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.256] - 2026-12-14
+
+- The launchd-scheduled `broker gc sweep` no longer runs at launchd's
+  background priority: it raises itself to ordinary disk I/O (CPU nice 10) as
+  its first step. On a busy external volume, background throttling made the
+  pass's startup directory listings take about 40 minutes (a 2,505 s pass with
+  a 5 s budget on the busiest repository). The storage worker, artifact worker
+  and trash deleter still lower themselves. New span `command_start_storage_check`
+  and pass attachment `gc_sweep_service_priority`.
+- The JJ operation-history trim no longer waits 6 hours after a pass stopped on
+  a missing workspace: it asks the orphan-workspace lane to run soon and retries
+  in 15 minutes. The safety rule is unchanged (nothing is abandoned while a
+  workspace is missing). New counter `jj_op_history_orphan_pass_requested`.
+- `jj` is found in `/opt/homebrew/bin` or `/usr/local/bin` when it is not on
+  the caller's `PATH`, so a workspace forget no longer fails with "No such
+  file or directory".
+- `broker gc service status` names the exact `gc service activate --confirm
+  <digest>` command when launchd reports the service unloaded although its
+  last acknowledged state was loaded (the state 0.8.253's refused refresh left
+  behind). Nothing is activated automatically.
+
 ## [0.8.255] - 2026-12-14
 
 - New broker rule, on by default in every repository: a code file should have
