@@ -444,8 +444,48 @@ fn generation(plan: &Plan) -> io::Result<String> {
 }
 
 fn render_unit(plan: &Plan) -> io::Result<String> {
+    render_unit_with(plan, UnitTemplate::Current)
+}
+
+/// The unit templates an installed plan may carry. A unit is only ever
+/// rewritten by a refresh, and a self-update refreshes from the process
+/// being replaced, so the units on disk lag the running template: a
+/// template change must keep the one it replaces here, or every installed
+/// service stops verifying (0.8.253 added `PATH` without this, and every
+/// tick, status and refresh then refused the units 0.8.251 had written).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnitTemplate {
+    /// Sets `PATH` (0.8.252 and later).
+    Current,
+    /// No `PATH`: launchd's bare default (through 0.8.251).
+    WithoutPath,
+}
+
+const UNIT_TEMPLATES: [UnitTemplate; 2] = [UnitTemplate::Current, UnitTemplate::WithoutPath];
+
+/// Which known template rendered the plan's unit, if any.
+fn unit_template(plan: &Plan) -> io::Result<Option<UnitTemplate>> {
+    for template in UNIT_TEMPLATES {
+        if render_unit_with(plan, template)? == plan.unit {
+            return Ok(Some(template));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether the plan's unit was rendered by an earlier template: the plan
+/// verifies, but a refresh should re-render it.
+fn unit_template_outdated(plan: &Plan) -> bool {
+    matches!(unit_template(plan), Ok(Some(template)) if template != UnitTemplate::Current)
+}
+
+fn render_unit_with(plan: &Plan, template: UnitTemplate) -> io::Result<String> {
+    let path = match template {
+        UnitTemplate::Current => format!("<key>PATH</key><string>{SERVICE_PATH}</string>"),
+        UnitTemplate::WithoutPath => String::new(),
+    };
     Ok(format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{}</string>\n<key>ProgramArguments</key><array><string>{}</string><string>broker</string><string>gc</string><string>sweep</string><string>--json</string></array>\n<key>WorkingDirectory</key><string>{}</string>\n<key>EnvironmentVariables</key><dict><key>HOME</key><string>{}</string><key>{SERVICE_ENV_UUID}</key><string>{}</string><key>{SERVICE_ENV_GENERATION}</key><string>{}</string><key>PATH</key><string>{SERVICE_PATH}</string></dict>\n<key>StartInterval</key><integer>{SERVICE_INTERVAL_SECONDS}</integer>\n<key>RunAtLoad</key><false/>\n<key>StandardOutPath</key><string>/dev/null</string>\n<key>StandardErrorPath</key><string>/dev/null</string>\n</dict></plist>\n",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{}</string>\n<key>ProgramArguments</key><array><string>{}</string><string>broker</string><string>gc</string><string>sweep</string><string>--json</string></array>\n<key>WorkingDirectory</key><string>{}</string>\n<key>EnvironmentVariables</key><dict><key>HOME</key><string>{}</string><key>{SERVICE_ENV_UUID}</key><string>{}</string><key>{SERVICE_ENV_GENERATION}</key><string>{}</string>{path}</dict>\n<key>StartInterval</key><integer>{SERVICE_INTERVAL_SECONDS}</integer>\n<key>RunAtLoad</key><false/>\n<key>StandardOutPath</key><string>/dev/null</string>\n<key>StandardErrorPath</key><string>/dev/null</string>\n</dict></plist>\n",
         xml(&plan.label)?,
         xml(text(&plan.router)?)?,
         xml(text(&plan.repository)?)?,
@@ -663,7 +703,7 @@ fn validate_plan(plan: &Plan, bytes: &[u8], home: &Path, uuid: &str, uid: u32) -
             "installed GC service repository path is not canonical",
         ));
     }
-    if generation(plan)? != plan.generation || render_unit(plan)? != plan.unit {
+    if generation(plan)? != plan.generation || unit_template(plan)?.is_none() {
         return Err(invalid("installed GC service generation or unit changed"));
     }
     let mut unsigned = plan.clone();
@@ -1880,6 +1920,7 @@ fn refresh_steps(
         && plan.router == runtime.router
         && plan.router_sha256 == runtime.router_sha256
         && plan.engine_sha256 == runtime.engine_sha256
+        && !unit_template_outdated(&plan)
     {
         out.outcome = "already_current";
         out.keep_previous_runtime = false;
@@ -2402,6 +2443,17 @@ fn runtime_binding(router: &Path, managed_root: &Path) -> RuntimeBinding {
 /// when the router is recorded and missing, `unknown` when a field is
 /// missing or the selector cannot be read. One `stat` and two
 /// `canonicalize` calls at most; a `broker status` look computes it once.
+/// Whether the record's plan parses and its unit came from an earlier
+/// template (see [`UnitTemplate`]). The refresh verifies everything again
+/// under its claim; this only decides whether to start one.
+fn record_unit_template_outdated(record: &InstallationRecord) -> bool {
+    record
+        .plan_bytes
+        .as_deref()
+        .and_then(|bytes| serde_json::from_slice::<Plan>(bytes).ok())
+        .is_some_and(|plan| unit_template_outdated(&plan))
+}
+
 fn record_binding(record: &InstallationRecord) -> RuntimeBinding {
     match (record.router.as_deref(), record.managed_root.as_deref()) {
         (Some(router), Some(root)) => runtime_binding(router, root),
@@ -2704,7 +2756,8 @@ fn blocked_tick_advice(
 
 /// Whether a foreground command may refresh this repository's service by
 /// itself: the recorded runtime is gone or no longer the installation's
-/// current selection, the command runs from exactly that current selection
+/// current selection (or it is, but its unit came from an earlier
+/// [`UnitTemplate`]), the command runs from exactly that current selection
 /// (the runtime the refresh binds), the uuid read from the repository's
 /// marker is the service's, the recorded plan verifies (its label is
 /// exactly `com.aethyme.gc-sweep.<uuid>` and the unit file's bytes equal
@@ -2728,6 +2781,7 @@ fn automatic_refresh_proof(
     }
     match runtime_binding(&plan.router, &plan.managed_root) {
         RuntimeBinding::Stale | RuntimeBinding::Gone => {}
+        RuntimeBinding::Current if unit_template_outdated(&plan) => {}
         RuntimeBinding::Current => return Err("recorded_runtime_current"),
         RuntimeBinding::Unknown => return Err("installation_selection_unreadable"),
     }
@@ -2918,7 +2972,10 @@ fn schedule_refresh_with(
         return ServiceCheck::RecordIncomplete;
     };
     match binding {
-        RuntimeBinding::Current => return ServiceCheck::BindingCurrent,
+        RuntimeBinding::Current if !record_unit_template_outdated(record) => {
+            return ServiceCheck::BindingCurrent;
+        }
+        RuntimeBinding::Current => {}
         RuntimeBinding::Unknown => return ServiceCheck::BindingUnknown,
         RuntimeBinding::Stale | RuntimeBinding::Gone => {}
     }
@@ -5108,6 +5165,125 @@ mod tests {
             b"<plist>edited</plist>"
         );
         assert!(archived_plans(&plan).is_empty());
+    }
+
+    /// The fixture's plan as 0.8.251 and earlier rendered it: the same
+    /// runtime, a unit without `PATH`.
+    fn previous_template_plan(plan: &Plan) -> Plan {
+        let mut old = plan.clone();
+        old.unit = render_unit_with(plan, UnitTemplate::WithoutPath).unwrap();
+        old.digest.clear();
+        old.digest = digest(&serde_json::to_vec(&old).unwrap());
+        old
+    }
+
+    fn runtime_of(plan: &Plan) -> RuntimePair {
+        RuntimePair {
+            managed_root: plan.managed_root.clone(),
+            version_directory: plan.version_directory.clone(),
+            runtime_version: plan.runtime_version.clone(),
+            runtime_build_identity: plan.runtime_build_identity.clone(),
+            router: plan.router.clone(),
+            engine: plan.engine.clone(),
+            router_sha256: plan.router_sha256.clone(),
+            engine_sha256: plan.engine_sha256.clone(),
+        }
+    }
+
+    fn reinstall(installed: &Plan, next: &Plan) {
+        fs::remove_file(installed.directory.join("plan.json")).unwrap();
+        fs::remove_file(&installed.unit_path).unwrap();
+        install_fixture(next);
+    }
+
+    #[test]
+    fn a_unit_from_the_previous_template_verifies_and_a_refresh_rerenders_it() {
+        let (_temp, plan) = fixture();
+        let old = previous_template_plan(&plan);
+        assert!(!old.unit.contains("<key>PATH</key>"));
+        install_fixture(&old);
+        // Ticks, status and refresh all start from `load`: it must verify.
+        load(&old.home, &old.repository_uuid).unwrap();
+        assert!(unit_template_outdated(&old));
+        assert!(!unit_template_outdated(&plan));
+        // The same runtime is not "already current" while the unit is old.
+        let runtime = runtime_of(&plan);
+        let outcome = refresh_record_with(
+            &plan.home,
+            &plan.repository_uuid,
+            plan.uid,
+            Ok(&runtime),
+            |_, _| Ok(LabelState::NotLoaded),
+            |_| panic!("an unloaded service is never bootstrapped by a refresh"),
+        );
+        assert_eq!(outcome.outcome, "refreshed_not_loaded", "{outcome:?}");
+        assert_eq!(fs::read(&plan.unit_path).unwrap(), plan.unit.as_bytes());
+        let again = refresh_record_with(
+            &plan.home,
+            &plan.repository_uuid,
+            plan.uid,
+            Ok(&runtime),
+            |_, _| Ok(LabelState::NotLoaded),
+            |_| panic!("a current service is left alone"),
+        );
+        assert_eq!(again.outcome, "already_current", "{again:?}");
+    }
+
+    #[test]
+    fn a_unit_from_no_known_template_still_never_verifies() {
+        let (_temp, plan) = fixture();
+        let mut forged = plan.clone();
+        forged.unit = plan
+            .unit
+            .replace(SERVICE_PATH, "/private/tmp/elsewhere:/usr/bin");
+        assert_ne!(forged.unit, plan.unit);
+        forged.digest.clear();
+        forged.digest = digest(&serde_json::to_vec(&forged).unwrap());
+        install_fixture(&forged);
+        assert!(load(&plan.home, &plan.repository_uuid).is_err());
+    }
+
+    #[test]
+    fn an_outdated_unit_on_the_current_runtime_is_refreshed_automatically() {
+        let (_temp, plan) = fixture();
+        let old = previous_template_plan(&plan);
+        install_fixture(&old);
+        let bundle = plan
+            .version_directory
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap();
+        select_current(&plan, bundle);
+        let proof = |running: &Path| {
+            automatic_refresh_proof(
+                &plan.home,
+                &plan.repository_uuid,
+                &plan.repository_uuid,
+                &plan.repository,
+                running,
+            )
+        };
+        proof(&plan.router).unwrap();
+        let schedule = || {
+            let record = read_record(&plan.home, &plan.repository_uuid, plan.uid).unwrap();
+            schedule_refresh_with(
+                &record,
+                record_binding(&record),
+                plan.uid,
+                || Ok(plan.router.clone()),
+                1_800_000_000_000,
+                |_| Ok(()),
+            )
+        };
+        assert!(
+            matches!(schedule(), ServiceCheck::Refresh(ScheduledRefresh::Started)),
+            "an outdated unit on the current runtime schedules a refresh"
+        );
+        // Once re-rendered, the current runtime has nothing left to do.
+        reinstall(&old, &plan);
+        assert_eq!(proof(&plan.router), Err("recorded_runtime_current"));
+        assert!(matches!(schedule(), ServiceCheck::BindingCurrent));
     }
 
     /// Point the fixture installation's `current` selector at `bundle`.
