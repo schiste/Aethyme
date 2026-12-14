@@ -4,6 +4,12 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.253] - 2026-12-14
+
+- Republishes the 0.8.252 changes below. The v0.8.252 tag exists but was
+  never published: its release branch also carried a formatting fix to a
+  source file, which the release provenance check rightly refused.
+
 ## [0.8.252] - 2026-12-14
 
 - The scheduled gc sweep now runs with a `PATH` that includes
