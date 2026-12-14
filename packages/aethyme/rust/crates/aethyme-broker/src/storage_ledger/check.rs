@@ -754,6 +754,12 @@ pub fn lower_priority() {
         // (<sys/resource.h>).
         // SAFETY: integer arguments only; it changes this process's policy.
         let _throttled = unsafe { setiopolicy_np(0, 0, 3) };
+        // The background CPU band too: the worker used to inherit it from a
+        // launchd-scheduled sweep, which now leaves that band before it
+        // starts the worker (`gc::raise_scheduled_sweep_priority`).
+        // SAFETY: setpriority takes no pointers; it changes this process's band.
+        let _background =
+            unsafe { libc::setpriority(libc::PRIO_DARWIN_PROCESS, 0, libc::PRIO_DARWIN_BG) };
     }
 }
 
