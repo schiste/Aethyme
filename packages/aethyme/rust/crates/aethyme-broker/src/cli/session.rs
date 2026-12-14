@@ -2835,6 +2835,9 @@ fn run_cleanup_jj_workspaces(parsed: Parsed) -> Result<(), UsageError> {
     if let Some(error) = &report.error {
         out!("  error: {error}");
     }
+    if let Some(failure) = &report.last_removal_forget_failure {
+        out!("  last failed forget at checkout removal: {failure}");
+    }
     for orphan in &report.orphans {
         out!("  {}  {}", orphan.name, orphan.path.display());
     }

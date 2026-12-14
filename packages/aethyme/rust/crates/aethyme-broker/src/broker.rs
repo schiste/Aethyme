@@ -3996,7 +3996,9 @@ mod leases;
 mod missing_checkout;
 mod owners;
 mod park;
-pub(crate) use park::{PARK_IDLE_AFTER_MS, command_restores_parked_checkout, parked_checkout_in};
+pub(crate) use park::{
+    PARK_IDLE_AFTER_MS, command_restores_parked_checkout, parked_checkout_in, parked_session_ids_in,
+};
 mod remote_heads;
 mod retire;
 mod retire_deadline;
@@ -4021,6 +4023,7 @@ pub use owners::{CommitOwner, MAX_OWNER_COMMITS, OwnedCommit, OwnersReport};
 pub(crate) use retire::StaleTrashReconcile;
 #[cfg(test)]
 pub(crate) use retire::TRASH_CATCHUP_LOCK_FILE;
+pub(crate) use retire::retirement_trashed_session_ids_in;
 pub(crate) use retire::{
     TRASH_CATCHUP_MAX_LAPS, TrashCatchupBounds, TrashCatchupEnd, restore_incomplete_reason,
     take_last_checkout_restore,

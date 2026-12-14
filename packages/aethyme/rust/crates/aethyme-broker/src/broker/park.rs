@@ -534,6 +534,21 @@ pub(crate) fn parked_checkout_in(
         .and_then(|mut parked| parked.remove(&session_id))
 }
 
+/// The sessions whose checkout is recorded as parked, read from `store`.
+/// `None` when the record cannot be read or parsed: the caller then treats
+/// no session as parked.
+pub(crate) fn parked_session_ids_in(
+    store: &crate::BrokerStore,
+) -> Option<std::collections::BTreeSet<i64>> {
+    let value = store.meta_get(CHECKOUT_PARKED_KEY).ok()?;
+    let Some(value) = value else {
+        return Some(std::collections::BTreeSet::new());
+    };
+    serde_json::from_str::<BTreeMap<i64, ParkedCheckout>>(&value)
+        .ok()
+        .map(|parked| parked.into_keys().collect())
+}
+
 /// Record `record` for `session_id` in `stored`, keeping at most `max`
 /// records: the lowest-id clean record goes first, and a record of a park
 /// that held unsaved work is never evicted. `false` (nothing inserted) when

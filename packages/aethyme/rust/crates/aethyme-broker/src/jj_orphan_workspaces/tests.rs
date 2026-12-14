@@ -524,7 +524,15 @@ fn a_real_pass_forgets_only_the_workspace_whose_directory_is_gone() {
     run(&root, "git", &["commit", "-qm", "fixture"]);
     aethyme_testkit::ensure_origin(&root);
     run(&root, "jj", &["git", "init", "--colocate"]);
-    for name in ["kept-one", "gone", "kept-two", "closed-owner"] {
+    for name in [
+        "kept-one",
+        "gone",
+        "kept-two",
+        "closed-owner",
+        "open-owner",
+        "parked-owner",
+        "retired-owner",
+    ] {
         let path = base.join(name);
         run(
             &root,
@@ -539,31 +547,73 @@ fn a_real_pass_forgets_only_the_workspace_whose_directory_is_gone() {
             ],
         );
     }
-    std::fs::remove_dir_all(base.join("gone")).unwrap();
-    // A closed session (not yet cleaned) still owns its missing checkout.
-    std::fs::remove_dir_all(base.join("closed-owner")).unwrap();
+    // Every directory but the two kept ones is gone. Only an open session
+    // whose checkout is neither parked nor retired still owns its missing
+    // path: a closed session's checkout is only ever removed, and a parked
+    // or retired one comes back as a plain Git worktree without `.jj`.
+    for name in [
+        "gone",
+        "closed-owner",
+        "open-owner",
+        "parked-owner",
+        "retired-owner",
+    ] {
+        std::fs::remove_dir_all(base.join(name)).unwrap();
+    }
     let storage = crate::test_storage::TestStorage::new();
     let mut broker = storage.open(&root).unwrap();
-    let owner_session = broker
+    let mut register = |name: &str| {
+        broker
+            .store()
+            .register_session(&crate::NewSession {
+                worktree_path: base.join(name).to_string_lossy().into_owned(),
+                branch: format!("agent/{name}"),
+                origin: crate::SessionOrigin::Spawned,
+                task: Some(name.into()),
+                diff_base: None,
+                adoption_base: None,
+                adopted_head: None,
+                repository_contract: None,
+                pid: None,
+                command: None,
+                log_path: None,
+                agent_identity: None,
+            })
+            .unwrap()
+    };
+    let closed = register("closed-owner");
+    register("open-owner");
+    let parked = register("parked-owner");
+    let retired = register("retired-owner");
+    broker
         .store()
-        .register_session(&crate::NewSession {
-            worktree_path: base.join("closed-owner").to_string_lossy().into_owned(),
-            branch: "agent/closed-owner".into(),
-            origin: crate::SessionOrigin::Spawned,
-            task: Some("closed, not cleaned".into()),
-            diff_base: None,
-            adoption_base: None,
-            adopted_head: None,
-            repository_contract: None,
-            pid: None,
-            command: None,
-            log_path: None,
-            agent_identity: None,
-        })
+        .set_session_status(closed.id, crate::SessionStatus::Closed, None)
         .unwrap();
     broker
         .store()
-        .set_session_status(owner_session.id, crate::SessionStatus::Closed, None)
+        .set_session_status(parked.id, crate::SessionStatus::Stale, None)
+        .unwrap();
+    broker
+        .store()
+        .meta_set(
+            "checkout_park.parked",
+            &serde_json::json!({
+                parked.id.to_string(): {
+                    "branch": "agent/parked-owner",
+                    "head": "0000000000000000000000000000000000000000",
+                    "path": base.join("parked-owner"),
+                    "parked_at_ms": 1,
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    broker
+        .store()
+        .meta_set(
+            "checkout_retirement.trashed_sessions",
+            &format!("[{}]", retired.id),
+        )
         .unwrap();
 
     let dry = broker.jj_orphan_workspace_report();
@@ -573,10 +623,10 @@ fn a_real_pass_forgets_only_the_workspace_whose_directory_is_gone() {
             .iter()
             .map(|o| o.name.as_str())
             .collect::<Vec<_>>(),
-        ["gone"],
+        ["closed-owner", "gone", "parked-owner", "retired-owner"],
         "{dry:?}"
     );
-    assert_eq!(dry.examined, 5);
+    assert_eq!(dry.examined, 8);
     assert_eq!(dry.kept_by_reason.get("present"), Some(&2));
     assert_eq!(dry.kept_by_reason.get("owned_by_session"), Some(&1));
     assert!(workspace_names(&root).contains(&"gone".to_string()));
@@ -605,11 +655,15 @@ fn a_real_pass_forgets_only_the_workspace_whose_directory_is_gone() {
         before,
         "the forget snapshotted the main checkout"
     );
-    assert_eq!(report.forgotten, ["gone"], "{report:?}");
+    assert_eq!(
+        report.forgotten,
+        ["closed-owner", "gone", "parked-owner", "retired-owner"],
+        "{report:?}"
+    );
     assert_eq!(report.forget_batches, 1);
     assert_eq!(
         workspace_names(&root),
-        ["closed-owner", "default", "kept-one", "kept-two"]
+        ["default", "kept-one", "kept-two", "open-owner"]
     );
     for name in ["kept-one", "kept-two"] {
         run(&base.join(name), "jj", &["st"]);
@@ -617,6 +671,24 @@ fn a_real_pass_forgets_only_the_workspace_whose_directory_is_gone() {
     assert!(run(&root, "jj", &["st"]).contains("base.txt"));
     // Not due again right away; nothing is left to forget anyway.
     assert!(broker.run_jj_orphan_workspace_lane().is_none());
+
+    // The forget made when a checkout is removed (cleanup, retirement) runs
+    // the real command line too, and never snapshots the pending edit in
+    // the main checkout either (`jj st` above snapshotted the first one).
+    std::fs::write(root.join("base.txt"), "edited again, not snapshotted\n").unwrap();
+    let before = default_commit();
+    crate::vcs::VcsBackend::JjColocated
+        .forget_session_workspace_by_branch(&root, "agent/kept-one")
+        .unwrap();
+    assert_eq!(
+        default_commit(),
+        before,
+        "the removal forget snapshotted the main checkout"
+    );
+    assert_eq!(
+        workspace_names(&root),
+        ["default", "kept-two", "open-owner"]
+    );
 }
 
 #[test]
