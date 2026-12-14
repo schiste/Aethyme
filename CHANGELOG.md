@@ -4,6 +4,19 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.255] - 2026-12-14
+
+- New broker rule, on by default in every repository: a code file should have
+  at most 4 functions (top-level functions, top-level function constants such
+  as React components, and methods of top-level classes). `broker push` and
+  `broker submit` refuse a new file over the limit or a change that raises a
+  file's count above it; files already over the limit are grandfathered until
+  they grow. A new or growing file over 400 code lines gets a warning that it
+  may be too long. TypeScript, JavaScript and Python are checked; tests,
+  generated, vendored and fixture files are skipped. Configure per repository
+  under `[review.file_rules]` (`max_functions`, `functions_level`,
+  `max_lines`, `lines_level`, `exclude_paths`).
+
 ## [0.8.254] - 2026-12-14
 
 - Installed gc-sweep services verify again after the 0.8.253 update.
