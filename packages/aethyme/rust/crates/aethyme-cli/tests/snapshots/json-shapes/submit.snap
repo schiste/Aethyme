@@ -12,6 +12,21 @@
     "status": "string",
     "updated_at": "integer"
   },
+  "file_rules": {
+    "base": "string",
+    "blocked": "bool",
+    "configured": "bool",
+    "files_checked": "integer",
+    "files_partial": "integer",
+    "files_skipped": "integer",
+    "findings": [],
+    "functions_level": "string",
+    "head": "string",
+    "lines_level": "string",
+    "max_functions": "integer",
+    "max_lines": "integer",
+    "measured": "bool"
+  },
   "freshened": {
     "after_behind": "integer",
     "before_behind": "integer",

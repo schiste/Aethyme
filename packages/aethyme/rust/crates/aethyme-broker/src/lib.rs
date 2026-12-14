@@ -97,6 +97,7 @@ pub mod events;
 mod exposures;
 mod external_events;
 mod file_lock;
+pub mod file_rules;
 mod gate_admission;
 mod gate_cache_gc;
 mod gate_database;
@@ -427,6 +428,7 @@ pub use external_events::{
     ExternalEventReconciliation, ExternalEventRecord, ExternalEventStatus,
     ExternalVerificationMethod, VerifiedExternalSource, external_event_digest,
 };
+pub use file_rules::{FileRule, FileRuleFinding, FileRuleLevel, FileRuleReport, FileRulesPolicy};
 pub use gate_doctor::{
     GateDiagnostic, GateDiagnosticConfidence, GateDiagnosticId, GateDiagnosticSeverity,
     GateDoctorError, GateDoctorGate, GateDoctorReport, GateProbeMutations, GateProbeOutcome,

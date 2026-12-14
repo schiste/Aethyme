@@ -32,6 +32,8 @@ aethyme-enhance = { path = "../aethyme-enhance" }
 aethyme-graph-indexer = { path = "../aethyme-graph-indexer" }
 aethyme-graph-schema = { path = "../aethyme-graph-schema" }
 aethyme-graph-storage = { path = "../aethyme-graph-storage" }
+# `[review.file_rules]` counts functions with the code-shape measurement.
+aethyme-quality = { path = "../aethyme-quality" }
 # Bundled SQLite so the broker has zero system dependencies and one
 # known SQLite version across platforms (macOS/Linux are the v0 targets).
 rusqlite = { workspace = true }

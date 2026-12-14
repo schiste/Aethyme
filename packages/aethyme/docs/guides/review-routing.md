@@ -622,6 +622,93 @@ Nothing else follows from the measurement: no review is requested, no bot is
 mentioned and no waiver is written unless a rule says so. Generated agent
 guidance states `pr_size` only when a repository wrote it.
 
+## File rules: functions and lines per code file
+
+`[review.file_rules]` is **on by default in every repository**. `broker push`
+(every push, with or without `--pr`) and `broker submit` measure each code file
+the change adds or modifies, from its committed content, against the merge base
+with the default branch's tracking ref. The policy is read from the default
+branch, never from the change.
+
+- **Functions per file** (`max_functions = 4`, `functions_level = "error"`).
+  Functions are what `aethyme quality code-shape` counts as callables:
+  top-level functions, functions assigned to top-level variables (React
+  components included) and methods declared directly in top-level classes.
+  Nested callbacks and inner helpers do not count. It is a ratchet: a file
+  blocks when it holds more than the limit **and** it is new in the change or
+  holds more than at the base. A file already over the limit that did not grow
+  is grandfathered, and shrinking one always passes. A moved file is measured
+  against its old path when Git detects the rename; detection uses a 30%
+  similarity threshold (`-M30%`, Git's default is 50%) and a rename limit of
+  20,000, so a moved and partly rewritten file keeps its base.
+- **Lines per file** (`max_lines = 400`, `lines_level = "warning"`). Lines are
+  code lines (`source_lines`): blank and comment-only lines do not count. A
+  file over the limit that is new in the change, or whose code lines grew,
+  warns that it may be too long; a long file the change did not lengthen is
+  not reported. In `error` mode the same file blocks.
+
+```toml
+[review.file_rules]
+max_functions = 4            # the default
+functions_level = "error"    # error (default) | warning | off
+max_lines = 400              # the default, in code lines
+lines_level = "warning"      # warning (default) | error | off
+exclude_paths = []           # extra path globs left out
+```
+
+Absent configuration is these defaults. **Only a measured violation
+refuses.** A blocking finding refuses `broker push` before anything is pushed
+and `broker submit` before any gate runs, listing each file with its base and
+head counts (or `new file`) and the limit. Split the file into modules of at
+most the limit; an already-oversized file only needs to not grow.
+
+- Unknown keys, a level other than `error`, `warning` or `off`, and a limit of
+  zero are reported loudly as a warning that names the parse error, never as a
+  refusal: the policy is read from the default branch, so refusing would also
+  refuse the push that fixes it. Each key that parses keeps its value; every
+  other key uses its default until the table is fixed.
+- A change that cannot be measured (no merge base, a Git failure) is pushed
+  and submitted with a warning that the rule was not enforced
+  (`"measured": false`).
+- A file larger than 1 MiB at the head is not measured; one warning line names
+  it. A base larger than 1 MiB counts as a partial measurement.
+
+The change is measured from the merge base of the head and the default
+branch's tracking ref or, for a session stacked on a published parent, the
+parent's remote branch (the base `[review.boundaries]` uses), so the parent's
+files are not charged to the child.
+
+Only languages the measurement parses are checked: `.ts`, `.tsx`, `.js`,
+`.jsx`, `.mjs`, `.cjs` and `.py`. Every other file, Rust included, is skipped.
+Left out by default: any path with a `__tests__`, `__mocks__`, `mocks`,
+`__snapshots__`, `tests`, `test`, `spec`, `e2e`, `generated`, `vendor`,
+`third_party`, `node_modules`, `dist`, `build`, `out`, `.next`, `coverage`,
+`fixtures`, `__fixtures__` or `migrations` directory; `*.test.*`, `*.spec.*`,
+`*.stories.*`, `*.mock.*`, `*.generated.*`, `*.min.js`; `*.d.ts` (and `.d.mts`,
+`.d.cts`); Python `test_*.py`, `*_test.py`, `conftest.py`, `*_pb2.py` and
+`*_pb2_grpc.py`. `exclude_paths` here and `[review.classification]
+exclude_paths` are left out too. They use the `[review]` path-glob syntax:
+`*` matches exactly one whole path segment, `**` any number of segments, and
+everything else is literal, so a partial-segment glob such as `*.gen.ts` or
+`src/*.gen.ts` matches nothing. Name directories or whole files instead:
+
+```toml
+[review.file_rules]
+exclude_paths = ["src/legacy/**", "web/*/codegen/**", "scripts/one_off.py"]
+```
+
+The bundled grammars can reject valid modern syntax (tree-sitter-typescript
+0.23 rejects TypeScript 5's `export type * from '...'`). Such a file is measured
+from its well-formed top-level nodes and reported as partial: a warning that it
+could not be fully parsed and its function count may be low, never a block. A
+partial base measurement cannot prove growth either, so it also only warns.
+
+`broker push --json` reports the measurement as `file_rules`, and
+`broker submit --json` carries the same object (with `"submitted": false` when
+it refused). `broker submit batch` runs no file-rule preflight: every member
+session's own `broker push` and `broker submit` already ran it. Generated agent guidance states the rule in every broker
+repository, with the repository's own limits.
+
 ## Boundaries: what one pull request must not mix
 
 `[review.boundaries]` names groups of paths and says which groups may travel

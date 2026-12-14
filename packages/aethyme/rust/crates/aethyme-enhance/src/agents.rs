@@ -328,9 +328,12 @@ fn render_broker_protocol_compact(repo: &Path) -> String {
     // granted by default, stated as "ask the owner" when withheld. Rendered
     // for every broker repository, like the preparation step above it; the
     // paragraph covers only what the repository declares.
+    let mut protocol = render_push_aware_protocol(repo);
+    if let Some(rules) = file_rule_guidance(repo) {
+        protocol = format!("{protocol}\n\n{rules}");
+    }
     let protocol = format!(
-        "{}\n\n{}",
-        render_push_aware_protocol(repo),
+        "{protocol}\n\n{}",
         crate::authorization::StandingAuthorizations::load(repo).agents_paragraph()
     );
     if automation_issues_allowed(repo) {
@@ -399,6 +402,27 @@ fn render_push_aware_protocol(repo: &Path) -> String {
         };
     }
     NON_PUSHING_PROTOCOL.to_string()
+}
+
+/// What agents are told about `[review.file_rules]`, on by default in every
+/// broker repository. The generated policy has a hard token budget, so this
+/// is one short line with the repository's own function limit; the full rule
+/// (what counts, the ratchet, the line warning, configuration) is in
+/// `references/broker.md`. `None` when the function rule is off.
+fn file_rule_guidance(repo: &Path) -> Option<String> {
+    let config = repository_config(repo);
+    let table = config
+        .as_ref()
+        .and_then(|config| config.get("review")?.get("file_rules"));
+    let functions = table
+        .and_then(|table| table.get("max_functions")?.as_integer())
+        .filter(|value| *value > 0)
+        .unwrap_or(4);
+    match table.and_then(|table| table.get("functions_level")?.as_str()) {
+        None | Some("error") => Some(format!("≤{functions} functions per code file (ratchet).")),
+        Some("warning") => Some(format!("≤{functions} functions per code file (warns).")),
+        _ => None,
+    }
 }
 
 /// What agents are told about `[review.boundaries]`, stated only when the
@@ -1479,6 +1503,22 @@ blocked.
    using that pinned engine. Do not infer that graph generation applies from a
    generic release-contract assertion when this repository has graph disabled.
 
+## File rules (`[review.file_rules]`)
+
+On by default in every repository. `broker push` (every push) and `broker
+submit` measure each changed `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs` and
+`.py` file against its merge base with the default branch. Functions are
+top-level functions, functions assigned to top-level variables (React
+components included) and methods of top-level classes; nested callbacks do not
+count. A new file over `max_functions` (4), or a file that grows past it, is
+refused before anything is pushed or any gate runs; a file already over the
+limit only needs to not grow. A changed file over `max_lines` (400 code lines,
+blank and comment lines excluded) warns. Split an oversized file into modules.
+Tests, `.d.ts`, generated, vendored, fixture and migration files are excluded.
+A file the parser cannot fully read warns ("function count may be low") and
+never blocks. Levels (`functions_level`, `lines_level`: `error`, `warning`,
+`off`), limits and `exclude_paths` are set in `.aethyme/config.toml`.
+
 ## Local friction reports
 
 For a reproducible Aethyme failure or meaningful slowdown, inspect
@@ -1934,6 +1974,28 @@ mod tests {
         std::fs::write(repo.join(".aethyme/gates.toml"), "[[gate]]\n").unwrap();
         std::fs::write(repo.join(".aethyme/config.toml"), config).unwrap();
         repo
+    }
+
+    #[test]
+    fn file_rules_are_stated_by_default_and_follow_the_configured_levels() {
+        let default = broker_repo_with_config(
+            "file-rules-default",
+            "schema = 1\n[delivery]\npush_session_branches = true\n",
+        );
+        let doc = render_agents_document(Some(&default)).unwrap();
+        assert!(
+            doc.contains("≤4 functions per code file (ratchet)."),
+            "{doc}"
+        );
+        std::fs::remove_dir_all(&default).unwrap();
+
+        let off = broker_repo_with_config(
+            "file-rules-off",
+            "schema = 1\n[review.file_rules]\nfunctions_level = \"off\"\nlines_level = \"off\"\n",
+        );
+        let doc = render_agents_document(Some(&off)).unwrap();
+        assert!(!doc.contains("functions per code file"), "{doc}");
+        std::fs::remove_dir_all(&off).unwrap();
     }
 
     #[test]

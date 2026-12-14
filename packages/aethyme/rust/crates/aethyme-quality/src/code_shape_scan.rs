@@ -285,8 +285,40 @@ fn python_exports(root: Node<'_>, source: &str) -> Option<BTreeSet<String>> {
     exports
 }
 
+/// Whether [`measure`] supports `path`, judged by its extension alone.
+pub fn is_supported(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|s| s.to_str()),
+        Some("py" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs")
+    )
+}
+
+/// A [`measure_tolerant`] result: the metrics, and whether the syntax tree
+/// had errors, in which case only its well-formed top-level nodes were
+/// measured and every count may be low.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Measurement {
+    pub metrics: SourceMetrics,
+    pub partial: bool,
+}
+
 /// Parse one supported file. Invalid syntax fails instead of emitting a clean report.
 pub fn measure(path: &Path, source: &str) -> Result<SourceMetrics, String> {
+    let measured = measure_tree(path, source, false)?;
+    Ok(measured.metrics)
+}
+
+/// Like [`measure`], but a syntax tree with errors is still measured.
+///
+/// The bundled grammars lag the languages (tree-sitter-typescript 0.23 rejects
+/// TypeScript 5's `export type * from`), so a valid file can fail to parse.
+/// Here the well-formed top-level nodes are counted and the result is marked
+/// `partial`; error nodes count toward lines but never as callables.
+pub fn measure_tolerant(path: &Path, source: &str) -> Result<Measurement, String> {
+    measure_tree(path, source, true)
+}
+
+fn measure_tree(path: &Path, source: &str, tolerant: bool) -> Result<Measurement, String> {
     let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("");
     let python = extension == "py";
     let lang = match extension {
@@ -301,7 +333,8 @@ pub fn measure(path: &Path, source: &str) -> Result<SourceMetrics, String> {
     let tree = parser
         .parse(source, None)
         .ok_or("parser did not produce a syntax tree")?;
-    if tree.root_node().has_error() {
+    let partial = tree.root_node().has_error();
+    if partial && !tolerant {
         return Err(format!("could not parse {}", path.display()));
     }
     // Export lists can make declarations public even when they are not declared
@@ -406,7 +439,10 @@ pub fn measure(path: &Path, source: &str) -> Result<SourceMetrics, String> {
             _ => {}
         }
     }
-    Ok(m)
+    Ok(Measurement {
+        metrics: m,
+        partial,
+    })
 }
 
 #[cfg(test)]
@@ -463,6 +499,35 @@ mod tests {
         let result = measure(Path::new("x.py"), source).unwrap();
         assert_eq!(result.max_cyclomatic_complexity, 4);
     }
+    #[test]
+    fn tolerant_measure_counts_well_formed_nodes_of_a_file_with_errors() {
+        // tree-sitter-typescript 0.23 rejects this valid TypeScript 5 export.
+        let source =
+            "export type * from './types';\nexport function a() {}\nexport const b = () => 1;\n";
+        assert!(measure(Path::new("x.ts"), source).is_err());
+        let result = measure_tolerant(Path::new("x.ts"), source).unwrap();
+        assert!(result.partial);
+        assert_eq!(result.metrics.callables, 2);
+        let clean = measure_tolerant(Path::new("x.ts"), "function a() {}\n").unwrap();
+        assert!(!clean.partial);
+        assert_eq!(clean.metrics.callables, 1);
+    }
+
+    #[test]
+    fn nested_callbacks_are_not_counted_as_callables() {
+        let source = "export function outer() {\n  const inner = () => 1;\n  [1].map((x) => x);\n  return inner();\n}\n";
+        let result = measure(Path::new("x.ts"), source).unwrap();
+        assert_eq!(result.callables, 1);
+    }
+
+    #[test]
+    fn support_is_judged_by_extension() {
+        assert!(is_supported(Path::new("a/b.tsx")));
+        assert!(is_supported(Path::new("a/b.py")));
+        assert!(!is_supported(Path::new("a/b.rs")));
+        assert!(!is_supported(Path::new("Makefile")));
+    }
+
     #[test]
     fn empty_and_comment_only_files_have_no_code_lines() {
         for source in ["", "// comment\n"] {
