@@ -7693,8 +7693,16 @@ Aim for 50 verified sessions per release before drawing conclusions.
 - `ready` measures from the beginning of the first successful start through
   the first successful preparation before delivery. This approximates when
   work can begin. `verified` ends at the first successful submit with a
-  recorded gate execution. Each uses only matching release and session IDs.
-  Unfinished sessions contribute only to the milestones they reached.
+  recorded `gate_execution` phase. This phase includes selection, even when
+  no gate matches or all verdicts come from cache. Each milestone uses only
+  matching release and session IDs. Unfinished sessions contribute only to
+  the milestones they reached.
+- `verified_with_gate_command` measures from that same start to the first
+  successful verification that also records `gate_command_execution`.
+  `verified_submit_with_gate_command` measures just that submit. It can be
+  later than the first verification. Each phase requires a positive duration
+  in `phase_timings_ms` or a positive count in `phase_counts`. Missing command
+  evidence leaves the session out of these two distributions.
 - For each verified session, `pre_submit_command` counts the union of logged
   command intervals before that submit, `pre_submit_unobserved` covers the
   remaining gaps, and `verified_submit` measures the entire final submit.

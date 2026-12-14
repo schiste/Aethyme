@@ -126,6 +126,15 @@ its processes have exited; a missing lease-holder PID alone is insufficient.
 Stop only a verified group owned by the interrupted work, then recheck the
 whole group before reconciling the lease generation.
 
+For blocked builds, inspect `aethyme broker advanced resources list --json`
+and `aethyme broker gc reap --dry-run --json`. Supervised capacity can stay
+quarantined after a reboot. Compare the lease creation and expiry times with
+the host boot time and check for surviving build processes. Only after
+confirming an expired lease has no live work, use
+`aethyme broker advanced resources reconcile <lease-id> --confirm <generation> --json`
+for that lease. Run the resource list again to verify the allocation is gone.
+Leave ambiguous holds intact.
+
 Before starting or delegating a fix for shared CI failures or generated
 files, use `aethyme broker status --json` and open PRs on affected
 paths. Read the matching task, claimed paths and PR diff even when the graph
