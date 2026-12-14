@@ -220,8 +220,23 @@ impl<'a> WorkspaceForget<'a> {
         Self::acquire(root, session_workspace_name(branch)?, Duration::ZERO)
     }
 
+    /// `--ignore-working-copy`: forgetting another workspace never needs a
+    /// snapshot of the canonical checkout. With the snapshot, every forget
+    /// the retirement lane and cleanup made on the busiest repository failed
+    /// (20 of 20 in one morning), while the orphan lane's
+    /// `--ignore-working-copy` forgets in the same worker all succeeded.
     pub(crate) fn forget(self) -> Result<(), String> {
-        run_jj_in_canonical_checkout(self.root, &["workspace", "forget", self.name]).map(|_| ())
+        run_jj_in_canonical_checkout(
+            self.root,
+            &[
+                "--ignore-working-copy",
+                "workspace",
+                "forget",
+                "--",
+                self.name,
+            ],
+        )
+        .map(|_| ())
     }
 }
 
@@ -257,10 +272,55 @@ pub(crate) fn with_workspace_lock_within<T>(
 /// lane (`jj_orphan_workspaces`) forgets the workspace on a later pass.
 pub(crate) fn record_forget_failure(repository_root: &Path, what: &str, error: &str) {
     crate::phase_telemetry::add("jj_workspace_forget_failed", Duration::ZERO);
+    crate::phase_telemetry::add(forget_failure_counter(error), Duration::ZERO);
+    record_last_forget_failure(repository_root, what, error);
     crate::jj_orphan_workspaces::request_pass_soon(repository_root);
     eprintln!(
         "warning: aethyme could not forget the JJ workspace of {what}: {error}; the checkout is removed and the background cleanup forgets the workspace later"
     );
+}
+
+/// Where the last failed forget's message is kept: detached workers discard
+/// their stderr, and the message is the only record of why JJ refused.
+pub(crate) const LAST_FORGET_FAILURE_FILE: &str = ".aethyme/run/jj-workspace-forget-last-failure";
+/// Bytes of a failure message kept.
+const LAST_FORGET_FAILURE_MAX: usize = 4096;
+
+/// The counter naming a forget failure's kind (never its text).
+pub(crate) fn forget_failure_counter(error: &str) -> &'static str {
+    if error.contains("JJ workspace lock stayed busy") {
+        "jj_workspace_forget_failed_lock_busy"
+    } else if error.contains("command limit") {
+        "jj_workspace_forget_failed_timed_out"
+    } else if error.starts_with("could not run jj") {
+        "jj_workspace_forget_failed_not_run"
+    } else if error.starts_with("jj ") && error.contains(" failed (") {
+        "jj_workspace_forget_failed_jj_error"
+    } else {
+        "jj_workspace_forget_failed_other"
+    }
+}
+
+/// Overwrite [`LAST_FORGET_FAILURE_FILE`] with this failure, bounded. Best
+/// effort: the counters above already record that it failed.
+fn record_last_forget_failure(repository_root: &Path, what: &str, error: &str) {
+    let mut text = format!("{} {what}: {error}\n", crate::clock::epoch_ms());
+    if text.len() > LAST_FORGET_FAILURE_MAX {
+        let mut end = LAST_FORGET_FAILURE_MAX;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    let path = repository_root.join(LAST_FORGET_FAILURE_FILE);
+    if let Some(parent) = path.parent()
+        && fs::create_dir_all(parent).is_ok()
+    {
+        crate::warn_unrecorded(
+            "record the JJ workspace forget failure",
+            fs::write(&path, text),
+        );
+    }
 }
 
 /// How long a forget waits for the workspace lock before reporting it busy.
@@ -462,6 +522,49 @@ pub(crate) fn workspace_name(worktree: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// Each forget failure the helpers produce gets its own counter, and the
+    /// last one is kept on disk (bounded) for the dry-run report.
+    #[test]
+    fn a_forget_failure_is_classified_and_its_message_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let busy = jj_workspace_lock_within(root.path(), Duration::ZERO).unwrap();
+        let lock_error = jj_workspace_lock_within(root.path(), Duration::ZERO).unwrap_err();
+        drop(busy);
+        assert_eq!(
+            forget_failure_counter(&lock_error),
+            "jj_workspace_forget_failed_lock_busy"
+        );
+        let missing = run_jj_within(
+            &root.path().join("no-such-directory"),
+            &["--version"],
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert_eq!(
+            forget_failure_counter(&missing),
+            "jj_workspace_forget_failed_not_run"
+        );
+        assert_eq!(
+            forget_failure_counter("jj workspace forget -- x failed (exit status: 1): Error: boom"),
+            "jj_workspace_forget_failed_jj_error"
+        );
+        assert_eq!(
+            forget_failure_counter("jj workspace forget exceeded its 600 s command limit"),
+            "jj_workspace_forget_failed_timed_out"
+        );
+        assert_eq!(
+            forget_failure_counter("spawned JJ workspace has no agent/<slug> branch: main"),
+            "jj_workspace_forget_failed_other"
+        );
+
+        record_last_forget_failure(root.path(), "session 7", &"x".repeat(10_000));
+        let kept = std::fs::read_to_string(root.path().join(LAST_FORGET_FAILURE_FILE)).unwrap();
+        assert!(kept.len() <= LAST_FORGET_FAILURE_MAX && kept.contains("session 7: x"));
+        record_last_forget_failure(root.path(), "session 8", "jj failed");
+        let kept = std::fs::read_to_string(root.path().join(LAST_FORGET_FAILURE_FILE)).unwrap();
+        assert!(kept.ends_with("session 8: jj failed\n"), "{kept}");
+    }
+
     /// A forget (run under the lifecycle lock by cleanup and retirement)
     /// must give up while a workspace add holds the lock, not queue behind it.
     #[test]

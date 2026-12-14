@@ -7610,7 +7610,16 @@ counts attempts that exhausted their wait while the lock was held.
 A forget that fails while a checkout is removed no longer keeps the checkout.
 This covers Git's removal, the trash move, orphan-tree removal, and the trash
 move of an orphaned checkout, which used to skip the forget entirely. The
-failure counts `jj_workspace_forget_failed` and prints one warning. It also
+failure counts `jj_workspace_forget_failed` and prints one warning. As of
+2026-12-14 it also counts its kind, one of
+`jj_workspace_forget_failed_lock_busy`, `jj_workspace_forget_failed_timed_out`,
+`jj_workspace_forget_failed_not_run`, `jj_workspace_forget_failed_jj_error` and
+`jj_workspace_forget_failed_other`. It overwrites
+`.aethyme/run/jj-workspace-forget-last-failure` with the message (at most
+4 KiB, since detached workers discard stderr), which the dry-run report
+returns as `last_removal_forget_failure`. The forget itself now runs with
+`--ignore-working-copy`: with the snapshot, every such forget on the busiest
+repository failed (20 of 20 on 2026-12-14). It also
 leaves the marker `.aethyme/run/jj-orphan-workspaces.due`, which makes the
 background lane below run on the next worker run (counter
 `jj_orphan_workspace_pass_requested`) instead of waiting out its interval. The retirement lane still
@@ -7633,10 +7642,14 @@ all of these hold:
   `/media/<user>/<name>` and `/run/media/<user>/<name>` must sit on another
   device than their parent).
 - Nothing exists at the path.
-- No open or closed session records the path, compared both as written and
-  with its parent resolved. A closed session is stored with
-  `status = 'cleaned'` and `cleanup_state = 'closed'`, so the check reads both
-  columns.
+- No open session (`status <> 'cleaned'`) records the path, compared both as
+  written and with its parent resolved, unless that session's checkout is
+  recorded as parked (meta key `checkout_park.parked`). Closed sessions
+  (`status = 'cleaned'`, `cleanup_state = 'closed'`) no longer count, as of
+  2026-12-14: no path puts a closed or parked checkout back with its `.jj`, and
+  on the busiest repository 58 of the 60 missing workspaces belonged to closed
+  sessions and 2 to parked ones, which kept the operation-history trim from
+  running.
 
 One workspace on an unmounted volume skips the whole pass
 (`skipped: volume_unmounted`). Known limit: the mount check knows only those

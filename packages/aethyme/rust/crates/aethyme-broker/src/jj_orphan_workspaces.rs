@@ -11,8 +11,10 @@
 //! The detached worker runs this lane after the rerere lane. A workspace is
 //! forgotten only when every guard holds ([`judge`]): it is not `default`,
 //! JJ recorded an absolute path for it, that path's volume is mounted, the
-//! path does not exist, and no open or closed session (one whose cleanup is
-//! not complete) records that path as its checkout. A workspace on an
+//! path does not exist, and no open session whose checkout is not parked
+//! records that path as its checkout (a closed session's checkout is only
+//! ever removed, and a parked one comes back as a plain Git worktree without
+//! `.jj`, so neither gets its old workspace back). A workspace on an
 //! unmounted volume skips the whole pass. Every guard is judged again under
 //! the JJ workspace lock (the lock `jj workspace add` holds) immediately
 //! before each `jj workspace forget`, which names up to [`BATCH`]
@@ -300,6 +302,11 @@ pub struct JjOrphanWorkspaceReport {
     pub skipped: Option<String>,
     /// The error that stopped the pass, when one did.
     pub error: Option<String>,
+    /// The last failed forget made when a checkout was removed (cleanup,
+    /// retirement, parking), as recorded in
+    /// [`crate::vcs::LAST_FORGET_FAILURE_FILE`]: a dry run reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_removal_forget_failure: Option<String>,
 }
 
 impl JjOrphanWorkspaceReport {
@@ -583,16 +590,32 @@ impl crate::Broker {
     /// listing is a read (`--ignore-working-copy --at-op @`).
     pub fn jj_orphan_workspace_report(&self) -> JjOrphanWorkspaceReport {
         let per_pass = configured_per_pass(self.main_root());
-        self.jj_orphan_workspace_pass(per_pass, true)
+        let mut report = self.jj_orphan_workspace_pass(per_pass, true);
+        report.last_removal_forget_failure =
+            std::fs::read_to_string(self.main_root().join(crate::vcs::LAST_FORGET_FAILURE_FILE))
+                .ok()
+                .map(|text| text.trim_end().to_string())
+                .filter(|text| !text.is_empty());
+        report
     }
 
-    /// The checkout paths of every session whose cleanup is not complete
-    /// (open, stale or closed): each one still owns its path.
+    /// The checkout paths that may still come back with their JJ workspace:
+    /// those of open sessions (active, idle or stale) whose checkout is not
+    /// recorded as parked. A closed session's checkout is only ever removed,
+    /// and a parked one is restored as a plain Git worktree without `.jj`,
+    /// so neither keeps its old workspace. An unreadable park record parks
+    /// nothing: every open session then keeps its path.
     fn live_session_paths(&self) -> Result<Vec<PathBuf>, String> {
-        self.store_ref()
-            .worktree_paths_not_cleaned()
-            .map(|paths| paths.into_iter().map(PathBuf::from).collect())
-            .map_err(|error| error.to_string())
+        let open = self
+            .store_ref()
+            .open_session_worktree_paths()
+            .map_err(|error| error.to_string())?;
+        let parked = crate::broker::parked_session_ids_in(self.store_ref()).unwrap_or_default();
+        Ok(open
+            .into_iter()
+            .filter(|(id, _)| !parked.contains(id))
+            .map(|(_, path)| PathBuf::from(path))
+            .collect())
     }
 
     fn jj_orphan_workspace_pass(&self, per_pass: usize, dry_run: bool) -> JjOrphanWorkspaceReport {
