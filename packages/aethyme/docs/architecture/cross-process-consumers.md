@@ -7644,9 +7644,13 @@ all of these hold:
 - Nothing exists at the path.
 - No open session (`status <> 'cleaned'`) records the path, compared both as
   written and with its parent resolved, unless that session's checkout is
-  recorded as parked (meta key `checkout_park.parked`). Closed sessions
+  recorded as parked (meta key `checkout_park.parked`) or moved into the trash
+  by retirement (`checkout_retirement.trashed_sessions`). A record that cannot
+  be read releases nothing and counts `jj_orphan_park_record_unreadable` or
+  `jj_orphan_retirement_record_unreadable`. Closed sessions
   (`status = 'cleaned'`, `cleanup_state = 'closed'`) no longer count, as of
-  2026-12-14: no path puts a closed or parked checkout back with its `.jj`, and
+  2026-12-14: no path puts a closed, parked or retired checkout back with its
+  `.jj`, and
   on the busiest repository 58 of the 60 missing workspaces belonged to closed
   sessions and 2 to parked ones, which kept the operation-history trim from
   running.

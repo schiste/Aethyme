@@ -822,11 +822,11 @@ forgotten only when every condition holds:
   read again: the name must still point at the same directory, and every
   condition is checked again;
 - it is not `default`;
-- no open session (active, idle or stale) whose checkout is not parked
-  records that path as its checkout. Closed sessions do not count: their
-  checkout is only ever removed. Parked ones do not count either: a restore
-  rebuilds the checkout as a plain Git worktree without `.jj`, so the old
-  workspace never comes back;
+- no open session (active, idle or stale) whose checkout is neither parked
+  nor retired records that path as its checkout. Closed sessions do not
+  count: their checkout is only ever removed. Parked and retired ones do not
+  count either: a restore rebuilds the checkout as a plain Git worktree
+  without `.jj`, so the old workspace never comes back;
 - the directory's volume is mounted. If any workspace's volume is not
   mounted, the whole pass is skipped (`volume_unmounted`). Only volumes under
   `/Volumes/<name>`, `/mnt/<name>`, `/media/<user>/<name>` and

@@ -4023,6 +4023,7 @@ pub use owners::{CommitOwner, MAX_OWNER_COMMITS, OwnedCommit, OwnersReport};
 pub(crate) use retire::StaleTrashReconcile;
 #[cfg(test)]
 pub(crate) use retire::TRASH_CATCHUP_LOCK_FILE;
+pub(crate) use retire::retirement_trashed_session_ids_in;
 pub(crate) use retire::{
     TRASH_CATCHUP_MAX_LAPS, TrashCatchupBounds, TrashCatchupEnd, restore_incomplete_reason,
     take_last_checkout_restore,

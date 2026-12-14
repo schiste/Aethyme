@@ -531,6 +531,7 @@ fn a_real_pass_forgets_only_the_workspace_whose_directory_is_gone() {
         "closed-owner",
         "open-owner",
         "parked-owner",
+        "retired-owner",
     ] {
         let path = base.join(name);
         run(
@@ -547,10 +548,16 @@ fn a_real_pass_forgets_only_the_workspace_whose_directory_is_gone() {
         );
     }
     // Every directory but the two kept ones is gone. Only an open session
-    // whose checkout is not parked still owns its missing path: a closed
-    // session's checkout is only ever removed, and a parked one comes back
-    // as a plain Git worktree without `.jj`.
-    for name in ["gone", "closed-owner", "open-owner", "parked-owner"] {
+    // whose checkout is neither parked nor retired still owns its missing
+    // path: a closed session's checkout is only ever removed, and a parked
+    // or retired one comes back as a plain Git worktree without `.jj`.
+    for name in [
+        "gone",
+        "closed-owner",
+        "open-owner",
+        "parked-owner",
+        "retired-owner",
+    ] {
         std::fs::remove_dir_all(base.join(name)).unwrap();
     }
     let storage = crate::test_storage::TestStorage::new();
@@ -577,6 +584,7 @@ fn a_real_pass_forgets_only_the_workspace_whose_directory_is_gone() {
     let closed = register("closed-owner");
     register("open-owner");
     let parked = register("parked-owner");
+    let retired = register("retired-owner");
     broker
         .store()
         .set_session_status(closed.id, crate::SessionStatus::Closed, None)
@@ -600,6 +608,13 @@ fn a_real_pass_forgets_only_the_workspace_whose_directory_is_gone() {
             .to_string(),
         )
         .unwrap();
+    broker
+        .store()
+        .meta_set(
+            "checkout_retirement.trashed_sessions",
+            &format!("[{}]", retired.id),
+        )
+        .unwrap();
 
     let dry = broker.jj_orphan_workspace_report();
     assert!(dry.dry_run && dry.forgotten.is_empty(), "{dry:?}");
@@ -608,10 +623,10 @@ fn a_real_pass_forgets_only_the_workspace_whose_directory_is_gone() {
             .iter()
             .map(|o| o.name.as_str())
             .collect::<Vec<_>>(),
-        ["closed-owner", "gone", "parked-owner"],
+        ["closed-owner", "gone", "parked-owner", "retired-owner"],
         "{dry:?}"
     );
-    assert_eq!(dry.examined, 7);
+    assert_eq!(dry.examined, 8);
     assert_eq!(dry.kept_by_reason.get("present"), Some(&2));
     assert_eq!(dry.kept_by_reason.get("owned_by_session"), Some(&1));
     assert!(workspace_names(&root).contains(&"gone".to_string()));
@@ -642,7 +657,7 @@ fn a_real_pass_forgets_only_the_workspace_whose_directory_is_gone() {
     );
     assert_eq!(
         report.forgotten,
-        ["closed-owner", "gone", "parked-owner"],
+        ["closed-owner", "gone", "parked-owner", "retired-owner"],
         "{report:?}"
     );
     assert_eq!(report.forget_batches, 1);
@@ -656,6 +671,24 @@ fn a_real_pass_forgets_only_the_workspace_whose_directory_is_gone() {
     assert!(run(&root, "jj", &["st"]).contains("base.txt"));
     // Not due again right away; nothing is left to forget anyway.
     assert!(broker.run_jj_orphan_workspace_lane().is_none());
+
+    // The forget made when a checkout is removed (cleanup, retirement) runs
+    // the real command line too, and never snapshots the pending edit in
+    // the main checkout either (`jj st` above snapshotted the first one).
+    std::fs::write(root.join("base.txt"), "edited again, not snapshotted\n").unwrap();
+    let before = default_commit();
+    crate::vcs::VcsBackend::JjColocated
+        .forget_session_workspace_by_branch(&root, "agent/kept-one")
+        .unwrap();
+    assert_eq!(
+        default_commit(),
+        before,
+        "the removal forget snapshotted the main checkout"
+    );
+    assert_eq!(
+        workspace_names(&root),
+        ["default", "kept-two", "open-owner"]
+    );
 }
 
 #[test]

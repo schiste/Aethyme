@@ -81,6 +81,20 @@ const UNSANDBOXED_LAP_RECORD_GAP_MS: i64 = 10 * 60 * 1_000;
 /// reconciled.
 pub(crate) const CHECKOUT_RETIREMENT_TRASHED_SESSIONS_KEY: &str =
     "checkout_retirement.trashed_sessions";
+/// The sessions recorded in [`CHECKOUT_RETIREMENT_TRASHED_SESSIONS_KEY`]:
+/// their checkout was moved into the trash. `None` when the record cannot be
+/// read or parsed.
+pub(crate) fn retirement_trashed_session_ids_in(
+    store: &crate::BrokerStore,
+) -> Option<std::collections::BTreeSet<i64>> {
+    match store
+        .meta_get(CHECKOUT_RETIREMENT_TRASHED_SESSIONS_KEY)
+        .ok()?
+    {
+        None => Some(std::collections::BTreeSet::new()),
+        Some(value) => serde_json::from_str(&value).ok(),
+    }
+}
 /// Meta key: the last pin `prune_retired_pins` checked (its cursor).
 const CHECKOUT_RETIREMENT_PIN_CURSOR_KEY: &str = "checkout_retirement.pin_cursor";
 /// Pins checked for containment per run, at most.
@@ -7265,7 +7279,7 @@ mod tests {
             let marker = bin.path().join("calls");
             std::fs::write(
                 &jj,
-                "#!/bin/sh\n[ \"$3 $4\" = 'workspace forget' ] || exit 1\nprintf '%s\\n' \"$5\" >> \"$AETHYME_TEST_RETIRE_FORGET_RECORD\"\n",
+                "#!/bin/sh\n[ \"$3 $4 $5 $6\" = '--ignore-working-copy workspace forget --' ] || exit 1\nprintf '%s\\n' \"$7\" >> \"$AETHYME_TEST_RETIRE_FORGET_RECORD\"\n",
             )
             .unwrap();
             std::fs::set_permissions(&jj, std::fs::Permissions::from_mode(0o700)).unwrap();

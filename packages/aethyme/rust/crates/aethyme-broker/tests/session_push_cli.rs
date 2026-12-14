@@ -3156,8 +3156,9 @@ fn colocated_workspace_lifecycle_preserves_canonical_git_files() {
     assert!(!worktree.join("local-note.txt").exists());
     verify_checkout();
 
-    // Provisioning and forgetting each snapshot the canonical JJ workspace.
-    // A file created after init must stay untracked during cleanup as well.
+    // Provisioning snapshots the canonical JJ workspace (the forget no longer
+    // does). A file created after init must stay untracked during cleanup as
+    // well.
     let later_note = fixture.repo.join("later-note.txt");
     std::fs::write(&later_note, "created after JJ init\n").unwrap();
     let session_id = started["id"].as_i64().unwrap().to_string();
