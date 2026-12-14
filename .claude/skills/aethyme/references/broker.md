@@ -132,7 +132,8 @@ quarantined after a reboot. Compare the lease creation and expiry times with
 the host boot time and check for surviving build processes. Only after
 confirming an expired lease has no live work, use
 `aethyme broker advanced resources reconcile <lease-id> --confirm <generation> --json`
-for that lease and verify the allocation is released. Leave ambiguous holds intact.
+for that lease. Run the resource list again to verify the allocation is gone.
+Leave ambiguous holds intact.
 
 Before starting or delegating a fix for shared CI failures or generated
 files, use `aethyme broker status --json` and open PRs on affected
