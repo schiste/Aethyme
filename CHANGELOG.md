@@ -4,6 +4,16 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.254] - 2026-12-14
+
+- Installed gc-sweep services verify again after the 0.8.253 update.
+  0.8.253 refused every service unit written by an earlier version, so
+  scheduled cleanup stopped. A unit from the previous template now verifies,
+  and `broker status` or `aethyme broker gc service refresh` re-renders it
+  with the running binary, which brings the new `PATH`. On a machine that
+  is already on 0.8.253, run `aethyme broker gc service refresh` once in
+  each repository after updating.
+
 ## [0.8.253] - 2026-12-14
 
 - Republishes the 0.8.252 changes below. The v0.8.252 tag exists but was
