@@ -4,6 +4,22 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.251] - 2026-12-14
+
+- The JJ operation-history trim no longer stays blocked by the workspaces of
+  closed, parked or retired sessions. Their checkouts never come back with
+  their old `.jj`, so the background lane now forgets those workspaces. Only
+  an open session whose checkout is neither parked nor retired keeps its
+  missing path. On Mockup, 60 such workspaces kept the trim from ever running.
+- The JJ workspace forget made when a checkout is removed (cleanup,
+  retirement, parking) no longer snapshots the primary checkout
+  (`--ignore-working-copy`). On Mockup every such forget had failed.
+- A failed forget now counts its kind (`jj_workspace_forget_failed_lock_busy`,
+  `_timed_out`, `_not_run`, `_jj_error`, `_other`) and keeps its message in
+  `.aethyme/run/jj-workspace-forget-last-failure`.
+  `aethyme broker finish cleanup jj-workspaces` shows it, and its JSON adds
+  `last_removal_forget_failure`.
+
 ## [0.8.250] - 2026-12-14
 
 - Full broker status skips worktree diffs when the best live environment
