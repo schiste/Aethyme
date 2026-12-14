@@ -1567,6 +1567,11 @@ fn the_lane_is_gated_and_off_when_keep_is_zero() {
             Command::new("git")
                 .args(args)
                 .current_dir(&root)
+                // A CI runner has no global git identity.
+                .env("GIT_AUTHOR_NAME", "Fixture")
+                .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Fixture")
+                .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
                 .status()
                 .unwrap()
                 .success()
@@ -1603,6 +1608,11 @@ fn a_concurrent_head_is_advised_and_blocks_abandons_until_one_head() {
             Command::new("git")
                 .args(args)
                 .current_dir(&root)
+                // A CI runner has no global git identity.
+                .env("GIT_AUTHOR_NAME", "Fixture")
+                .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Fixture")
+                .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
                 .status()
                 .unwrap()
                 .success()
