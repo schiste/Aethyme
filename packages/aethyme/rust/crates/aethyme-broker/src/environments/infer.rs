@@ -338,8 +338,8 @@ pub struct BelowMinimum {
 }
 
 /// Every live environment of `sessions` (id, worktree) ranked below the
-/// minimum its worktree's changes infer. Only sessions with a live
-/// environment are inferred, so the cost is one diff per such session.
+/// minimum its worktree's changes infer. Only inspect the diff when a
+/// declared profile can outrank the worktree's best live environment.
 /// Best effort: a worktree whose environments file is missing or invalid, or
 /// whose diff cannot be read, is skipped (`env status` reports those).
 pub fn below_minimum(
@@ -370,12 +370,6 @@ pub fn below_minimum(
         let Ok(file) = loaded.value else {
             continue;
         };
-        let Ok((_, changed)) = changed_paths(worktree) else {
-            continue;
-        };
-        let Ok(inference) = infer(&file, &changed) else {
-            continue;
-        };
         // Each worktree is judged by its best environment: a cheaper one kept
         // beside one that meets the minimum is not a problem to report.
         let best = mine
@@ -383,6 +377,27 @@ pub fn below_minimum(
             .filter_map(|r| profile_rank(&file, &r.profile).map(|rank| (rank, *r)))
             .max_by_key(|(rank, _)| *rank);
         let Some((rank, record)) = best else {
+            continue;
+        };
+        // Inference can only select a declared profile, including its
+        // default. A tie cannot produce a below-minimum warning.
+        if !file
+            .profiles
+            .iter()
+            .enumerate()
+            .any(|(index, profile)| effective_rank(index, profile) > rank)
+        {
+            crate::phase_telemetry::add("status_environment_max_rank", std::time::Duration::ZERO);
+            continue;
+        }
+        let changed = {
+            let _span = crate::phase_telemetry::span("status_environment_changed_paths");
+            changed_paths(worktree)
+        };
+        let Ok((_, changed)) = changed else {
+            continue;
+        };
+        let Ok(inference) = infer(&file, &changed) else {
             continue;
         };
         if rank < inference.rank {
