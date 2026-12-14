@@ -2439,10 +2439,6 @@ fn runtime_binding(router: &Path, managed_root: &Path) -> RuntimeBinding {
     }
 }
 
-/// The binding of `record`'s recorded router, from its own fields: `gone`
-/// when the router is recorded and missing, `unknown` when a field is
-/// missing or the selector cannot be read. One `stat` and two
-/// `canonicalize` calls at most; a `broker status` look computes it once.
 /// Whether the record's plan parses and its unit came from an earlier
 /// template (see [`UnitTemplate`]). The refresh verifies everything again
 /// under its claim; this only decides whether to start one.
@@ -2454,6 +2450,10 @@ fn record_unit_template_outdated(record: &InstallationRecord) -> bool {
         .is_some_and(|plan| unit_template_outdated(&plan))
 }
 
+/// The binding of `record`'s recorded router, from its own fields: `gone`
+/// when the router is recorded and missing, `unknown` when a field is
+/// missing or the selector cannot be read. One `stat` and two
+/// `canonicalize` calls at most; a `broker status` look computes it once.
 fn record_binding(record: &InstallationRecord) -> RuntimeBinding {
     match (record.router.as_deref(), record.managed_root.as_deref()) {
         (Some(router), Some(root)) => runtime_binding(router, root),
