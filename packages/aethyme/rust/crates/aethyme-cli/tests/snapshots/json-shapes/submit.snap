@@ -24,7 +24,8 @@
     "head": "string",
     "lines_level": "string",
     "max_functions": "integer",
-    "max_lines": "integer"
+    "max_lines": "integer",
+    "measured": "bool"
   },
   "freshened": {
     "after_behind": "integer",

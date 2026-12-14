@@ -1687,7 +1687,7 @@ fn file_rules_pass_a_grandfathered_or_shrinking_file_and_warn_on_partial_and_lon
 }
 
 #[test]
-fn file_rules_off_pushes_any_file_and_a_bad_table_refuses_loudly() {
+fn file_rules_off_pushes_any_file_and_a_bad_table_warns_without_refusing() {
     let fixture = Fixture::new();
     fixture.set_config_raw(
         "[delivery]\npush_session_branches = true\n[review.file_rules]\n\
@@ -1703,12 +1703,134 @@ fn file_rules_off_pushes_any_file_and_a_bad_table_refuses_loudly() {
     fixture.set_config_raw(
         "[delivery]\npush_session_branches = true\n[review.file_rules]\nmax_function = 4\n",
     );
-    let (session, _) = fixture.session_with_commit();
+    let (session, worktree) = fixture.session_with_commit();
+    // The bad table falls back to the defaults, which still block a real
+    // violation...
+    fixture.commit(&worktree, "five.ts", &ts_functions(5), "feat: five");
     let refused = fixture.push(session, &[]);
     assert!(!refused.status.success());
-    let message = json_error::message(&refused);
-    assert!(message.contains("invalid [review.file_rules]"), "{message}");
-    assert_eq!(fixture.remote_branch(&fixture.branch_of(session)), None);
+    // ...but the table itself never refuses: the fix must be pushable.
+    git(&worktree, &["reset", "-q", "--hard", "HEAD~1"]);
+    let report = json(&fixture.push(session, &[]));
+    let notices = report["file_rules"]["notices"].to_string();
+    assert!(notices.contains("invalid [review.file_rules]"), "{report}");
+    assert!(notices.contains("max_function"), "{report}");
+    assert!(fixture.remote_branch(&fixture.branch_of(session)).is_some());
+}
+
+#[test]
+fn file_rules_fail_open_when_the_change_cannot_be_measured() {
+    let fixture = Fixture::new();
+    fixture.authorize(true);
+    let (session, worktree) = fixture.session_with_commit();
+    let branch = fixture.branch_of(session);
+    // No merge base with the default branch: nothing to measure against.
+    git(&worktree, &["checkout", "-q", "--orphan", "unrelated"]);
+    git(&worktree, &["rm", "-rfq", "."]);
+    fixture.commit(&worktree, "nine.ts", &ts_functions(9), "feat: unrelated");
+    git(&worktree, &["checkout", "-q", "-B", &branch]);
+
+    let report = json(&fixture.push(session, &[]));
+
+    assert_eq!(report["file_rules"]["measured"], false, "{report}");
+    assert_eq!(report["file_rules"]["blocked"], false, "{report}");
+    assert!(
+        report["file_rules"]["notices"][0]
+            .as_str()
+            .unwrap()
+            .contains("not enforced"),
+        "{report}"
+    );
+    assert!(fixture.remote_branch(&branch).is_some(), "{report}");
+}
+
+#[test]
+fn file_rules_keep_the_base_of_a_moved_file_and_skip_huge_ones() {
+    let fixture = Fixture::new();
+    fixture.authorize(true);
+    fixture.land_on_main("src/old/legacy.ts", &ts_functions(6));
+    let (session, worktree) = fixture.session_with_commit();
+    std::fs::create_dir_all(worktree.join("lib")).unwrap();
+    git(&worktree, &["mv", "src/old/legacy.ts", "lib/legacy.ts"]);
+    fixture.commit(
+        &worktree,
+        "lib/legacy.ts",
+        // Every body rewritten: about 40% similar, below Git's default 50%
+        // rename threshold but above the rule's 30%.
+        &(0..6)
+            .map(|index| {
+                format!("export function f{index}() {{\n  return compute({index}) + offset;\n}}\n")
+            })
+            .collect::<String>(),
+        "refactor: move legacy",
+    );
+    // Over 1 MiB: reported, not measured, never blocking.
+    fixture.commit(
+        &worktree,
+        "lib/huge.js",
+        &format!("{}{}", ts_functions(9), "// pad\n".repeat(160_000)),
+        "feat: huge",
+    );
+
+    let report = json(&fixture.push(session, &[]));
+
+    let rules = &report["file_rules"];
+    assert_eq!(rules["blocked"], false, "{report}");
+    assert!(
+        rules["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|finding| finding["path"] != "lib/legacy.ts"),
+        "a moved grandfathered file is not new: {report}"
+    );
+    assert!(
+        rules["notices"]
+            .to_string()
+            .contains("lib/huge.js is over 1 MiB"),
+        "{report}"
+    );
+}
+
+#[test]
+fn file_rules_do_not_charge_a_stacked_parents_files_to_the_child() {
+    let fixture = Fixture::new();
+    fixture.authorize(true);
+    let (parent, parent_worktree) = fixture.session_with_commit();
+    std::fs::create_dir_all(parent_worktree.join("src")).unwrap();
+    fixture.commit(
+        &parent_worktree,
+        "src/parent.ts",
+        &ts_functions(5),
+        "feat: parent",
+    );
+    // The parent publishes past the rule; its own push is not under test.
+    let published = fixture.advanced_push(parent, &parent_worktree);
+    assert!(published.status.success(), "{}", stderr(&published));
+    fixture.git_env(&["fetch", "-q", "origin"]);
+    let started = json(&fixture.run(&[
+        "start",
+        "--task",
+        "child",
+        "--short-name",
+        "child",
+        "--stack-on",
+        &parent.to_string(),
+        "--json",
+    ]));
+    let child = started["id"].as_i64().unwrap();
+    let worktree = PathBuf::from(started["worktree_path"].as_str().unwrap());
+    fixture.commit(
+        &worktree,
+        "child.ts",
+        "export const c = 1;\n",
+        "feat: child",
+    );
+
+    let report = json(&fixture.push(child, &[]));
+
+    assert_eq!(report["file_rules"]["blocked"], false, "{report}");
+    assert_eq!(report["file_rules"]["files_checked"], 1, "{report}");
 }
 
 #[test]

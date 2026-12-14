@@ -376,8 +376,9 @@ pub struct SessionPushReport {
     pub boundary_imports: Option<crate::ImportBoundaryFinding>,
     /// `[review.file_rules]` measured on the pushed change: code files over
     /// the function or line limit. A blocking finding refuses the push before
-    /// anything is pushed, so a report here holds warnings at most. Omitted
-    /// when both rules are off, or a warning-only policy could not measure.
+    /// anything is pushed, so a report here holds warnings at most; an
+    /// unmeasurable change is `measured: false` with a notice. Omitted when
+    /// both rules are off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_rules: Option<crate::FileRuleReport>,
     /// With `[review] run_on_push`: what the review run for `pr` did, or why
@@ -1457,9 +1458,10 @@ impl Broker {
         // `[review.file_rules]`, on by default: every push, `--pr` or not,
         // refuses a blocking violation, after the
         // opt-in `[review]` checks above, before anything is pushed.
+        let file_rules_base = self.file_rules_base(session_id, &default);
         let file_rules = crate::file_rules::enforce_before_push(
             &main_root,
-            &default.tracking_ref,
+            &file_rules_base,
             &head,
             policy.as_deref(),
         )

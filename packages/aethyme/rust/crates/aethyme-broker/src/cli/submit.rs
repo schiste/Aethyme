@@ -414,9 +414,9 @@ fn contract_preflight(broker: &mut crate::Broker, session: i64) -> Result<(), Us
     }
 }
 
-/// `[review.file_rules]` before any gate runs: a blocking finding refuses the
-/// submission, warnings are printed. A change that cannot be measured steps
-/// aside with a warning, like the contract preflight.
+/// `[review.file_rules]` before any gate runs: a measured blocking finding
+/// refuses the submission; warnings, an invalid table and a change that could
+/// not be measured are printed and never refuse.
 fn file_rules_preflight(
     broker: &crate::Broker,
     session: i64,
