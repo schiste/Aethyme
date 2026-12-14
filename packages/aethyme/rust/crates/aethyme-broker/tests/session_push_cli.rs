@@ -1521,6 +1521,196 @@ impl Fixture {
     }
 }
 
+/// TypeScript with `count` top-level functions.
+fn ts_functions(count: usize) -> String {
+    (0..count)
+        .map(|index| format!("export function f{index}() {{\n  return {index};\n}}\n"))
+        .collect()
+}
+
+impl Fixture {
+    /// Commit `file` on the default branch and publish it, so sessions
+    /// started afterwards measure against it.
+    fn land_on_main(&self, file: &str, body: &str) {
+        let path = self.repo.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        self.commit(&self.repo, file, body, "land on main");
+        self.git_env(&["push", "-q", "origin", "main"]);
+        self.git_env(&["fetch", "-q", "origin"]);
+    }
+}
+
+#[test]
+fn file_rules_refuse_a_new_file_over_the_function_limit_by_default_and_push_nothing() {
+    let fixture = Fixture::new();
+    fixture.authorize(true);
+    let (session, worktree) = fixture.session_with_commit();
+    std::fs::create_dir_all(worktree.join("src")).unwrap();
+    fixture.commit(&worktree, "src/five.ts", &ts_functions(5), "feat: five");
+    // Excluded and unsupported files never count.
+    std::fs::create_dir_all(worktree.join("src/__tests__")).unwrap();
+    fixture.commit(
+        &worktree,
+        "src/__tests__/many.ts",
+        &ts_functions(9),
+        "test: many",
+    );
+    fixture.commit(&worktree, "src/many.d.ts", &ts_functions(9), "feat: types");
+    let branch = fixture.branch_of(session);
+
+    let refused = fixture.push(session, &[]);
+
+    assert!(!refused.status.success());
+    let message = json_error::message(&refused);
+    assert!(
+        message.contains("src/five.ts: new file, 5 functions (limit 4)"),
+        "{message}"
+    );
+    assert!(!message.contains("many"), "{message}");
+    assert!(message.contains("[review.file_rules]"), "{message}");
+    assert!(message.contains("Nothing was pushed"), "{message}");
+    assert_eq!(fixture.remote_branch(&branch), None, "{message}");
+
+    // `broker submit` refuses the same change before any gate runs.
+    let id = session.to_string();
+    let submitted = fixture.run(&["submit", "--session", &id, "--json"]);
+    assert!(!submitted.status.success(), "{}", stderr(&submitted));
+    let report: serde_json::Value = serde_json::from_slice(&submitted.stdout).unwrap();
+    assert_eq!(report["submitted"], false, "{report}");
+    assert_eq!(report["file_rules"]["blocked"], true, "{report}");
+    assert_eq!(report["file_rules"]["findings"][0]["path"], "src/five.ts");
+    assert_eq!(
+        report["file_rules"]["findings"][0]["base"],
+        serde_json::Value::Null
+    );
+}
+
+#[test]
+fn file_rules_refuse_growth_of_an_existing_file_past_the_limit() {
+    for (base, head) in [(5, 6), (4, 5)] {
+        let fixture = Fixture::new();
+        fixture.authorize(true);
+        fixture.land_on_main("src/grow.ts", &ts_functions(base));
+        let (session, worktree) = fixture.session_with_commit();
+        fixture.commit(&worktree, "src/grow.ts", &ts_functions(head), "feat: grow");
+
+        let refused = fixture.push(session, &[]);
+
+        assert!(!refused.status.success(), "{base} -> {head}");
+        let message = json_error::message(&refused);
+        assert!(
+            message.contains(&format!(
+                "src/grow.ts: {base} -> {head} functions (limit 4)"
+            )),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn file_rules_pass_a_grandfathered_or_shrinking_file_and_warn_on_partial_and_long_ones() {
+    let fixture = Fixture::new();
+    fixture.authorize(true);
+    fixture.land_on_main("src/legacy.ts", &ts_functions(6));
+    fixture.land_on_main("src/shrink.ts", &ts_functions(6));
+    let (session, worktree) = fixture.session_with_commit();
+    // Same six functions, different bodies: changed but not grown.
+    fixture.commit(
+        &worktree,
+        "src/legacy.ts",
+        &ts_functions(6).replace("return", "return -"),
+        "fix: legacy",
+    );
+    fixture.commit(
+        &worktree,
+        "src/shrink.ts",
+        &ts_functions(5),
+        "refactor: shrink",
+    );
+    // tree-sitter-typescript 0.23 rejects this valid TypeScript 5 export.
+    fixture.commit(
+        &worktree,
+        "src/partial.ts",
+        &format!("export type * from './types';\n{}", ts_functions(5)),
+        "feat: partial",
+    );
+    fixture.commit(
+        &worktree,
+        "src/long.ts",
+        &format!(
+            "export function long() {{\n{}}}\n",
+            "  call();\n".repeat(420)
+        ),
+        "feat: long",
+    );
+    let branch = fixture.branch_of(session);
+
+    let report = json(&fixture.push(session, &[]));
+
+    assert!(fixture.remote_branch(&branch).is_some(), "{report}");
+    let rules = &report["file_rules"];
+    assert_eq!(rules["blocked"], false, "{report}");
+    assert_eq!(rules["max_functions"], 4, "{report}");
+    assert_eq!(rules["functions_level"], "error", "{report}");
+    assert_eq!(rules["files_partial"], 1, "{report}");
+    let findings = rules["findings"].as_array().unwrap();
+    let find = |path: &str| {
+        findings
+            .iter()
+            .find(|finding| finding["path"] == path)
+            .cloned()
+    };
+    assert!(find("src/legacy.ts").is_none(), "{report}");
+    assert!(find("src/shrink.ts").is_none(), "{report}");
+    let partial = find("src/partial.ts").expect("partial warning");
+    assert_eq!(partial["severity"], "warning", "{report}");
+    assert_eq!(partial["partial"], true, "{report}");
+    let long = find("src/long.ts").expect("long warning");
+    assert_eq!(long["rule"], "lines", "{report}");
+    assert_eq!(long["severity"], "warning", "{report}");
+
+    fixture.commit(
+        &worktree,
+        "src/note.ts",
+        "export const n = 1;\n",
+        "feat: note",
+    );
+    let id = session.to_string();
+    let output = fixture.run(&["push", "--session", &id]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("could not be fully parsed"), "{stdout}");
+    assert!(
+        stdout.contains("src/long.ts has 422 code lines"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn file_rules_off_pushes_any_file_and_a_bad_table_refuses_loudly() {
+    let fixture = Fixture::new();
+    fixture.set_config_raw(
+        "[delivery]\npush_session_branches = true\n[review.file_rules]\n\
+         functions_level = \"off\"\nlines_level = \"off\"\n",
+    );
+    let (session, worktree) = fixture.session_with_commit();
+    fixture.commit(&worktree, "nine.ts", &ts_functions(9), "feat: nine");
+    let report = json(&fixture.push(session, &[]));
+    assert!(report.get("file_rules").is_none(), "{report}");
+    assert!(fixture.remote_branch(&fixture.branch_of(session)).is_some());
+
+    let fixture = Fixture::new();
+    fixture.set_config_raw(
+        "[delivery]\npush_session_branches = true\n[review.file_rules]\nmax_function = 4\n",
+    );
+    let (session, _) = fixture.session_with_commit();
+    let refused = fixture.push(session, &[]);
+    assert!(!refused.status.success());
+    let message = json_error::message(&refused);
+    assert!(message.contains("invalid [review.file_rules]"), "{message}");
+    assert_eq!(fixture.remote_branch(&fixture.branch_of(session)), None);
+}
+
 #[test]
 fn pr_size_error_mode_refuses_an_oversized_change_and_pushes_nothing() {
     let fixture = Fixture::new();

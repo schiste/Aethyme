@@ -414,6 +414,47 @@ fn contract_preflight(broker: &mut crate::Broker, session: i64) -> Result<(), Us
     }
 }
 
+/// `[review.file_rules]` before any gate runs: a blocking finding refuses the
+/// submission, warnings are printed. A change that cannot be measured steps
+/// aside with a warning, like the contract preflight.
+fn file_rules_preflight(
+    broker: &crate::Broker,
+    session: i64,
+    json: bool,
+) -> Result<Option<crate::FileRuleReport>, UsageError> {
+    let report = match broker.session_file_rules(session) {
+        Ok(report) => report,
+        Err(reason) => {
+            eprintln!("warning: skipped the [review.file_rules] check ({reason}).");
+            return Ok(None);
+        }
+    };
+    let Some(report) = report else {
+        return Ok(None);
+    };
+    if report.blocked {
+        if json {
+            out!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "submitted": false,
+                    "file_rules": report,
+                }))?
+            );
+        }
+        return Err(UsageError::Exit {
+            message: format!("{}\nNothing was submitted.", report.refusal_message()),
+            code: crate::exit_status::REFUSED,
+        });
+    }
+    if !json {
+        for line in report.warning_lines() {
+            out!("Warning: {line}");
+        }
+    }
+    Ok(Some(report))
+}
+
 pub(super) fn run_submit_batch(
     parsed: Parsed,
     request: crate::merge::BatchRequest,
@@ -470,6 +511,9 @@ pub(super) fn run_submit(parsed: Parsed, coordinator: Option<i64>) -> Result<(),
         "broker_open": open_ms, "contract_preflight": preflight_ms,
     }}));
     preflight?;
+    let file_rules_started = std::time::Instant::now();
+    let file_rules = file_rules_preflight(&broker, session, parsed.json)?;
+    let file_rules_ms = file_rules_started.elapsed().as_millis() as u64;
     // A stale session branch is caught up with the default branch before it
     // is verified. Only a conflict refuses; see `session_freshen`.
     // One catch-up at a time per session, held through the submission.
@@ -549,6 +593,7 @@ pub(super) fn run_submit(parsed: Parsed, coordinator: Option<i64>) -> Result<(),
     let mut phases = crate::submit_progress::take_phase_timings().unwrap_or_default();
     phases.insert("broker_open".into(), open_ms);
     phases.insert("contract_preflight".into(), preflight_ms);
+    phases.insert("file_rules_preflight".into(), file_rules_ms);
     phases.insert(
         "submission_total".into(),
         submit_started.elapsed().as_millis() as u64,
@@ -646,6 +691,7 @@ pub(super) fn run_submit(parsed: Parsed, coordinator: Option<i64>) -> Result<(),
                 serde_json::to_string_pretty(&WithFreshened {
                     outcome: &outcome,
                     freshened: &freshened,
+                    file_rules: &file_rules,
                 })?
             ),
             Some(capture) => {
@@ -656,6 +702,7 @@ pub(super) fn run_submit(parsed: Parsed, coordinator: Option<i64>) -> Result<(),
                         outcome: &WithFreshened {
                             outcome: &outcome,
                             freshened: &freshened,
+                            file_rules: &file_rules,
                         },
                         collaboration_capture: &report,
                     })?
@@ -968,6 +1015,8 @@ struct WithFreshened<'a, T: serde::Serialize> {
     outcome: &'a T,
     #[serde(skip_serializing_if = "Option::is_none")]
     freshened: &'a Option<crate::FreshenReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file_rules: &'a Option<crate::FileRuleReport>,
 }
 
 /// `report` with `preparation_next_action` when there is one.
@@ -1510,6 +1559,13 @@ pub(super) fn run_push(parsed: Parsed) -> Result<(), UsageError> {
             _ => out!("  Note: {}", imports.summary_line()),
         }
     }
+    for line in report
+        .file_rules
+        .iter()
+        .flat_map(crate::FileRuleReport::warning_lines)
+    {
+        out!("  Warning: {line}");
+    }
     if let Some(size) = &report.pr_size
         && let Some(diff) = &size.diff_totals
         && !size.excluded.is_empty()
@@ -1968,6 +2024,7 @@ mod review_on_push_tests {
             pr_watch_id: None,
             pr_watch_note: None,
             pr_size: None,
+            file_rules: None,
             boundary: None,
             boundary_imports: None,
             review_run: None,

@@ -374,6 +374,12 @@ pub struct SessionPushReport {
     /// `forbid_imports`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub boundary_imports: Option<crate::ImportBoundaryFinding>,
+    /// `[review.file_rules]` measured on the pushed change: code files over
+    /// the function or line limit. A blocking finding refuses the push before
+    /// anything is pushed, so a report here holds warnings at most. Omitted
+    /// when both rules are off, or a warning-only policy could not measure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_rules: Option<crate::FileRuleReport>,
     /// With `[review] run_on_push`: what the review run for `pr` did, or why
     /// it did not run or failed. The push itself succeeded either way.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1448,6 +1454,16 @@ impl Broker {
             }
             measured_imports = imports;
         }
+        // `[review.file_rules]`, on by default: every push, `--pr` or not,
+        // refuses a blocking violation, after the
+        // opt-in `[review]` checks above, before anything is pushed.
+        let file_rules = crate::file_rules::enforce_before_push(
+            &main_root,
+            &default.tracking_ref,
+            &head,
+            policy.as_deref(),
+        )
+        .map_err(refused)?;
         let new_commits = self.repo_handle().commits_not_on_remotes(&head)?.len();
         let uncommitted = session_worktree
             .is_dir()
@@ -1908,6 +1924,7 @@ impl Broker {
             pr_size,
             boundary,
             boundary_imports,
+            file_rules,
             review_run: None,
             freshened: None,
             phase_timings_ms,

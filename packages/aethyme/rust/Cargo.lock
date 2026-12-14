@@ -28,6 +28,7 @@ dependencies = [
  "aethyme-graph-indexer",
  "aethyme-graph-schema",
  "aethyme-graph-storage",
+ "aethyme-quality",
  "aethyme-testkit",
  "fastrand",
  "gix",
