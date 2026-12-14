@@ -33,6 +33,13 @@ const SERVICE_DIRECTORY: &str = "Library/Application Support/Aethyme/gc-sweep-se
 const UNIT_DIRECTORY: &str = "Library/LaunchAgents";
 const SERVICE_ENV_UUID: &str = "AETHYME_GC_SWEEP_SERVICE_UUID";
 const SERVICE_ENV_GENERATION: &str = "AETHYME_GC_SWEEP_SERVICE_GENERATION";
+/// The search path the sweep runs with. launchd starts a job with only
+/// `/usr/bin:/bin:/usr/sbin:/sbin`, where the system Git resolves but a
+/// Homebrew `jj` does not: every jj lane (removal forget, orphan workspace
+/// forget, operation-history trim) then failed to spawn with ENOENT, so
+/// only sweeps started from an agent's shell ever ran them. The same list
+/// the PR-watch service uses.
+const SERVICE_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 const SERVICE_INTERVAL_SECONDS: u64 = 900;
 const MAX_RECEIPT_BYTES: usize = 4096;
 const VERSION_PROBE_BYTES: usize = 4096;
@@ -438,7 +445,7 @@ fn generation(plan: &Plan) -> io::Result<String> {
 
 fn render_unit(plan: &Plan) -> io::Result<String> {
     Ok(format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{}</string>\n<key>ProgramArguments</key><array><string>{}</string><string>broker</string><string>gc</string><string>sweep</string><string>--json</string></array>\n<key>WorkingDirectory</key><string>{}</string>\n<key>EnvironmentVariables</key><dict><key>HOME</key><string>{}</string><key>{SERVICE_ENV_UUID}</key><string>{}</string><key>{SERVICE_ENV_GENERATION}</key><string>{}</string></dict>\n<key>StartInterval</key><integer>{SERVICE_INTERVAL_SECONDS}</integer>\n<key>RunAtLoad</key><false/>\n<key>StandardOutPath</key><string>/dev/null</string>\n<key>StandardErrorPath</key><string>/dev/null</string>\n</dict></plist>\n",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{}</string>\n<key>ProgramArguments</key><array><string>{}</string><string>broker</string><string>gc</string><string>sweep</string><string>--json</string></array>\n<key>WorkingDirectory</key><string>{}</string>\n<key>EnvironmentVariables</key><dict><key>HOME</key><string>{}</string><key>{SERVICE_ENV_UUID}</key><string>{}</string><key>{SERVICE_ENV_GENERATION}</key><string>{}</string><key>PATH</key><string>{SERVICE_PATH}</string></dict>\n<key>StartInterval</key><integer>{SERVICE_INTERVAL_SECONDS}</integer>\n<key>RunAtLoad</key><false/>\n<key>StandardOutPath</key><string>/dev/null</string>\n<key>StandardErrorPath</key><string>/dev/null</string>\n</dict></plist>\n",
         xml(&plan.label)?,
         xml(text(&plan.router)?)?,
         xml(text(&plan.repository)?)?,
@@ -3619,6 +3626,24 @@ mod tests {
 
     fn install_fixture(plan: &Plan) {
         install_exact_plan_files(plan).unwrap();
+    }
+
+    #[test]
+    fn the_sweep_runs_with_a_path_that_reaches_homebrew_jj() {
+        // launchd's default search path has no Homebrew directory, so a
+        // unit without its own PATH could not start `jj`, and every jj
+        // cleanup lane failed with ENOENT when the scheduled sweep ran.
+        let (_temp, plan) = fixture();
+        let path = plan
+            .unit
+            .split("<key>PATH</key><string>")
+            .nth(1)
+            .and_then(|rest| rest.split("</string>").next())
+            .expect("the unit sets PATH");
+        let directories: Vec<&str> = path.split(':').collect();
+        for required in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
+            assert!(directories.contains(&required), "{required} missing from {path}");
+        }
     }
 
     #[test]
