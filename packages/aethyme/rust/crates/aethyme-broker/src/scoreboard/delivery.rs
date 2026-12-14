@@ -18,18 +18,30 @@ struct Call {
 enum Kind {
     Start,
     Ready,
-    Verified,
+    Verified { ran_command: bool },
     Other,
 }
 
-// Never include a refusal or a successful no-gate submit in the delivery sample.
-const fn verified_submit(exit: u64, ran_gates: bool) -> bool {
-    exit == 0 && ran_gates
+// The verification phase includes selection and can finish with zero gates.
+const fn submit_kind(exit: u64, entered_verification: bool, ran_command: bool) -> Kind {
+    if exit == 0 && entered_verification {
+        Kind::Verified { ran_command }
+    } else {
+        Kind::Other
+    }
 }
+
 const _: () = {
-    assert!(!verified_submit(1, true));
-    assert!(!verified_submit(0, false));
-    assert!(verified_submit(0, true));
+    assert!(matches!(submit_kind(1, true, true), Kind::Other));
+    assert!(matches!(submit_kind(0, false, true), Kind::Other));
+    assert!(matches!(
+        submit_kind(0, true, false),
+        Kind::Verified { ran_command: false }
+    ));
+    assert!(matches!(
+        submit_kind(0, true, true),
+        Kind::Verified { ran_command: true }
+    ));
 };
 
 impl Sessions {
@@ -46,15 +58,21 @@ impl Sessions {
         let Some(begin) = end.checked_sub(duration) else {
             return;
         };
-        let gates = ["phase_timings_ms", "phase_counts"].iter().any(|key| {
-            row.get(*key)
-                .and_then(|v| v["gate_execution"].as_u64())
-                .is_some_and(|n| n > 0)
-        });
+        let observed = |phase: &str| {
+            ["phase_timings_ms", "phase_counts"].iter().any(|key| {
+                row.get(*key)
+                    .and_then(|v| v[phase].as_u64())
+                    .is_some_and(|n| n > 0)
+            })
+        };
         let kind = match (command, exit) {
             ("start", 0) => Kind::Start,
             ("prepare", 0) => Kind::Ready,
-            ("submit", code) if verified_submit(code, gates) => Kind::Verified,
+            ("submit", code) => submit_kind(
+                code,
+                observed("gate_execution"),
+                observed("gate_command_execution"),
+            ),
             _ => Kind::Other,
         };
         let queue = row
@@ -76,6 +94,8 @@ impl Sessions {
         let mut observed = vec![];
         let mut gaps = vec![];
         let mut submit = vec![];
+        let mut with_command = vec![];
+        let mut submit_with_command = vec![];
         let mut queue = vec![];
         let mut work = vec![];
         for mut calls in self.0.into_values() {
@@ -84,19 +104,25 @@ impl Sessions {
                 continue;
             };
             started += 1;
-            let first = |kind| {
+            let first = |matches: fn(&Kind) -> bool| {
                 calls
                     .iter()
-                    .filter(|c| c.kind == kind && c.begin >= start.end)
+                    .filter(|c| c.begin >= start.end && matches(&c.kind))
                     .min_by_key(|c| c.end)
             };
-            let delivery = first(Kind::Verified);
-            if let Some(prep) =
-                first(Kind::Ready).filter(|p| delivery.is_none_or(|d| p.end <= d.begin))
+            let delivery = first(|k| matches!(k, Kind::Verified { .. }));
+            if let Some(prep) = first(|k| matches!(k, Kind::Ready))
+                .filter(|p| delivery.is_none_or(|d| p.end <= d.begin))
             {
                 ready.push(prep.end - start.begin);
             }
             let Some(done) = delivery else { continue };
+            // The first verification may have selected no gates or reused a
+            // cached result. A later submit can be the first to run a command.
+            if let Some(executed) = first(|k| matches!(k, Kind::Verified { ran_command: true })) {
+                with_command.push(executed.end - start.begin);
+                submit_with_command.push(executed.end - executed.begin);
+            }
             verified.push(done.end - start.begin);
             submit.push(done.end - done.begin);
             // Union clipped intervals. A wrapped command can itself run broker
@@ -137,6 +163,8 @@ impl Sessions {
             "pre_submit_queue": distribution(queue),
             "pre_submit_non_queue": distribution(work),
             "verified_submit": distribution(submit),
+            "verified_with_gate_command": distribution(with_command),
+            "verified_submit_with_gate_command": distribution(submit_with_command),
         })
     }
 }
@@ -169,7 +197,7 @@ mod tests {
     }
 
     #[test]
-    fn first_successful_milestones_ignore_retries_and_no_gate_submits() {
+    fn first_successful_milestones_ignore_retries_and_unverified_submits() {
         let mut failed = verified(40, 45);
         failed["exit"] = json!(4);
         let d = report(&[
@@ -192,6 +220,39 @@ mod tests {
     }
 
     #[test]
+    fn first_executed_gate_is_independent_of_first_verification() {
+        let mut failed = verified(30, 40);
+        failed["exit"] = json!(4);
+        failed["phase_counts"]["gate_command_execution"] = json!(1);
+        let mut phase_only = verified(42, 48);
+        phase_only["phase_timings_ms"] = json!({"gate_command_execution":0});
+        let mut executed = verified(60, 75);
+        executed["phase_timings_ms"] = json!({"gate_command_execution":5});
+        let mut later = verified(80, 90);
+        later["phase_counts"]["gate_command_execution"] = json!(1);
+        let d = report(&[later, failed, phase_only, call("start", 10, 20), executed]);
+        assert_eq!(d["verified"]["p50_ms"], 38);
+        assert_eq!(d["verified_submit"]["p50_ms"], 6);
+        assert_eq!(d["verified_with_gate_command"]["count"], 1);
+        assert_eq!(d["verified_with_gate_command"]["p50_ms"], 65);
+        assert_eq!(d["verified_submit_with_gate_command"]["p50_ms"], 15);
+    }
+
+    #[test]
+    fn command_count_confirms_submillisecond_execution_only_on_a_verified_submit() {
+        let mut done = call("submit", 30, 40);
+        done["phase_counts"] = json!({"gate_command_execution":1});
+        done["phase_timings_ms"] = json!({"gate_command_execution":0});
+        let start = call("start", 10, 20);
+        let d = report(&[start.clone(), done.clone()]);
+        assert_eq!(d["verified_with_gate_command"]["count"], 0);
+        done["phase_timings_ms"]["gate_execution"] = json!(2);
+        let d = report(&[start, done]);
+        assert_eq!(d["verified_with_gate_command"]["p50_ms"], 30);
+        assert_eq!(d["verified_submit_with_gate_command"]["p50_ms"], 10);
+    }
+
+    #[test]
     fn overlapping_commands_count_once_and_queue_split_is_unknown() {
         let mut done = call("submit", 90, 100);
         done["phase_timings_ms"] = json!({"gate_execution":3});
@@ -202,6 +263,8 @@ mod tests {
             done,
         ]);
         assert_eq!(d["pre_submit_command"]["p50_ms"], 75);
+        assert_eq!(d["verified_with_gate_command"]["count"], 0);
+        assert!(d["verified_submit_with_gate_command"]["p90_ms"].is_null());
         assert_eq!(d["pre_submit_unobserved"]["p50_ms"], 10);
         assert_eq!(d["pre_submit_queue"]["count"], 0);
         assert!(d["pre_submit_non_queue"]["p90_ms"].is_null());
