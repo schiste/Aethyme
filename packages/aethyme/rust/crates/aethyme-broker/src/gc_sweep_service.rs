@@ -3642,7 +3642,10 @@ mod tests {
             .expect("the unit sets PATH");
         let directories: Vec<&str> = path.split(':').collect();
         for required in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
-            assert!(directories.contains(&required), "{required} missing from {path}");
+            assert!(
+                directories.contains(&required),
+                "{required} missing from {path}"
+            );
         }
     }
 
