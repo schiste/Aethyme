@@ -395,6 +395,56 @@ pub(crate) fn run_jj_in_canonical_checkout_within(
     run_jj_within(repository_root, &command_args, limit)
 }
 
+/// Where `jj` is usually installed when it is not on the caller's `PATH`,
+/// in order: Homebrew on Apple silicon, then Homebrew on Intel and manual
+/// installs. An agent's shell or a launchd job can start the broker with a
+/// `PATH` that lacks them, and every JJ step then failed with ENOENT
+/// (`could not run jj ... workspace forget ...`).
+const JJ_FALLBACK_PROGRAMS: &[&str] = &["/opt/homebrew/bin/jj", "/usr/local/bin/jj"];
+
+/// A `Command` for `jj`: the one on `PATH` when there is one, otherwise
+/// the first installed fallback ([`resolve_jj_program`]). Every broker JJ
+/// command starts from here.
+pub(crate) fn jj_command() -> Command {
+    Command::new(resolve_jj_program(
+        std::env::var_os("PATH").as_deref(),
+        JJ_FALLBACK_PROGRAMS,
+    ))
+}
+
+/// `jj` (resolved through `path` by the operating system, as before) when
+/// an executable `jj` is in one of `path`'s directories, otherwise the
+/// first executable of `fallbacks`, otherwise `jj` so the spawn fails as it
+/// always did.
+pub(crate) fn resolve_jj_program(
+    path: Option<&std::ffi::OsStr>,
+    fallbacks: &[&str],
+) -> std::path::PathBuf {
+    fn executable(candidate: &Path) -> bool {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::metadata(candidate).is_ok_and(|metadata| {
+            #[cfg(unix)]
+            let runnable = metadata.permissions().mode() & 0o111 != 0;
+            #[cfg(not(unix))]
+            let runnable = true;
+            metadata.is_file() && runnable
+        })
+    }
+    let on_path = path
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .any(|directory| executable(&directory.join("jj")));
+    if on_path {
+        return "jj".into();
+    }
+    fallbacks
+        .iter()
+        .map(std::path::PathBuf::from)
+        .find(|candidate| executable(candidate))
+        .unwrap_or_else(|| "jj".into())
+}
+
 /// [`run_jj`] killed after `limit`.
 pub(crate) fn run_jj_within(
     repository_root: &Path,
@@ -402,7 +452,7 @@ pub(crate) fn run_jj_within(
     limit: Duration,
 ) -> Result<String, String> {
     let _span = crate::phase_telemetry::span("jj_command");
-    let mut command = Command::new("jj");
+    let mut command = jj_command();
     command.args(args).current_dir(repository_root);
     let output = crate::bounded_output::output_within(&mut command, limit)
         .map_err(|error| format!("could not run jj {}: {error}", args.join(" ")))?
@@ -436,7 +486,7 @@ pub(crate) fn parse_conflicted_file_paths_json(output: &str) -> Result<Vec<Strin
 
 fn jj_is_available() -> bool {
     let _span = crate::phase_telemetry::span("jj_capability_check");
-    let mut command = Command::new("jj");
+    let mut command = jj_command();
     command.arg("--version").stdout(std::process::Stdio::null());
     crate::bounded_output::output_within(&mut command, Duration::from_secs(2))
         .ok()
@@ -684,5 +734,55 @@ mod tests {
             "Workspace is currently not colocated with Git."
         ));
         assert!(!colocation_status_is_enabled("unexpected JJ output"));
+    }
+}
+
+#[cfg(test)]
+mod jj_program_tests {
+    use super::resolve_jj_program;
+    use std::path::{Path, PathBuf};
+
+    fn install(directory: &Path, mode: u32) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::create_dir_all(directory).unwrap();
+        let program = directory.join("jj");
+        std::fs::write(&program, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(mode)).unwrap();
+        program
+    }
+
+    /// `jj` on `PATH` wins and is still spawned by name; without one the
+    /// first installed fallback is used; a non-executable file is skipped;
+    /// with nothing installed the name is kept so the spawn fails as before.
+    #[test]
+    fn jj_falls_back_to_its_usual_install_locations_only_when_not_on_path() {
+        let root = tempfile::tempdir().unwrap();
+        let on_path = root.path().join("path");
+        let homebrew = install(&root.path().join("homebrew"), 0o755);
+        let unrunnable = install(&root.path().join("unrunnable"), 0o644);
+        let missing = root.path().join("missing/jj");
+        let fallbacks = [
+            missing.to_str().unwrap(),
+            unrunnable.to_str().unwrap(),
+            homebrew.to_str().unwrap(),
+        ];
+        let empty_path = std::env::join_paths([root.path().join("empty")]).unwrap();
+        assert_eq!(
+            resolve_jj_program(Some(&empty_path), &fallbacks),
+            homebrew,
+            "not on PATH: the installed fallback"
+        );
+        assert_eq!(resolve_jj_program(None, &fallbacks), homebrew);
+        install(&on_path, 0o755);
+        let path = std::env::join_paths([root.path().join("empty"), on_path]).unwrap();
+        assert_eq!(
+            resolve_jj_program(Some(&path), &fallbacks),
+            PathBuf::from("jj")
+        );
+        assert_eq!(
+            resolve_jj_program(Some(&empty_path), &fallbacks[..2]),
+            PathBuf::from("jj"),
+            "nothing installed: spawned by name, failing as before"
+        );
     }
 }

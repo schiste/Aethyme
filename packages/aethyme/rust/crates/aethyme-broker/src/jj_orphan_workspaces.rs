@@ -493,7 +493,7 @@ pub(crate) fn forget_orphans(
 
 /// The marker a failed forget leaves so the next worker run passes at once
 /// instead of waiting out the lane's interval.
-fn due_marker(main_root: &Path) -> PathBuf {
+pub(crate) fn due_marker(main_root: &Path) -> PathBuf {
     main_root.join(".aethyme/run/jj-orphan-workspaces.due")
 }
 
