@@ -41,6 +41,15 @@ pub(super) fn render_run(report: &proof_lane::ProofRunReport) -> String {
             if row.replayed { " (replayed)" } else { "" }
         ));
     }
+    if report.pending_recorded {
+        text.push_str("\n  another run is in progress; this head is queued behind it");
+    }
+    if report.pending_claimed > 0 {
+        text.push_str(&format!(
+            "\n  ran {} queued request(s) left by other triggers",
+            report.pending_claimed
+        ));
+    }
     if let Some(error) = &report.error {
         text.push_str(&format!("\n  error: {error}"));
     }

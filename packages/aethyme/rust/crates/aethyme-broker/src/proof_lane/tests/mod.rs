@@ -7,6 +7,7 @@ mod config_tests;
 mod export_tests;
 mod ledger_tests;
 mod locate_tests;
+mod pending_tests;
 mod plan_tests;
 mod run_tests;
 mod stats_tests;

@@ -1247,7 +1247,15 @@ Unknown keys and out-of-range values are load errors (`max_targets_per_pr`
   and appends one ledger row per target and per budget refusal
   (`skipped_budget`, naming the budget). One run per repository at a time
   (`.aethyme/run/proof-run.lock`); a second exits 0 with status
-  `already_running`. `--dry-run` plans under the lock and runs nothing;
+  `already_running` and leaves one coalesced request,
+  `.aethyme/run/proof-pending.json` (`{schema: "aethyme.proof-pending/v1",
+  head, session, requested_at}`, written atomically, the latest request wins).
+  The running process claims it under the lock when its own targets are done:
+  a head different from the one it just ran, requested less than 24 hours ago,
+  runs again (planned and admitted as usual, with the requesting session's
+  PR and base kept only when it is the same session), at most 3 extra passes
+  per process; the rest waits for the next trigger. `--dry-run` never records
+  or claims one. `--dry-run` plans under the lock and runs nothing;
   `--detach` starts the run in its own process group with its log at
   `.aethyme/logs/proof-run-s<id>.log` and returns. With `[proof] run_on_push`,
   `broker push --json` carries `proof_run`: `{"status": "spawned"}`,
@@ -1340,8 +1348,10 @@ replay `REPRODUCED`.
 `targets[]` (`node_ref`, `path`, `symbol_identity`, `kind`, `start_line`,
 `end_line`, `content_digest`), `skipped[]` (`reason`, `candidate`, `detail`),
 `usage` (`day_start_ms`, `runs_today`, `tokens_today`, `pr_targets`).
-`proof run --json` (`aethyme.proof-run/v1`): `status`, `plan`, `rows[]`,
-`error`. `proof check --json` (`aethyme.proof-check/v1`): `enabled`, `head`,
+`proof run --json` (`aethyme.proof-run/v1`): `status`, `plan` (the last
+pass's), `rows[]` (every pass's), `swept_run_dirs`, `pending_recorded` (this
+invocation left a pending request), `pending_claimed` (pending requests this
+process ran), `error`. `proof check --json` (`aethyme.proof-check/v1`): `enabled`, `head`,
 `examined`, `blocking[]`, `passed`, `explanation`. `proof status --json`
 (`aethyme.proof-status/v1`) and `proof stats --json` (`aethyme.proof-stats/v1`)
 carry the fields described above.
