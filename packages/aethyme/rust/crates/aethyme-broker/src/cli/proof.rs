@@ -3,6 +3,7 @@
 //! A disabled lane answers from the config alone: no broker open, no ledger.
 
 use super::proof_check::run_check;
+use super::proof_comment::{post, run_comment};
 use super::proof_input::{main_root, request, request_disabled, session_facts};
 use super::proof_render::{render_plan, render_run, render_status};
 use super::*;
@@ -25,6 +26,7 @@ fn metric_details(
     plan: Option<&proof_lane::ProofPlan>,
     rows: &[proof_lane::LedgerRow],
     swept_run_dirs: u64,
+    pending: (bool, u32),
 ) {
     let mut outcomes = std::collections::BTreeMap::<&str, u64>::new();
     for row in rows {
@@ -38,6 +40,8 @@ fn metric_details(
         "tokens_out": rows.iter().map(|row| row.tokens.output).sum::<u64>(),
         "compiles": rows.iter().map(|row| row.compiles).sum::<u64>(),
         "swept_run_dirs": swept_run_dirs,
+        "pending_recorded": pending.0,
+        "pending_claimed": pending.1,
     }));
 }
 
@@ -61,7 +65,7 @@ pub(super) fn run_proof(parsed: Parsed) -> Result<(), UsageError> {
         .map(String::as_str)
         .ok_or_else(|| {
             UsageError::Message(
-                "proof requires an action: plan, run, check, status or stats".into(),
+                "proof requires an action: plan, run, check, status, stats or comment".into(),
             )
         })?;
     if parsed.positional.len() > 1 {
@@ -71,6 +75,9 @@ pub(super) fn run_proof(parsed: Parsed) -> Result<(), UsageError> {
     }
     if action == "check" {
         return run_check(&parsed);
+    }
+    if action == "comment" {
+        return run_comment(&parsed);
     }
     let cwd = std::env::current_dir()
         .map_err(|err| UsageError::Message(format!("cannot resolve cwd: {err}")))?;
@@ -87,7 +94,7 @@ pub(super) fn run_proof(parsed: Parsed) -> Result<(), UsageError> {
             } else {
                 proof_lane::plan(&config, &request_disabled(&main_root), 0)
             };
-            metric_details(Some(&plan), &[], 0);
+            metric_details(Some(&plan), &[], 0, (false, 0));
             print(parsed.json, &plan, || render_plan(&plan))
         }
         "run" => {
@@ -122,8 +129,23 @@ pub(super) fn run_proof(parsed: Parsed) -> Result<(), UsageError> {
                 &request(&parsed, &main_root, &cwd)?,
                 parsed.dry_run,
             );
-            metric_details(report.plan.as_ref(), &report.rows, report.swept_run_dirs);
-            print(parsed.json, &report, || render_run(&report))
+            metric_details(
+                report.plan.as_ref(),
+                &report.rows,
+                report.swept_run_dirs,
+                (report.pending_recorded, report.pending_claimed),
+            );
+            print(parsed.json, &report, || render_run(&report))?;
+            if config.comment_on_pr && !parsed.dry_run && report.status == "completed" {
+                crate::warn_unrecorded(
+                    "post the proof lane comment",
+                    post(&config, &main_root, session_id, None).map_err(|error| match error {
+                        UsageError::Message(message) | UsageError::Exit { message, .. } => message,
+                        UsageError::Help | UsageError::SilentExit(_) => "refused".to_string(),
+                    }),
+                );
+            }
+            Ok(())
         }
         "status" => {
             let checkout = match parsed.session {
@@ -155,7 +177,7 @@ pub(super) fn run_proof(parsed: Parsed) -> Result<(), UsageError> {
             })
         }
         other => Err(UsageError::Message(format!(
-            "unknown proof action {other:?} — expected plan, run, check, status or stats"
+            "unknown proof action {other:?} — expected plan, run, check, status, stats or comment"
         ))),
     }
 }

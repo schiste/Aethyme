@@ -16,7 +16,25 @@
 #   AETHYME_PROOF_MODEL   model alias (default pinned below)
 #   AETHYME_PROOF_CLAUDE  claude executable (default `claude`)
 #
-# Needs `jq`. The model is named here and nowhere else, so changing the
+# Token accounting. claude runs with `--output-format stream-json --verbose`;
+# a small python3 filter sums, per assistant message id, input_tokens +
+# cache_creation_input_tokens + output_tokens and rewrites <dir>/progress.json
+# ({"tokens_used": N}, atomically) so the broker can enforce
+# max_tokens_per_target while the agent runs. The final `result` event's usage
+# gives result.json's tokens. Cache READS are not counted: they re-read
+# context already paid for and would make a long session look expensive
+# without costing new tokens. Streamed assistant events carry partial
+# output_tokens, so progress is a lower bound until the result event.
+#
+# Containment. The agent runs lake/lean and model-written replay code, so
+# every bash command runs inside Claude Code's sandbox (--settings
+# sandbox.enabled, no unsandboxed fallback, failIfUnavailable): writes only
+# to <dir>, no network, no reads of the real home except ~/.elan, the
+# export and the skill. The claude process itself starts under `env -i`
+# with an explicit allowlist. If the sandbox cannot be used the adapter
+# writes outcome adapter_unavailable and never runs unsandboxed.
+#
+# Needs `jq` and `python3`. The model is named here and nowhere else, so changing the
 # prover is an edit to this file (like codex-luna-review.sh).
 set -euo pipefail
 
@@ -76,7 +94,22 @@ if [ -z "${CODE_PROOF_SKILL_DIR:-}" ] || [ ! -f "${CODE_PROOF_SKILL_DIR}/SKILL.m
     exit 2
 fi
 command -v jq >/dev/null 2>&1 || { write_result error false "jq is not installed"; exit 2; }
-command -v "$CLAUDE" >/dev/null 2>&1 || { write_result error false "$CLAUDE is not on PATH"; exit 2; }
+command -v python3 >/dev/null 2>&1 || { write_result error false "python3 is not installed"; exit 2; }
+CLAUDE_BIN="$(command -v "$CLAUDE" 2>/dev/null || true)"
+[ -n "$CLAUDE_BIN" ] || { write_result error false "$CLAUDE is not on PATH"; exit 2; }
+
+# The agent may only run inside Claude Code's sandbox. Refuse, never degrade.
+sandbox_supported() {
+    case "$(uname -s)" in
+        Darwin) [ -x /usr/bin/sandbox-exec ] ;;
+        Linux) command -v bwrap >/dev/null 2>&1 && command -v socat >/dev/null 2>&1 ;;
+        *) return 1 ;;
+    esac
+}
+sandbox_supported || {
+    write_result adapter_unavailable false "no supported command sandbox on this platform ($(uname -s)); refusing to run model-authored code unsandboxed"
+    exit 2
+}
 
 field() { jq -r "$1 // empty" "$target"; }
 path="$(field .path)"
@@ -99,8 +132,9 @@ case "$path" in
     *) runner="" ;;
 esac
 mkdir -p "$out/replay"
-allowed=(Read Grep Glob "Write($out/**)" "Edit($out/**)" "Bash(lake:*)" "Bash(lean:*)")
-[ -n "$runner" ] && allowed+=("Bash($runner $out/replay/:*)")
+# Bash is not listed: with the sandbox's auto-allow every command runs, but
+# only inside the sandbox (see the settings below).
+allowed=(Read Grep Glob "Write($out/**)" "Edit($out/**)")
 
 # `read -d ''` rather than $(cat <<EOF): bash 3.2 misparses quotes in a
 # here-document inside a command substitution.
@@ -124,26 +158,105 @@ Write ${out}/REPORT.md. Its last line must be exactly:
 AETHYME-RESULT outcome=<proved|refuted|unknown> replay=<REPRODUCED|NOT_REPRODUCED|NONE> compiles=<number>
 EOF
 
-raw="$out/agent.json"
+# Sandbox settings for `claude --settings`. Keys verified against Claude Code
+# 2.1.348: sandbox.{enabled,failIfUnavailable,autoAllowBashIfSandboxed,
+# allowUnsandboxedCommands,filesystem.{allowWrite,denyWrite,denyRead,allowRead},
+# network.allowedDomains}. The model API is reached by claude itself, outside
+# the sandbox, so allowedDomains is empty: bash gets no network.
+real_home="$HOME"
+export_dir="$(pwd -P)"
+mkdir -p "$out/tmp" "$out/home"
+settings="$(jq -n \
+    --arg out "$out" --arg export "$export_dir" --arg home "$real_home" --arg skill "$CODE_PROOF_SKILL_DIR" \
+    '{sandbox: {enabled: true, failIfUnavailable: true, autoAllowBashIfSandboxed: true,
+      allowUnsandboxedCommands: false,
+      filesystem: {allowWrite: [$out], denyWrite: [$export], denyRead: [$home],
+                   allowRead: [($home + "/.elan"), $export, $out, $skill]},
+      network: {allowedDomains: []}}}')"
+
+# Scrubbed environment: nothing is inherited. HOME is the real home only when
+# claude has no API credential in the environment, because a subscription
+# (OAuth) login lives in the keychain and ~/.claude under HOME (checked: with
+# a different HOME it cannot authenticate); the sandbox still denies the
+# agent's commands every read there except ~/.elan. With an API credential
+# HOME is a throwaway directory under $out.
+auth_env=()
+for name in ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_BASE_URL; do
+    [ -n "${!name:-}" ] && auth_env+=("$name=${!name}")
+done
+agent_home="$real_home"
+if [ -n "${ANTHROPIC_API_KEY:-}${ANTHROPIC_AUTH_TOKEN:-}${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
+    agent_home="$out/home"
+fi
+agent_path="$real_home/.elan/bin:$(dirname "$CLAUDE_BIN"):$real_home/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+
+# POSIX sh + python3: sum token usage per streamed assistant message, rewrite
+# progress.json atomically, keep the raw stream in agent.jsonl.
+IFS= read -r -d '' progress_filter <<'PY' || true
+import json, os, sys
+out = sys.argv[1]
+KEYS = ("input_tokens", "cache_creation_input_tokens", "output_tokens")
+messages, final, last = {}, 0, -1
+raw = open(os.path.join(out, "agent.jsonl"), "w")
+def count(usage):
+    return [usage.get(k) if type(usage.get(k)) is int else 0 for k in KEYS]
+for line in sys.stdin:
+    raw.write(line)
+    raw.flush()
+    try:
+        event = json.loads(line)
+    except ValueError:
+        continue
+    if not isinstance(event, dict):
+        continue
+    if event.get("type") == "assistant" and isinstance(event.get("message"), dict):
+        message = event["message"]
+        usage = message.get("usage") if isinstance(message.get("usage"), dict) else {}
+        seen = messages.setdefault(str(message.get("id")), [0, 0, 0])
+        messages[str(message.get("id"))] = [max(a, b) for a, b in zip(seen, count(usage))]
+    elif event.get("type") == "result" and isinstance(event.get("usage"), dict):
+        final = sum(count(event["usage"]))
+    used = max(final, sum(sum(v) for v in messages.values()))
+    if used != last:
+        last = used
+        tmp = os.path.join(out, "progress.json.tmp")
+        with open(tmp, "w") as handle:
+            json.dump({"tokens_used": used}, handle)
+        os.replace(tmp, os.path.join(out, "progress.json"))
+PY
+
+raw="$out/agent.jsonl"
 set +e
-"$CLAUDE" -p "$prompt" \
-    --model "$MODEL" \
-    --output-format json \
-    --permission-mode dontAsk \
-    --no-session-persistence \
-    --add-dir "$out" \
-    --add-dir "$CODE_PROOF_SKILL_DIR" \
-    --allowedTools "${allowed[@]}" \
-    </dev/null >"$raw" 2>"$out/agent.stderr"
-status=$?
+(
+    cd "$export_dir" && env -i \
+        PATH="$agent_path" HOME="$agent_home" USER="${USER:-}" LOGNAME="${LOGNAME:-${USER:-}}" \
+        LANG="${LANG:-en_US.UTF-8}" TMPDIR="$out/tmp" ${auth_env[@]+"${auth_env[@]}"} \
+        "$CLAUDE_BIN" -p "$prompt" \
+        --model "$MODEL" \
+        --output-format stream-json --verbose \
+        --permission-mode dontAsk \
+        --no-session-persistence \
+        --settings "$settings" \
+        --add-dir "$out" \
+        --add-dir "$CODE_PROOF_SKILL_DIR" \
+        --allowedTools "${allowed[@]}" \
+        </dev/null 2>"$out/agent.stderr"
+) | python3 -I -c "$progress_filter" "$out"
+status="${PIPESTATUS[0]}"
 set -e
 
-input="$(jq -r '(.usage.input_tokens // 0) + (.usage.cache_creation_input_tokens // 0) + (.usage.cache_read_input_tokens // 0)' "$raw" 2>/dev/null || echo 0)"
-output="$(jq -r '.usage.output_tokens // 0' "$raw" 2>/dev/null || echo 0)"
+if grep -q -E 'sandbox required but unavailable|Refusing to start without a working sandbox' "$out/agent.stderr" "$raw" 2>/dev/null; then
+    write_result adapter_unavailable false "Claude Code could not start its command sandbox; refusing to run unsandboxed"
+    exit 2
+fi
+final_event="$(jq -s -c '[.[] | select(type == "object" and .type == "result")] | last // {}' "$raw" 2>/dev/null || echo '{}')"
+# Cache reads are not counted (see the header).
+input="$(printf '%s' "$final_event" | jq -r '(.usage.input_tokens // 0) + (.usage.cache_creation_input_tokens // 0)' 2>/dev/null || echo 0)"
+output="$(printf '%s' "$final_event" | jq -r '.usage.output_tokens // 0' 2>/dev/null || echo 0)"
 [[ "$input" =~ ^[0-9]+$ ]] || input=0
 [[ "$output" =~ ^[0-9]+$ ]] || output=0
 
-if [ "$status" -ne 0 ] || [ "$(jq -r '.is_error // false' "$raw" 2>/dev/null || echo true)" = "true" ]; then
+if [ "$status" -ne 0 ] || [ "$(printf '%s' "$final_event" | jq -r 'if .is_error == false then "false" else "true" end' 2>/dev/null || echo true)" = "true" ]; then
     write_result error false "the agent exited with status $status" "$input" "$output" 0
     exit 1
 fi

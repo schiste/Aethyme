@@ -150,11 +150,14 @@ fn budgets_refuse_in_order_and_name_the_budget() {
 fn admission_counts_only_the_current_utc_day() {
     let day = utc_day_start(NOON_MS);
     assert_eq!(day, NOON_MS - 12 * 3_600_000);
+    // A refusal spent nothing, as real `skipped_budget` rows record.
+    let mut refusal = row("d", "4", ProofOutcome::SkippedBudget, day + 5);
+    refusal.tokens = Default::default();
     let rows = vec![
         row("a", "1", ProofOutcome::Proved, day - 1),
         row("b", "2", ProofOutcome::Unknown, day),
         row("c", "3", ProofOutcome::Error, day + 86_399_999),
-        row("d", "4", ProofOutcome::SkippedBudget, day + 5),
+        refusal,
     ];
     let usage = admission::usage(&rows, NOON_MS, Some(7), None);
     assert_eq!(usage.runs_today, 2);

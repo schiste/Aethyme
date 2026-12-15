@@ -11,6 +11,10 @@ pub enum ProofOutcome {
     Unknown,
     Error,
     SkippedBudget,
+    /// Killed by the broker: the adapter's progress passed `max_tokens_per_target`.
+    BudgetExceeded,
+    /// The adapter refused to run (no sandbox); nothing was attempted.
+    AdapterUnavailable,
 }
 
 impl ProofOutcome {
@@ -21,12 +25,15 @@ impl ProofOutcome {
             Self::Unknown => "unknown",
             Self::Error => "error",
             Self::SkippedBudget => "skipped_budget",
+            Self::BudgetExceeded => "budget_exceeded",
+            Self::AdapterUnavailable => "adapter_unavailable",
         }
     }
 
-    /// An adapter actually ran (everything but a budget refusal).
+    /// An adapter actually ran and spent budget (everything but a budget
+    /// refusal and an adapter that declined to start).
     pub fn is_run(self) -> bool {
-        self != Self::SkippedBudget
+        !matches!(self, Self::SkippedBudget | Self::AdapterUnavailable)
     }
 
     /// Proved or refuted: the symbol at this digest needs no new attempt.

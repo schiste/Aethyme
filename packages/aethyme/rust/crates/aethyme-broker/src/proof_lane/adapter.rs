@@ -5,6 +5,9 @@
 //!
 //! A missing or invalid result is `error`, never `proved`; the exit code is
 //! informational only. A deadline kill is `unknown` with reason `timeout`.
+//! The adapter may also write `<dir>/progress.json` (`{"tokens_used": N}`,
+//! see [`super::progress`]); the first reading past the per-target token cap
+//! kills the group as `budget_exceeded`.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -13,6 +16,7 @@ use serde::Serialize;
 
 use super::guard::{kill_group, log_over_cap, truncate_log};
 use super::ledger::{ProofOutcome, TokenUsage};
+use super::progress::{ProgressWatch, charge_progress};
 use super::result::{charge_estimate, read_result};
 
 pub const TARGET_SCHEMA: &str = "aethyme.proof-adapter/v1";
@@ -128,19 +132,35 @@ pub fn run_adapter(
             );
         }
     };
-    let mut run = supervise(&mut child, out_dir, started, wall);
+    let mut watch = ProgressWatch::new(started);
+    let mut run = supervise(
+        &mut child,
+        out_dir,
+        (started, wall, target.budget.max_tokens),
+        &mut watch,
+    );
+    charge_progress(&mut run, watch.poll(out_dir, Instant::now(), true));
+    if run.outcome == ProofOutcome::AdapterUnavailable && run.tokens.total() > 0 {
+        // Declining to start is free; an adapter that spent tokens first
+        // is an ordinary failed run, charged as such.
+        run.outcome = ProofOutcome::Error;
+        run.reason = Some(format!(
+            "adapter reported adapter_unavailable after spending {} tokens",
+            run.tokens.total()
+        ));
+    }
     charge_estimate(&mut run, target.budget.max_tokens);
     run
 }
 
-/// Wait for the adapter, enforcing the wall deadline and the log cap, then
-/// read its result. The process group is killed on every exit, so a
+/// Wait for the adapter, enforcing the wall deadline, the token cap (from its
+/// progress file) and the log cap, then read its result. The process group is killed on every exit, so a
 /// grandchild an adapter left behind does not outlive the target.
 fn supervise(
     child: &mut std::process::Child,
     out_dir: &Path,
-    started: Instant,
-    wall: Duration,
+    (started, wall, max_tokens): (Instant, Duration, u64),
+    watch: &mut ProgressWatch,
 ) -> AdapterRun {
     let elapsed_ms = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let deadline = started + wall;
@@ -155,6 +175,22 @@ fn supervise(
                 "adapter.log grew past 1 MiB".into(),
                 elapsed_ms(),
             );
+        }
+        let used = watch.poll(out_dir, Instant::now(), false);
+        if max_tokens > 0 && used > max_tokens {
+            kill_group(child.id());
+            super::reap::reap(&mut [child], "adapter");
+            truncate_log(&log);
+            let mut run = AdapterRun::failed(
+                ProofOutcome::BudgetExceeded,
+                format!("progress reported {used} tokens, past the {max_tokens} cap"),
+                elapsed_ms(),
+            );
+            run.tokens = TokenUsage {
+                input: used.max(max_tokens),
+                output: 0,
+            };
+            return run;
         }
         match child.try_wait() {
             Ok(Some(_)) => {

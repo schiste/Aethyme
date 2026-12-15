@@ -5,6 +5,7 @@ exit: 0
   aethyme broker advanced proof check [--head <rev>] [--json]
   aethyme broker advanced proof status [--session <id>] [--head <rev>] [--json]
   aethyme broker advanced proof stats [--window <N>d] [--json]
+  aethyme broker advanced proof comment --session <id> [--pr <number>] [--json]
       The proof lane ([proof] in .aethyme/config.toml, off by default; an
       unused lane costs one config read). plan maps the session's change onto
       graph units, keeps callables under risk_paths, drops symbols whose head
@@ -19,5 +20,9 @@ exit: 0
       that is byte-identical at head; unknown, stale and unavailable inputs
       never block. status lists the latest outcome per symbol, fresh or
       stale, and today's budget use; stats reports totals and the kill
-      verdict (continue, disable or insufficient_data).
+      verdict (continue, disable or insufficient_data). comment renders the
+      session's ledger rows, today's budget use and the kill state as one
+      pull request comment, edited in place (hidden marker), through the
+      coordinated gh write path; [proof] comment_on_pr posts it after a
+      detached run.
 --- stderr

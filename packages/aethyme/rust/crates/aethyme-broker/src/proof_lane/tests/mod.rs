@@ -1,13 +1,16 @@
 //! Proof lane tests. Shared fixtures: a ledger row builder, a Git repository
 //! in a temporary directory, and the hermetic fake adapter.
 
-mod adapter_tests;
+pub(super) mod adapter_tests;
 mod check_tests;
+mod comment_tests;
 mod config_tests;
 mod export_tests;
 mod ledger_tests;
 mod locate_tests;
+mod pending_tests;
 mod plan_tests;
+mod progress_tests;
 mod run_tests;
 mod stats_tests;
 mod sweep_tests;

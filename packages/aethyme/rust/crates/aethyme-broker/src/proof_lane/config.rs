@@ -20,6 +20,9 @@ pub struct ProofConfig {
     pub adapter: String,
     /// Spawn a detached `proof run` after `broker push`; never waits.
     pub run_on_push: bool,
+    /// After a detached `proof run`, post or update the summary comment on
+    /// the session's pull request (`proof comment`).
+    pub comment_on_pr: bool,
     /// Globs; empty selects nothing (explicit opt-in per area).
     pub risk_paths: Vec<String>,
     pub budget: ProofBudget,
@@ -32,6 +35,7 @@ impl Default for ProofConfig {
             enabled: false,
             adapter: DEFAULT_ADAPTER.into(),
             run_on_push: false,
+            comment_on_pr: false,
             risk_paths: Vec::new(),
             budget: ProofBudget::default(),
             kill: ProofKillCriteria::default(),
