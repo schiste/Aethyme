@@ -4,6 +4,19 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.258] - 2026-12-15
+
+- The JJ operation-history trim no longer stops at `unmapped_workspace`
+  because of a workspace whose recorded operation is already gone. A
+  workspace whose operation file exists neither in the store nor in the
+  quarantine, and whose checkout is at least 24 hours old, is counted in the
+  new metrics field `workspaces_stranded` and no longer blocks the abandon;
+  it is never rewritten. On the busiest repository eleven such workspaces,
+  left by the 2026-12-13 trim, blocked every abandon while the operation
+  store grew past 10 GB. Young checkouts and quarantined operations still
+  block as before. Repairing or forgetting a stranded workspace stays a
+  separate, confirmed step.
+
 ## [0.8.257] - 2026-12-15
 
 - The JJ orphan-workspace lane now forgets a workspace whose directory exists
