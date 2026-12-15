@@ -18,10 +18,12 @@ use sha2::{Digest, Sha256};
 
 mod patch;
 mod patch_header;
+mod patch_hunk;
 #[cfg(test)]
 mod patch_tests;
 mod symbols;
 mod symbols_report;
+mod symbols_status;
 #[cfg(test)]
 mod symbols_tests;
 
@@ -184,6 +186,9 @@ pub struct GraphImpactReport {
     /// True when `changed_symbols` was cut at `limits.max_results`.
     pub changed_symbols_truncated: bool,
     pub changed_symbols_explanation: String,
+    /// Hunks, in files that have units, whose base lines overlap no unit
+    /// (for example a top-level `use` line). They change no unit digest.
+    pub unmapped_hunks: usize,
 }
 
 /// Relationship used to derive a bounded graph-impact frontier.
@@ -605,6 +610,7 @@ pub fn revision_bound_impact_report_for_patch(
         changed_symbols_status: symbols.status,
         changed_symbols_truncated: symbols.truncated,
         changed_symbols_explanation: symbols.explanation,
+        unmapped_hunks: symbols.unmapped_hunks,
     };
     let mut result_value = serde_json::json!({
         "schema_version": report.schema_version,
@@ -623,6 +629,7 @@ pub fn revision_bound_impact_report_for_patch(
         result_value["changed_symbols_status"] = serde_json::json!(report.changed_symbols_status);
         result_value["changed_symbols_truncated"] =
             serde_json::json!(report.changed_symbols_truncated);
+        result_value["unmapped_hunks"] = serde_json::json!(report.unmapped_hunks);
     }
     report.provenance.result_digest = digest_json(&result_value);
     Ok(report)

@@ -42,7 +42,7 @@ fn touching(units: &[GraphUnit], ranges: &[(u32, u32)]) -> Vec<String> {
         .iter()
         .map(|&(start, end)| LineRange { start, end })
         .collect();
-    names(units_touching(&refs, &ranges))
+    names(units_touching(&refs, &ranges).units)
 }
 
 #[test]
@@ -56,21 +56,44 @@ fn range_touching_first_and_last_line_overlaps() {
 }
 
 #[test]
-fn nested_method_wins_over_enclosing_class() {
+fn every_overlapping_unit_is_reported_containers_included() {
     let units = [
         unit("a.rs", "Class", 1, 40),
         unit("a.rs", "m1", 5, 10),
         unit("a.rs", "m2", 12, 20),
     ];
-    assert_eq!(touching(&units, &[(6, 7)]), ["m1"]);
-    // Entirely covered by the methods: container is not reported.
-    assert_eq!(touching(&units, &[(5, 10), (12, 20)]), ["m1", "m2"]);
-    // A range crossing the gap between them also touches the class.
-    assert_eq!(touching(&units, &[(5, 20)]), ["Class", "m1", "m2"]);
-    // A line between the methods belongs to the class alone.
+    // A change inside a method also changes the container's digest.
+    assert_eq!(touching(&units, &[(6, 7)]), ["Class", "m1"]);
+    assert_eq!(
+        touching(&units, &[(5, 10), (12, 20)]),
+        ["Class", "m1", "m2"]
+    );
     assert_eq!(touching(&units, &[(11, 11)]), ["Class"]);
-    // A range spanning a class-only line and a method reports both.
     assert_eq!(touching(&units, &[(2, 6)]), ["Class", "m1"]);
+}
+
+#[test]
+fn insertion_between_adjacent_methods_reports_the_class() {
+    // `@@ -4,0 +5,1 @@` marks old lines 4..5: end of A and start of B.
+    let units = [
+        unit("a.rs", "Class", 1, 10),
+        unit("a.rs", "A", 2, 4),
+        unit("a.rs", "B", 5, 7),
+    ];
+    assert_eq!(touching(&units, &[(4, 5)]), ["Class", "A", "B"]);
+}
+
+#[test]
+fn hunks_overlapping_no_unit_are_counted() {
+    let units = [unit("a.rs", "f", 10, 20)];
+    let refs: Vec<&GraphUnit> = units.iter().collect();
+    let ranges = [
+        LineRange { start: 1, end: 2 },
+        LineRange { start: 11, end: 11 },
+    ];
+    let touched = units_touching(&refs, &ranges);
+    assert_eq!((touched.units.len(), touched.unmapped_hunks), (1, 1));
+    assert_eq!(units_touching(&[], &ranges).unmapped_hunks, 0);
 }
 
 #[test]
@@ -213,4 +236,45 @@ fn file_without_units_and_truncation_are_partial() {
         report.changed_symbols_status,
         GraphImpactChangedSymbolsStatus::Partial
     );
+}
+
+#[test]
+fn hunk_outside_every_unit_stays_ok_but_is_counted_and_explained() {
+    let units = [unit("src/a.rs", "g", 10, 15)];
+    let root = fixture("rev1", &units);
+    let patch = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-a\n+b\n@@ -12 +12 @@\n-x\n+y\n";
+    let report = report(root.path(), "rev1", patch, 64);
+    assert_eq!(report.unmapped_hunks, 1);
+    assert_eq!(report.changed_symbols.len(), 1);
+    assert_eq!(
+        report.changed_symbols_status,
+        GraphImpactChangedSymbolsStatus::Ok
+    );
+    assert!(
+        report
+            .changed_symbols_explanation
+            .contains("1 hunk(s) overlap no graph unit")
+    );
+    assert_eq!(serde_json::to_value(&report).unwrap()["unmapped_hunks"], 1);
+}
+
+#[test]
+fn coverage_that_is_not_safe_to_use_is_partial() {
+    let units = [unit("src/a.rs", "g", 10, 15)];
+    let root = fixture("rev1", &units);
+    let mut coverage = aethyme_graph_storage::read_coverage(root.path()).unwrap();
+    coverage.safe_to_use = false;
+    coverage.gaps = vec!["excluded_files".into()];
+    write_coverage_artifacts(root.path(), &coverage, &units).unwrap();
+    let report = report(root.path(), "rev1", PATCH, 64);
+    assert_eq!(
+        report.changed_symbols_status,
+        GraphImpactChangedSymbolsStatus::Partial
+    );
+    assert!(
+        report
+            .changed_symbols_explanation
+            .contains("excluded_files")
+    );
+    assert_eq!(report.changed_symbols.len(), 1);
 }

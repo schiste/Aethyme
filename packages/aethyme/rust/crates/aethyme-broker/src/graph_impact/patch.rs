@@ -2,7 +2,8 @@
 //! per-file changed line ranges. Pure (no I/O); the symbol mapper consumes it.
 
 use super::GraphImpactContractError;
-use super::patch_header::{git_header_paths, header_path, hunk_counts, side_range};
+use super::patch_header::{git_header_paths, header_path, prefixes_consistent};
+use super::patch_hunk::{hunk_counts, side_range};
 use crate::graph_impact::is_safe_repo_relative;
 use crate::phase_telemetry;
 
@@ -49,6 +50,9 @@ struct Pending {
     old: Option<String>,
     new: Option<String>,
     saw_old_header: bool,
+    /// Whether git used `a/`/`b/` prefixes, when the `diff --git` line shows it.
+    prefixed: Option<bool>,
+    old_raw: Option<String>,
     added: bool,
     deleted: bool,
     renamed: bool,
@@ -116,10 +120,11 @@ pub fn parse_patch(input: &str) -> Result<ParsedPatch, GraphImpactContractError>
             if let Some(done) = current.take() {
                 done.finish(&mut out)?;
             }
-            let (old, new) = git_header_paths(rest);
+            let (old, new, prefixed) = git_header_paths(rest);
             current = Some(Pending {
                 old,
                 new,
+                prefixed,
                 ..Pending::default()
             });
         } else if let Some(rest) = line.strip_prefix("--- ") {
@@ -131,11 +136,18 @@ pub fn parse_patch(input: &str) -> Result<ParsedPatch, GraphImpactContractError>
             }
             let file = current.get_or_insert_with(Pending::default);
             file.saw_old_header = true;
-            file.old = header_path(rest);
+            file.old_raw = Some(rest.to_string());
+            file.old = header_path(rest, file.prefixed.unwrap_or(true));
             file.added |= file.old.is_none();
         } else if let Some(rest) = line.strip_prefix("+++ ") {
             if let Some(file) = current.as_mut() {
-                file.new = header_path(rest);
+                let strip = file.prefixed.unwrap_or_else(|| {
+                    prefixes_consistent(file.old_raw.as_deref().unwrap_or("/dev/null"), rest)
+                });
+                if let Some(old_raw) = file.old_raw.as_deref() {
+                    file.old = header_path(old_raw, strip);
+                }
+                file.new = header_path(rest, strip);
                 file.deleted |= file.new.is_none();
                 if file.new.is_none() {
                     file.new = file.old.clone();
@@ -147,10 +159,10 @@ pub fn parse_patch(input: &str) -> Result<ParsedPatch, GraphImpactContractError>
             } else if line.starts_with("deleted file mode") {
                 file.deleted = true;
             } else if let Some(from) = line.strip_prefix("rename from ") {
-                file.old = header_path(from);
+                file.old = header_path(from, false);
                 file.renamed = true;
             } else if let Some(to) = line.strip_prefix("rename to ") {
-                file.new = header_path(to);
+                file.new = header_path(to, false);
                 file.renamed = true;
             } else if line.starts_with("Binary files ") || line.starts_with("GIT binary patch") {
                 file.binary = true;
