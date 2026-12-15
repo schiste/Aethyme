@@ -4,6 +4,21 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.259] - 2026-12-15
+
+- The JJ operation-history trim is no longer pinned by idle workspaces.
+  The cut must stay below every workspace's recorded operation, so one
+  checkout left idle for days kept the whole history: on the busiest
+  repository 78 workspaces idle about two days sat within the oldest 1,000
+  of 5,644 operations and every pass reported `pinned`. Right before an
+  abandon, a workspace whose checkout has not changed for an hour and whose
+  working-copy commit is the same at its operation and at the single head
+  now records the head instead, under its own `working_copy.lock` and only
+  if the checkout still names the operation read before. This is the write
+  JJ itself makes on the next snapshotting command there; working-copy files
+  are untouched. A stale workspace (its commit changed) keeps its operation.
+  New metrics field `workspaces_advanced` and span `jj_op_history_advance`.
+
 ## [0.8.258] - 2026-12-15
 
 - The JJ operation-history trim no longer stops at `unmapped_workspace`
