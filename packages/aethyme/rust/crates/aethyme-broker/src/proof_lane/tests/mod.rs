@@ -4,6 +4,7 @@
 mod adapter_tests;
 mod check_tests;
 mod config_tests;
+mod export_tests;
 mod ledger_tests;
 mod locate_tests;
 mod plan_tests;

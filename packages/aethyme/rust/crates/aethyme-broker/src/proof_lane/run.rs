@@ -152,6 +152,7 @@ pub fn run(config: &ProofConfig, request: &ProofRequest, dry_run: bool) -> Proof
             &output_root,
         );
         if let Some(checkout) = checkout {
+            let _span = crate::phase_telemetry::span("proof_export_cleanup");
             let _ = std::fs::remove_dir_all(checkout);
         }
     }

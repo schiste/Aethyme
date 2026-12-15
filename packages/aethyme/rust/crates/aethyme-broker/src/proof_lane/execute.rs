@@ -124,7 +124,10 @@ pub fn execute(
             run.outcome.as_str(),
             Duration::from_millis(run.wall_ms),
         );
-        remove_build_caches(&out_dir);
+        {
+            let _span = crate::phase_telemetry::span("proof_export_cleanup");
+            remove_build_caches(&out_dir);
+        }
         let mut finished = row(config, plan, candidate, run, crate::clock::epoch_ms());
         if finished.report_path.is_none() {
             finished.report_path = Some(out_dir.display().to_string());

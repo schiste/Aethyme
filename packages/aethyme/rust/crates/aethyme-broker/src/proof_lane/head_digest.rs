@@ -6,6 +6,7 @@ use super::plan::{SkipReason, Skipped};
 /// Replace each candidate's base digest with its head digest, or skip it
 /// when its file or lines are gone at head.
 pub(super) fn locate_at_head(repo: &crate::GitRepo, head: &str, inputs: &mut PlanInputs) {
+    let _span = crate::phase_telemetry::span("proof_locate_head");
     let mut located = Vec::new();
     for mut candidate in std::mem::take(&mut inputs.candidates) {
         let digest = repo
