@@ -635,6 +635,14 @@ pub(super) const FLAG_RULES: &[(&str, &[&str])] = &[
     ("events", &["--since", "--kind", "--follow", "--session"]),
     ("events prune", &["--keep-days"]),
     ("metrics", &["--window", "--format"]),
+    ("proof plan", &["--session", "--base", "--head"]),
+    (
+        "proof run",
+        &["--session", "--base", "--head", "--detach", "--dry-run"],
+    ),
+    ("proof check", &["--head"]),
+    ("proof status", &["--session", "--head"]),
+    ("proof stats", &["--window"]),
     ("train", &[]),
     (
         "insights",

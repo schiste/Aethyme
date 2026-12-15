@@ -38,6 +38,7 @@ pub mod rust_lang;
 pub mod surface_flow;
 pub mod typescript;
 mod typescript_calls;
+pub mod unit_digest;
 
 pub use context::IndexerContext;
 pub use coverage::IndexCoverage;

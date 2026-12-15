@@ -8012,3 +8012,20 @@ The task and behavior intents of `explore` (including `auto`) answer with the ra
 - Span `graph_impact_patch_parse`: parsing the patch text into per-file line ranges (`graph_impact::patch::parse_patch`). Attachment `graph_impact_patch`: `files` and `hunks`, counts only.
 - Span `graph_impact_symbol_map`: reading `.aethyme/graph/units.ndjson` and mapping the ranges onto units. Attachment `graph_impact_changed_symbols`: `hunks`, `changed_symbols` and `unmapped_hunks`, counts only. Opened only when a patch was supplied; a stale or missing units file ends it early with status `unavailable`.
 - No paths, symbol names or revisions appear in span names or attachments.
+
+## Proof lane (2026-12-15)
+
+`aethyme broker advanced proof plan|run|check|status|stats` (see `reference/cli.md`). Off by default; a disabled lane records only `proof_config_load`.
+
+- Span `proof_config_load`: reading `[proof]` from the main checkout's `.aethyme/config.*`. Also opened once per `broker status` (the advice check) and per `broker push` (`run_on_push`).
+- Span `proof_plan`: the whole plan. Inside it, `proof_plan_impact` is the in-process `changed_symbols` projection (which itself opens `graph_impact_patch_parse` and `graph_impact_symbol_map`); the `git diff` children are `subprocess_git`.
+- Span `proof_ledger_load`: reading `.aethyme/run/proof-ledger.ndjson`. Span `proof_ledger_append`: one locked append (budget refusals in one write, then one per finished target).
+- Span `proof_admission`: computing today's and the PR's budget usage from the ledger.
+- Span `proof_target_run`: one adapter invocation, to exit or deadline kill. Attachment `proof_target_outcome` (via `add_keyed`): per outcome (`proved`, `refuted`, `unknown`, `error`), `count`, `total_ms`, `max_ms`.
+- Span `proof_export_head`: the whole export of the head revision for the adapter (`git archive | tar -x` with a 120 second deadline; the `git archive` child is also a `subprocess_git`). Span `proof_export_cleanup`: removing the export, and removing Lean build caches from a target's output directory, once per target. Span `proof_locate_head`: reading each planned symbol's head bytes to take its head digest. None carry paths or revisions.
+- Span `proof_runs_sweep`: at the start of each `proof run` (after the run lock), deleting report directories under `.aethyme/run/proof-runs/` whose mtime is over 24 hours old; bounded to 1024 entries, never follows a symlink, never touches the ledger. The count removed is the `swept_run_dirs` field of the run's JSON and of the command-metric details.
+- Ledger row field `tokens_estimated` (omitted when false): the tokens are the per-target cap charged to a non-decisive run that reported none. `proof check` reports `stale`: replayed refutations whose bytes match several windows and so never block.
+- Span `proof_check`: matching replayed refutations against head file contents. Span `proof_stats`: the window totals and kill verdict.
+- Command-metric details on `proof` rows: `targets`, `skipped_by_reason` (reason to count), `outcomes` (outcome to count), `tokens_in`, `tokens_out`, `compiles`, `swept_run_dirs`. Every `proof` verb records a row.
+- `broker push` phase `proof_on_push` (in `phase_timings_ms`): the config read and, when enabled, the detached spawn.
+- No paths, symbol names, node refs, sessions or revisions appear in span names, keys or details.

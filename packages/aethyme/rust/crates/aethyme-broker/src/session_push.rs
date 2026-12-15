@@ -385,6 +385,11 @@ pub struct SessionPushReport {
     /// it did not run or failed. The push itself succeeded either way.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review_run: Option<serde_json::Value>,
+    /// `[proof] run_on_push`: `{"status": "spawned"}`, `"disabled"`, or
+    /// `"skipped"` with a `reason`. The run is detached; the push never waits
+    /// for it and never fails because of it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proof_run: Option<serde_json::Value>,
     /// What freshening did before the push (see `session_freshen`): whether the
     /// branch was stale, what caught it up, or why that was skipped.
     pub freshened: Option<crate::FreshenReport>,
@@ -1928,6 +1933,7 @@ impl Broker {
             boundary_imports,
             file_rules,
             review_run: None,
+            proof_run: None,
             freshened: None,
             phase_timings_ms,
             repository: target.display_slug.clone(),

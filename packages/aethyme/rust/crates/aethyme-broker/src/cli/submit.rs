@@ -1316,6 +1316,13 @@ pub(super) fn run_push(parsed: Parsed) -> Result<(), UsageError> {
     let review_started = std::time::Instant::now();
     report.review_run = review_on_push(broker.main_root(), &report);
     let review_ms = review_started.elapsed().as_millis() as u64;
+    let proof_started = std::time::Instant::now();
+    report.proof_run = Some(crate::proof_lane::on_push(
+        broker.main_root(),
+        report.session_id,
+        &report.pushed_oid,
+    ));
+    let proof_ms = proof_started.elapsed().as_millis() as u64;
     let related_started = std::time::Instant::now();
     let related = crate::push_related::for_push(broker.main_root(), &report.pushed_oid);
     let related_ms = related_started.elapsed().as_millis() as u64;
@@ -1324,6 +1331,7 @@ pub(super) fn run_push(parsed: Parsed) -> Result<(), UsageError> {
     phases.insert("broker_open".into(), open_ms);
     phases.insert("push_session".into(), push_ms);
     phases.insert("review_on_push".into(), review_ms);
+    phases.insert("proof_on_push".into(), proof_ms);
     telemetry::set_command_metric_details(serde_json::json!({"phase_timings_ms": phases}));
     let prepare_next = stripped_next_action(&broker, session);
     if parsed.json {
@@ -2028,6 +2036,7 @@ mod review_on_push_tests {
             boundary: None,
             boundary_imports: None,
             review_run: None,
+            proof_run: None,
             freshened: None,
             phase_timings_ms: Default::default(),
             repository: "acme/product".into(),

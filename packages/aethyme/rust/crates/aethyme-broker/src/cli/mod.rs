@@ -26,6 +26,10 @@ mod leases;
 mod main_checkout;
 mod main_graph;
 mod merge_chain;
+mod proof;
+mod proof_check;
+mod proof_input;
+mod proof_render;
 mod render;
 mod report;
 mod resources;
@@ -560,6 +564,26 @@ Usage:
       blobs changed. A failed build keeps the last good map serving. status
       shows the generation, how far behind the default branch it is, and the
       failure backoff. Read it with `aethyme graph related <path>`.
+  aethyme broker proof plan [--session <id>] [--base <rev>] [--head <rev>] [--json]
+  aethyme broker proof run --session <id> [--base <rev>] [--head <rev>] [--detach] [--dry-run] [--json]
+  aethyme broker proof check [--head <rev>] [--json]
+  aethyme broker proof status [--session <id>] [--head <rev>] [--json]
+  aethyme broker proof stats [--window <N>d] [--json]
+      The proof lane ([proof] in .aethyme/config.toml, off by default; an
+      unused lane costs one config read). plan maps the session's change onto
+      graph units, keeps callables under risk_paths, drops symbols whose head
+      bytes already have a proved or refuted ledger row, and admits the rest
+      against [proof.budget]; skipped symbols carry their reason. run attempts
+      the plan's targets one at a time through the configured adapter in a
+      disposable export of head, one ledger row each in
+      .aethyme/run/proof-ledger.ndjson of the main checkout; one run per
+      repository at a time (a second exits 0 with already_running); --detach
+      starts it in the background. check is the gate: it exits 1 only when a
+      refutation whose counterexample was replayed natively matches a symbol
+      that is byte-identical at head; unknown, stale and unavailable inputs
+      never block. status lists the latest outcome per symbol, fresh or
+      stale, and today's budget use; stats reports totals and the kill
+      verdict (continue, disable or insufficient_data).
   aethyme broker note send --session <sender> --to-session <recipient> --message <text> [--json]
   aethyme broker note send --from automation:<name> --to-session <recipient> --message <text> [--fingerprint <key>] [--json]
   aethyme broker note list --session <recipient> [--json]
@@ -1850,6 +1874,8 @@ struct Parsed {
     /// `main-checkout rescue --fetch`: fetch the default branch first.
     fetch: bool,
     dry_run: bool,
+    /// `proof run --detach`: start the run in the background and return.
+    detach: bool,
     include_active_gate_cache: bool,
     exclude_orphans: bool,
     /// `gc plan`/`gc apply`: request exhaustive inventory instead of the
@@ -2025,6 +2051,7 @@ fn parse(args: &[String]) -> Result<Parsed, UsageError> {
         idle_hours: None,
         fetch: false,
         dry_run: false,
+        detach: false,
         include_active_gate_cache: false,
         exclude_orphans: false,
         full_scan: false,
@@ -2175,6 +2202,7 @@ fn parse(args: &[String]) -> Result<Parsed, UsageError> {
             }
             "--fetch" => parsed.fetch = true,
             "--dry-run" => parsed.dry_run = true,
+            "--detach" => parsed.detach = true,
             "--include-active-gate-cache" => parsed.include_active_gate_cache = true,
             "--exclude-orphans" => parsed.exclude_orphans = true,
             "--full-scan" => parsed.full_scan = true,
@@ -3168,6 +3196,7 @@ fn run_inner(args: &[String], mode: &CompatibilityMode) -> Result<(), UsageError
         "exposures" => run_exposures(parsed)?,
         "main-checkout" => main_checkout::run_main_checkout(parsed)?,
         "main-graph" => main_graph::run_main_graph(parsed)?,
+        "proof" => proof::run_proof(parsed)?,
         "note" => run_note(parsed)?,
         "operations" => run_operations(parsed)?,
         "gates" => run_gates(parsed)?,

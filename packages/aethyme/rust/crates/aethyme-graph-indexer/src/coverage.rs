@@ -16,6 +16,7 @@ use aethyme_graph_storage::{
 use crate::context::IndexerContext;
 use crate::filesystem::{FilesystemIndexResult, IndexedFile, SkipReason};
 use crate::pipeline::BuiltFragment;
+use crate::unit_digest::digest;
 
 #[derive(Debug, Clone)]
 pub(crate) struct FileCoverageObservation {
@@ -381,29 +382,11 @@ fn is_code_unit_kind(kind: NodeKind) -> bool {
 }
 
 fn range_offsets(content: &str, range: SourceRange) -> Option<(usize, usize)> {
-    let mut line_starts = vec![0usize];
-    for (offset, byte) in content.bytes().enumerate() {
-        if byte == b'\n' {
-            line_starts.push(offset + 1);
-        }
-    }
-    let start_index = range.start_line().checked_sub(1)? as usize;
-    let end_index = range.end_line().checked_sub(1)? as usize;
-    let start = *line_starts.get(start_index)?;
-    let end = if let Some(next_line) = line_starts.get(end_index + 1) {
-        *next_line
-    } else {
-        content.len()
-    };
-    (start <= end && end <= content.len()).then_some((start, end))
+    crate::unit_digest::line_range_offsets(content, range.start_line(), range.end_line())
 }
 
 fn line_count(content: &str) -> u32 {
     content.bytes().filter(|byte| *byte == b'\n').count() as u32 + 1
-}
-
-fn digest(bytes: &[u8]) -> String {
-    blake3::hash(bytes).to_hex().to_string()
 }
 
 fn skip_reason(reason: SkipReason) -> ExclusionReason {
