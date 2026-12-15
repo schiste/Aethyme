@@ -101,3 +101,23 @@ fn unavailable_inputs_and_a_disabled_lane_never_block() {
     let disabled = crate::proof_lane::check(&ProofConfig::default(), &root, &root, "HEAD");
     assert!(disabled.passed && !disabled.enabled);
 }
+
+#[test]
+fn a_symbol_whose_text_appears_twice_elsewhere_is_stale_and_does_not_block() {
+    let (dir, _) = repo_with(&[("src/a.py", SOURCE)]);
+    let root = dir.path().canonicalize().unwrap();
+    let repo = crate::GitRepo::discover(&root).unwrap();
+    let rows = [refuted("f", &digest_of(SOURCE, 2, 3), true)];
+    let body = "def f(x):\n    return x - 1\n";
+    let edited = commit(
+        &root,
+        &[(
+            "src/a.py",
+            &format!("def f(x):\n    return 0\n\n{body}\n{body}z = 1\n"),
+        )],
+    );
+    // Recorded lines 2-3 no longer match; two identical windows exist.
+    let report = check_rows(&repo, &edited, &rows);
+    assert!(report.passed, "{}", report.explanation);
+    assert_eq!((report.blocking.len(), report.stale), (0, 1));
+}

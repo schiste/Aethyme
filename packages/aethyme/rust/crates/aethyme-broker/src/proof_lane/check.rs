@@ -9,7 +9,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use super::ledger::{LedgerRow, ProofOutcome};
-use super::locate::find_lines;
+use super::locate::{Located, find_lines};
 
 pub const CHECK_SCHEMA: &str = "aethyme.proof-check/v1";
 
@@ -35,7 +35,28 @@ pub struct ProofCheckReport {
     pub examined: usize,
     pub blocking: Vec<BlockingRefutation>,
     pub passed: bool,
+    /// Replayed refutations whose bytes could not be pinned to one place at
+    /// head (several identical windows, none at the recorded lines). They
+    /// never block.
+    pub stale: usize,
     pub explanation: String,
+}
+
+impl ProofCheckReport {
+    /// A passing report for inputs that could not be read: unavailable never
+    /// blocks.
+    pub fn unavailable(enabled: bool, reason: &str) -> Self {
+        Self {
+            schema: CHECK_SCHEMA,
+            enabled,
+            head: None,
+            examined: 0,
+            blocking: Vec::new(),
+            passed: true,
+            stale: 0,
+            explanation: format!("unavailable: {reason}"),
+        }
+    }
 }
 
 /// The latest decisive row per (node_ref, digest), when it is a replayed
@@ -56,13 +77,14 @@ pub fn check_rows(repo: &crate::GitRepo, head: &str, rows: &[LedgerRow]) -> Proo
     let _span = crate::phase_telemetry::span("proof_check");
     let refutations = replayed_refutations(rows);
     let mut blocking = Vec::new();
+    let mut stale = 0;
     for row in &refutations {
         let Some(content) = repo.file_at_commit(head, &row.path).ok().flatten() else {
             continue;
         };
-        if let Some((start, end)) =
-            find_lines(&content, row.start_line, row.end_line, &row.content_digest)
-        {
+        let located = find_lines(&content, row.start_line, row.end_line, &row.content_digest);
+        stale += usize::from(located == Located::Ambiguous);
+        if let Some((start, end)) = located.lines() {
             blocking.push(BlockingRefutation {
                 node_ref: row.node_ref.clone(),
                 path: row.path.clone(),
@@ -81,8 +103,9 @@ pub fn check_rows(repo: &crate::GitRepo, head: &str, rows: &[LedgerRow]) -> Proo
         head: Some(head.to_string()),
         examined: refutations.len(),
         passed: blocking.is_empty(),
+        stale,
         explanation: if blocking.is_empty() {
-            "no replayed refutation matches a symbol at head".into()
+            format!("no replayed refutation matches a symbol at head ({stale} stale)")
         } else {
             format!(
                 "{} replayed refutation(s) match unchanged symbols at head",
@@ -101,23 +124,18 @@ pub fn check(
     cwd: &Path,
     head: &str,
 ) -> ProofCheckReport {
-    let pass = |explanation: String| ProofCheckReport {
-        schema: CHECK_SCHEMA,
-        enabled: config.enabled,
-        head: None,
-        examined: 0,
-        blocking: Vec::new(),
-        passed: true,
-        explanation,
-    };
+    let pass = |reason: &str| ProofCheckReport::unavailable(config.enabled, reason);
     if !config.enabled {
-        return pass("[proof] enabled is false".into());
+        return ProofCheckReport {
+            explanation: "[proof] enabled is false".into(),
+            ..pass("")
+        };
     }
     let Ok(repo) = crate::GitRepo::discover(cwd) else {
-        return pass("unavailable: not a Git checkout".into());
+        return pass("not a Git checkout");
     };
     let Some(resolved) = repo.resolve_ref(head) else {
-        return pass(format!("unavailable: head {head:?} does not resolve"));
+        return pass(&format!("head {head:?} does not resolve"));
     };
     let (rows, _) = super::ledger::load(main_root);
     check_rows(&repo, &resolved, &rows)

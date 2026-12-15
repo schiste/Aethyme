@@ -78,6 +78,7 @@ pub fn status(
             (Some(repo), Some(head)) => match repo.file_at_commit(head, &row.path).ok().flatten() {
                 Some(content)
                     if find_lines(&content, row.start_line, row.end_line, &row.content_digest)
+                        .lines()
                         .is_some() =>
                 {
                     "fresh"
