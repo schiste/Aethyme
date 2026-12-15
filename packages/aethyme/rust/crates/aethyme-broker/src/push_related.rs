@@ -272,7 +272,11 @@ fn compute(
         ));
     } else if overlay_paths.iter().any(|path| affects_resolution(path)) {
         partial =
-            Some("a tsconfig, package.json or Python root marker differs from the map".to_string());
+            Some(
+            "a tsconfig, package.json, Cargo.toml, composer.json or Python root marker differs from \
+             the map"
+                .to_string(),
+        );
     }
 
     // Importers of files the change deletes are read from the map they were
@@ -492,6 +496,8 @@ fn overlay_to_head_with(
     phase_telemetry::add("push_related_overlay_blob_read", stats.read);
     phase_telemetry::add("push_related_overlay_extract", stats.extract);
     phase_telemetry::add("push_related_overlay_re_resolve", stats.resolve);
+    phase_telemetry::add("import_map_rust", stats.rust);
+    phase_telemetry::add("import_map_php", stats.php);
     Ok((patched, stats.files_reparsed))
 }
 

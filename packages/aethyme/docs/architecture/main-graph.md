@@ -346,7 +346,8 @@ precision would make a push-time block noisy, which teaches agents to ignore it.
   `push_related_readers_spawn`, which starts the two `git cat-file` readers the overlay will use before the other
   reads begin, so their start-up overlaps them without sharing a spawn window), `push_related_overlay_parse` (`push_related_overlay_sizes`, then `push_related_overlay_patch`
   with its `push_related_overlay_blob_read`, `push_related_overlay_extract` and `push_related_overlay_re_resolve`),
-  `push_related_query`, `push_related_render`. Spans under `push_related_load` overlap, so their sum can exceed the
+  `import_map_rust` and `import_map_php` (per-language time, summed over threads), `push_related_query`,
+  `push_related_render`. Spans under `push_related_load` overlap, so their sum can exceed the
   step; read the step for wall time and the spans for what each part costs;
 - resolve inputs: the tsconfig, jsconfig and package.json blobs the map was resolved with are stored in `imports.bin`
   (`config_blobs`), so an overlay does not read them from Git; an overlay only runs when none of them differs;

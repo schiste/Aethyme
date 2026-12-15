@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped when the on-disk layout of [`ImportMap`] changes. A map written
 /// under another schema is never read; the next build replaces it.
-pub const MAIN_GRAPH_SCHEMA_VERSION: u32 = 3;
+pub const MAIN_GRAPH_SCHEMA_VERSION: u32 = 4;
 /// Environment override for the `main-graphs` root, for tests and ephemeral CI
 /// builds. When set, the repository UUID is not appended.
 pub const MAIN_GRAPH_DIR_ENV: &str = "AETHYME_MAIN_GRAPH_DIR";
@@ -93,6 +93,8 @@ pub enum Lang {
     JavaScript,
     Python,
     Markdown,
+    Rust,
+    Php,
     /// Present in the tree but not parsed.
     Unparsed,
 }
@@ -104,6 +106,8 @@ impl Lang {
             Lang::JavaScript => "javascript",
             Lang::Python => "python",
             Lang::Markdown => "markdown",
+            Lang::Rust => "rust",
+            Lang::Php => "php",
             Lang::Unparsed => "unparsed",
         }
     }

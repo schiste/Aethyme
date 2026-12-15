@@ -1,4 +1,6 @@
 use super::*;
+
+mod languages;
 use crate::main_graph::{CatFile, snapshot};
 use aethyme_graph_indexer::import_map::{BuildOptions, build_import_map};
 use aethyme_graph_storage::main_graph::{
@@ -681,6 +683,8 @@ fn printed_import_text_loses_control_characters() {
         map_commit: None,
         commits_behind: None,
         files_examined: 1,
+        coverage: Vec::new(),
+        warnings: Vec::new(),
     };
     for text in [
         finding.refusal_message(&policy(BoundaryLevel::Error)),

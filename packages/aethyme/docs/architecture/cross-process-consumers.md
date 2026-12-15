@@ -402,7 +402,8 @@ map, not the symbol graph.
   (`ls-tree`), `main_graph_build_load_previous`, `main_graph_build_read`
   (blob reads), `main_graph_build_extract`, `main_graph_build_resolve`,
   `main_graph_build_swap` (encode, fsync, rename, prune), and for readers `main_graph_related_resolve`,
-  `main_graph_related_load`, `main_graph_related_query`. The read, extract
+  `main_graph_related_load`, `main_graph_related_query`, and the per-language
+  `import_map_rust` and `import_map_php`. The read, extract
   and resolve times come from worker threads, which carry no recorder, so the
   indexer returns them and the builder records them.
 - **Counters** (`phase_counts`, zero duration): `main_graph_build_full`,
@@ -2645,6 +2646,16 @@ answer because of the change; an `unavailable` result never blocks a push, so
 these counters are how a cold or stale map shows up, while an `unknown` result
 refuses in error mode. `review_boundary_imports_existing` times
 `boundary-check --report-existing`, which reads the map only.
+
+The map reads Rust and PHP since the import map schema 4. `import_map_rust` and
+`import_map_php` time each language's pass (extraction, the module tree or PSR-4
+tables, and resolution). They are recorded by every command that builds or
+patches a map (`main-graph build`, and the push-time overlay of `push --pr` and
+`boundary-check`), and are summed over the extraction threads, so like the other
+spans they can exceed wall time. The indexer returns them as `BuildStats::rust`,
+`BuildStats::php`, `OverlayStats::rust` and `OverlayStats::php`, because worker
+threads carry no recorder. `boundary_imports` and `existing` gain `coverage` and
+`warnings` (see `docs/json-contracts.md`); they cost no extra span.
 
 ### Live target evidence for review routing
 

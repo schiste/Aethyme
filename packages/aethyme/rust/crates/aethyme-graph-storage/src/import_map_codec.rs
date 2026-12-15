@@ -100,6 +100,8 @@ impl Lang {
             Lang::Python => 2,
             Lang::Markdown => 3,
             Lang::Unparsed => 4,
+            Lang::Rust => 5,
+            Lang::Php => 6,
         }
     }
 
@@ -110,6 +112,8 @@ impl Lang {
             2 => Lang::Python,
             3 => Lang::Markdown,
             4 => Lang::Unparsed,
+            5 => Lang::Rust,
+            6 => Lang::Php,
             _ => return None,
         })
     }

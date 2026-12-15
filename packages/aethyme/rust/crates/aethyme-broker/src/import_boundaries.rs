@@ -29,7 +29,8 @@
 //!
 //! Counted as imports: `import`, `import type`, dynamic `import()`,
 //! re-exports (a `export ... from` is an import of its source) and
-//! function-local Python imports. Not counted: mocks, Markdown links and
+//! function-local Python imports, Rust `mod x;` and `use`, and PHP `use` and
+//! constant `require`/`include`. Not counted: mocks, Markdown links and
 //! string literals naming data files. An import of a barrel is an import of the
 //! barrel file; what the barrel re-exports is judged where the re-export is
 //! written. An edge that reaches a forbidden group *through* a neutral or
@@ -45,7 +46,7 @@
 //! treated alike.
 //!
 //! * `unknown`: the **change itself** prevents the check. It touches a
-//!   resolution config (`tsconfig`, `package.json`, a Python root marker),
+//!   resolution config (`tsconfig`, `package.json`, `Cargo.toml`, `composer.json`, a Python root marker),
 //!   has more files than this check examines or the overlay can patch, or a
 //!   candidate file at the head was too large to parse, had a specifier too
 //!   long to keep, or nests too deeply to read. The author controls every one
@@ -77,6 +78,7 @@ use serde::{Deserialize, Serialize};
 use crate::boundaries::{
     BoundaryEvidence, BoundaryExemption, BoundaryLevel, BoundaryPolicy, printable,
 };
+use crate::import_boundary_coverage::{LanguageScan, scan_languages, unsupported_warnings};
 use crate::main_graph;
 use crate::phase_telemetry;
 use crate::push_related::{
@@ -188,6 +190,12 @@ pub struct ImportBoundaryFinding {
     pub commits_behind: Option<u64>,
     /// Changed files whose imports were compared.
     pub files_examined: usize,
+    /// What the map read of those files, per language.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub coverage: Vec<LanguageScan>,
+    /// Rules the map cannot check, for languages it has no resolver for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 impl ImportBoundaryFinding {
@@ -200,7 +208,8 @@ impl ImportBoundaryFinding {
 
     /// Whether the finding is worth showing at all.
     pub fn is_reportable(&self) -> bool {
-        self.level != BoundaryLevel::Off && self.status != ImportCheckStatus::Clean
+        self.level != BoundaryLevel::Off
+            && (self.status != ImportCheckStatus::Clean || !self.warnings.is_empty())
     }
 
     /// Whether the change adds a forbidden import, or cannot be checked
@@ -224,6 +233,20 @@ impl ImportBoundaryFinding {
     }
 
     pub fn summary_line(&self) -> String {
+        let mut line = self.status_line();
+        for warning in &self.warnings {
+            line.push_str(&format!(" Warning: {}.", printable(warning)));
+        }
+        line
+    }
+
+    /// One line per language the map read: files scanned, imports, and how
+    /// many of them resolved to no file of the repository.
+    pub fn coverage_lines(&self) -> Vec<String> {
+        coverage_lines(&self.coverage)
+    }
+
+    fn status_line(&self) -> String {
         match self.status {
             ImportCheckStatus::Clean => "No forbidden import is added.".to_string(),
             ImportCheckStatus::Unavailable => format!(
@@ -341,6 +364,8 @@ fn unavailable(
         map_commit,
         commits_behind,
         files_examined: 0,
+        coverage: Vec::new(),
+        warnings: Vec::new(),
     }
 }
 
@@ -534,7 +559,7 @@ fn compute(
 fn is_parsed_for_imports(path: &str) -> bool {
     matches!(
         lang_of(path),
-        Lang::TypeScript | Lang::JavaScript | Lang::Python
+        Lang::TypeScript | Lang::JavaScript | Lang::Python | Lang::Rust | Lang::Php
     )
 }
 
@@ -651,7 +676,7 @@ fn compute_inner(
     };
     if let Some(config) = touched_paths().find(|path| affects_resolution(path)) {
         return Err(Stop::Unknown(format!(
-            "the change touches `{}`, a tsconfig, package.json or Python root marker that \
+            "the change touches `{}`, a tsconfig, package.json, Cargo.toml, composer.json or Python root marker that \
              changes how every file resolves",
             printable(config)
         )));
@@ -716,7 +741,7 @@ fn compute_inner(
         .any(|entry| affects_resolution(entry.path.as_str()))
     {
         return Err(Stop::Unknown(
-            "the change touches a tsconfig, package.json or Python root marker that changes how \
+            "the change touches a tsconfig, package.json, Cargo.toml, composer.json or Python root marker that changes how \
              every file resolves"
                 .into(),
         ));
@@ -732,7 +757,7 @@ fn compute_inner(
         .any(|entry| affects_resolution(entry.path.as_str()))
     {
         return Err(Stop::Unavailable(
-            "a tsconfig, package.json or Python root marker changed on the default branch since \
+            "a tsconfig, package.json, Cargo.toml, composer.json or Python root marker changed on the default branch since \
              the map was built"
                 .into(),
         ));
@@ -788,6 +813,7 @@ fn compute_inner(
     })?;
 
     let count = new_imports.len();
+    let coverage = scan_languages(&head_map, candidates.iter().map(|(path, _)| *path));
     Ok(ImportBoundaryFinding {
         status: if count == 0 {
             ImportCheckStatus::Clean
@@ -804,6 +830,8 @@ fn compute_inner(
         map_commit: Some(graph_commit),
         commits_behind: loaded.commits_behind,
         files_examined: candidates.len(),
+        coverage,
+        warnings: unsupported_warnings(policy, &head_map),
     })
 }
 
@@ -818,6 +846,25 @@ pub struct ExistingImports {
     pub directions: BTreeMap<String, usize>,
     /// The first [`MAX_LISTED`], sorted by source path.
     pub examples: Vec<ForbiddenImport>,
+    /// What the map read of the files the rules examine, per language.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub coverage: Vec<LanguageScan>,
+    /// Rules the map cannot check, for languages it has no resolver for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// The per-language coverage as text lines.
+pub fn coverage_lines(coverage: &[LanguageScan]) -> Vec<String> {
+    coverage
+        .iter()
+        .map(|scan| {
+            format!(
+                "{}: {} file(s) scanned, {} import(s), {} unresolved",
+                scan.language, scan.files_scanned, scan.imports, scan.unresolved_imports
+            )
+        })
+        .collect()
 }
 
 /// Measure the debt: every forbidden import in the current map.
@@ -869,6 +916,16 @@ pub fn existing_imports(
         total,
         directions,
         examples,
+        coverage: scan_languages(
+            &loaded.map,
+            loaded
+                .map
+                .files
+                .iter()
+                .map(|file| file.path.as_str())
+                .filter(|path| starts_a_forbidden_direction(policy, path)),
+        ),
+        warnings: unsupported_warnings(policy, &loaded.map),
     })
 }
 
