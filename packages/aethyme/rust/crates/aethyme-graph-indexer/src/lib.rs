@@ -20,6 +20,10 @@
 
 pub mod context;
 pub mod coverage;
+mod declared_apply;
+mod declared_decisions;
+mod declared_records;
+mod declared_text;
 pub mod filesystem;
 pub mod import_map;
 pub mod language;

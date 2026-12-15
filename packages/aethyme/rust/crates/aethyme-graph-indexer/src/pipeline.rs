@@ -25,6 +25,8 @@ use aethyme_graph_storage::{
 
 use crate::context::IndexerContext;
 use crate::coverage::{FileCoverageObservation, IndexCoverage, assemble, observe_file};
+use crate::declared_apply;
+use crate::declared_decisions;
 use crate::filesystem::{FilesystemIndexerError, IndexedFile, WalkOptions, walk_source_tree};
 use crate::language::{LanguageIndexError, LanguageIndexResult, LanguageRegistry};
 use crate::php::PhpIndexer;
@@ -33,6 +35,15 @@ use crate::relationships;
 use crate::rust_lang::RustIndexer;
 use crate::surface_flow;
 use crate::typescript::TypeScriptIndexer;
+
+/// One file's build products, gathered in parallel then merged in order.
+type PerFile = (
+    BuiltFragment,
+    u64,
+    FileCoverageObservation,
+    Option<relationships::PendingNonCode>,
+    Option<declared_decisions::DeclaredDecisions>,
+);
 
 /// One indexed file's full storage footprint.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,130 +199,125 @@ pub fn index_repo_to_disk_with(
     let indexing_started = Instant::now();
     // Build every fragment in memory first so parsing/indexing and serialization
     // have distinct wall-clock boundaries instead of an ambiguous combined time.
-    let per_file: Vec<(
-        BuiltFragment,
-        u64,
-        FileCoverageObservation,
-        Option<relationships::PendingNonCode>,
-    )> = walk
+    let per_file: Vec<PerFile> = walk
         .files
         .par_iter()
-        .map(
-            |indexed| -> Result<
-                (
-                    BuiltFragment,
-                    u64,
-                    FileCoverageObservation,
-                    Option<relationships::PendingNonCode>,
-                ),
-                IndexRepoError,
-            > {
-                let language_indexer = registry.get(&indexed.language);
-                // The walker already skipped files above the size limit, so
-                // every file reaching here is bounded.
-                let needs_parse = language_indexer.is_some() || surface_flow::should_scan(indexed);
-                let needs_content = needs_parse || relationships::should_read(indexed);
-                let mut read_error = None;
-                let content = if needs_content {
-                    let abs = ctx.repo_root().join(&*indexed.source_path);
-                    match std::fs::read_to_string(&abs) {
-                        Ok(content) => Some(content),
-                        // A document read only for its links (say, a
-                        // non-UTF-8 Markdown file) is simply left unlinked;
-                        // it is not a coverage failure.
-                        Err(error) => {
-                            if needs_parse {
-                                read_error = Some(error.to_string());
-                            }
-                            None
+        .map(|indexed| -> Result<PerFile, IndexRepoError> {
+            let language_indexer = registry.get(&indexed.language);
+            // The walker already skipped files above the size limit, so
+            // every file reaching here is bounded.
+            let needs_parse = language_indexer.is_some() || surface_flow::should_scan(indexed);
+            let needs_content = needs_parse || relationships::should_read(indexed);
+            let mut read_error = None;
+            let content = if needs_content {
+                let abs = ctx.repo_root().join(&*indexed.source_path);
+                match std::fs::read_to_string(&abs) {
+                    Ok(content) => Some(content),
+                    // A document read only for its links (say, a
+                    // non-UTF-8 Markdown file) is simply left unlinked;
+                    // it is not a coverage failure.
+                    Err(error) => {
+                        if needs_parse {
+                            read_error = Some(error.to_string());
                         }
+                        None
                     }
-                } else {
-                    None
-                };
-
-                let is_code_file = matches!(&indexed.top_node, aethyme_graph_schema::Node::File(_));
-                let mut status = if !is_code_file {
-                    CoverageFileStatus::NonCode
-                } else if language_indexer.is_some() {
-                    CoverageFileStatus::Parsed
-                } else {
-                    CoverageFileStatus::Unsupported
-                };
-                let mut parser = language_indexer.map(|indexer| indexer.parser());
-                let mut exclusion_reason = if is_code_file && language_indexer.is_none() {
-                    Some(ExclusionReason::ParserUnavailable)
-                } else {
-                    None
-                };
-                if read_error.is_some() {
-                    if is_code_file && language_indexer.is_some() {
-                        status = CoverageFileStatus::Partial;
-                    }
-                    exclusion_reason = Some(ExclusionReason::ReadError);
                 }
-                let mut combined = LanguageIndexResult::default();
-                if let (Some(indexer), Some(content)) = (language_indexer, content.as_deref()) {
-                    match indexer.index_file(ctx, indexed, content) {
-                        Ok(output) => {
-                            combined.additional_nodes.extend(output.additional_nodes);
-                            combined.additional_edges.extend(output.additional_edges);
-                        }
-                        Err(error) => {
+            } else {
+                None
+            };
+
+            let is_code_file = matches!(&indexed.top_node, aethyme_graph_schema::Node::File(_));
+            let mut status = if !is_code_file {
+                CoverageFileStatus::NonCode
+            } else if language_indexer.is_some() {
+                CoverageFileStatus::Parsed
+            } else {
+                CoverageFileStatus::Unsupported
+            };
+            let mut parser = language_indexer.map(|indexer| indexer.parser());
+            let mut exclusion_reason = if is_code_file && language_indexer.is_none() {
+                Some(ExclusionReason::ParserUnavailable)
+            } else {
+                None
+            };
+            if read_error.is_some() {
+                if is_code_file && language_indexer.is_some() {
+                    status = CoverageFileStatus::Partial;
+                }
+                exclusion_reason = Some(ExclusionReason::ReadError);
+            }
+            let mut combined = LanguageIndexResult::default();
+            if let (Some(indexer), Some(content)) = (language_indexer, content.as_deref()) {
+                match indexer.index_file(ctx, indexed, content) {
+                    Ok(output) => {
+                        combined.additional_nodes.extend(output.additional_nodes);
+                        combined.additional_edges.extend(output.additional_edges);
+                    }
+                    Err(error) => {
+                        status = CoverageFileStatus::Partial;
+                        exclusion_reason = Some(language_error_reason(&error));
+                    }
+                }
+            }
+            if surface_flow::should_scan(indexed)
+                && let Some(content) = content.as_deref()
+            {
+                match surface_flow::index_file(ctx, indexed, content) {
+                    Ok(output) => {
+                        combined.additional_nodes.extend(output.additional_nodes);
+                        combined.additional_edges.extend(output.additional_edges);
+                    }
+                    Err(error) => {
+                        if status == CoverageFileStatus::Parsed {
                             status = CoverageFileStatus::Partial;
+                        }
+                        if exclusion_reason.is_none() {
                             exclusion_reason = Some(language_error_reason(&error));
                         }
                     }
                 }
-                if surface_flow::should_scan(indexed)
-                    && let Some(content) = content.as_deref()
-                {
-                    match surface_flow::index_file(ctx, indexed, content) {
-                        Ok(output) => {
-                            combined.additional_nodes.extend(output.additional_nodes);
-                            combined.additional_edges.extend(output.additional_edges);
-                        }
-                        Err(error) => {
-                            if status == CoverageFileStatus::Parsed {
-                                status = CoverageFileStatus::Partial;
-                            }
-                            if exclusion_reason.is_none() {
-                                exclusion_reason = Some(language_error_reason(&error));
-                            }
-                        }
-                    }
-                }
-                let lang_output = if combined.additional_nodes.is_empty()
-                    && combined.additional_edges.is_empty()
-                {
+            }
+            let lang_output =
+                if combined.additional_nodes.is_empty() && combined.additional_edges.is_empty() {
                     None
                 } else {
                     Some(combined)
                 };
 
-                let built = build_fragment(indexed, lang_output).map_err(IndexRepoError::Build)?;
+            let built = build_fragment(indexed, lang_output).map_err(IndexRepoError::Build)?;
 
-                let source_bytes = content.as_ref().map_or(0, |content| content.len() as u64);
-                let pending_relationships = content.as_deref().and_then(|content| {
-                    relationships::index_non_code(ctx.repo_name(), indexed, content)
-                });
-                let observation = observe_file(
-                    indexed,
-                    &built,
-                    content.as_deref(),
-                    parser.take(),
-                    status,
-                    exclusion_reason,
-                );
-                Ok((built, source_bytes, observation, pending_relationships))
-            },
-        )
+            let source_bytes = content.as_ref().map_or(0, |content| content.len() as u64);
+            let pending_relationships = content.as_deref().and_then(|content| {
+                relationships::index_non_code(ctx.repo_name(), indexed, content)
+            });
+            let declared = content
+                .as_deref()
+                .and_then(|content| declared_decisions::read(indexed, content));
+            let observation = observe_file(
+                indexed,
+                &built,
+                content.as_deref(),
+                parser.take(),
+                status,
+                exclusion_reason,
+            );
+            Ok((
+                built,
+                source_bytes,
+                observation,
+                pending_relationships,
+                declared,
+            ))
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let mut built_fragments: Vec<BuiltFragment> = Vec::with_capacity(per_file.len());
     let mut observations = Vec::with_capacity(per_file.len());
     let mut pending_relationships = Vec::new();
+    let mut declared_decisions = Vec::new();
     let mut source_bytes_read = 0_u64;
-    for (built, source_bytes, observation, pending) in per_file {
+    for (built, source_bytes, observation, pending, declared) in per_file {
+        declared_decisions.extend(declared);
         source_bytes_read += source_bytes;
         built_fragments.push(built);
         observations.push(observation);
@@ -321,6 +327,8 @@ pub fn index_repo_to_disk_with(
     }
 
     relationships::apply(&mut built_fragments, pending_relationships)
+        .map_err(|error| IndexRepoError::Build(BuildFragmentError::Fragment(error)))?;
+    let declared_stats = declared_apply::apply(&mut built_fragments, declared_decisions)
         .map_err(|error| IndexRepoError::Build(BuildFragmentError::Fragment(error)))?;
     let source_indexing_elapsed_us = indexing_started.elapsed().as_micros();
 
@@ -417,6 +425,10 @@ pub fn index_repo_to_disk_with(
             fragment_serialization_elapsed_us,
             source_bytes_read,
             fragment_bytes_written,
+            decision_edges: declared_stats.decision_edges,
+            deprecation_edges: declared_stats.deprecation_edges,
+            unresolved_decision_targets: declared_stats.unresolved_decision_targets,
+            declaration_diagnostics: declared_stats.diagnostics,
         },
     })
 }
@@ -428,6 +440,14 @@ pub struct IndexRepoObservability {
     pub fragment_serialization_elapsed_us: u128,
     pub source_bytes_read: u64,
     pub fragment_bytes_written: u64,
+    /// `Decides` edges emitted from declared front matter.
+    pub decision_edges: usize,
+    /// `Deprecates` edges emitted from declared front matter.
+    pub deprecation_edges: usize,
+    /// Declared targets that named no unique file or symbol; no edge emitted.
+    pub unresolved_decision_targets: usize,
+    /// One line per ignored declaration or unresolved target.
+    pub declaration_diagnostics: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

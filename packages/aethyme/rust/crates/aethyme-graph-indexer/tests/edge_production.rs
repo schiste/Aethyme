@@ -25,7 +25,8 @@ fn production(kind: EdgeKind) -> Production {
     match kind {
         Contains | Defines | Imports | Calls | Tests | Documents | References | Authorizes
         | Exposes | ForwardsTo | InstallsMiddleware | IssuesCredential | StoresCredential
-        | UsesCredential | ValidatesCredential | RewritesHeader | TestedBy => Production::Witnessed,
+        | UsesCredential | ValidatesCredential | RewritesHeader | TestedBy | Decides
+        | Deprecates => Production::Witnessed,
         Implements => Production::NotProduced {
             issue: 213,
             reason: "trait and interface implementation relationships have no default producer",
@@ -49,10 +50,6 @@ fn production(kind: EdgeKind) -> Production {
         Configures => Production::NotProduced {
             issue: 213,
             reason: "config value references do not establish runtime code configuration reads",
-        },
-        Decides | Deprecates => Production::NotProduced {
-            issue: 213,
-            reason: "document references do not establish decision or deprecation semantics",
         },
     }
 }
@@ -81,6 +78,12 @@ fn every_edge_kind_has_a_persisted_witness_or_an_explicit_unproduced_issue() {
     std::fs::write(
         root.join("src/import_witness.py"),
         "from src.handlers import handle_request\n\ndef caller():\n    return handle_request()\n\nclass Client:\n    def run(self):\n        return handle_request()\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    std::fs::write(
+        root.join("docs/decision.md"),
+        "---\naethyme:\n  decides:\n    status: active\n    targets: [\"src/handlers.py\"]\n  deprecates:\n    since: \"0.9.0\"\n    targets: [\"src/handlers.py::handle_request\"]\n---\n\n# Decision\n",
     )
     .unwrap();
     let context = IndexerContext::new("edge-production", &root, "0.1.0").unwrap();
