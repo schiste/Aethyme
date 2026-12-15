@@ -1,4 +1,4 @@
-//! Forget JJ workspaces whose checkout directory no longer exists.
+//! Forget JJ workspaces whose working copy no longer exists.
 //!
 //! The broker gives every spawned session checkout of a colocated JJ
 //! repository its own workspace (`jj workspace add`, see [`crate::vcs`]) and
@@ -11,10 +11,15 @@
 //! The detached worker runs this lane after the rerere lane. A workspace is
 //! forgotten only when every guard holds ([`judge`]): it is not `default`,
 //! JJ recorded an absolute path for it, that path's volume is mounted, the
-//! path does not exist, and no open session whose checkout is neither parked
-//! nor retired records that path as its checkout (a closed session's
-//! checkout is only ever removed, and a parked or retired one comes back as a
-//! plain Git worktree without `.jj`, so none gets its old workspace back). A workspace on an
+//! working copy (`<path>/.jj/working_copy`) does not exist, and no open
+//! session whose checkout is neither parked nor retired records that path as
+//! its checkout (a closed session's checkout is only ever removed, and a
+//! parked or retired one comes back as a plain Git worktree without `.jj`,
+//! so none gets its old workspace back). The directory itself may exist: a
+//! checkout path a later session reused as a plain Git worktree keeps the
+//! old workspace's name in the view with no working copy behind it, and the
+//! operation-history trim stops on it exactly as on a removed directory
+//! (seen on the busiest repository, 2026-12-15). A workspace on an
 //! unmounted volume skips the whole pass. Every guard is judged again under
 //! the JJ workspace lock (the lock `jj workspace add` holds) immediately
 //! before each `jj workspace forget`, which names up to [`BATCH`]
@@ -146,8 +151,9 @@ pub(crate) fn list_workspaces(main_root: &Path) -> Result<Vec<RecordedWorkspace>
 pub(crate) trait Probe {
     /// The volume holding `path` is mounted.
     fn volume_mounted(&self, path: &Path) -> bool;
-    /// Something exists at `path` (or its existence cannot be ruled out).
-    fn directory_present(&self, path: &Path) -> bool;
+    /// JJ's working copy for the workspace rooted at `path`
+    /// (`.jj/working_copy`) exists, or its absence cannot be ruled out.
+    fn working_copy_present(&self, path: &Path) -> bool;
     /// A session the broker still holds records `path` as its checkout.
     fn owned_by_session(&self, path: &Path) -> bool;
 }
@@ -173,7 +179,7 @@ pub(crate) fn judge(workspace: &RecordedWorkspace, probe: &impl Probe) -> Verdic
     if !probe.volume_mounted(root) {
         return Verdict::Keep("volume_unmounted");
     }
-    if probe.directory_present(root) {
+    if probe.working_copy_present(root) {
         return Verdict::Keep("present");
     }
     if probe.owned_by_session(root) {
@@ -262,8 +268,8 @@ impl Probe for HostProbe {
         volume_root_mounted(&volume_root(path))
     }
 
-    fn directory_present(&self, path: &Path) -> bool {
-        match std::fs::symlink_metadata(path) {
+    fn working_copy_present(&self, path: &Path) -> bool {
+        match std::fs::symlink_metadata(path.join(".jj").join("working_copy")) {
             Ok(_) => true,
             Err(error) => error.kind() != std::io::ErrorKind::NotFound,
         }
