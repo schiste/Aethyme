@@ -30,7 +30,10 @@
 //!    a busy working copy is also retried within the pass, a few sweeps
 //!    about a minute apart in all.
 //! 4. **Abandons**, only when more than twice `keep` operations are
-//!    reachable and every workspace is at a reachable operation. With a
+//!    reachable and every workspace is at a reachable operation. First it
+//!    moves idle workspaces whose working-copy commit is unchanged forward
+//!    to the single head ([`advance`]), so an idle checkout does not pin the
+//!    cut. With a
 //!    single head, `jj op log` lists the history (no lock held) and the cut
 //!    goes at least `keep` deep and below every workspace's operation
 //!    (`pinned` when that would abandon fewer than `keep`). The time is
@@ -60,7 +63,7 @@
 //! [`STRANDED_AFTER`]. JJ cannot load it already (the history it needs was
 //! deleted before this rule existed, or by hand), so there is nothing left to
 //! protect: it is counted as stranded, not unmapped, and does not block the
-//! abandon. Its surviving ancestors are not pinned either. Repairing or
+//! abandon. Nothing of its history is pinned by it. Repairing or
 //! forgetting such a workspace stays a separate, confirmed step. Never `jj util gc`: it runs
 //! `git gc --prune=<expiry>`, which can delete objects concurrent agents
 //! have just written. Names that are not hex ids (JJ's temporary files) stay.
@@ -178,6 +181,10 @@ pub(crate) struct TrimSummary {
     /// not block the abandon.
     #[serde(default)]
     pub(crate) workspaces_stranded: u64,
+    /// Idle workspaces moved forward to the head before an abandon because
+    /// their working-copy commit had not changed (dry: that would be).
+    #[serde(default)]
+    pub(crate) workspaces_advanced: u64,
     /// Files moved back from the quarantine.
     pub(crate) quarantine_restored: u64,
     pub(crate) operation_files_deleted: u64,
@@ -249,6 +256,8 @@ pub(crate) struct Settings {
     pub(crate) remap_gap: Duration,
     /// [`STRANDED_AFTER`].
     pub(crate) stranded_after: Duration,
+    /// [`advance::ADVANCE_IDLE_AFTER`].
+    pub(crate) advance_idle_after: Duration,
     /// The checks right before the abandon.
     pub(crate) guard: Guard,
     /// Off while a recorded `concurrent_head` still has several heads.
@@ -284,6 +293,7 @@ impl Settings {
             remap_attempts: REMAP_ATTEMPTS,
             remap_gap: REMAP_RETRY_GAP,
             stranded_after: STRANDED_AFTER,
+            advance_idle_after: advance::ADVANCE_IDLE_AFTER,
             guard: Guard::default(),
             abandon_allowed: true,
         }
@@ -951,7 +961,7 @@ fn prepare(
         return None;
     }
     // Every pass: a remap an earlier pass could not finish is retried.
-    remap_all(repo, &mut workspaces, &reachable, settings, summary);
+    remap_all(repo, &mut workspaces, &reachable, settings, now, summary);
     if summary.reachable_operations <= settings.trigger() {
         return Some((reachable, workspaces));
     }
@@ -963,6 +973,7 @@ fn prepare(
         summary.abandon = Some("concurrent_head_unresolved".into());
         return Some((reachable, workspaces));
     }
+    advance::advance_all(repo, &mut workspaces, &reachable, settings, now, summary);
     let pinned: BTreeSet<String> = workspaces
         .iter()
         .map(|workspace| workspace.operation.clone())
@@ -1034,7 +1045,7 @@ fn prepare(
     let before = summary.reachable_operations;
     summary.reachable_operations = after.operation_count();
     summary.operations_abandoned = before.saturating_sub(summary.reachable_operations);
-    remap_all(repo, &mut workspaces, &after, settings, summary);
+    remap_all(repo, &mut workspaces, &after, settings, now, summary);
     // Once more: an operation that landed after the first look.
     #[cfg(test)]
     tests::before_late_heads_check();
@@ -1118,6 +1129,7 @@ fn remap_all(
     workspaces: &mut [Workspace],
     reachable: &Protected,
     settings: &Settings,
+    now: SystemTime,
     summary: &mut TrimSummary,
 ) {
     summary.workspaces_remapped = 0;
@@ -1129,7 +1141,6 @@ fn remap_all(
     // Stranded: the operation file is gone (not merely quarantined) and the
     // checkout is old. Nothing of its history is left to keep, and a remap
     // could never find its twin.
-    let now = SystemTime::now();
     pending.retain(|at| {
         let workspace = &workspaces[*at];
         let gone = |path: PathBuf| {
@@ -1914,6 +1925,7 @@ fn attach_summary(summary: &TrimSummary) {
             "workspaces_remapped": summary.workspaces_remapped,
             "workspaces_unmapped": summary.workspaces_unmapped,
             "workspaces_stranded": summary.workspaces_stranded,
+            "workspaces_advanced": summary.workspaces_advanced,
             "quarantine_restored": summary.quarantine_restored,
             "examined": summary.rule.examined,
             "files_deleted": summary.rule.removed,
@@ -2092,5 +2104,6 @@ pub(crate) fn status_advice(store: &crate::BrokerStore) -> Option<crate::StatusA
     })
 }
 
+mod advance;
 #[cfg(test)]
 mod tests;
