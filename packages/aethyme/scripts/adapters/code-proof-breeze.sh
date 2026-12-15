@@ -130,6 +130,7 @@ set +e
     --model "$MODEL" \
     --output-format json \
     --permission-mode dontAsk \
+    --no-session-persistence \
     --add-dir "$out" \
     --add-dir "$CODE_PROOF_SKILL_DIR" \
     --allowedTools "${allowed[@]}" \
