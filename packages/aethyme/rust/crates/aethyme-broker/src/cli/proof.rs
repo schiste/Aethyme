@@ -2,47 +2,10 @@
 //! handling, rendering and command-metric details for [`crate::proof_lane`].
 //! A disabled lane answers from the config alone: no broker open, no ledger.
 
-use std::path::{Path, PathBuf};
-
+use super::proof_input::{main_root, request, request_disabled, session_facts};
+use super::proof_render::{render_check, render_plan, render_run, render_status};
 use super::*;
-use crate::proof_lane::{self, ProofConfig, ProofRequest};
-
-/// The session facts a plan or run needs, read from a broker snapshot that
-/// is closed again before any adapter starts.
-struct SessionFacts {
-    checkout: PathBuf,
-    base: Option<String>,
-    pr: Option<u64>,
-    scratch: PathBuf,
-}
-
-fn session_facts(session_id: i64) -> Result<SessionFacts, UsageError> {
-    let broker = open_broker(true)?;
-    let session = broker.store_ref().session(session_id)?;
-    let pr = broker
-        .store_ref()
-        .session_pull_request_watch(session_id)
-        .ok()
-        .flatten()
-        .and_then(|watch| u64::try_from(watch.pr_number).ok());
-    let checkout = PathBuf::from(&session.worktree_path);
-    // Never inside the live worktree: an export there would show as untracked.
-    let scratch = broker
-        .session_scratch_dir(session_id)
-        .unwrap_or_else(|| broker.main_root().join(".aethyme/run/proof-scratch"));
-    Ok(SessionFacts {
-        base: session.diff_base.clone(),
-        checkout,
-        pr,
-        scratch,
-    })
-}
-
-fn main_root(cwd: &Path) -> Result<PathBuf, UsageError> {
-    crate::GitRepo::discover(cwd)
-        .and_then(|repo| repo.main_root())
-        .map_err(|error| UsageError::Message(format!("not inside a Git checkout: {error}")))
-}
+use crate::proof_lane::{self, ProofConfig};
 
 fn print<T: serde::Serialize>(
     json: bool,
@@ -55,26 +18,6 @@ fn print<T: serde::Serialize>(
         out!("{}", human());
     }
     Ok(())
-}
-
-fn request(parsed: &Parsed, main_root: &Path, cwd: &Path) -> Result<ProofRequest, UsageError> {
-    let facts = parsed.session.map(session_facts).transpose()?;
-    let checkout = facts
-        .as_ref()
-        .map_or_else(|| cwd.to_path_buf(), |facts| facts.checkout.clone());
-    Ok(ProofRequest {
-        main_root: main_root.to_path_buf(),
-        session_id: parsed.session,
-        pr: facts.as_ref().and_then(|facts| facts.pr),
-        session_base: facts.as_ref().and_then(|facts| facts.base.clone()),
-        base: parsed.base.clone(),
-        head: parsed.head.clone().unwrap_or_else(|| "HEAD".into()),
-        scratch: facts.map_or_else(
-            || main_root.join(".aethyme/run/proof-scratch"),
-            |facts| facts.scratch,
-        ),
-        checkout,
-    })
 }
 
 fn metric_details(
@@ -225,109 +168,4 @@ pub(super) fn run_proof(parsed: Parsed) -> Result<(), UsageError> {
             "unknown proof action {other:?} — expected plan, run, check, status or stats"
         ))),
     }
-}
-
-fn request_disabled(main_root: &Path) -> ProofRequest {
-    ProofRequest {
-        main_root: main_root.to_path_buf(),
-        checkout: main_root.to_path_buf(),
-        session_id: None,
-        pr: None,
-        session_base: None,
-        base: None,
-        head: String::new(),
-        scratch: main_root.to_path_buf(),
-    }
-}
-
-fn render_plan(plan: &proof_lane::ProofPlan) -> String {
-    if !plan.enabled {
-        return "Proof lane is disabled ([proof] enabled = false).".into();
-    }
-    let mut text = format!(
-        "Proof plan: {} target(s), {} skipped (changed symbols: {}).",
-        plan.targets.len(),
-        plan.skipped.len(),
-        plan.changed_symbols_status
-    );
-    for target in &plan.targets {
-        text.push_str(&format!(
-            "\n  target {}:{}-{} {}",
-            target.path,
-            target.start_line,
-            target.end_line,
-            target
-                .symbol_identity
-                .as_deref()
-                .unwrap_or(&target.node_ref)
-        ));
-    }
-    for (reason, count) in plan.skipped_by_reason() {
-        text.push_str(&format!("\n  skipped {reason}: {count}"));
-    }
-    text
-}
-
-fn render_run(report: &proof_lane::ProofRunReport) -> String {
-    let mut text = format!("Proof run: {}.", report.status);
-    for row in &report.rows {
-        text.push_str(&format!(
-            "\n  {} {} {}{}",
-            row.outcome.as_str(),
-            row.path,
-            row.symbol_identity.as_deref().unwrap_or(&row.node_ref),
-            if row.replayed { " (replayed)" } else { "" }
-        ));
-    }
-    if let Some(error) = &report.error {
-        text.push_str(&format!("\n  error: {error}"));
-    }
-    text
-}
-
-fn render_check(report: &proof_lane::ProofCheckReport) -> String {
-    let mut text = format!(
-        "Proof check {}: {}.",
-        if report.passed { "passed" } else { "FAILED" },
-        report.explanation
-    );
-    for row in &report.blocking {
-        text.push_str(&format!(
-            "\n  {}:{}-{} {} refuted and replayed; report: {}",
-            row.path,
-            row.head_start_line,
-            row.head_end_line,
-            row.symbol_identity.as_deref().unwrap_or(&row.node_ref),
-            row.report_path.as_deref().unwrap_or("(none)")
-        ));
-    }
-    text
-}
-
-fn render_status(report: &proof_lane::ProofStatusReport) -> String {
-    if !report.enabled {
-        return "Proof lane is disabled ([proof] enabled = false).".into();
-    }
-    let mut text = format!(
-        "Proof status: {} symbol(s), {} blocking refutation(s); today {} run(s) of {}, {} tokens of {}.",
-        report.symbols.len(),
-        report.blocking.len(),
-        report.usage.runs_today,
-        report.budget.max_runs_per_day,
-        report.usage.tokens_today,
-        report.budget.max_tokens_per_day
-    );
-    for symbol in &report.symbols {
-        text.push_str(&format!(
-            "\n  {} {} {} ({})",
-            symbol.outcome.as_str(),
-            symbol.path,
-            symbol
-                .symbol_identity
-                .as_deref()
-                .unwrap_or(&symbol.node_ref),
-            symbol.freshness
-        ));
-    }
-    text
 }

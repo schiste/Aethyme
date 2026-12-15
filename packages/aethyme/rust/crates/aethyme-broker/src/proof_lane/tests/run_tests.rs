@@ -5,7 +5,8 @@ use super::{FAKE_ADAPTER, NOON_MS, repo_with};
 use crate::proof_lane::config::ProofConfig;
 use crate::proof_lane::ledger::{self, ProofOutcome};
 use crate::proof_lane::plan::{Candidate, PLAN_SCHEMA, ProofPlan, SkipReason, Skipped};
-use crate::proof_lane::run::{ProofRequest, execute, run};
+use crate::proof_lane::execute::execute;
+use crate::proof_lane::run::{ProofRequest, run};
 
 fn with_adapter(root: &Path) -> ProofConfig {
     let path = root.join("fake-adapter.sh");

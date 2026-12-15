@@ -11,8 +11,9 @@
 use std::path::Path;
 
 use super::head_range::{head_range, hunks_by_head_path};
+use super::head_digest::locate_at_head;
 use super::plan::{Candidate, SkipReason, Skipped};
-use crate::{GraphImpactLookup, GraphImpactProvider, GraphImpactQuery};
+use super::symbols_only::SymbolsOnly;
 
 /// The symbols of one change, located at head.
 #[derive(Debug, Clone, Default)]
@@ -38,20 +39,6 @@ impl PlanInputs {
             explanation,
             ..Self::default()
         }
-    }
-}
-
-/// `changed_symbols` needs no impact traversal; this provider answers
-/// "missing" without opening the graph store.
-struct SymbolsOnly;
-
-impl GraphImpactProvider for SymbolsOnly {
-    fn name(&self) -> &str {
-        "proof_lane_symbols_only"
-    }
-
-    fn lookup(&self, _query: &GraphImpactQuery<'_>) -> GraphImpactLookup {
-        GraphImpactLookup::graph_missing("proof plan reads changed symbols only")
     }
 }
 
@@ -218,35 +205,4 @@ fn changed_symbols(
         });
     }
     Ok(inputs)
-}
-
-/// Replace each candidate's base digest with its head digest, or skip it
-/// when its file or lines are gone at head.
-fn locate_at_head(repo: &crate::GitRepo, head: &str, inputs: &mut PlanInputs) {
-    let mut located = Vec::new();
-    for mut candidate in std::mem::take(&mut inputs.candidates) {
-        let digest = repo
-            .file_at_commit(head, &candidate.path)
-            .ok()
-            .flatten()
-            .and_then(|content| {
-                aethyme_graph_indexer::unit_digest::line_range_digest(
-                    &content,
-                    candidate.start_line,
-                    candidate.end_line,
-                )
-            });
-        match digest {
-            Some(digest) => {
-                candidate.content_digest = digest;
-                located.push(candidate);
-            }
-            None => inputs.skipped.push(Skipped {
-                reason: SkipReason::RemovedAtHead,
-                candidate: Some(candidate),
-                detail: None,
-            }),
-        }
-    }
-    inputs.candidates = located;
 }

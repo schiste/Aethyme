@@ -9,9 +9,11 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
+use super::guard::kill_group;
 use super::ledger::{ProofOutcome, TokenUsage};
+use super::result::read_result;
 
 pub const TARGET_SCHEMA: &str = "aethyme.proof-adapter/v1";
 pub const RESULT_SCHEMA: &str = "aethyme.proof-result/v1";
@@ -37,24 +39,6 @@ pub struct TargetFile {
     pub budget: TargetBudget,
 }
 
-/// `result.json` as the adapter writes it.
-#[derive(Debug, Clone, Deserialize)]
-struct ResultFile {
-    schema: String,
-    outcome: ProofOutcome,
-    #[serde(default)]
-    replayed: bool,
-    #[serde(default)]
-    tokens: TokenUsage,
-    #[serde(default)]
-    compiles: u64,
-    report_path: Option<String>,
-    #[serde(default)]
-    assumptions: Vec<String>,
-    adapter_version: Option<String>,
-    reason: Option<String>,
-}
-
 /// What one adapter invocation produced, ready for a ledger row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdapterRun {
@@ -70,7 +54,7 @@ pub struct AdapterRun {
 }
 
 impl AdapterRun {
-    fn failed(outcome: ProofOutcome, reason: String, wall_ms: u64) -> Self {
+    pub(super) fn failed(outcome: ProofOutcome, reason: String, wall_ms: u64) -> Self {
         Self {
             outcome,
             replayed: false,
@@ -84,55 +68,6 @@ impl AdapterRun {
         }
     }
 }
-
-/// Read and validate `<out_dir>/result.json`.
-fn read_result(out_dir: &Path, wall_ms: u64) -> AdapterRun {
-    let path = out_dir.join("result.json");
-    let parsed = std::fs::read_to_string(&path)
-        .map_err(|error| format!("no result.json: {error}"))
-        .and_then(|text| {
-            serde_json::from_str::<ResultFile>(&text)
-                .map_err(|error| format!("invalid result.json: {error}"))
-        })
-        .and_then(|result| {
-            if result.schema != RESULT_SCHEMA {
-                Err(format!(
-                    "result.json schema {:?} is not {RESULT_SCHEMA}",
-                    result.schema
-                ))
-            } else if result.outcome == ProofOutcome::SkippedBudget {
-                Err("result.json outcome skipped_budget is reserved for the broker".into())
-            } else {
-                Ok(result)
-            }
-        });
-    match parsed {
-        Ok(result) => AdapterRun {
-            outcome: result.outcome,
-            // Only a refutation can be replayed.
-            replayed: result.replayed && result.outcome == ProofOutcome::Refuted,
-            tokens: result.tokens,
-            compiles: result.compiles,
-            report_path: result.report_path,
-            assumptions: result.assumptions,
-            adapter_version: result.adapter_version,
-            reason: result.reason,
-            wall_ms,
-        },
-        Err(reason) => AdapterRun::failed(ProofOutcome::Error, reason, wall_ms),
-    }
-}
-
-#[cfg(unix)]
-fn kill_group(pid: u32) {
-    // SAFETY: killpg only sends a signal; the adapter leads its own group.
-    unsafe {
-        libc::killpg(pid as libc::pid_t, libc::SIGKILL);
-    }
-}
-
-#[cfg(not(unix))]
-fn kill_group(_pid: u32) {}
 
 /// Run `adapter` on `target` in `cwd`, writing into `out_dir`.
 pub fn run_adapter(

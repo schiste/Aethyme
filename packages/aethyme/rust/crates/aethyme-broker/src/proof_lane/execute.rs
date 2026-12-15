@@ -1,0 +1,147 @@
+//! Attempting a plan's targets with the adapter, one ledger row each.
+
+use std::path::Path;
+use std::time::Duration;
+
+use super::adapter::{AdapterRun, TARGET_SCHEMA, TargetBudget, TargetFile, run_adapter};
+use super::config::ProofConfig;
+use super::ledger::{self, LEDGER_SCHEMA, LedgerRow, ProofOutcome, TokenUsage};
+use super::plan::{Candidate, ProofPlan};
+
+fn row(
+    config: &ProofConfig,
+    plan: &ProofPlan,
+    candidate: &Candidate,
+    run: AdapterRun,
+    now_ms: i64,
+) -> LedgerRow {
+    LedgerRow {
+        schema: LEDGER_SCHEMA.into(),
+        ts: crate::audit::format_utc_ms(now_ms),
+        session_id: plan.session_id,
+        pr: plan.pr,
+        lane: "breeze".into(),
+        node_ref: candidate.node_ref.clone(),
+        path: candidate.path.clone(),
+        symbol_identity: candidate.symbol_identity.clone(),
+        start_line: candidate.start_line,
+        end_line: candidate.end_line,
+        content_digest: candidate.content_digest.clone(),
+        outcome: run.outcome,
+        replayed: run.replayed,
+        tokens: run.tokens,
+        wall_ms: run.wall_ms,
+        compiles: run.compiles,
+        report_path: run.report_path,
+        adapter: Path::new(&config.adapter).file_name().map_or_else(
+            || config.adapter.clone(),
+            |name| name.to_string_lossy().into_owned(),
+        ),
+        adapter_version: run.adapter_version,
+        reason: run.reason,
+        assumptions: run.assumptions,
+        budget: None,
+    }
+}
+
+/// Record the plan's budget refusals, then run each target in `checkout`
+/// with output under `output_root`. Rows are appended as they finish.
+pub fn execute(
+    config: &ProofConfig,
+    main_root: &Path,
+    plan: &ProofPlan,
+    checkout: &Path,
+    output_root: &Path,
+) -> Vec<LedgerRow> {
+    let mut rows = Vec::new();
+    let now = crate::clock::epoch_ms();
+    let refusals: Vec<LedgerRow> = plan
+        .skipped
+        .iter()
+        .filter_map(|skipped| Some((skipped.reason.budget_key()?, skipped.candidate.as_ref()?)))
+        .map(|(key, candidate)| {
+            let mut refused = row(
+                config,
+                plan,
+                candidate,
+                AdapterRun {
+                    outcome: ProofOutcome::SkippedBudget,
+                    replayed: false,
+                    tokens: TokenUsage::default(),
+                    compiles: 0,
+                    report_path: None,
+                    assumptions: Vec::new(),
+                    adapter_version: None,
+                    reason: Some(format!("refused by [proof.budget] {key}")),
+                    wall_ms: 0,
+                },
+                now,
+            );
+            refused.budget = Some(key.into());
+            refused
+        })
+        .collect();
+    let _ = ledger::append(main_root, &refusals);
+    rows.extend(refusals);
+    let adapter = main_root.join(&config.adapter);
+    let revision = plan.head.clone().unwrap_or_default();
+    for (index, candidate) in plan.targets.iter().enumerate() {
+        let target = TargetFile {
+            schema: TARGET_SCHEMA,
+            repo_root: checkout.display().to_string(),
+            revision: revision.clone(),
+            node_ref: candidate.node_ref.clone(),
+            path: candidate.path.clone(),
+            symbol_identity: candidate.symbol_identity.clone(),
+            start_line: candidate.start_line,
+            end_line: candidate.end_line,
+            content_digest: candidate.content_digest.clone(),
+            budget: TargetBudget {
+                max_tokens: config.budget.max_tokens_per_target,
+                max_wall_seconds: config.budget.max_wall_seconds_per_target,
+            },
+        };
+        let out_dir = output_root.join(format!("{}-{index}", crate::clock::epoch_ms()));
+        let run = {
+            let _span = crate::phase_telemetry::span("proof_target_run");
+            run_adapter(
+                &adapter,
+                &target,
+                &out_dir,
+                checkout,
+                Duration::from_secs(config.budget.max_wall_seconds_per_target),
+            )
+        };
+        crate::phase_telemetry::add_keyed(
+            "proof_target_outcome",
+            run.outcome.as_str(),
+            Duration::from_millis(run.wall_ms),
+        );
+        remove_build_caches(&out_dir);
+        let mut finished = row(config, plan, candidate, run, crate::clock::epoch_ms());
+        if finished.report_path.is_none() {
+            finished.report_path = Some(out_dir.display().to_string());
+        }
+        let _ = ledger::append(main_root, std::slice::from_ref(&finished));
+        rows.push(finished);
+    }
+    rows
+}
+
+/// Drop Lean build caches (`.lake`, tens of MB each) an adapter left in its
+/// output directory; the report, result and logs are kept.
+fn remove_build_caches(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            if entry.file_name() == ".lake" {
+                let _ = std::fs::remove_dir_all(&path);
+            } else {
+                remove_build_caches(&path);
+            }
+        }
+    }
+}
