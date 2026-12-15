@@ -252,6 +252,7 @@ mod tests {
                 crate::graph_impact::GraphImpactChangedSymbolsStatus::Unavailable,
             changed_symbols_truncated: false,
             changed_symbols_explanation: String::new(),
+            unmapped_hunks: 0,
         }
     }
 

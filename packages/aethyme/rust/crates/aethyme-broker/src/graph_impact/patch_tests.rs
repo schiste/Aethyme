@@ -132,3 +132,26 @@ fn unsafe_path_and_bad_hunk_are_errors() {
         Err(GraphImpactContractError::InvalidPatch { line: 4 })
     ));
 }
+
+#[test]
+fn prefixes_are_stripped_only_when_consistent() {
+    let git = one(
+        "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-x\n+y\n",
+    );
+    assert_eq!(git.path, "src/a.rs");
+    // `git diff --no-prefix`: a real top-level directory named `a` or `b`.
+    let bare = one("diff --git a/x.rs a/x.rs\n--- a/x.rs\n+++ a/x.rs\n@@ -1 +1 @@\n-x\n+y\n");
+    assert_eq!(bare.path, "a/x.rs");
+    let headers_only = one("--- a/x.rs\n+++ a/x.rs\n@@ -1 +1 @@\n-x\n+y\n");
+    assert_eq!(headers_only.path, "a/x.rs");
+    let plain = one("--- src/x.rs\n+++ src/x.rs\n@@ -1 +1 @@\n-x\n+y\n");
+    assert_eq!(plain.path, "src/x.rs");
+    let added = one(
+        "diff --git b/n.rs b/n.rs\nnew file mode 100644\n--- /dev/null\n+++ b/n.rs\n@@ -0,0 +1 @@\n+x\n",
+    );
+    assert_eq!(added.path, "b/n.rs");
+    // Rename lines are never prefixed.
+    let renamed = one("diff --git a/a/x.rs b/b/x.rs\nrename from a/x.rs\nrename to b/x.rs\n");
+    assert_eq!(renamed.base_path.as_deref(), Some("a/x.rs"));
+    assert_eq!(renamed.path, "b/x.rs");
+}

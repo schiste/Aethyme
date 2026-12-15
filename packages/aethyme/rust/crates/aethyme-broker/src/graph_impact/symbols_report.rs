@@ -7,6 +7,7 @@ use aethyme_graph_storage::{GraphCoverage, GraphUnit, read_units};
 
 use super::patch::ParsedPatch;
 use super::symbols::units_touching;
+use super::symbols_status::{Completeness, status_and_explanation};
 use crate::phase_telemetry;
 
 /// Whether `changed_symbols` can be trusted.
@@ -15,7 +16,8 @@ use crate::phase_telemetry;
 pub enum GraphImpactChangedSymbolsStatus {
     /// Units for the revision were read and every patch file was mapped.
     Ok,
-    /// Units were read, but some files had no units or the list was bounded.
+    /// Units were read, but some files had no units, the list was bounded, or
+    /// graph coverage is not `safe_to_use`.
     Partial,
     /// No patch, or no fresh units for this revision: the list is empty and
     /// proves nothing.
@@ -44,6 +46,7 @@ pub(super) struct ChangedSymbols {
     pub status: GraphImpactChangedSymbolsStatus,
     pub truncated: bool,
     pub explanation: String,
+    pub unmapped_hunks: usize,
 }
 
 impl ChangedSymbols {
@@ -53,6 +56,7 @@ impl ChangedSymbols {
             status: GraphImpactChangedSymbolsStatus::Unavailable,
             truncated: false,
             explanation: explanation.into(),
+            unmapped_hunks: 0,
         }
     }
 }
@@ -96,6 +100,7 @@ pub(super) fn changed_symbols(
     };
     let mut symbols = Vec::new();
     let mut unmapped = 0usize;
+    let mut unmapped_hunks = 0usize;
     for file in &patch.files {
         let Some(base_path) = file.base_path.as_deref() else {
             continue;
@@ -105,7 +110,9 @@ pub(super) fn changed_symbols(
         let touched = if file.whole_file {
             file_units
         } else {
-            units_touching(&file_units, &file.old_ranges)
+            let found = units_touching(&file_units, &file.old_ranges);
+            unmapped_hunks += found.unmapped_hunks;
+            found.units
         };
         if touched.is_empty()
             && (file.whole_file || !file.old_ranges.is_empty())
@@ -134,30 +141,25 @@ pub(super) fn changed_symbols(
     symbols.dedup();
     let truncated = symbols.len() > max_results;
     symbols.truncate(max_results);
-    let partial = truncated || unmapped > 0;
     phase_telemetry::attach(
         "graph_impact_changed_symbols",
-        serde_json::json!({"hunks": patch.hunks, "changed_symbols": symbols.len()}),
+        serde_json::json!({
+            "hunks": patch.hunks,
+            "changed_symbols": symbols.len(),
+            "unmapped_hunks": unmapped_hunks,
+        }),
     );
+    let (status, explanation) = status_and_explanation(&Completeness {
+        truncated,
+        max_results,
+        unmapped_files: unmapped,
+        unmapped_hunks,
+        coverage,
+    });
     ChangedSymbols {
-        explanation: match (truncated, unmapped) {
-            (false, 0) => "changed symbols mapped from base-revision graph units".into(),
-            (true, 0) => format!("changed symbols truncated at {max_results}"),
-            (_, count) => format!(
-                "{count} changed file(s) have no graph units (unsupported, excluded, or non-code); \
-                 their symbols cannot be reported{}",
-                if truncated {
-                    "; list also truncated"
-                } else {
-                    ""
-                }
-            ),
-        },
-        status: if partial {
-            GraphImpactChangedSymbolsStatus::Partial
-        } else {
-            GraphImpactChangedSymbolsStatus::Ok
-        },
+        explanation,
+        status,
+        unmapped_hunks,
         truncated,
         symbols,
     }

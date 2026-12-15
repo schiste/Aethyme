@@ -8009,7 +8009,7 @@ The task and behavior intents of `explore` (including `auto`) answer with the ra
 `aethyme graph impact` accepts a unified patch and reports the symbols it touches (`changed_symbols`, additive, `schema_version` 1; see `reference/cli.md`).
 
 - Span `graph_impact_patch_parse`: parsing the patch text into per-file line ranges (`graph_impact::patch::parse_patch`). Attachment `graph_impact_patch`: `files` and `hunks`, counts only.
-- Span `graph_impact_symbol_map`: reading `.aethyme/graph/units.ndjson` and mapping the ranges onto units. Attachment `graph_impact_changed_symbols`: `hunks` and `changed_symbols`, counts only. Opened only when a patch was supplied; a stale or missing units file ends it early with status `unavailable`.
+- Span `graph_impact_symbol_map`: reading `.aethyme/graph/units.ndjson` and mapping the ranges onto units. Attachment `graph_impact_changed_symbols`: `hunks`, `changed_symbols` and `unmapped_hunks`, counts only. Opened only when a patch was supplied; a stale or missing units file ends it early with status `unavailable`.
 - No paths, symbol names or revisions appear in span names or attachments.
 
 ## Proof lane (2026-12-15)
