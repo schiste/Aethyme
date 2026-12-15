@@ -63,13 +63,18 @@ pub fn ledger_path(main_root: &Path) -> PathBuf {
 /// unreadable line is skipped and counted in the second value.
 pub fn load(main_root: &Path) -> (Vec<LedgerRow>, usize) {
     let _span = crate::phase_telemetry::span("proof_ledger_load");
-    let Ok(text) = std::fs::read_to_string(ledger_path(main_root)) else {
+    // Bytes, not a string: one invalid UTF-8 byte must cost one line, not
+    // the whole ledger (an empty read would reset every budget and dedupe).
+    let Ok(bytes) = std::fs::read(ledger_path(main_root)) else {
         return (Vec::new(), 0);
     };
     let mut rows = Vec::new();
     let mut invalid = 0usize;
-    for line in text.lines().filter(|line| !line.trim().is_empty()) {
-        match serde_json::from_str::<LedgerRow>(line) {
+    for line in bytes
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
+    {
+        match serde_json::from_slice::<LedgerRow>(line) {
             Ok(row) if row.schema == LEDGER_SCHEMA => rows.push(row),
             _ => invalid += 1,
         }
