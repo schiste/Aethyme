@@ -688,6 +688,71 @@ fn a_focused_file_outranks_a_hub_that_mentions_everything() {
 }
 
 #[test]
+fn terms_that_occur_together_outrank_breadth_spread_over_a_large_file() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    // The large file mentions every request term ten times, each on its
+    // own line away from the others, so BM25 saturates every term. The
+    // small file lacks one term and holds the rest within a few lines,
+    // where it also reads its settings.
+    let mut spread = String::new();
+    for round in 0..10 {
+        for word in [
+            "environment",
+            "variables",
+            "debug",
+            "info",
+            "log",
+            "sampling",
+            "rate",
+            "kept",
+        ] {
+            spread.push_str(&format!("let {word}_{round} = lookup(\"{word}\");\n"));
+            for filler in 0..7 {
+                spread.push_str(&format!("let unrelated_{round}_{filler} = 0;\n"));
+            }
+        }
+    }
+    write(root, "src/app.rs", &spread);
+    write(
+        root,
+        "src/filters.py",
+        "class Sampler:\n    \"\"\"Sampling for debug and info log records: the rate comes from the\n    environment, and one record in `rate` is kept.\"\"\"\n\
+         debug_rate = float(os.environ.get(\"LOG_SAMPLING_DEBUG_RATE\", \"1\"))\n\
+         info_rate = float(os.environ.get(\"LOG_SAMPLING_INFO_RATE\", \"1\"))\n",
+    );
+    // Ordinary files of a typical size, so the average length is not
+    // dominated by tiny files.
+    let ordinary = (0..250)
+        .map(|line| format!("let value_{line} = compute({line});\n"))
+        .collect::<String>();
+    for index in 0..10 {
+        write(root, &format!("src/other_{index}.rs"), &ordinary);
+    }
+    git(root, &["add", "--all"]);
+    let result = inspect_with(
+        root,
+        "Which environment variables set what share of debug and info log lines are kept by sampling, and at what rate?",
+        &options(),
+    );
+    assert_eq!(
+        targets(&result)[0],
+        "src/filters.py",
+        "{:?}",
+        result
+            .hints
+            .iter()
+            .map(|hint| (
+                hint.target.as_str(),
+                hint.evidence["score"].as_f64(),
+                hint.evidence["matched_terms"].to_string()
+            ))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn the_span_is_the_definition_densest_in_request_terms() {
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();
