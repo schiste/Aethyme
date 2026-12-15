@@ -754,6 +754,62 @@ fn terms_that_occur_together_outrank_breadth_spread_over_a_large_file() {
 }
 
 #[test]
+fn an_extensionless_script_with_an_interpreter_line_is_source() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    let body = "checkout=\"${SCRATCH_CHECKOUT_DIR:-/tmp}/push-check\"\n";
+    write(root, "hooks/pre-push", &format!("#!/bin/sh\n{body}"));
+    write(root, "notes/pre-push", body);
+    git(root, &["add", "--all"]);
+    let result = inspect_with(
+        root,
+        "Where is the scratch checkout dir for push checks?",
+        &options(),
+    );
+    let role = |target: &str| {
+        result
+            .hints
+            .iter()
+            .find(|hint| hint.target == target)
+            .map(|hint| hint.evidence["path_role"].clone())
+    };
+    assert_eq!(
+        role("hooks/pre-push"),
+        Some("source".into()),
+        "{:?}",
+        targets(&result)
+    );
+    assert_eq!(
+        role("notes/pre-push"),
+        Some("other".into()),
+        "{:?}",
+        targets(&result)
+    );
+    assert_eq!(targets(&result)[0], "hooks/pre-push");
+}
+
+#[test]
+fn a_request_about_configuration_ranks_a_config_file_like_source() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    write(root, "plugin.yaml", "enrichment:\n  daily_cap: 500\n");
+    write(
+        root,
+        "src/run.py",
+        "def run():\n    cap = daily_cap()\n    enrichment(cap)\n    log(enrichment)\n",
+    );
+    git(root, &["add", "--all"]);
+    let asked = inspect_with(
+        root,
+        "Which config sets the daily enrichment cap?",
+        &options(),
+    );
+    assert_eq!(targets(&asked)[0], "plugin.yaml", "{:?}", targets(&asked));
+}
+
+#[test]
 fn the_span_is_the_definition_densest_in_request_terms() {
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();

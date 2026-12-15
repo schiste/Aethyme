@@ -30,11 +30,12 @@ impl PathRole {
         }
     }
 
-    /// Ranking weight. A request that itself asks about tests or docs lifts
-    /// that role back to parity with source.
-    pub fn weight(self, wants_tests: bool, wants_docs: bool) -> f64 {
+    /// Ranking weight. A request that itself asks about tests, docs or
+    /// configuration lifts that role back to parity with source.
+    pub fn weight(self, wants_tests: bool, wants_docs: bool, wants_config: bool) -> f64 {
         match self {
             PathRole::Source => 1.0,
+            PathRole::Config if wants_config => 1.0,
             PathRole::Test if wants_tests => 1.0,
             PathRole::Test => 0.45,
             PathRole::Docs if wants_docs => 1.0,
@@ -220,6 +221,14 @@ mod tests {
         assert_eq!(classify("src/CacheTest.java").role, PathRole::Test);
         assert!(classify("legacy/cache.py").retired);
         assert!(!classify("src/cache.py").retired);
+    }
+
+    #[test]
+    fn a_request_about_configuration_lifts_config_files_to_source() {
+        assert_eq!(PathRole::Config.weight(false, false, false), 0.5);
+        assert_eq!(PathRole::Config.weight(false, false, true), 1.0);
+        assert_eq!(PathRole::Other.weight(false, false, true), 0.5);
+        assert_eq!(PathRole::Docs.weight(false, false, true), 0.35);
     }
 
     #[test]
