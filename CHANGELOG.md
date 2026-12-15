@@ -4,6 +4,32 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.260] - 2026-12-16
+
+- Explore's graph-free content search ranks files where the request's
+  terms occur together. BM25 saturates term frequency, so a large file that
+  mentions every term somewhere scored nearly full credit per term and won
+  on breadth over the small file where the terms meet. A file's score now
+  adds the idf weight of the distinct request terms in its best 6-line
+  window. On 86 development questions (repositories pinned to the commits
+  their answers were written against), primary-answer R@3 rose from 39 to
+  47 (p = 0.021) and MRR from 0.404 to 0.461 (p = 0.014); no metric fell,
+  and search time did not change measurably. `source_fallback.scoring`
+  (with `--detail full`) gains `proximity_weight` and
+  `proximity_window_lines`.
+- `aethyme graph impact --diff` also accepts a unified patch and reports the
+  symbols it touches (`changed_symbols[]` with base content digests,
+  `changed_symbols_status`, `changed_symbols_truncated`,
+  `changed_symbols_explanation`); additive fields, `schema_version` stays 1.
+- The graph indexer emits `Decides` and `Deprecates` edges from `aethyme:`
+  Markdown front matter, with new indexer counters for them.
+- The broker gains an opt-in proof lane (`aethyme broker advanced proof
+  plan|run|check|status|stats`, off unless `[proof] enabled`): budgeted,
+  telemetered formal checks of changed symbols through an external adapter.
+  `broker push --json` gains `proof_run`.
+
+Upgrade: no action needed. The proof lane stays off until configured.
+
 ## [0.8.259] - 2026-12-15
 
 - The JJ operation-history trim is no longer pinned by idle workspaces.
