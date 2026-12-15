@@ -294,7 +294,7 @@ fn language_family(path: &str) -> &'static str {
     }
 }
 
-fn is_code_symbol(kind: NodeKind) -> bool {
+pub(crate) fn is_code_symbol(kind: NodeKind) -> bool {
     matches!(
         kind,
         NodeKind::Function
