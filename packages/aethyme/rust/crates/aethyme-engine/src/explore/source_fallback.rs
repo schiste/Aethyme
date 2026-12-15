@@ -576,6 +576,10 @@ fn scan_file(
     let classified = path_role::classify(path);
     let role = if classified.role == PathRole::Source && path_role::has_generated_header(&text) {
         PathRole::Generated
+    } else if classified.role == PathRole::Other && text.starts_with("#!") {
+        // An extensionless executable script (a Git hook, a `bin/` tool)
+        // is source code; its interpreter line says so.
+        PathRole::Source
     } else {
         classified.role
     };
@@ -1127,6 +1131,14 @@ fn rank(
     let present_total = mask_weight(present, idf);
     let wants_tests = query.mentions(&["test", "tests", "testing", "spec", "specs"]);
     let wants_docs = query.mentions(&["doc", "docs", "documentation", "readme", "guide"]);
+    let wants_config = query.mentions(&[
+        "config",
+        "configuration",
+        "configured",
+        "configure",
+        "setting",
+        "settings",
+    ]);
 
     let mut scored = Vec::new();
     for (file, doc) in candidates.into_iter().zip(&documents) {
@@ -1143,8 +1155,8 @@ fn rank(
         } else {
             0.0
         };
-        let role_weight =
-            file.role.weight(wants_tests, wants_docs) * if file.retired { 0.6 } else { 1.0 };
+        let role_weight = file.role.weight(wants_tests, wants_docs, wants_config)
+            * if file.retired { 0.6 } else { 1.0 };
         // BM25 saturates each term's frequency, so a large file that
         // mentions every term somewhere scores nearly as high per term as
         // the small file about them, and wins on breadth alone. The idf
