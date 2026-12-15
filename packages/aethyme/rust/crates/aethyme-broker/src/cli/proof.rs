@@ -2,12 +2,13 @@
 //! handling, rendering and command-metric details for [`crate::proof_lane`].
 //! A disabled lane answers from the config alone: no broker open, no ledger.
 
+use super::proof_check::run_check;
 use super::proof_input::{main_root, request, request_disabled, session_facts};
-use super::proof_render::{render_check, render_plan, render_run, render_status};
+use super::proof_render::{render_plan, render_run, render_status};
 use super::*;
 use crate::proof_lane::{self, ProofConfig};
 
-fn print<T: serde::Serialize>(
+pub(super) fn print<T: serde::Serialize>(
     json: bool,
     value: &T,
     human: impl FnOnce() -> String,
@@ -68,6 +69,9 @@ pub(super) fn run_proof(parsed: Parsed) -> Result<(), UsageError> {
             "proof {action} takes no positional arguments"
         )));
     }
+    if action == "check" {
+        return run_check(&parsed);
+    }
     let cwd = std::env::current_dir()
         .map_err(|err| UsageError::Message(format!("cannot resolve cwd: {err}")))?;
     let main_root = main_root(&cwd)?;
@@ -120,20 +124,6 @@ pub(super) fn run_proof(parsed: Parsed) -> Result<(), UsageError> {
             );
             metric_details(report.plan.as_ref(), &report.rows, report.swept_run_dirs);
             print(parsed.json, &report, || render_run(&report))
-        }
-        "check" => {
-            let report = proof_lane::check(
-                &config,
-                &main_root,
-                &cwd,
-                parsed.head.as_deref().unwrap_or("HEAD"),
-            );
-            print(parsed.json, &report, || render_check(&report))?;
-            if report.passed {
-                Ok(())
-            } else {
-                Err(UsageError::SilentExit(crate::exit_status::FAILED))
-            }
         }
         "status" => {
             let checkout = match parsed.session {

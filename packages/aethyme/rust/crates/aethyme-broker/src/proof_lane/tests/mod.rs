@@ -3,9 +3,8 @@
 
 mod check_tests;
 mod config_tests;
+mod ledger_tests;
 mod locate_tests;
-mod ledger_tests;
-mod ledger_tests;
 mod plan_tests;
 mod run_tests;
 mod stats_tests;

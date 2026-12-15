@@ -27,6 +27,7 @@ mod main_checkout;
 mod main_graph;
 mod merge_chain;
 mod proof;
+mod proof_check;
 mod proof_input;
 mod proof_render;
 mod render;
