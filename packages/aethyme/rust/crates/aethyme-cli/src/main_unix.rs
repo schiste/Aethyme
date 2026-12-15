@@ -581,6 +581,14 @@ fn run_graph_impact_inner(args: &[String]) -> Result<(), String> {
     };
     let changed_files = aethyme_broker::parse_diff_text(&diff_text)
         .map_err(|error| format!("invalid graph impact diff: {error}"))?;
+    let patch = if aethyme_broker::looks_like_patch(&diff_text) {
+        Some(
+            aethyme_broker::parse_patch(&diff_text)
+                .map_err(|error| format!("invalid graph impact diff: {error}"))?,
+        )
+    } else {
+        None
+    };
     let mode = if let Some(index) = args.iter().position(|argument| argument == "--mode") {
         let value = args
             .get(index + 1)
@@ -615,11 +623,11 @@ fn run_graph_impact_inner(args: &[String]) -> Result<(), String> {
     let report = if main_root.join(aethyme_broker::BROKER_DB_RELPATH).is_file() {
         aethyme_broker::Broker::open(&repo)
             .map_err(|error| format!("cannot open broker for {}: {error}", repo.display()))?
-            .graph_impact_report(&revision, changed_files, mode, budget)
+            .graph_impact_report_for_patch(&revision, changed_files, patch.as_ref(), mode, budget)
     } else {
         aethyme_broker::Broker::open_snapshot(&repo)
             .map_err(|error| format!("cannot open broker for {}: {error}", repo.display()))?
-            .graph_impact_evaluate(&revision, changed_files, mode, budget)
+            .graph_impact_evaluate_for_patch(&revision, changed_files, patch.as_ref(), mode, budget)
     }
     .map_err(|error| error.to_string())?;
     if json {
@@ -686,6 +694,14 @@ fn run_graph_impact_inner(args: &[String]) -> Result<(), String> {
         );
         for explanation in &report.explanations {
             println!("Reason: {explanation}");
+        }
+        if patch.is_some() {
+            println!(
+                "Changed symbols: {} ({:?}): {}",
+                report.changed_symbols.len(),
+                report.changed_symbols_status,
+                report.changed_symbols_explanation
+            );
         }
         println!(
             "Provenance: request={}, result={}",

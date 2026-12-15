@@ -21,7 +21,7 @@ use crate::git::{GitError, GitRepo};
 use crate::graph_impact::{
     GRAPH_IMPACT_MAX_DEPTH, GRAPH_IMPACT_MAX_NODES, GRAPH_IMPACT_RESULT_LIMIT, GraphImpactMode,
     GraphImpactProvider, GraphImpactQuery, GraphImpactReport, GraphImpactStatus,
-    GraphStoreImpactProvider, revision_bound_impact_report,
+    GraphStoreImpactProvider,
 };
 use crate::session_abandonment::SessionActivity;
 use crate::store::BrokerStore;

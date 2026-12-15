@@ -4313,6 +4313,9 @@ Current behavior:
 - `aethyme graph callees PATH <target> --json-output`
 - `aethyme graph related <path>... [--repo PATH] [--json]`: importers, tests and docs of each path, read from the default branch's import map (see `main-graph build`) and labelled `as of main@<sha12>, N commits behind <remote>/<branch>`. The answer is about main, not the worktree it is asked from; a path new since the map reports `known: false`.
 - `aethyme graph impact --repo PATH --revision HEAD --diff <file-or-"text"> [--mode calls|imports] [--budget N] [--json]`
+  - `--diff` takes a path list, JSON, or a unified patch (`git diff -U0`, detected by `diff --git` or `@@ -` lines). Report `schema_version` stays 1; the JSON gains additive fields `changed_symbols`, `changed_symbols_status` (`ok`, `partial` or `unavailable`), `changed_symbols_truncated` and `changed_symbols_explanation`.
+  - Each `changed_symbols` entry is `{node_ref, path, symbol_identity, kind, start_line, end_line, base_content_digest}`, sorted by path, start line, end line, node ref, and bounded by `limits.max_results`. A unit is listed when the patch's base-side line range overlaps its inclusive line span; a pure insertion or deletion marks the boundary lines `n` and `n+1`. When a container and units nested in it both overlap, the container is listed only if some changed line inside it is not covered by the nested units. Renamed, deleted and binary files list every unit of the file; added files have none. `path` is the new path; units are looked up under the old path.
+  - `base_content_digest` is the BLAKE3 digest from `.aethyme/graph/units.ndjson` of the revision given by `--revision` (the base the patch applies to), not of the patched content. With path-only input, or units that are missing or not bound to that revision, the list is empty and the status is `unavailable`; the command still succeeds.
 - `aethyme query symbol PATH <query> --json-output`
 
 ### Scorecard

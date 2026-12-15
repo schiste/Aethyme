@@ -16,6 +16,20 @@ use aethyme_engine::store::redb::graph_store::{
 use aethyme_graph_storage::{GraphCoverage, read_coverage};
 use sha2::{Digest, Sha256};
 
+mod patch;
+mod patch_header;
+#[cfg(test)]
+mod patch_tests;
+mod symbols;
+mod symbols_report;
+#[cfg(test)]
+mod symbols_tests;
+
+#[cfg(test)]
+use patch::{LineRange, PatchChange, PatchFile};
+pub use patch::{ParsedPatch, looks_like_patch, parse_patch};
+pub use symbols_report::{GraphImpactChangedSymbol, GraphImpactChangedSymbolsStatus};
+
 /// Maximum number of provider-ranked impact paths admitted to one report.
 pub const GRAPH_IMPACT_RESULT_LIMIT: usize = 64;
 /// Maximum incoming relationship hops from a changed graph node.
@@ -41,6 +55,8 @@ pub enum GraphImpactContractError {
     InvalidDiffShape,
     #[error("graph impact diff JSON path entries must be strings")]
     InvalidDiffEntry,
+    #[error("graph impact patch has a malformed hunk header at line {line}")]
+    InvalidPatch { line: usize },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -160,6 +176,14 @@ pub struct GraphImpactReport {
     pub limits: GraphImpactLimits,
     pub provenance: GraphImpactProvenance,
     pub explanations: Vec<String>,
+    /// Symbols whose base-revision lines the supplied unified patch touches
+    /// (additive; empty unless a patch was given and units are fresh).
+    /// `base_content_digest` is the digest from the units of `--revision`.
+    pub changed_symbols: Vec<GraphImpactChangedSymbol>,
+    pub changed_symbols_status: GraphImpactChangedSymbolsStatus,
+    /// True when `changed_symbols` was cut at `limits.max_results`.
+    pub changed_symbols_truncated: bool,
+    pub changed_symbols_explanation: String,
 }
 
 /// Relationship used to derive a bounded graph-impact frontier.
@@ -204,6 +228,16 @@ impl GraphImpactMode {
 /// without making the broker parse a patch.
 pub fn parse_diff_text(input: &str) -> Result<Vec<String>, GraphImpactContractError> {
     let trimmed = input.trim();
+    if looks_like_patch(trimmed) {
+        let patch = parse_patch(input)?;
+        return Ok(patch
+            .files
+            .into_iter()
+            .map(|file| file.path)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect());
+    }
     let raw_paths = if trimmed.starts_with('[') || trimmed.starts_with('{') {
         let value: serde_json::Value = serde_json::from_str(trimmed)
             .map_err(|_| GraphImpactContractError::InvalidDiffShape)?;
@@ -290,6 +324,31 @@ pub fn revision_bound_impact_report(
     requested_revision: &str,
     resolved_revision: &str,
     changed_files: &[String],
+    mode: GraphImpactMode,
+    budget: usize,
+    provider: &dyn GraphImpactProvider,
+) -> Result<GraphImpactReport, GraphImpactContractError> {
+    revision_bound_impact_report_for_patch(
+        repo_root,
+        requested_revision,
+        resolved_revision,
+        changed_files,
+        None,
+        mode,
+        budget,
+        provider,
+    )
+}
+
+/// [`revision_bound_impact_report`] plus, when `patch` is given, the
+/// `changed_symbols` projection of its base-side line ranges.
+#[allow(clippy::too_many_arguments)]
+pub fn revision_bound_impact_report_for_patch(
+    repo_root: &Path,
+    requested_revision: &str,
+    resolved_revision: &str,
+    changed_files: &[String],
+    patch: Option<&ParsedPatch>,
     mode: GraphImpactMode,
     budget: usize,
     provider: &dyn GraphImpactProvider,
@@ -487,20 +546,49 @@ pub fn revision_bound_impact_report(
         max_results,
         truncated,
     };
-    let request_digest = digest_json(&serde_json::json!({
+    let mut request_value = serde_json::json!({
         "schema_version": GRAPH_IMPACT_CONTRACT_SCHEMA_VERSION,
         "revision": resolved_revision,
         "changed_files": changed_files,
         "diff_digest": request.diff_digest,
         "mode": mode.as_str(),
         "limits": limits,
-    }));
+    });
+    if let Some(patch) = patch {
+        // Only patch requests carry ranges, so path-only digests are unchanged.
+        request_value["patch_ranges"] = serde_json::json!(
+            patch
+                .files
+                .iter()
+                .map(|file| (
+                    &file.path,
+                    &file.base_path,
+                    file.whole_file,
+                    &file.old_ranges
+                ))
+                .map(|(path, base, whole, ranges)| serde_json::json!({
+                    "path": path,
+                    "base_path": base,
+                    "whole_file": whole,
+                    "old_ranges": ranges.iter().map(|r| [r.start, r.end]).collect::<Vec<_>>(),
+                }))
+                .collect::<Vec<_>>()
+        );
+    }
+    let request_digest = digest_json(&request_value);
     let provenance = GraphImpactProvenance {
         graph_revision,
         engine_version: coverage.engine_version.clone(),
         request_digest,
         result_digest: String::new(),
     };
+    let symbols = symbols_report::changed_symbols(
+        repo_root,
+        resolved_revision,
+        &coverage,
+        patch,
+        max_results,
+    );
     let mut report = GraphImpactReport {
         schema_version: GRAPH_IMPACT_CONTRACT_SCHEMA_VERSION,
         repository,
@@ -513,8 +601,12 @@ pub fn revision_bound_impact_report(
         limits,
         provenance,
         explanations,
+        changed_symbols: symbols.symbols,
+        changed_symbols_status: symbols.status,
+        changed_symbols_truncated: symbols.truncated,
+        changed_symbols_explanation: symbols.explanation,
     };
-    report.provenance.result_digest = digest_json(&serde_json::json!({
+    let mut result_value = serde_json::json!({
         "schema_version": report.schema_version,
         "revision": report.repository.revision,
         "request_digest": report.provenance.request_digest,
@@ -525,7 +617,14 @@ pub fn revision_bound_impact_report(
         "risk_hints": report.risk_hints,
         "limits": report.limits,
         "explanations": report.explanations,
-    }));
+    });
+    if patch.is_some() {
+        result_value["changed_symbols"] = serde_json::json!(report.changed_symbols);
+        result_value["changed_symbols_status"] = serde_json::json!(report.changed_symbols_status);
+        result_value["changed_symbols_truncated"] =
+            serde_json::json!(report.changed_symbols_truncated);
+    }
+    report.provenance.result_digest = digest_json(&result_value);
     Ok(report)
 }
 
