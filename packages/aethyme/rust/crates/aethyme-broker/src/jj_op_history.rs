@@ -54,7 +54,14 @@
 //!    abandon still deletes what is already unprotected.
 //!
 //! A workspace that cannot be remapped keeps its whole history and blocks
-//! abandoning until a later pass remaps it. Never `jj util gc`: it runs
+//! abandoning until a later pass remaps it. The exception is a **stranded**
+//! workspace: its recorded operation file is gone (neither in `operations/`
+//! nor in the quarantine) and its `checkout` has not changed for
+//! [`STRANDED_AFTER`]. JJ cannot load it already (the history it needs was
+//! deleted before this rule existed, or by hand), so there is nothing left to
+//! protect: it is counted as stranded, not unmapped, and does not block the
+//! abandon. Its surviving ancestors are not pinned either. Repairing or
+//! forgetting such a workspace stays a separate, confirmed step. Never `jj util gc`: it runs
 //! `git gc --prune=<expiry>`, which can delete objects concurrent agents
 //! have just written. Names that are not hex ids (JJ's temporary files) stay.
 
@@ -109,6 +116,11 @@ const REMAP_BUDGET: Duration = Duration::from_secs(20);
 const REMAP_ATTEMPTS: u32 = 4;
 /// Pause between those sweeps (about a minute in all).
 const REMAP_RETRY_GAP: Duration = Duration::from_secs(15);
+/// A workspace whose recorded operation file is gone counts as stranded
+/// (it no longer blocks the abandon) once its `checkout` is this old: JJ
+/// writes an operation before any checkout names it, so a young checkout
+/// naming a missing operation may be mid-write or mid-restore.
+pub(crate) const STRANDED_AFTER: Duration = Duration::from_secs(24 * 3600);
 /// Bound of the `jj op log` listing (run without the broker lock).
 const OP_LOG_LIMIT: Duration = Duration::from_secs(60);
 /// Bound of the `jj op abandon` (killed: the old heads stay, nothing lost).
@@ -161,6 +173,11 @@ pub(crate) struct TrimSummary {
     pub(crate) workspaces_remapped: u64,
     /// Workspaces left at an operation no head reaches.
     pub(crate) workspaces_unmapped: u64,
+    /// Workspaces whose recorded operation file is gone and whose checkout
+    /// is older than [`STRANDED_AFTER`]: JJ cannot load them, and they do
+    /// not block the abandon.
+    #[serde(default)]
+    pub(crate) workspaces_stranded: u64,
     /// Files moved back from the quarantine.
     pub(crate) quarantine_restored: u64,
     pub(crate) operation_files_deleted: u64,
@@ -230,6 +247,8 @@ pub(crate) struct Settings {
     /// Remap sweeps per pass, and the pause between them.
     pub(crate) remap_attempts: u32,
     pub(crate) remap_gap: Duration,
+    /// [`STRANDED_AFTER`].
+    pub(crate) stranded_after: Duration,
     /// The checks right before the abandon.
     pub(crate) guard: Guard,
     /// Off while a recorded `concurrent_head` still has several heads.
@@ -264,6 +283,7 @@ impl Settings {
             mode,
             remap_attempts: REMAP_ATTEMPTS,
             remap_gap: REMAP_RETRY_GAP,
+            stranded_after: STRANDED_AFTER,
             guard: Guard::default(),
             abandon_allowed: true,
         }
@@ -1102,9 +1122,34 @@ fn remap_all(
 ) {
     summary.workspaces_remapped = 0;
     summary.workspaces_unmapped = 0;
+    summary.workspaces_stranded = 0;
     let mut pending: Vec<usize> = (0..workspaces.len())
         .filter(|at| !reachable.operations.contains(&workspaces[*at].operation))
         .collect();
+    // Stranded: the operation file is gone (not merely quarantined) and the
+    // checkout is old. Nothing of its history is left to keep, and a remap
+    // could never find its twin.
+    let now = SystemTime::now();
+    pending.retain(|at| {
+        let workspace = &workspaces[*at];
+        let gone = |path: PathBuf| {
+            matches!(std::fs::symlink_metadata(path),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        };
+        let stranded = !is_root(&workspace.operation)
+            && gone(store(repo).join("operations").join(&workspace.operation))
+            && gone(quarantine(repo, Kind::Operation).join(&workspace.operation))
+            && regular_file(&workspace.checkout())
+                .and_then(|metadata| metadata.modified().ok())
+                .is_some_and(|modified| {
+                    now.duration_since(modified)
+                        .is_ok_and(|age| age >= settings.stranded_after)
+                });
+        if stranded {
+            summary.workspaces_stranded += 1;
+        }
+        !stranded
+    });
     if pending.is_empty() {
         return;
     }
@@ -1868,6 +1913,7 @@ fn attach_summary(summary: &TrimSummary) {
             "operations_abandoned": summary.operations_abandoned,
             "workspaces_remapped": summary.workspaces_remapped,
             "workspaces_unmapped": summary.workspaces_unmapped,
+            "workspaces_stranded": summary.workspaces_stranded,
             "quarantine_restored": summary.quarantine_restored,
             "examined": summary.rule.examined,
             "files_deleted": summary.rule.removed,

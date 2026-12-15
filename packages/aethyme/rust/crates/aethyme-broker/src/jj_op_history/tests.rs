@@ -941,6 +941,79 @@ fn an_unmapped_workspace_blocks_abandoning() {
     assert!(fixture.exists(&stray));
 }
 
+/// A workspace whose recorded operation file is gone (the history was
+/// deleted before it could be remapped) and whose checkout is a day old
+/// is stranded: JJ cannot load it, so it no longer blocks the abandon.
+#[test]
+fn a_stranded_workspace_does_not_block_abandoning() {
+    let (fixture, [_, _, _, d]) = chain_of_four();
+    let gone = id("ff");
+    fixture.record("second", &gone);
+    age(
+        &fixture.root_of("second").join(".jj/working_copy/checkout"),
+        STRANDED_AFTER + Duration::from_secs(60),
+    );
+    let mut asked = false;
+
+    let summary = fixture.pass_with(
+        1,
+        Mode::Apply,
+        1,
+        &mut |_, _, _| {
+            asked = true;
+            Ok(Abandon::Pinned)
+        },
+        &mut |_| true,
+    );
+
+    assert!(asked, "the abandon must be attempted: {summary:?}");
+    assert_eq!(
+        (summary.workspaces_stranded, summary.workspaces_unmapped),
+        (1, 0),
+        "{summary:?}"
+    );
+    assert_eq!(summary.abandon.as_deref(), Some("pinned"));
+    assert_eq!(fixture.recorded("second"), gone, "never rewritten");
+    assert!(fixture.exists(&d));
+}
+
+/// A young checkout naming a missing operation may be mid-write, and an
+/// operation sitting in the quarantine is not gone: both stay unmapped and
+/// block the abandon.
+#[test]
+fn a_young_or_quarantined_missing_operation_still_blocks_abandoning() {
+    let (fixture, [a, _, _, _]) = chain_of_four();
+    fixture.record("second", &id("ff"));
+    let summary = fixture.pass(1, Mode::Apply);
+    assert_eq!(
+        (summary.workspaces_stranded, summary.abandon.as_deref()),
+        (0, Some("unmapped_workspace")),
+        "{summary:?}"
+    );
+
+    let (fixture, [a2, _, _, _]) = chain_of_four();
+    assert_eq!(a, a2);
+    let held = fixture.op("b1", &[&a2], true);
+    fixture.record("second", &held);
+    age(
+        &fixture.root_of("second").join(".jj/working_copy/checkout"),
+        STRANDED_AFTER + Duration::from_secs(60),
+    );
+    let quarantined = quarantine(&fixture.repo, Kind::Operation);
+    std::fs::create_dir_all(&quarantined).unwrap();
+    std::fs::rename(
+        fixture.repo.join("op_store/operations").join(&held),
+        quarantined.join(&held),
+    )
+    .unwrap();
+    let summary = fixture.pass(1, Mode::DryRun);
+    assert_eq!(
+        (summary.workspaces_stranded, summary.abandon.as_deref()),
+        (0, Some("unmapped_workspace")),
+        "{summary:?}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn a_busy_working_copy_is_left_unmapped() {
