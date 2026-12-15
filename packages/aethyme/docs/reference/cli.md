@@ -1337,7 +1337,7 @@ charged the higher of the progress tokens and `result.json`'s tokens.
 `aethyme.proof-result/v1`, written by the adapter to `<dir>/result.json`:
 
 ```json
-{"schema":"aethyme.proof-result/v1","outcome":"proved|refuted|unknown|error","replayed":false,
+{"schema":"aethyme.proof-result/v1","outcome":"proved|refuted|unknown|error|adapter_unavailable","replayed":false,
  "tokens":{"input":0,"output":0},"compiles":0,"report_path":"<dir>/REPORT.md",
  "counterexample":null,"scope":"breeze","unchecked":[],"assumptions":[],
  "adapter_version":"...","reason":null}
@@ -1355,7 +1355,29 @@ writes `progress.json`. Tokens are `input_tokens + cache_creation_input_tokens
 + output_tokens`, summed per assistant message id while streaming (partial
 output counts, so progress is a lower bound) and taken from the final `result`
 event for `result.json`. Cache reads are not counted: they re-read context
-already paid for. The adapter reports `replayed` only when the agent's `REPORT.md` states the native
+already paid for.
+
+**Enabling the lane executes model-authored code** (Lean files, `lake`
+projects, native replay harnesses), and the reference adapter runs it only
+inside Claude Code's command sandbox: `claude --settings` with
+`sandbox.enabled`, `sandbox.autoAllowBashIfSandboxed`,
+`sandbox.failIfUnavailable` and `sandbox.allowUnsandboxedCommands = false`;
+`sandbox.filesystem.allowWrite` is the output directory only, `denyWrite`
+covers the head export, `denyRead` covers the real home with `allowRead` for
+`~/.elan`, the export, the output directory and the skill directory, and
+`sandbox.network.allowedDomains` is empty (the model API is reached by
+`claude` itself, outside the sandbox). `claude` starts under `env -i` with an
+allowlist: `PATH` (elan toolchain first), `HOME`, `USER`, `LOGNAME`, `LANG`,
+`TMPDIR` under the output directory, and `ANTHROPIC_API_KEY`,
+`ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_BASE_URL` when
+set. `HOME` is a throwaway directory under the output directory when an API
+credential is in the environment, and the real home otherwise, because a
+subscription login lives in the keychain and `~/.claude` under it. If the
+platform has no sandbox (macOS `sandbox-exec`; Linux `bwrap` and `socat`), or
+Claude Code cannot start it, the adapter writes outcome `adapter_unavailable`
+with the reason and never runs unsandboxed; that outcome spends no tokens and
+does not count against `max_runs_per_day`. A custom adapter is not sandboxed
+by Aethyme. The reference adapter reports `replayed` only when the agent's `REPORT.md` states the native
 replay `REPRODUCED`.
 
 `proof plan --json` (`aethyme.proof-plan/v1`): `enabled`, `session_id`, `pr`,

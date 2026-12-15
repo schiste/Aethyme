@@ -75,3 +75,17 @@ fn garbage_progress_never_kills_a_run() {
     assert_eq!(run.outcome, ProofOutcome::Proved);
     assert_eq!(run.tokens.total(), 0);
 }
+
+#[test]
+fn an_unavailable_adapter_spends_nothing_and_budget_exceeded_is_the_brokers_alone() {
+    let unavailable = OK_RESULT.replace("\"proved\"", "\"adapter_unavailable\"");
+    let body = format!("printf '%s' '{unavailable}' >\"$out/result.json\"");
+    let (run, _dir) = run_script(&body, 1_000, Duration::from_secs(10));
+    assert_eq!(run.outcome, ProofOutcome::AdapterUnavailable);
+    assert_eq!((run.tokens.total(), run.tokens_estimated), (0, false));
+    let exceeded = OK_RESULT.replace("\"proved\"", "\"budget_exceeded\"");
+    let body = format!("printf '%s' '{exceeded}' >\"$out/result.json\"");
+    let (run, _dir) = run_script(&body, 1_000, Duration::from_secs(10));
+    assert_eq!(run.outcome, ProofOutcome::Error);
+    assert!(run.reason.as_deref().unwrap().contains("reserved for the broker"));
+}

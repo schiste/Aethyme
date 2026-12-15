@@ -61,7 +61,12 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
 /// still have spent them (a kill, a crash): charge the per-target cap so the
 /// daily token budget cannot be bypassed, and say it is an estimate.
 pub(super) fn charge_estimate(run: &mut AdapterRun, max_tokens: u64) {
-    if !run.outcome.is_decisive() && run.tokens.total() == 0 && max_tokens > 0 {
+    // An adapter that declined to start spent nothing.
+    if !run.outcome.is_decisive()
+        && run.outcome != ProofOutcome::AdapterUnavailable
+        && run.tokens.total() == 0
+        && max_tokens > 0
+    {
         run.tokens = TokenUsage {
             input: max_tokens,
             output: 0,
@@ -83,8 +88,14 @@ pub(super) fn read_result(out_dir: &Path, wall_ms: u64) -> AdapterRun {
                     "result.json schema {:?} is not {RESULT_SCHEMA}",
                     clamp(result.schema)
                 ))
-            } else if result.outcome == ProofOutcome::SkippedBudget {
-                Err("result.json outcome skipped_budget is reserved for the broker".into())
+            } else if matches!(
+                result.outcome,
+                ProofOutcome::SkippedBudget | ProofOutcome::BudgetExceeded
+            ) {
+                Err(format!(
+                    "result.json outcome {} is reserved for the broker",
+                    result.outcome.as_str()
+                ))
             } else {
                 Ok(result)
             }
