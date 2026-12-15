@@ -46,13 +46,15 @@ fn row(
 }
 
 /// Record the plan's budget refusals, then run each target in `checkout`
-/// with output under `output_root`. Rows are appended as they finish.
+/// with output under `output_root`. Rows are appended as they finish; a row
+/// the ledger could not take is described in `ledger_errors`.
 pub fn execute(
     config: &ProofConfig,
     main_root: &Path,
     plan: &ProofPlan,
     checkout: &Path,
     output_root: &Path,
+    ledger_errors: &mut Vec<String>,
 ) -> Vec<LedgerRow> {
     let mut rows = Vec::new();
     let now = crate::clock::epoch_ms();
@@ -88,7 +90,7 @@ pub fn execute(
         .into_iter()
         .filter(|refused| !already_refused(&existing, refused))
         .collect();
-    let _ = ledger::append(main_root, &refusals);
+    super::reap::record(main_root, &refusals, ledger_errors);
     rows.extend(refusals);
     let adapter = main_root.join(&config.adapter);
     let revision = plan.head.clone().unwrap_or_default();
@@ -132,7 +134,7 @@ pub fn execute(
         if finished.report_path.is_none() {
             finished.report_path = Some(out_dir.display().to_string());
         }
-        let _ = ledger::append(main_root, std::slice::from_ref(&finished));
+        super::reap::record(main_root, std::slice::from_ref(&finished), ledger_errors);
         rows.push(finished);
     }
     rows
@@ -159,7 +161,7 @@ fn remove_build_caches(dir: &Path) {
         let path = entry.path();
         if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             if entry.file_name() == ".lake" {
-                let _ = std::fs::remove_dir_all(&path);
+                super::reap::remove_tree(&path, "build cache");
             } else {
                 remove_build_caches(&path);
             }

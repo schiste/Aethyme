@@ -144,16 +144,21 @@ pub fn run(config: &ProofConfig, request: &ProofRequest, dry_run: bool) -> Proof
             runnable.targets.clear();
         }
         let workdir = checkout.clone().unwrap_or_else(|| request.scratch.clone());
+        let mut ledger_errors = Vec::new();
         report.rows = execute(
             config,
             &request.main_root,
             &runnable,
             &workdir,
             &output_root,
+            &mut ledger_errors,
         );
+        if !ledger_errors.is_empty() {
+            report.error = Some(ledger_errors.join("; "));
+        }
         if let Some(checkout) = checkout {
             let _span = crate::phase_telemetry::span("proof_export_cleanup");
-            let _ = std::fs::remove_dir_all(checkout);
+            super::reap::remove_tree(&checkout, "proof checkout");
         }
     }
     report.plan = Some(plan);

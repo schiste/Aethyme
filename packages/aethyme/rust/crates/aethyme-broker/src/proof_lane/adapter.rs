@@ -148,7 +148,7 @@ fn supervise(
     loop {
         if log_over_cap(&log) {
             kill_group(child.id());
-            let _ = child.wait();
+            super::reap::reap(&mut [child], "adapter");
             truncate_log(&log);
             return AdapterRun::failed(
                 ProofOutcome::Error,
@@ -166,7 +166,7 @@ fn supervise(
             }
             _ => {
                 kill_group(child.id());
-                let _ = child.wait();
+                super::reap::reap(&mut [child], "adapter");
                 truncate_log(&log);
                 return AdapterRun::failed(ProofOutcome::Unknown, "timeout".into(), elapsed_ms());
             }

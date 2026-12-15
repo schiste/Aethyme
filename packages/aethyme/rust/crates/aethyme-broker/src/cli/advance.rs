@@ -269,7 +269,11 @@ fn advance(
     }
     let review = super::submit::review_on_push(broker.main_root(), &pushed);
     // `[proof] run_on_push`: detached, never waited for; advance reports no field.
-    let _ = crate::proof_lane::on_push(broker.main_root(), id, &pushed.pushed_oid);
+    let proof = crate::proof_lane::on_push(broker.main_root(), id, &pushed.pushed_oid);
+    if proof["status"] == "skipped" {
+        let reason = proof["reason"].as_str().unwrap_or("unknown reason");
+        crate::warn_unrecorded::<(), _>("start the proof lane after the push", Err(reason));
+    }
     report.state = "published";
     report.reason = "the committed session head is published".into();
     report.next_action = if pushed.uncommitted_files > 0 {

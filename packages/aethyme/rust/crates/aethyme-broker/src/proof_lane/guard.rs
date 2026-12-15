@@ -24,9 +24,12 @@ pub(super) fn log_over_cap(log: &Path) -> bool {
 /// Cut `log` down to [`LOG_MAX_BYTES`] after the adapter is gone.
 pub(super) fn truncate_log(log: &Path) {
     if log_over_cap(log) {
-        let _ = std::fs::OpenOptions::new()
-            .write(true)
-            .open(log)
-            .and_then(|file| file.set_len(LOG_MAX_BYTES));
+        crate::warn_unrecorded(
+            "truncate the adapter log",
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(log)
+                .and_then(|file| file.set_len(LOG_MAX_BYTES)),
+        );
     }
 }

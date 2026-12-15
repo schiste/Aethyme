@@ -45,23 +45,19 @@ pub(super) fn export_within(
     let outcome = match extract {
         Ok(mut tar) => wait_both(&mut archive, &mut tar, deadline),
         Err(error) => {
-            let _ = archive.kill();
-            let _ = archive.wait();
+            super::reap::reap(&mut [&mut archive], "git archive");
             Err(format!("cannot run tar: {error}"))
         }
     };
     outcome.map(|()| target.clone()).inspect_err(|_| {
-        let _ = std::fs::remove_dir_all(&target);
+        super::reap::remove_tree(&target, "half-extracted export");
     })
 }
 
 fn wait_both(archive: &mut Child, tar: &mut Child, deadline: Instant) -> Result<(), String> {
     loop {
         if Instant::now() >= deadline {
-            let _ = archive.kill();
-            let _ = tar.kill();
-            let _ = archive.wait();
-            let _ = tar.wait();
+            super::reap::reap(&mut [archive, tar], "export process");
             return Err("the export of the head revision timed out".into());
         }
         match (archive.try_wait(), tar.try_wait()) {
@@ -73,10 +69,7 @@ fn wait_both(archive: &mut Child, tar: &mut Child, deadline: Instant) -> Result<
                 };
             }
             (Err(error), _) | (_, Err(error)) => {
-                let _ = archive.kill();
-                let _ = tar.kill();
-                let _ = archive.wait();
-                let _ = tar.wait();
+                super::reap::reap(&mut [archive, tar], "export process");
                 return Err(format!("cannot wait for the export: {error}"));
             }
             _ => std::thread::sleep(Duration::from_millis(20)),

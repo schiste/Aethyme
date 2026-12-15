@@ -83,7 +83,7 @@ fn fake_adapter_outcomes_become_ledger_rows() {
         ],
         vec![refused],
     );
-    let rows = execute(&config, &root, &plan, &root, &root.join("out"));
+    let rows = execute(&config, &root, &plan, &root, &root.join("out"), &mut Vec::new());
     let outcomes: Vec<(ProofOutcome, bool)> =
         rows.iter().map(|row| (row.outcome, row.replayed)).collect();
     assert_eq!(
@@ -151,6 +151,7 @@ fn a_target_past_its_wall_budget_is_killed_as_unknown() {
         &plan_of(vec![target("sleep")], Vec::new()),
         &root,
         &root.join("out"),
+        &mut Vec::new(),
     );
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
     assert_eq!(rows[0].outcome, ProofOutcome::Unknown);
@@ -228,8 +229,8 @@ fn a_repeated_budget_refusal_is_recorded_once_per_target_bytes() {
         detail: None,
     };
     let plan = plan_of(Vec::new(), vec![refused]);
-    let first = execute(&config, &root, &plan, &root, &root.join("out"));
-    let second = execute(&config, &root, &plan, &root, &root.join("out"));
+    let first = execute(&config, &root, &plan, &root, &root.join("out"), &mut Vec::new());
+    let second = execute(&config, &root, &plan, &root, &root.join("out"), &mut Vec::new());
     assert_eq!((first.len(), second.len()), (1, 0));
     let (stored, _) = ledger::load(&root);
     assert_eq!(stored.len(), 1);
@@ -237,5 +238,20 @@ fn a_repeated_budget_refusal_is_recorded_once_per_target_bytes() {
     // The same target at other bytes is a new fact.
     let mut changed = plan.clone();
     changed.skipped[0].candidate.as_mut().unwrap().content_digest = "digest-other".into();
-    assert_eq!(execute(&config, &root, &changed, &root, &root.join("out")).len(), 1);
+    assert_eq!(execute(&config, &root, &changed, &root, &root.join("out"), &mut Vec::new()).len(), 1);
+}
+
+#[test]
+fn a_ledger_row_that_cannot_be_appended_is_reported_not_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let config = with_adapter(&root);
+    let ledger_file = ledger::ledger_path(&root);
+    std::fs::create_dir_all(&ledger_file).unwrap();
+    let mut errors = Vec::new();
+    let plan = plan_of(vec![target("proved")], Vec::new());
+    let rows = execute(&config, &root, &plan, &root, &root.join("out"), &mut errors);
+    assert_eq!(rows.len(), 1, "the attempt still produces its row");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("cannot append 1 proof ledger row"), "{errors:?}");
 }
