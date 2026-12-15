@@ -27,17 +27,17 @@ mod head_digest;
 mod head_range;
 mod inputs;
 mod ledger;
-mod outcome;
 mod locate;
+mod outcome;
 mod plan;
 mod reap;
 mod result;
-mod skip_reason;
 mod run;
+mod skip_reason;
 mod stats;
 mod status;
-mod symbols_only;
 mod sweep;
+mod symbols_only;
 #[cfg(test)]
 mod tests;
 

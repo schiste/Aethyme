@@ -22,18 +22,20 @@ fn check_report(cwd: &Path, head: &str) -> ProofCheckReport {
     };
     match ProofConfig::load(&main_root) {
         Ok(config) => proof_lane::check(&config, &main_root, cwd, head),
-        Err(error) => {
-            ProofCheckReport::unavailable(false, &format!("cannot read the [proof] config: {error}"))
-        }
+        Err(error) => ProofCheckReport::unavailable(
+            false,
+            &format!("cannot read the [proof] config: {error}"),
+        ),
     }
 }
 
 pub(super) fn run_check(parsed: &Parsed) -> Result<(), UsageError> {
     let report = match std::env::current_dir() {
         Ok(cwd) => check_report(&cwd, parsed.head.as_deref().unwrap_or("HEAD")),
-        Err(error) => {
-            ProofCheckReport::unavailable(false, &format!("cannot resolve the working directory: {error}"))
-        }
+        Err(error) => ProofCheckReport::unavailable(
+            false,
+            &format!("cannot resolve the working directory: {error}"),
+        ),
     };
     print(parsed.json, &report, || render_check(&report))?;
     if report.passed {
@@ -61,7 +63,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let report = check_report(&dir.path().canonicalize().unwrap(), "HEAD");
         assert!(report.passed);
-        assert!(report.explanation.starts_with("unavailable:"), "{}", report.explanation);
+        assert!(
+            report.explanation.starts_with("unavailable:"),
+            "{}",
+            report.explanation
+        );
     }
 
     #[test]
@@ -74,7 +80,11 @@ mod tests {
             std::fs::write(root.join(".aethyme/config.toml"), config).unwrap();
             let report = check_report(&root, "HEAD");
             assert!(report.passed, "{config}");
-            assert!(report.explanation.starts_with("unavailable:"), "{}", report.explanation);
+            assert!(
+                report.explanation.starts_with("unavailable:"),
+                "{}",
+                report.explanation
+            );
         }
     }
 }

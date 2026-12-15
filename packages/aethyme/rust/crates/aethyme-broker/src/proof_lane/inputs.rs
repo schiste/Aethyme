@@ -10,8 +10,8 @@
 
 use std::path::Path;
 
-use super::head_range::{head_range, hunks_by_head_path};
 use super::head_digest::locate_at_head;
+use super::head_range::{head_range, hunks_by_head_path};
 use super::plan::{Candidate, SkipReason, Skipped};
 use super::symbols_only::SymbolsOnly;
 

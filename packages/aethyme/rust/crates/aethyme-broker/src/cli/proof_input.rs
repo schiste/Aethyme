@@ -43,7 +43,11 @@ pub(super) fn main_root(cwd: &Path) -> Result<PathBuf, UsageError> {
         .map_err(|error| UsageError::Message(format!("not inside a Git checkout: {error}")))
 }
 
-pub(super) fn request(parsed: &Parsed, main_root: &Path, cwd: &Path) -> Result<ProofRequest, UsageError> {
+pub(super) fn request(
+    parsed: &Parsed,
+    main_root: &Path,
+    cwd: &Path,
+) -> Result<ProofRequest, UsageError> {
     let facts = parsed.session.map(session_facts).transpose()?;
     let checkout = facts
         .as_ref()

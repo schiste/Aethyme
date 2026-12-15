@@ -22,10 +22,7 @@ fn sweep_removes_old_run_directories_and_keeps_fresh_ones_and_the_ledger() {
     aged(&fresh, Duration::from_secs(60));
     let ledger = root.path().join(".aethyme/run/proof-ledger.ndjson");
     std::fs::write(&ledger, "{}\n").unwrap();
-    aged(
-        ledger.parent().unwrap(),
-        MAX_AGE * 3,
-    );
+    aged(ledger.parent().unwrap(), MAX_AGE * 3);
 
     assert_eq!(sweep_old_runs(root.path(), SystemTime::now()), 1);
     assert!(!old.exists());

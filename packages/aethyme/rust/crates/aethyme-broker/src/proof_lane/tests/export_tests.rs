@@ -14,6 +14,9 @@ fn an_export_that_outlives_its_deadline_is_abandoned_and_cleaned_up() {
 
     let error = export_within(&root, &head, scratch.path(), Duration::ZERO).unwrap_err();
     assert!(error.contains("timed out"), "{error}");
-    let leftovers: Vec<_> = std::fs::read_dir(scratch.path()).unwrap().flatten().collect();
+    let leftovers: Vec<_> = std::fs::read_dir(scratch.path())
+        .unwrap()
+        .flatten()
+        .collect();
     assert_eq!(leftovers.len(), 1, "only the first export remains");
 }

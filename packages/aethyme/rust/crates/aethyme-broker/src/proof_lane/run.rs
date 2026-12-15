@@ -10,9 +10,9 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
+use super::config::ProofConfig;
 use super::execute::execute;
 use super::export::export_head;
-use super::config::ProofConfig;
 use super::ledger::{self, LedgerRow};
 use super::plan::{PLAN_SCHEMA, ProofPlan, select};
 

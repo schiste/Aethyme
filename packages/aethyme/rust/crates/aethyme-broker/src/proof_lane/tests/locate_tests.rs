@@ -12,7 +12,10 @@ fn recorded_lines_win_and_a_single_moved_window_is_accepted() {
     assert_eq!(find_lines(BODY, 1, 2, &digest), Located::At(1, 2));
     let moved = format!("# a\n# b\n{BODY}");
     assert_eq!(find_lines(&moved, 1, 2, &digest), Located::Moved(3, 4));
-    assert_eq!(find_lines("x = 1\ny = 2\n", 1, 2, &digest), Located::Missing);
+    assert_eq!(
+        find_lines("x = 1\ny = 2\n", 1, 2, &digest),
+        Located::Missing
+    );
 }
 
 #[test]

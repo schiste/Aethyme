@@ -50,7 +50,9 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
         .read_to_end(&mut bytes)
         .map_err(|error| format!("cannot read result.json: {error}"))?;
     if bytes.len() as u64 > RESULT_MAX_BYTES {
-        return Err(format!("result.json is larger than {RESULT_MAX_BYTES} bytes"));
+        return Err(format!(
+            "result.json is larger than {RESULT_MAX_BYTES} bytes"
+        ));
     }
     Ok(bytes)
 }

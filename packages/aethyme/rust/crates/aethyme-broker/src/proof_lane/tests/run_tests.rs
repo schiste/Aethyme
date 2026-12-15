@@ -3,9 +3,9 @@ use std::path::Path;
 
 use super::{FAKE_ADAPTER, NOON_MS, repo_with};
 use crate::proof_lane::config::ProofConfig;
+use crate::proof_lane::execute::execute;
 use crate::proof_lane::ledger::{self, ProofOutcome};
 use crate::proof_lane::plan::{Candidate, PLAN_SCHEMA, ProofPlan, SkipReason, Skipped};
-use crate::proof_lane::execute::execute;
 use crate::proof_lane::run::{ProofRequest, run};
 
 fn with_adapter(root: &Path) -> ProofConfig {
@@ -83,7 +83,14 @@ fn fake_adapter_outcomes_become_ledger_rows() {
         ],
         vec![refused],
     );
-    let rows = execute(&config, &root, &plan, &root, &root.join("out"), &mut Vec::new());
+    let rows = execute(
+        &config,
+        &root,
+        &plan,
+        &root,
+        &root.join("out"),
+        &mut Vec::new(),
+    );
     let outcomes: Vec<(ProofOutcome, bool)> =
         rows.iter().map(|row| (row.outcome, row.replayed)).collect();
     assert_eq!(
@@ -229,16 +236,45 @@ fn a_repeated_budget_refusal_is_recorded_once_per_target_bytes() {
         detail: None,
     };
     let plan = plan_of(Vec::new(), vec![refused]);
-    let first = execute(&config, &root, &plan, &root, &root.join("out"), &mut Vec::new());
-    let second = execute(&config, &root, &plan, &root, &root.join("out"), &mut Vec::new());
+    let first = execute(
+        &config,
+        &root,
+        &plan,
+        &root,
+        &root.join("out"),
+        &mut Vec::new(),
+    );
+    let second = execute(
+        &config,
+        &root,
+        &plan,
+        &root,
+        &root.join("out"),
+        &mut Vec::new(),
+    );
     assert_eq!((first.len(), second.len()), (1, 0));
     let (stored, _) = ledger::load(&root);
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0].outcome, ProofOutcome::SkippedBudget);
     // The same target at other bytes is a new fact.
     let mut changed = plan.clone();
-    changed.skipped[0].candidate.as_mut().unwrap().content_digest = "digest-other".into();
-    assert_eq!(execute(&config, &root, &changed, &root, &root.join("out"), &mut Vec::new()).len(), 1);
+    changed.skipped[0]
+        .candidate
+        .as_mut()
+        .unwrap()
+        .content_digest = "digest-other".into();
+    assert_eq!(
+        execute(
+            &config,
+            &root,
+            &changed,
+            &root,
+            &root.join("out"),
+            &mut Vec::new()
+        )
+        .len(),
+        1
+    );
 }
 
 #[test]
@@ -253,5 +289,8 @@ fn a_ledger_row_that_cannot_be_appended_is_reported_not_dropped() {
     let rows = execute(&config, &root, &plan, &root, &root.join("out"), &mut errors);
     assert_eq!(rows.len(), 1, "the attempt still produces its row");
     assert_eq!(errors.len(), 1, "{errors:?}");
-    assert!(errors[0].contains("cannot append 1 proof ledger row"), "{errors:?}");
+    assert!(
+        errors[0].contains("cannot append 1 proof ledger row"),
+        "{errors:?}"
+    );
 }

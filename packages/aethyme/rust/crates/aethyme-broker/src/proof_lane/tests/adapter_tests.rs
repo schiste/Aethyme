@@ -2,7 +2,9 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::proof_lane::adapter::{AdapterRun, TARGET_SCHEMA, TargetBudget, TargetFile, run_adapter};
+use crate::proof_lane::adapter::{
+    AdapterRun, TARGET_SCHEMA, TargetBudget, TargetFile, run_adapter,
+};
 use crate::proof_lane::ledger::ProofOutcome;
 
 const OK_RESULT: &str = r#"{"schema":"aethyme.proof-result/v1","outcome":"proved","replayed":false,"tokens":{"input":0,"output":0},"compiles":0,"report_path":null,"assumptions":[]}"#;
@@ -50,7 +52,10 @@ fn a_run_that_ends_without_a_decision_and_reports_no_tokens_is_charged_the_cap()
 
     let (crashed, _dir) = run_script("exit 3", 1_000, Duration::from_secs(5));
     assert_eq!(crashed.outcome, ProofOutcome::Error);
-    assert_eq!((crashed.tokens_estimated, crashed.tokens.total()), (true, 1_000));
+    assert_eq!(
+        (crashed.tokens_estimated, crashed.tokens.total()),
+        (true, 1_000)
+    );
 
     // A decisive answer, or tokens the adapter reported, are never replaced.
     let (proved, _dir) = run_script(
@@ -87,7 +92,11 @@ printf '{"schema":"aethyme.proof-result/v1","outcome":"unknown","tokens":{"input
 #[test]
 fn an_adapter_log_past_its_cap_kills_the_adapter() {
     let started = std::time::Instant::now();
-    let (run, dir) = run_script("head -c 3000000 /dev/zero; sleep 30", 0, Duration::from_secs(20));
+    let (run, dir) = run_script(
+        "head -c 3000000 /dev/zero; sleep 30",
+        0,
+        Duration::from_secs(20),
+    );
     assert!(started.elapsed() < Duration::from_secs(15));
     assert_eq!(run.outcome, ProofOutcome::Error);
     assert!(run.reason.as_deref().unwrap().contains("adapter.log"));
