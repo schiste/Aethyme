@@ -83,6 +83,11 @@ pub fn execute(
             refused
         })
         .collect();
+    let (existing, _) = ledger::load(main_root);
+    let refusals: Vec<LedgerRow> = refusals
+        .into_iter()
+        .filter(|refused| !already_refused(&existing, refused))
+        .collect();
     let _ = ledger::append(main_root, &refusals);
     rows.extend(refusals);
     let adapter = main_root.join(&config.adapter);
@@ -128,6 +133,17 @@ pub fn execute(
         rows.push(finished);
     }
     rows
+}
+
+/// A budget refusal repeats on every run until the budget resets; one row per
+/// target bytes and budget key is the record, the rest would be noise.
+fn already_refused(existing: &[LedgerRow], refused: &LedgerRow) -> bool {
+    existing.iter().any(|row| {
+        row.outcome == ProofOutcome::SkippedBudget
+            && row.node_ref == refused.node_ref
+            && row.content_digest == refused.content_digest
+            && row.budget == refused.budget
+    })
 }
 
 /// Drop Lean build caches (`.lake`, tens of MB each) an adapter left in its

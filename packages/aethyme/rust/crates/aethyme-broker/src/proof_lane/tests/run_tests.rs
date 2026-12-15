@@ -216,3 +216,26 @@ fn a_disabled_lane_does_no_work_and_records_only_the_config_read() {
         "{spans:?}"
     );
 }
+
+#[test]
+fn a_repeated_budget_refusal_is_recorded_once_per_target_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let config = with_adapter(&root);
+    let refused = Skipped {
+        reason: SkipReason::BudgetDayRuns,
+        candidate: Some(target("refused")),
+        detail: None,
+    };
+    let plan = plan_of(Vec::new(), vec![refused]);
+    let first = execute(&config, &root, &plan, &root, &root.join("out"));
+    let second = execute(&config, &root, &plan, &root, &root.join("out"));
+    assert_eq!((first.len(), second.len()), (1, 0));
+    let (stored, _) = ledger::load(&root);
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].outcome, ProofOutcome::SkippedBudget);
+    // The same target at other bytes is a new fact.
+    let mut changed = plan.clone();
+    changed.skipped[0].candidate.as_mut().unwrap().content_digest = "digest-other".into();
+    assert_eq!(execute(&config, &root, &changed, &root, &root.join("out")).len(), 1);
+}
