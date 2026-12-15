@@ -8011,3 +8011,17 @@ The task and behavior intents of `explore` (including `auto`) answer with the ra
 - Span `graph_impact_patch_parse`: parsing the patch text into per-file line ranges (`graph_impact::patch::parse_patch`). Attachment `graph_impact_patch`: `files` and `hunks`, counts only.
 - Span `graph_impact_symbol_map`: reading `.aethyme/graph/units.ndjson` and mapping the ranges onto units. Attachment `graph_impact_changed_symbols`: `hunks` and `changed_symbols`, counts only. Opened only when a patch was supplied; a stale or missing units file ends it early with status `unavailable`.
 - No paths, symbol names or revisions appear in span names or attachments.
+
+## Proof lane (2026-12-15)
+
+`aethyme broker advanced proof plan|run|check|status|stats` (see `reference/cli.md`). Off by default; a disabled lane records only `proof_config_load`.
+
+- Span `proof_config_load`: reading `[proof]` from the main checkout's `.aethyme/config.*`. Also opened once per `broker status` (the advice check) and per `broker push` (`run_on_push`).
+- Span `proof_plan`: the whole plan. Inside it, `proof_plan_impact` is the in-process `changed_symbols` projection (which itself opens `graph_impact_patch_parse` and `graph_impact_symbol_map`); the `git diff` children are `subprocess_git`.
+- Span `proof_ledger_load`: reading `.aethyme/run/proof-ledger.ndjson`. Span `proof_ledger_append`: one locked append (budget refusals in one write, then one per finished target).
+- Span `proof_admission`: computing today's and the PR's budget usage from the ledger.
+- Span `proof_target_run`: one adapter invocation, to exit or deadline kill. Attachment `proof_target_outcome` (via `add_keyed`): per outcome (`proved`, `refuted`, `unknown`, `error`), `count`, `total_ms`, `max_ms`.
+- Span `proof_check`: matching replayed refutations against head file contents. Span `proof_stats`: the window totals and kill verdict.
+- Command-metric details on `proof` rows: `targets`, `skipped_by_reason` (reason to count), `outcomes` (outcome to count), `tokens_in`, `tokens_out`, `compiles`. Every `proof` verb records a row.
+- `broker push` phase `proof_on_push` (in `phase_timings_ms`): the config read and, when enabled, the detached spawn.
+- No paths, symbol names, node refs, sessions or revisions appear in span names, keys or details.

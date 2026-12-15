@@ -1152,6 +1152,11 @@ a reason.
 - `aethyme broker advanced main-checkout rescue [--apply [--fetch]] [--json]`
 - `aethyme broker advanced main-graph build [--force] [--full] [--json]`
 - `aethyme broker advanced main-graph status [--json]`
+- `aethyme broker advanced proof plan [--session <id>] [--base <rev>] [--head <rev>] [--json]`
+- `aethyme broker advanced proof run --session <id> [--base <rev>] [--head <rev>] [--detach] [--dry-run] [--json]`
+- `aethyme broker advanced proof check [--head <rev>] [--json]`
+- `aethyme broker advanced proof status [--session <id>] [--head <rev>] [--json]`
+- `aethyme broker advanced proof stats [--window <N>d] [--json]`
 - `aethyme broker advanced note send --session <sender> --to-session <recipient> --message <text> [--json]`
 - `aethyme broker advanced note send --from automation:<name> --to-session <recipient> --message <text> [--fingerprint <key>] [--json]`
 - `aethyme broker advanced note list --session <recipient> [--json]`
@@ -1191,6 +1196,155 @@ build keeps the last good map serving. `--force` ignores the throttle and
 default branch it is, and the failure backoff. Read the map with
 `aethyme graph related`. Spans, counters and storage are in
 `docs/architecture/cross-process-consumers.md`.
+
+`proof` is the proof lane: budgeted formal checks of changed symbols through an
+external adapter. It is off unless `.aethyme/config.toml` (read from the main
+checkout) has `[proof] enabled = true`; a missing table is the disabled default,
+and a disabled lane costs one config read: every verb answers from the config
+alone, writes nothing, and `broker status` shows no proof row.
+
+```toml
+[proof]
+enabled = false
+adapter = "packages/aethyme/scripts/adapters/code-proof-breeze.sh"  # repository-relative, executable
+run_on_push = false          # detached `proof run` after `broker push`; never waits
+risk_paths = []              # globs; empty selects nothing
+
+[proof.budget]
+max_targets_per_pr = 2
+max_runs_per_day = 10        # UTC day, across sessions
+max_tokens_per_target = 400_000
+max_tokens_per_day = 3_000_000
+max_wall_seconds_per_target = 1800
+
+[proof.kill]
+window_days = 14
+min_targets = 10
+min_confirmed_bugs = 1
+max_tokens_per_confirmed_bug = 8_000_000
+```
+
+Unknown keys and out-of-range values are load errors (`max_targets_per_pr`
+1..=100, `max_runs_per_day` 1..=1000, `max_tokens_per_target`
+1000..=50,000,000, `max_tokens_per_day` at least `max_tokens_per_target`,
+`max_wall_seconds_per_target` 1..=86,400, `window_days` 1..=365).
+
+- `proof plan` diffs the session base (or `--base`) to `--head` (default the
+  session worktree's `HEAD`), maps the patch onto graph units with the same
+  `changed_symbols` projection as `graph impact`, and locates each symbol at
+  head. When the graph's indexed revision is an ancestor of head the patch is
+  taken from that revision (restricted to the files the change touched), since
+  units are bound to it. Symbols are skipped with a reason:
+  `not_callable`, `not_in_risk_scope`, `fresh_proved` and `fresh_refuted` (a
+  ledger row for the same `node_ref` with the same head digest; a caller's
+  proof that assumed a callee's contract never makes the callee fresh),
+  `budget_pr`, `budget_day_runs`, `budget_day_tokens`, `unavailable_units`
+  (`changed_symbols_status` is not `ok`, so freshness cannot be proven) and
+  `removed_at_head`. Each admitted target reserves `max_tokens_per_target`
+  against the day.
+- `proof run --session <id>` attempts the plan's targets one at a time in a
+  disposable `git archive` export of head under the session scratch directory,
+  and appends one ledger row per target and per budget refusal
+  (`skipped_budget`, naming the budget). One run per repository at a time
+  (`.aethyme/run/proof-run.lock`); a second exits 0 with status
+  `already_running`. `--dry-run` plans under the lock and runs nothing;
+  `--detach` starts the run in its own process group with its log at
+  `.aethyme/logs/proof-run-s<id>.log` and returns. With `[proof] run_on_push`,
+  `broker push --json` carries `proof_run`: `{"status": "spawned"}`,
+  `{"status": "disabled"}` or `{"status": "skipped", "reason": ...}`; the push
+  never waits and never fails because of it. `AETHYME_PROOF_BACKGROUND=0` keeps
+  detached runs from starting.
+- `proof check` is the gate. It exits 1 only when a ledger row with outcome
+  `refuted` and `replayed: true` (the latest decisive row for its symbol and
+  digest) matches bytes present at `--head` (default `HEAD`): first at the
+  recorded lines, then anywhere in the file with the same line count, so a
+  moved but unchanged symbol still blocks. Unknown, error, stale and unavailable
+  inputs never block. It reads only the ledger and head file contents. An
+  example gate, commented out, is in this repository's `.aethyme/gates.toml`:
+
+  ```toml
+  [[gate]]
+  name = "proof-check"
+  triggers = ["**"]
+  command = "aethyme broker advanced proof check --json"
+  cache = false
+  cost = 1
+  timeout_seconds = 10
+  ```
+- `proof status` lists the latest outcome per symbol (`fresh` when its bytes
+  are still at head, else `stale`), the refutations that would block, and
+  today's budget use. With `--session`, only that session's rows.
+- `proof stats` reports totals over `--window` (default `[proof.kill]
+  window_days`): runs, outcomes, tokens in and out, wall time, compiles,
+  confirmed bugs (distinct replayed refutations), tokens per confirmed bug,
+  budget refusals, and the kill verdict: `insufficient_data` below
+  `min_targets` proved+refuted+unknown runs, `disable` below
+  `min_confirmed_bugs` or above `max_tokens_per_confirmed_bug`, else
+  `continue`.
+- `broker status` advice, only when enabled: `proof.refuted-unchanged`
+  (warning; a replayed refutation matches the main checkout's `HEAD`),
+  `proof.budget-exhausted` (notice) and `proof.kill-verdict-disable` (warning).
+
+#### Proof lane JSON contracts
+
+`aethyme.proof-ledger/v1`, one line per row of `.aethyme/run/proof-ledger.ndjson`
+in the main checkout (gitignored with `.aethyme/run/`, append-only under
+`.aethyme/run/proof-ledger.lock`):
+
+```json
+{"schema":"aethyme.proof-ledger/v1","ts":"2026-12-15T12:00:00.000Z","session_id":2875,"pr":123,
+ "lane":"breeze","node_ref":"function:...","path":"src/x.py","symbol_identity":"f",
+ "start_line":10,"end_line":24,"content_digest":"<BLAKE3 hex of the head lines>",
+ "outcome":"proved|refuted|unknown|error|skipped_budget","replayed":false,
+ "tokens":{"input":0,"output":0},"wall_ms":0,"compiles":0,"report_path":"...",
+ "adapter":"code-proof-breeze.sh","adapter_version":"code-proof-breeze/1","reason":null,
+ "assumptions":["callee contract or domain restriction"],"budget":"max_runs_per_day"}
+```
+
+`content_digest` uses the `GraphUnit.content_digest` framing
+(`aethyme_graph_indexer::unit_digest`); `start_line`/`end_line` are head-side;
+`budget` appears only on `skipped_budget` rows.
+
+`aethyme.proof-adapter/v1`: the broker runs `<adapter> --target <target.json>
+--out <dir>` with cwd at the head export, stdin closed, in its own process
+group, and kills the group at `max_wall_seconds` (outcome `unknown`, reason
+`timeout`). `target.json`:
+
+```json
+{"schema":"aethyme.proof-adapter/v1","repo_root":"<export>","revision":"<head sha>",
+ "node_ref":"...","path":"src/x.py","symbol_identity":"f","start_line":10,"end_line":24,
+ "content_digest":"...","budget":{"max_tokens":400000,"max_wall_seconds":1800}}
+```
+
+`aethyme.proof-result/v1`, written by the adapter to `<dir>/result.json`:
+
+```json
+{"schema":"aethyme.proof-result/v1","outcome":"proved|refuted|unknown|error","replayed":false,
+ "tokens":{"input":0,"output":0},"compiles":0,"report_path":"<dir>/REPORT.md",
+ "counterexample":null,"scope":"breeze","unchecked":[],"assumptions":[],
+ "adapter_version":"...","reason":null}
+```
+
+A missing or invalid result is `error`, never `proved`; `replayed` counts only
+on a `refuted` outcome; the exit code is informational. The reference adapter,
+`packages/aethyme/scripts/adapters/code-proof-breeze.sh`, needs
+`CODE_PROOF_SKILL_DIR` (the code-proof skill) and `jq`, pins its model in the
+script (`AETHYME_PROOF_MODEL` overrides), runs `claude -p --output-format json`
+with tool approval limited to its output directory and one native interpreter
+running files under `<dir>/replay/`, reads token usage from the agent's JSON,
+and reports `replayed` only when the agent's `REPORT.md` states the native
+replay `REPRODUCED`.
+
+`proof plan --json` (`aethyme.proof-plan/v1`): `enabled`, `session_id`, `pr`,
+`base`, `head`, `units_revision`, `changed_symbols_status`, `explanation`,
+`targets[]` (`node_ref`, `path`, `symbol_identity`, `kind`, `start_line`,
+`end_line`, `content_digest`), `skipped[]` (`reason`, `candidate`, `detail`),
+`usage` (`day_start_ms`, `runs_today`, `tokens_today`, `pr_targets`).
+`proof run --json` (`aethyme.proof-run/v1`): `status`, `plan`, `rows[]`,
+`error`. `proof check --json` (`aethyme.proof-check/v1`): `enabled`, `head`,
+`examined`, `blocking[]`, `passed`, `explanation`. `proof status --json`
+(`aethyme.proof-status/v1`) and `proof stats --json` (`aethyme.proof-stats/v1`)
+carry the fields described above.
 
 Repository-owned dependency preparation is optional and declarative. When
 `.aethyme/prepare.toml` exists, `start` and `adopt` return a structured

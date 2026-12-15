@@ -443,3 +443,15 @@ kind = "capacity"
 pool = "aethyme-host-build"
 units = 1
 limit = 6
+
+# Example only, not enabled here: the proof lane's gate. `proof check` reads
+# the proof ledger and head file contents (no model, no Lean, < 1 s) and
+# fails only on a natively replayed refutation of a symbol that is
+# byte-identical at head; with `[proof] enabled = false` it passes at once.
+# [[gate]]
+# name = "proof-check"
+# triggers = ["**"]
+# command = "aethyme broker advanced proof check --json"
+# cache = false
+# cost = 1
+# timeout_seconds = 10
