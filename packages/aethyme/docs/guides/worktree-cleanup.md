@@ -817,7 +817,9 @@ forgotten by the background worker. Each pass forgets at most 200, in
 batches of 25 names per `jj workspace forget` call. A workspace is
 forgotten only when every condition holds:
 
-- its recorded directory does not exist. Under the JJ workspace lock,
+- its JJ working copy (`<directory>/.jj/working_copy`) does not exist:
+  either the directory is gone, or a later session reused the path as a
+  plain Git worktree without `.jj`. Under the JJ workspace lock,
   immediately before the forget, the workspace list and the sessions are
   read again: the name must still point at the same directory, and every
   condition is checked again;

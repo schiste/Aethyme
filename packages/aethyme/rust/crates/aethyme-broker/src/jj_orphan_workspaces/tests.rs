@@ -15,7 +15,7 @@ impl Probe for FakeProbe {
     fn volume_mounted(&self, path: &Path) -> bool {
         !self.unmounted.iter().any(|root| path.starts_with(root))
     }
-    fn directory_present(&self, path: &Path) -> bool {
+    fn working_copy_present(&self, path: &Path) -> bool {
         self.present.borrow().contains(path)
     }
     fn owned_by_session(&self, path: &Path) -> bool {
@@ -93,7 +93,7 @@ fn a_missing_directory_nobody_owns_is_an_orphan() {
 }
 
 #[test]
-fn a_present_directory_is_kept() {
+fn a_present_working_copy_is_kept() {
     let probe = FakeProbe::default();
     probe.present.borrow_mut().insert("/pool/here".into());
     assert_eq!(
@@ -211,8 +211,11 @@ fn the_host_probe_matches_a_session_path_through_a_symlinked_parent() {
     let probe = HostProbe::new([link.join("ws")]);
     assert!(probe.owned_by_session(&real.canonicalize().unwrap().join("ws")));
     assert!(!probe.owned_by_session(&real.join("other")));
-    assert!(!probe.directory_present(&real.join("ws")));
-    assert!(probe.directory_present(&real));
+    // A directory without `.jj` has no working copy; one with it has.
+    assert!(!probe.working_copy_present(&real.join("ws")));
+    assert!(!probe.working_copy_present(&real));
+    std::fs::create_dir_all(real.join(".jj").join("working_copy")).unwrap();
+    assert!(probe.working_copy_present(&real));
 }
 
 // --- Batches, cap and the re-check under the lock --------------------------
@@ -352,7 +355,7 @@ fn an_unreadable_path_counts_as_present() {
     let inside = locked.join("ws");
     let denied = std::fs::symlink_metadata(&inside)
         .is_err_and(|error| error.kind() != std::io::ErrorKind::NotFound);
-    let present = probe.directory_present(&inside);
+    let present = probe.working_copy_present(&inside);
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
     if !denied {
         eprintln!("skipped: permissions are not enforced for this user");
@@ -532,6 +535,7 @@ fn a_real_pass_forgets_only_the_workspace_whose_directory_is_gone() {
         "open-owner",
         "parked-owner",
         "retired-owner",
+        "reused-plain",
     ] {
         let path = base.join(name);
         run(
@@ -560,6 +564,9 @@ fn a_real_pass_forgets_only_the_workspace_whose_directory_is_gone() {
     ] {
         std::fs::remove_dir_all(base.join(name)).unwrap();
     }
+    // A checkout path a later session reused as a plain Git worktree: the
+    // directory is there, JJ's working copy is not.
+    std::fs::remove_dir_all(base.join("reused-plain").join(".jj")).unwrap();
     let storage = crate::test_storage::TestStorage::new();
     let mut broker = storage.open(&root).unwrap();
     let mut register = |name: &str| {
@@ -623,10 +630,16 @@ fn a_real_pass_forgets_only_the_workspace_whose_directory_is_gone() {
             .iter()
             .map(|o| o.name.as_str())
             .collect::<Vec<_>>(),
-        ["closed-owner", "gone", "parked-owner", "retired-owner"],
+        [
+            "closed-owner",
+            "gone",
+            "parked-owner",
+            "retired-owner",
+            "reused-plain"
+        ],
         "{dry:?}"
     );
-    assert_eq!(dry.examined, 8);
+    assert_eq!(dry.examined, 9);
     assert_eq!(dry.kept_by_reason.get("present"), Some(&2));
     assert_eq!(dry.kept_by_reason.get("owned_by_session"), Some(&1));
     assert!(workspace_names(&root).contains(&"gone".to_string()));
@@ -657,7 +670,13 @@ fn a_real_pass_forgets_only_the_workspace_whose_directory_is_gone() {
     );
     assert_eq!(
         report.forgotten,
-        ["closed-owner", "gone", "parked-owner", "retired-owner"],
+        [
+            "closed-owner",
+            "gone",
+            "parked-owner",
+            "retired-owner",
+            "reused-plain"
+        ],
         "{report:?}"
     );
     assert_eq!(report.forget_batches, 1);

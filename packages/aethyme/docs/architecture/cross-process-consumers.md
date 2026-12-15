@@ -7656,7 +7656,12 @@ all of these hold:
 - The path's volume is mounted (`/Volumes/<name>`, `/mnt/<name>`,
   `/media/<user>/<name>` and `/run/media/<user>/<name>` must sit on another
   device than their parent).
-- Nothing exists at the path.
+- Nothing exists at `<path>/.jj/working_copy` (an error other than "not
+  found" counts as present). Until 2026-12-15 the rule was "nothing exists at
+  the path", which kept a workspace whose path a later session reused as a
+  plain Git worktree: the directory was there, JJ's working copy was not, and
+  the operation-history trim stopped on it (`workspace_missing`) on every
+  pass while this lane reported it `present`.
 - No open session (`status <> 'cleaned'`) records the path, compared both as
   written and with its parent resolved, unless that session's checkout is
   recorded as parked (meta key `checkout_park.parked`) or moved into the trash
@@ -7673,7 +7678,8 @@ all of these hold:
 One workspace on an unmounted volume skips the whole pass
 (`skipped: volume_unmounted`). Known limit: the mount check knows only those
 four mount-point layouts. A volume mounted anywhere else counts as part of
-`/`, so for such a path only the existence check guards the forget.
+`/`, so for such a path only the working-copy existence check guards the
+forget.
 
 The listing is a read: `jj --ignore-working-copy --at-op @ workspace list`,
 bounded at 60 s. Forgets run in batches of 25 names per
