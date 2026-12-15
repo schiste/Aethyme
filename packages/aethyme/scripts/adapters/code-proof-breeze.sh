@@ -16,7 +16,17 @@
 #   AETHYME_PROOF_MODEL   model alias (default pinned below)
 #   AETHYME_PROOF_CLAUDE  claude executable (default `claude`)
 #
-# Needs `jq`. The model is named here and nowhere else, so changing the
+# Token accounting. claude runs with `--output-format stream-json --verbose`;
+# a small python3 filter sums, per assistant message id, input_tokens +
+# cache_creation_input_tokens + output_tokens and rewrites <dir>/progress.json
+# ({"tokens_used": N}, atomically) so the broker can enforce
+# max_tokens_per_target while the agent runs. The final `result` event's usage
+# gives result.json's tokens. Cache READS are not counted: they re-read
+# context already paid for and would make a long session look expensive
+# without costing new tokens. Streamed assistant events carry partial
+# output_tokens, so progress is a lower bound until the result event.
+#
+# Needs `jq` and `python3`. The model is named here and nowhere else, so changing the
 # prover is an edit to this file (like codex-luna-review.sh).
 set -euo pipefail
 
@@ -76,7 +86,10 @@ if [ -z "${CODE_PROOF_SKILL_DIR:-}" ] || [ ! -f "${CODE_PROOF_SKILL_DIR}/SKILL.m
     exit 2
 fi
 command -v jq >/dev/null 2>&1 || { write_result error false "jq is not installed"; exit 2; }
-command -v "$CLAUDE" >/dev/null 2>&1 || { write_result error false "$CLAUDE is not on PATH"; exit 2; }
+command -v python3 >/dev/null 2>&1 || { write_result error false "python3 is not installed"; exit 2; }
+CLAUDE_BIN="$(command -v "$CLAUDE" 2>/dev/null || true)"
+[ -n "$CLAUDE_BIN" ] || { write_result error false "$CLAUDE is not on PATH"; exit 2; }
+
 
 field() { jq -r "$1 // empty" "$target"; }
 path="$(field .path)"
@@ -124,26 +137,63 @@ Write ${out}/REPORT.md. Its last line must be exactly:
 AETHYME-RESULT outcome=<proved|refuted|unknown> replay=<REPRODUCED|NOT_REPRODUCED|NONE> compiles=<number>
 EOF
 
-raw="$out/agent.json"
+# POSIX sh + python3: sum token usage per streamed assistant message, rewrite
+# progress.json atomically, keep the raw stream in agent.jsonl.
+IFS= read -r -d '' progress_filter <<'PY' || true
+import json, os, sys
+out = sys.argv[1]
+KEYS = ("input_tokens", "cache_creation_input_tokens", "output_tokens")
+messages, final, last = {}, 0, -1
+raw = open(os.path.join(out, "agent.jsonl"), "w")
+def count(usage):
+    return [usage.get(k) if type(usage.get(k)) is int else 0 for k in KEYS]
+for line in sys.stdin:
+    raw.write(line)
+    raw.flush()
+    try:
+        event = json.loads(line)
+    except ValueError:
+        continue
+    if not isinstance(event, dict):
+        continue
+    if event.get("type") == "assistant" and isinstance(event.get("message"), dict):
+        message = event["message"]
+        usage = message.get("usage") if isinstance(message.get("usage"), dict) else {}
+        seen = messages.setdefault(str(message.get("id")), [0, 0, 0])
+        messages[str(message.get("id"))] = [max(a, b) for a, b in zip(seen, count(usage))]
+    elif event.get("type") == "result" and isinstance(event.get("usage"), dict):
+        final = sum(count(event["usage"]))
+    used = max(final, sum(sum(v) for v in messages.values()))
+    if used != last:
+        last = used
+        tmp = os.path.join(out, "progress.json.tmp")
+        with open(tmp, "w") as handle:
+            json.dump({"tokens_used": used}, handle)
+        os.replace(tmp, os.path.join(out, "progress.json"))
+PY
+
+raw="$out/agent.jsonl"
 set +e
-"$CLAUDE" -p "$prompt" \
+"$CLAUDE_BIN" -p "$prompt" \
     --model "$MODEL" \
-    --output-format json \
+    --output-format stream-json --verbose \
     --permission-mode dontAsk \
     --no-session-persistence \
     --add-dir "$out" \
     --add-dir "$CODE_PROOF_SKILL_DIR" \
     --allowedTools "${allowed[@]}" \
-    </dev/null >"$raw" 2>"$out/agent.stderr"
-status=$?
+    </dev/null 2>"$out/agent.stderr" | python3 -I -c "$progress_filter" "$out"
+status="${PIPESTATUS[0]}"
 set -e
 
-input="$(jq -r '(.usage.input_tokens // 0) + (.usage.cache_creation_input_tokens // 0) + (.usage.cache_read_input_tokens // 0)' "$raw" 2>/dev/null || echo 0)"
-output="$(jq -r '.usage.output_tokens // 0' "$raw" 2>/dev/null || echo 0)"
+final_event="$(jq -s -c '[.[] | select(type == "object" and .type == "result")] | last // {}' "$raw" 2>/dev/null || echo '{}')"
+# Cache reads are not counted (see the header).
+input="$(printf '%s' "$final_event" | jq -r '(.usage.input_tokens // 0) + (.usage.cache_creation_input_tokens // 0)' 2>/dev/null || echo 0)"
+output="$(printf '%s' "$final_event" | jq -r '.usage.output_tokens // 0' 2>/dev/null || echo 0)"
 [[ "$input" =~ ^[0-9]+$ ]] || input=0
 [[ "$output" =~ ^[0-9]+$ ]] || output=0
 
-if [ "$status" -ne 0 ] || [ "$(jq -r '.is_error // false' "$raw" 2>/dev/null || echo true)" = "true" ]; then
+if [ "$status" -ne 0 ] || [ "$(printf '%s' "$final_event" | jq -r 'if .is_error == false then "false" else "true" end' 2>/dev/null || echo true)" = "true" ]; then
     write_result error false "the agent exited with status $status" "$input" "$output" 0
     exit 1
 fi

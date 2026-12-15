@@ -131,6 +131,9 @@ pub fn execute(
             remove_build_caches(&out_dir);
         }
         let mut finished = row(config, plan, candidate, run, crate::clock::epoch_ms());
+        if finished.outcome == ProofOutcome::BudgetExceeded {
+            finished.budget = Some("max_tokens_per_target".into());
+        }
         if finished.report_path.is_none() {
             finished.report_path = Some(out_dir.display().to_string());
         }

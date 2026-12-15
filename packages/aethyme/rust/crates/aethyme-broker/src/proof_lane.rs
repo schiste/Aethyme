@@ -31,6 +31,7 @@ mod locate;
 mod outcome;
 mod pending;
 mod plan;
+mod progress;
 mod reap;
 mod result;
 mod run;

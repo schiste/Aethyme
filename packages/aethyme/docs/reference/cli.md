@@ -1303,7 +1303,7 @@ in the main checkout (gitignored with `.aethyme/run/`, append-only under
 {"schema":"aethyme.proof-ledger/v1","ts":"2026-12-15T12:00:00.000Z","session_id":2875,"pr":123,
  "lane":"breeze","node_ref":"function:...","path":"src/x.py","symbol_identity":"f",
  "start_line":10,"end_line":24,"content_digest":"<BLAKE3 hex of the head lines>",
- "outcome":"proved|refuted|unknown|error|skipped_budget","replayed":false,
+ "outcome":"proved|refuted|unknown|error|skipped_budget|budget_exceeded|adapter_unavailable","replayed":false,
  "tokens":{"input":0,"output":0},"wall_ms":0,"compiles":0,"report_path":"...",
  "adapter":"code-proof-breeze.sh","adapter_version":"code-proof-breeze/1","reason":null,
  "assumptions":["callee contract or domain restriction"],"budget":"max_runs_per_day"}
@@ -1311,7 +1311,8 @@ in the main checkout (gitignored with `.aethyme/run/`, append-only under
 
 `content_digest` uses the `GraphUnit.content_digest` framing
 (`aethyme_graph_indexer::unit_digest`); `start_line`/`end_line` are head-side;
-`budget` appears only on `skipped_budget` rows.
+`budget` appears only on `skipped_budget` rows (the refusing budget) and
+`budget_exceeded` rows (`max_tokens_per_target`).
 
 `aethyme.proof-adapter/v1`: the broker runs `<adapter> --target <target.json>
 --out <dir>` with cwd at the head export, stdin closed, in its own process
@@ -1323,6 +1324,15 @@ group, and kills the group at `max_wall_seconds` (outcome `unknown`, reason
  "node_ref":"...","path":"src/x.py","symbol_identity":"f","start_line":10,"end_line":24,
  "content_digest":"...","budget":{"max_tokens":400000,"max_wall_seconds":1800}}
 ```
+
+While it runs the adapter may write `<dir>/progress.json`,
+`{"tokens_used": N}`, rewritten atomically. The broker reads it at most every
+2 seconds (4 KiB bound; a missing, oversized or malformed file is ignored,
+never an error) and, when `tokens_used` exceeds `[proof.budget]
+max_tokens_per_target`, kills the adapter's process group. The row's outcome
+is `budget_exceeded` (not decisive, so the target stays unproven) and it is
+charged the higher of the cap and the reported tokens. In every case a row is
+charged the higher of the progress tokens and `result.json`'s tokens.
 
 `aethyme.proof-result/v1`, written by the adapter to `<dir>/result.json`:
 
@@ -1337,10 +1347,15 @@ A missing or invalid result is `error`, never `proved`; `replayed` counts only
 on a `refuted` outcome; the exit code is informational. The reference adapter,
 `packages/aethyme/scripts/adapters/code-proof-breeze.sh`, needs
 `CODE_PROOF_SKILL_DIR` (the code-proof skill) and `jq`, pins its model in the
-script (`AETHYME_PROOF_MODEL` overrides), runs `claude -p --output-format json`
-with tool approval limited to its output directory and one native interpreter
-running files under `<dir>/replay/`, reads token usage from the agent's JSON,
-and reports `replayed` only when the agent's `REPORT.md` states the native
+script (`AETHYME_PROOF_MODEL` overrides), runs `claude -p --output-format
+stream-json --verbose` with tool approval limited to its output directory and
+one native interpreter running files under `<dir>/replay/`, and pipes the
+stream through a small `python3` filter (so it also needs `python3`) that
+writes `progress.json`. Tokens are `input_tokens + cache_creation_input_tokens
++ output_tokens`, summed per assistant message id while streaming (partial
+output counts, so progress is a lower bound) and taken from the final `result`
+event for `result.json`. Cache reads are not counted: they re-read context
+already paid for. The adapter reports `replayed` only when the agent's `REPORT.md` states the native
 replay `REPRODUCED`.
 
 `proof plan --json` (`aethyme.proof-plan/v1`): `enabled`, `session_id`, `pr`,
