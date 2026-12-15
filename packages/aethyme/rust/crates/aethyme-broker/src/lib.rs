@@ -239,6 +239,7 @@ mod pr_watch_service;
 mod pr_watch_service_install;
 mod preparation;
 mod primary_checkout;
+pub mod proof_lane;
 mod quality_report;
 mod quick_test;
 mod readiness;
