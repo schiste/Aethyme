@@ -941,6 +941,119 @@ fn an_unmapped_workspace_blocks_abandoning() {
     assert!(fixture.exists(&stray));
 }
 
+/// root <- a <- b <- c <- d (head, default); the views name `second` too.
+/// `second` is recorded at b.
+fn idle_candidate() -> (Fixture, [String; 4]) {
+    let fixture = Fixture::new();
+    fixture.view_names.borrow_mut().push("second".into());
+    let a = fixture.op("a1", &[ROOT], true);
+    let b = fixture.op("a2", &[&a], true);
+    let c = fixture.op("a3", &[&b], true);
+    let d = fixture.op("a4", &[&c], true);
+    fixture.heads(&[&d]);
+    fixture.record("default", &d);
+    fixture.record("second", &b);
+    (fixture, [a, b, c, d])
+}
+
+/// Age `name`'s checkout past [`advance::ADVANCE_IDLE_AFTER`].
+fn make_idle(fixture: &Fixture, name: &str) {
+    age(
+        &fixture.root_of(name).join(".jj/working_copy/checkout"),
+        advance::ADVANCE_IDLE_AFTER + Duration::from_secs(60),
+    );
+}
+
+/// The pins one applying pass hands the abandon, and its summary.
+fn pins_of_pass(fixture: &Fixture) -> (BTreeSet<String>, TrimSummary) {
+    let mut seen = BTreeSet::new();
+    let summary = fixture.pass_with(
+        1,
+        Mode::Apply,
+        1,
+        &mut |_, pinned, _| {
+            seen = pinned.clone();
+            Ok(Abandon::Pinned)
+        },
+        &mut |_| true,
+    );
+    (seen, summary)
+}
+
+/// An idle workspace whose working-copy commit is the same at its operation
+/// and at the head is moved to the head, so it no longer pins the cut.
+#[test]
+fn an_idle_unchanged_workspace_is_advanced_to_the_head() {
+    let (fixture, [_, _, _, d]) = idle_candidate();
+    make_idle(&fixture, "second");
+
+    let (pinned, summary) = pins_of_pass(&fixture);
+
+    assert_eq!(summary.workspaces_advanced, 1, "{summary:?}");
+    assert_eq!(pinned, BTreeSet::from([d.clone()]));
+    assert_eq!(fixture.recorded("second"), d);
+    let checkout =
+        std::fs::read(fixture.root_of("second").join(".jj/working_copy/checkout")).unwrap();
+    let mut expected = Vec::new();
+    field(&mut expected, 2, &unhex(&d).unwrap());
+    field(&mut expected, 3, b"second");
+    assert_eq!(checkout, expected, "only the operation id changes");
+}
+
+/// A workspace whose commit changed since its operation is stale: JJ needs
+/// that operation to update it, so it keeps its pin.
+#[test]
+fn an_idle_stale_workspace_keeps_its_pin() {
+    let (fixture, [a, b, _, d]) = idle_candidate();
+    let mut view = Vec::new();
+    for (name, commit) in [("default", 9u8), ("second", 8u8)] {
+        let mut entry = Vec::new();
+        field(&mut entry, 1, name.as_bytes());
+        field(&mut entry, 2, &[commit; 20]);
+        field(&mut view, 8, &entry);
+    }
+    let view_id = id("ec");
+    std::fs::write(fixture.repo.join("op_store/views").join(&view_id), view).unwrap();
+    let stale = fixture.op_with_view("a9", &view_id, &[&a], &meta("a9", None), true);
+    let head = fixture.op("b4", &[&d, &stale], true);
+    fixture.heads(&[&head]);
+    fixture.record("default", &head);
+    fixture.record("second", &stale);
+    make_idle(&fixture, "second");
+
+    let (pinned, summary) = pins_of_pass(&fixture);
+
+    assert_eq!(summary.workspaces_advanced, 0, "{summary:?}");
+    assert!(pinned.contains(&stale), "{pinned:?}");
+    assert_eq!(fixture.recorded("second"), stale);
+    assert!(fixture.exists(&b));
+}
+
+/// A checkout touched within the idle window may belong to an agent at
+/// work: it is left alone.
+#[test]
+fn a_recently_used_workspace_is_not_advanced() {
+    let (fixture, [_, b, _, _]) = idle_candidate();
+
+    let (pinned, summary) = pins_of_pass(&fixture);
+
+    assert_eq!(summary.workspaces_advanced, 0, "{summary:?}");
+    assert!(pinned.contains(&b));
+    assert_eq!(fixture.recorded("second"), b);
+}
+
+/// A dry run counts the advance and writes nothing.
+#[test]
+fn a_dry_run_counts_an_advance_without_writing() {
+    let (fixture, [_, b, _, _]) = idle_candidate();
+    make_idle(&fixture, "second");
+
+    let summary = fixture.pass(1, Mode::DryRun);
+
+    assert_eq!(summary.workspaces_advanced, 1, "{summary:?}");
+    assert_eq!(fixture.recorded("second"), b);
+}
+
 /// A workspace whose recorded operation file is gone (the history was
 /// deleted before it could be remapped) and whose checkout is a day old
 /// is stranded: JJ cannot load it, so it no longer blocks the abandon.
