@@ -462,12 +462,13 @@ pub use github_target::{
 pub use graph_impact::{
     GRAPH_IMPACT_CONTRACT_SCHEMA_VERSION, GRAPH_IMPACT_DEFAULT_BUDGET, GRAPH_IMPACT_MAX_BUDGET,
     GRAPH_IMPACT_MAX_DEPTH, GRAPH_IMPACT_MAX_NODES, GRAPH_IMPACT_RESULT_LIMIT, GraphImpactChain,
-    GraphImpactConfidence, GraphImpactContractError, GraphImpactContractStatus,
-    GraphImpactCoverage, GraphImpactLimits, GraphImpactLookup, GraphImpactMode,
-    GraphImpactProvenance, GraphImpactProvider, GraphImpactQuery, GraphImpactReport,
-    GraphImpactRepository, GraphImpactRequestSummary, GraphImpactRiskHints, GraphImpactSet,
-    GraphImpactStatus, GraphStoreImpactProvider, diff_digest, parse_diff_text,
-    revision_bound_impact_report,
+    GraphImpactChangedSymbol, GraphImpactChangedSymbolsStatus, GraphImpactConfidence,
+    GraphImpactContractError, GraphImpactContractStatus, GraphImpactCoverage, GraphImpactLimits,
+    GraphImpactLookup, GraphImpactMode, GraphImpactProvenance, GraphImpactProvider,
+    GraphImpactQuery, GraphImpactReport, GraphImpactRepository, GraphImpactRequestSummary,
+    GraphImpactRiskHints, GraphImpactSet, GraphImpactStatus, GraphStoreImpactProvider, ParsedPatch,
+    diff_digest, looks_like_patch, parse_diff_text, parse_patch, revision_bound_impact_report,
+    revision_bound_impact_report_for_patch,
 };
 pub use graph_impact_envelope::{UnbindableImpactReport, impact_analysis_envelope};
 pub use graph_integrity::{

@@ -247,6 +247,12 @@ mod tests {
                 result_digest: "s".into(),
             },
             explanations: vec!["evaluated /Users/someone/private/checkout".into()],
+            changed_symbols: Vec::new(),
+            changed_symbols_status:
+                crate::graph_impact::GraphImpactChangedSymbolsStatus::Unavailable,
+            changed_symbols_truncated: false,
+            changed_symbols_explanation: String::new(),
+            unmapped_hunks: 0,
         }
     }
 
