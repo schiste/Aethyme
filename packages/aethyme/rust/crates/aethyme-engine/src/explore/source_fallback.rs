@@ -6,10 +6,11 @@
 //! definition names from the on-demand symbol index, code lines and comment
 //! lines, scaled by a generic path role (source over tests, docs, vendored
 //! and generated code). The reported span is the densest window of distinct
-//! matched terms or the best-matching definition. The search is
-//! bounded by wall time, not by a file count, and reports whether it
-//! finished. Results are lexical navigation hints, never evidence of callers
-//! or impact closure.
+//! matched terms or the best-matching definition. A file whose terms occur
+//! together in such a window scores higher than one that mentions them apart.
+//! The search is bounded by wall time, not by a file count, and reports
+//! whether it finished. Results are lexical navigation hints, never evidence
+//! of callers or impact closure.
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -37,6 +38,8 @@ const MAX_MATCHED_LINES: usize = 512;
 /// Lines spanned by one proximity window.
 const WINDOW_LINES: u32 = 6;
 const MAX_LINE_REFS: usize = 3;
+/// Weight of the best window's idf mass in a file's score (see [`rank`]).
+const PROXIMITY_WEIGHT: f64 = 1.0;
 /// Occurrences of one term counted per line: enough to measure density
 /// without letting one pathological line dominate.
 const MAX_MATCHES_PER_LINE: u32 = 8;
@@ -149,7 +152,9 @@ impl Default for AnswerSafety {
 ///   other ranked hit defines a symbol of the same name;
 /// - `dominant_term_coverage`: the top hit covers at least
 ///   [`ANSWER_MIN_COVERAGE`] of the request's present term weight and scores
-///   at least [`ANSWER_MIN_MARGIN`] times hit 2 (or is the only hit).
+///   at least [`ANSWER_MIN_MARGIN`] times hit 2 (or is the only hit). The
+///   scores include the proximity term (see [`rank`]); the margin was chosen
+///   on BM25 scores alone, so re-measure it before promotion is re-enabled.
 ///
 /// `signals` is the full ranking, before truncation to the hit count.
 pub(super) fn answer_safety(signals: &[HitSignal], complete: bool) -> AnswerSafety {
@@ -215,6 +220,8 @@ impl SourceFallback {
                 "fields": ["name", "dir", "symbol", "code", "comment"],
                 "weights": bm25f::FIELDS.map(|field| field.weight),
                 "b": bm25f::FIELDS.map(|field| field.b),
+                "proximity_weight": PROXIMITY_WEIGHT,
+                "proximity_window_lines": WINDOW_LINES,
             },
             "answer_safety": {
                 "safe": self.answer_safety.safe,
@@ -1138,7 +1145,14 @@ fn rank(
         };
         let role_weight =
             file.role.weight(wants_tests, wants_docs) * if file.retired { 0.6 } else { 1.0 };
-        let score = corpus.score(doc) * role_weight;
+        // BM25 saturates each term's frequency, so a large file that
+        // mentions every term somewhere scores nearly as high per term as
+        // the small file about them, and wins on breadth alone. The idf
+        // weight of the terms that occur together in its best window, in
+        // the same units as one term's score, favors the file where the
+        // request's terms meet.
+        let proximity = best_window(&file.lines, idf).map_or(0.0, |window| window.3);
+        let score = (corpus.score(doc) + PROXIMITY_WEIGHT * proximity) * role_weight;
         if score <= 0.0 {
             continue;
         }
