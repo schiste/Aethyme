@@ -1,7 +1,9 @@
 use std::time::{Duration, Instant};
 
 use super::adapter_tests::{OK_RESULT, alive, run_script};
-use crate::proof_lane::ledger::ProofOutcome;
+use super::{NOON_MS, row};
+use crate::proof_lane::admission;
+use crate::proof_lane::ledger::{ProofOutcome, TokenUsage};
 use crate::proof_lane::progress::{PROGRESS_MAX_BYTES, read_tokens};
 
 /// Bash that rewrites `progress.json` atomically with `$1`.
@@ -88,4 +90,35 @@ fn an_unavailable_adapter_spends_nothing_and_budget_exceeded_is_the_brokers_alon
     let (run, _dir) = run_script(&body, 1_000, Duration::from_secs(10));
     assert_eq!(run.outcome, ProofOutcome::Error);
     assert!(run.reason.as_deref().unwrap().contains("reserved for the broker"));
+}
+
+#[test]
+fn an_adapter_that_spends_tokens_then_reports_unavailable_is_a_charged_run() {
+    let unavailable = OK_RESULT.replace("\"proved\"", "\"adapter_unavailable\"");
+    // Progress shows 50k, the result says nothing.
+    let body = format!("{WRITE_PROGRESS}\nprogress 50000\nprintf '%s' '{unavailable}' >\"$out/result.json\"");
+    let (run, _dir) = run_script(&body, 400_000, Duration::from_secs(10));
+    assert_eq!(run.outcome, ProofOutcome::Error);
+    assert_eq!(run.tokens.total(), 50_000);
+    // The result reports the 50k itself.
+    let spent = unavailable.replace(
+        "\"tokens\":{\"input\":0,\"output\":0}",
+        "\"tokens\":{\"input\":40000,\"output\":10000}",
+    );
+    let body = format!("printf '%s' '{spent}' >\"$out/result.json\"");
+    let (run, _dir) = run_script(&body, 400_000, Duration::from_secs(10));
+    assert_eq!((run.outcome, run.tokens.total()), (ProofOutcome::Error, 50_000));
+}
+
+#[test]
+fn a_row_that_spent_tokens_counts_toward_both_budgets_whatever_its_outcome() {
+    let mut spent = row("f", "d1", ProofOutcome::AdapterUnavailable, NOON_MS);
+    spent.tokens = TokenUsage {
+        input: 50_000,
+        output: 0,
+    };
+    let mut free = row("g", "d2", ProofOutcome::AdapterUnavailable, NOON_MS);
+    free.tokens = TokenUsage::default();
+    let usage = admission::usage(&[spent, free], NOON_MS, None, None);
+    assert_eq!((usage.runs_today, usage.tokens_today), (1, 50_000));
 }

@@ -140,6 +140,15 @@ pub fn run_adapter(
         &mut watch,
     );
     charge_progress(&mut run, watch.poll(out_dir, Instant::now(), true));
+    if run.outcome == ProofOutcome::AdapterUnavailable && run.tokens.total() > 0 {
+        // Declining to start is free; an adapter that spent tokens first
+        // is an ordinary failed run, charged as such.
+        run.outcome = ProofOutcome::Error;
+        run.reason = Some(format!(
+            "adapter reported adapter_unavailable after spending {} tokens",
+            run.tokens.total()
+        ));
+    }
     charge_estimate(&mut run, target.budget.max_tokens);
     run
 }

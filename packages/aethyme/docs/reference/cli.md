@@ -1375,8 +1375,12 @@ credential is in the environment, and the real home otherwise, because a
 subscription login lives in the keychain and `~/.claude` under it. If the
 platform has no sandbox (macOS `sandbox-exec`; Linux `bwrap` and `socat`), or
 Claude Code cannot start it, the adapter writes outcome `adapter_unavailable`
-with the reason and never runs unsandboxed; that outcome spends no tokens and
-does not count against `max_runs_per_day`. A custom adapter is not sandboxed
+with the reason and never runs unsandboxed; that outcome is accepted only
+when the row's charged tokens (the higher of progress and result) are 0, and
+then does not count against `max_runs_per_day`. An adapter that spent tokens
+and then reported it is recorded as an `error` run and charged as usual. Any
+row with charged tokens counts toward both the daily run count and the daily
+token budget, whatever its outcome. A custom adapter is not sandboxed
 by Aethyme. The reference adapter reports `replayed` only when the agent's `REPORT.md` states the native
 replay `REPRODUCED`.
 
