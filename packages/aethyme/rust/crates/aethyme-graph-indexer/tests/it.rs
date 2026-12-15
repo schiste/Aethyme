@@ -25,6 +25,8 @@
 mod cli_binary;
 #[path = "coverage.rs"]
 mod coverage;
+#[path = "declared_decisions.rs"]
+mod declared_decisions;
 #[path = "edge_production.rs"]
 mod edge_production;
 #[path = "filesystem.rs"]

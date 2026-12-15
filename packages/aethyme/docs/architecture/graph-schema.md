@@ -232,6 +232,36 @@ appearing multiple times in source) collapse into one edge with a
 | `deprecates` | doc_node → target_symbol | `since_version?` | A doc node marks a symbol as deprecated. |
 | `configures` | code_node → config_value | `read_at_runtime: bool` | Code reads a config value. |
 
+#### Declared `decides` and `deprecates` (front matter)
+
+These two edges are produced only from an explicit declaration in the YAML
+front matter of a Markdown document; a plain mention never produces them
+(`references` and `documents` cover prose). The accepted shape is restricted
+and parsed by hand, so no YAML dependency is involved:
+
+```yaml
+---
+aethyme:
+  decides:
+    status: active        # active | superseded | rejected (required)
+    targets: ["path/to/file.rs", "path/to/file.rs::SymbolName"]
+  deprecates:
+    since: "0.9.0"        # optional
+    targets: ["path/to/old.py::old_fn"]
+---
+```
+
+- `targets` is a flow list or a `- item` block list of repo-root-relative
+  paths. `path` resolves to that file's node; `path::Symbol` resolves to the
+  one code symbol named `Symbol` declared in that file.
+- The edge runs from the document's file node to each resolved target.
+- A target that names no indexed file, no symbol, an ambiguous symbol, or a
+  path with `..` or a leading `/` emits no edge and is counted in
+  `unresolved_decision_targets`. Malformed front matter (unknown status,
+  missing `status` or `targets`, empty `targets`, unterminated quote) is
+  ignored. Both leave a line in `declaration_diagnostics`; neither fails the
+  index.
+
 ### 4.5 Cross-language edges
 
 Any edge can carry a `language_boundary: true` marker when src and dst
