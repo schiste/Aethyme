@@ -7,10 +7,10 @@
 //! lines, scaled by a generic path role (source over tests, docs, vendored
 //! and generated code). The reported span is the densest window of distinct
 //! matched terms or the best-matching definition. A file whose terms occur
-//! together in that window scores higher than one that mentions them apart.
+//! together in such a window scores higher than one that mentions them apart.
 //! The search is bounded by wall time, not by a file count, and reports
-//! whether it finished. Results are lexical navigation hints, never evidence of callers
-//! or impact closure.
+//! whether it finished. Results are lexical navigation hints, never evidence
+//! of callers or impact closure.
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -152,7 +152,9 @@ impl Default for AnswerSafety {
 ///   other ranked hit defines a symbol of the same name;
 /// - `dominant_term_coverage`: the top hit covers at least
 ///   [`ANSWER_MIN_COVERAGE`] of the request's present term weight and scores
-///   at least [`ANSWER_MIN_MARGIN`] times hit 2 (or is the only hit).
+///   at least [`ANSWER_MIN_MARGIN`] times hit 2 (or is the only hit). The
+///   scores include the proximity term (see [`rank`]); the margin was chosen
+///   on BM25 scores alone, so re-measure it before promotion is re-enabled.
 ///
 /// `signals` is the full ranking, before truncation to the hit count.
 pub(super) fn answer_safety(signals: &[HitSignal], complete: bool) -> AnswerSafety {

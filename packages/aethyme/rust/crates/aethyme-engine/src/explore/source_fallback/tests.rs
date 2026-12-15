@@ -695,7 +695,8 @@ fn terms_that_occur_together_outrank_breadth_spread_over_a_large_file() {
     // The large file mentions every request term ten times, each on its
     // own line away from the others, so BM25 saturates every term. The
     // small file lacks one term and holds the rest within a few lines,
-    // where it also reads its settings.
+    // where it also reads its settings. Without the proximity term the
+    // large file ranks first (27.3 against 22.0 when this test was written).
     let mut spread = String::new();
     for round in 0..10 {
         for word in [
