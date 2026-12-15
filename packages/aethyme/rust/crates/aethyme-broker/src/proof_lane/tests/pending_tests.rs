@@ -65,7 +65,10 @@ fn a_busy_lock_records_a_pending_request_and_the_latest_wins() {
     assert!(report.pending_recorded);
     let stored: PendingRequest =
         serde_json::from_slice(&std::fs::read(pending_file(&root)).unwrap()).unwrap();
-    assert_eq!((stored.head.as_str(), stored.session), (first.as_str(), Some(7)));
+    assert_eq!(
+        (stored.head.as_str(), stored.session),
+        (first.as_str(), Some(7))
+    );
     assert_eq!(stored.schema, PENDING_SCHEMA);
     run(&enabled(), &request(&root, &second), false);
     let stored: PendingRequest =
@@ -128,7 +131,10 @@ fn one_process_runs_at_most_three_extra_passes_and_leaves_the_rest() {
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     writer.join().unwrap();
     assert_eq!(report.pending_claimed, MAX_EXTRA_PASSES);
-    assert!(pending_file(&root).exists(), "the rest waits for the next trigger");
+    assert!(
+        pending_file(&root).exists(),
+        "the rest waits for the next trigger"
+    );
 }
 
 #[test]

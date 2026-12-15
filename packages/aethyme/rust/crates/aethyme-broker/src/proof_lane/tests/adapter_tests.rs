@@ -10,7 +10,11 @@ use crate::proof_lane::ledger::ProofOutcome;
 pub(super) const OK_RESULT: &str = r#"{"schema":"aethyme.proof-result/v1","outcome":"proved","replayed":false,"tokens":{"input":0,"output":0},"compiles":0,"report_path":null,"assumptions":[]}"#;
 
 /// Run a throwaway bash adapter; `$out` is its output directory.
-pub(super) fn run_script(body: &str, max_tokens: u64, wall: Duration) -> (AdapterRun, tempfile::TempDir) {
+pub(super) fn run_script(
+    body: &str,
+    max_tokens: u64,
+    wall: Duration,
+) -> (AdapterRun, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let adapter = root.join("adapter.sh");

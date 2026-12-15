@@ -58,7 +58,10 @@ pub fn claim(main_root: &Path, ran_head: &str, now_ms: i64) -> Option<PendingReq
     let _span = crate::phase_telemetry::span("proof_pending_claim");
     let target = path(main_root);
     let bytes = std::fs::read(&target).ok()?;
-    crate::warn_unrecorded("remove the claimed proof request", std::fs::remove_file(&target));
+    crate::warn_unrecorded(
+        "remove the claimed proof request",
+        std::fs::remove_file(&target),
+    );
     let request: PendingRequest = serde_json::from_slice(&bytes).ok()?;
     let age = now_ms - crate::audit::parse_utc_ms(&request.requested_at).unwrap_or(0);
     (request.schema == PENDING_SCHEMA && request.head != ran_head && age < MAX_AGE_MS)

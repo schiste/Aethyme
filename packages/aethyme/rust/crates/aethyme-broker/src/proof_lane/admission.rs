@@ -43,7 +43,10 @@ pub fn usage(
     };
     let mut pr_targets = BTreeSet::new();
     // Whatever the outcome, a row that spent tokens was a run.
-    for row in rows.iter().filter(|row| row.outcome.is_run() || row.tokens.total() > 0) {
+    for row in rows
+        .iter()
+        .filter(|row| row.outcome.is_run() || row.tokens.total() > 0)
+    {
         let ts = row.ts_ms();
         if ts >= day_start_ms && ts < day_start_ms + DAY_MS {
             usage.runs_today += 1;

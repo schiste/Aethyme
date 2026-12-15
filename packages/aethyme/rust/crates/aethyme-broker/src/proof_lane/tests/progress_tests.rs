@@ -35,12 +35,14 @@ fn a_decisive_result_is_charged_the_higher_of_progress_and_result_tokens() {
         "\"tokens\":{\"input\":0,\"output\":0}",
         "\"tokens\":{\"input\":100,\"output\":20}",
     );
-    let body = format!("{WRITE_PROGRESS}\nprogress 900\nprintf '%s' '{result}' >\"$out/result.json\"");
+    let body =
+        format!("{WRITE_PROGRESS}\nprogress 900\nprintf '%s' '{result}' >\"$out/result.json\"");
     let (run, _dir) = run_script(&body, 1_000, Duration::from_secs(10));
     assert_eq!(run.outcome, ProofOutcome::Proved);
     assert_eq!(run.tokens.total(), 900);
     // The result reporting more than the progress file keeps the result.
-    let body = format!("{WRITE_PROGRESS}\nprogress 10\nprintf '%s' '{result}' >\"$out/result.json\"");
+    let body =
+        format!("{WRITE_PROGRESS}\nprogress 10\nprintf '%s' '{result}' >\"$out/result.json\"");
     let (run, _dir) = run_script(&body, 1_000, Duration::from_secs(10));
     assert_eq!((run.tokens.input, run.tokens.output), (100, 20));
 }
@@ -89,14 +91,21 @@ fn an_unavailable_adapter_spends_nothing_and_budget_exceeded_is_the_brokers_alon
     let body = format!("printf '%s' '{exceeded}' >\"$out/result.json\"");
     let (run, _dir) = run_script(&body, 1_000, Duration::from_secs(10));
     assert_eq!(run.outcome, ProofOutcome::Error);
-    assert!(run.reason.as_deref().unwrap().contains("reserved for the broker"));
+    assert!(
+        run.reason
+            .as_deref()
+            .unwrap()
+            .contains("reserved for the broker")
+    );
 }
 
 #[test]
 fn an_adapter_that_spends_tokens_then_reports_unavailable_is_a_charged_run() {
     let unavailable = OK_RESULT.replace("\"proved\"", "\"adapter_unavailable\"");
     // Progress shows 50k, the result says nothing.
-    let body = format!("{WRITE_PROGRESS}\nprogress 50000\nprintf '%s' '{unavailable}' >\"$out/result.json\"");
+    let body = format!(
+        "{WRITE_PROGRESS}\nprogress 50000\nprintf '%s' '{unavailable}' >\"$out/result.json\""
+    );
     let (run, _dir) = run_script(&body, 400_000, Duration::from_secs(10));
     assert_eq!(run.outcome, ProofOutcome::Error);
     assert_eq!(run.tokens.total(), 50_000);
@@ -107,7 +116,10 @@ fn an_adapter_that_spends_tokens_then_reports_unavailable_is_a_charged_run() {
     );
     let body = format!("printf '%s' '{spent}' >\"$out/result.json\"");
     let (run, _dir) = run_script(&body, 400_000, Duration::from_secs(10));
-    assert_eq!((run.outcome, run.tokens.total()), (ProofOutcome::Error, 50_000));
+    assert_eq!(
+        (run.outcome, run.tokens.total()),
+        (ProofOutcome::Error, 50_000)
+    );
 }
 
 #[test]
