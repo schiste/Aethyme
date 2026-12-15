@@ -56,6 +56,7 @@ use ruff_python_ast::{Expr, Stmt, StmtImport, StmtImportFrom};
 use ruff_python_parser::parse_module;
 
 mod lang_clock;
+mod manifest_signature;
 mod php_extract;
 mod php_include;
 mod php_model;
@@ -66,6 +67,7 @@ mod rust_model;
 mod rust_walk;
 
 use lang_clock::LangClock;
+pub use manifest_signature::{is_signed_manifest, manifest_signature};
 use php_model::PhpModel;
 use rust_model::RustModel;
 
@@ -1752,7 +1754,10 @@ fn reference_mentions(reference: &RawRef, tokens: &HashSet<&str>) -> bool {
     let file = reference.spec.rsplit('/').next().unwrap_or("");
     // A Rust path or PHP class name spells the file it reaches among the
     // segments, not only at the end (`crate::a::b::Item` reaches `b.rs`).
-    if reference.spec.contains("::") || reference.spec.contains('\\') {
+    if reference.spec.contains("::")
+        || reference.spec.contains('\\')
+        || reference.spec.starts_with("mod ")
+    {
         return reference
             .spec
             .split([':', '\\', ' '])

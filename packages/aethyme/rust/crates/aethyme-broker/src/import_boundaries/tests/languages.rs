@@ -158,3 +158,63 @@ fn a_change_to_a_cargo_manifest_is_unknown_like_any_resolution_config() {
     let reason = finding.unknown_reason.unwrap();
     assert!(reason.contains("Cargo.toml"), "{reason}");
 }
+
+#[test]
+fn a_version_bump_or_dependency_edit_does_not_degrade_the_check() {
+    let fixture = rust_fixture();
+    let policy = policy_over(RUST_GROUPS, "[\"web\", \"db\"]");
+    let head = fixture.branch(&[
+        (
+            "crates/web/Cargo.toml",
+            "# bumped\n[package]\nname = \"web\"\nversion = \"2.0.0\"\n\n[dependencies]\nserde = \"1\"\n",
+        ),
+        ("crates/web/src/bad.rs", "use my_db::query::Q;\n"),
+    ]);
+    let finding = check_with(&fixture, &head, &policy);
+    assert_eq!(finding.status, ImportCheckStatus::Violations, "{finding:?}");
+}
+
+#[test]
+fn a_changed_lib_path_or_package_name_or_unparseable_manifest_is_unknown() {
+    let policy = policy_over(RUST_GROUPS, "[\"web\", \"db\"]");
+    for manifest in [
+        "[package]\nname = \"web\"\n\n[lib]\npath = \"src/other.rs\"\n",
+        "[package]\nname = \"renamed\"\n",
+        "[package\nname = \"web\"\n",
+    ] {
+        let fixture = rust_fixture();
+        let head = fixture.branch(&[("crates/web/Cargo.toml", manifest)]);
+        let finding = check_with(&fixture, &head, &policy);
+        assert_eq!(
+            finding.status,
+            ImportCheckStatus::Unknown,
+            "{manifest}: {finding:?}"
+        );
+    }
+}
+
+#[test]
+fn a_changed_psr4_map_is_unknown_and_other_composer_edits_are_not() {
+    let policy = policy_over(PHP_GROUPS, "[\"web\", \"app\"]");
+    let files = [
+        ("composer.json", COMPOSER),
+        (
+            "app/Db/Conn.php",
+            "<?php\nnamespace App\\Db;\nclass Conn {}\n",
+        ),
+    ];
+    let fixture = Fixture::with(&files);
+    let moved = "{\"autoload\": {\"psr-4\": {\"App\\\\\": \"elsewhere/\"}}}";
+    let head = fixture.branch(&[("composer.json", moved)]);
+    let finding = check_with(&fixture, &head, &policy);
+    assert_eq!(finding.status, ImportCheckStatus::Unknown, "{finding:?}");
+
+    let fixture = Fixture::with(&files);
+    let described = "{\"name\": \"x/y\", \"version\": \"3\", \"autoload\": {\"psr-4\": {\"App\\\\\": \"app/\"}}}";
+    let head = fixture.branch(&[
+        ("composer.json", described),
+        ("web/page.php", "<?php\nuse App\\Db\\Conn;\n"),
+    ]);
+    let finding = check_with(&fixture, &head, &policy);
+    assert_eq!(finding.status, ImportCheckStatus::Violations, "{finding:?}");
+}

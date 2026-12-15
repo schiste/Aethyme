@@ -19,9 +19,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use aethyme_graph_indexer::import_map::{
-    BuildOptions, TreeChange, affects_resolution, overlay_import_map,
-};
+use aethyme_graph_indexer::import_map::{BuildOptions, TreeChange, overlay_import_map};
 use aethyme_graph_storage::main_graph::{
     EdgeKind, FileClass, ImportMap, Lang, MAX_RELATED_PER_LIST, MainGraph, ScopeWide, reached_rank,
     reason_rank,
@@ -270,7 +268,14 @@ fn compute(
             "the map is {} files behind your HEAD (limit {OVERLAY_CAP})",
             overlay_paths.len()
         ));
-    } else if overlay_paths.iter().any(|path| affects_resolution(path)) {
+    } else if crate::resolution_change::changed_resolution(
+        main_root,
+        &loaded.graph.meta.commit,
+        head,
+        &overlay_paths,
+    )
+    .is_some()
+    {
         partial =
             Some(
             "a tsconfig, package.json, Cargo.toml, composer.json or Python root marker differs from \

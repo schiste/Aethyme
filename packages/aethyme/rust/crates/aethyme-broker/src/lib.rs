@@ -172,6 +172,7 @@ pub mod main_graph;
 pub mod managed_services;
 mod merged_branches;
 pub mod push_related;
+pub(crate) mod resolution_change;
 mod sandbox_context;
 // Opt-in MCP server launching without launcher chains (`aethyme mcp`).
 pub mod mcp;

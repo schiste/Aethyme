@@ -195,3 +195,59 @@ fn php_dynamic_includes_and_external_classes_give_no_edge() {
         .unwrap();
     assert!(external.targets.is_empty());
 }
+
+#[test]
+fn an_overlay_adding_rust_and_php_files_equals_a_full_build() {
+    let common: [(&str, &str); 6] = [
+        ("Cargo.toml", WORKSPACE),
+        ("crates/app/Cargo.toml", APP_TOML),
+        ("crates/app/src/lib.rs", "mod alpha;\nmod beta;\n"),
+        (
+            "crates/app/src/alpha.rs",
+            "use super::beta::Thing;\nuse crate::beta::leaf::L;\n",
+        ),
+        ("composer.json", COMPOSER),
+        (
+            "src/Controller.php",
+            "<?php\nuse App\\Models\\User;\nrequire __DIR__ . '/boot.php';\n",
+        ),
+    ];
+    let added: [(&str, &str); 4] = [
+        ("crates/app/src/beta/mod.rs", "pub mod leaf;\n"),
+        (
+            "crates/app/src/beta/leaf.rs",
+            "pub struct L;\nuse crate::alpha;\n",
+        ),
+        ("src/Models/User.php", "<?php\nnamespace App\\Models;\n"),
+        ("src/boot.php", "<?php\n"),
+    ];
+    let before = build(&common);
+    let all: Vec<(&str, &str)> = common.iter().chain(added.iter()).copied().collect();
+    let expected = build(&all);
+
+    let blobs = all
+        .iter()
+        .map(|(_, content)| (oid_of(content), content.as_bytes().to_vec()))
+        .collect();
+    let mut reader = Fixture { blobs, served: 0 };
+    let configs: HashMap<String, Vec<u8>> = before.config_blobs.iter().cloned().collect();
+    let changes = added
+        .iter()
+        .map(|(path, content)| TreeChange::Upsert {
+            path: (*path).to_string(),
+            oid: oid_of(content),
+            size: content.len() as u64,
+        })
+        .collect();
+    let (patched, _) = overlay_import_map(
+        before,
+        changes,
+        &configs,
+        &BuildOptions::default(),
+        &mut reader,
+    )
+    .unwrap();
+    assert_eq!(edges(&patched), edges(&expected));
+    assert!(reaches(&patched, "crates/app/src/alpha.rs").contains("crates/app/src/beta/leaf.rs"));
+    assert!(reaches(&patched, "src/Controller.php").contains("src/Models/User.php"));
+}

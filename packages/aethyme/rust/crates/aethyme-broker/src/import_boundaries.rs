@@ -70,7 +70,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use aethyme_graph_indexer::import_map::{
-    BlobReader, MAX_PARSE_BYTES, affects_resolution, extract_refs_checked, lang_of,
+    BlobReader, MAX_PARSE_BYTES, extract_refs_checked, lang_of,
 };
 use aethyme_graph_storage::main_graph::{EdgeKind, ImportMap, Lang};
 use serde::{Deserialize, Serialize};
@@ -674,11 +674,14 @@ fn compute_inner(
             std::iter::once(path.as_str()).chain(source)
         })
     };
-    if let Some(config) = touched_paths().find(|path| affects_resolution(path)) {
+    let touched: Vec<&str> = touched_paths().collect();
+    if let Some(config) =
+        crate::resolution_change::changed_resolution(main_root, &base, head, &touched)
+    {
         return Err(Stop::Unknown(format!(
             "the change touches `{}`, a tsconfig, package.json, Cargo.toml, composer.json or Python root marker that \
              changes how every file resolves",
-            printable(config)
+            printable(&config)
         )));
     }
 
@@ -736,10 +739,8 @@ fn compute_inner(
             to_head.len()
         )));
     }
-    if to_head
-        .iter()
-        .any(|entry| affects_resolution(entry.path.as_str()))
-    {
+    let head_paths: Vec<&str> = to_head.iter().map(|entry| entry.path.as_str()).collect();
+    if crate::resolution_change::changed_resolution(main_root, &base, head, &head_paths).is_some() {
         return Err(Stop::Unknown(
             "the change touches a tsconfig, package.json, Cargo.toml, composer.json or Python root marker that changes how \
              every file resolves"
@@ -752,9 +753,9 @@ fn compute_inner(
             to_base.len()
         )));
     }
-    if to_base
-        .iter()
-        .any(|entry| affects_resolution(entry.path.as_str()))
+    let base_paths: Vec<&str> = to_base.iter().map(|entry| entry.path.as_str()).collect();
+    if crate::resolution_change::changed_resolution(main_root, &graph_commit, &base, &base_paths)
+        .is_some()
     {
         return Err(Stop::Unavailable(
             "a tsconfig, package.json, Cargo.toml, composer.json or Python root marker changed on the default branch since \
