@@ -177,6 +177,10 @@ pub const ADVANCED_VERBS: &[(&str, &str)] = &[
         "build or inspect the default branch's import/test/doc map",
     ),
     (
+        "proof",
+        "plan, run, gate and measure budgeted proofs of changed symbols",
+    ),
+    (
         "main-checkout",
         "rescue a stuck primary checkout: save all local work, then move it",
     ),

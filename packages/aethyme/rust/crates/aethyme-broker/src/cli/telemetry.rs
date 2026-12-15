@@ -60,6 +60,7 @@ pub(super) const KNOWN_COMMAND_WORDS: &[&str] = &[
     "export",
     "main-graph",
     "build",
+    "proof",
     "resources",
     "console",
     "prepare",
@@ -901,6 +902,9 @@ pub(super) fn command_records_metric(args: &[String]) -> bool {
         // A status read stays quiet; a build is the lane, and its own row is
         // how the build's time is attributed (see cross-process-consumers.md).
         Some("main-graph") => args.get(1).map(String::as_str) != Some("status"),
+        // Every proof verb records its row: plan, check and stats are cheap,
+        // and the row is how the lane's own cost is measured.
+        Some("proof") => true,
         Some("report") => args.get(1).map(String::as_str) == Some("file"),
         Some("quality-report") => args.get(1).map(String::as_str) != Some("plan"),
         Some("issues" | "outcomes") => true,

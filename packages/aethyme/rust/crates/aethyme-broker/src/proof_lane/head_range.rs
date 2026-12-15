@@ -106,5 +106,5 @@ fn map_line(hunks: &[Hunk], line: u32, is_end: bool) -> i64 {
 pub fn head_range(hunks: &[Hunk], start: u32, end: u32) -> Option<(u32, u32)> {
     let head_start = map_line(hunks, start, false);
     let head_end = map_line(hunks, end, true);
-    (head_start >= 1 && head_end >= head_start).then(|| (head_start as u32, head_end as u32))
+    (head_start >= 1 && head_end >= head_start).then_some((head_start as u32, head_end as u32))
 }

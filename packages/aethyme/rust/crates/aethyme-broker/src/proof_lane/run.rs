@@ -212,6 +212,7 @@ pub fn execute(
             run.outcome.as_str(),
             Duration::from_millis(run.wall_ms),
         );
+        remove_build_caches(&out_dir);
         let mut finished = row(config, plan, candidate, run, crate::clock::epoch_ms());
         if finished.report_path.is_none() {
             finished.report_path = Some(out_dir.display().to_string());
@@ -220,6 +221,24 @@ pub fn execute(
         rows.push(finished);
     }
     rows
+}
+
+/// Drop Lean build caches (`.lake`, tens of MB each) an adapter left in its
+/// output directory; the report, result and logs are kept.
+fn remove_build_caches(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            if entry.file_name() == ".lake" {
+                let _ = std::fs::remove_dir_all(&path);
+            } else {
+                remove_build_caches(&path);
+            }
+        }
+    }
 }
 
 /// Export `head` into a fresh directory under `scratch` (`git archive`).

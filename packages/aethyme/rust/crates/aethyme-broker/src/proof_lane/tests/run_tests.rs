@@ -108,6 +108,10 @@ fn fake_adapter_outcomes_become_ledger_rows() {
         ),
         (100, 20, 3)
     );
+    // The Lean build cache is dropped; the proof itself is kept.
+    let proved_dir = Path::new(rows[1].report_path.as_deref().unwrap());
+    assert!(proved_dir.join("proof/Proof.lean").is_file());
+    assert!(!proved_dir.join(".lake").exists());
     assert_eq!(rows[2].report_path.as_deref(), Some("REPORT.md"));
     assert!(
         rows[3]

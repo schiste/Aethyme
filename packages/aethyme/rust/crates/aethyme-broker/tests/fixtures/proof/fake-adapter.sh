@@ -18,6 +18,8 @@ mode="$(sed -n 's/.*"symbol_identity": "\([a-z_]*\)".*/\1/p' "$target")"
 result="$out/result.json"
 case "$mode" in
   proved)
+    mkdir -p "$out/.lake/build" "$out/proof"
+    printf 'lean\n' >"$out/proof/Proof.lean"
     printf '%s\n' '{"schema":"aethyme.proof-result/v1","outcome":"proved","replayed":false,"tokens":{"input":100,"output":20},"compiles":3,"report_path":null,"scope":"wp","unchecked":[],"assumptions":["callee contract: helper returns >= 0"]}' >"$result"
     ;;
   refuted_replayed)
