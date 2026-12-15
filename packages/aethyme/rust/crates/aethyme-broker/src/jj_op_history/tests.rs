@@ -1042,6 +1042,25 @@ fn a_recently_used_workspace_is_not_advanced() {
     assert_eq!(fixture.recorded("second"), b);
 }
 
+/// A working copy locked by a JJ command is left alone and keeps its pin.
+#[test]
+fn a_locked_working_copy_is_not_advanced() {
+    let (fixture, [_, b, _, _]) = idle_candidate();
+    make_idle(&fixture, "second");
+    let lock = fixture
+        .root_of("second")
+        .join(".jj/working_copy/working_copy.lock");
+    let held = std::fs::File::create(&lock).unwrap();
+    held.lock().unwrap();
+
+    let (pinned, summary) = pins_of_pass(&fixture);
+
+    assert_eq!(summary.workspaces_advanced, 0, "{summary:?}");
+    assert!(pinned.contains(&b), "{pinned:?}");
+    assert_eq!(fixture.recorded("second"), b);
+    drop(held);
+}
+
 /// A dry run counts the advance and writes nothing.
 #[test]
 fn a_dry_run_counts_an_advance_without_writing() {

@@ -4,7 +4,9 @@
 //! left idle for days pins the whole history. A workspace whose
 //! working-copy commit is the same in its recorded operation's view and in
 //! the head's view is not stale: JJ itself records the newer operation the
-//! next time any command runs there, without touching a file. Doing that
+//! next time a command that snapshots runs there (any command without
+//! `--ignore-working-copy` or `--at-op`), rewriting only the `checkout` file
+//! and no working-copy file. Doing that
 //! write ahead of time (under the working copy's own lock, only when the
 //! checkout still names the operation read before, and only for a checkout
 //! idle for [`ADVANCE_IDLE_AFTER`]) frees the history below it. A workspace
@@ -84,6 +86,9 @@ pub(super) fn advance_all(
     let mut views: HashMap<String, Option<BTreeMap<String, Vec<u8>>>> = HashMap::new();
     let deadline = Instant::now() + ADVANCE_BUDGET;
     for workspace in workspaces.iter_mut() {
+        if settings.mode == Mode::Apply && Instant::now() >= deadline {
+            break;
+        }
         if &workspace.operation == head || !reachable.operations.contains(&workspace.operation) {
             continue;
         }
