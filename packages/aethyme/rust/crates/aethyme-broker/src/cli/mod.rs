@@ -28,6 +28,7 @@ mod main_graph;
 mod merge_chain;
 mod proof;
 mod proof_check;
+mod proof_comment;
 mod proof_input;
 mod proof_render;
 mod render;
@@ -569,6 +570,7 @@ Usage:
   aethyme broker proof check [--head <rev>] [--json]
   aethyme broker proof status [--session <id>] [--head <rev>] [--json]
   aethyme broker proof stats [--window <N>d] [--json]
+  aethyme broker proof comment --session <id> [--pr <number>] [--json]
       The proof lane ([proof] in .aethyme/config.toml, off by default; an
       unused lane costs one config read). plan maps the session's change onto
       graph units, keeps callables under risk_paths, drops symbols whose head
@@ -583,7 +585,11 @@ Usage:
       that is byte-identical at head; unknown, stale and unavailable inputs
       never block. status lists the latest outcome per symbol, fresh or
       stale, and today's budget use; stats reports totals and the kill
-      verdict (continue, disable or insufficient_data).
+      verdict (continue, disable or insufficient_data). comment renders the
+      session's ledger rows, today's budget use and the kill state as one
+      pull request comment, edited in place (hidden marker), through the
+      coordinated gh write path; [proof] comment_on_pr posts it after a
+      detached run.
   aethyme broker note send --session <sender> --to-session <recipient> --message <text> [--json]
   aethyme broker note send --from automation:<name> --to-session <recipient> --message <text> [--fingerprint <key>] [--json]
   aethyme broker note list --session <recipient> [--json]

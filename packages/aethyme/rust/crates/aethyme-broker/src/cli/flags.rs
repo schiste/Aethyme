@@ -643,6 +643,7 @@ pub(super) const FLAG_RULES: &[(&str, &[&str])] = &[
     ("proof check", &["--head"]),
     ("proof status", &["--session", "--head"]),
     ("proof stats", &["--window"]),
+    ("proof comment", &["--session", "--pr"]),
     ("train", &[]),
     (
         "insights",

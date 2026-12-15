@@ -3,6 +3,7 @@
 //! A disabled lane answers from the config alone: no broker open, no ledger.
 
 use super::proof_check::run_check;
+use super::proof_comment::{post, run_comment};
 use super::proof_input::{main_root, request, request_disabled, session_facts};
 use super::proof_render::{render_plan, render_run, render_status};
 use super::*;
@@ -64,7 +65,7 @@ pub(super) fn run_proof(parsed: Parsed) -> Result<(), UsageError> {
         .map(String::as_str)
         .ok_or_else(|| {
             UsageError::Message(
-                "proof requires an action: plan, run, check, status or stats".into(),
+                "proof requires an action: plan, run, check, status, stats or comment".into(),
             )
         })?;
     if parsed.positional.len() > 1 {
@@ -74,6 +75,9 @@ pub(super) fn run_proof(parsed: Parsed) -> Result<(), UsageError> {
     }
     if action == "check" {
         return run_check(&parsed);
+    }
+    if action == "comment" {
+        return run_comment(&parsed);
     }
     let cwd = std::env::current_dir()
         .map_err(|err| UsageError::Message(format!("cannot resolve cwd: {err}")))?;
@@ -131,7 +135,17 @@ pub(super) fn run_proof(parsed: Parsed) -> Result<(), UsageError> {
                 report.swept_run_dirs,
                 (report.pending_recorded, report.pending_claimed),
             );
-            print(parsed.json, &report, || render_run(&report))
+            print(parsed.json, &report, || render_run(&report))?;
+            if config.comment_on_pr && !parsed.dry_run && report.status == "completed" {
+                crate::warn_unrecorded(
+                    "post the proof lane comment",
+                    post(&config, &main_root, session_id, None).map_err(|error| match error {
+                        UsageError::Message(message) | UsageError::Exit { message, .. } => message,
+                        UsageError::Help | UsageError::SilentExit(_) => "refused".to_string(),
+                    }),
+                );
+            }
+            Ok(())
         }
         "status" => {
             let checkout = match parsed.session {
@@ -163,7 +177,7 @@ pub(super) fn run_proof(parsed: Parsed) -> Result<(), UsageError> {
             })
         }
         other => Err(UsageError::Message(format!(
-            "unknown proof action {other:?} — expected plan, run, check, status or stats"
+            "unknown proof action {other:?} — expected plan, run, check, status, stats or comment"
         ))),
     }
 }

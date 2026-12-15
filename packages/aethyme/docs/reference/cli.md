@@ -1157,6 +1157,7 @@ a reason.
 - `aethyme broker advanced proof check [--head <rev>] [--json]`
 - `aethyme broker advanced proof status [--session <id>] [--head <rev>] [--json]`
 - `aethyme broker advanced proof stats [--window <N>d] [--json]`
+- `aethyme broker advanced proof comment --session <id> [--pr <number>] [--json]`
 - `aethyme broker advanced note send --session <sender> --to-session <recipient> --message <text> [--json]`
 - `aethyme broker advanced note send --from automation:<name> --to-session <recipient> --message <text> [--fingerprint <key>] [--json]`
 - `aethyme broker advanced note list --session <recipient> [--json]`
@@ -1208,6 +1209,7 @@ alone, writes nothing, and `broker status` shows no proof row.
 enabled = false
 adapter = "packages/aethyme/scripts/adapters/code-proof-breeze.sh"  # repository-relative, executable
 run_on_push = false          # detached `proof run` after `broker push`; never waits
+comment_on_pr = false        # detached `proof run` then posts/updates the PR comment
 risk_paths = []              # globs; empty selects nothing
 
 [proof.budget]
@@ -1262,6 +1264,23 @@ Unknown keys and out-of-range values are load errors (`max_targets_per_pr`
   `{"status": "disabled"}` or `{"status": "skipped", "reason": ...}`; the push
   never waits and never fails because of it. `AETHYME_PROOF_BACKGROUND=0` keeps
   detached runs from starting.
+- `proof comment --session <id> [--pr <number>]` renders one markdown summary
+  of the session's ledger rows (newest row per symbol and digest: lane,
+  symbol, outcome, assumptions count, tokens, replayed yes/no), today's run
+  and token use against the budget, and the kill-criteria verdict, and
+  upserts it on the session's pull request (`--pr` overrides the recorded
+  one). The comment is identified by the hidden marker
+  `<!-- aethyme:proof-lane -->`: the first comment carrying it is edited in
+  place, otherwise one is created, and an identical body writes nothing. The
+  comments are read with `gh pr view --json comments`; the write is a
+  coordinated GitHub operation (`gh pr comment` or a PATCH of the comment,
+  recorded in the operations journal). A marked comment whose REST id cannot
+  be read is refused rather than duplicated. With `[proof] comment_on_pr =
+  true` the detached `proof run` posts or updates it after it finishes (a
+  failure is a warning in its log). `--json` (`aethyme.proof-comment/v1`):
+  `status` (`created`, `updated`, `unchanged` or `disabled`), `repository`,
+  `pr`, `operation_id`. A disabled lane answers `disabled` from the config
+  alone.
 - `proof check` is the gate. It exits 1 only when a ledger row with outcome
   `refuted` and `replayed: true` (the latest decisive row for its symbol and
   digest) matches bytes present at `--head` (default `HEAD`): first at the

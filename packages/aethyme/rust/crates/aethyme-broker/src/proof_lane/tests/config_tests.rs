@@ -80,3 +80,13 @@ fn load_reads_the_main_checkout_config() {
     .unwrap();
     assert!(ProofConfig::load(dir.path()).is_err());
 }
+
+#[test]
+fn comment_on_pr_is_off_unless_asked_for() {
+    assert!(!parse("[proof]\nenabled = true\n").unwrap().comment_on_pr);
+    assert!(
+        parse("[proof]\nenabled = true\ncomment_on_pr = true\n")
+            .unwrap()
+            .comment_on_pr
+    );
+}
