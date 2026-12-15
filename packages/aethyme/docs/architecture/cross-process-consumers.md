@@ -8021,7 +8021,8 @@ The task and behavior intents of `explore` (including `auto`) answer with the ra
 - Span `proof_ledger_load`: reading `.aethyme/run/proof-ledger.ndjson`. Span `proof_ledger_append`: one locked append (budget refusals in one write, then one per finished target).
 - Span `proof_admission`: computing today's and the PR's budget usage from the ledger.
 - Span `proof_target_run`: one adapter invocation, to exit or deadline kill. Attachment `proof_target_outcome` (via `add_keyed`): per outcome (`proved`, `refuted`, `unknown`, `error`), `count`, `total_ms`, `max_ms`.
+- Span `proof_runs_sweep`: at the start of each `proof run` (after the run lock), deleting report directories under `.aethyme/run/proof-runs/` whose mtime is over 24 hours old; bounded to 1024 entries, never follows a symlink, never touches the ledger. The count removed is the `swept_run_dirs` field of the run's JSON and of the command-metric details.
 - Span `proof_check`: matching replayed refutations against head file contents. Span `proof_stats`: the window totals and kill verdict.
-- Command-metric details on `proof` rows: `targets`, `skipped_by_reason` (reason to count), `outcomes` (outcome to count), `tokens_in`, `tokens_out`, `compiles`. Every `proof` verb records a row.
+- Command-metric details on `proof` rows: `targets`, `skipped_by_reason` (reason to count), `outcomes` (outcome to count), `tokens_in`, `tokens_out`, `compiles`, `swept_run_dirs`. Every `proof` verb records a row.
 - `broker push` phase `proof_on_push` (in `phase_timings_ms`): the config read and, when enabled, the detached spawn.
 - No paths, symbol names, node refs, sessions or revisions appear in span names, keys or details.

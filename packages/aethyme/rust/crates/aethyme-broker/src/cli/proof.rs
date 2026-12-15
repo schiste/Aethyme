@@ -77,7 +77,11 @@ fn request(parsed: &Parsed, main_root: &Path, cwd: &Path) -> Result<ProofRequest
     })
 }
 
-fn metric_details(plan: Option<&proof_lane::ProofPlan>, rows: &[proof_lane::LedgerRow]) {
+fn metric_details(
+    plan: Option<&proof_lane::ProofPlan>,
+    rows: &[proof_lane::LedgerRow],
+    swept_run_dirs: u64,
+) {
     let mut outcomes = std::collections::BTreeMap::<&str, u64>::new();
     for row in rows {
         *outcomes.entry(row.outcome.as_str()).or_default() += 1;
@@ -89,6 +93,7 @@ fn metric_details(plan: Option<&proof_lane::ProofPlan>, rows: &[proof_lane::Ledg
         "tokens_in": rows.iter().map(|row| row.tokens.input).sum::<u64>(),
         "tokens_out": rows.iter().map(|row| row.tokens.output).sum::<u64>(),
         "compiles": rows.iter().map(|row| row.compiles).sum::<u64>(),
+        "swept_run_dirs": swept_run_dirs,
     }));
 }
 
@@ -135,7 +140,7 @@ pub(super) fn run_proof(parsed: Parsed) -> Result<(), UsageError> {
             } else {
                 proof_lane::plan(&config, &request_disabled(&main_root), 0)
             };
-            metric_details(Some(&plan), &[]);
+            metric_details(Some(&plan), &[], 0);
             print(parsed.json, &plan, || render_plan(&plan))
         }
         "run" => {
@@ -170,7 +175,7 @@ pub(super) fn run_proof(parsed: Parsed) -> Result<(), UsageError> {
                 &request(&parsed, &main_root, &cwd)?,
                 parsed.dry_run,
             );
-            metric_details(report.plan.as_ref(), &report.rows);
+            metric_details(report.plan.as_ref(), &report.rows, report.swept_run_dirs);
             print(parsed.json, &report, || render_run(&report))
         }
         "check" => {

@@ -27,6 +27,7 @@ mod plan;
 mod run;
 mod stats;
 mod status;
+mod sweep;
 #[cfg(test)]
 mod tests;
 

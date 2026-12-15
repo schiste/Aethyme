@@ -6,6 +6,7 @@ mod config_tests;
 mod plan_tests;
 mod run_tests;
 mod stats_tests;
+mod sweep_tests;
 
 use std::path::Path;
 

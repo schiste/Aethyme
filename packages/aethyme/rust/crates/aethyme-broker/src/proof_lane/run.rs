@@ -42,6 +42,8 @@ pub struct ProofRunReport {
     pub status: &'static str,
     pub plan: Option<ProofPlan>,
     pub rows: Vec<LedgerRow>,
+    /// Report directories older than 24 hours removed at the start of this run.
+    pub swept_run_dirs: u64,
     pub error: Option<String>,
 }
 
@@ -52,6 +54,7 @@ impl ProofRunReport {
             status,
             plan: None,
             rows: Vec::new(),
+            swept_run_dirs: 0,
             error: None,
         }
     }
@@ -290,10 +293,12 @@ pub fn run(config: &ProofConfig, request: &ProofRequest, dry_run: bool) -> Proof
             return report;
         }
     };
+    let swept = super::sweep::sweep_old_runs(&request.main_root, std::time::SystemTime::now());
     let plan = plan(config, request, crate::clock::epoch_ms());
     let mut report = ProofRunReport::bare(if dry_run { "dry_run" } else { "completed" });
+    report.swept_run_dirs = swept;
     if !dry_run {
-        let output_root = request.main_root.join(".aethyme/run/proof-runs");
+        let output_root = request.main_root.join(super::sweep::RUNS_DIR);
         let checkout = match (plan.targets.is_empty(), plan.head.as_deref()) {
             (false, Some(head)) => match export_head(&request.checkout, head, &request.scratch) {
                 Ok(checkout) => Some(checkout),
