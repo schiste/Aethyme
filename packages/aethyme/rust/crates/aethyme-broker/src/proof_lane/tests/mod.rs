@@ -1,6 +1,7 @@
 //! Proof lane tests. Shared fixtures: a ledger row builder, a Git repository
 //! in a temporary directory, and the hermetic fake adapter.
 
+mod adapter_tests;
 mod check_tests;
 mod config_tests;
 mod ledger_tests;
@@ -38,6 +39,7 @@ pub(super) fn row(node_ref: &str, digest: &str, outcome: ProofOutcome, ts_ms: i6
             input: 1_000,
             output: 500,
         },
+        tokens_estimated: false,
         wall_ms: 10,
         compiles: 1,
         report_path: None,

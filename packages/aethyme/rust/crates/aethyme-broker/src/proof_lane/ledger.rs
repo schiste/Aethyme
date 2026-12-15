@@ -34,6 +34,10 @@ pub struct LedgerRow {
     pub outcome: ProofOutcome,
     pub replayed: bool,
     pub tokens: TokenUsage,
+    /// `tokens` is the per-target cap charged because the run was not
+    /// decisive and reported none, not a measurement.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tokens_estimated: bool,
     pub wall_ms: u64,
     pub compiles: u64,
     pub report_path: Option<String>,

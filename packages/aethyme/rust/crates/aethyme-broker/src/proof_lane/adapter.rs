@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use super::guard::kill_group;
+use super::guard::{kill_group, log_over_cap, truncate_log};
 use super::ledger::{ProofOutcome, TokenUsage};
-use super::result::read_result;
+use super::result::{charge_estimate, read_result};
 
 pub const TARGET_SCHEMA: &str = "aethyme.proof-adapter/v1";
 pub const RESULT_SCHEMA: &str = "aethyme.proof-result/v1";
@@ -45,6 +45,8 @@ pub struct AdapterRun {
     pub outcome: ProofOutcome,
     pub replayed: bool,
     pub tokens: TokenUsage,
+    /// The tokens are the per-target cap charged to a run that reported none.
+    pub tokens_estimated: bool,
     pub compiles: u64,
     pub report_path: Option<String>,
     pub assumptions: Vec<String>,
@@ -59,6 +61,7 @@ impl AdapterRun {
             outcome,
             replayed: false,
             tokens: TokenUsage::default(),
+            tokens_estimated: false,
             compiles: 0,
             report_path: None,
             assumptions: Vec::new(),
@@ -125,23 +128,50 @@ pub fn run_adapter(
             );
         }
     };
+    let mut run = supervise(&mut child, out_dir, started, wall);
+    charge_estimate(&mut run, target.budget.max_tokens);
+    run
+}
+
+/// Wait for the adapter, enforcing the wall deadline and the log cap, then
+/// read its result. The process group is killed on every exit, so a
+/// grandchild an adapter left behind does not outlive the target.
+fn supervise(
+    child: &mut std::process::Child,
+    out_dir: &Path,
+    started: Instant,
+    wall: Duration,
+) -> AdapterRun {
+    let elapsed_ms = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let deadline = started + wall;
+    let log = out_dir.join("adapter.log");
     loop {
+        if log_over_cap(&log) {
+            kill_group(child.id());
+            let _ = child.wait();
+            truncate_log(&log);
+            return AdapterRun::failed(
+                ProofOutcome::Error,
+                "adapter.log grew past 1 MiB".into(),
+                elapsed_ms(),
+            );
+        }
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(_)) => {
+                kill_group(child.id());
+                break;
+            }
             Ok(None) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(50));
             }
             _ => {
                 kill_group(child.id());
                 let _ = child.wait();
-                return AdapterRun::failed(
-                    ProofOutcome::Unknown,
-                    "timeout".into(),
-                    elapsed_ms(started),
-                );
+                truncate_log(&log);
+                return AdapterRun::failed(ProofOutcome::Unknown, "timeout".into(), elapsed_ms());
             }
         }
     }
-    read_result(out_dir, elapsed_ms(started))
+    truncate_log(&log);
+    read_result(out_dir, elapsed_ms())
 }
