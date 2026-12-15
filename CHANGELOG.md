@@ -4,6 +4,16 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.257] - 2026-12-15
+
+- The JJ orphan-workspace lane now forgets a workspace whose directory exists
+  but holds no JJ working copy (`<path>/.jj/working_copy`). A checkout path
+  reused later as a plain Git worktree kept the old JJ workspace alive, and the
+  operation-history trim stopped on it with `workspace_missing` on every pass,
+  so the busiest repository's operation store grew past 9 GB. The forget still
+  runs under the same workspace lock as `jj workspace add`, and a workspace
+  whose working copy cannot be checked is kept.
+
 ## [0.8.256] - 2026-12-14
 
 - The launchd-scheduled `broker gc sweep` no longer runs at launchd's
