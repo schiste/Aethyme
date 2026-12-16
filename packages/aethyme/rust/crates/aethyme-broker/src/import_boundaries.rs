@@ -710,7 +710,7 @@ fn compute_inner(
             .collect();
         return Err(Stop::Unknown(format!(
             "{} file(s) at the pushed head cannot be read in full (over {} bytes, a specifier \
-             over the length limit, or nested too deeply), e.g. {}",
+             over the length limit, an include or class name computed at run time, or nested too deeply), e.g. {}",
             unreadable.len(),
             MAX_PARSE_BYTES,
             shown.join(", ")
@@ -815,6 +815,16 @@ fn compute_inner(
 
     let count = new_imports.len();
     let coverage = scan_languages(&head_map, candidates.iter().map(|(path, _)| *path));
+    // A reference that should name a file of this repository and finds none
+    // might be the import the rule forbids; the check cannot call it clean.
+    let unresolved: usize = coverage.iter().map(|scan| scan.unresolved_local).sum();
+    if count == 0 && unresolved > 0 {
+        return Err(Stop::Unknown(format!(
+            "{unresolved} import(s) in the changed files name something of this repository that \
+             the import map cannot find (a missing module or include, a path outside the package, \
+             or a root no manifest declares)"
+        )));
+    }
     Ok(ImportBoundaryFinding {
         status: if count == 0 {
             ImportCheckStatus::Clean

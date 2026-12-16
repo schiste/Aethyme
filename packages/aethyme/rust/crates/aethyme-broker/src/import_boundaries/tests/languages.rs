@@ -218,3 +218,40 @@ fn a_changed_psr4_map_is_unknown_and_other_composer_edits_are_not() {
     let finding = check_with(&fixture, &head, &policy);
     assert_eq!(finding.status, ImportCheckStatus::Violations, "{finding:?}");
 }
+
+#[test]
+fn a_rust_path_nothing_declares_is_unknown_not_clean() {
+    let policy = policy_over(RUST_GROUPS, "[\"web\", \"db\"]");
+    for source in [
+        "use mystery::Thing;\n",
+        "fn f() { let _ = hidden::crate_fn(); }\n",
+        "mod ghost;\n",
+        "include!(\"../../../outside/gen.rs\");\n",
+    ] {
+        let fixture = rust_fixture();
+        let head = fixture.branch(&[("crates/web/src/bad.rs", source)]);
+        let finding = check_with(&fixture, &head, &policy);
+        assert_eq!(
+            finding.status,
+            ImportCheckStatus::Unknown,
+            "{source}: {finding:?}"
+        );
+    }
+    // A standard-library path stays clean; so does a declared dependency.
+    let fixture = rust_fixture();
+    let head = fixture.branch(&[("crates/web/src/ok.rs", "use std::fmt;\nuse crate::bad;\n")]);
+    let finding = check_with(&fixture, &head, &policy);
+    assert_ne!(finding.status, ImportCheckStatus::Unknown, "{finding:?}");
+}
+
+#[test]
+fn a_rust_path_expression_across_a_forbidden_direction_is_reported() {
+    let policy = policy_over(RUST_GROUPS, "[\"web\", \"db\"]");
+    let fixture = rust_fixture();
+    let head = fixture.branch(&[(
+        "crates/web/src/bad.rs",
+        "fn f() { let _ = my_db::query::Q::new(); }\n",
+    )]);
+    let finding = check_with(&fixture, &head, &policy);
+    assert_eq!(finding.status, ImportCheckStatus::Violations, "{finding:?}");
+}

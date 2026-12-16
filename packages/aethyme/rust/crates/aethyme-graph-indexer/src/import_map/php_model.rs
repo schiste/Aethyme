@@ -23,65 +23,84 @@ impl PhpModel {
             .collect();
         paths.sort();
         for path in paths {
-            let Some(manifest) = json_of(&configs[path]) else {
-                continue;
-            };
-            for section in ["autoload", "autoload-dev"] {
-                let Some(map) = manifest.pointer(&format!("/{section}/psr-4")) else {
-                    continue;
-                };
-                for (prefix, target) in map.as_object().into_iter().flatten() {
-                    let targets = match target {
-                        serde_json::Value::String(one) => vec![one.as_str()],
-                        serde_json::Value::Array(many) => {
-                            many.iter().filter_map(|value| value.as_str()).collect()
-                        }
-                        _ => Vec::new(),
-                    };
-                    for directory in targets {
-                        let joined = join(dirname(path), directory.trim_end_matches('/'));
-                        if let Some(dir) = normalize(&joined) {
-                            psr4.push((prefix.clone(), dir));
-                        }
-                    }
-                }
-            }
+            psr4.extend(psr4_of(path, &configs[path]).unwrap_or_default());
         }
         psr4.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.cmp(b)));
         Self { psr4 }
     }
 
+    /// `(target, unresolved-local)`: a path or class that should name a file
+    /// of this repository (an include, or a class under a PSR-4 prefix) and
+    /// finds none is unresolved-local; a class outside every prefix belongs
+    /// to a dependency or the language.
     pub(super) fn resolve(
         &self,
         lookup: &dyn Fn(&str) -> Option<u32>,
         from: &str,
         reference: &RawRef,
-    ) -> Option<u32> {
+    ) -> (Option<u32>, bool) {
         if reference.names.iter().any(|name| name == INCLUDE) {
-            if reference.spec.starts_with('/') {
-                return None;
-            }
-            let beside = normalize(&join(dirname(from), &reference.spec))?;
-            let from_root = (!reference.spec.starts_with('.'))
-                .then(|| normalize(&reference.spec))
-                .flatten();
-            return [Some(beside), from_root]
-                .into_iter()
-                .flatten()
-                .find_map(|candidate| lookup(&candidate));
+            let found = self.include(lookup, from, &reference.spec);
+            return (found, found.is_none());
         }
         let class = reference.spec.trim_start_matches('\\');
-        self.psr4.iter().find_map(|(prefix, directory)| {
-            let rest = class
-                .strip_prefix(prefix.as_str())?
-                .trim_start_matches('\\');
+        let mut local = false;
+        for (prefix, directory) in &self.psr4 {
+            let Some(rest) = class.strip_prefix(prefix.as_str()) else {
+                continue;
+            };
+            let rest = rest.trim_start_matches('\\');
             if rest.is_empty() {
-                return None;
+                continue;
             }
-            lookup(&join(
-                directory,
-                &format!("{}.php", rest.replace('\\', "/")),
-            ))
-        })
+            local = true;
+            let file = join(directory, &format!("{}.php", rest.replace('\\', "/")));
+            if let Some(found) = lookup(&file) {
+                return (Some(found), false);
+            }
+        }
+        (None, local)
     }
+
+    /// An include path: beside the including file, then from the root.
+    fn include(&self, lookup: &dyn Fn(&str) -> Option<u32>, from: &str, spec: &str) -> Option<u32> {
+        if spec.starts_with('/') {
+            return None;
+        }
+        let beside = normalize(&join(dirname(from), spec));
+        let from_root = (!spec.starts_with('.')).then(|| normalize(spec)).flatten();
+        [beside, from_root]
+            .into_iter()
+            .flatten()
+            .find_map(|candidate| lookup(&candidate))
+    }
+}
+
+/// `(namespace prefix, directory)` of the `autoload` and `autoload-dev` PSR-4
+/// maps of one `composer.json`, directories as repository paths; `None` when
+/// the file cannot be parsed. The resolver and the manifest signature both
+/// read manifests through this.
+pub(super) fn psr4_of(path: &str, bytes: &[u8]) -> Option<Vec<(String, String)>> {
+    let manifest = json_of(bytes)?;
+    let mut entries = Vec::new();
+    for section in ["autoload", "autoload-dev"] {
+        let Some(map) = manifest.pointer(&format!("/{section}/psr-4")) else {
+            continue;
+        };
+        for (prefix, target) in map.as_object()? {
+            let targets = match target {
+                serde_json::Value::String(one) => vec![one.as_str()],
+                serde_json::Value::Array(many) => {
+                    many.iter().filter_map(|value| value.as_str()).collect()
+                }
+                _ => Vec::new(),
+            };
+            for directory in targets {
+                let joined = join(dirname(path), directory.trim_end_matches('/'));
+                entries.extend(normalize(&joined).map(|dir| (prefix.clone(), dir)));
+            }
+        }
+    }
+    entries.sort();
+    Some(entries)
 }

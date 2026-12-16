@@ -60,10 +60,15 @@ mod manifest_signature;
 mod php_extract;
 mod php_include;
 mod php_model;
+mod php_names;
 mod rust_cargo;
 mod rust_dirs;
 mod rust_extract;
+mod rust_items;
 mod rust_model;
+mod rust_nodes;
+mod rust_paths;
+mod rust_use;
 mod rust_walk;
 
 use lang_clock::LangClock;
@@ -244,6 +249,26 @@ thread_local! {
     /// Whether the extraction running on this thread dropped a specifier for
     /// its length. Read through [`extract_refs_checked`].
     static DROPPED_LONG_SPEC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// In `RawRef::names` of a Rust or PHP reference that should have named a file
+/// of this repository (or a dependency it declares) and found nothing: a
+/// missing module or include, a `#[path]` outside the package, a path whose
+/// first segment nothing declares, a class under a PSR-4 prefix with no file.
+/// A boundary check cannot call a file with such a reference clean.
+pub const UNRESOLVED_LOCAL: &str = "unresolved-local";
+
+fn set_unresolved_local(reference: &mut RawRef, flag: bool) {
+    reference.names.retain(|name| name != UNRESOLVED_LOCAL);
+    if flag {
+        reference.names.push(UNRESOLVED_LOCAL.to_string());
+    }
+}
+
+/// Mark the extraction running on this thread as incomplete: it read fewer
+/// references than the file makes. See [`extract_refs_checked`].
+pub(super) fn note_incomplete() {
+    DROPPED_LONG_SPEC.with(|dropped| dropped.set(true));
 }
 
 fn push_ref(refs: &mut Vec<RawRef>, kind: EdgeKind, spec: &str, names: Vec<String>) {
@@ -1282,6 +1307,26 @@ impl<'a> Resolver<'a> {
             .find_map(|candidate| self.file(&candidate))
     }
 
+    /// [`Self::resolve`], and whether the reference should have named a file of
+    /// this repository and found none (see [`UNRESOLVED_LOCAL`]).
+    fn resolve_flagged(&self, from: &str, lang: Lang, reference: &RawRef) -> (Vec<u32>, bool) {
+        let (found, flag) = match lang {
+            Lang::Rust => self.clock.time(lang, || {
+                self.rust.resolve(&|path| self.file(path), from, reference)
+            }),
+            Lang::Php => self.clock.time(lang, || {
+                let (found, flag) = self.php.resolve(&|path| self.file(path), from, reference);
+                (found.into_iter().collect(), flag)
+            }),
+            _ => return (self.resolve(from, lang, reference), false),
+        };
+        let own = self.index.get(from).copied();
+        (
+            found.into_iter().filter(|f| Some(*f) != own).collect(),
+            flag,
+        )
+    }
+
     fn resolve(&self, from: &str, lang: Lang, reference: &RawRef) -> Vec<u32> {
         if reference.kind == EdgeKind::DataRef {
             return self
@@ -1295,15 +1340,7 @@ impl<'a> Resolver<'a> {
                 self.resolve_ts(from, &reference.spec).into_iter().collect()
             }
             Lang::Python => self.resolve_python(from, &reference.spec, &reference.names),
-            Lang::Rust => self.clock.time(lang, || {
-                self.rust.resolve(&|path| self.file(path), from, reference)
-            }),
-            Lang::Php => self.clock.time(lang, || {
-                self.php
-                    .resolve(&|path| self.file(path), from, reference)
-                    .into_iter()
-                    .collect()
-            }),
+            Lang::Rust | Lang::Php => Vec::new(),
             Lang::Markdown => self
                 .resolve_doc(from, &reference.spec)
                 .into_iter()
@@ -1631,7 +1668,9 @@ pub fn build_import_map(
         files.par_iter_mut().for_each(|file| {
             let (path, lang) = (file.path.clone(), file.lang);
             for reference in &mut file.refs {
-                reference.targets = resolver.resolve(&path, lang, reference);
+                let (targets, flag) = resolver.resolve_flagged(&path, lang, reference);
+                reference.targets = targets;
+                set_unresolved_local(reference, flag);
             }
         });
     });
@@ -1996,16 +2035,18 @@ pub fn overlay_import_map(
             &ts_directories,
             (&map.files, &clock),
         );
-        let resolved: Vec<Vec<u32>> = pending
+        let resolved: Vec<(Vec<u32>, bool)> = pending
             .iter()
             .map(|(position, slot)| {
                 let file = &map.files[*position];
-                resolver.resolve(&file.path, file.lang, &file.refs[*slot])
+                resolver.resolve_flagged(&file.path, file.lang, &file.refs[*slot])
             })
             .collect();
         drop(resolver);
-        for ((position, slot), targets) in pending.into_iter().zip(resolved) {
-            map.files[position].refs[slot].targets = targets;
+        for ((position, slot), (targets, flag)) in pending.into_iter().zip(resolved) {
+            let reference = &mut map.files[position].refs[slot];
+            reference.targets = targets;
+            set_unresolved_local(reference, flag);
         }
     }
     stats.resolve = started.elapsed();

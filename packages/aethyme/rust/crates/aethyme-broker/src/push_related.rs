@@ -19,7 +19,9 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use aethyme_graph_indexer::import_map::{BuildOptions, TreeChange, overlay_import_map};
+use aethyme_graph_indexer::import_map::{
+    BlobReader, BuildOptions, TreeChange, is_signed_manifest, overlay_import_map,
+};
 use aethyme_graph_storage::main_graph::{
     EdgeKind, FileClass, ImportMap, Lang, MAX_RELATED_PER_LIST, MainGraph, ScopeWide, reached_rank,
     reason_rank,
@@ -469,7 +471,7 @@ fn overlay_to_head_with(
     raw: &[RawChange],
     readers: Option<OverlayReaders>,
 ) -> Result<(ImportMap, usize), String> {
-    let configs: HashMap<String, Vec<u8>> = map.config_blobs.iter().cloned().collect();
+    let mut configs: HashMap<String, Vec<u8>> = map.config_blobs.iter().cloned().collect();
     let OverlayReaders { mut reader, probe } = match readers {
         Some(readers) => readers,
         None => OverlayReaders::spawn(main_root)?,
@@ -490,6 +492,16 @@ fn overlay_to_head_with(
         .filter_map(|entry| entry.tree_change(&sizes))
         .collect();
     drop(sizes_span);
+    // A manifest the change edits may only differ in what the files it touches
+    // are classified by (a new dependency): read the head's.
+    for entry in raw
+        .iter()
+        .filter(|entry| entry.status != 'D' && is_signed_manifest(&entry.path))
+    {
+        if let Some(blob) = reader.read_blobs(&[entry.oid])?.pop() {
+            configs.insert(entry.path.clone(), blob);
+        }
+    }
     let _patch_span = phase_telemetry::span("push_related_overlay_patch");
     let (patched, stats) = overlay_import_map(
         map,

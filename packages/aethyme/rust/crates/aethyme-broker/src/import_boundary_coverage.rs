@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 
+use aethyme_graph_indexer::import_map::UNRESOLVED_LOCAL;
 use aethyme_graph_storage::main_graph::{EdgeKind, ImportMap, Lang};
 use serde::{Deserialize, Serialize};
 
@@ -56,6 +57,12 @@ pub struct LanguageScan {
     pub imports: usize,
     /// Of those, the ones that resolved to no file of the repository.
     pub unresolved_imports: usize,
+    /// Of those, the references that should have named a file of this
+    /// repository (a missing module, an include outside the package, a root
+    /// nothing declares) and found none. The check cannot call such a file
+    /// clean, so a non-zero count stops it as unknown.
+    #[serde(default)]
+    pub unresolved_local: usize,
 }
 
 /// Per-language counts over `paths`, in the map. Markdown and unparsed files
@@ -79,14 +86,21 @@ pub fn scan_languages<'a>(
             files_scanned: 0,
             imports: 0,
             unresolved_imports: 0,
+            unresolved_local: 0,
         });
         scan.files_scanned += 1;
         for reference in file.refs.iter().filter(|r| counts(r.kind)) {
             scan.imports += 1;
             scan.unresolved_imports += usize::from(reference.targets.is_empty());
+            scan.unresolved_local += usize::from(is_unresolved_local(reference));
         }
     }
     scans.into_values().collect()
+}
+
+/// Whether the resolver marked `reference` unresolved-local.
+pub fn is_unresolved_local(reference: &aethyme_graph_storage::main_graph::RawRef) -> bool {
+    reference.names.iter().any(|name| name == UNRESOLVED_LOCAL)
 }
 
 fn counts(kind: EdgeKind) -> bool {

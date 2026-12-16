@@ -1,22 +1,36 @@
 //! The module tree of the Rust files of a map, read from their `mod x;`
-//! declarations, and the workspace crates `use` can name.
+//! declarations, the workspace crates `use` can name, and what each file
+//! binds by name.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use aethyme_graph_storage::main_graph::{Lang, MapFile};
 
-use super::rust_cargo::{CrateInfo, parse_cargo};
+use super::rust_cargo::{CrateInfo, Dep, parse_cargo};
 use super::rust_dirs::inline_of;
-use super::rust_extract::PATH_ATTR;
+use super::rust_extract::{ALIAS, EXPR, GLOB, PATH_ATTR};
 use super::{file_name, join};
 
 /// A module: the file it lives in and the inline modules within it (`a/b`).
 pub(super) type Node = (u32, String);
 
+/// Names a file binds: modules, `use` leaves and aliases, `extern crate`.
+#[derive(Default)]
+pub(super) struct FileScope {
+    pub names: HashSet<String>,
+    /// `extern crate x as y`: `y` to `x`.
+    pub aliases: HashMap<String, String>,
+    /// `use a::b::*`: the path, which may bring any child of `b` into scope.
+    pub globs: Vec<(String, String)>,
+}
+
 #[derive(Default)]
 pub(super) struct RustModel {
     pub crates: Vec<CrateInfo>,
     pub by_name: HashMap<String, usize>,
+    pub by_dir: HashMap<String, usize>,
+    /// `[workspace.dependencies]` of every manifest that has one.
+    pub workspace_deps: BTreeMap<String, Dep>,
     pub root_paths: HashSet<String>,
     /// `mod x;` declarations: module to child name to the file it names.
     pub children: HashMap<Node, HashMap<String, u32>>,
@@ -28,6 +42,7 @@ pub(super) struct RustModel {
     pub owners: HashSet<u32>,
     /// Path of each Rust file, by index.
     pub paths: HashMap<u32, String>,
+    pub scopes: HashMap<u32, FileScope>,
 }
 
 impl RustModel {
@@ -43,11 +58,16 @@ impl RustModel {
             .collect();
         paths.sort();
         for path in paths {
-            if let Some(krate) = parse_cargo(path, &configs[path]) {
+            let Ok(manifest) = parse_cargo(path, &configs[path]) else {
+                continue;
+            };
+            model.workspace_deps.extend(manifest.workspace_deps);
+            if let Some(krate) = manifest.package {
                 model
                     .by_name
                     .entry(krate.name.clone())
                     .or_insert(model.crates.len());
+                model.by_dir.insert(krate.dir.clone(), model.crates.len());
                 model.root_paths.extend(krate.roots.iter().cloned());
                 model.crates.push(krate);
             }
@@ -69,13 +89,16 @@ impl RustModel {
                 self.paths.insert(index, file.path.clone());
             }
             for reference in &file.refs {
-                let Some(name) = reference.spec.strip_prefix("mod ") else {
-                    continue;
-                };
                 let attr = reference
                     .names
                     .iter()
                     .find_map(|entry| entry.strip_prefix(PATH_ATTR));
+                if !attrs_only {
+                    self.bind(index, reference);
+                }
+                let Some(name) = reference.spec.strip_prefix("mod ") else {
+                    continue;
+                };
                 if attrs_only && attr.is_none() {
                     continue;
                 }
@@ -101,25 +124,27 @@ impl RustModel {
         }
     }
 
-    /// The module `name` inside `node`, declared by `mod name;` or inline.
-    pub(super) fn child(&self, node: &Node, name: &str) -> Option<Node> {
-        if let Some(file) = self
-            .children
-            .get(node)
-            .and_then(|children| children.get(name))
-        {
-            return Some((*file, String::new()));
+    /// What `reference` binds in its file's scope.
+    fn bind(&mut self, index: u32, reference: &aethyme_graph_storage::main_graph::RawRef) {
+        let scope = self.scopes.entry(index).or_default();
+        let spec = reference.spec.as_str();
+        let alias = reference
+            .names
+            .iter()
+            .find_map(|name| name.strip_prefix(ALIAS));
+        if let Some(module) = spec.strip_prefix("mod ") {
+            scope.names.insert(module.to_string());
+        } else if let Some(krate) = spec.strip_prefix("extern crate ") {
+            scope
+                .aliases
+                .insert(alias.unwrap_or(krate).to_string(), krate.to_string());
+        } else if spec.starts_with("include ") || reference.names.iter().any(|n| n == EXPR) {
+        } else if reference.names.iter().any(|name| name == GLOB) {
+            scope
+                .globs
+                .push((inline_of(&reference.names), spec.to_string()));
+        } else if let Some(last) = alias.or_else(|| spec.rsplit("::").next()) {
+            scope.names.insert(last.to_string());
         }
-        let inline = (node.0, join(&node.1, name));
-        self.inline_modules.contains(&inline).then_some(inline)
-    }
-
-    /// The module that contains `node`.
-    pub(super) fn parent_node(&self, node: &Node) -> Option<Node> {
-        if node.1.is_empty() {
-            return self.parent.get(&node.0).cloned();
-        }
-        let up = node.1.rsplit_once('/').map_or("", |(head, _)| head);
-        Some((node.0, up.to_string()))
     }
 }

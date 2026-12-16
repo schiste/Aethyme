@@ -1,10 +1,25 @@
-//! Resolving a Rust reference to a file: `mod x;`, and `use` paths from
-//! `crate`, `self`, `super`, a sibling module or a workspace crate.
+//! Resolving a Rust reference to a file: `mod x;`, `include!`, and paths from
+//! `crate`, `self`, `super`, a sibling module, a glob import, a dependency
+//! of the package or the standard library.
+//!
+//! Each answer is `(targets, unresolved-local)`. A reference is
+//! unresolved-local when it should name something of this repository and
+//! finds nothing: a missing module file, a `#[path]` or `include!` outside the
+//! package, a path whose first segment is neither a local name, a dependency
+//! nor the standard library. The check cannot call such a file clean.
 
 use aethyme_graph_storage::main_graph::RawRef;
 
 use super::rust_dirs::inline_of;
 use super::rust_model::{Node, RustModel};
+use super::rust_nodes::Root;
+
+/// Where a walk starts.
+enum Start {
+    At(Node),
+    /// No file to reach; the flag says whether that is a failure.
+    Nowhere(bool),
+}
 
 impl RustModel {
     pub(super) fn resolve(
@@ -12,54 +27,104 @@ impl RustModel {
         lookup: &dyn Fn(&str) -> Option<u32>,
         from: &str,
         reference: &RawRef,
-    ) -> Vec<u32> {
+    ) -> (Vec<u32>, bool) {
         let Some(index) = lookup(from) else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
         let here: Node = (index, inline_of(&reference.names));
-        if let Some(name) = reference.spec.strip_prefix("mod ") {
-            let found = self
-                .children
-                .get(&here)
-                .and_then(|children| children.get(name));
-            return found.copied().into_iter().collect();
+        let spec = reference.spec.as_str();
+        if let Some(name) = spec.strip_prefix("mod ") {
+            return self.resolve_mod(&here, name, reference);
         }
-        self.walk_use(lookup, &here, &reference.spec)
-            .map(|(file, _)| file)
-            .into_iter()
-            .collect()
-    }
-
-    /// The deepest module the path names; the rest names items inside it.
-    fn walk_use(
-        &self,
-        lookup: &dyn Fn(&str) -> Option<u32>,
-        here: &Node,
-        spec: &str,
-    ) -> Option<Node> {
-        let mut segments = spec.trim_start_matches("::").split("::").peekable();
-        let first = segments.next()?;
-        let mut node: Node = match first {
-            "crate" => (self.root_of(lookup, here.0), String::new()),
-            "self" => here.clone(),
-            "super" => self.parent_node(here)?,
-            name => match self.child(here, name) {
-                Some(child) => child,
-                None => {
-                    let krate = &self.crates[*self.by_name.get(name)?];
-                    (lookup(&krate.roots[0])?, String::new())
-                }
-            },
+        if let Some(file) = spec.strip_prefix("include ") {
+            return self.resolve_include(lookup, from, file);
+        }
+        let path = spec.strip_prefix("extern crate ").unwrap_or(spec);
+        let mut segments = path.trim_start_matches("::").split("::").peekable();
+        let Some(first) = segments.next() else {
+            return (Vec::new(), false);
+        };
+        let mut node = match self.start(lookup, &here, first) {
+            Start::At(node) => node,
+            Start::Nowhere(flag) => return (Vec::new(), flag),
         };
         while first == "super" && segments.peek() == Some(&"super") {
             segments.next();
-            node = self.parent_node(&node)?;
+            let Some(parent) = self.parent_node(&node) else {
+                return (Vec::new(), true);
+            };
+            node = parent;
         }
         for segment in segments {
             match self.child(&node, segment) {
                 Some(child) => node = child,
                 None => break,
             }
+        }
+        (vec![node.0], false)
+    }
+
+    fn start(&self, lookup: &dyn Fn(&str) -> Option<u32>, here: &Node, first: &str) -> Start {
+        let own = self.paths.get(&here.0).map_or("", String::as_str);
+        match first {
+            "crate" => Start::At((self.root_of(lookup, here.0), String::new())),
+            "self" => Start::At(here.clone()),
+            "super" => self
+                .parent_node(here)
+                .map_or(Start::Nowhere(true), Start::At),
+            name => {
+                if let Some(child) = self.child(here, name) {
+                    return Start::At(child);
+                }
+                let scope = self.scopes.get(&here.0);
+                if scope.is_some_and(|scope| scope.names.contains(name)) {
+                    return Start::Nowhere(false);
+                }
+                let crate_name = scope
+                    .and_then(|scope| scope.aliases.get(name))
+                    .map_or(name, String::as_str);
+                match self.dependency(self.crate_of(own), crate_name) {
+                    Root::Workspace(index) => lookup(&self.crates[index].roots[0])
+                        .map_or(Start::Nowhere(false), |root| {
+                            Start::At((root, String::new()))
+                        }),
+                    Root::External => Start::Nowhere(false),
+                    Root::Unknown => {
+                        // A glob import may bring the module into scope.
+                        let imported = scope.into_iter().flat_map(|scope| &scope.globs).find_map(
+                            |(_, spec)| {
+                                self.resolve_glob(lookup, here, spec)
+                                    .and_then(|node| self.child(&node, name))
+                            },
+                        );
+                        match imported {
+                            Some(node) => Start::At(node),
+                            None => {
+                                Start::Nowhere(scope.is_none_or(|scope| scope.globs.is_empty()))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The module a glob import's path names, when it is in this repository.
+    fn resolve_glob(
+        &self,
+        lookup: &dyn Fn(&str) -> Option<u32>,
+        here: &Node,
+        spec: &str,
+    ) -> Option<Node> {
+        let mut segments = spec.trim_start_matches("::").split("::");
+        let mut node = match segments.next()? {
+            "crate" => (self.root_of(lookup, here.0), String::new()),
+            "self" => here.clone(),
+            "super" => self.parent_node(here)?,
+            name => self.child(here, name)?,
+        };
+        for segment in segments {
+            node = self.child(&node, segment)?;
         }
         Some(node)
     }
@@ -79,12 +144,7 @@ impl RustModel {
         if self.root_paths.contains(path) || self.is_root_like(path) {
             return top;
         }
-        let package = self
-            .crates
-            .iter()
-            .filter(|krate| krate.dir.is_empty() || path.starts_with(&format!("{}/", krate.dir)))
-            .max_by_key(|krate| krate.dir.len());
-        package
+        self.crate_of(path)
             .and_then(|krate| krate.roots.iter().find_map(|root| lookup(root)))
             .unwrap_or(top)
     }

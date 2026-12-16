@@ -2657,6 +2657,16 @@ spans they can exceed wall time. The indexer returns them as `BuildStats::rust`,
 threads carry no recorder. `boundary_imports` and `existing` gain `coverage` and
 `warnings` (see `docs/json-contracts.md`); they cost no extra span.
 
+Rust and PHP references now include paths written in code (`crate::a::f()`,
+`dep::T`, macro arguments, `extern crate x as y`; PHP `new`, static calls,
+`instanceof`, type hints, `catch`, `extends`/`implements`, `use function` and
+`use const`). Dependency names, renames and `workspace = true` come from the
+`Cargo.toml` parse, which also produces the resolution signature that
+`resolution_change_compare` compares (a version bump or dependency version edit
+does not degrade a check; the head's manifest is read for classification).
+The Rust walk is iterative with a depth bound, so a deeply nested file marks
+itself incomplete instead of overflowing the stack. No new span.
+
 ### Live target evidence for review routing
 
 The `review_run_snapshot_read` span includes a GitHub GraphQL read of the

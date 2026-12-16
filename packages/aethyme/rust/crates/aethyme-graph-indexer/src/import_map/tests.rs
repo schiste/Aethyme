@@ -1,6 +1,7 @@
 use super::*;
 
 mod rust_php;
+mod rust_refs;
 
 /// A blob store over in-memory fixtures; counts the blobs it serves.
 struct Fixture {
