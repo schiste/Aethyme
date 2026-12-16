@@ -3,7 +3,7 @@ use std::path::Path;
 use super::{commit, repo_with};
 use crate::proof_lane::config::ProofConfig;
 use crate::proof_lane::pending::{self, MAX_AGE_MS, PENDING_SCHEMA, PendingRequest};
-use crate::proof_lane::run::{MAX_EXTRA_PASSES, ProofRequest, run};
+use crate::proof_lane::run::{MAX_EXTRA_PASSES, ProofRequest, run, run_claiming};
 
 fn enabled() -> ProofConfig {
     ProofConfig {
@@ -114,23 +114,25 @@ fn a_stale_pending_request_is_dropped_not_run() {
 fn one_process_runs_at_most_three_extra_passes_and_leaves_the_rest() {
     let (dir, _) = repo_with(&[("src/a.py", "x = 1\n")]);
     let root = dir.path().canonicalize().unwrap();
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let writer = {
-        let (root, stop) = (root.clone(), stop.clone());
-        std::thread::spawn(move || {
-            let mut n = 0u64;
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                n += 1;
-                write_pending(&root, &format!("head-{n}"), 0);
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            write_pending(&root, "head-final", 0);
-        })
-    };
-    let report = run(&enabled(), &request(&root, "HEAD"), false);
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    writer.join().unwrap();
+    // Another trigger keeps leaving a request, as a concurrent writer would.
+    // Each claim removes the file and, in the same step, the next request
+    // arrives: no thread, no sleep, no timing between a claim and the next
+    // write, so the bound is the only thing that can stop the loop.
+    let claims = std::cell::Cell::new(0u64);
+    let next = |n: u64| write_pending(&root, &format!("head-{n}"), 0);
+    next(0);
+    let report = run_claiming(&enabled(), &request(&root, "HEAD"), false, &|ran_head| {
+        let claimed = pending::claim(&root, ran_head, crate::clock::epoch_ms());
+        claims.set(claims.get() + 1);
+        next(claims.get());
+        claimed
+    });
     assert_eq!(report.pending_claimed, MAX_EXTRA_PASSES);
+    assert_eq!(
+        claims.get(),
+        u64::from(MAX_EXTRA_PASSES),
+        "the loop stops at the bound without asking again"
+    );
     assert!(
         pending_file(&root).exists(),
         "the rest waits for the next trigger"
