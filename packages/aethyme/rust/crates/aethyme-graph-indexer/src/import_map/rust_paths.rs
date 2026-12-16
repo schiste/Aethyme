@@ -16,7 +16,7 @@ const PRIMITIVES: [&str; 17] = [
 
 /// Whether a path whose first segment is `first` may name a module or crate:
 /// a keyword root, or a lowercase identifier that is not a primitive type.
-fn may_be_module(first: &str) -> bool {
+pub(super) fn may_be_module(first: &str) -> bool {
     matches!(first, "crate" | "self" | "super")
         || (first.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
             && !PRIMITIVES.contains(&first))
@@ -25,8 +25,14 @@ fn may_be_module(first: &str) -> bool {
 /// A path expression or type path of two or more segments.
 pub(super) fn path_ref(path: &ast::Path, context: &[String], refs: &mut Vec<RawRef>) {
     let mut segments = Vec::new();
+    let mut absolute = false;
     for segment in path.segments() {
-        let Some(token) = segment.syntax().first_token() else {
+        // A leading `::` is a token of the first segment: keep it as a prefix.
+        absolute |= segments.is_empty() && segment.coloncolon_token().is_some();
+        let Some(token) = segment
+            .name_ref()
+            .and_then(|name| name.syntax().first_token())
+        else {
             return;
         };
         segments.push(token.text().to_string());
@@ -36,19 +42,33 @@ pub(super) fn path_ref(path: &ast::Path, context: &[String], refs: &mut Vec<RawR
     }
     let mut names = context.to_vec();
     names.push(EXPR.to_string());
-    push_ref(refs, EdgeKind::Import, &segments.join("::"), names);
+    let prefix = if absolute { "::" } else { "" };
+    push_ref(
+        refs,
+        EdgeKind::Import,
+        &format!("{prefix}{}", segments.join("::")),
+        names,
+    );
 }
 
 /// `ident :: ident ...` runs of a macro's token tree, which the parser does
 /// not read as paths.
 pub(super) fn token_paths(tree: &SyntaxNode, context: &[String], refs: &mut Vec<RawRef>) {
     let mut run: Vec<String> = Vec::new();
-    let flush = |run: &mut Vec<String>, refs: &mut Vec<RawRef>| {
+    let mut absolute = false;
+    let flush = |run: &mut Vec<String>, refs: &mut Vec<RawRef>, absolute: &mut bool| {
         if run.len() >= 2 && may_be_module(&run[0]) {
             let mut names = context.to_vec();
             names.push(EXPR.to_string());
-            push_ref(refs, EdgeKind::Import, &run.join("::"), names);
+            let prefix = if *absolute { "::" } else { "" };
+            push_ref(
+                refs,
+                EdgeKind::Import,
+                &format!("{prefix}{}", run.join("::")),
+                names,
+            );
         }
+        *absolute = false;
         run.clear();
     };
     let mut after_separator = false;
@@ -67,14 +87,18 @@ pub(super) fn token_paths(tree: &SyntaxNode, context: &[String], refs: &mut Vec<
                 if after_separator || run.is_empty() {
                     run.push(token.text().to_string());
                 } else {
-                    flush(&mut run, refs);
+                    flush(&mut run, refs, &mut absolute);
                     run.push(token.text().to_string());
                 }
                 after_separator = false;
                 one_colon = false;
             }
-            SyntaxKind::COLON2 => after_separator = !run.is_empty(),
+            SyntaxKind::COLON2 => {
+                absolute |= run.is_empty();
+                after_separator = !run.is_empty();
+            }
             SyntaxKind::COLON if one_colon => {
+                absolute |= run.is_empty();
                 after_separator = !run.is_empty();
                 one_colon = false;
                 continue;
@@ -84,12 +108,12 @@ pub(super) fn token_paths(tree: &SyntaxNode, context: &[String], refs: &mut Vec<
                 continue;
             }
             _ => {
-                flush(&mut run, refs);
+                flush(&mut run, refs, &mut absolute);
                 after_separator = false;
             }
         }
     }
-    flush(&mut run, refs);
+    flush(&mut run, refs, &mut absolute);
 }
 
 /// `extern crate x [as y];`

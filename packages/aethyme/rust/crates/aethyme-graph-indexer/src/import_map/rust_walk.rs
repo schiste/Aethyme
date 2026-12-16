@@ -39,12 +39,15 @@ impl RustModel {
         if let Some(file) = spec.strip_prefix("include ") {
             return self.resolve_include(lookup, from, file);
         }
+        // `::name` and `extern crate name` reach the extern prelude only: a
+        // local module or an imported item of that name is not the target.
+        let absolute = spec.starts_with("::") || spec.starts_with("extern crate ");
         let path = spec.strip_prefix("extern crate ").unwrap_or(spec);
         let mut segments = path.trim_start_matches("::").split("::").peekable();
         let Some(first) = segments.next() else {
             return (Vec::new(), false);
         };
-        let mut node = match self.start(lookup, &here, first) {
+        let mut node = match self.start(lookup, &here, first, absolute) {
             Start::At(node) => node,
             Start::Nowhere(flag) => return (Vec::new(), flag),
         };
@@ -64,7 +67,13 @@ impl RustModel {
         (vec![node.0], false)
     }
 
-    fn start(&self, lookup: &dyn Fn(&str) -> Option<u32>, here: &Node, first: &str) -> Start {
+    fn start(
+        &self,
+        lookup: &dyn Fn(&str) -> Option<u32>,
+        here: &Node,
+        first: &str,
+        absolute: bool,
+    ) -> Start {
         let own = self.paths.get(&here.0).map_or("", String::as_str);
         match first {
             "crate" => Start::At((self.root_of(lookup, here.0), String::new())),
@@ -73,14 +82,15 @@ impl RustModel {
                 .parent_node(here)
                 .map_or(Start::Nowhere(true), Start::At),
             name => {
-                if let Some(child) = self.child(here, name) {
+                if !absolute && let Some(child) = self.child(here, name) {
                     return Start::At(child);
                 }
                 let scope = self.scopes.get(&here.0);
-                if scope.is_some_and(|scope| scope.names.contains(name)) {
+                if !absolute && scope.is_some_and(|scope| scope.names.contains(name)) {
                     return Start::Nowhere(false);
                 }
                 let crate_name = scope
+                    .filter(|_| !absolute)
                     .and_then(|scope| scope.aliases.get(name))
                     .map_or(name, String::as_str);
                 match self.dependency(self.crate_of(own), crate_name) {
@@ -91,17 +101,19 @@ impl RustModel {
                     Root::External => Start::Nowhere(false),
                     Root::Unknown => {
                         // A glob import may bring the module into scope.
-                        let imported = scope.into_iter().flat_map(|scope| &scope.globs).find_map(
-                            |(_, spec)| {
+                        let imported = scope
+                            .filter(|_| !absolute)
+                            .into_iter()
+                            .flat_map(|scope| &scope.globs)
+                            .find_map(|(_, spec)| {
                                 self.resolve_glob(lookup, here, spec)
                                     .and_then(|node| self.child(&node, name))
-                            },
-                        );
+                            });
                         match imported {
                             Some(node) => Start::At(node),
-                            None => {
-                                Start::Nowhere(scope.is_none_or(|scope| scope.globs.is_empty()))
-                            }
+                            None => Start::Nowhere(
+                                absolute || scope.is_none_or(|scope| scope.globs.is_empty()),
+                            ),
                         }
                     }
                 }

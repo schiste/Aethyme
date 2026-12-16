@@ -57,6 +57,7 @@ use ruff_python_parser::parse_module;
 
 mod lang_clock;
 mod manifest_signature;
+mod php_dynamic;
 mod php_extract;
 mod php_include;
 mod php_model;

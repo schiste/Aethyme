@@ -17,7 +17,7 @@ use ra_ap_syntax::{AstNode, Edition, SourceFile, SyntaxNode};
 
 use super::rust_items::include_ref;
 use super::rust_paths::{extern_crate_ref, path_ref, token_paths};
-use super::rust_use::{path_attr, use_refs};
+use super::rust_use::{attr_refs, path_attr, use_refs};
 use super::{note_incomplete, push_ref};
 
 pub(super) const INLINE: &str = "in:";
@@ -105,7 +105,10 @@ fn visit(
         token_paths(node, &inline, refs);
         return None;
     }
-    // Attributes and visibilities name tools and scopes, not imports.
-    (!ast::Attr::can_cast(node.kind()) && !ast::Visibility::can_cast(node.kind()))
-        .then_some(context)
+    if let Some(attr) = ast::Attr::cast(node.clone()) {
+        attr_refs(&attr, &inline, refs);
+        return None;
+    }
+    // Visibilities name scopes, not imports.
+    (!ast::Visibility::can_cast(node.kind())).then_some(context)
 }

@@ -41,6 +41,7 @@ fn tree(lib: &str) -> ImportMap {
         ("crates/util/Cargo.toml", "[package]\nname = \"my-util\"\n"),
         ("crates/app/src/lib.rs", lib),
         ("crates/app/src/beta.rs", "pub fn val() {}\n"),
+        ("crates/app/src/shared.rs", "pub fn val() {}\n"),
         ("crates/core/src/lib.rs", "pub mod engine;\n"),
         ("crates/core/src/engine.rs", "pub fn run() {}\n"),
         ("crates/util/src/lib.rs", "pub fn u() {}\n"),
@@ -256,4 +257,139 @@ fn a_long_php_include_concatenation_does_not_overflow_the_stack() {
         .join()
         .unwrap();
     assert!(refs.len() <= 1);
+}
+
+#[test]
+fn a_leading_double_colon_skips_local_modules_and_reaches_the_dependency() {
+    // `mod shared;` is a local module named like the workspace dependency.
+    let map = tree("mod shared;\nuse ::shared::u;\nuse shared::val;\nfn f() { ::shared::u(); }\n");
+    let lib = "crates/app/src/lib.rs";
+    assert!(reaches(&map, lib).contains("crates/util/src/lib.rs"));
+    let krate = tree("mod shared;\nextern crate shared;\nfn g() { vec![::shared::u()]; }\n");
+    assert!(reaches(&krate, lib).contains("crates/util/src/lib.rs"));
+    // Only the plain `use shared::val` may name the local module.
+    let local = tree("mod shared;\nuse shared::val;\n");
+    assert!(!reaches(&local, lib).contains("crates/util/src/lib.rs"));
+    // `::name` with no such dependency is unresolved, even beside `mod name;`.
+    let unknown = tree("mod beta;\nuse ::beta::val;\nfn f() { ::beta::val(); }\n");
+    assert!(flagged(&unknown, lib).contains(&"::beta::val".to_string()));
+}
+
+/// Whether `lib` makes `crates/app/src/lib.rs` hold a reference to `spec`.
+fn names_ref(lib: &str, spec: &str) -> bool {
+    let map = tree(lib);
+    let file = &map.files[map.file_index("crates/app/src/lib.rs").unwrap()];
+    file.refs.iter().any(|reference| reference.spec == spec)
+}
+
+#[test]
+fn a_derive_path_is_a_reference() {
+    assert!(names_ref(
+        "#[derive(crate::Foo)]\nstruct A;\n",
+        "crate::Foo"
+    ));
+}
+
+#[test]
+fn a_serde_string_path_is_a_reference() {
+    assert!(names_ref(
+        "#[serde(with = \"crate::x\")]\nstruct A;\n",
+        "crate::x"
+    ));
+}
+
+#[test]
+fn a_custom_attribute_path_and_argument_are_references() {
+    assert!(names_ref("#[crate::marker]\nstruct A;\n", "crate::marker"));
+    assert!(names_ref("#[my_attr(crate::y)]\nstruct A;\n", "crate::y"));
+    // An unknown root in an attribute is unresolved-local, so never Clean.
+    let map = tree("#[my_attr(mystery::y)]\nstruct A;\n");
+    assert_eq!(flagged(&map, "crates/app/src/lib.rs"), vec!["mystery::y"]);
+}
+
+#[test]
+fn tool_and_builtin_attributes_name_no_import() {
+    let lib = "#[allow(clippy::too_many_arguments)]\n#[cfg(feature = \"a::b\")]\n\
+        #[rustfmt::skip]\n#[derive(Debug, Clone)]\n#[doc = \"see crate::x\"]\n\
+        #[deprecated(note = \"use crate::y\")]\n#[repr(C)]\nstruct A;\n";
+    let map = tree(lib);
+    let file = &map.files[map.file_index("crates/app/src/lib.rs").unwrap()];
+    assert!(file.refs.is_empty(), "{:?}", file.refs);
+}
+
+fn php_incomplete(body: &str) -> bool {
+    let source = format!("<?php\n{body}\n");
+    extract_refs_checked("a.php", Lang::Php, source.as_bytes()).1
+}
+
+#[test]
+fn php_dynamic_scopes_make_the_file_incomplete() {
+    for body in [
+        "$c::f();",
+        "(get())::f();",
+        "$c::K;",
+        "(get())::K;",
+        "$o::$p;",
+        "$a instanceof $b;",
+        "$a instanceof (get());",
+    ] {
+        assert!(php_incomplete(body), "{body}");
+    }
+}
+
+#[test]
+fn php_named_scopes_stay_complete() {
+    for body in [
+        "A::f();",
+        "self::f();",
+        "static::K;",
+        "parent::f();",
+        "\\N\\A::$p;",
+        "$a instanceof A;",
+        "$a instanceof \\N\\A;",
+        "class_exists('A\\\\B');",
+        "is_a($o, 'A');",
+        "call_user_func([$this, 'm']);",
+        "call_user_func('strlen', 'x');",
+        "new \\ReflectionClass('A\\\\B');",
+    ] {
+        assert!(!php_incomplete(body), "{body}");
+    }
+}
+
+#[test]
+fn php_class_strings_that_are_not_literals_make_the_file_incomplete() {
+    for body in [
+        "class_exists($x);",
+        "is_subclass_of($o, $parent);",
+        "is_a($o, \"A{$n}\");",
+        "call_user_func($cb);",
+        "call_user_func_array([$obj, 'm'], []);",
+        "new ReflectionClass($x);",
+    ] {
+        assert!(php_incomplete(body), "{body}");
+    }
+}
+
+#[test]
+fn php_literal_class_strings_are_references_to_resolve() {
+    let map = php_tree(
+        "<?php\nnamespace App\\Web;\nclass_exists('App\\\\Models\\\\User');\n\
+         is_subclass_of($o, '\\\\App\\\\Contracts\\\\Renderable');\n\
+         is_a($o, 'App\\\\Errors\\\\Other');\n\
+         call_user_func('App\\\\Web\\\\Util::run');\n\
+         call_user_func_array(['App\\\\Web\\\\Config', 'm'], []);\n\
+         $r = new \\ReflectionClass('App\\\\Web\\\\Base');\n",
+    );
+    assert_eq!(
+        reaches(&map, "src/Web/Page.php"),
+        set(&[
+            "src/Contracts/Renderable.php",
+            "src/Errors/Other.php",
+            "src/Models/User.php",
+            "src/Web/Base.php",
+            "src/Web/Config.php",
+            "src/Web/Util.php",
+        ])
+    );
 }
