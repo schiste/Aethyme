@@ -85,7 +85,10 @@ mkdir -p "$out/replay"
 # inside the sandbox (failIfUnavailable, no unsandboxed fallback), and in
 # dontAsk mode an unlisted Bash refused some commands the sandbox would
 # have contained.
-allowed=(Read Grep Glob Bash "Write(/$out/**)" "Edit(/$out/**)")
+# Only `Edit(...)` rules: Claude Code matches file permission rules on Edit,
+# which covers every file-editing tool (Write too); a `Write(...)` rule is
+# never matched and prints a warning for each (Claude Code 2.1.348).
+allowed=(Read Grep Glob Bash "Edit(/$out/**)")
 # Only these built-in tools exist for the agent; nothing else (web, tasks,
 # MCP, scheduling) is offered.
 tools="Read,Grep,Glob,Bash,Write,Edit"

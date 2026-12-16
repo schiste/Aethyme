@@ -165,6 +165,23 @@ fn every_adapter_and_the_shared_library_pass_shellcheck() {
 }
 
 #[test]
+fn no_adapter_names_a_write_permission_rule() {
+    // Claude Code matches file permission rules on Edit only (it warns that a
+    // Write rule is never matched), so breeze and both libraries carry none.
+    for file in [
+        "code-proof-breeze.sh",
+        "code-proof-flight.sh",
+        "code-proof-cert.sh",
+        "lib/code-proof-common.sh",
+        "lib/code-proof-project.sh",
+    ] {
+        let text = std::fs::read_to_string(adapters().join(file)).unwrap();
+        assert!(!text.contains("\"Write("), "{file} has a Write(...) rule");
+        assert!(!text.contains("+(\"Write("), "{file}");
+    }
+}
+
+#[test]
 fn the_cert_platform_gate_refuses_anything_but_linux_x86_64_with_proofcert() {
     if !has_tools() {
         return;
@@ -309,18 +326,25 @@ fn the_flight_sandbox_denies_the_owners_files_and_the_semantics_tree() {
     // The code under check is read-only; .code-proof is writable.
     assert!(deny_write.contains(&format!("{}/src", work.display())));
     assert!(allow_write.contains(&format!("{}/.code-proof", work.display())));
-    // Permission rules use the absolute `//` form and deny Write and Edit.
+    // Permission rules use the absolute `//` form and are Edit rules only:
+    // Claude Code never matches a `Write(...)` rule (it warns for each), and
+    // an Edit rule covers every file-editing tool.
     let deny = strings(&settings["permissions"]["deny"]);
-    for tool in ["Write", "Edit"] {
+    for owned in ["Props", "pinned"] {
         assert!(
-            deny.contains(&format!("{tool}(/{}/Props/**)", state.display())),
-            "{tool}"
-        );
-        assert!(
-            deny.contains(&format!("{tool}(/{}/pinned/**)", state.display())),
-            "{tool}"
+            deny.contains(&format!("Edit(/{}/{owned}/**)", state.display())),
+            "{owned}"
         );
     }
+    assert!(
+        deny.iter().all(|rule| rule.starts_with("Edit(")),
+        "{deny:?}"
+    );
+    assert!(
+        !settings.to_string().contains("Write("),
+        "no Write(...) rule anywhere"
+    );
+    assert!(!argv.contains("Write("), "no Write(...) rule in the argv");
     assert!(lines.contains(&"--disallowedTools"));
     assert!(lines.contains(&"--permission-mode") && lines.contains(&"dontAsk"));
     // The prompt is several lines of the same argv.

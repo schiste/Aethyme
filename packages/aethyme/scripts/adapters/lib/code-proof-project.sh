@@ -78,22 +78,25 @@ cp_project_session() {
     # (see cp_run_agent's callers in code-proof-breeze.sh for why).
     local state_root="$repo_root/.code-proof"
     local sem="$CODE_PROOF_SKILL_DIR/semantics"
-    allowed=(Read Grep Glob Bash "Write(/$out/**)" "Edit(/$out/**)" "Write(/$state_root/**)" "Edit(/$state_root/**)")
+    # Only `Edit(...)` rules: Claude Code matches file permission rules on Edit,
+    # which covers every file-editing tool; `Write(...)` rules are never
+    # matched and only print a warning.
+    allowed=(Read Grep Glob Bash "Edit(/$out/**)" "Edit(/$state_root/**)")
     local denied=() path
     local write_dirs=("$out" "$state_root")
     local deny_write=()
     for path in ${owner_only[@]+"${owner_only[@]}"}; do
         deny_write+=("$path")
-        denied+=("Write(/$path)" "Edit(/$path)" "Write(/$path/**)" "Edit(/$path/**)")
+        denied+=("Edit(/$path)" "Edit(/$path/**)")
     done
     for path in ${owner_globs[@]+"${owner_globs[@]}"}; do
-        denied+=("Write(/$path)" "Edit(/$path)")
+        denied+=("Edit(/$path)")
     done
     if declare -F cp_lane_protected_dirs >/dev/null; then
         while IFS= read -r path; do
             [ -n "$path" ] || continue
             deny_write+=("$path")
-            denied+=("Write(/$path/**)" "Edit(/$path/**)")
+            denied+=("Edit(/$path/**)")
         done < <(cp_lane_protected_dirs)
     fi
     # The semantics tree (flight): denied unless the config allows extending
@@ -101,15 +104,15 @@ cp_project_session() {
     if [ "$CP_LANE" = "flight" ] && [ -d "$sem" ]; then
         if [ "$allow_semantics" = "true" ]; then
             write_dirs+=("$sem")
-            allowed+=("Write(/$sem/**)" "Edit(/$sem/**)")
+            allowed+=("Edit(/$sem/**)")
         else
             while IFS= read -r path; do
                 [ "${path##*/}" = ".lake" ] && continue
                 deny_write+=("$path")
             done < <(cp_top_level_entries "$sem" ".lake")
-            denied+=("Write(/$sem/**)" "Edit(/$sem/**)")
+            denied+=("Edit(/$sem/**)")
             [ -d "$sem/.lake" ] && write_dirs+=("$sem/.lake")
-            allowed+=("Write(/$sem/.lake/**)" "Edit(/$sem/.lake/**)")
+            allowed+=("Edit(/$sem/.lake/**)")
         fi
     fi
     # The code under check stays exactly as found: every top-level entry of
