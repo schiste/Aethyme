@@ -672,6 +672,7 @@ pub(crate) fn run_pass<P: OpenFileProbe>(
     }
     let started = Instant::now();
     let fallbacks_before = safe_fs::full_sync_fallbacks();
+    let phase = Instant::now();
     let _lock = if options.apply {
         match LaneLock::try_acquire(&environment.host_dir) {
             Ok(Some(lock)) => {
@@ -691,6 +692,7 @@ pub(crate) fn run_pass<P: OpenFileProbe>(
     };
     let index = Index::open(&environment.host_dir)?;
     let layout = environment.layout(config);
+    report.phase("transcripts_index_open", phase.elapsed());
 
     let phase = Instant::now();
     let scan = providers::scan(&layout, &config.providers);
@@ -698,6 +700,7 @@ pub(crate) fn run_pass<P: OpenFileProbe>(
     report.examined = scan.transcripts.len() as u64;
     report.unreadable_entries = scan.unreadable;
     report.scan_truncated = scan.truncated;
+    let phase = Instant::now();
     let roots = Roots::open(environment, &layout, &mut report.warnings);
     if options.apply {
         // Only one run holds the lock, so every temporary file is a dead
@@ -709,6 +712,7 @@ pub(crate) fn run_pass<P: OpenFileProbe>(
             Err(error) => report.warnings.push(error),
         }
     }
+    report.phase("transcripts_reconcile", phase.elapsed());
 
     // Inactivity first, cheapest signal first: the last activity is never
     // older than the modification time, so a recently modified transcript

@@ -4820,6 +4820,7 @@ impl Broker {
                 break;
             }
             if let Some(wait) = wait {
+                let _wait = crate::phase_telemetry::span("checkout_trash_catchup_lane_wait");
                 std::thread::sleep(wait);
             }
         }
