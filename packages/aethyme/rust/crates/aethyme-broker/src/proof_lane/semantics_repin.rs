@@ -53,6 +53,9 @@ pub fn repin(config: &ProofConfig, main_root: &Path) -> RepinReport {
         Err(error) => return refused("lane_busy", Some(error.to_string())),
     };
     let dir = skill.join("semantics");
+    if let Err(error) = super::semantics_build::probe((main_root, &skill), lane) {
+        return refused("semantics_unavailable", Some(error));
+    }
     if let Err(error) = super::semantics_build::build((main_root, &skill), lane, true) {
         return refused("semantics_build_failed", Some(error));
     }

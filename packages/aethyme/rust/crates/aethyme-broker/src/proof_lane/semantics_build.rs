@@ -79,6 +79,44 @@ fn step((semantics, log): (&Path, &Path), argv: &[String], wall: Duration) -> Re
     }
 }
 
+/// Ask the skill's memory guard whether a build can run here at all, before
+/// anything is deleted, fetched or built. Only when the skill ships
+/// `scripts/memguard.sh` and `[proof.flight] semantics_build` is not
+/// overridden (the default build runs through that guard). On refusal the
+/// error is the probe's first output line. Span: `proof_semantics_probe`.
+pub(super) fn probe(
+    (main_root, skill_dir): (&Path, &Path),
+    config: &ProjectLaneConfig,
+) -> Result<(), String> {
+    let guard = skill_dir.join("scripts/memguard.sh");
+    if config.semantics_build.is_some() || !guard.is_file() {
+        return Ok(());
+    }
+    let _span = crate::phase_telemetry::span("proof_semantics_probe");
+    let log = main_root.join(".aethyme/run/proof-semantics-probe.log");
+    if let Some(dir) = log.parent() {
+        std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    }
+    let argv = [
+        "bash".to_string(),
+        guard.display().to_string(),
+        "--probe".to_string(),
+    ];
+    step(
+        (&skill_dir.join("semantics"), &log),
+        &argv,
+        Duration::from_secs(30),
+    )
+    .map_err(|error| {
+        let first = std::fs::read_to_string(&log).ok().and_then(|text| {
+            text.lines()
+                .find(|line| !line.trim().is_empty())
+                .map(str::to_string)
+        });
+        first.unwrap_or(error)
+    })
+}
+
 /// Build the semantics of `skill_dir`. `clean` is the clean path: the whole
 /// `.lake` is deleted, packages included (tampered dependencies survive a
 /// `lake clean`), the dependencies are fetched afresh (the manifest's pinned

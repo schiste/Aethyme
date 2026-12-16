@@ -1040,6 +1040,19 @@ pub fn run_pass(inputs: PassInputs<'_>, lock: Option<&mut WorkerLock>) -> io::Re
     report.pressure = !aggressive.is_empty();
     report.phases_ms.insert("volumes".into(), elapsed(phase));
 
+    // Records of repositories that are gone, before anything reads them.
+    phase = Instant::now();
+    super::gone_prune::prune_pass(
+        inputs.host_state,
+        (
+            i64::try_from(now_ms()).unwrap_or(i64::MAX),
+            Path::new("/Volumes"),
+        ),
+    );
+    report
+        .phases_ms
+        .insert("ledger_prune".into(), elapsed(phase));
+
     // Superseded workspace build units out of over-budget gate caches,
     // before any whole entry is planned for eviction.
     phase = Instant::now();

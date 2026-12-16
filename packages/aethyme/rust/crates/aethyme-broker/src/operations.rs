@@ -671,6 +671,9 @@ fn output_within_observed(
     capture_limit: usize,
     mut observer: Option<&mut dyn FnMut(ProviderObservation)>,
 ) -> Result<CapturedOutput, BrokerOpError> {
+    // The provider (`gh` as much as Git) is a child of this command: time it
+    // as one, so its wall time is child work and not unattributed.
+    let _child = crate::phase_telemetry::subprocess_span(&command);
     // The provider leads a process group of its own where it can, so the
     // deadline stops every process it started (a push's `pack-objects`,
     // remote helper and `ssh`, a fetch's `index-pack`, a hook's children),
@@ -4187,6 +4190,8 @@ fn journal_details(
 
 mod git_scopes;
 pub(crate) mod outcome_journal;
+#[cfg(test)]
+mod provider_span_tests;
 mod push_and_coordinated;
 mod redaction;
 pub(crate) use git_scopes::{canonical_fetch_args, strict_push_args};
