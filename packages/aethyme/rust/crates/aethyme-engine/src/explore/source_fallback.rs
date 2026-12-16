@@ -23,6 +23,7 @@ use super::path_role::{self, PathRole};
 use super::query_terms::{
     QueryTerms, boundary_matches, may_contain, split_identifier, token_count, token_matches,
 };
+use super::quoted_phrase;
 use super::symbol_index::{self, Definition, IndexStats, Stamp, SymbolIndex};
 use super::{AnswerItem, ExploreSubsystem, ExploreSubsystemTarget};
 use bm25f::{Corpus, Document, Field};
@@ -546,6 +547,8 @@ struct ScannedFile {
     tokens: [u32; 2],
     lines: Vec<MatchedLine>,
     definitions: Vec<Definition>,
+    /// Occurrences of each quoted request phrase.
+    phrase_tf: Vec<u32>,
 }
 
 fn scan_file(
@@ -591,10 +594,16 @@ fn scan_file(
         tokens: [0; 2],
         lines: Vec::new(),
         definitions: Vec::new(),
+        phrase_tf: Vec::new(),
     };
     // ASCII lowercasing keeps byte offsets, so line slices of `lowered` line
     // up with the original lines.
     let lowered = text.to_ascii_lowercase();
+    file.phrase_tf = query
+        .phrases
+        .iter()
+        .map(|phrase| quoted_phrase::occurrences(&lowered, phrase))
+        .collect();
     // Most files hold no request term at all: one substring pass each
     // settles that without per-line match work. Such a file still counts
     // toward the collection's average field lengths (see `rank`), so its
@@ -856,10 +865,11 @@ fn document(
                 .any(|part| part_matches(part, &term.stem))
         })
     };
-    if file.lines.is_empty() && !path_match() {
+    let quoted = file.phrase_tf.iter().any(|&count| count > 0);
+    if file.lines.is_empty() && !quoted && !path_match() {
         return None;
     }
-    let mut doc = Document::new(query.terms.len() + query.compounds.len());
+    let mut doc = Document::new(query.terms.len() + query.compounds.len() + query.phrases.len());
     doc.len = lengths;
     for (bit, term) in query.terms.iter().enumerate() {
         let hits = |parts: &[String]| {
@@ -887,6 +897,10 @@ fn document(
                 doc.add(bit, Field::Symbol, 1.0);
             }
         }
+    }
+    let first_phrase = query.terms.len() + query.compounds.len();
+    for (index, &count) in file.phrase_tf.iter().enumerate() {
+        doc.add(first_phrase + index, Field::Code, f64::from(count));
     }
     Some(doc)
 }
@@ -1098,11 +1112,13 @@ fn rank(
         .unzip();
     let mut corpus = Corpus::new(
         &documents,
-        query.terms.len() + query.compounds.len(),
+        query.terms.len() + query.compounds.len() + query.phrases.len(),
         &lengths,
     );
-    // A phrase is rare by construction; it may count as much as matching
-    // the request terms it is made of, never more.
+    // A compound is a guess that adjacent request words name one thing; it
+    // may count as much as matching the request terms it is made of, never
+    // more. A quoted phrase is the request saying so outright and keeps its
+    // own rarity.
     for (index, compound) in query.compounds.iter().enumerate() {
         let parts = query
             .terms
@@ -1147,7 +1163,7 @@ fn rank(
             doc,
             &[Field::Name, Field::Symbol, Field::Code, Field::Comment],
         );
-        if matched == 0 {
+        if matched == 0 && !file.phrase_tf.iter().any(|&count| count > 0) {
             continue;
         }
         let coverage = if present_total > 0.0 {

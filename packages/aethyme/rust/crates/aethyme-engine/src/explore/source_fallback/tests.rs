@@ -863,3 +863,51 @@ fn spans_prefer_the_innermost_covering_definition_and_add_a_second() {
         "{refs:?}"
     );
 }
+
+#[test]
+fn a_quoted_phrase_finds_the_file_that_holds_that_exact_text() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    // Both files hold the same request words and neither says `shown`; the
+    // larger one uses them more often, near each other, but never as the
+    // quoted text. Ordinary files make the corpus large enough for rarity
+    // to count.
+    let mut spread = String::new();
+    for round in 0..5 {
+        spread.push_str(&format!(
+            "const notice{round} = render(payment);\nif (declined) retry({round});\n"
+        ));
+        for filler in 0..6 {
+            spread.push_str(&format!("let unrelated_{round}_{filler} = 0;\n"));
+        }
+    }
+    write(root, "src/checkout.ts", &spread);
+    write(
+        root,
+        "src/banner.ts",
+        "export const notice = \"Payment declined\";\nexport const tone = \"warning\";\n",
+    );
+    let ordinary = (0..120)
+        .map(|line| format!("let value_{line} = compute({line});\n"))
+        .collect::<String>();
+    for index in 0..200 {
+        write(root, &format!("src/other_{index}.ts"), &ordinary);
+    }
+    git(root, &["add", "--all"]);
+    let result = inspect_with(
+        root,
+        "Where is the 'Payment declined' notice shown?",
+        &options(),
+    );
+    assert_eq!(
+        targets(&result)[0],
+        "src/banner.ts",
+        "{:?}",
+        result
+            .hints
+            .iter()
+            .map(|hint| (hint.target.as_str(), hint.evidence["score"].as_f64()))
+            .collect::<Vec<_>>()
+    );
+}

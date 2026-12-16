@@ -241,11 +241,17 @@ pub(super) struct QueryTerms {
     /// the request (`load_token` -> `loadtoken`) and adjacent word pairs
     /// (`load token` -> `loadtoken`). Used for exact symbol-name matching.
     pub compounds: Vec<String>,
+    /// Text the request quotes verbatim (see [`super::quoted_phrase`]),
+    /// matched whole and scored after the compounds.
+    pub phrases: Vec<String>,
 }
 
 impl QueryTerms {
     pub fn parse(request: &str) -> Self {
-        let mut out = QueryTerms::default();
+        let mut out = QueryTerms {
+            phrases: super::quoted_phrase::phrases(request),
+            ..QueryTerms::default()
+        };
         // Consecutive meaningful parts; a stopword breaks the run.
         let mut run: Vec<String> = Vec::new();
         for word in request
