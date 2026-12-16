@@ -8,13 +8,16 @@
 //! `RawRef::names` is [`INCLUDE`] for a file path, [`FUNCTION`] or [`CONST`]
 //! for a `use function`/`use const`, and empty for a class. An include whose
 //! path is computed at run time, or a `new` of a class held in a variable,
-//! cannot be followed: the file is marked incomplete.
+//! cannot be followed: the file is marked incomplete. So is a static scope or
+//! `instanceof` class that is an expression, and a class string that is not a
+//! literal; see `php_dynamic`.
 
 use std::collections::HashMap;
 
 use aethyme_graph_storage::main_graph::{EdgeKind, RawRef};
 use tree_sitter::{Node, Parser};
 
+use super::php_dynamic::{dynamic_scope, string_class_refs};
 use super::php_include::constant_path;
 use super::php_names::{qualify, used_class};
 use super::{note_incomplete, push_ref};
@@ -50,6 +53,11 @@ pub(super) fn extract_php(text: &str) -> Vec<RawRef> {
                 | "name"
                 | "qualified_name"
                 | "object_creation_expression"
+                | "scoped_call_expression"
+                | "class_constant_access_expression"
+                | "scoped_property_access_expression"
+                | "binary_expression"
+                | "function_call_expression"
         ) {
             found.push(node);
         }
@@ -97,6 +105,16 @@ pub(super) fn extract_php(text: &str) -> Vec<RawRef> {
                     matches!(first.kind(), "variable_name" | "parenthesized_expression")
                 });
                 if variable {
+                    note_incomplete();
+                }
+                string_class_refs(node, text, &mut refs);
+            }
+            "function_call_expression" => string_class_refs(node, text, &mut refs),
+            "scoped_call_expression"
+            | "class_constant_access_expression"
+            | "scoped_property_access_expression"
+            | "binary_expression" => {
+                if dynamic_scope(node, text) {
                     note_incomplete();
                 }
             }

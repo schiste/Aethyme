@@ -316,3 +316,80 @@ fn tool_and_builtin_attributes_name_no_import() {
     let file = &map.files[map.file_index("crates/app/src/lib.rs").unwrap()];
     assert!(file.refs.is_empty(), "{:?}", file.refs);
 }
+
+fn php_incomplete(body: &str) -> bool {
+    let source = format!("<?php\n{body}\n");
+    extract_refs_checked("a.php", Lang::Php, source.as_bytes()).1
+}
+
+#[test]
+fn php_dynamic_scopes_make_the_file_incomplete() {
+    for body in [
+        "$c::f();",
+        "(get())::f();",
+        "$c::K;",
+        "(get())::K;",
+        "$o::$p;",
+        "$a instanceof $b;",
+        "$a instanceof (get());",
+    ] {
+        assert!(php_incomplete(body), "{body}");
+    }
+}
+
+#[test]
+fn php_named_scopes_stay_complete() {
+    for body in [
+        "A::f();",
+        "self::f();",
+        "static::K;",
+        "parent::f();",
+        "\\N\\A::$p;",
+        "$a instanceof A;",
+        "$a instanceof \\N\\A;",
+        "class_exists('A\\\\B');",
+        "is_a($o, 'A');",
+        "call_user_func([$this, 'm']);",
+        "call_user_func('strlen', 'x');",
+        "new \\ReflectionClass('A\\\\B');",
+    ] {
+        assert!(!php_incomplete(body), "{body}");
+    }
+}
+
+#[test]
+fn php_class_strings_that_are_not_literals_make_the_file_incomplete() {
+    for body in [
+        "class_exists($x);",
+        "is_subclass_of($o, $parent);",
+        "is_a($o, \"A{$n}\");",
+        "call_user_func($cb);",
+        "call_user_func_array([$obj, 'm'], []);",
+        "new ReflectionClass($x);",
+    ] {
+        assert!(php_incomplete(body), "{body}");
+    }
+}
+
+#[test]
+fn php_literal_class_strings_are_references_to_resolve() {
+    let map = php_tree(
+        "<?php\nnamespace App\\Web;\nclass_exists('App\\\\Models\\\\User');\n\
+         is_subclass_of($o, '\\\\App\\\\Contracts\\\\Renderable');\n\
+         is_a($o, 'App\\\\Errors\\\\Other');\n\
+         call_user_func('App\\\\Web\\\\Util::run');\n\
+         call_user_func_array(['App\\\\Web\\\\Config', 'm'], []);\n\
+         $r = new \\ReflectionClass('App\\\\Web\\\\Base');\n",
+    );
+    assert_eq!(
+        reaches(&map, "src/Web/Page.php"),
+        set(&[
+            "src/Contracts/Renderable.php",
+            "src/Errors/Other.php",
+            "src/Models/User.php",
+            "src/Web/Base.php",
+            "src/Web/Config.php",
+            "src/Web/Util.php",
+        ])
+    );
+}
