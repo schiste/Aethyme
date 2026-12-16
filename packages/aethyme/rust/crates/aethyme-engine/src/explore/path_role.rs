@@ -104,7 +104,8 @@ const CODE_EXTENSIONS: &[&str] = &[
     "c", "cc", "cpp", "cxx", "h", "hh", "hpp", "cs", "ex", "exs", "go", "hs", "java", "js", "cjs",
     "mjs", "jsx", "kt", "kts", "lua", "php", "py", "pyi", "rb", "rs", "scala", "swift", "ts",
     "tsx", "vue", "svelte", "dart", "m", "mm", "sh", "bash", "zsh", "sql", "gd", "cls", "erl",
-    "clj", "ml", "fs", "r", "pl", "pm", "groovy", "gradle",
+    "clj", "ml", "fs", "r", "pl", "pm", "groovy", "gradle", "astro", "asm", "s", "zig", "jl",
+    "elm", "nim", "ps1", "fish", "hx", "glsl", "hlsl", "metal", "wgsl",
 ];
 const LOCK_FILES: &[&str] = &[
     "package-lock.json",
@@ -207,6 +208,12 @@ mod tests {
     #[test]
     fn roles_follow_generic_conventions() {
         assert_eq!(classify("src/cache.rs").role, PathRole::Source);
+        // Single-file component formats are code like `.vue` and `.svelte`.
+        assert_eq!(
+            classify("src/components/LanguageSwitcher.astro").role,
+            PathRole::Source
+        );
+        assert_eq!(classify("src/boot/start.s").role, PathRole::Source);
         assert_eq!(classify("lib/vendor/x/cache.js").role, PathRole::Vendored);
         assert_eq!(classify("web/node_modules/a/b.js").role, PathRole::Vendored);
         assert_eq!(classify("static/app.min.js").role, PathRole::Generated);
