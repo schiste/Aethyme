@@ -5599,7 +5599,9 @@ impl Broker {
 mod archive_lookup;
 mod lane;
 use archive_lookup::ArchiveLookup;
-pub(crate) use lane::{RETIRE_LANE_IDLE_ADVICE_AT, RetirementLaneRecord};
+pub(crate) use lane::{
+    RETIRE_LANE_IDLE_ADVICE_AT, RetirementLaneRecord, retirement_lane_lock_path,
+};
 
 /// Whether `slot` lies under `temporary` (the system temporary directory's
 /// slot fallback), comparing resolved paths where they resolve.

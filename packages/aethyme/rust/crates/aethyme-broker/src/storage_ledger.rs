@@ -33,6 +33,9 @@ pub mod check;
 pub mod cli;
 pub mod evict;
 pub mod gate_prune;
+pub mod gone_prune;
+#[cfg(test)]
+mod gone_prune_tests;
 pub mod host_temp;
 pub mod landing;
 pub mod placement;

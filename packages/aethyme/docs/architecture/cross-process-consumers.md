@@ -8072,3 +8072,16 @@ The task and behavior intents of `explore` (including `auto`) answer with the ra
 - Ledger rows gain `lane` (`breeze` when absent), `project`, `pinned_digest` (the broker's sha256 over `"<file sha256>  <relative path>\n"` lines in byte order of the owner-only files), `pinned_changed` and `pinned_changed_paths` (omitted when false or empty; compared with the previous session's recorded state, no change reported on the first session). Rows of the per-diff lane (`plan`, `check`, `comment`, `status` advice) read breeze rows only.
 - The broker never writes under `pinned/`, `Props/`, `statements.txt` or a `*Spec.lean`; it only reads them to digest. A change made during a session is reported as `pinned_modified_during_session`.
 - No paths, project names, sessions or revisions appear in span names, keys or details.
+
+## Storage ledger pruning of gone repositories (2026-12-16)
+
+The storage worker's pass drops the per-repository records of repositories
+that are gone (checkout counts, session scratch, recovery archives, and the
+repository's retirement lane lock when no lane holds it) once the repository
+path and its recorded worktree root are absent, every record was observed over
+7 days ago, and the volume is mounted (a path under an unmounted `/Volumes/<name>`
+is kept). At most 2,000 repositories are removed per pass.
+
+- Span `storage_ledger_prune`: the whole prune step (listing the three ledgers, reading each repository's records, existence checks, removals). The pass report's `phases_ms` carries it as `ledger_prune`.
+- Counter `storage_ledger_pruned_repository`: one occurrence per repository whose records were removed in the pass (the span's occurrence count is the removal count).
+- No paths, repository names or hashes appear in either name.
