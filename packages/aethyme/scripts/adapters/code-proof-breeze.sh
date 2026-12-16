@@ -55,6 +55,8 @@ while [ "$#" -gt 0 ]; do
 done
 [ -n "$target" ] && [ -n "$out" ] || { echo "usage: ${0##*/} --target <target.json> --out <dir>" >&2; exit 2; }
 mkdir -p "$out"
+# Absolute: permission rules and sandbox paths below must not depend on cwd.
+out="$(cd "$out" && pwd -P)"
 result="$out/result.json"
 
 # write_result <outcome> <replayed> <reason> [input output compiles]
@@ -132,9 +134,17 @@ case "$path" in
     *) runner="" ;;
 esac
 mkdir -p "$out/replay"
-# Bash is not listed: with the sandbox's auto-allow every command runs, but
-# only inside the sandbox (see the settings below).
-allowed=(Read Grep Glob "Write($out/**)" "Edit($out/**)")
+# Claude Code reads a rule path with one leading `/` as relative to the
+# project; an absolute path needs `//` (so `/$out` with $out absolute). The
+# first real run (2026-12-16) had every write to $out denied by the
+# single-slash form. Bash is allowed outright: every command still runs only
+# inside the sandbox (failIfUnavailable, no unsandboxed fallback), and in
+# dontAsk mode an unlisted Bash refused some commands the sandbox would
+# have contained.
+allowed=(Read Grep Glob Bash "Write(/$out/**)" "Edit(/$out/**)")
+# Only these built-in tools exist for the agent; nothing else (web, tasks,
+# MCP, scheduling) is offered.
+tools="Read,Grep,Glob,Bash,Write,Edit"
 
 # `read -d ''` rather than $(cat <<EOF): bash 3.2 misparses quotes in a
 # here-document inside a command substitution.
@@ -188,7 +198,25 @@ agent_home="$real_home"
 if [ -n "${ANTHROPIC_API_KEY:-}${ANTHROPIC_AUTH_TOKEN:-}${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
     agent_home="$out/home"
 fi
-agent_path="$real_home/.elan/bin:$(dirname "$CLAUDE_BIN"):$real_home/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+# /usr/sbin and /sbin: code-proof's memory guard reads host RAM with sysctl;
+# without them preflight STOPs (first real run, 2026-12-16).
+agent_path="$real_home/.elan/bin:$(dirname "$CLAUDE_BIN"):$real_home/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+# The skill's own breeze preflight, run here before any token is spent: a
+# STOP (missing toolchain, memory guard) becomes adapter_unavailable at zero
+# tokens instead of an agent discovering it. It is the skill's script, not
+# model-authored code, and runs with the same scrubbed environment.
+preflight_log="$out/preflight.log"
+set +e
+env -i PATH="$agent_path" HOME="$real_home" USER="${USER:-}" LANG="${LANG:-en_US.UTF-8}" TMPDIR="$out/tmp" \
+    bash "$CODE_PROOF_SKILL_DIR/scripts/preflight.sh" --lane breeze </dev/null >"$preflight_log" 2>&1
+preflight_status=$?
+set -e
+if [ "$preflight_status" -ne 0 ] || grep -q -E '^STOP|STOP\(s\)' "$preflight_log"; then
+    stop_line="$(grep -m 1 -E '^STOP' "$preflight_log" || true)"
+    write_result adapter_unavailable false "code-proof breeze preflight stopped (exit $preflight_status): ${stop_line:-see $preflight_log}"
+    exit 2
+fi
 
 # POSIX sh + python3: sum token usage per streamed assistant message, rewrite
 # progress.json atomically, keep the raw stream in agent.jsonl.
@@ -239,6 +267,7 @@ set +e
         --settings "$settings" \
         --add-dir "$out" \
         --add-dir "$CODE_PROOF_SKILL_DIR" \
+        --tools "$tools" \
         --allowedTools "${allowed[@]}" \
         </dev/null 2>"$out/agent.stderr"
 ) | python3 -I -c "$progress_filter" "$out"

@@ -29,7 +29,7 @@ fn the_comment_renders_the_ledger_budget_and_kill_state() {
         "<!-- aethyme:proof-lane -->\n### Aethyme proof lane\n\nHead `abcdef012345`\n\n\
 | Lane | Symbol | Outcome | Assumptions | Tokens | Replayed |\n|---|---|---|---|---|---|\n\
 | breeze | `f` | proved | 0 | 1500 | no |\n| breeze | `g` | refuted | 2 | 1500 | yes |\n\n\
-Budget today: 3 of 10 runs, 4500 of 3000000 tokens.\n\
+Budget today: 3 of 10 runs, 4500 of 6000000 tokens.\n\
 Kill criteria (14 day window): InsufficientData (3 judged run(s) in the window; a verdict needs 10)\n"
     );
     let empty = render(None, &[], &Default::default(), &config, &verdict);

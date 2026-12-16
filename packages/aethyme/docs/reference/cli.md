@@ -1221,8 +1221,8 @@ risk_paths = []              # globs; empty selects nothing
 [proof.budget]
 max_targets_per_pr = 2
 max_runs_per_day = 10        # UTC day, across sessions
-max_tokens_per_target = 400_000
-max_tokens_per_day = 3_000_000
+max_tokens_per_target = 800_000   # one measured breeze proof: 408k
+max_tokens_per_day = 6_000_000
 max_wall_seconds_per_target = 1800
 
 [proof.kill]

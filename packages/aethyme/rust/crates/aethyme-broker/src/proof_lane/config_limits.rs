@@ -20,8 +20,11 @@ impl Default for ProofBudget {
         Self {
             max_targets_per_pr: 2,
             max_runs_per_day: 10,
-            max_tokens_per_target: 400_000,
-            max_tokens_per_day: 3_000_000,
+            // Measured 2026-12-16: the first real breeze run (python-semver
+            // `Version.is_compatible`, proved, 6 compiles) charged 408k
+            // tokens, mostly cache-creation input. 400k would have killed it.
+            max_tokens_per_target: 800_000,
+            max_tokens_per_day: 6_000_000,
             max_wall_seconds_per_target: 1_800,
         }
     }
