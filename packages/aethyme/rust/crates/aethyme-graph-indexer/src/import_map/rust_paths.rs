@@ -16,7 +16,7 @@ const PRIMITIVES: [&str; 17] = [
 
 /// Whether a path whose first segment is `first` may name a module or crate:
 /// a keyword root, or a lowercase identifier that is not a primitive type.
-fn may_be_module(first: &str) -> bool {
+pub(super) fn may_be_module(first: &str) -> bool {
     matches!(first, "crate" | "self" | "super")
         || (first.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
             && !PRIMITIVES.contains(&first))

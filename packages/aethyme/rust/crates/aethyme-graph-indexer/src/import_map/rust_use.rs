@@ -1,11 +1,78 @@
-//! `use` declarations and `#[path]` attributes of a Rust file.
+//! `use` declarations and attributes of a Rust file: `#[path]`, and the paths
+//! that other attributes name.
 
 use aethyme_graph_storage::main_graph::{EdgeKind, RawRef};
-use ra_ap_syntax::AstNode;
 use ra_ap_syntax::ast::{self, HasName, HasVisibility};
+use ra_ap_syntax::{AstNode, NodeOrToken, SyntaxKind};
 
 use super::push_ref;
-use super::rust_extract::{ALIAS, GLOB};
+use super::rust_extract::{ALIAS, EXPR, GLOB};
+use super::rust_paths::{may_be_module, path_ref, token_paths};
+
+/// Attributes the compiler and its tools define; no path in them is an import.
+/// `derive` is not listed: a std trait there is a single segment, which names
+/// no module, and a path trait is a reference like any other.
+const TOOL_ATTRS: [&str; 16] = [
+    "cfg",
+    "cfg_attr",
+    "allow",
+    "warn",
+    "deny",
+    "forbid",
+    "expect",
+    "doc",
+    "inline",
+    "must_use",
+    "test",
+    "deprecated",
+    "repr",
+    "path",
+    "rustfmt",
+    "clippy",
+];
+
+/// The paths an attribute names: its own path (`#[crate::attr]`), paths in its
+/// token tree (`#[derive(crate::Foo)]`) and string literals that are whole
+/// paths (`#[serde(with = "crate::x")]`).
+pub(super) fn attr_refs(attr: &ast::Attr, context: &[String], refs: &mut Vec<RawRef>) {
+    let Some(path) = attr.syntax().descendants().find_map(ast::Path::cast) else {
+        return;
+    };
+    let first = path
+        .segments()
+        .next()
+        .map(|segment| segment.syntax().text().to_string());
+    if first.is_some_and(|name| TOOL_ATTRS.contains(&name.as_str())) {
+        return;
+    }
+    path_ref(&path, context, refs);
+    for element in attr.syntax().descendants_with_tokens() {
+        match element {
+            NodeOrToken::Node(node)
+                if ast::TokenTree::can_cast(node.kind())
+                    && !node
+                        .parent()
+                        .is_some_and(|up| ast::TokenTree::can_cast(up.kind())) =>
+            {
+                token_paths(&node, context, refs);
+            }
+            NodeOrToken::Token(token) if token.kind() == SyntaxKind::STRING => {
+                let text = token.text().trim_matches('"');
+                let segments: Vec<&str> = text.split("::").collect();
+                let named = segments.iter().all(|part| {
+                    part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                        && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                });
+                if segments.len() >= 2 && named && may_be_module(segments[0]) {
+                    let mut names = context.to_vec();
+                    names.push(EXPR.to_string());
+                    push_ref(refs, EdgeKind::Import, text, names);
+                }
+            }
+            _ => {}
+        }
+    }
+}
 
 /// One reference per leaf of a `use`; `names` is the inline context, then
 /// `as:<alias>` for a rename and `glob` for `::*`.

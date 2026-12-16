@@ -274,3 +274,45 @@ fn a_leading_double_colon_skips_local_modules_and_reaches_the_dependency() {
     let unknown = tree("mod beta;\nuse ::beta::val;\nfn f() { ::beta::val(); }\n");
     assert!(flagged(&unknown, lib).contains(&"::beta::val".to_string()));
 }
+
+/// Whether `lib` makes `crates/app/src/lib.rs` hold a reference to `spec`.
+fn names_ref(lib: &str, spec: &str) -> bool {
+    let map = tree(lib);
+    let file = &map.files[map.file_index("crates/app/src/lib.rs").unwrap()];
+    file.refs.iter().any(|reference| reference.spec == spec)
+}
+
+#[test]
+fn a_derive_path_is_a_reference() {
+    assert!(names_ref(
+        "#[derive(crate::Foo)]\nstruct A;\n",
+        "crate::Foo"
+    ));
+}
+
+#[test]
+fn a_serde_string_path_is_a_reference() {
+    assert!(names_ref(
+        "#[serde(with = \"crate::x\")]\nstruct A;\n",
+        "crate::x"
+    ));
+}
+
+#[test]
+fn a_custom_attribute_path_and_argument_are_references() {
+    assert!(names_ref("#[crate::marker]\nstruct A;\n", "crate::marker"));
+    assert!(names_ref("#[my_attr(crate::y)]\nstruct A;\n", "crate::y"));
+    // An unknown root in an attribute is unresolved-local, so never Clean.
+    let map = tree("#[my_attr(mystery::y)]\nstruct A;\n");
+    assert_eq!(flagged(&map, "crates/app/src/lib.rs"), vec!["mystery::y"]);
+}
+
+#[test]
+fn tool_and_builtin_attributes_name_no_import() {
+    let lib = "#[allow(clippy::too_many_arguments)]\n#[cfg(feature = \"a::b\")]\n\
+        #[rustfmt::skip]\n#[derive(Debug, Clone)]\n#[doc = \"see crate::x\"]\n\
+        #[deprecated(note = \"use crate::y\")]\n#[repr(C)]\nstruct A;\n";
+    let map = tree(lib);
+    let file = &map.files[map.file_index("crates/app/src/lib.rs").unwrap()];
+    assert!(file.refs.is_empty(), "{:?}", file.refs);
+}
