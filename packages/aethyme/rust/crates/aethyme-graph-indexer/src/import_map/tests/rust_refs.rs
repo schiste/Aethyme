@@ -41,6 +41,7 @@ fn tree(lib: &str) -> ImportMap {
         ("crates/util/Cargo.toml", "[package]\nname = \"my-util\"\n"),
         ("crates/app/src/lib.rs", lib),
         ("crates/app/src/beta.rs", "pub fn val() {}\n"),
+        ("crates/app/src/shared.rs", "pub fn val() {}\n"),
         ("crates/core/src/lib.rs", "pub mod engine;\n"),
         ("crates/core/src/engine.rs", "pub fn run() {}\n"),
         ("crates/util/src/lib.rs", "pub fn u() {}\n"),
@@ -256,4 +257,20 @@ fn a_long_php_include_concatenation_does_not_overflow_the_stack() {
         .join()
         .unwrap();
     assert!(refs.len() <= 1);
+}
+
+#[test]
+fn a_leading_double_colon_skips_local_modules_and_reaches_the_dependency() {
+    // `mod shared;` is a local module named like the workspace dependency.
+    let map = tree("mod shared;\nuse ::shared::u;\nuse shared::val;\nfn f() { ::shared::u(); }\n");
+    let lib = "crates/app/src/lib.rs";
+    assert!(reaches(&map, lib).contains("crates/util/src/lib.rs"));
+    let krate = tree("mod shared;\nextern crate shared;\nfn g() { vec![::shared::u()]; }\n");
+    assert!(reaches(&krate, lib).contains("crates/util/src/lib.rs"));
+    // Only the plain `use shared::val` may name the local module.
+    let local = tree("mod shared;\nuse shared::val;\n");
+    assert!(!reaches(&local, lib).contains("crates/util/src/lib.rs"));
+    // `::name` with no such dependency is unresolved, even beside `mod name;`.
+    let unknown = tree("mod beta;\nuse ::beta::val;\nfn f() { ::beta::val(); }\n");
+    assert!(flagged(&unknown, lib).contains(&"::beta::val".to_string()));
 }
