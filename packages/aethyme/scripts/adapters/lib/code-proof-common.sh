@@ -147,11 +147,37 @@ cp_agent_env() {
     agent_path="$real_home/.elan/bin:$(dirname "$CLAUDE_BIN"):$real_home/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 }
 
+# cp_export_preflight_src <workdir> [paths...]: a fresh `git archive` export
+# of <workdir>'s HEAD restricted to the scope paths, under $out/preflight-src,
+# never containing `.code-proof`. Prints the export directory. The workdir is
+# persistent and its `.code-proof/` is agent-writable (lakefiles, build
+# scripts, sources), so nothing the skill's preflight runs outside the sandbox
+# may be read from it. `.git` is read-only to the agent, so its HEAD is the
+# revision under check.
+cp_export_preflight_src() {
+    local workdir="$1" dest="$out/preflight-src"
+    shift
+    rm -rf "$dest"
+    mkdir -p "$dest"
+    local pathspecs=("$@")
+    if ! git -C "$workdir" archive --format=tar HEAD -- ${pathspecs[@]+"${pathspecs[@]}"} ':(exclude).code-proof' 2>"$out/preflight-export.log" |
+        tar -x -C "$dest" 2>>"$out/preflight-export.log"; then
+        return 1
+    fi
+    rm -rf "$dest/.code-proof"
+    printf '%s' "$dest"
+}
+
 # cp_run_preflight <lane> <cwd> [paths...]: the skill's own preflight, run
 # here before any token is spent: a STOP (missing toolchain, memory guard)
 # becomes adapter_unavailable at zero tokens instead of an agent discovering
-# it. It is the skill's script, not model-authored code, and runs with the
-# same scrubbed environment.
+# it. It is the skill's script and runs with the same scrubbed environment,
+# outside the sandbox, so <cwd> must hold nothing the agent could have
+# written: breeze's export, or the project lanes' cp_export_preflight_src.
+# What scripts/preflight.sh does with the paths: it classifies files by
+# extension (find), checks interpreters, disk and the memory guard, and runs
+# the skill's own frontend `--report-all` over Python files; the `lake build`s
+# it runs are in the skill's own directory.
 cp_run_preflight() {
     local lane="$1" cwd="$2" preflight_status stop_line
     shift 2

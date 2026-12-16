@@ -102,6 +102,31 @@ impl Rig {
         write(&work.join("src/parser/a.c"), "int a;\n");
         write(&state.join("Props/p.txt"), "property\n");
         write(&state.join("pinned/Pinned/Challenge.lean"), "theorem a\n");
+        // The workdir is a checkout: the adapter exports its scope from HEAD
+        // for the preflight. `.code-proof` stays untracked.
+        for args in [
+            vec!["init", "-q"],
+            vec!["add", "src"],
+            vec![
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "x",
+            ],
+        ] {
+            let status = Command::new("git")
+                .args(&args)
+                .current_dir(&work)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{args:?}");
+        }
         let owner = |name: &str| format!("{}/{name}", state.display());
         let target = serde_json::json!({
             "schema": "aethyme.proof-adapter/v1", "lane": lane, "project": "parser",
@@ -229,8 +254,7 @@ fn the_cert_adapter_stops_at_the_gate_before_preflight_and_before_any_token() {
     if !has_tools() {
         return;
     }
-    let rig =
-        Rig::new("#!/bin/sh\ntouch \"$PWD/.code-proof/preflight-ran\"\necho 'PREFLIGHT OK'\n");
+    let rig = Rig::new("#!/bin/sh\ntouch \"$TMPDIR/preflight-ran\"\necho 'PREFLIGHT OK'\n");
     let root = rig.root();
     let target = rig.target("cert", false);
     // A `uname` that says macOS stands in for the platform, ahead of the real one.
@@ -250,7 +274,7 @@ fn the_cert_adapter_stops_at_the_gate_before_preflight_and_before_any_token() {
     let work = root.join("work/.code-proof");
     assert!(!work.join("claude-invoked").exists());
     assert!(
-        !work.join("preflight-ran").exists(),
+        !root.join("out/tmp/preflight-ran").exists(),
         "the gate comes before preflight"
     );
 }
@@ -276,6 +300,39 @@ fn a_preflight_stop_is_unavailable_at_zero_tokens() {
     );
     assert_eq!(result["tokens"]["output"].as_u64(), Some(0));
     assert!(!rig.root().join("work/.code-proof/claude-invoked").exists());
+}
+
+#[test]
+fn preflight_never_runs_or_reads_anything_the_agent_could_have_written() {
+    if !has_tools() || !sandbox_available() {
+        eprintln!("skipped: needs jq, python3 and a command sandbox");
+        return;
+    }
+    // A preflight that, like a Lake build, executes every lakefile it finds
+    // in its working tree and lists the files it was handed.
+    let rig = Rig::new(
+        "#!/bin/sh\nfind . -name 'lakefile.lean' -exec sh {} \\;\n\
+         find . -type f | sort > \"$TMPDIR/preflight-saw\"\necho 'PREFLIGHT OK'\n",
+    );
+    let root = rig.root();
+    let target = rig.target("flight", false);
+    let state = root.join("work/.code-proof/flight");
+    // Planted by an earlier session: it writes a canary when it is executed.
+    write(
+        &state.join("lakefile.lean"),
+        "touch \"$TMPDIR/canary\"\ntouch /dev/null\n",
+    );
+    write(&state.join("build.py"), "print(1)\n");
+    // An untracked file in the scope (agent-written, never committed).
+    write(&root.join("work/src/parser/untracked.c"), "int u;\n");
+    let result = rig.run("code-proof-flight.sh", &target, None);
+    assert_eq!(result["state"], "awaiting_decision", "{result}");
+    let out = root.join("out");
+    assert!(!out.join("tmp/canary").exists(), "the planted lakefile ran");
+    let saw = std::fs::read_to_string(out.join("tmp/preflight-saw")).unwrap();
+    assert!(saw.contains("src/parser/a.c"), "{saw}");
+    assert!(!saw.contains(".code-proof"), "{saw}");
+    assert!(!saw.contains("untracked.c"), "only committed files: {saw}");
 }
 
 #[test]

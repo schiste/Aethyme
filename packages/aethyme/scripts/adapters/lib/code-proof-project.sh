@@ -72,7 +72,15 @@ cp_project_session() {
     cp_lines_to_array scope_dirs '.paths[]?'
     local dirs=()
     while IFS= read -r line; do dirs+=("$line"); done < <(cp_scope_dirs ${scope_dirs[@]+"${scope_dirs[@]}"})
-    cp_run_preflight "$CP_LANE" "$repo_root" ${dirs[@]+"${dirs[@]}"}
+    # Preflight runs outside the sandbox and only needs the sources to name
+    # their languages: give it an export of the scope at HEAD, never the
+    # workdir, whose `.code-proof/` the agent can write.
+    local preflight_src
+    if ! preflight_src="$(cp_export_preflight_src "$repo_root" ${dirs[@]+"${dirs[@]}"})"; then
+        cp_write_result adapter_unavailable false "cannot export the scope paths for preflight: $(tr '\n' ' ' <"$out/preflight-export.log")"
+        exit 2
+    fi
+    cp_run_preflight "$CP_LANE" "$preflight_src" ${dirs[@]+"${dirs[@]}"}
 
     # Paths for rules and sandbox: absolute, `//` form in permission rules
     # (see cp_run_agent's callers in code-proof-breeze.sh for why).
