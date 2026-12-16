@@ -4,6 +4,16 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.263] - 2026-12-16
+
+- `submit` is faster: collaboration capture keeps a persistent cache of blob digests, so unchanged files are no longer re-read and re-hashed on every capture. The capture step went from 64.9 s to 7.4 s in a debug-build measurement.
+  - The collaboration database gains one additive table (schema 32). Binaries from v0.8.261 on (schema 31) still open it.
+- The storage worker removes ledger records of repositories that are gone: both the path and its worktree root must be missing, every record must be over 7 days old, and the volume must be mounted. At most 2,000 are removed per pass, recorded as span `storage_ledger_prune` and counter `storage_ledger_pruned_repository`.
+- The flight proof lane checks the memory guard (`--probe`) before it deletes or fetches the semantics build. On a host where the guard cannot run (macOS has no `systemd-run`) it stops right away with `semantics_build_failed`, and no build is wiped. Span `proof_semantics_probe`.
+- New telemetry spans for time the metrics recorded as unattributed: `gh` child processes, `checkout_trash_catchup_lane_wait`, `transcripts_index_open` and `transcripts_reconcile`.
+
+Upgrade: no action needed. The collaboration database adds its new table on first use.
+
 ## [0.8.262] - 2026-12-16
 
 - Explore's graph-free content search matches text a request quotes (an
