@@ -685,6 +685,10 @@ fn only_known_extensions_are_read_in_process() {
     assert!(check(
         "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tworktreeConfig = true\n\tpartialclone = origin\n"
     ));
+    // Git 2.48+ sets this for `worktree add --relative-paths`.
+    assert!(check(
+        "[core]\n\trepositoryformatversion = 1\n[extensions]\n\trelativeWorktrees = true\n"
+    ));
     assert!(!check("[extensions]\n\tfutureThing = true\n"));
     assert!(!check(
         "[Extensions]\n\tobjectformat = sha1\n\tsubmodulePathConfig = true\n"
@@ -692,6 +696,29 @@ fn only_known_extensions_are_read_in_process() {
     assert!(!check("[extensions \"x\"]\n\tnoop = true\n"));
     assert!(!check("[extensions]\n\tnoop = a \\\n"));
     assert!(!known_extensions_only(&dir.path().join("missing")));
+
+    // End to end: a relative-path linked worktree is answered in-process,
+    // with the same commit Git reports.
+    let repo = tempfile::tempdir().unwrap();
+    let main = repo.path().join("main");
+    std::fs::create_dir(&main).unwrap();
+    let shape = shaped(&main);
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--relative-paths",
+            "../linked",
+            "feature",
+        ],
+    );
+    let linked = repo.path().join("linked");
+    let resolved = in_process_only(&linked, ReadKind::ResolveCommit, |git| {
+        git.resolve_commit("HEAD")
+    });
+    assert_eq!(resolved.as_deref(), Ok(shape.f1.as_str()));
 }
 
 #[test]

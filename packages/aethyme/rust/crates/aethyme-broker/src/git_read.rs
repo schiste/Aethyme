@@ -67,11 +67,14 @@ pub(crate) const IN_PROCESS_ENV: &str = "AETHYME_GIT_IN_PROCESS";
 const MAX_SYMREF_HOPS: usize = 4;
 /// Extensions whose presence does not change what these queries answer;
 /// `objectFormat` and `refStorage` are checked for their values separately.
-const KNOWN_EXTENSIONS: [&str; 6] = [
+/// `relativeWorktrees` only changes how linked-worktree links are written,
+/// which gitoxide follows; refs and objects read the same.
+const KNOWN_EXTENSIONS: [&str; 7] = [
     "noop",
     "preciousobjects",
     "partialclone",
     "worktreeconfig",
+    "relativeworktrees",
     "objectformat",
     "refstorage",
 ];
