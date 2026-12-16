@@ -6,6 +6,9 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use super::lane::ProjectLane;
+
+pub use super::config_lane::ProjectLaneConfig;
 pub use super::config_limits::{ProofBudget, ProofKillCriteria};
 
 /// The reference adapter shipped with Aethyme.
@@ -27,6 +30,10 @@ pub struct ProofConfig {
     pub risk_paths: Vec<String>,
     pub budget: ProofBudget,
     pub kill: ProofKillCriteria,
+    /// `[proof.flight]`: independent of `enabled` above.
+    pub flight: ProjectLaneConfig,
+    /// `[proof.cert]`: independent of `enabled` above.
+    pub cert: ProjectLaneConfig,
 }
 
 impl Default for ProofConfig {
@@ -39,6 +46,8 @@ impl Default for ProofConfig {
             risk_paths: Vec::new(),
             budget: ProofBudget::default(),
             kill: ProofKillCriteria::default(),
+            flight: ProjectLaneConfig::default(),
+            cert: ProjectLaneConfig::default(),
         }
     }
 }
@@ -123,6 +132,8 @@ impl ProofConfig {
             1,
             u64::MAX,
         )?;
+        super::config_lane_check::validate(ProjectLane::Flight, &config.flight)?;
+        super::config_lane_check::validate(ProjectLane::Cert, &config.cert)?;
         Ok(config)
     }
 

@@ -42,6 +42,10 @@ fn row(
         reason: run.reason,
         assumptions: run.assumptions,
         budget: None,
+        project: None,
+        pinned_digest: None,
+        pinned_changed: false,
+        pinned_changed_paths: Vec::new(),
     }
 }
 
@@ -78,6 +82,7 @@ pub fn execute(
                     adapter_version: None,
                     reason: Some(format!("refused by [proof.budget] {key}")),
                     wall_ms: 0,
+                    claims: None,
                 },
                 now,
             );

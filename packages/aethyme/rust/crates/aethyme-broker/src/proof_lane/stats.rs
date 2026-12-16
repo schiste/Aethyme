@@ -21,6 +21,8 @@ pub enum KillVerdict {
 #[derive(Debug, Clone, Serialize)]
 pub struct ProofStats {
     pub schema: &'static str,
+    /// `breeze` for [`stats`]; [`stats_for_lane`] names the lane it judged.
+    pub lane: String,
     pub window_days: u32,
     pub since: String,
     /// Rows whose adapter ran.
@@ -39,6 +41,26 @@ pub struct ProofStats {
     pub reasons: Vec<String>,
 }
 
+/// [`stats`] over the rows of one `lane` only: each lane has its own
+/// `[proof.*.kill]` criteria and never sees another lane's sessions.
+pub fn stats_for_lane(
+    rows: &[LedgerRow],
+    lane: &str,
+    kill: &ProofKillCriteria,
+    window_days: u32,
+    now_ms: i64,
+) -> ProofStats {
+    let own: Vec<LedgerRow> = rows
+        .iter()
+        .filter(|row| row.lane == lane)
+        .cloned()
+        .collect();
+    ProofStats {
+        lane: lane.to_string(),
+        ..stats(&own, kill, window_days, now_ms)
+    }
+}
+
 /// Stats over the `window_days` before `now_ms`, judged by `kill`.
 pub fn stats(
     rows: &[LedgerRow],
@@ -50,6 +72,7 @@ pub fn stats(
     let since_ms = now_ms - i64::from(window_days) * 86_400_000;
     let mut out = ProofStats {
         schema: STATS_SCHEMA,
+        lane: "breeze".into(),
         window_days,
         since: crate::audit::format_utc_ms(since_ms),
         targets: 0,

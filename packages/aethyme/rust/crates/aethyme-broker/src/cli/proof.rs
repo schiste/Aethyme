@@ -5,6 +5,7 @@
 use super::proof_check::run_check;
 use super::proof_comment::{post, run_comment};
 use super::proof_input::{main_root, request, request_disabled, session_facts};
+use super::proof_project::run_project;
 use super::proof_render::{render_plan, render_run, render_status};
 use super::*;
 use crate::proof_lane::{self, ProofConfig};
@@ -65,10 +66,11 @@ pub(super) fn run_proof(parsed: Parsed) -> Result<(), UsageError> {
         .map(String::as_str)
         .ok_or_else(|| {
             UsageError::Message(
-                "proof requires an action: plan, run, check, status, stats or comment".into(),
+                "proof requires an action: plan, run, check, status, stats, comment or project"
+                    .into(),
             )
         })?;
-    if parsed.positional.len() > 1 {
+    if parsed.positional.len() > 1 && action != "project" {
         return Err(UsageError::Message(format!(
             "proof {action} takes no positional arguments"
         )));
@@ -83,6 +85,9 @@ pub(super) fn run_proof(parsed: Parsed) -> Result<(), UsageError> {
         .map_err(|err| UsageError::Message(format!("cannot resolve cwd: {err}")))?;
     let main_root = main_root(&cwd)?;
     let config = ProofConfig::load(&main_root).map_err(UsageError::Message)?;
+    if action == "project" {
+        return run_project(&parsed, &config, &main_root, &cwd);
+    }
     match action {
         "plan" => {
             let plan = if config.enabled {
@@ -157,16 +162,28 @@ pub(super) fn run_proof(parsed: Parsed) -> Result<(), UsageError> {
             print(parsed.json, &report, || render_status(&report))
         }
         "stats" => {
-            let days = window_days(&parsed, config.kill.window_days)?;
-            let rows = if config.enabled {
+            let lane = parsed.lane.as_deref().unwrap_or("breeze");
+            let (enabled, kill) = match lane {
+                "breeze" => (config.enabled, &config.kill),
+                "flight" => (config.flight.enabled, &config.flight.kill),
+                "cert" => (config.cert.enabled, &config.cert.kill),
+                other => {
+                    return Err(UsageError::Message(format!(
+                        "--lane must be breeze, flight or cert, not {other:?}"
+                    )));
+                }
+            };
+            let days = window_days(&parsed, kill.window_days)?;
+            let rows = if enabled {
                 proof_lane::load_ledger(&main_root)
             } else {
                 Vec::new()
             };
-            let report = proof_lane::stats(&rows, &config.kill, days, crate::clock::epoch_ms());
+            let report =
+                proof_lane::stats_for_lane(&rows, lane, kill, days, crate::clock::epoch_ms());
             print(parsed.json, &report, || {
                 format!(
-                    "Proof lane, last {days} day(s): {} run(s), {} confirmed bug(s), {} tokens in / {} out.\nKill verdict: {:?} ({}).",
+                    "Proof {lane} lane, last {days} day(s): {} run(s), {} confirmed bug(s), {} tokens in / {} out.\nKill verdict: {:?} ({}).",
                     report.targets,
                     report.confirmed_bugs,
                     report.tokens_in,
@@ -177,7 +194,7 @@ pub(super) fn run_proof(parsed: Parsed) -> Result<(), UsageError> {
             })
         }
         other => Err(UsageError::Message(format!(
-            "unknown proof action {other:?} — expected plan, run, check, status, stats or comment"
+            "unknown proof action {other:?} — expected plan, run, check, status, stats, comment or project"
         ))),
     }
 }

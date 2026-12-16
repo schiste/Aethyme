@@ -4,8 +4,9 @@ exit: 0
   aethyme broker advanced proof run --session <id> [--base <rev>] [--head <rev>] [--detach] [--dry-run] [--json]
   aethyme broker advanced proof check [--head <rev>] [--json]
   aethyme broker advanced proof status [--session <id>] [--head <rev>] [--json]
-  aethyme broker advanced proof stats [--window <N>d] [--json]
+  aethyme broker advanced proof stats [--window <N>d] [--lane <breeze|flight|cert>] [--json]
   aethyme broker advanced proof comment --session <id> [--pr <number>] [--json]
+  aethyme broker advanced proof project <flight|cert> <start|resume|status|list> [<name>] [--head <rev>] [--detach] [--json]
       The proof lane ([proof] in .aethyme/config.toml, off by default; an
       unused lane costs one config read). plan maps the session's change onto
       graph units, keeps callables under risk_paths, drops symbols whose head
@@ -24,5 +25,20 @@ exit: 0
       session's ledger rows, today's budget use and the kill state as one
       pull request comment, edited in place (hidden marker), through the
       coordinated gh write path; [proof] comment_on_pr posts it after a
-      detached run.
+      detached run. project is the flight and cert lanes ([proof.flight],
+      [proof.cert], each off by default and independent of [proof]):
+      long-lived projects, not per-diff runs. Each project keeps its state in
+      a persistent workdir, .aethyme/proof-projects/<lane>/<name>/, whose
+      source files are refreshed to the integration head (or --head) at each
+      session start and whose .code-proof/ is never touched by the refresh.
+      start begins a project, resume continues it, each as one bounded
+      session through the lane adapter, admitted by the lane's budget
+      (sessions per day, tokens per session and per week). resume is refused
+      while DECISIONS.md has an open entry: the human answers by editing it.
+      The human owns Props/ and pinned/ (and, for cert, statements.txt and
+      the *Spec.lean modules): the adapter's sandbox denies writing them and
+      the ledger row reports pinned_changed with the changed paths. status
+      and list show each project's state (new, running, awaiting_decision,
+      idle, reported or unavailable), derived from its files; --detach starts
+      a session in the background. stats --lane names the lane it judges.
 --- stderr

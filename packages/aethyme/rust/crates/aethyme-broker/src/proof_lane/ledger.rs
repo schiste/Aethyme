@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+pub use super::ledger_lane::load;
 pub use super::outcome::{ProofOutcome, TokenUsage};
 
 pub const LEDGER_SCHEMA: &str = "aethyme.proof-ledger/v1";
@@ -24,6 +25,9 @@ pub struct LedgerRow {
     pub ts: String,
     pub session_id: Option<i64>,
     pub pr: Option<u64>,
+    /// `breeze`, `flight` or `cert`; rows written before the project lanes
+    /// have no lane and read as breeze.
+    #[serde(default)]
     pub lane: String,
     pub node_ref: String,
     pub path: String,
@@ -49,6 +53,18 @@ pub struct LedgerRow {
     /// For `skipped_budget`: the budget key that refused the target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<String>,
+    /// Flight and cert: the project the session worked on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// Flight and cert: digest of the owner-only files (`pinned/`, `Props/`)
+    /// when the session ended (see `owner_files`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_digest: Option<String>,
+    /// Those files differ from the previous session's record.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned_changed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_changed_paths: Vec<String>,
 }
 
 impl LedgerRow {
@@ -63,9 +79,10 @@ pub fn ledger_path(main_root: &Path) -> PathBuf {
     main_root.join(".aethyme/run").join(LEDGER_FILE)
 }
 
-/// Every readable row, oldest first. A missing ledger is empty; an
-/// unreadable line is skipped and counted in the second value.
-pub fn load(main_root: &Path) -> (Vec<LedgerRow>, usize) {
+/// Every readable row of every lane, oldest first; a row with no lane is a
+/// breeze row. A missing ledger is empty; an unreadable line is skipped and
+/// counted in the second value.
+pub fn load_all(main_root: &Path) -> (Vec<LedgerRow>, usize) {
     let _span = crate::phase_telemetry::span("proof_ledger_load");
     // Bytes, not a string: one invalid UTF-8 byte must cost one line, not
     // the whole ledger (an empty read would reset every budget and dedupe).
@@ -79,7 +96,12 @@ pub fn load(main_root: &Path) -> (Vec<LedgerRow>, usize) {
         .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
     {
         match serde_json::from_slice::<LedgerRow>(line) {
-            Ok(row) if row.schema == LEDGER_SCHEMA => rows.push(row),
+            Ok(mut row) if row.schema == LEDGER_SCHEMA => {
+                if row.lane.is_empty() {
+                    row.lane = "breeze".into();
+                }
+                rows.push(row);
+            }
             _ => invalid += 1,
         }
     }

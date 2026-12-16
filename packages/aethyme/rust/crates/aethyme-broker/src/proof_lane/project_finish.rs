@@ -1,0 +1,67 @@
+//! After the adapter: compare the owner-only files, append the ledger row
+//! and remember the new baseline.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use super::adapter::AdapterRun;
+use super::owner_digest::{aggregate, changed};
+use super::project_dir::{load_sidecar, save_sidecar};
+use super::project_report::ProjectReport;
+use super::project_row::{PinnedFacts, session_row};
+use super::project_session::SessionPlan;
+
+pub(super) fn finish(
+    plan: &SessionPlan<'_>,
+    dir: &Path,
+    (out_dir, run): (&Path, AdapterRun),
+    before: BTreeMap<String, String>,
+    report: &mut ProjectReport,
+) {
+    let name = plan.spec.name.as_str();
+    let mut sidecar = load_sidecar(plan.main_root, plan.lane, name);
+    let after = super::owner_files::collect(dir, plan.lane).unwrap_or_else(|error| {
+        report.error = Some(format!("cannot read the owner-only files: {error}"));
+        before.clone()
+    });
+    report.pinned_modified_during_session = changed(&before, &after);
+    let mut paths = sidecar
+        .pinned
+        .as_ref()
+        .map(|previous| changed(previous, &after))
+        .unwrap_or_default();
+    paths.extend(report.pinned_modified_during_session.iter().cloned());
+    paths.sort();
+    paths.dedup();
+    report.pinned_changed = !paths.is_empty();
+    report.pinned_changed_paths = paths.clone();
+    let mut row = session_row(
+        (plan.lane, name),
+        (&plan.config.adapter_for(plan.lane), &plan.head, out_dir),
+        run,
+        PinnedFacts {
+            digest: aggregate(&after),
+            changed_paths: paths,
+        },
+    );
+    if !report.pinned_modified_during_session.is_empty() && row.reason.is_none() {
+        row.reason = Some(format!(
+            "owner-only files changed during the session: {}",
+            report.pinned_modified_during_session.join(", ")
+        ));
+    }
+    let mut ledger_errors = Vec::new();
+    super::reap::record(
+        plan.main_root,
+        std::slice::from_ref(&row),
+        &mut ledger_errors,
+    );
+    if let Some(error) = ledger_errors.pop() {
+        report.error = Some(error);
+    }
+    sidecar.pinned = Some(after);
+    if let Err(error) = save_sidecar(plan.main_root, plan.lane, name, &sidecar) {
+        report.error = Some(format!("cannot record the session baseline: {error}"));
+    }
+    report.row = Some(row);
+}

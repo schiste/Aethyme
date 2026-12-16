@@ -10,6 +10,7 @@ use serde::Deserialize;
 
 use super::adapter::{AdapterRun, RESULT_SCHEMA};
 use super::ledger::{ProofOutcome, TokenUsage};
+use super::result_claims::RawClaims;
 
 /// `result.json` as the adapter writes it.
 #[derive(Debug, Clone, Deserialize)]
@@ -27,6 +28,9 @@ struct ResultFile {
     assumptions: Vec<String>,
     adapter_version: Option<String>,
     reason: Option<String>,
+    /// Project lanes (flight, cert): additive and informational.
+    #[serde(flatten)]
+    claims: RawClaims,
 }
 
 /// Largest `result.json` read; a bigger file is an `error`.
@@ -34,9 +38,9 @@ pub const RESULT_MAX_BYTES: u64 = 64 * 1024;
 /// Longest `reason`, `report_path`, `adapter_version` or assumption, in chars.
 const TEXT_MAX_CHARS: usize = 512;
 /// Most assumptions kept per result.
-const ASSUMPTIONS_MAX: usize = 50;
+pub(super) const ASSUMPTIONS_MAX: usize = 50;
 
-fn clamp(text: String) -> String {
+pub(super) fn clamp(text: String) -> String {
     match text.char_indices().nth(TEXT_MAX_CHARS) {
         Some((end, _)) => format!("{}...", &text[..end]),
         None => text,
@@ -102,6 +106,7 @@ pub(super) fn read_result(out_dir: &Path, wall_ms: u64) -> AdapterRun {
         });
     match parsed {
         Ok(result) => AdapterRun {
+            claims: result.claims.bounded(),
             outcome: result.outcome,
             // Only a refutation can be replayed.
             replayed: result.replayed && result.outcome == ProofOutcome::Refuted,
