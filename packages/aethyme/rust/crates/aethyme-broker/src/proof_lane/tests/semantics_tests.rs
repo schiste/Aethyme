@@ -491,3 +491,33 @@ fn the_skill_dir_is_validated_and_handed_to_the_adapter() {
     );
     assert!(target.skill_dir.is_some());
 }
+
+#[test]
+fn the_cert_target_names_every_existing_spec_module_for_the_sandbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().canonicalize().unwrap();
+    let state = work.join(".code-proof/cert");
+    for relative in ["Ring/RingSpec.lean", "RingMemSpec.lean", "Ring/Proof.lean"] {
+        write(&state.join(relative), "x\n");
+    }
+    write(&state.join(".lake/build/CacheSpec.lean"), "cache\n");
+    let fixture = Fixture::new();
+    let target = ProjectTarget::new(
+        (
+            ProjectLane::Cert,
+            &fixture.config.cert,
+            &fixture.config.cert.project[0],
+        ),
+        &work,
+        "abc",
+        ProjectAction::Start,
+    );
+    let named = |relative: &str| {
+        target
+            .owner_only
+            .contains(&format!("{}/{relative}", state.display()))
+    };
+    assert!(named("Ring/RingSpec.lean") && named("RingMemSpec.lean"));
+    assert!(!named("Ring/Proof.lean") && !named(".lake/build/CacheSpec.lean"));
+    assert!(named("statements.txt") && named("pinned") && named("Props"));
+}

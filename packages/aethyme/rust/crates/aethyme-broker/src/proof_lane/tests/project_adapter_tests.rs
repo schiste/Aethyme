@@ -545,6 +545,45 @@ fn the_cert_sandbox_protects_proofcert_and_the_statement_modules() {
 }
 
 #[test]
+fn every_owner_only_spec_module_is_denied_to_commands_and_file_tools() {
+    if !has_tools() || !sandbox_available() {
+        eprintln!("skipped: needs jq, python3 and a command sandbox");
+        return;
+    }
+    let rig = Rig::new("#!/bin/sh\necho 'PREFLIGHT OK'\n");
+    let root = rig.root();
+    let target = rig.target("flight", false);
+    let state = root.join("work/.code-proof/flight");
+    let specs = [
+        format!("{}/Ring/RingSpec.lean", state.display()),
+        format!("{}/RingMemSpec.lean", state.display()),
+    ];
+    let mut json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
+    for spec in &specs {
+        write(Path::new(spec), "def Pre := True\n");
+        json["owner_only"]
+            .as_array_mut()
+            .unwrap()
+            .push(spec.clone().into());
+    }
+    write(&target, &json.to_string());
+    rig.run("code-proof-flight.sh", &target, None);
+    let argv = std::fs::read_to_string(root.join("work/.code-proof/claude-argv")).unwrap();
+    let lines: Vec<&str> = argv.lines().collect();
+    let settings: serde_json::Value = serde_json::from_str(
+        lines[lines.iter().position(|line| *line == "--settings").unwrap() + 1],
+    )
+    .unwrap();
+    let deny_write = settings["sandbox"]["filesystem"]["denyWrite"].to_string();
+    let deny = settings["permissions"]["deny"].to_string();
+    for spec in &specs {
+        assert!(deny_write.contains(&format!("\"{spec}\"")), "{spec}");
+        assert!(deny.contains(&format!("Edit(/{spec})")), "{spec}");
+    }
+}
+
+#[test]
 fn the_shell_digest_is_the_digest_the_broker_records() {
     if !has_tools() {
         return;

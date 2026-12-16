@@ -42,6 +42,18 @@ fn is_spec_module(lane: ProjectLane, relative: &Path) -> bool {
             .is_some_and(|name| name.ends_with("Spec.lean"))
 }
 
+/// The trusted spec modules that exist in `workdir`, absolute. The sandbox
+/// takes paths, not globs, so each existing one is named explicitly; one the
+/// agent creates later is caught by the digest, which covers additions.
+pub fn existing_spec_modules(workdir: &Path, lane: ProjectLane) -> Vec<String> {
+    let found = collect(workdir, lane).unwrap_or_default();
+    found
+        .keys()
+        .filter(|relative| is_spec_module(lane, Path::new(relative)))
+        .map(|relative| workdir.join(relative).display().to_string())
+        .collect()
+}
+
 /// The relative path and content hash of every owner-only file in `workdir`.
 /// A missing file or directory is simply absent.
 pub fn collect(workdir: &Path, lane: ProjectLane) -> std::io::Result<BTreeMap<String, String>> {
