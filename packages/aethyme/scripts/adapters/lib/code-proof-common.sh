@@ -223,22 +223,54 @@ cp_build_semantics() {
     fi
 }
 
-# cp_tree_digest <base> <relative dir>: the digest of every regular file under
-# <base>/<relative dir>, in the format cp_owner_digest and the broker's
-# `semantics_check` use (sha256 over `<sha256 of file>  <path>` lines, paths
-# relative to <base> in byte order, links not followed), hashed in batches
-# because a Lake build tree holds many files. An absent directory is empty.
+# python3: the digest of <base>/.lake, as the broker computes it
+# (`semantics_digest.rs`): one line per entry under .lake in byte order of the
+# path relative to <base>, `<marker> <hash>  <path>`: `f` and the sha256 of a
+# regular file's content, `l` and the sha256 of a symlink's target string
+# (never followed), `d -` for a directory; any other kind of entry is an error.
+# The digest is the sha256 of the listing; an absent .lake is the empty one.
+IFS= read -r -d '' CP_TREE_DIGEST_PY <<'PY' || true
+import hashlib, os, stat, sys
+base = sys.argv[1]
+root = os.path.join(base, ".lake")
+out = {}
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+def walk(directory):
+    with os.scandir(directory) as it:
+        entries = sorted(it, key=lambda e: e.name)
+    for entry in entries:
+        rel = os.path.relpath(entry.path, base)
+        mode = os.lstat(entry.path).st_mode
+        if stat.S_ISLNK(mode):
+            out[rel] = "l " + sha(os.fsencode(os.readlink(entry.path)))
+        elif stat.S_ISDIR(mode):
+            walk(entry.path)
+            out[rel] = "d -"
+        elif stat.S_ISREG(mode):
+            digest = hashlib.sha256()
+            with open(entry.path, "rb") as handle:
+                for chunk in iter(lambda: handle.read(1 << 20), b""):
+                    digest.update(chunk)
+            out[rel] = "f " + digest.hexdigest()
+        else:
+            sys.exit("unsupported entry under .lake: " + rel)
+try:
+    mode = os.lstat(root).st_mode
+except FileNotFoundError:
+    mode = None
+if mode is not None:
+    if not stat.S_ISDIR(mode):
+        sys.exit(".lake is not a directory")
+    walk(root)
+listing = "".join("%s  %s\n" % (v, k) for k, v in sorted(out.items(), key=lambda kv: os.fsencode(kv[0])))
+print(sha(listing.encode("utf-8", "surrogateescape")))
+PY
+
+# cp_tree_digest <semantics dir>: that digest; fails (and says why on stderr)
+# when the tree holds an entry that cannot be digested.
 cp_tree_digest() {
-    local base="$1" rel="$2" hasher files listing=""
-    if command -v shasum >/dev/null 2>&1; then hasher="shasum -a 256"; else hasher="sha256sum"; fi
-    if [ -d "$base/$rel" ]; then
-        files="$(cd "$base" && find "$rel" -type f -print | LC_ALL=C sort)"
-        if [ -n "$files" ]; then
-            # shellcheck disable=SC2086
-            listing="$(cd "$base" && printf '%s\n' "$files" | tr '\n' '\0' | xargs -0 $hasher)"$'\n'
-        fi
-    fi
-    printf '%s' "$listing" | $hasher | cut -d ' ' -f 1
+    python3 -I -c "$CP_TREE_DIGEST_PY" "$1"
 }
 
 # POSIX sh + python3: sum token usage per streamed assistant message, rewrite

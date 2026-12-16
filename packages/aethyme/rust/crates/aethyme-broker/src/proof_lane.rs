@@ -60,6 +60,7 @@ mod result_claims;
 mod run;
 mod run_pass;
 mod semantics_check;
+mod semantics_digest;
 mod skip_reason;
 mod stats;
 mod status;

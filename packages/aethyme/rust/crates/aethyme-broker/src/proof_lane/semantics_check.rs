@@ -1,84 +1,113 @@
 //! The flight lane's shared semantics must not change during a session.
 //!
 //! The skill's `semantics/` tree is trusted: later sessions and other
-//! projects load its `.lake` build outputs (`.olean`, `.trace`). So the
-//! adapter builds it itself before the session, denies the agent every write
-//! under it, and reports a digest of `.lake` before and after. The broker
-//! does not trust those words: it recomputes the digest after the session
-//! and refuses the result when it differs from the "before" digest.
+//! projects load its `.lake` build outputs (`.olean`, `.trace`). The adapter
+//! builds it itself and denies the agent every write under it, but the broker
+//! does not take its word: the broker alone decides what is checked.
 //!
-//! The digest has the format of the owner-only files (`owner_digest`):
-//! `sha256` over `"<sha256 of file>  <path>\n"` lines of every regular file
-//! under `.lake`, paths relative to the semantics directory in byte order,
-//! symbolic links not followed. `code-proof-common.sh` reproduces it.
+//! - The semantics directory is `<skill dir>/semantics`, the skill dir being
+//!   `[proof.flight] skill_dir` or the broker's `CODE_PROOF_SKILL_DIR`; it is
+//!   handed to the adapter in `target.json`.
+//! - Whether the session may extend the semantics is
+//!   `allow_semantics_extension` from the configuration, never a claim.
+//! - The digest (`semantics_digest`) is taken right before the adapter is
+//!   launched and again after it exits. A difference, an unreadable tree, or a
+//!   semantics that cannot be digested at all makes the result an error.
+//!
+//! What the adapter reports is only recorded (`adapter_claims`). A session
+//! that never started the agent (`adapter_unavailable`, no tokens) is exempt:
+//! the adapter's own pre-session build is the one trusted writer.
 
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::PathBuf;
 
-use sha2::{Digest, Sha256};
-
-use super::adapter::AdapterClaims;
-use super::owner_digest::aggregate;
+use super::adapter::AdapterRun;
+use super::config_lane::ProjectLaneConfig;
+use super::lane::ProjectLane;
+use super::ledger::ProofOutcome;
+use super::semantics_digest::digest;
 
 /// The reason recorded when the build outputs changed.
 pub(super) const CHANGED_REASON: &str = "semantics build outputs changed during the session";
 
-/// What the claims say about the semantics, checked against the disk.
+/// What the broker saw of the semantics right before the adapter ran.
+pub(super) struct Snapshot {
+    dir: Option<PathBuf>,
+    before: Result<String, String>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Verdict {
-    /// Nothing claimed (breeze-like run, cert, or an adapter that did not say).
-    Unclaimed,
-    /// The session may extend the semantics: its outputs are not pinned.
+    /// Not the flight lane, or the agent never ran.
+    NotApplicable,
+    /// The configuration lets the session extend the semantics.
     Extended,
     /// The recomputed digest equals the one before the session.
     Intact,
-    /// The outputs differ from the digest before the session.
-    Changed,
+    /// The result is not trusted, for this reason.
+    Refused(String),
 }
 
-/// The digest of `semantics/.lake` (see the module documentation).
-pub(super) fn digest(semantics: &Path) -> std::io::Result<String> {
-    let _span = crate::phase_telemetry::span("proof_semantics_digest");
-    let mut files = Vec::new();
-    let lake = semantics.join(".lake");
-    if lake.is_dir() {
-        super::tree_walk::files_under(&lake, &lake, &|_| false, &mut files)?;
-    }
-    let mut hashes = BTreeMap::new();
-    for path in files {
-        if !std::fs::symlink_metadata(&path)?.is_file() {
-            continue;
+/// The skill directory: the configured one, else the broker's environment.
+pub(super) fn skill_dir(config: &ProjectLaneConfig) -> Option<PathBuf> {
+    config.skill_dir.clone().map(PathBuf::from).or_else(|| {
+        std::env::var_os("CODE_PROOF_SKILL_DIR")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    })
+}
+
+/// Digest the semantics before the adapter is launched.
+pub(super) fn snapshot(lane: ProjectLane, config: &ProjectLaneConfig) -> Snapshot {
+    let dir = skill_dir(config).map(|skill| skill.join("semantics"));
+    let before = match (
+        &dir,
+        lane == ProjectLane::Flight && !config.allow_semantics_extension,
+    ) {
+        (_, false) => Err("not checked".to_string()),
+        (None, true) => Err("no skill directory is configured ([proof.flight] skill_dir)".into()),
+        (Some(dir), true) if !dir.is_dir() => {
+            Err(format!("the shared semantics {} is missing", dir.display()))
         }
-        let relative = path
-            .strip_prefix(semantics)
-            .map_err(std::io::Error::other)?
-            .to_string_lossy()
-            .into_owned();
-        let mut hasher = Sha256::new();
-        std::io::copy(&mut std::fs::File::open(&path)?, &mut hasher)?;
-        hashes.insert(relative, format!("{:x}", hasher.finalize()));
-    }
-    Ok(aggregate(&hashes))
+        (Some(dir), true) => digest(dir).map_err(|error| error.to_string()),
+    };
+    Snapshot { dir, before }
 }
 
-/// Check `claims` against the disk. A change, an unreadable tree, or an
-/// adapter that itself reports `after` different from `before` is `Changed`.
-pub(super) fn verify(claims: Option<&AdapterClaims>) -> Verdict {
-    let Some(claims) = claims else {
-        return Verdict::Unclaimed;
-    };
-    if claims.semantics_extended == Some(true) {
+/// Judge the finished session against the configuration and the disk.
+pub(super) fn verify(
+    (lane, config): (ProjectLane, &ProjectLaneConfig),
+    snapshot: &Snapshot,
+    run: &AdapterRun,
+) -> Verdict {
+    if lane != ProjectLane::Flight {
+        return Verdict::NotApplicable;
+    }
+    if config.allow_semantics_extension {
         return Verdict::Extended;
     }
-    let (Some(dir), Some(before)) = (&claims.semantics_dir, &claims.semantics_digest_before) else {
-        return Verdict::Unclaimed;
-    };
-    let after_agrees = claims
-        .semantics_digest_after
+    if run.outcome == ProofOutcome::AdapterUnavailable && run.tokens.total() == 0 {
+        return Verdict::NotApplicable;
+    }
+    if run
+        .claims
         .as_ref()
-        .is_none_or(|after| after == before);
-    match digest(Path::new(dir)) {
-        Ok(now) if after_agrees && now == *before => Verdict::Intact,
-        _ => Verdict::Changed,
+        .and_then(|claims| claims.semantics_extended)
+        == Some(true)
+    {
+        return Verdict::Refused(
+            "the adapter reported extending the shared semantics, which the configuration does not allow"
+                .into(),
+        );
+    }
+    let (Ok(before), Some(dir)) = (&snapshot.before, &snapshot.dir) else {
+        let why = snapshot.before.as_ref().err().cloned().unwrap_or_default();
+        return Verdict::Refused(format!("cannot digest the shared semantics: {why}"));
+    };
+    match digest(dir) {
+        Ok(after) if after == *before => Verdict::Intact,
+        Ok(_) => Verdict::Refused(CHANGED_REASON.into()),
+        Err(error) => Verdict::Refused(format!(
+            "cannot digest the shared semantics after the session: {error}"
+        )),
     }
 }

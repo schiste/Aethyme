@@ -59,6 +59,11 @@ pub struct ProjectLaneConfig {
     /// Flight only: let the agent write the skill's shared `semantics/`.
     /// Denied by the sandbox unless this is true.
     pub allow_semantics_extension: bool,
+    /// Flight only: the code-proof skill directory (absolute). The broker
+    /// digests `<skill_dir>/semantics/.lake` around every session and hands
+    /// the directory to the adapter. Unset: the broker's
+    /// `CODE_PROOF_SKILL_DIR`.
+    pub skill_dir: Option<String>,
     pub project: Vec<ProjectSpec>,
     pub budget: ProjectBudget,
     pub kill: ProofKillCriteria,

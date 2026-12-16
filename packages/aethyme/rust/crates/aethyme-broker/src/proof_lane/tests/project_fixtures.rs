@@ -18,6 +18,10 @@ pub(super) struct Fixture {
     _dir: tempfile::TempDir,
     pub(super) root: PathBuf,
     pub(super) config: ProofConfig,
+    /// The skill directory the flight lane is configured with: a built
+    /// `semantics/.lake` the broker digests around every session.
+    pub(super) skill: PathBuf,
+    _skill_dir: tempfile::TempDir,
 }
 
 impl Fixture {
@@ -33,6 +37,11 @@ impl Fixture {
         let adapter = root.join("fake-project-adapter.sh");
         std::fs::write(&adapter, FAKE_PROJECT_ADAPTER).unwrap();
         std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let skill_dir = tempfile::tempdir().unwrap();
+        let skill = skill_dir.path().canonicalize().unwrap();
+        write(&skill.join("semantics/Core/Interp.lean"), "def x := 1\n");
+        write(&skill.join("semantics/.lake/build/Core.olean"), "olean\n");
+        write(&skill.join("semantics/.lake/build/Core.trace"), "trace\n");
         let lane = |semantics: bool| ProjectLaneConfig {
             enabled: true,
             adapter: Some("fake-project-adapter.sh".into()),
@@ -48,6 +57,7 @@ impl Fixture {
             cert: lane(false),
             ..ProofConfig::default()
         };
+        config.flight.skill_dir = Some(skill.display().to_string());
         for lane in [&mut config.flight, &mut config.cert] {
             lane.budget.max_wall_seconds_per_session = 20;
             lane.budget.max_sessions_per_day = 50;
@@ -56,6 +66,8 @@ impl Fixture {
             _dir: dir,
             root,
             config,
+            skill,
+            _skill_dir: skill_dir,
         }
     }
 

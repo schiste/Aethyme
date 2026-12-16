@@ -62,6 +62,11 @@ cp_project_session() {
     cp_lines_to_array owner_globs '.owner_only_globs[]?'
     CP_REPORT_PATH="$out/SESSION.md"
 
+    # The broker names the skill directory it checks the semantics of.
+    local broker_skill
+    broker_skill="$(jq -r '.skill_dir // empty' "$target")"
+    [ -z "$broker_skill" ] || export CODE_PROOF_SKILL_DIR="$broker_skill"
+
     cp_require_environment
     # Platform gates (cert: Linux x86_64 and proofcert/) come first, at zero
     # tokens, then the command sandbox, then the skill's own preflight.
@@ -117,8 +122,18 @@ cp_project_session() {
             write_dirs+=("$sem")
             allowed+=("Edit(/$sem/**)")
         else
+            # The build is the one trusted writer of the build outputs. When it
+            # changes them, the broker (which digested them right before this
+            # adapter ran) would see a change it cannot tell from the agent's:
+            # end here at zero tokens, the next session starts from the build.
+            local sem_pre
+            sem_pre="$(cp_tree_digest "$sem")" || { cp_write_result error false "cannot digest the shared semantics"; exit 1; }
             cp_build_semantics "$sem"
-            sem_before="$(cp_tree_digest "$sem" .lake)"
+            sem_before="$(cp_tree_digest "$sem")" || { cp_write_result error false "cannot digest the shared semantics"; exit 1; }
+            if [ "$sem_pre" != "$sem_before" ]; then
+                cp_write_result adapter_unavailable false "the shared semantics was rebuilt before the session (its build outputs changed); no session was started, run again"
+                exit 2
+            fi
             deny_write+=("$sem")
             denied+=("Edit(/$sem/**)")
         fi
@@ -218,7 +233,7 @@ EOF
         sem_claims='{"semantics_extended": true}'
     elif [ -n "$sem_before" ]; then
         local sem_after
-        sem_after="$(cp_tree_digest "$sem" .lake)"
+        sem_after="$(cp_tree_digest "$sem")" || sem_after="unreadable"
         sem_claims="$(jq -n -c --arg dir "$sem" --arg before "$sem_before" --arg after "$sem_after" \
             '{semantics_dir: $dir, semantics_digest_before: $before, semantics_digest_after: $after}')"
         if [ "$sem_before" != "$sem_after" ]; then

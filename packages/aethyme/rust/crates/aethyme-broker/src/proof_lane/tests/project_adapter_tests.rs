@@ -72,12 +72,17 @@ impl Rig {
             "def x := 1\n",
         );
         write(&root.join("skill/semantics/.lake/build/x.olean"), "o\n");
+        // Already built: the fake `lake` leaves the outputs as they are.
+        write(
+            &root.join("skill/semantics/.lake/build/Built.olean"),
+            "built\n",
+        );
         std::fs::create_dir_all(root.join("skill/proofcert/verifier")).unwrap();
         // A `lake` that "builds" the semantics where it is run, and records it.
         write(
             &root.join("bin/lake"),
             "#!/bin/sh\nprintf '%s\\n' \"$PWD $*\" >> \"$TMPDIR/lake-ran\"\n\
-             mkdir -p .lake/build\nprintf 'built\\n' > .lake/build/Built.olean\n",
+             mkdir -p .lake/build\n[ -f .lake/build/Built.olean ] || printf 'built\\n' > .lake/build/Built.olean\n",
         );
         write(
             &root.join("bin/claude"),
@@ -453,7 +458,7 @@ fn the_adapter_builds_the_semantics_itself_and_the_agent_cannot_move_its_outputs
     assert!(result.get("semantics_extended").is_none());
     // The digest is the one the broker recomputes.
     let (_, shell) = lib(
-        &format!("cp_tree_digest '{}' .lake", sem.display()),
+        &format!("cp_tree_digest '{}'", sem.display()),
         &system_path(),
     );
     assert_eq!(shell.trim(), before);
@@ -487,6 +492,60 @@ fn output_planted_in_the_semantics_during_the_session_is_an_error() {
         result["semantics_digest_before"],
         result["semantics_digest_after"]
     );
+}
+
+#[test]
+fn a_build_that_changes_the_outputs_ends_the_session_before_the_agent() {
+    if !has_tools() || !sandbox_available() {
+        eprintln!("skipped: needs jq, python3 and a command sandbox");
+        return;
+    }
+    let rig = Rig::new("#!/bin/sh\necho 'PREFLIGHT OK'\n");
+    let root = rig.root();
+    std::fs::remove_file(root.join("skill/semantics/.lake/build/Built.olean")).unwrap();
+    let target = rig.target("flight", false);
+    let result = rig.run("code-proof-flight.sh", &target, None);
+    assert_eq!(result["outcome"], "adapter_unavailable", "{result}");
+    assert!(result["reason"].as_str().unwrap().contains("rebuilt"));
+    assert_eq!(result["tokens"]["input"].as_u64(), Some(0));
+    assert!(!root.join("work/.code-proof/claude-invoked").exists());
+    // The next session starts from the built tree and runs.
+    let again = rig.run("code-proof-flight.sh", &target, None);
+    assert_eq!(again["state"], "awaiting_decision", "{again}");
+}
+
+#[test]
+fn a_target_skill_dir_is_the_skill_the_adapter_uses() {
+    if !has_tools() || !sandbox_available() {
+        eprintln!("skipped: needs jq, python3 and a command sandbox");
+        return;
+    }
+    let rig = Rig::new("#!/bin/sh\necho 'PREFLIGHT OK'\n");
+    let root = rig.root();
+    let target = rig.target("flight", false);
+    let mut json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
+    json["skill_dir"] = root.join("skill").display().to_string().into();
+    write(&target, &json.to_string());
+    // The environment names a directory with no skill: the target wins.
+    let status = Command::new("/bin/bash")
+        .arg(adapters().join("code-proof-flight.sh"))
+        .args(["--target"])
+        .arg(&target)
+        .arg("--out")
+        .arg(root.join("out"))
+        .env(
+            "PATH",
+            format!("{}:{}", root.join("bin").display(), system_path()),
+        )
+        .env("CODE_PROOF_SKILL_DIR", root.join("not-a-skill"))
+        .status()
+        .unwrap();
+    assert!(status.code().is_some());
+    let result: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join("out/result.json")).unwrap())
+            .unwrap();
+    assert_eq!(result["state"], "awaiting_decision", "{result}");
 }
 
 #[test]

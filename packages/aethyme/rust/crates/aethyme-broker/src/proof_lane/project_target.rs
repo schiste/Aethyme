@@ -29,6 +29,10 @@ pub struct ProjectTarget {
     /// Absolute globs for the permission rules (trusted spec modules).
     pub owner_only_globs: Vec<String>,
     pub allow_semantics_extension: bool,
+    /// The skill directory the broker checks the semantics of; the adapter
+    /// uses it as `CODE_PROOF_SKILL_DIR`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skill_dir: Option<String>,
     pub budget: TargetBudget,
 }
 
@@ -59,6 +63,10 @@ impl ProjectTarget {
                 Vec::new()
             },
             allow_semantics_extension: config.allow_semantics_extension,
+            skill_dir: (lane == ProjectLane::Flight)
+                .then(|| super::semantics_check::skill_dir(config))
+                .flatten()
+                .map(|dir| dir.display().to_string()),
             budget: TargetBudget {
                 max_tokens: config.budget.max_tokens_per_session,
                 max_wall_seconds: config.budget.max_wall_seconds_per_session,

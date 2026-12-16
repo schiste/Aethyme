@@ -72,6 +72,18 @@ pub fn validate(lane: ProjectLane, config: &ProjectLaneConfig) -> Result<(), Str
             ));
         }
     }
+    if let Some(skill) = &config.skill_dir {
+        if !Path::new(skill).is_absolute() {
+            return Err(format!(
+                "[proof.{name}] skill_dir {skill:?} must be absolute"
+            ));
+        }
+        if lane == ProjectLane::Cert {
+            return Err(
+                "[proof.cert] skill_dir: only the flight lane digests the semantics".into(),
+            );
+        }
+    }
     if config.allow_semantics_extension && lane == ProjectLane::Cert {
         return Err(
             "[proof.cert] allow_semantics_extension: the cert lane has no semantics extension"

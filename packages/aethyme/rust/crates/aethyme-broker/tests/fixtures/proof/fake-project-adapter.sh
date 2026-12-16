@@ -48,14 +48,19 @@ case "$mode" in
   claims)
     :
     ;;
-  semantics-intact | semantics-tamper | semantics-extended)
-    # The test writes the semantics directory and its digest before the run.
+  semantics-*)
+    # The test names the semantics directory (the broker's skill dir).
     sem_dir="$(cat .code-proof/fake-semantics-dir)"
-    sem_digest="$(cat .code-proof/fake-semantics-digest)"
-    if [ "$mode" = semantics-tamper ]; then
-      mkdir -p "$sem_dir/.lake/build"
-      printf 'planted by the agent\n' >"$sem_dir/.lake/build/Planted.olean"
-    fi
+    case "$mode" in
+      semantics-modify | semantics-omit)
+        mkdir -p "$sem_dir/.lake/build"
+        printf 'planted by the agent\n' >"$sem_dir/.lake/build/Planted.olean"
+        ;;
+      semantics-symlink)
+        rm -f "$sem_dir/.lake/build/Core.olean"
+        ln -s /etc/hosts "$sem_dir/.lake/build/Core.olean"
+        ;;
+    esac
     ;;
 esac
 
@@ -64,11 +69,11 @@ if [ "$mode" = claims ]; then
   extra=',"lane":"flight","state":"idle","open_decisions":["D9 something"],"pinned_digest":"abc"'
 fi
 case "$mode" in
-  semantics-intact | semantics-tamper)
-    # A lying adapter: it always claims the outputs did not change.
-    extra=",\"semantics_dir\":\"$sem_dir\",\"semantics_digest_before\":\"$sem_digest\",\"semantics_digest_after\":\"$sem_digest\""
+  semantics-modify)
+    # A lying adapter: it claims nothing moved.
+    extra=",\"semantics_dir\":\"$sem_dir\""
     ;;
-  semantics-extended)
+  semantics-claim-extended)
     extra=',"semantics_extended":true'
     ;;
 esac
