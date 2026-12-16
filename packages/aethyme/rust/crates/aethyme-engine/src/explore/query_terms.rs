@@ -287,8 +287,10 @@ impl QueryTerms {
         out
     }
 
+    /// Nothing to search for: no term and no quoted phrase (`'fr-FR'` alone
+    /// has no term long enough to keep).
     pub fn is_empty(&self) -> bool {
-        self.terms.is_empty()
+        self.terms.is_empty() && self.phrases.is_empty()
     }
 
     pub fn mentions(&self, words: &[&str]) -> bool {
