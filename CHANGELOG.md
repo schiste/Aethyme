@@ -4,6 +4,23 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.262] - 2026-12-16
+
+- Explore's graph-free content search matches text a request quotes (an
+  error message, a button label, a value such as `'fr-FR'`) as one phrase:
+  whole-word, case-insensitive, scored as one more term at its own rarity.
+  A request whose only searchable text is a quote now searches instead of
+  returning nothing, and a quoted message may end in punctuation. On 86
+  development questions (Playground repositories pinned to their answer
+  commits), R@3 rose from 54 to 55 and MRR from 0.524 to 0.536, with no
+  question worse; the set paraphrases most quoted text, so it measures this
+  weakly. The response shape is unchanged (#2397).
+- Explore classifies `.astro` components, assembly, shader sources and a
+  few more languages (`zig`, `jl`, `elm`, `nim`, `ps1`, `fish`, `hx`) as
+  `path_role: source` instead of `other`, which had halved their ranking
+  weight. On the same questions R@3 rose from 53 to 54 and MRR from 0.515
+  to 0.524 (#2396).
+
 ## [0.8.261] - 2026-12-16
 
 - Proof lane (off unless `[proof] enabled`):
