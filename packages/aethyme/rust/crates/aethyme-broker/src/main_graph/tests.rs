@@ -399,10 +399,8 @@ fn a_store_whose_current_names_an_older_schema_is_never_read_and_is_rebuilt() {
     assert!(!report.incremental, "{report:?}");
     let served = load_main_graph_at(&fixture.locator()).expect("a current generation");
     assert_eq!(served.graph.meta.schema, MAIN_GRAPH_SCHEMA_VERSION);
-    assert!(
-        MAIN_GRAPH_SCHEMA_VERSION > 1,
-        "the fixture's old schema must predate it"
-    );
+    // The fixture's schema 1 generation must predate the current schema.
+    const { assert!(MAIN_GRAPH_SCHEMA_VERSION > 1) };
     assert!(
         served
             .graph
