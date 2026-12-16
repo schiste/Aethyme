@@ -1162,7 +1162,8 @@ a reason.
 - `aethyme broker advanced proof run --session <id> [--base <rev>] [--head <rev>] [--detach] [--dry-run] [--json]`
 - `aethyme broker advanced proof check [--head <rev>] [--json]`
 - `aethyme broker advanced proof status [--session <id>] [--head <rev>] [--json]`
-- `aethyme broker advanced proof stats [--window <N>d] [--json]`
+- `aethyme broker advanced proof stats [--window <N>d] [--lane <breeze|flight|cert>] [--json]`
+- `aethyme broker advanced proof project <flight|cert> <start|resume|status|list|repin-semantics> [<name>] [--head <rev>] [--detach] [--json]`
 - `aethyme broker advanced proof comment --session <id> [--pr <number>] [--json]`
 - `aethyme broker advanced note send --session <sender> --to-session <recipient> --message <text> [--json]`
 - `aethyme broker advanced note send --from automation:<name> --to-session <recipient> --message <text> [--fingerprint <key>] [--json]`
@@ -1421,6 +1422,156 @@ process ran), `error`. `proof check --json` (`aethyme.proof-check/v1`): `enabled
 `examined`, `blocking[]`, `passed`, `explanation`. `proof status --json`
 (`aethyme.proof-status/v1`) and `proof stats --json` (`aethyme.proof-stats/v1`)
 carry the fields described above.
+
+#### Proof lane: flight and cert projects
+
+`proof project` runs the code-proof **flight** and **cert** lanes: long-lived,
+approval-gated projects, not per-diff checks. Each lane is off unless its own
+table has `enabled = true`; `[proof] enabled` is independent and a disabled lane
+costs one config read and writes nothing.
+
+```toml
+[proof.flight]                # and [proof.cert]
+enabled = false
+adapter = "packages/aethyme/scripts/adapters/code-proof-flight.sh"   # code-proof-cert.sh for cert
+allow_semantics_extension = false   # flight only; cert rejects true
+
+[[proof.flight.project]]
+name = "parser"               # [a-z0-9-]{1,40}
+paths = ["src/parser/**"]     # globs the session is scoped to
+
+[proof.flight.budget]
+max_sessions_per_day = 2
+max_tokens_per_session = 2_000_000
+max_wall_seconds_per_session = 7200
+max_tokens_per_week = 20_000_000
+```
+
+Unknown keys and out-of-range values are load errors (`max_sessions_per_day`
+1..=100, `max_tokens_per_session` 1000..=500,000,000,
+`max_wall_seconds_per_session` 60..=86,400, `max_tokens_per_week` at least
+`max_tokens_per_session`). `[proof.<lane>.kill]` takes the keys of `[proof.kill]`;
+a cert user may set `min_confirmed_bugs = 0`.
+
+- A project's workdir is `.aethyme/proof-projects/<lane>/<name>/` in the main
+  checkout, persistent and exempt from the 24 hour artifact sweep. At each
+  session start its source files are refreshed to the default branch head
+  (the fetched remote default branch `origin/HEAD` or the tracking
+  upstream, else `origin/main`, else `HEAD`; `--head <rev>` overrides) and `.code-proof/` is never read, written or deleted by the refresh
+  (mechanism in `docs/architecture/cross-process-consumers.md`).
+- State is derived from files on every call: `new`, `running` (a lock is held),
+  `awaiting_decision` (open items in `.code-proof/<lane>/DECISIONS.md`: a heading
+  `## D<n> [open] <question>`, which the human closes by changing `[open]` to
+  `[ruled]`; text inside `<!-- -->` is ignored), `reported` (the first heading of
+  `REPORT.md` is `# <project> — <lane> lane: <outcome>`), `unavailable` (the last
+  session could not start) and `idle`.
+- `start` begins a project that is `new` (or `unavailable`); `resume` continues
+  one that is not `new`. Both run one bounded session through the lane adapter,
+  admitted by the lane's budget (sessions per UTC day, tokens per day-window and
+  per trailing 7 days, counted per lane). `resume` under `awaiting_decision` is
+  refused, prints the open decisions and runs nothing. Refusals write no ledger
+  row. `--detach` starts the session in the background and returns a log path.
+- `status [<name>]` and `list` print each project's state, open decisions, last
+  refreshed head and last session; `proof status` also lists enabled projects.
+  `proof stats --lane flight|cert` judges that lane's rows against its own kill
+  criteria.
+- Owner-only files: the human authors `.code-proof/flight/pinned/**` and
+  `Props/**` (cert: `pinned/`, `Props/`, `statements.txt` and the trusted
+  `*Spec.lean` modules). The reference adapters deny writes to them twice, in
+  the command sandbox (`denyWrite`) and by a Write/Edit permission rule in the
+  `//` absolute form; `*Spec.lean` globs are enforced by the permission rule and
+  the digest only. The broker records a digest of the owner-only set in the
+  ledger row (`pinned_digest`) and reports `pinned_changed: true` with
+  `pinned_changed_paths` when it differs from the previous session, and
+  `pinned_modified_during_session` when it changed while the adapter ran. It
+  never writes there. Flight cannot extend the verified semantics unless
+  `allow_semantics_extension = true`. Otherwise the broker, not the adapter,
+  owns the integrity of the skill's `semantics/.lake`: before each flight
+  session it checks and builds, in this order: the pin file
+  `.aethyme/proof-projects/flight/semantics.pin.json` (the known-good digest,
+  keyed by the git tree hash of the semantics directory itself plus
+  `lean-toolchain`) is read, and an unreadable pin fails closed (it taints, it
+  is never "no pin"); when the key is unchanged, `.lake` is digested (every
+  entry: file content, symlink target, directory; any other entry kind is an
+  error) and compared with the pin BEFORE lake runs, a mismatch tainting and
+  running no build over tampered state; then the skill's build (`lake build`,
+  through the skill's `scripts/memguard.sh` when present; `[proof.flight]
+  semantics_build` overrides the argv) runs as a timed child (span
+  `proof_semantics_build`) and must leave the pinned digest. No pin, or a new
+  key, takes the clean path instead: delete the whole `.lake` (packages
+  included), fetch (the build clones the dependencies at the lake manifest's
+  pinned revisions; `[proof.flight] semantics_fetch` names another argv), build,
+  pin. The adapter only denies the agent every write under `semantics/`. After
+  the adapter exits, whatever it reported (even `adapter_unavailable` at zero
+  tokens, even a claimed extension) the broker digests again: a difference is
+  outcome `error` ("semantics build outputs changed during the session") and
+  taints the semantics; a claim of an extension the config does not allow is
+  reported in addition. The skill directory is `[proof.flight] skill_dir`
+  (absolute; else the broker's `CODE_PROOF_SKILL_DIR`) and is handed to the
+  adapter in `target.json`; no skill directory or semantics, or a failed
+  build, starts nothing (`semantics_unavailable`, `semantics_build_failed`).
+  While tainted every flight project is refused with status
+  `semantics_tainted`; it is shown by `proof project flight status|list`
+  (`semantics_tainted`) and `broker status` advice `proof.semantics-tainted`.
+  `aethyme broker advanced proof project flight repin-semantics [--json]` is the
+  only way out: it takes the lane lock, runs the clean path and writes a new
+  pin. With the extension allowed none of this applies and the ledger row
+  carries `semantics_extended: true`. The skill's preflight runs in
+  a `git archive` export of the scope paths, never in the persistent workdir.
+- `--json` is `aethyme.proof-project/v1` (`lane`, `project`, `action`, `status`,
+  `state_before`, `state_after`, `open_decisions[]`, `refresh`, `row`,
+  `budget_refused`, `usage`, `pinned_changed`, `pinned_changed_paths`,
+  `pinned_modified_during_session`, `adapter_claims`, `error`) and
+  `aethyme.proof-project-list/v1` for `status` and `list`. `status` values:
+  `completed`, `disabled`, `unknown_project`, `already_running`, `lane_busy`,
+  `awaiting_decision`, `already_started`, `not_started`, `budget_refused`,
+  `head_unresolved`, `refresh_failed`.
+- Ledger rows gain `lane` (`breeze` when absent), `project`, `pinned_digest`,
+  `pinned_changed` and `pinned_changed_paths`. `result.json`
+  (`aethyme.proof-result/v1`) gains the optional `lane`, `state`,
+  `open_decisions`, `pinned_digest` and `semantics_extended`; they are
+  informational and never decide the broker's state, digests or outcome (a
+  claimed extension the config does not allow is an error). `target.json` keeps schema
+  `aethyme.proof-adapter/v1` and adds `lane`, `project`, `paths`, `action`,
+  `state_dir`, `owner_only`, `owner_only_globs`, `allow_semantics_extension`.
+- The adapters are `code-proof-flight.sh` and `code-proof-cert.sh`, built like
+  the breeze adapter on `scripts/adapters/lib/code-proof-common.sh` and
+  `code-proof-project.sh`. The skill's `preflight.sh --lane <lane>` runs first and
+  any STOP is `adapter_unavailable` at 0 tokens. The cert adapter checks
+  `uname -s` is Linux, `uname -m` is x86_64 and `proofcert/` exists before
+  preflight. The cert scaffold has no `DECISIONS.md`, so its agent creates one in
+  the flight format under `.code-proof/cert/`. Native replay is not approved for
+  the project adapters, so a replay-confirmed bug needs a replay outside them.
+- The sandbox and permission rules are tested against a fake `claude` only; they
+  have not been exercised against a real one.
+
+What a result means, copied from the lane manuals (`FLIGHT.md` and `CERT.md`,
+"What the result means"); the broker adds no claim of its own:
+
+- Flight: "What flight establishes concerns the translation as executed by the
+  semantics at its pinned commit." It leaves open liveness (fairness and global
+  ranking reasoning); a proof that the translation is faithful (that rests on
+  testing, except within its stated domain and observables for units refined to
+  the production artefact under an ISA model); more than the semantics at its
+  pinned commit (conclusions apply to that revision alone and must be checked
+  again once it diverges or changes); the environment being modelled right (it
+  arrives as named contracts plus reviewed models, some temporary); concurrent
+  behaviour behind an assumed boundary (such a guarantee covers nothing beyond
+  its statement and sits in `TRUST.md`, marked temporary); safety (no stuck
+  state, no undefined behaviour) when no safety companion has been proved; and
+  that the property is the right one, hence statements stay human-approved and
+  pinned.
+- Cert: "A cert theorem that passes its gates proves something about
+  CompCert's `Csem` for the extracted C file (or `<project>/safec/` when SafeC
+  edits exist): no undefined behaviour in `Csem` and, for spec theorems, `Post`
+  holds for calls meeting `Pre` (for the `_any` forms, in any accepted client).
+  It asserts nothing beyond that." Its "What is not claimed" list: "UB" means
+  CompCert `Csem` (signed integer overflow wraps); partial correctness only
+  (termination is not proved); SafeC edits are tested, not proved equivalent to
+  upstream C; memory is unbounded; concurrent executions beyond the guarantees
+  listed under the assumed boundaries, which are unproved until `proofcert`
+  ships the semantics to discharge them. It asserts nothing about gcc or clang
+  binaries.
 
 Repository-owned dependency preparation is optional and declarative. When
 `.aethyme/prepare.toml` exists, `start` and `adopt` return a structured

@@ -50,6 +50,7 @@ pub(super) const VALUE_FLAGS: &[&str] = &[
     "--key",
     "--kind",
     "--label",
+    "--lane",
     "--limit",
     "--main-timeout",
     "--max-minutes",
@@ -642,7 +643,8 @@ pub(super) const FLAG_RULES: &[(&str, &[&str])] = &[
     ),
     ("proof check", &["--head"]),
     ("proof status", &["--session", "--head"]),
-    ("proof stats", &["--window"]),
+    ("proof stats", &["--window", "--lane"]),
+    ("proof project", &["--head", "--detach"]),
     ("proof comment", &["--session", "--pr"]),
     ("train", &[]),
     (

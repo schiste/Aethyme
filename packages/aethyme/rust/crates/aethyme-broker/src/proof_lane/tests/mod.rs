@@ -11,7 +11,13 @@ mod locate_tests;
 mod pending_tests;
 mod plan_tests;
 mod progress_tests;
+mod project_adapter_tests;
+mod project_config_tests;
+mod project_fixtures;
+mod project_run_tests;
+mod project_state_tests;
 mod run_tests;
+mod semantics_tests;
 mod stats_tests;
 mod sweep_tests;
 
@@ -52,6 +58,11 @@ pub(super) fn row(node_ref: &str, digest: &str, outcome: ProofOutcome, ts_ms: i6
         reason: None,
         assumptions: Vec::new(),
         budget: None,
+        project: None,
+        pinned_digest: None,
+        pinned_changed: false,
+        pinned_changed_paths: Vec::new(),
+        semantics_extended: false,
     }
 }
 

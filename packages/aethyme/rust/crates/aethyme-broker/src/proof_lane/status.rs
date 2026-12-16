@@ -38,6 +38,10 @@ pub struct ProofStatusReport {
     pub usage: BudgetUsage,
     pub budget: ProofBudget,
     pub invalid_ledger_lines: usize,
+    /// The flight and cert projects of every enabled lane (their workdirs
+    /// are persistent state, not swept artifacts); empty when none is enabled.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<super::project_status::ProjectSummary>,
 }
 
 /// Status at `head` in `cwd`; with `session_id`, only that session's rows.
@@ -57,6 +61,7 @@ pub fn status(
         usage: BudgetUsage::default(),
         budget: config.budget,
         invalid_ledger_lines: 0,
+        projects: super::project_status::summaries(config, main_root),
     };
     if !config.enabled {
         return report;

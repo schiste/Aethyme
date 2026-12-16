@@ -57,6 +57,27 @@ pub struct AdapterRun {
     pub adapter_version: Option<String>,
     pub reason: Option<String>,
     pub wall_ms: u64,
+    /// What a project-lane adapter says about the project (additive fields
+    /// of `result.json`). Informational: the broker derives state itself.
+    pub claims: Option<AdapterClaims>,
+}
+
+/// The optional `lane`, `state`, `open_decisions` and `pinned_digest` of a
+/// project-lane `result.json`, bounded like every adapter string.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct AdapterClaims {
+    pub lane: Option<String>,
+    pub state: Option<String>,
+    pub open_decisions: Vec<String>,
+    pub pinned_digest: Option<String>,
+    /// Flight: the session was allowed to extend the shared semantics.
+    pub semantics_extended: Option<bool>,
+    /// Flight, semantics read-only: the semantics directory, and the digest
+    /// of its `.lake` build outputs before and after the session (see
+    /// `semantics_check`, which the broker recomputes itself).
+    pub semantics_dir: Option<String>,
+    pub semantics_digest_before: Option<String>,
+    pub semantics_digest_after: Option<String>,
 }
 
 impl AdapterRun {
@@ -72,6 +93,7 @@ impl AdapterRun {
             adapter_version: None,
             reason: Some(reason),
             wall_ms,
+            claims: None,
         }
     }
 }
@@ -80,6 +102,19 @@ impl AdapterRun {
 pub fn run_adapter(
     adapter: &Path,
     target: &TargetFile,
+    out_dir: &Path,
+    cwd: &Path,
+    wall: Duration,
+) -> AdapterRun {
+    run_adapter_json(adapter, target, target.budget, out_dir, cwd, wall)
+}
+
+/// [`run_adapter`] for any `target.json` document: the project lanes write a
+/// different one. `budget` is what the broker enforces on the run.
+pub fn run_adapter_json(
+    adapter: &Path,
+    target: &impl Serialize,
+    budget: TargetBudget,
     out_dir: &Path,
     cwd: &Path,
     wall: Duration,
@@ -136,7 +171,7 @@ pub fn run_adapter(
     let mut run = supervise(
         &mut child,
         out_dir,
-        (started, wall, target.budget.max_tokens),
+        (started, wall, budget.max_tokens),
         &mut watch,
     );
     charge_progress(&mut run, watch.poll(out_dir, Instant::now(), true));
@@ -149,7 +184,7 @@ pub fn run_adapter(
             run.tokens.total()
         ));
     }
-    charge_estimate(&mut run, target.budget.max_tokens);
+    charge_estimate(&mut run, budget.max_tokens);
     run
 }
 

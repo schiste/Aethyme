@@ -119,6 +119,20 @@ pub fn plan(config: &ProofConfig, request: &ProofRequest, now_ms: i64) -> ProofP
 /// `proof run`: lock (or leave a pending request), then plan and (unless
 /// `dry_run`) execute; pending requests left meanwhile run afterwards.
 pub fn run(config: &ProofConfig, request: &ProofRequest, dry_run: bool) -> ProofRunReport {
+    run_claiming(config, request, dry_run, &|ran_head| {
+        super::pending::claim(&request.main_root, ran_head, crate::clock::epoch_ms())
+    })
+}
+
+/// [`run`] with the claim of the next pending request injected: it is asked,
+/// under the run lock, for the request left after a pass that proved
+/// `ran_head`. Tests drive the pass bound through it without a racing writer.
+pub(super) fn run_claiming(
+    config: &ProofConfig,
+    request: &ProofRequest,
+    dry_run: bool,
+    claim: &dyn Fn(&str) -> Option<super::pending::PendingRequest>,
+) -> ProofRunReport {
     if !config.enabled {
         return ProofRunReport::bare("disabled");
     }
@@ -159,9 +173,7 @@ pub fn run(config: &ProofConfig, request: &ProofRequest, dry_run: bool) -> Proof
     let mut current = request.clone();
     let mut ran_head = super::run_pass::pass(config, &current, dry_run, &mut report);
     while !dry_run && report.pending_claimed < MAX_EXTRA_PASSES {
-        let Some(pending) =
-            super::pending::claim(&request.main_root, &ran_head, crate::clock::epoch_ms())
-        else {
+        let Some(pending) = claim(&ran_head) else {
             break;
         };
         report.pending_claimed += 1;

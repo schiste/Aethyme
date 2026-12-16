@@ -35,11 +35,23 @@ pub fn status_advice(main_root: &Path, now_ms: i64) -> Vec<StatusAdvice> {
     let Ok(config) = ProofConfig::load(main_root) else {
         return Vec::new();
     };
+    let mut out = Vec::new();
+    if config.flight.enabled
+        && let Some(reason) = super::semantics_check::tainted(main_root)
+    {
+        out.push(advice(
+            "proof.semantics-tainted",
+            StatusAdviceSeverity::Warning,
+            "the flight lane's shared semantics build outputs changed outside the broker's own build; every flight session is blocked until it is rebuilt clean and re-pinned",
+            "flight sessions are blocked: semantics_tainted".into(),
+            vec![reason],
+            "aethyme broker advanced proof project flight repin-semantics",
+        ));
+    }
     if !config.enabled {
-        return Vec::new();
+        return out;
     }
     let (rows, _) = super::ledger::load(main_root);
-    let mut out = Vec::new();
     if let Ok(repo) = crate::GitRepo::discover(main_root)
         && let Some(head) = repo.resolve_ref("HEAD")
     {

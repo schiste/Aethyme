@@ -30,6 +30,7 @@ mod proof;
 mod proof_check;
 mod proof_comment;
 mod proof_input;
+mod proof_project;
 mod proof_render;
 mod render;
 mod report;
@@ -569,8 +570,9 @@ Usage:
   aethyme broker proof run --session <id> [--base <rev>] [--head <rev>] [--detach] [--dry-run] [--json]
   aethyme broker proof check [--head <rev>] [--json]
   aethyme broker proof status [--session <id>] [--head <rev>] [--json]
-  aethyme broker proof stats [--window <N>d] [--json]
+  aethyme broker proof stats [--window <N>d] [--lane <breeze|flight|cert>] [--json]
   aethyme broker proof comment --session <id> [--pr <number>] [--json]
+  aethyme broker proof project <flight|cert> <start|resume|status|list|repin-semantics> [<name>] [--head <rev>] [--detach] [--json]
       The proof lane ([proof] in .aethyme/config.toml, off by default; an
       unused lane costs one config read). plan maps the session's change onto
       graph units, keeps callables under risk_paths, drops symbols whose head
@@ -589,7 +591,22 @@ Usage:
       session's ledger rows, today's budget use and the kill state as one
       pull request comment, edited in place (hidden marker), through the
       coordinated gh write path; [proof] comment_on_pr posts it after a
-      detached run.
+      detached run. project is the flight and cert lanes ([proof.flight],
+      [proof.cert], each off by default and independent of [proof]):
+      long-lived projects, not per-diff runs. Each project keeps its state in
+      a persistent workdir, .aethyme/proof-projects/<lane>/<name>/, whose
+      source files are refreshed to the integration head (or --head) at each
+      session start and whose .code-proof/ is never touched by the refresh.
+      start begins a project, resume continues it, each as one bounded
+      session through the lane adapter, admitted by the lane's budget
+      (sessions per day, tokens per session and per week). resume is refused
+      while DECISIONS.md has an open entry: the human answers by editing it.
+      The human owns Props/ and pinned/ (and, for cert, statements.txt and
+      the *Spec.lean modules): the adapter's sandbox denies writing them and
+      the ledger row reports pinned_changed with the changed paths. status
+      and list show each project's state (new, running, awaiting_decision,
+      idle, reported or unavailable), derived from its files; --detach starts
+      a session in the background. stats --lane names the lane it judges.
   aethyme broker note send --session <sender> --to-session <recipient> --message <text> [--json]
   aethyme broker note send --from automation:<name> --to-session <recipient> --message <text> [--fingerprint <key>] [--json]
   aethyme broker note list --session <recipient> [--json]
@@ -1792,6 +1809,8 @@ struct Parsed {
     upstream: Option<String>,
     base: Option<String>,
     head: Option<String>,
+    /// `proof stats --lane`: `breeze` (default), `flight` or `cert`.
+    lane: Option<String>,
     resolution_file: Option<PathBuf>,
     tabs_file: Option<PathBuf>,
     review_type: Option<String>,
@@ -1997,6 +2016,7 @@ fn parse(args: &[String]) -> Result<Parsed, UsageError> {
         upstream: None,
         base: None,
         head: None,
+        lane: None,
         resolution_file: None,
         tabs_file: None,
         review_type: None,
@@ -2442,6 +2462,13 @@ fn parse(args: &[String]) -> Result<Parsed, UsageError> {
                 parsed.base = Some(
                     iter.next()
                         .ok_or(UsageError::Message("--base requires a ref".into()))?
+                        .clone(),
+                )
+            }
+            "--lane" => {
+                parsed.lane = Some(
+                    iter.next()
+                        .ok_or(UsageError::Message("--lane requires a lane".into()))?
                         .clone(),
                 )
             }

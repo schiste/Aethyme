@@ -12,7 +12,7 @@ use super::config::ProofConfig;
 
 pub const BACKGROUND_ENV: &str = "AETHYME_PROOF_BACKGROUND";
 
-fn program() -> Option<PathBuf> {
+pub(super) fn program() -> Option<PathBuf> {
     std::env::var_os("AETHYME_BIN")
         .map(PathBuf::from)
         .or_else(|| std::env::current_exe().ok())
