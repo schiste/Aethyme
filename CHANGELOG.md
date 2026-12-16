@@ -4,6 +4,32 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.261] - 2026-12-16
+
+- Proof lane (off unless `[proof] enabled`):
+  - Runs dropped because another run held the lock are now retried. The newest request is saved to `.aethyme/run/proof-pending.json`, and the running process picks it up, with at most 3 extra passes.
+  - The broker enforces the per-target token cap from the adapter's `progress.json`: a run past the cap is stopped and recorded as `budget_exceeded`.
+  - A run that spent tokens counts against both budgets, whatever outcome it reports.
+  - `proof comment` keeps one marked comment on the PR up to date with the proof results. Posting after each run is opt-in with `[proof] comment_on_pr`.
+- Breeze reference adapter:
+  - It runs the agent only inside Claude Code's command sandbox: writes are limited to its output directory, there is no network, and the environment is scrubbed. If no sandbox is available it refuses with `adapter_unavailable` and never runs unsandboxed.
+  - Fixes from its first real run: absolute paths in permission rules now use the `//` form, which Claude Code requires; `sysctl` is on the path; only the tools the adapter needs are offered.
+  - The skill's preflight runs before any token is spent.
+  - Default budgets are now 800k tokens per target and 6M per day. The first real breeze proof charged 408k tokens.
+- Flight and cert proof lanes (each off until `[proof.flight]` or `[proof.cert]` is enabled) run as persistent projects with one bounded session at a time: `proof project <flight|cert> start|resume|status|list`.
+  - A session never resumes while `DECISIONS.md` has an open decision.
+  - The sandbox and the permission rules deny writes to the owner's statements (`pinned/`, `Props/`; for cert, `statements.txt` and the spec modules). The broker reports any change to them between sessions.
+  - The broker builds the shared semantics itself and pins a digest of the build output. A changed build blocks every flight session until `proof project flight repin-semantics` does a clean rebuild.
+  - Cert refuses outside Linux x86_64 or without `proofcert/`.
+  - Lane budgets are per day and per week, and stats and kill criteria are kept per lane.
+- The `forbid_imports` boundary check also reads Rust and PHP. For Rust: `use`, `mod`, paths in code and attributes, `extern crate`, and workspace crates with renames. For PHP: PSR-4 `use`, class names in code, and literal includes.
+  - A reference the check cannot classify makes the result `unknown`, never clean.
+  - The result reports coverage per language and warns when a rule covers a language the map does not read.
+  - Only a change to fields that affect resolution (package or lib names and paths, workspace members, PSR-4 maps) degrades the result. A version bump does not.
+- Explore's content search classes an extensionless file that starts with `#!` as source, and weighs config files like source when the request asks about configuration.
+
+Upgrade: no action needed. The main import map rebuilds once (schema 4). The proof lanes stay off until configured.
+
 ## [0.8.260] - 2026-12-16
 
 - Explore's graph-free content search ranks files where the request's
