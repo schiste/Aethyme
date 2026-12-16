@@ -8063,6 +8063,7 @@ The task and behavior intents of `explore` (including `auto`) answer with the ra
 - Span `proof_project_session`: one adapter session, refresh to ledger row. Keyed metric `proof_project_outcome` (via `add_keyed`): per outcome, `count`, `total_ms`, `max_ms`.
 - Span `proof_project_digest`: hashing the owner-only files (`pinned/`, `Props/`; cert also `statements.txt` and `*Spec.lean`). Opened twice per session (before and after the adapter) and once per `status`.
 - Span `proof_semantics_digest`: the broker hashing the flight semantics's `.lake` (before and after each flight session, and in `repin-semantics`). Format: one line per entry in byte order of its path, `f|l|d <hash|-> <path>`; any other entry kind fails.
+- Span `proof_semantics_probe`: the skill's `scripts/memguard.sh --probe`, one timed child, run before any delete, fetch or build when the skill ships the guard and `semantics_build` is not overridden; a refusal returns `semantics_unavailable` and touches nothing.
 - Span `proof_semantics_build`: the broker's own trusted build of the semantics (`lake build`; on the clean path, after deleting `.lake`, the optional fetch argv first), one timed child per step. The pin check runs before it and a tampered `.lake` runs no build.
 - Pin file `.aethyme/proof-projects/flight/semantics.pin.json` (`aethyme.proof-semantics-pin/v1`: `revision` (git tree hash of the semantics directory), `toolchain`, `digest`, `pinned_at`, `tainted`). `tainted` blocks every flight session (status `semantics_tainted`) until `proof project flight repin-semantics` (`aethyme.proof-semantics-repin/v1`: `status`, `cleared`, `digest`, `error`). Session statuses added: `semantics_tainted`, `semantics_build_failed`, `semantics_unavailable`. `[proof.flight]` gains `skill_dir`, `semantics_build`, `semantics_fetch`; `target.json` gains `skill_dir`.
 - Command-metric details on `proof project` rows: `lane`, `action`, `status`, `state_before`, `state_after`, `outcome`, `tokens_in`, `tokens_out`, `files_written`, `files_removed`, `pinned_changed`, `open_decisions` (a count). No project names, paths or revisions.
@@ -8090,3 +8091,16 @@ got spans:
 - `gc` transcript pass: `transcripts_index_open` (lane lock and index open) and `transcripts_reconcile` (storage roots, leftover temporary files, index reconcile) in the `phases_ms` of the pass report and as spans. They precede and follow `transcripts_scan`, inside `transcripts_total`, which had about 65 to 90 s per applied pass outside any named phase.
 
 None of the names carries a path, id or branch.
+
+## Storage ledger pruning of gone repositories (2026-12-16)
+
+The storage worker's pass drops the per-repository records of repositories
+that are gone (checkout counts, session scratch, recovery archives, and the
+repository's retirement lane lock when no lane holds it) once the repository
+path and its recorded worktree root are absent, every record was observed over
+7 days ago, and the volume is mounted (a path under an unmounted `/Volumes/<name>`
+is kept). At most 2,000 repositories are removed per pass.
+
+- Span `storage_ledger_prune`: the whole prune step (listing the three ledgers, reading each repository's records, existence checks, removals). The pass report's `phases_ms` carries it as `ledger_prune`.
+- Counter `storage_ledger_pruned_repository`: one occurrence per repository whose records were removed in the pass (the span's occurrence count is the removal count).
+- No paths, repository names or hashes appear in either name.

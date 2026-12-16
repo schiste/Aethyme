@@ -1475,10 +1475,18 @@ a cert user may set `min_confirmed_bugs = 0`.
   refreshed head and last session; `proof status` also lists enabled projects.
   `proof stats --lane flight|cert` judges that lane's rows against its own kill
   criteria.
+- Memory-guard probe: when the skill ships `scripts/memguard.sh` and
+  `[proof.flight] semantics_build` is not overridden, the broker first runs
+  `bash <skill>/scripts/memguard.sh --probe` as a timed child (span
+  `proof_semantics_probe`), before any delete, fetch or build (`repin-semantics`
+  included). A non-zero exit returns `semantics_unavailable` with the probe's
+  first output line in `error` and touches nothing. The skill's memory guard
+  needs Linux with a systemd user scope, so flight, like cert, cannot build its
+  semantics on macOS.
 - Owner-only files: the human authors `.code-proof/flight/pinned/**` and
   `Props/**` (cert: `pinned/`, `Props/`, `statements.txt` and the trusted
   `*Spec.lean` modules). The reference adapters deny writes to them twice, in
-  the command sandbox (`denyWrite`) and by a Write/Edit permission rule in the
+  the command sandbox (`denyWrite`) and by an Edit permission rule (Claude Code applies Edit rules to every file-writing tool) in the
   `//` absolute form; `*Spec.lean` globs are enforced by the permission rule and
   the digest only. The broker records a digest of the owner-only set in the
   ledger row (`pinned_digest`) and reports `pinned_changed: true` with
@@ -1542,8 +1550,10 @@ a cert user may set `min_confirmed_bugs = 0`.
   preflight. The cert scaffold has no `DECISIONS.md`, so its agent creates one in
   the flight format under `.code-proof/cert/`. Native replay is not approved for
   the project adapters, so a replay-confirmed bug needs a replay outside them.
-- The sandbox and permission rules are tested against a fake `claude` only; they
-  have not been exercised against a real one.
+- Checked against Claude Code 2.1.348 with real sandboxed calls: writes to the
+  owner-only files, the semantics and the code under check are denied, network
+  is blocked, and writes to the agent's notes succeed; no full flight or cert
+  session has run.
 
 What a result means, copied from the lane manuals (`FLIGHT.md` and `CERT.md`,
 "What the result means"); the broker adds no claim of its own:
