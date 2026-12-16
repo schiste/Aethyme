@@ -1455,9 +1455,9 @@ a cert user may set `min_confirmed_bugs = 0`.
 
 - A project's workdir is `.aethyme/proof-projects/<lane>/<name>/` in the main
   checkout, persistent and exempt from the 24 hour artifact sweep. At each
-  session start its source files are refreshed to the integration head
-  (`aethyme/integration`, else `origin/main`, else `HEAD`; `--head <rev>`
-  overrides) and `.code-proof/` is never read, written or deleted by the refresh
+  session start its source files are refreshed to the default branch head
+  (the fetched remote default branch `origin/HEAD` or the tracking
+  upstream, else `origin/main`, else `HEAD`; `--head <rev>` overrides) and `.code-proof/` is never read, written or deleted by the refresh
   (mechanism in `docs/architecture/cross-process-consumers.md`).
 - State is derived from files on every call: `new`, `running` (a lock is held),
   `awaiting_decision` (open items in `.code-proof/<lane>/DECISIONS.md`: a heading

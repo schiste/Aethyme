@@ -27,14 +27,22 @@ pub struct RefreshReport {
     pub files_removed: usize,
 }
 
-/// `requested` or, by default, the integration head, the remote default
-/// branch, then `HEAD`, as a full revision.
+/// `requested` or, by default, the fetched remote default branch
+/// (`origin/HEAD`, else the tracking upstream), then `origin/main`, then
+/// `HEAD`, as a full revision. `aethyme/integration` is not a default: in a
+/// verify-only repository it never moves (it was 1246 commits behind main
+/// here), so a project refreshed to it would prove stale code.
 pub fn resolve_head(checkout: &Path, requested: Option<&str>) -> Result<String, String> {
     let repo = crate::GitRepo::discover(checkout)
         .map_err(|error| format!("not inside a Git checkout: {error}"))?;
+    if requested.is_none()
+        && let Some((_, commit)) = repo.upstream_default()
+    {
+        return Ok(commit);
+    }
     let candidates: Vec<&str> = requested
         .map(|rev| vec![rev])
-        .unwrap_or_else(|| vec!["aethyme/integration", "origin/main", "HEAD"]);
+        .unwrap_or_else(|| vec!["origin/main", "HEAD"]);
     candidates
         .iter()
         .find_map(|rev| repo.resolve_ref(rev))
