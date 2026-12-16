@@ -37,7 +37,7 @@ use serde::Serialize;
 pub use crate::host_state::HostStateSource;
 
 /// The schema this binary writes.
-pub const COLLABORATION_STATE_SCHEMA_VERSION: i64 = 31;
+pub const COLLABORATION_STATE_SCHEMA_VERSION: i64 = 32;
 /// The oldest schema a database written by this binary can be read by.
 /// Unlike `host-operations.db`, a newer database stays readable by an older
 /// binary until a release raises this floor.
@@ -82,6 +82,10 @@ pub const COLLABORATION_STATE_SCHEMA_VERSION: i64 = 31;
 // it does not change the compatibility floor.
 // Schema 31 adds confirmed project-association roots. Older reclamation
 // writers cannot see those roots and could delete their canonical objects.
+// Schema 32 adds only `blob_content_cache`, a rebuildable cache of Git blob
+// ID to content digest. It does not change the compatibility floor: an older
+// writer ignores it, and a cached row whose content object an older
+// reclamation removed is dropped on its next use.
 const MIN_COMPATIBLE_SCHEMA: i64 = 31;
 const ROOT_DIRECTORY: &str = "collaboration";
 /// Schema steps after the version 1 layout (`meta` only), applied in
@@ -1157,6 +1161,21 @@ const MIGRATIONS: &[(i64, &str)] = &[
              WHERE status='confirmed';
          CREATE INDEX local_project_associations_by_peer
              ON local_project_associations(peer_project_id,status);"#,
+    ),
+    (
+        32,
+        // A Git blob ID names its bytes, so its content digest never changes:
+        // a row is written only after a capture verified the source against
+        // the ID and published or found the content object, and is trusted
+        // only while that object is still present. Rebuildable, never a root.
+        "CREATE TABLE IF NOT EXISTS blob_content_cache (
+             object_format TEXT NOT NULL CHECK (object_format IN ('sha1','sha256')),
+             git_oid TEXT NOT NULL,
+             content_sha256 TEXT NOT NULL
+                 CHECK (length(content_sha256)=64 AND content_sha256 NOT GLOB '*[^0-9a-f]*'),
+             size INTEGER NOT NULL CHECK (size >= 0),
+             PRIMARY KEY (object_format, git_oid)
+         ) STRICT, WITHOUT ROWID;",
     ),
 ];
 /// Reconstruct the exact pre-schema-26 shape in historical migration fixtures

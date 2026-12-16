@@ -8072,3 +8072,27 @@ The task and behavior intents of `explore` (including `auto`) answer with the ra
 - Ledger rows gain `lane` (`breeze` when absent), `project`, `pinned_digest` (the broker's sha256 over `"<file sha256>  <relative path>\n"` lines in byte order of the owner-only files), `pinned_changed` and `pinned_changed_paths` (omitted when false or empty; compared with the previous session's recorded state, no change reported on the first session). Rows of the per-diff lane (`plan`, `check`, `comment`, `status` advice) read breeze rows only.
 - The broker never writes under `pinned/`, `Props/`, `statements.txt` or a `*Spec.lean`; it only reads them to digest. A change made during a session is reported as `pinned_modified_during_session`.
 - No paths, project names, sessions or revisions appear in span names, keys or details.
+
+## Persistent blob digest cache in collaboration capture (2026-12-16)
+
+A capture used to read every tree blob from Git and SHA-256 it, then find the
+content object already archived, on every submit: in the metrics of 11 submits
+over 20 hours `submit_collaboration_capture` had a median of 21 s, nearly all
+`collaboration_archive_blob` (about 3,800 calls). The collaboration database
+(schema 32, additive; the compatibility floor stays 31) gains
+`blob_content_cache (object_format, git_oid, content_sha256, size)`. A row is
+written, in one transaction at the end of the blob loop, only for blobs that
+capture read, verified against their Git ID and published or found. A later
+capture takes a hit only when the content object is present and intact (its
+stored bytes are hashed and its age refreshed, as for a reused object, but its
+directory is not flushed again: the row exists only after the capture that
+wrote it flushed it); a missing object (reclaimed) drops the row and takes the
+read path. A damaged
+object is an error, as before. The cache decides no digest the read path would
+not: a Git object ID names its bytes.
+
+- Span `collaboration_archive_blob_cache_lookup`: one per tree entry not already seen in this capture, including the presence check.
+- Span `collaboration_archive_blob_cache_write`: the batched insert, once per capture that learned blobs.
+- Counters `collaboration_archive_blob_cached` (hits) and `collaboration_archive_blob_cache_stale` (rows dropped).
+- `collaboration_archive_blob` now counts only blobs actually read from Git; `collaboration_archive_blob_reused` only those found already archived after a read.
+- Older binaries (schema 31) open the database, ignore the table, and may reclaim objects a row names; the next capture drops such a row.
