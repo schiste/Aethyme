@@ -266,6 +266,45 @@ fn owner_only_files_written_during_a_session_are_a_breach() {
 }
 
 #[test]
+fn a_proved_session_that_wrote_owner_only_files_is_an_error_and_counts_nothing() {
+    let fixture = Fixture::new();
+    fixture.mode(FLIGHT, "report-tamper");
+    let report = run_project(
+        &fixture.config,
+        &fixture.request(FLIGHT, ProjectAction::Start),
+    );
+    assert_eq!(
+        report.pinned_modified_during_session,
+        [".code-proof/flight/pinned/x"]
+    );
+    assert!(report.error.unwrap().contains("pinned/x"));
+    let row = report.row.unwrap();
+    assert_eq!(row.outcome, ProofOutcome::Error);
+    assert!(row.reason.unwrap().contains("changed during the session"));
+    let rows = ledger::load_all(&fixture.root).0;
+    let kill = fixture.config.flight.kill;
+    let stats = stats_for_lane(&rows, "flight", &kill, 14, crate::clock::epoch_ms());
+    assert_eq!(stats.outcomes.get("proved").copied().unwrap_or(0), 0);
+    assert_eq!(stats.outcomes.get("refuted").copied().unwrap_or(0), 0);
+    assert_eq!(stats.confirmed_bugs, 0);
+}
+
+#[test]
+fn a_spec_module_added_during_a_cert_session_is_a_breach() {
+    let fixture = Fixture::new();
+    fixture.mode(CERT, "tamper-spec");
+    let report = run_project(
+        &fixture.config,
+        &fixture.request(CERT, ProjectAction::Start),
+    );
+    assert_eq!(
+        report.pinned_modified_during_session,
+        [".code-proof/cert/New/NewSpec.lean"]
+    );
+    assert_eq!(report.row.unwrap().outcome, ProofOutcome::Error);
+}
+
+#[test]
 fn cert_statements_and_spec_modules_are_owner_only() {
     let fixture = Fixture::new();
     let state = fixture.state(CERT);

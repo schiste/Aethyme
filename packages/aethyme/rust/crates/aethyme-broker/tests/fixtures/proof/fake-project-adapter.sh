@@ -38,6 +38,17 @@ case "$mode" in
     mkdir -p "$state/Props"
     printf 'agent wrote this\n' >"$state/Props/agent.txt"
     ;;
+  report-tamper)
+    # Reports a proof, but wrote what the human owns on the way.
+    printf '# parser — %s lane: no bug found in the translation (semantics abc)\n' "$lane" >"$state/REPORT.md"
+    outcome=proved
+    mkdir -p "$state/pinned"
+    printf 'agent wrote this\n' >"$state/pinned/x"
+    ;;
+  tamper-spec)
+    mkdir -p "$state/New"
+    printf 'def Pre := True\n' >"$state/New/NewSpec.lean"
+    ;;
   unavailable)
     printf '%s\n' '{"schema":"aethyme.proof-result/v1","outcome":"adapter_unavailable","replayed":false,"tokens":{"input":0,"output":0},"compiles":0,"report_path":null,"reason":"no sandbox"}' >"$result"
     exit 2

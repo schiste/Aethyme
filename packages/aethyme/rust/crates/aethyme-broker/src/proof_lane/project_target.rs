@@ -24,7 +24,8 @@ pub struct ProjectTarget {
     pub action: &'static str,
     /// Absolute: the lane's state directory inside the workdir.
     pub state_dir: String,
-    /// Absolute files and directories the sandbox denies writing.
+    /// Absolute files and directories the sandbox denies writing: the owner's
+    /// directories and every spec module that exists now.
     pub owner_only: Vec<String>,
     /// Absolute globs for the permission rules (trusted spec modules).
     pub owner_only_globs: Vec<String>,
@@ -56,6 +57,7 @@ impl ProjectTarget {
             owner_only: super::owner_files::denied_paths(lane)
                 .iter()
                 .map(|relative| workdir.join(relative).display().to_string())
+                .chain(super::owner_files::existing_spec_modules(workdir, lane))
                 .collect(),
             owner_only_globs: if lane == ProjectLane::Cert {
                 vec![format!("{}/**/*Spec.lean", state.display())]

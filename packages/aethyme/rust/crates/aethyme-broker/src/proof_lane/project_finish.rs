@@ -41,6 +41,20 @@ pub(super) fn finish(
         before.clone()
     });
     report.pinned_modified_during_session = changed(&before, &after);
+    if !report.pinned_modified_during_session.is_empty() {
+        // The agent wrote what the human owns: nothing it reported stands, so
+        // the session can never count as proved or refuted.
+        let breach = format!(
+            "owner-only files changed during the session: {}",
+            report.pinned_modified_during_session.join(", ")
+        );
+        run.outcome = super::ledger::ProofOutcome::Error;
+        run.reason = Some(match run.reason.take() {
+            Some(reason) => format!("{reason}; {breach}"),
+            None => breach.clone(),
+        });
+        report.error = Some(breach);
+    }
     let mut paths = sidecar
         .pinned
         .as_ref()
@@ -61,12 +75,6 @@ pub(super) fn finish(
         },
     );
     row.semantics_extended = verdict == Verdict::Extended;
-    if !report.pinned_modified_during_session.is_empty() && row.reason.is_none() {
-        row.reason = Some(format!(
-            "owner-only files changed during the session: {}",
-            report.pinned_modified_during_session.join(", ")
-        ));
-    }
     let mut ledger_errors = Vec::new();
     super::reap::record(
         plan.main_root,
