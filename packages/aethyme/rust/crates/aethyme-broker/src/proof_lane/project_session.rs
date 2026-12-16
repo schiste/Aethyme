@@ -82,8 +82,17 @@ pub(super) fn session(plan: &SessionPlan<'_>, scratch: &Path, report: &mut Proje
             return;
         }
     };
-    // Right before the adapter: what the broker sees of the semantics.
-    let semantics = super::semantics_check::snapshot(plan.lane, plan.config);
+    // Right before the adapter: the broker's own trusted build of the
+    // semantics, and its digest checked against the pin.
+    let semantics = match super::semantics_check::snapshot(plan.main_root, plan.lane, plan.config) {
+        Ok(snapshot) => snapshot,
+        Err((status, reason)) => {
+            report.status = status;
+            report.semantics_tainted = (status == "semantics_tainted").then(|| reason.clone());
+            report.error = Some(reason);
+            return;
+        }
+    };
     let (out_dir, run) = run_in(plan, &dir);
     report.adapter_claims = run.claims.clone();
     super::project_finish::finish(plan, &dir, (&out_dir, run), (before, semantics), report);

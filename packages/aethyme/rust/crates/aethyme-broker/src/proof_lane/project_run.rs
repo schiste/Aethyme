@@ -62,6 +62,17 @@ pub fn run(config: &ProofConfig, request: &ProjectRequest) -> ProjectReport {
         return report;
     };
     let main_root = request.main_root.as_path();
+    if request.lane == super::lane::ProjectLane::Flight
+        && !lane_config.allow_semantics_extension
+        && let Some(reason) = super::semantics_pin::load(main_root).and_then(|pin| pin.tainted)
+    {
+        report.status = "semantics_tainted";
+        report.error = Some(format!(
+            "{reason}; run `aethyme broker advanced proof project flight repin-semantics`"
+        ));
+        report.semantics_tainted = Some(reason);
+        return report;
+    }
     let locks = try_lock(main_root, request.lane, &request.name)
         .and_then(|project| Ok((project, try_lock(main_root, request.lane, LANE_LOCK)?)));
     let (_project_lock, _lane_lock) = match locks {

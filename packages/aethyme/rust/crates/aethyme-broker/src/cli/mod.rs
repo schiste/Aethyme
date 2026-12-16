@@ -572,7 +572,7 @@ Usage:
   aethyme broker proof status [--session <id>] [--head <rev>] [--json]
   aethyme broker proof stats [--window <N>d] [--lane <breeze|flight|cert>] [--json]
   aethyme broker proof comment --session <id> [--pr <number>] [--json]
-  aethyme broker proof project <flight|cert> <start|resume|status|list> [<name>] [--head <rev>] [--detach] [--json]
+  aethyme broker proof project <flight|cert> <start|resume|status|list|repin-semantics> [<name>] [--head <rev>] [--detach] [--json]
       The proof lane ([proof] in .aethyme/config.toml, off by default; an
       unused lane costs one config read). plan maps the session's change onto
       graph units, keeps callables under risk_paths, drops symbols whose head

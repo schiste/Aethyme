@@ -37,6 +37,8 @@ pub struct ProjectListReport {
     pub enabled: bool,
     pub usage: ProjectUsage,
     pub budget: ProjectBudget,
+    /// Flight: why the shared semantics is tainted, blocking every project.
+    pub semantics_tainted: Option<String>,
     pub projects: Vec<ProjectSummary>,
 }
 
@@ -73,10 +75,15 @@ pub fn list(config: &ProofConfig, main_root: &Path, lane: ProjectLane) -> Projec
         enabled: lane_config.enabled,
         usage: ProjectUsage::default(),
         budget: lane_config.budget,
+        semantics_tainted: None,
         projects: Vec::new(),
     };
     if !lane_config.enabled {
         return report;
+    }
+    if lane == ProjectLane::Flight {
+        report.semantics_tainted =
+            super::semantics_pin::load(main_root).and_then(|pin| pin.tainted);
     }
     let (rows, _) = ledger::load_all(main_root);
     report.usage = usage(&rows, lane.as_str(), crate::clock::epoch_ms());

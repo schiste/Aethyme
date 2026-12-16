@@ -59,8 +59,11 @@ mod result;
 mod result_claims;
 mod run;
 mod run_pass;
+mod semantics_build;
 mod semantics_check;
 mod semantics_digest;
+mod semantics_pin;
+mod semantics_repin;
 mod skip_reason;
 mod stats;
 mod status;
@@ -94,6 +97,7 @@ pub use project_status::{
     PROJECT_LIST_SCHEMA, ProjectListReport, ProjectSummary, list as list_projects,
 };
 pub use run::{ProofRequest, ProofRunReport, RUN_SCHEMA, plan, run};
+pub use semantics_repin::{REPIN_SCHEMA, RepinReport, repin as repin_semantics};
 pub use stats::stats_for_lane;
 pub use stats::{KillVerdict, ProofStats, STATS_SCHEMA, stats};
 pub use status::{ProofStatusReport, STATUS_SCHEMA, status};

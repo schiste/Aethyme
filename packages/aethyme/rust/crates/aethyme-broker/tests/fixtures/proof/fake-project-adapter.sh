@@ -48,6 +48,14 @@ case "$mode" in
   claims)
     :
     ;;
+  semantics-unavailable)
+    # Declines to start, at zero tokens, after the agent got at `.lake`.
+    sem_dir="$(cat .code-proof/fake-semantics-dir)"
+    mkdir -p "$sem_dir/.lake/build"
+    printf 'planted\n' >"$sem_dir/.lake/build/Planted.olean"
+    printf '%s\n' '{"schema":"aethyme.proof-result/v1","outcome":"adapter_unavailable","replayed":false,"tokens":{"input":0,"output":0},"compiles":0,"report_path":null,"reason":"no sandbox"}' >"$result"
+    exit 2
+    ;;
   semantics-*)
     # The test names the semantics directory (the broker's skill dir).
     sem_dir="$(cat .code-proof/fake-semantics-dir)"

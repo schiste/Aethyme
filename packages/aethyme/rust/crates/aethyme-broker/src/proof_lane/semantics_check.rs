@@ -2,49 +2,57 @@
 //!
 //! The skill's `semantics/` tree is trusted: later sessions and other
 //! projects load its `.lake` build outputs (`.olean`, `.trace`). The adapter
-//! builds it itself and denies the agent every write under it, but the broker
-//! does not take its word: the broker alone decides what is checked.
+//! denies the agent every write under it, but the broker does not take its
+//! word, and it does not let the adapter build anything either:
 //!
 //! - The semantics directory is `<skill dir>/semantics`, the skill dir being
 //!   `[proof.flight] skill_dir` or the broker's `CODE_PROOF_SKILL_DIR`; it is
 //!   handed to the adapter in `target.json`.
 //! - Whether the session may extend the semantics is
 //!   `allow_semantics_extension` from the configuration, never a claim.
-//! - The digest (`semantics_digest`) is taken right before the adapter is
-//!   launched and again after it exits. A difference, an unreadable tree, or a
-//!   semantics that cannot be digested at all makes the result an error.
+//! - Before each session the broker runs the trusted build itself
+//!   (`semantics_build`), digests `.lake` (`semantics_digest`), and compares
+//!   the digest with the pin of the last known-good build (`semantics_pin`).
+//!   After the adapter exits it digests again. Whatever the adapter reports,
+//!   a difference is an error and taints the semantics: flight sessions stay
+//!   blocked until `repin-semantics`.
 //!
-//! What the adapter reports is only recorded (`adapter_claims`). A session
-//! that never started the agent (`adapter_unavailable`, no tokens) is exempt:
-//! the adapter's own pre-session build is the one trusted writer.
+//! What the adapter reports is only recorded (`adapter_claims`).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::adapter::AdapterRun;
 use super::config_lane::ProjectLaneConfig;
 use super::lane::ProjectLane;
-use super::ledger::ProofOutcome;
 use super::semantics_digest::digest;
 
 /// The reason recorded when the build outputs changed.
 pub(super) const CHANGED_REASON: &str = "semantics build outputs changed during the session";
 
 /// What the broker saw of the semantics right before the adapter ran.
-pub(super) struct Snapshot {
-    dir: Option<PathBuf>,
-    before: Result<String, String>,
+pub(super) enum Snapshot {
+    /// Not checked: another lane, or the config lets the session extend it.
+    Off,
+    Ready {
+        dir: PathBuf,
+        before: String,
+    },
 }
+
+/// A session the broker refuses to start: a `status` and why.
+pub(super) type Blocked = (&'static str, String);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Verdict {
-    /// Not the flight lane, or the agent never ran.
     NotApplicable,
     /// The configuration lets the session extend the semantics.
     Extended,
-    /// The recomputed digest equals the one before the session.
+    /// The digest after equals the digest before.
     Intact,
-    /// The result is not trusted, for this reason.
+    /// The adapter claimed something the configuration does not allow.
     Refused(String),
+    /// The outputs moved or cannot be read: not trusted, and tainted.
+    Changed(String),
 }
 
 /// The skill directory: the configured one, else the broker's environment.
@@ -56,21 +64,58 @@ pub(super) fn skill_dir(config: &ProjectLaneConfig) -> Option<PathBuf> {
     })
 }
 
-/// Digest the semantics before the adapter is launched.
-pub(super) fn snapshot(lane: ProjectLane, config: &ProjectLaneConfig) -> Snapshot {
-    let dir = skill_dir(config).map(|skill| skill.join("semantics"));
-    let before = match (
-        &dir,
-        lane == ProjectLane::Flight && !config.allow_semantics_extension,
-    ) {
-        (_, false) => Err("not checked".to_string()),
-        (None, true) => Err("no skill directory is configured ([proof.flight] skill_dir)".into()),
-        (Some(dir), true) if !dir.is_dir() => {
-            Err(format!("the shared semantics {} is missing", dir.display()))
+/// Build, digest and check against the pin, right before the adapter.
+pub(super) fn snapshot(
+    main_root: &Path,
+    lane: ProjectLane,
+    config: &ProjectLaneConfig,
+) -> Result<Snapshot, Blocked> {
+    if lane != ProjectLane::Flight || config.allow_semantics_extension {
+        return Ok(Snapshot::Off);
+    }
+    let unavailable = |why: String| ("semantics_unavailable", why);
+    let skill = skill_dir(config).ok_or_else(|| {
+        unavailable("no skill directory is configured ([proof.flight] skill_dir)".into())
+    })?;
+    let dir = skill.join("semantics");
+    if !dir.is_dir() {
+        return Err(unavailable(format!(
+            "the shared semantics {} is missing",
+            dir.display()
+        )));
+    }
+    super::semantics_build::build((main_root, &skill), config, false)
+        .map_err(|why| ("semantics_build_failed", why))?;
+    let before = digest(&dir)
+        .map_err(|error| unavailable(format!("cannot digest the shared semantics: {error}")))?;
+    let (revision, toolchain) = super::semantics_pin::key(&dir);
+    let pinned = super::semantics_pin::load(main_root).filter(|pin| {
+        pin.revision == revision && pin.toolchain == toolchain && !pin.digest.is_empty()
+    });
+    if let Some(pin) = pinned {
+        if pin.digest != before {
+            let why =
+                "the semantics build outputs do not match the pinned known-good digest".to_string();
+            crate::warn_unrecorded(
+                "record the semantics taint",
+                super::semantics_pin::taint(main_root, &why),
+            );
+            return Err(("semantics_tainted", why));
         }
-        (Some(dir), true) => digest(dir).map_err(|error| error.to_string()),
-    };
-    Snapshot { dir, before }
+    } else {
+        // First build, or a new semantics revision: only the broker's own
+        // build gets here, so it becomes the pin.
+        let pin = super::semantics_pin::SemanticsPin {
+            schema: super::semantics_pin::PIN_SCHEMA.into(),
+            revision,
+            toolchain,
+            digest: before.clone(),
+            pinned_at: crate::audit::format_utc_ms(crate::clock::epoch_ms()),
+            tainted: None,
+        };
+        super::semantics_pin::save(main_root, &pin).map_err(unavailable)?;
+    }
+    Ok(Snapshot::Ready { dir, before })
 }
 
 /// Judge the finished session against the configuration and the disk.
@@ -85,9 +130,9 @@ pub(super) fn verify(
     if config.allow_semantics_extension {
         return Verdict::Extended;
     }
-    if run.outcome == ProofOutcome::AdapterUnavailable && run.tokens.total() == 0 {
+    let Snapshot::Ready { dir, before } = snapshot else {
         return Verdict::NotApplicable;
-    }
+    };
     if run
         .claims
         .as_ref()
@@ -99,14 +144,10 @@ pub(super) fn verify(
                 .into(),
         );
     }
-    let (Ok(before), Some(dir)) = (&snapshot.before, &snapshot.dir) else {
-        let why = snapshot.before.as_ref().err().cloned().unwrap_or_default();
-        return Verdict::Refused(format!("cannot digest the shared semantics: {why}"));
-    };
     match digest(dir) {
         Ok(after) if after == *before => Verdict::Intact,
-        Ok(_) => Verdict::Refused(CHANGED_REASON.into()),
-        Err(error) => Verdict::Refused(format!(
+        Ok(_) => Verdict::Changed(CHANGED_REASON.into()),
+        Err(error) => Verdict::Changed(format!(
             "cannot digest the shared semantics after the session: {error}"
         )),
     }

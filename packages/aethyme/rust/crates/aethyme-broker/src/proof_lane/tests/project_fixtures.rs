@@ -58,6 +58,8 @@ impl Fixture {
             ..ProofConfig::default()
         };
         config.flight.skill_dir = Some(skill.display().to_string());
+        // The semantics is "built" already: the broker's build is a no-op.
+        config.flight.semantics_build = Some(vec!["true".into()]);
         for lane in [&mut config.flight, &mut config.cert] {
             lane.budget.max_wall_seconds_per_session = 20;
             lane.budget.max_sessions_per_day = 50;

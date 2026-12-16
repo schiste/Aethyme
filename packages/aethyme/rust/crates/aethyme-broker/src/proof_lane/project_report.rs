@@ -56,6 +56,9 @@ pub struct ProjectReport {
     /// sandbox should make this impossible, so any entry is a breach.
     pub pinned_modified_during_session: Vec<String>,
     pub adapter_claims: Option<AdapterClaims>,
+    /// Why the shared semantics is tainted (flight sessions are blocked until
+    /// `repin-semantics`); set by a session that found it so.
+    pub semantics_tainted: Option<String>,
     pub error: Option<String>,
 }
 
@@ -80,6 +83,7 @@ impl ProjectReport {
             pinned_changed_paths: Vec::new(),
             pinned_modified_during_session: Vec::new(),
             adapter_claims: None,
+            semantics_tainted: None,
             error: None,
         }
     }

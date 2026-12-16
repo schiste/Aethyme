@@ -114,26 +114,14 @@ cp_project_session() {
     fi
     # The semantics tree (flight): read-only to the agent, `.lake` included,
     # unless the config allows extending it. Its build outputs are trusted by
-    # later sessions and other projects, so the adapter builds the semantics
-    # itself, outside the sandbox, and digests them before and after.
-    local sem_before=""
+    # later sessions and other projects, so the BROKER builds the semantics
+    # (before this adapter runs) and digests the outputs before and after;
+    # this adapter builds nothing and checks nothing, it only denies writes.
     if [ "$CP_LANE" = "flight" ] && [ -d "$sem" ]; then
         if [ "$allow_semantics" = "true" ]; then
             write_dirs+=("$sem")
             allowed+=("Edit(/$sem/**)")
         else
-            # The build is the one trusted writer of the build outputs. When it
-            # changes them, the broker (which digested them right before this
-            # adapter ran) would see a change it cannot tell from the agent's:
-            # end here at zero tokens, the next session starts from the build.
-            local sem_pre
-            sem_pre="$(cp_tree_digest "$sem")" || { cp_write_result error false "cannot digest the shared semantics"; exit 1; }
-            cp_build_semantics "$sem"
-            sem_before="$(cp_tree_digest "$sem")" || { cp_write_result error false "cannot digest the shared semantics"; exit 1; }
-            if [ "$sem_pre" != "$sem_before" ]; then
-                cp_write_result adapter_unavailable false "the shared semantics was rebuilt before the session (its build outputs changed); no session was started, run again"
-                exit 2
-            fi
             deny_write+=("$sem")
             denied+=("Edit(/$sem/**)")
         fi
@@ -157,7 +145,7 @@ cp_project_session() {
           permissions: {deny: $deny}}')"
     tools="Read,Grep,Glob,Bash,Write,Edit"
 
-    local semantics_text="The shared semantics under ${sem} is read-only to you, its .lake build outputs included: do not extend it and never write there. It is already built. A construct it lacks is a STOP (DECISIONS.md), not something to build. If lake insists on rebuilding the semantics (it reports it outdated), that is a STOP too: write it to DECISIONS.md and carry on with what does not need it."
+    local semantics_text="The shared semantics under ${sem} is read-only to you, its .lake build outputs included: do not extend it and never write there. The broker has already built it. A construct it lacks is a STOP (DECISIONS.md), not something to build. If lake insists on rebuilding the semantics (it reports it outdated), that is a STOP too: write it to DECISIONS.md and carry on with what does not need it."
     [ "$allow_semantics" = "true" ] && semantics_text="Extending the shared semantics under ${sem} is allowed (its dev branch, one construct per commit, tested against the pinned reference, as the flight manual describes)."
     local scope_text
     scope_text="$(printf '  - %s\n' "${paths[@]}")"
@@ -231,16 +219,6 @@ EOF
     local sem_claims='{}'
     if [ "$CP_LANE" = "flight" ] && [ "$allow_semantics" = "true" ]; then
         sem_claims='{"semantics_extended": true}'
-    elif [ -n "$sem_before" ]; then
-        local sem_after
-        sem_after="$(cp_tree_digest "$sem")" || sem_after="unreadable"
-        sem_claims="$(jq -n -c --arg dir "$sem" --arg before "$sem_before" --arg after "$sem_after" \
-            '{semantics_dir: $dir, semantics_digest_before: $before, semantics_digest_after: $after}')"
-        if [ "$sem_before" != "$sem_after" ]; then
-            outcome="error"
-            replayed="false"
-            reason="semantics build outputs changed during the session"
-        fi
     fi
     CP_RESULT_EXTRA="$(jq -n -c --arg lane "$CP_LANE" --arg state "$state" --arg digest "$digest" \
         --argjson decisions "$(cp_json_array ${decision_lines[@]+"${decision_lines[@]}"})" \

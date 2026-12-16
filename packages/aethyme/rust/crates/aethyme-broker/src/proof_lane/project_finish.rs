@@ -21,12 +21,19 @@ pub(super) fn finish(
 ) {
     let name = plan.spec.name.as_str();
     let verdict = super::semantics_check::verify((plan.lane, plan.config), &semantics, &run);
-    if let Verdict::Refused(reason) = &verdict {
+    if let Verdict::Refused(reason) | Verdict::Changed(reason) = &verdict {
         // The adapter's result cannot be trusted: later sessions would load
         // whatever the agent left in the shared build outputs.
         run.outcome = super::ledger::ProofOutcome::Error;
         run.reason = Some(reason.clone());
         report.error = Some(reason.clone());
+    }
+    if let Verdict::Changed(reason) = &verdict {
+        crate::warn_unrecorded(
+            "record the semantics taint",
+            super::semantics_pin::taint(plan.main_root, reason),
+        );
+        report.semantics_tainted = Some(reason.clone());
     }
     let mut sidecar = load_sidecar(plan.main_root, plan.lane, name);
     let after = super::owner_files::collect(dir, plan.lane).unwrap_or_else(|error| {

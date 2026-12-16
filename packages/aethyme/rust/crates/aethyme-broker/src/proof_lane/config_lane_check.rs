@@ -84,6 +84,14 @@ pub fn validate(lane: ProjectLane, config: &ProjectLaneConfig) -> Result<(), Str
             );
         }
     }
+    for (key, command) in [
+        ("semantics_build", &config.semantics_build),
+        ("semantics_clean", &config.semantics_clean),
+    ] {
+        if command.as_ref().is_some_and(|argv| argv.is_empty()) {
+            return Err(format!("[proof.{name}] {key} must not be an empty command"));
+        }
+    }
     if config.allow_semantics_extension && lane == ProjectLane::Cert {
         return Err(
             "[proof.cert] allow_semantics_extension: the cert lane has no semantics extension"

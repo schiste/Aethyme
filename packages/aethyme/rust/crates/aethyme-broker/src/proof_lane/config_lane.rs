@@ -64,6 +64,12 @@ pub struct ProjectLaneConfig {
     /// the directory to the adapter. Unset: the broker's
     /// `CODE_PROOF_SKILL_DIR`.
     pub skill_dir: Option<String>,
+    /// Flight only: the command that builds the semantics, run by the broker
+    /// in `<skill_dir>/semantics` before each session. Default `lake build`
+    /// (through the skill's `scripts/memguard.sh` when it ships one).
+    pub semantics_build: Option<Vec<String>>,
+    /// Flight only: the clean step of `repin-semantics`. Default `lake clean`.
+    pub semantics_clean: Option<Vec<String>>,
     pub project: Vec<ProjectSpec>,
     pub budget: ProjectBudget,
     pub kill: ProofKillCriteria,

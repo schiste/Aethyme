@@ -433,7 +433,7 @@ fn the_flight_sandbox_denies_the_owners_files_and_the_semantics_tree() {
 }
 
 #[test]
-fn the_adapter_builds_the_semantics_itself_and_the_agent_cannot_move_its_outputs() {
+fn the_adapter_builds_and_digests_nothing_the_broker_does() {
     if !has_tools() || !sandbox_available() {
         eprintln!("skipped: needs jq, python3 and a command sandbox");
         return;
@@ -441,77 +441,19 @@ fn the_adapter_builds_the_semantics_itself_and_the_agent_cannot_move_its_outputs
     let rig = Rig::new("#!/bin/sh\necho 'PREFLIGHT OK'\n");
     let root = rig.root();
     let target = rig.target("flight", false);
-    let sem = root.join("skill/semantics");
     let result = rig.run("code-proof-flight.sh", &target, None);
-    // Built once, in the semantics directory, before the agent ran.
-    let ran = std::fs::read_to_string(root.join("out/tmp/lake-ran")).unwrap();
-    assert_eq!(ran.lines().count(), 1, "{ran}");
-    assert!(
-        ran.starts_with(&format!("{} build", sem.display())),
-        "{ran}"
-    );
     assert_eq!(result["state"], "awaiting_decision", "{result}");
-    assert_ne!(result["outcome"], "error");
-    let before = result["semantics_digest_before"].as_str().unwrap();
-    assert_eq!(result["semantics_digest_after"], before);
-    assert_eq!(result["semantics_dir"], sem.display().to_string());
-    assert!(result.get("semantics_extended").is_none());
-    // The digest is the one the broker recomputes.
-    let (_, shell) = lib(
-        &format!("cp_tree_digest '{}'", sem.display()),
-        &system_path(),
-    );
-    assert_eq!(shell.trim(), before);
-}
-
-#[test]
-fn output_planted_in_the_semantics_during_the_session_is_an_error() {
-    if !has_tools() || !sandbox_available() {
-        eprintln!("skipped: needs jq, python3 and a command sandbox");
-        return;
+    // The broker owns the build and the digests: the adapter ran no `lake`
+    // and claims neither.
+    assert!(!root.join("out/tmp/lake-ran").exists());
+    for field in [
+        "semantics_extended",
+        "semantics_dir",
+        "semantics_digest_before",
+        "semantics_digest_after",
+    ] {
+        assert!(result.get(field).is_none(), "{field}");
     }
-    let rig = Rig::new("#!/bin/sh\necho 'PREFLIGHT OK'\n");
-    let root = rig.root();
-    let target = rig.target("flight", false);
-    // The fake agent is not sandboxed here: it stands for one that got
-    // through, planting a trace file the next session would trust.
-    write(
-        &root.join("work/.code-proof/tamper-semantics"),
-        &root
-            .join("skill/semantics/.lake/build/Planted.trace")
-            .display()
-            .to_string(),
-    );
-    let result = rig.run("code-proof-flight.sh", &target, None);
-    assert_eq!(result["outcome"], "error", "{result}");
-    assert_eq!(
-        result["reason"],
-        "semantics build outputs changed during the session"
-    );
-    assert_ne!(
-        result["semantics_digest_before"],
-        result["semantics_digest_after"]
-    );
-}
-
-#[test]
-fn a_build_that_changes_the_outputs_ends_the_session_before_the_agent() {
-    if !has_tools() || !sandbox_available() {
-        eprintln!("skipped: needs jq, python3 and a command sandbox");
-        return;
-    }
-    let rig = Rig::new("#!/bin/sh\necho 'PREFLIGHT OK'\n");
-    let root = rig.root();
-    std::fs::remove_file(root.join("skill/semantics/.lake/build/Built.olean")).unwrap();
-    let target = rig.target("flight", false);
-    let result = rig.run("code-proof-flight.sh", &target, None);
-    assert_eq!(result["outcome"], "adapter_unavailable", "{result}");
-    assert!(result["reason"].as_str().unwrap().contains("rebuilt"));
-    assert_eq!(result["tokens"]["input"].as_u64(), Some(0));
-    assert!(!root.join("work/.code-proof/claude-invoked").exists());
-    // The next session starts from the built tree and runs.
-    let again = rig.run("code-proof-flight.sh", &target, None);
-    assert_eq!(again["state"], "awaiting_decision", "{again}");
 }
 
 #[test]
@@ -549,30 +491,6 @@ fn a_target_skill_dir_is_the_skill_the_adapter_uses() {
 }
 
 #[test]
-fn a_failed_semantics_build_is_unavailable_at_zero_tokens() {
-    if !has_tools() || !sandbox_available() {
-        eprintln!("skipped: needs jq, python3 and a command sandbox");
-        return;
-    }
-    let rig = Rig::new("#!/bin/sh\necho 'PREFLIGHT OK'\n");
-    let root = rig.root();
-    write(
-        &root.join("bin/lake"),
-        "#!/bin/sh\necho 'build broke' >&2\nexit 1\n",
-    );
-    let target = rig.target("flight", false);
-    let result = rig.run("code-proof-flight.sh", &target, None);
-    assert_eq!(result["outcome"], "adapter_unavailable");
-    assert!(
-        result["reason"]
-            .as_str()
-            .unwrap()
-            .contains("building the shared semantics failed")
-    );
-    assert!(!root.join("work/.code-proof/claude-invoked").exists());
-}
-
-#[test]
 fn semantics_extension_is_writable_only_when_the_config_allows_it() {
     if !has_tools() || !sandbox_available() {
         eprintln!("skipped: needs jq, python3 and a command sandbox");
@@ -602,7 +520,6 @@ fn semantics_extension_is_writable_only_when_the_config_allows_it() {
         serde_json::from_str(&std::fs::read_to_string(root.join("out/result.json")).unwrap())
             .unwrap();
     assert_eq!(result["semantics_extended"], true);
-    assert!(result.get("semantics_digest_before").is_none());
     let deny = settings["permissions"]["deny"].to_string();
     assert!(!deny.contains("semantics"));
     // The owner's files stay denied either way.

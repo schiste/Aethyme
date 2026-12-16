@@ -9,7 +9,7 @@ use super::*;
 use crate::proof_lane::{self, ProjectAction, ProjectLane, ProjectRequest, ProofConfig};
 
 const USAGE: &str = "usage: aethyme broker advanced proof project <flight|cert> \
-<start|resume|status|list> [<name>] [--head <rev>] [--detach] [--json]";
+<start|resume|status|list|repin-semantics> [<name>] [--head <rev>] [--detach] [--json]";
 
 fn render_list(report: &proof_lane::ProjectListReport) -> String {
     if !report.enabled {
@@ -26,6 +26,14 @@ fn render_list(report: &proof_lane::ProjectListReport) -> String {
         report.usage.tokens_today,
         report.usage.tokens_week
     );
+    if let Some(reason) = &report.semantics_tainted {
+        text.push_str(&format!(
+            "\n  semantics_tainted: {reason}\n  every {} session is blocked until \
+             `aethyme broker advanced proof project {} repin-semantics`",
+            report.lane.as_str(),
+            report.lane.as_str()
+        ));
+    }
     for project in &report.projects {
         text.push_str(&format!(
             "\n  {} {} ({} open decision(s)) {}",
@@ -90,6 +98,20 @@ fn render_run(report: &proof_lane::ProjectReport) -> String {
     text
 }
 
+fn render_repin(report: &proof_lane::RepinReport) -> String {
+    let mut text = format!("Proof flight semantics: {}.", report.status);
+    if let Some(cleared) = &report.cleared {
+        text.push_str(&format!("\n  cleared: {cleared}"));
+    }
+    if let Some(digest) = &report.digest {
+        text.push_str(&format!("\n  pinned digest: {digest}"));
+    }
+    if let Some(error) = &report.error {
+        text.push_str(&format!("\n  error: {error}"));
+    }
+    text
+}
+
 fn metric_details(report: &proof_lane::ProjectReport) {
     let row = report.row.as_ref();
     super::telemetry::set_command_metric_details(serde_json::json!({
@@ -122,6 +144,10 @@ pub(super) fn run_project(
         return Err(UsageError::Message(USAGE.into()));
     };
     let name = args.get(3).map(String::as_str);
+    if action == "repin-semantics" && lane == ProjectLane::Flight && name.is_none() {
+        let report = proof_lane::repin_semantics(config, main_root);
+        return print(parsed.json, &report, || render_repin(&report));
+    }
     if args.len() > 4 {
         return Err(UsageError::Message(USAGE.into()));
     }

@@ -1163,7 +1163,7 @@ a reason.
 - `aethyme broker advanced proof check [--head <rev>] [--json]`
 - `aethyme broker advanced proof status [--session <id>] [--head <rev>] [--json]`
 - `aethyme broker advanced proof stats [--window <N>d] [--lane <breeze|flight|cert>] [--json]`
-- `aethyme broker advanced proof project <flight|cert> <start|resume|status|list> [<name>] [--head <rev>] [--detach] [--json]`
+- `aethyme broker advanced proof project <flight|cert> <start|resume|status|list|repin-semantics> [<name>] [--head <rev>] [--detach] [--json]`
 - `aethyme broker advanced proof comment --session <id> [--pr <number>] [--json]`
 - `aethyme broker advanced note send --session <sender> --to-session <recipient> --message <text> [--json]`
 - `aethyme broker advanced note send --from automation:<name> --to-session <recipient> --message <text> [--fingerprint <key>] [--json]`
@@ -1485,13 +1485,31 @@ a cert user may set `min_confirmed_bugs = 0`.
   `pinned_changed_paths` when it differs from the previous session, and
   `pinned_modified_during_session` when it changed while the adapter ran. It
   never writes there. Flight cannot extend the verified semantics unless
-  `allow_semantics_extension = true`: the adapter then builds the skill's
-  `semantics/` itself (`lake build`, outside the sandbox, before the session),
-  denies the agent every write under it (`.lake` included) and reports the
-  digest of `semantics/.lake` before and after. The broker recomputes it, and a
-  result whose build outputs moved is recorded as `error` ("semantics build
-  outputs changed during the session"). With the extension allowed the ledger
-  row carries `semantics_extended: true` instead. The skill's preflight runs in
+  `allow_semantics_extension = true`. Otherwise the broker, not the adapter,
+  owns the integrity of the skill's `semantics/.lake`: before each flight
+  session it runs the skill's build (`lake build`, through the skill's
+  `scripts/memguard.sh` when present; `[proof.flight] semantics_build` overrides
+  the argv) in `<skill_dir>/semantics` as a timed child (span
+  `proof_semantics_build`), digests `.lake` (every entry: file content, symlink
+  target, directory; any other entry kind is an error) and compares it with the
+  pin `.aethyme/proof-projects/flight/semantics.pin.json` (the known-good digest,
+  keyed by the semantics git revision and `lean-toolchain`; a new key is re-pinned
+  from the broker's own build). The adapter only denies the agent every write
+  under `semantics/`. After the adapter exits, whatever it reported (even
+  `adapter_unavailable` at zero tokens) the broker digests again: a difference
+  is outcome `error` ("semantics build outputs changed during the session") and
+  taints the semantics, as does a before-digest that differs from the pin. The
+  skill directory is `[proof.flight] skill_dir` (absolute; else the broker's
+  `CODE_PROOF_SKILL_DIR`) and is handed to the adapter in `target.json`; no
+  skill directory or semantics, or a failed build, starts nothing
+  (`semantics_unavailable`, `semantics_build_failed`). While tainted every flight
+  project is refused with status `semantics_tainted`; it is shown by
+  `proof project flight status|list` (`semantics_tainted`) and `broker status`
+  advice `proof.semantics-tainted`. `aethyme broker advanced proof project flight
+  repin-semantics [--json]` is the only way out: it takes the lane lock, runs
+  `lake clean` (`[proof.flight] semantics_clean`) and the build, and writes a new
+  pin. With the extension allowed none of this applies and the ledger row
+  carries `semantics_extended: true`. The skill's preflight runs in
   a `git archive` export of the scope paths, never in the persistent workdir.
 - `--json` is `aethyme.proof-project/v1` (`lane`, `project`, `action`, `status`,
   `state_before`, `state_after`, `open_decisions[]`, `refresh`, `row`,
@@ -1504,10 +1522,9 @@ a cert user may set `min_confirmed_bugs = 0`.
 - Ledger rows gain `lane` (`breeze` when absent), `project`, `pinned_digest`,
   `pinned_changed` and `pinned_changed_paths`. `result.json`
   (`aethyme.proof-result/v1`) gains the optional `lane`, `state`,
-  `open_decisions`, `pinned_digest`, `semantics_extended`, `semantics_dir`,
-  `semantics_digest_before` and `semantics_digest_after`; they are informational
-  and never decide the broker's state or digest (the semantics digests are
-  re-verified by the broker). `target.json` keeps schema
+  `open_decisions`, `pinned_digest` and `semantics_extended`; they are
+  informational and never decide the broker's state, digests or outcome (a
+  claimed extension the config does not allow is an error). `target.json` keeps schema
   `aethyme.proof-adapter/v1` and adds `lane`, `project`, `paths`, `action`,
   `state_dir`, `owner_only`, `owner_only_globs`, `allow_semantics_extension`.
 - The adapters are `code-proof-flight.sh` and `code-proof-cert.sh`, built like
