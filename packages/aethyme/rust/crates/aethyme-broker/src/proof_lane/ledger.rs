@@ -65,6 +65,10 @@ pub struct LedgerRow {
     pub pinned_changed: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pinned_changed_paths: Vec<String>,
+    /// Flight: the session could write the shared semantics
+    /// (`allow_semantics_extension`), so its build outputs are not pinned.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub semantics_extended: bool,
 }
 
 impl LedgerRow {

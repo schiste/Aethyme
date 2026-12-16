@@ -196,6 +196,51 @@ cp_run_preflight() {
     fi
 }
 
+# cp_build_semantics <semantics dir>: build the skill's shared semantics
+# (`lake build` in semantics/, as its README says) before the session, outside
+# the sandbox. This is the skill's own code and sources, which the agent
+# cannot write (the session denies it every write under semantics/), so it is
+# not agent-influenced state. A failed build is adapter_unavailable at zero
+# tokens. Heavy, so it goes through the skill's memory guard when present.
+cp_build_semantics() {
+    local sem="$1" log="$out/semantics-build.log" guard="$CODE_PROOF_SKILL_DIR/scripts/memguard.sh" build_status
+    local cmd=(lake build) proxy=()
+    [ -f "$guard" ] && cmd=(bash "$guard" lake build)
+    local name
+    for name in HTTPS_PROXY https_proxy HTTP_PROXY http_proxy NO_PROXY no_proxy; do
+        [ -n "${!name:-}" ] && proxy+=("$name=${!name}")
+    done
+    set +e
+    (
+        cd "$sem" && env -i PATH="$agent_path" HOME="$real_home" USER="${USER:-}" LANG="${LANG:-en_US.UTF-8}" TMPDIR="$out/tmp" \
+            ${proxy[@]+"${proxy[@]}"} "${cmd[@]}" </dev/null >"$log" 2>&1
+    )
+    build_status=$?
+    set -e
+    if [ "$build_status" -ne 0 ]; then
+        cp_write_result adapter_unavailable false "building the shared semantics failed (exit $build_status): see $log"
+        exit 2
+    fi
+}
+
+# cp_tree_digest <base> <relative dir>: the digest of every regular file under
+# <base>/<relative dir>, in the format cp_owner_digest and the broker's
+# `semantics_check` use (sha256 over `<sha256 of file>  <path>` lines, paths
+# relative to <base> in byte order, links not followed), hashed in batches
+# because a Lake build tree holds many files. An absent directory is empty.
+cp_tree_digest() {
+    local base="$1" rel="$2" hasher files listing=""
+    if command -v shasum >/dev/null 2>&1; then hasher="shasum -a 256"; else hasher="sha256sum"; fi
+    if [ -d "$base/$rel" ]; then
+        files="$(cd "$base" && find "$rel" -type f -print | LC_ALL=C sort)"
+        if [ -n "$files" ]; then
+            # shellcheck disable=SC2086
+            listing="$(cd "$base" && printf '%s\n' "$files" | tr '\n' '\0' | xargs -0 $hasher)"$'\n'
+        fi
+    fi
+    printf '%s' "$listing" | $hasher | cut -d ' ' -f 1
+}
+
 # POSIX sh + python3: sum token usage per streamed assistant message, rewrite
 # progress.json atomically, keep the raw stream in agent.jsonl.
 IFS= read -r -d '' CP_PROGRESS_FILTER <<'PY' || true

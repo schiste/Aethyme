@@ -70,6 +70,14 @@ pub struct AdapterClaims {
     pub state: Option<String>,
     pub open_decisions: Vec<String>,
     pub pinned_digest: Option<String>,
+    /// Flight: the session was allowed to extend the shared semantics.
+    pub semantics_extended: Option<bool>,
+    /// Flight, semantics read-only: the semantics directory, and the digest
+    /// of its `.lake` build outputs before and after the session (see
+    /// `semantics_check`, which the broker recomputes itself).
+    pub semantics_dir: Option<String>,
+    pub semantics_digest_before: Option<String>,
+    pub semantics_digest_after: Option<String>,
 }
 
 impl AdapterRun {

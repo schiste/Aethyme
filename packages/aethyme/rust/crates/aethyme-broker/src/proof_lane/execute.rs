@@ -46,6 +46,7 @@ fn row(
         pinned_digest: None,
         pinned_changed: false,
         pinned_changed_paths: Vec::new(),
+        semantics_extended: false,
     }
 }
 

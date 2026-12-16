@@ -1485,7 +1485,14 @@ a cert user may set `min_confirmed_bugs = 0`.
   `pinned_changed_paths` when it differs from the previous session, and
   `pinned_modified_during_session` when it changed while the adapter ran. It
   never writes there. Flight cannot extend the verified semantics unless
-  `allow_semantics_extension = true`.
+  `allow_semantics_extension = true`: the adapter then builds the skill's
+  `semantics/` itself (`lake build`, outside the sandbox, before the session),
+  denies the agent every write under it (`.lake` included) and reports the
+  digest of `semantics/.lake` before and after. The broker recomputes it, and a
+  result whose build outputs moved is recorded as `error` ("semantics build
+  outputs changed during the session"). With the extension allowed the ledger
+  row carries `semantics_extended: true` instead. The skill's preflight runs in
+  a `git archive` export of the scope paths, never in the persistent workdir.
 - `--json` is `aethyme.proof-project/v1` (`lane`, `project`, `action`, `status`,
   `state_before`, `state_after`, `open_decisions[]`, `refresh`, `row`,
   `budget_refused`, `usage`, `pinned_changed`, `pinned_changed_paths`,
@@ -1497,8 +1504,10 @@ a cert user may set `min_confirmed_bugs = 0`.
 - Ledger rows gain `lane` (`breeze` when absent), `project`, `pinned_digest`,
   `pinned_changed` and `pinned_changed_paths`. `result.json`
   (`aethyme.proof-result/v1`) gains the optional `lane`, `state`,
-  `open_decisions` and `pinned_digest`; they are informational and never decide
-  the broker's state or digest. `target.json` keeps schema
+  `open_decisions`, `pinned_digest`, `semantics_extended`, `semantics_dir`,
+  `semantics_digest_before` and `semantics_digest_after`; they are informational
+  and never decide the broker's state or digest (the semantics digests are
+  re-verified by the broker). `target.json` keeps schema
   `aethyme.proof-adapter/v1` and adds `lane`, `project`, `paths`, `action`,
   `state_dir`, `owner_only`, `owner_only_globs`, `allow_semantics_extension`.
 - The adapters are `code-proof-flight.sh` and `code-proof-cert.sh`, built like

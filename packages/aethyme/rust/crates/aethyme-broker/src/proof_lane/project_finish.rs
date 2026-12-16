@@ -10,15 +10,24 @@ use super::project_dir::{load_sidecar, save_sidecar};
 use super::project_report::ProjectReport;
 use super::project_row::{PinnedFacts, session_row};
 use super::project_session::SessionPlan;
+use super::semantics_check::{CHANGED_REASON, Verdict};
 
 pub(super) fn finish(
     plan: &SessionPlan<'_>,
     dir: &Path,
-    (out_dir, run): (&Path, AdapterRun),
+    (out_dir, mut run): (&Path, AdapterRun),
     before: BTreeMap<String, String>,
     report: &mut ProjectReport,
 ) {
     let name = plan.spec.name.as_str();
+    let semantics = super::semantics_check::verify(run.claims.as_ref());
+    if semantics == Verdict::Changed {
+        // The adapter's result cannot be trusted: later sessions would load
+        // whatever the agent left in the shared build outputs.
+        run.outcome = super::ledger::ProofOutcome::Error;
+        run.reason = Some(CHANGED_REASON.into());
+        report.error = Some(CHANGED_REASON.into());
+    }
     let mut sidecar = load_sidecar(plan.main_root, plan.lane, name);
     let after = super::owner_files::collect(dir, plan.lane).unwrap_or_else(|error| {
         report.error = Some(format!("cannot read the owner-only files: {error}"));
@@ -44,6 +53,7 @@ pub(super) fn finish(
             changed_paths: paths,
         },
     );
+    row.semantics_extended = semantics == Verdict::Extended;
     if !report.pinned_modified_during_session.is_empty() && row.reason.is_none() {
         row.reason = Some(format!(
             "owner-only files changed during the session: {}",

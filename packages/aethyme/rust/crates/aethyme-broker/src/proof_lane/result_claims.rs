@@ -15,6 +15,10 @@ pub(super) struct RawClaims {
     #[serde(default)]
     open_decisions: Vec<String>,
     pinned_digest: Option<String>,
+    semantics_extended: Option<bool>,
+    semantics_dir: Option<String>,
+    semantics_digest_before: Option<String>,
+    semantics_digest_after: Option<String>,
 }
 
 impl RawClaims {
@@ -23,6 +27,8 @@ impl RawClaims {
         let any = self.lane.is_some()
             || self.state.is_some()
             || self.pinned_digest.is_some()
+            || self.semantics_extended.is_some()
+            || self.semantics_digest_before.is_some()
             || !self.open_decisions.is_empty();
         any.then(|| AdapterClaims {
             lane: self.lane.map(clamp),
@@ -34,6 +40,10 @@ impl RawClaims {
                 .map(clamp)
                 .collect(),
             pinned_digest: self.pinned_digest.map(clamp),
+            semantics_extended: self.semantics_extended,
+            semantics_dir: self.semantics_dir.map(clamp),
+            semantics_digest_before: self.semantics_digest_before.map(clamp),
+            semantics_digest_after: self.semantics_digest_after.map(clamp),
         })
     }
 }

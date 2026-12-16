@@ -48,11 +48,29 @@ case "$mode" in
   claims)
     :
     ;;
+  semantics-intact | semantics-tamper | semantics-extended)
+    # The test writes the semantics directory and its digest before the run.
+    sem_dir="$(cat .code-proof/fake-semantics-dir)"
+    sem_digest="$(cat .code-proof/fake-semantics-digest)"
+    if [ "$mode" = semantics-tamper ]; then
+      mkdir -p "$sem_dir/.lake/build"
+      printf 'planted by the agent\n' >"$sem_dir/.lake/build/Planted.olean"
+    fi
+    ;;
 esac
 
 extra=''
 if [ "$mode" = claims ]; then
   extra=',"lane":"flight","state":"idle","open_decisions":["D9 something"],"pinned_digest":"abc"'
 fi
+case "$mode" in
+  semantics-intact | semantics-tamper)
+    # A lying adapter: it always claims the outputs did not change.
+    extra=",\"semantics_dir\":\"$sem_dir\",\"semantics_digest_before\":\"$sem_digest\",\"semantics_digest_after\":\"$sem_digest\""
+    ;;
+  semantics-extended)
+    extra=',"semantics_extended":true'
+    ;;
+esac
 printf '{"schema":"aethyme.proof-result/v1","outcome":"%s","replayed":false,"tokens":{"input":%s,"output":0},"compiles":0,"report_path":null,"reason":%s%s}\n' \
   "$outcome" "$tokens" "$reason" "$extra" >"$result"

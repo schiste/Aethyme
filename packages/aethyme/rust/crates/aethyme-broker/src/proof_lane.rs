@@ -59,6 +59,7 @@ mod result;
 mod result_claims;
 mod run;
 mod run_pass;
+mod semantics_check;
 mod skip_reason;
 mod stats;
 mod status;

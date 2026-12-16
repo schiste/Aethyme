@@ -49,6 +49,7 @@ pub(super) fn session_row(
         pinned_digest: Some(pinned.digest),
         pinned_changed: !pinned.changed_paths.is_empty(),
         pinned_changed_paths: pinned.changed_paths,
+        semantics_extended: false,
     };
     if row.outcome == ProofOutcome::BudgetExceeded {
         row.budget = Some("max_tokens_per_session".into());

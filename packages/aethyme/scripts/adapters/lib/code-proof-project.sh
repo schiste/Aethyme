@@ -107,20 +107,20 @@ cp_project_session() {
             denied+=("Edit(/$path/**)")
         done < <(cp_lane_protected_dirs)
     fi
-    # The semantics tree (flight): denied unless the config allows extending
-    # it; its `.lake` build output stays writable so the project can build.
+    # The semantics tree (flight): read-only to the agent, `.lake` included,
+    # unless the config allows extending it. Its build outputs are trusted by
+    # later sessions and other projects, so the adapter builds the semantics
+    # itself, outside the sandbox, and digests them before and after.
+    local sem_before=""
     if [ "$CP_LANE" = "flight" ] && [ -d "$sem" ]; then
         if [ "$allow_semantics" = "true" ]; then
             write_dirs+=("$sem")
             allowed+=("Edit(/$sem/**)")
         else
-            while IFS= read -r path; do
-                [ "${path##*/}" = ".lake" ] && continue
-                deny_write+=("$path")
-            done < <(cp_top_level_entries "$sem" ".lake")
+            cp_build_semantics "$sem"
+            sem_before="$(cp_tree_digest "$sem" .lake)"
+            deny_write+=("$sem")
             denied+=("Edit(/$sem/**)")
-            [ -d "$sem/.lake" ] && write_dirs+=("$sem/.lake")
-            allowed+=("Edit(/$sem/.lake/**)")
         fi
     fi
     # The code under check stays exactly as found: every top-level entry of
@@ -142,7 +142,7 @@ cp_project_session() {
           permissions: {deny: $deny}}')"
     tools="Read,Grep,Glob,Bash,Write,Edit"
 
-    local semantics_text="The shared semantics under ${sem} is read-only to you: do not extend it. A construct it lacks is a STOP (DECISIONS.md), not something to build."
+    local semantics_text="The shared semantics under ${sem} is read-only to you, its .lake build outputs included: do not extend it and never write there. It is already built. A construct it lacks is a STOP (DECISIONS.md), not something to build. If lake insists on rebuilding the semantics (it reports it outdated), that is a STOP too: write it to DECISIONS.md and carry on with what does not need it."
     [ "$allow_semantics" = "true" ] && semantics_text="Extending the shared semantics under ${sem} is allowed (its dev branch, one construct per commit, tested against the pinned reference, as the flight manual describes)."
     local scope_text
     scope_text="$(printf '  - %s\n' "${paths[@]}")"
@@ -213,8 +213,23 @@ EOF
     digest="$(cp_owner_digest "$repo_root" ${rel_owner[@]+"${rel_owner[@]}"} ${extra[@]+"${extra[@]}"})"
     local decision_lines=()
     while IFS= read -r path; do [ -n "$path" ] && decision_lines+=("$path"); done <<<"$decisions"
+    local sem_claims='{}'
+    if [ "$CP_LANE" = "flight" ] && [ "$allow_semantics" = "true" ]; then
+        sem_claims='{"semantics_extended": true}'
+    elif [ -n "$sem_before" ]; then
+        local sem_after
+        sem_after="$(cp_tree_digest "$sem" .lake)"
+        sem_claims="$(jq -n -c --arg dir "$sem" --arg before "$sem_before" --arg after "$sem_after" \
+            '{semantics_dir: $dir, semantics_digest_before: $before, semantics_digest_after: $after}')"
+        if [ "$sem_before" != "$sem_after" ]; then
+            outcome="error"
+            replayed="false"
+            reason="semantics build outputs changed during the session"
+        fi
+    fi
     CP_RESULT_EXTRA="$(jq -n -c --arg lane "$CP_LANE" --arg state "$state" --arg digest "$digest" \
         --argjson decisions "$(cp_json_array ${decision_lines[@]+"${decision_lines[@]}"})" \
-        '{lane: $lane, state: $state, open_decisions: $decisions, pinned_digest: $digest}')"
+        --argjson sem "$sem_claims" \
+        '{lane: $lane, state: $state, open_decisions: $decisions, pinned_digest: $digest} + $sem')"
     cp_write_result "$outcome" "$replayed" "$reason" "$input" "$output" 0
 }
