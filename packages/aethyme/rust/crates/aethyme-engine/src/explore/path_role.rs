@@ -104,8 +104,8 @@ const CODE_EXTENSIONS: &[&str] = &[
     "c", "cc", "cpp", "cxx", "h", "hh", "hpp", "cs", "ex", "exs", "go", "hs", "java", "js", "cjs",
     "mjs", "jsx", "kt", "kts", "lua", "php", "py", "pyi", "rb", "rs", "scala", "swift", "ts",
     "tsx", "vue", "svelte", "dart", "m", "mm", "sh", "bash", "zsh", "sql", "gd", "cls", "erl",
-    "clj", "ml", "fs", "r", "pl", "pm", "groovy", "gradle", "astro", "asm", "s", "zig", "jl", "elm",
-    "nim", "ps1", "fish", "hx", "glsl", "hlsl", "metal", "wgsl",
+    "clj", "ml", "fs", "r", "pl", "pm", "groovy", "gradle", "astro", "asm", "s", "zig", "jl",
+    "elm", "nim", "ps1", "fish", "hx", "glsl", "hlsl", "metal", "wgsl",
 ];
 const LOCK_FILES: &[&str] = &[
     "package-lock.json",
