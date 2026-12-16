@@ -251,6 +251,25 @@ fn linked_worktrees_read_their_own_head_and_the_shared_refs() {
     let linked_head = in_process_only(&linked, ReadKind::HeadCommit, |git| git.head_commit());
     assert_eq!(linked_head, Ok(shape.c1.clone()));
     assert!(assert_parity(&linked, &specs(&shape)) > 0);
+
+    // The same answers through relative links (`extensions.relativeWorktrees`).
+    let relative = dir.path().join("relative");
+    git(
+        dir.path(),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--relative-paths",
+            "-b",
+            "relative",
+            relative.to_str().unwrap(),
+            &shape.c2,
+        ],
+    );
+    let relative_head = in_process_only(&relative, ReadKind::HeadCommit, |git| git.head_commit());
+    assert_eq!(relative_head, Ok(shape.c2.clone()));
+    assert!(assert_parity(&relative, &specs(&shape)) > 0);
 }
 
 #[test]
