@@ -1,5 +1,8 @@
 use super::*;
 
+mod rust_php;
+mod rust_refs;
+
 /// A blob store over in-memory fixtures; counts the blobs it serves.
 struct Fixture {
     blobs: HashMap<[u8; 20], Vec<u8>>,
@@ -37,7 +40,7 @@ fn fixture(files: &[(&str, &str)]) -> (Vec<TreeEntry>, Fixture) {
     (tree, Fixture { blobs, served: 0 })
 }
 
-fn build(files: &[(&str, &str)]) -> ImportMap {
+pub(super) fn build(files: &[(&str, &str)]) -> ImportMap {
     let (tree, mut reader) = fixture(files);
     build_import_map(tree, None, &BuildOptions::default(), &mut reader)
         .unwrap()

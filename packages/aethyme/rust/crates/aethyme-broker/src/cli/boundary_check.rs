@@ -157,6 +157,9 @@ pub(super) fn run_review_boundary_check(parsed: Parsed) -> Result<(), UsageError
         }
         if let Some(imports) = &imports {
             out!("{}", imports.summary_line());
+            for line in imports.coverage_lines() {
+                out!("  {line}");
+            }
         }
     }
     match message {
@@ -205,6 +208,12 @@ fn report_existing_imports(
     );
     for (direction, count) in &existing.directions {
         out!("  {direction}: {count}");
+    }
+    for line in crate::import_boundaries::coverage_lines(&existing.coverage) {
+        out!("  {line}");
+    }
+    for warning in &existing.warnings {
+        out!("  Warning: {}.", crate::boundaries::printable(warning));
     }
     for import in &existing.examples {
         out!(

@@ -779,10 +779,29 @@ is present only when `[review.boundaries] forbid_imports` is configured:
   as in `boundary`.
 - `map_commit` and `commits_behind` say which commit the map describes, when
   known; `files_examined` counts the changed files whose imports were compared.
+- `coverage[]`, omitted when empty, says what the map read of those files, one
+  entry per language (`typescript`, `javascript`, `python`, `rust`, `php`):
+  `language`, `files_scanned`, `imports` (import references, such as `import`,
+  `use`, `mod`, `require`) and `unresolved_imports` (those that resolved to no
+  file of the repository; external packages and crates are included).
+  `unresolved_local` counts the references that should have named a file of this
+  repository and found none: a missing `mod` file or `include!` target, a
+  `#[path]` or `include!` outside the package, a Rust path whose first segment is
+  not a local module, a declared dependency or the standard library, a PHP class
+  under a PSR-4 prefix with no file, an include of a file that does not exist.
+  A non-zero count on a changed file stops the check as `unknown`, as does an
+  `include!`/`require` whose path, or a `new $class`, is computed at run time.
+- `warnings[]`, omitted when empty, has one sentence per rule and unsupported
+  language (Go, Java, Kotlin, Ruby, C#, C and C++, Swift, Vue and others) for a
+  rule whose `from` group holds files of that language: the map has no
+  resolver for it, so the rule cannot be violated as far as the check can see.
+  The finding is then reportable even when `status` is `clean`.
 
 `boundary-check --report-existing --json` prints `policy` and `existing`:
 `map_commit`, `commits_behind`, `forbid`, `total`, `directions` (a count per
-`from -> to`) and `examples` (the first 50 `new_imports`-shaped entries).
+`from -> to`), `examples` (the first 50 `new_imports`-shaped entries), and
+`coverage` and `warnings`, shaped as above and measured over every file whose
+group starts a forbidden direction.
 
 ### Guarded execution outcomes
 

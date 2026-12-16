@@ -142,6 +142,7 @@ pub(crate) mod host_janitor;
 mod host_operations;
 mod host_state;
 pub mod import_boundaries;
+pub mod import_boundary_coverage;
 pub mod init;
 pub(crate) mod inline_exec_supervisor;
 pub mod insights;
@@ -171,6 +172,7 @@ pub mod main_graph;
 pub mod managed_services;
 mod merged_branches;
 pub mod push_related;
+pub(crate) mod resolution_change;
 mod sandbox_context;
 // Opt-in MCP server launching without launcher chains (`aethyme mcp`).
 pub mod mcp;

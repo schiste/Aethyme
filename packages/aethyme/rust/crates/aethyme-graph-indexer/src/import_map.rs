@@ -27,6 +27,11 @@
 //! follows `tsconfig*.json` `baseUrl`/`paths` (nearest wins, `extends`
 //! followed), workspace packages from `package.json`, extension and `index`
 //! probing, and Python source roots.
+//!
+//! Rust (`mod x;` with `#[path]`, `use` through `crate`, `self`, `super`,
+//! sibling modules and workspace crates read from `Cargo.toml`) and PHP
+//! (`use` through `composer.json` PSR-4 maps, constant `require`/`include`
+//! paths) are read too. An external crate or class resolves to nothing.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -49,6 +54,27 @@ use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
 use ruff_python_ast::visitor::{Visitor as ExprVisitor, walk_expr};
 use ruff_python_ast::{Expr, Stmt, StmtImport, StmtImportFrom};
 use ruff_python_parser::parse_module;
+
+mod lang_clock;
+mod manifest_signature;
+mod php_extract;
+mod php_include;
+mod php_model;
+mod php_names;
+mod rust_cargo;
+mod rust_dirs;
+mod rust_extract;
+mod rust_items;
+mod rust_model;
+mod rust_nodes;
+mod rust_paths;
+mod rust_use;
+mod rust_walk;
+
+use lang_clock::LangClock;
+pub use manifest_signature::{is_signed_manifest, manifest_signature};
+use php_model::PhpModel;
+use rust_model::RustModel;
 
 /// A blob larger than this is listed in the map but not parsed (bundles,
 /// generated code, lockfiles).
@@ -114,6 +140,10 @@ pub struct BuildStats {
     pub read: Duration,
     pub extract: Duration,
     pub resolve: Duration,
+    /// Time on the Rust and PHP passes (extraction, module tree, resolution),
+    /// summed over threads.
+    pub rust: Duration,
+    pub php: Duration,
     pub coverage: BTreeMap<String, LanguageCoverage>,
 }
 
@@ -138,6 +168,8 @@ pub fn lang_of(path: &str) -> Lang {
         "ts" | "tsx" | "mts" | "cts" => Lang::TypeScript,
         "js" | "jsx" | "mjs" | "cjs" => Lang::JavaScript,
         "py" => Lang::Python,
+        "rs" => Lang::Rust,
+        "php" => Lang::Php,
         "md" | "mdx" => Lang::Markdown,
         _ => Lang::Unparsed,
     }
@@ -150,7 +182,10 @@ pub fn classify(path: &str, lang: Lang) -> FileClass {
     if matches!(ext, "md" | "mdx" | "rst") {
         return FileClass::Doc;
     }
-    let code = matches!(lang, Lang::TypeScript | Lang::JavaScript | Lang::Python);
+    let code = matches!(
+        lang,
+        Lang::TypeScript | Lang::JavaScript | Lang::Python | Lang::Rust | Lang::Php
+    );
     if code {
         let directory = path.rsplit_once('/').map_or("", |(directory, _)| directory);
         let in_test_dir = directory.split('/').any(|segment| {
@@ -162,7 +197,9 @@ pub fn classify(path: &str, lang: Lang) -> FileClass {
         let named_test = name.contains(".test.")
             || name.contains(".spec.")
             || name.contains(".e2e.")
-            || (ext == "py" && (name.starts_with("test_") || name.ends_with("_test.py")));
+            || (ext == "py" && (name.starts_with("test_") || name.ends_with("_test.py")))
+            || (ext == "rs" && (name == "tests.rs" || name.ends_with("_test.rs")))
+            || (ext == "php" && name.ends_with("Test.php"));
         if name == "conftest.py" {
             return FileClass::Other;
         }
@@ -189,6 +226,8 @@ pub fn affects_resolution(path: &str) -> bool {
 fn is_config_path(path: &str) -> bool {
     let name = file_name(path);
     name == "package.json"
+        || name == "Cargo.toml"
+        || name == "composer.json"
         || ((name.starts_with("tsconfig") || name.starts_with("jsconfig"))
             && name.ends_with(".json"))
 }
@@ -210,6 +249,26 @@ thread_local! {
     /// Whether the extraction running on this thread dropped a specifier for
     /// its length. Read through [`extract_refs_checked`].
     static DROPPED_LONG_SPEC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// In `RawRef::names` of a Rust or PHP reference that should have named a file
+/// of this repository (or a dependency it declares) and found nothing: a
+/// missing module or include, a `#[path]` outside the package, a path whose
+/// first segment nothing declares, a class under a PSR-4 prefix with no file.
+/// A boundary check cannot call a file with such a reference clean.
+pub const UNRESOLVED_LOCAL: &str = "unresolved-local";
+
+fn set_unresolved_local(reference: &mut RawRef, flag: bool) {
+    reference.names.retain(|name| name != UNRESOLVED_LOCAL);
+    if flag {
+        reference.names.push(UNRESOLVED_LOCAL.to_string());
+    }
+}
+
+/// Mark the extraction running on this thread as incomplete: it read fewer
+/// references than the file makes. See [`extract_refs_checked`].
+pub(super) fn note_incomplete() {
+    DROPPED_LONG_SPEC.with(|dropped| dropped.set(true));
 }
 
 fn push_ref(refs: &mut Vec<RawRef>, kind: EdgeKind, spec: &str, names: Vec<String>) {
@@ -314,8 +373,7 @@ fn drop_duplicate_data_refs(refs: &mut Vec<RawRef>) {
 /// caller that must not read "no import" as "clean" treats it as unknown.
 pub fn extract_refs_checked(path: &str, lang: Lang, bytes: &[u8]) -> (Vec<RawRef>, bool) {
     DROPPED_LONG_SPEC.with(|dropped| dropped.set(false));
-    let skipped_for_nesting = matches!(lang, Lang::TypeScript | Lang::JavaScript | Lang::Python)
-        && !nesting_within_limit(bytes);
+    let skipped_for_nesting = is_nesting_checked(lang) && !nesting_within_limit(bytes);
     let refs = extract_refs(path, lang, bytes);
     let dropped = DROPPED_LONG_SPEC.with(|dropped| dropped.replace(false));
     (refs, dropped || skipped_for_nesting)
@@ -323,18 +381,26 @@ pub fn extract_refs_checked(path: &str, lang: Lang, bytes: &[u8]) -> (Vec<RawRef
 
 /// The references one file makes, unresolved.
 pub fn extract_refs(path: &str, lang: Lang, bytes: &[u8]) -> Vec<RawRef> {
-    if matches!(lang, Lang::TypeScript | Lang::JavaScript | Lang::Python)
-        && !nesting_within_limit(bytes)
-    {
+    if is_nesting_checked(lang) && !nesting_within_limit(bytes) {
         return Vec::new();
     }
     let text = String::from_utf8_lossy(bytes);
     match lang {
         Lang::TypeScript | Lang::JavaScript => extract_js(path, &text),
         Lang::Python => extract_python(&text),
+        Lang::Rust => rust_extract::extract_rust(&text),
+        Lang::Php => php_extract::extract_php(&text),
         Lang::Markdown => extract_markdown(&text),
         Lang::Unparsed => Vec::new(),
     }
+}
+
+/// Languages whose parsers recurse per bracket level.
+fn is_nesting_checked(lang: Lang) -> bool {
+    matches!(
+        lang,
+        Lang::TypeScript | Lang::JavaScript | Lang::Python | Lang::Rust | Lang::Php
+    )
 }
 
 fn js_source_type(path: &str) -> OxcSourceType {
@@ -861,6 +927,9 @@ struct Resolver<'a> {
     packages: HashMap<String, Package>,
     python_global_roots: Vec<String>,
     python_conftest_roots: Vec<String>,
+    rust: RustModel,
+    php: PhpModel,
+    clock: &'a LangClock,
 }
 
 impl<'a> Resolver<'a> {
@@ -869,6 +938,7 @@ impl<'a> Resolver<'a> {
         configs: &HashMap<String, Vec<u8>>,
         options: &BuildOptions,
         ts_directories: &HashSet<&str>,
+        (files, clock): (&[MapFile], &'a LangClock),
     ) -> Self {
         let mut ts_configs: Vec<TsConfig> = Vec::new();
         let mut packages: HashMap<String, Package> = HashMap::new();
@@ -881,6 +951,8 @@ impl<'a> Resolver<'a> {
                 if let Some((package_name, package)) = parse_package(path, &configs[path]) {
                     packages.entry(package_name).or_insert(package);
                 }
+            } else if matches!(name, "Cargo.toml" | "composer.json") {
+                continue;
             } else if let Some(config) = loader.load(path) {
                 ts_configs.push(config);
             }
@@ -928,6 +1000,9 @@ impl<'a> Resolver<'a> {
         python_global_roots.dedup();
         python_conftest_roots.sort();
         python_conftest_roots.dedup();
+        let lookup = |path: &str| index.get(path).copied();
+        let rust = clock.time(Lang::Rust, || RustModel::build(configs, &lookup, files));
+        let php = clock.time(Lang::Php, || PhpModel::build(configs));
         Self {
             index,
             ts_chain,
@@ -935,6 +1010,9 @@ impl<'a> Resolver<'a> {
             packages,
             python_global_roots,
             python_conftest_roots,
+            rust,
+            php,
+            clock,
         }
     }
 
@@ -1229,6 +1307,26 @@ impl<'a> Resolver<'a> {
             .find_map(|candidate| self.file(&candidate))
     }
 
+    /// [`Self::resolve`], and whether the reference should have named a file of
+    /// this repository and found none (see [`UNRESOLVED_LOCAL`]).
+    fn resolve_flagged(&self, from: &str, lang: Lang, reference: &RawRef) -> (Vec<u32>, bool) {
+        let (found, flag) = match lang {
+            Lang::Rust => self.clock.time(lang, || {
+                self.rust.resolve(&|path| self.file(path), from, reference)
+            }),
+            Lang::Php => self.clock.time(lang, || {
+                let (found, flag) = self.php.resolve(&|path| self.file(path), from, reference);
+                (found.into_iter().collect(), flag)
+            }),
+            _ => return (self.resolve(from, lang, reference), false),
+        };
+        let own = self.index.get(from).copied();
+        (
+            found.into_iter().filter(|f| Some(*f) != own).collect(),
+            flag,
+        )
+    }
+
     fn resolve(&self, from: &str, lang: Lang, reference: &RawRef) -> Vec<u32> {
         if reference.kind == EdgeKind::DataRef {
             return self
@@ -1242,6 +1340,7 @@ impl<'a> Resolver<'a> {
                 self.resolve_ts(from, &reference.spec).into_iter().collect()
             }
             Lang::Python => self.resolve_python(from, &reference.spec, &reference.names),
+            Lang::Rust | Lang::Php => Vec::new(),
             Lang::Markdown => self
                 .resolve_doc(from, &reference.spec)
                 .into_iter()
@@ -1430,6 +1529,7 @@ pub fn build_import_map(
         ..BuildStats::default()
     };
     let fingerprint = config_fingerprint(&tree);
+    let clock = LangClock::default();
 
     let reusable = match previous {
         None => None,
@@ -1538,7 +1638,8 @@ pub fn build_import_map(
                 .par_iter()
                 .zip(blobs.par_iter())
                 .map(|(position, blob)| {
-                    extract_refs(&tree[*position].path, files[*position].lang, blob)
+                    let lang = files[*position].lang;
+                    clock.time(lang, || extract_refs(&tree[*position].path, lang, blob))
                 })
                 .collect()
         });
@@ -1562,12 +1663,14 @@ pub fn build_import_map(
         .filter(|file| matches!(file.lang, Lang::TypeScript | Lang::JavaScript))
         .map(|file| dirname(&file.path))
         .collect();
-    let resolver = Resolver::new(index, &configs, options, &ts_directories);
+    let resolver = Resolver::new(index, &configs, options, &ts_directories, (&files, &clock));
     pool.install(|| {
         files.par_iter_mut().for_each(|file| {
             let (path, lang) = (file.path.clone(), file.lang);
             for reference in &mut file.refs {
-                reference.targets = resolver.resolve(&path, lang, reference);
+                let (targets, flag) = resolver.resolve_flagged(&path, lang, reference);
+                reference.targets = targets;
+                set_unresolved_local(reference, flag);
             }
         });
     });
@@ -1589,14 +1692,14 @@ pub fn build_import_map(
                 if reference.kind == EdgeKind::DataRef {
                     stats.data_edges += reference.targets.len();
                 }
-            } else if reference.kind != EdgeKind::DataRef
-                && (reference.spec.starts_with('.') || reference.spec.starts_with("@/"))
-            {
+            } else if is_local_reference(file.lang, reference) {
                 entry.unresolved_local_refs += 1;
                 stats.unresolved_local += 1;
             }
         }
     }
+
+    (stats.rust, stats.php) = clock.totals();
 
     // The blobs every reference was resolved with ride along in the map, so
     // an overlay need not read them from Git again.
@@ -1611,6 +1714,22 @@ pub fn build_import_map(
         },
         stats,
     ))
+}
+
+/// Whether `reference` names a file of this repository, so that resolving to
+/// nothing means a file is missing rather than a package is external.
+fn is_local_reference(lang: Lang, reference: &RawRef) -> bool {
+    if reference.kind == EdgeKind::DataRef {
+        return false;
+    }
+    match lang {
+        Lang::Rust => reference.spec.starts_with("mod "),
+        Lang::Php => reference
+            .names
+            .iter()
+            .any(|name| name == php_extract::INCLUDE),
+        _ => reference.spec.starts_with('.') || reference.spec.starts_with("@/"),
+    }
 }
 
 // --- patching a map -------------------------------------------------------
@@ -1645,6 +1764,9 @@ pub struct OverlayStats {
     pub read: Duration,
     pub extract: Duration,
     pub resolve: Duration,
+    /// Time on the Rust and PHP passes, summed over threads.
+    pub rust: Duration,
+    pub php: Duration,
 }
 
 /// Names a reference might be spelling when it points at `path`: the file
@@ -1653,7 +1775,7 @@ fn added_tokens(path: &str) -> Vec<String> {
     let name = file_name(path);
     let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
     let mut tokens = vec![name.to_string(), stem.to_string()];
-    if matches!(stem, "index" | "__init__")
+    if matches!(stem, "index" | "__init__" | "mod")
         && let Some(directory) = dirname(path).rsplit('/').next()
         && !directory.is_empty()
     {
@@ -1669,6 +1791,17 @@ fn reference_mentions(reference: &RawRef, tokens: &HashSet<&str>) -> bool {
         .find(|segment| !segment.is_empty())
         .unwrap_or("");
     let file = reference.spec.rsplit('/').next().unwrap_or("");
+    // A Rust path or PHP class name spells the file it reaches among the
+    // segments, not only at the end (`crate::a::b::Item` reaches `b.rs`).
+    if reference.spec.contains("::")
+        || reference.spec.contains('\\')
+        || reference.spec.starts_with("mod ")
+    {
+        return reference
+            .spec
+            .split([':', '\\', ' '])
+            .any(|segment| !segment.is_empty() && tokens.contains(segment));
+    }
     tokens.contains(last)
         || tokens.contains(file)
         || reference
@@ -1696,6 +1829,7 @@ pub fn overlay_import_map(
     reader: &mut dyn BlobReader,
 ) -> Result<(ImportMap, OverlayStats), String> {
     let mut stats = OverlayStats::default();
+    let clock = LangClock::default();
     let mut upserts: BTreeMap<String, ([u8; 20], u64)> = BTreeMap::new();
     let mut deletes: HashSet<String> = HashSet::new();
     for change in changes {
@@ -1826,7 +1960,7 @@ pub fn overlay_import_map(
                 return Vec::new();
             }
             let file = &map.files[*position];
-            extract_refs(&file.path, file.lang, blob)
+            clock.time(file.lang, || extract_refs(&file.path, file.lang, blob))
         };
         let extracted: Vec<Vec<RawRef>> = if work.len() <= INLINE_EXTRACT_FILES {
             std::thread::scope(|scope| {
@@ -1894,20 +2028,29 @@ pub fn overlay_import_map(
             .filter(|file| matches!(file.lang, Lang::TypeScript | Lang::JavaScript))
             .map(|file| dirname(&file.path))
             .collect();
-        let resolver = Resolver::new(index, config_blobs, options, &ts_directories);
-        let resolved: Vec<Vec<u32>> = pending
+        let resolver = Resolver::new(
+            index,
+            config_blobs,
+            options,
+            &ts_directories,
+            (&map.files, &clock),
+        );
+        let resolved: Vec<(Vec<u32>, bool)> = pending
             .iter()
             .map(|(position, slot)| {
                 let file = &map.files[*position];
-                resolver.resolve(&file.path, file.lang, &file.refs[*slot])
+                resolver.resolve_flagged(&file.path, file.lang, &file.refs[*slot])
             })
             .collect();
         drop(resolver);
-        for ((position, slot), targets) in pending.into_iter().zip(resolved) {
-            map.files[position].refs[slot].targets = targets;
+        for ((position, slot), (targets, flag)) in pending.into_iter().zip(resolved) {
+            let reference = &mut map.files[position].refs[slot];
+            reference.targets = targets;
+            set_unresolved_local(reference, flag);
         }
     }
     stats.resolve = started.elapsed();
+    (stats.rust, stats.php) = clock.totals();
     Ok((map, stats))
 }
 

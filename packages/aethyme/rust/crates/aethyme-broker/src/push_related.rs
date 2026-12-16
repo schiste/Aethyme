@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use aethyme_graph_indexer::import_map::{
-    BuildOptions, TreeChange, affects_resolution, overlay_import_map,
+    BlobReader, BuildOptions, TreeChange, is_signed_manifest, overlay_import_map,
 };
 use aethyme_graph_storage::main_graph::{
     EdgeKind, FileClass, ImportMap, Lang, MAX_RELATED_PER_LIST, MainGraph, ScopeWide, reached_rank,
@@ -270,9 +270,20 @@ fn compute(
             "the map is {} files behind your HEAD (limit {OVERLAY_CAP})",
             overlay_paths.len()
         ));
-    } else if overlay_paths.iter().any(|path| affects_resolution(path)) {
+    } else if crate::resolution_change::changed_resolution(
+        main_root,
+        &loaded.graph.meta.commit,
+        head,
+        &overlay_paths,
+    )
+    .is_some()
+    {
         partial =
-            Some("a tsconfig, package.json or Python root marker differs from the map".to_string());
+            Some(
+            "a tsconfig, package.json, Cargo.toml, composer.json or Python root marker differs from \
+             the map"
+                .to_string(),
+        );
     }
 
     // Importers of files the change deletes are read from the map they were
@@ -460,7 +471,7 @@ fn overlay_to_head_with(
     raw: &[RawChange],
     readers: Option<OverlayReaders>,
 ) -> Result<(ImportMap, usize), String> {
-    let configs: HashMap<String, Vec<u8>> = map.config_blobs.iter().cloned().collect();
+    let mut configs: HashMap<String, Vec<u8>> = map.config_blobs.iter().cloned().collect();
     let OverlayReaders { mut reader, probe } = match readers {
         Some(readers) => readers,
         None => OverlayReaders::spawn(main_root)?,
@@ -481,6 +492,16 @@ fn overlay_to_head_with(
         .filter_map(|entry| entry.tree_change(&sizes))
         .collect();
     drop(sizes_span);
+    // A manifest the change edits may only differ in what the files it touches
+    // are classified by (a new dependency): read the head's.
+    for entry in raw
+        .iter()
+        .filter(|entry| entry.status != 'D' && is_signed_manifest(&entry.path))
+    {
+        if let Some(blob) = reader.read_blobs(&[entry.oid])?.pop() {
+            configs.insert(entry.path.clone(), blob);
+        }
+    }
     let _patch_span = phase_telemetry::span("push_related_overlay_patch");
     let (patched, stats) = overlay_import_map(
         map,
@@ -492,6 +513,8 @@ fn overlay_to_head_with(
     phase_telemetry::add("push_related_overlay_blob_read", stats.read);
     phase_telemetry::add("push_related_overlay_extract", stats.extract);
     phase_telemetry::add("push_related_overlay_re_resolve", stats.resolve);
+    phase_telemetry::add("import_map_rust", stats.rust);
+    phase_telemetry::add("import_map_php", stats.php);
     Ok((patched, stats.files_reparsed))
 }
 

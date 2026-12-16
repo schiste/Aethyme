@@ -130,6 +130,10 @@ tree-sitter-php = { workspace = true }
 # and the binary's source readable.
 clap = { workspace = true }
 serde_json = { workspace = true }
+# Cargo manifests are read with the parser Cargo uses, so a quoted bracket or a
+# header-looking string cannot change what a manifest means. Already a
+# workspace dependency and in the lockfile (aethyme-config).
+toml = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

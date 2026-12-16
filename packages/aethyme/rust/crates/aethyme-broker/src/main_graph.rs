@@ -786,6 +786,8 @@ fn record_build_phases(stats: &BuildStats) {
     phase_telemetry::add("main_graph_build_read", stats.read);
     phase_telemetry::add("main_graph_build_extract", stats.extract);
     phase_telemetry::add("main_graph_build_resolve", stats.resolve);
+    phase_telemetry::add("import_map_rust", stats.rust);
+    phase_telemetry::add("import_map_php", stats.php);
 }
 
 fn engine_version() -> String {

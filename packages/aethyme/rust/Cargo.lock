@@ -157,6 +157,7 @@ dependencies = [
  "rustpython-ruff_text_size",
  "serde_json",
  "tempfile",
+ "toml",
  "tree-sitter",
  "tree-sitter-php",
  "walkdir",

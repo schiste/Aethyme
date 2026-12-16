@@ -1133,6 +1133,12 @@ a reason.
 - `aethyme broker advanced external-events show <id> [--json]`
 - `aethyme broker advanced external-events reconcile <id> --outcome <assign|ignore> --reason <text> [--session <id>] [--json]`
 - `aethyme broker advanced review plan [--base <ref>] [--pr <number>]`
+- `aethyme broker advanced review boundary-check --base <ref> [--head <ref>] [--pr <number> --repo <owner/name>] [--label <name>]... [--worktree-policy] [--report-existing] [--json]`
+  (the `forbid_imports` import map reads TypeScript, JavaScript, Python, Rust and PHP; it prints, per language, the
+  files scanned, the imports and how many resolved to no file of the repository (external packages included), and a
+  `Warning:` for each rule whose `from` group holds files of a language the map has no resolver for, such as Go or
+  Java; the same fields are in `--json`, see `docs/json-contracts.md`. A change to a `Cargo.toml` or `composer.json`
+  is `unknown`, like a `tsconfig` or `package.json`, because it changes how every file resolves.)
 - `aethyme broker advanced review run --session <id> --repo <owner/name> --pr <number> [--base <ref>] [--tabs-file <path>] [--from-provider] [--dry-run]`
 - `aethyme broker advanced review tick --session <id> --repo <owner/name> [--limit <count>] [--tabs-file <path>] [--dry-run]`
 - `aethyme broker advanced review ledger --repo <owner/name> [--pr <number>] [--json]`
