@@ -17,6 +17,7 @@ mod project_fixtures;
 mod project_run_tests;
 mod project_state_tests;
 mod run_tests;
+mod semantics_probe_tests;
 mod semantics_tests;
 mod stats_tests;
 mod sweep_tests;

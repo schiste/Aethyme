@@ -110,6 +110,7 @@ pub(super) fn snapshot(
         super::semantics_build::build((main_root, &skill), config, clean)
             .map_err(|why| ("semantics_build_failed", why))
     };
+    super::semantics_build::probe((main_root, &skill), config).map_err(unavailable)?;
     let (revision, toolchain) = super::semantics_build::key(&dir);
     let pinned = match pin::load(main_root) {
         PinState::Corrupt(why) => return Err(taint(why)),
