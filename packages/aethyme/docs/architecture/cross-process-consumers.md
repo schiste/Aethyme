@@ -8074,6 +8074,24 @@ The task and behavior intents of `explore` (including `auto`) answer with the ra
 - The broker never writes under `pinned/`, `Props/`, `statements.txt` or a `*Spec.lean`; it only reads them to digest. A change made during a session is reported as `pinned_modified_during_session`.
 - No paths, project names, sessions or revisions appear in span names, keys or details.
 
+## Spans for time the metrics counted as unattributed (2026-12-16)
+
+`attribution.broker_and_unattributed_ms` is the wall time left after child and
+queue time; spans nested in neither do not reduce it. Over 20 hours of
+`.aethyme/logs/command-metrics.jsonl` it read 89% for `gh`, 99% for
+`gc.__trash-catchup`, 91% for `gc`, 70% for `push` and 93% for
+`main-graph.build`. Reading the spans of the same rows: `push` (the
+`push_session` span covers 95% of its wall time) and `main-graph.build` (the
+`main_graph_build` span covers all of it) were already spanned, so nothing
+was added there; the field's definition is what reads high. Three real gaps
+got spans:
+
+- `gh` (and any coordinated provider command): the provider process was only timed for pushes (`push_git_process`). `output_within_observed` now opens the standard child span (`subprocess_other` for `gh`, `subprocess_git` for Git), so the provider's wall time is `child_command_ms`, not unattributed. For Git the span also feeds `git_child_by_subcommand`.
+- Catch-up lane (`gc.__trash-catchup`): the sleep between laps while another repository holds the lane is the span `checkout_trash_catchup_lane_wait` (one occurrence per wait). It was outside `checkout_trash_catchup`, which covers a single lap.
+- `gc` transcript pass: `transcripts_index_open` (lane lock and index open) and `transcripts_reconcile` (storage roots, leftover temporary files, index reconcile) in the `phases_ms` of the pass report and as spans. They precede and follow `transcripts_scan`, inside `transcripts_total`, which had about 65 to 90 s per applied pass outside any named phase.
+
+None of the names carries a path, id or branch.
+
 ## Storage ledger pruning of gone repositories (2026-12-16)
 
 The storage worker's pass drops the per-repository records of repositories
