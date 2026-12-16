@@ -1,7 +1,9 @@
 //! `proof project flight repin-semantics`: the only way out of
 //! `semantics_tainted`. The broker cleans and rebuilds the shared semantics
 //! itself, digests the result and writes it as the new pin, clearing the
-//! taint. Nothing an agent left in `.lake` survives the clean.
+//! taint. The clean deletes the whole `.lake`, `.lake/packages` included
+//! (`lake clean` leaves packages, where a tampered dependency would survive),
+//! and the dependencies are fetched afresh.
 
 use std::path::Path;
 
@@ -58,8 +60,8 @@ pub fn repin(config: &ProofConfig, main_root: &Path) -> RepinReport {
         Ok(digest) => digest,
         Err(error) => return refused("semantics_unavailable", Some(error.to_string())),
     };
-    let (revision, toolchain) = super::semantics_pin::key(&dir);
-    let cleared = super::semantics_pin::load(main_root).and_then(|pin| pin.tainted);
+    let (revision, toolchain) = super::semantics_build::key(&dir);
+    let cleared = super::semantics_check::tainted(main_root);
     let pin = super::semantics_pin::SemanticsPin {
         schema: super::semantics_pin::PIN_SCHEMA.into(),
         revision,

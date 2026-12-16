@@ -37,7 +37,7 @@ pub fn status_advice(main_root: &Path, now_ms: i64) -> Vec<StatusAdvice> {
     };
     let mut out = Vec::new();
     if config.flight.enabled
-        && let Some(reason) = super::semantics_pin::load(main_root).and_then(|pin| pin.tainted)
+        && let Some(reason) = super::semantics_check::tainted(main_root)
     {
         out.push(advice(
             "proof.semantics-tainted",

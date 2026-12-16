@@ -58,8 +58,13 @@ impl Fixture {
             ..ProofConfig::default()
         };
         config.flight.skill_dir = Some(skill.display().to_string());
-        // The semantics is "built" already: the broker's build is a no-op.
-        config.flight.semantics_build = Some(vec!["true".into()]);
+        // The broker's build: idempotent, as a built semantics is (the clean
+        // path deletes `.lake` and this restores it).
+        config.flight.semantics_build = Some(vec![
+            "sh".into(),
+            "-c".into(),
+            "mkdir -p .lake/build && printf olean > .lake/build/Core.olean && printf trace > .lake/build/Core.trace".into(),
+        ]);
         for lane in [&mut config.flight, &mut config.cert] {
             lane.budget.max_wall_seconds_per_session = 20;
             lane.budget.max_sessions_per_day = 50;

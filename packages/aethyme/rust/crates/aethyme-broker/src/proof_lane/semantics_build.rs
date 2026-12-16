@@ -79,7 +79,11 @@ fn step((semantics, log): (&Path, &Path), argv: &[String], wall: Duration) -> Re
     }
 }
 
-/// Build the semantics of `skill_dir` (after a clean when `clean`).
+/// Build the semantics of `skill_dir`. `clean` is the clean path: the whole
+/// `.lake` is deleted, packages included (tampered dependencies survive a
+/// `lake clean`), the dependencies are fetched afresh (the manifest's pinned
+/// revisions, by the build itself, or `[proof.flight] semantics_fetch`), then
+/// the build runs.
 pub(super) fn build(
     (main_root, skill_dir): (&Path, &Path),
     config: &ProjectLaneConfig,
@@ -93,11 +97,17 @@ pub(super) fn build(
     }
     let wall = Duration::from_secs(config.budget.max_wall_seconds_per_session);
     if clean {
-        let argv = config
-            .semantics_clean
-            .clone()
-            .unwrap_or_else(|| vec!["lake".into(), "clean".into()]);
-        step((&semantics, &log), &argv, wall)?;
+        let lake = semantics.join(".lake");
+        match std::fs::symlink_metadata(&lake) {
+            Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&lake),
+            Ok(_) => std::fs::remove_file(&lake),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+        .map_err(|error| format!("cannot delete {}: {error}", lake.display()))?;
+        if let Some(argv) = &config.semantics_fetch {
+            step((&semantics, &log), argv, wall)?;
+        }
     }
     let guard = skill_dir.join("scripts/memguard.sh");
     let argv = config.semantics_build.clone().unwrap_or_else(|| {
@@ -108,4 +118,28 @@ pub(super) fn build(
         argv
     });
     step((&semantics, &log), &argv, wall)
+}
+
+/// What identifies the semantics now: the git tree hash of its directory
+/// itself (plus `-dirty` when tracked files differ from it) and its toolchain.
+pub(super) fn key(semantics: &Path) -> (Option<String>, Option<String>) {
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .arg("-C")
+            .arg(semantics)
+            .args(args)
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+    };
+    let tree = git(&["rev-parse", "HEAD:./"]).map(|tree| {
+        let dirty = git(&["status", "--porcelain", "--untracked-files=no", "--", "."])
+            .is_some_and(|status| !status.is_empty());
+        if dirty { format!("{tree}-dirty") } else { tree }
+    });
+    let toolchain = std::fs::read_to_string(semantics.join("lean-toolchain"))
+        .ok()
+        .map(|text| text.trim().to_string());
+    (tree, toolchain)
 }

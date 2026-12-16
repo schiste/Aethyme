@@ -82,8 +82,7 @@ pub fn list(config: &ProofConfig, main_root: &Path, lane: ProjectLane) -> Projec
         return report;
     }
     if lane == ProjectLane::Flight {
-        report.semantics_tainted =
-            super::semantics_pin::load(main_root).and_then(|pin| pin.tainted);
+        report.semantics_tainted = super::semantics_check::tainted(main_root);
     }
     let (rows, _) = ledger::load_all(main_root);
     report.usage = usage(&rows, lane.as_str(), crate::clock::epoch_ms());

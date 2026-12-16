@@ -68,8 +68,11 @@ pub struct ProjectLaneConfig {
     /// in `<skill_dir>/semantics` before each session. Default `lake build`
     /// (through the skill's `scripts/memguard.sh` when it ships one).
     pub semantics_build: Option<Vec<String>>,
-    /// Flight only: the clean step of `repin-semantics`. Default `lake clean`.
-    pub semantics_clean: Option<Vec<String>>,
+    /// Flight only: how dependencies are fetched on the clean path (after
+    /// `.lake` is deleted), as an argv in `<skill_dir>/semantics`. Unset: the
+    /// build itself fetches them at the lake manifest's pinned revisions (the
+    /// skill documents no cache command).
+    pub semantics_fetch: Option<Vec<String>>,
     pub project: Vec<ProjectSpec>,
     pub budget: ProjectBudget,
     pub kill: ProofKillCriteria,

@@ -64,7 +64,7 @@ pub fn run(config: &ProofConfig, request: &ProjectRequest) -> ProjectReport {
     let main_root = request.main_root.as_path();
     if request.lane == super::lane::ProjectLane::Flight
         && !lane_config.allow_semantics_extension
-        && let Some(reason) = super::semantics_pin::load(main_root).and_then(|pin| pin.tainted)
+        && let Some(reason) = super::semantics_check::tainted(main_root)
     {
         report.status = "semantics_tainted";
         report.error = Some(format!(

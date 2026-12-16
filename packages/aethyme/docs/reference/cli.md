@@ -1487,27 +1487,34 @@ a cert user may set `min_confirmed_bugs = 0`.
   never writes there. Flight cannot extend the verified semantics unless
   `allow_semantics_extension = true`. Otherwise the broker, not the adapter,
   owns the integrity of the skill's `semantics/.lake`: before each flight
-  session it runs the skill's build (`lake build`, through the skill's
-  `scripts/memguard.sh` when present; `[proof.flight] semantics_build` overrides
-  the argv) in `<skill_dir>/semantics` as a timed child (span
-  `proof_semantics_build`), digests `.lake` (every entry: file content, symlink
-  target, directory; any other entry kind is an error) and compares it with the
-  pin `.aethyme/proof-projects/flight/semantics.pin.json` (the known-good digest,
-  keyed by the semantics git revision and `lean-toolchain`; a new key is re-pinned
-  from the broker's own build). The adapter only denies the agent every write
-  under `semantics/`. After the adapter exits, whatever it reported (even
-  `adapter_unavailable` at zero tokens) the broker digests again: a difference
-  is outcome `error` ("semantics build outputs changed during the session") and
-  taints the semantics, as does a before-digest that differs from the pin. The
-  skill directory is `[proof.flight] skill_dir` (absolute; else the broker's
-  `CODE_PROOF_SKILL_DIR`) and is handed to the adapter in `target.json`; no
-  skill directory or semantics, or a failed build, starts nothing
-  (`semantics_unavailable`, `semantics_build_failed`). While tainted every flight
-  project is refused with status `semantics_tainted`; it is shown by
-  `proof project flight status|list` (`semantics_tainted`) and `broker status`
-  advice `proof.semantics-tainted`. `aethyme broker advanced proof project flight
-  repin-semantics [--json]` is the only way out: it takes the lane lock, runs
-  `lake clean` (`[proof.flight] semantics_clean`) and the build, and writes a new
+  session it checks and builds, in this order: the pin file
+  `.aethyme/proof-projects/flight/semantics.pin.json` (the known-good digest,
+  keyed by the git tree hash of the semantics directory itself plus
+  `lean-toolchain`) is read, and an unreadable pin fails closed (it taints, it
+  is never "no pin"); when the key is unchanged, `.lake` is digested (every
+  entry: file content, symlink target, directory; any other entry kind is an
+  error) and compared with the pin BEFORE lake runs, a mismatch tainting and
+  running no build over tampered state; then the skill's build (`lake build`,
+  through the skill's `scripts/memguard.sh` when present; `[proof.flight]
+  semantics_build` overrides the argv) runs as a timed child (span
+  `proof_semantics_build`) and must leave the pinned digest. No pin, or a new
+  key, takes the clean path instead: delete the whole `.lake` (packages
+  included), fetch (the build clones the dependencies at the lake manifest's
+  pinned revisions; `[proof.flight] semantics_fetch` names another argv), build,
+  pin. The adapter only denies the agent every write under `semantics/`. After
+  the adapter exits, whatever it reported (even `adapter_unavailable` at zero
+  tokens, even a claimed extension) the broker digests again: a difference is
+  outcome `error` ("semantics build outputs changed during the session") and
+  taints the semantics; a claim of an extension the config does not allow is
+  reported in addition. The skill directory is `[proof.flight] skill_dir`
+  (absolute; else the broker's `CODE_PROOF_SKILL_DIR`) and is handed to the
+  adapter in `target.json`; no skill directory or semantics, or a failed
+  build, starts nothing (`semantics_unavailable`, `semantics_build_failed`).
+  While tainted every flight project is refused with status
+  `semantics_tainted`; it is shown by `proof project flight status|list`
+  (`semantics_tainted`) and `broker status` advice `proof.semantics-tainted`.
+  `aethyme broker advanced proof project flight repin-semantics [--json]` is the
+  only way out: it takes the lane lock, runs the clean path and writes a new
   pin. With the extension allowed none of this applies and the ledger row
   carries `semantics_extended: true`. The skill's preflight runs in
   a `git archive` export of the scope paths, never in the persistent workdir.

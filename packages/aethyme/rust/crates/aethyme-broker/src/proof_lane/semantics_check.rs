@@ -12,8 +12,8 @@
 //!   `allow_semantics_extension` from the configuration, never a claim.
 //! - Before each session the broker runs the trusted build itself
 //!   (`semantics_build`), digests `.lake` (`semantics_digest`), and compares
-//!   the digest with the pin of the last known-good build (`semantics_pin`).
-//!   After the adapter exits it digests again. Whatever the adapter reports,
+//!   the digest with the pin of the last known-good build (`semantics_pin`),
+//!   before lake runs. After the adapter exits it digests again. Whatever the adapter reports,
 //!   a difference is an error and taints the semantics: flight sessions stay
 //!   blocked until `repin-semantics`.
 //!
@@ -25,6 +25,7 @@ use super::adapter::AdapterRun;
 use super::config_lane::ProjectLaneConfig;
 use super::lane::ProjectLane;
 use super::semantics_digest::digest;
+use super::semantics_pin::{self as pin, PinState};
 
 /// The reason recorded when the build outputs changed.
 pub(super) const CHANGED_REASON: &str = "semantics build outputs changed during the session";
@@ -64,7 +65,20 @@ pub(super) fn skill_dir(config: &ProjectLaneConfig) -> Option<PathBuf> {
     })
 }
 
-/// Build, digest and check against the pin, right before the adapter.
+/// Why flight sessions are blocked, if they are: a taint, or a pin that
+/// cannot be read (which fails closed, it is never "no pin").
+pub(super) fn tainted(main_root: &Path) -> Option<String> {
+    match pin::load(main_root) {
+        PinState::Missing => None,
+        PinState::Corrupt(why) => Some(why),
+        PinState::Valid(pin) => pin.tainted,
+    }
+}
+
+/// Check, build, digest and pin, right before the adapter. The order is the
+/// point: a pin that matches the key is compared with `.lake` BEFORE lake runs
+/// (a build over tampered state would execute it), and a missing pin or a new
+/// key is pinned only from the clean path (delete `.lake`, fetch, build).
 pub(super) fn snapshot(
     main_root: &Path,
     lane: ProjectLane,
@@ -84,41 +98,67 @@ pub(super) fn snapshot(
             dir.display()
         )));
     }
-    super::semantics_build::build((main_root, &skill), config, false)
-        .map_err(|why| ("semantics_build_failed", why))?;
-    let before = digest(&dir)
-        .map_err(|error| unavailable(format!("cannot digest the shared semantics: {error}")))?;
-    let (revision, toolchain) = super::semantics_pin::key(&dir);
-    let pinned = super::semantics_pin::load(main_root).filter(|pin| {
-        pin.revision == revision && pin.toolchain == toolchain && !pin.digest.is_empty()
-    });
-    if let Some(pin) = pinned {
-        if pin.digest != before {
-            let why =
-                "the semantics build outputs do not match the pinned known-good digest".to_string();
-            crate::warn_unrecorded(
-                "record the semantics taint",
-                super::semantics_pin::taint(main_root, &why),
-            );
-            return Err(("semantics_tainted", why));
+    let taint = |why: String| {
+        crate::warn_unrecorded("record the semantics taint", pin::taint(main_root, &why));
+        ("semantics_tainted", why)
+    };
+    let digest_now = || {
+        digest(&dir)
+            .map_err(|error| unavailable(format!("cannot digest the shared semantics: {error}")))
+    };
+    let build = |clean: bool| {
+        super::semantics_build::build((main_root, &skill), config, clean)
+            .map_err(|why| ("semantics_build_failed", why))
+    };
+    let (revision, toolchain) = super::semantics_build::key(&dir);
+    let pinned = match pin::load(main_root) {
+        PinState::Corrupt(why) => return Err(taint(why)),
+        PinState::Valid(pin) if pin.tainted.is_some() => {
+            return Err(("semantics_tainted", pin.tainted.unwrap_or_default()));
         }
+        PinState::Valid(pin)
+            if pin.revision == revision && pin.toolchain == toolchain && !pin.digest.is_empty() =>
+        {
+            Some(pin)
+        }
+        _ => None,
+    };
+    let before = if let Some(pin) = pinned {
+        if digest_now()? != pin.digest {
+            return Err(taint(
+                "the semantics build outputs do not match the pinned known-good digest; \
+                 no build was run over them"
+                    .into(),
+            ));
+        }
+        build(false)?;
+        let before = digest_now()?;
+        if before != pin.digest {
+            return Err(taint(
+                "the build of the semantics changed outputs that matched the pin".into(),
+            ));
+        }
+        before
     } else {
-        // First build, or a new semantics revision: only the broker's own
-        // build gets here, so it becomes the pin.
-        let pin = super::semantics_pin::SemanticsPin {
-            schema: super::semantics_pin::PIN_SCHEMA.into(),
+        build(true)?;
+        let before = digest_now()?;
+        let pin = pin::SemanticsPin {
+            schema: pin::PIN_SCHEMA.into(),
             revision,
             toolchain,
             digest: before.clone(),
             pinned_at: crate::audit::format_utc_ms(crate::clock::epoch_ms()),
             tainted: None,
         };
-        super::semantics_pin::save(main_root, &pin).map_err(unavailable)?;
-    }
+        pin::save(main_root, &pin).map_err(unavailable)?;
+        before
+    };
     Ok(Snapshot::Ready { dir, before })
 }
 
-/// Judge the finished session against the configuration and the disk.
+/// Judge the finished session against the configuration and the disk. The
+/// after-digest is always taken, and a difference is `Changed` whatever the
+/// adapter claimed; a claim violation is reported in addition, never instead.
 pub(super) fn verify(
     (lane, config): (ProjectLane, &ProjectLaneConfig),
     snapshot: &Snapshot,
@@ -133,22 +173,23 @@ pub(super) fn verify(
     let Snapshot::Ready { dir, before } = snapshot else {
         return Verdict::NotApplicable;
     };
-    if run
+    let claimed = run
         .claims
         .as_ref()
         .and_then(|claims| claims.semantics_extended)
-        == Some(true)
-    {
-        return Verdict::Refused(
-            "the adapter reported extending the shared semantics, which the configuration does not allow"
-                .into(),
-        );
-    }
-    match digest(dir) {
-        Ok(after) if after == *before => Verdict::Intact,
-        Ok(_) => Verdict::Changed(CHANGED_REASON.into()),
-        Err(error) => Verdict::Changed(format!(
+        == Some(true);
+    let violation = "the adapter reported extending the shared semantics, which the configuration does not allow";
+    let moved = match digest(dir) {
+        Ok(after) if after == *before => None,
+        Ok(_) => Some(CHANGED_REASON.to_string()),
+        Err(error) => Some(format!(
             "cannot digest the shared semantics after the session: {error}"
         )),
+    };
+    match (moved, claimed) {
+        (Some(reason), true) => Verdict::Changed(format!("{reason}; {violation}")),
+        (Some(reason), false) => Verdict::Changed(reason),
+        (None, true) => Verdict::Refused(violation.into()),
+        (None, false) => Verdict::Intact,
     }
 }

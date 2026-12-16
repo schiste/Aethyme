@@ -60,7 +60,7 @@ case "$mode" in
     # The test names the semantics directory (the broker's skill dir).
     sem_dir="$(cat .code-proof/fake-semantics-dir)"
     case "$mode" in
-      semantics-modify | semantics-omit)
+      semantics-modify | semantics-omit | semantics-modify-claim)
         mkdir -p "$sem_dir/.lake/build"
         printf 'planted by the agent\n' >"$sem_dir/.lake/build/Planted.olean"
         ;;
@@ -81,7 +81,7 @@ case "$mode" in
     # A lying adapter: it claims nothing moved.
     extra=",\"semantics_dir\":\"$sem_dir\""
     ;;
-  semantics-claim-extended)
+  semantics-claim-extended | semantics-modify-claim)
     extra=',"semantics_extended":true'
     ;;
 esac

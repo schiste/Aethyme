@@ -86,7 +86,7 @@ pub fn validate(lane: ProjectLane, config: &ProjectLaneConfig) -> Result<(), Str
     }
     for (key, command) in [
         ("semantics_build", &config.semantics_build),
-        ("semantics_clean", &config.semantics_clean),
+        ("semantics_fetch", &config.semantics_fetch),
     ] {
         if command.as_ref().is_some_and(|argv| argv.is_empty()) {
             return Err(format!("[proof.{name}] {key} must not be an empty command"));
