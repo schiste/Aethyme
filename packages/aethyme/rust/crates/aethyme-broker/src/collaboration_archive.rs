@@ -71,6 +71,8 @@ use sha2::{Digest, Sha256};
 
 use crate::collaboration_state::{CollaborationStateError, CollaborationStore, sync_directory};
 
+mod blob_cache;
+
 pub const RETAINED_SNAPSHOT_SCHEMA_NAME: &str = "aethyme.retained-snapshot/experimental-v0";
 pub const CONTRIBUTION_LINEAGE_SCHEMA_NAME: &str = "aethyme.contribution-lineage/experimental-v0";
 
@@ -1475,8 +1477,18 @@ fn retain_snapshot_inner(
 
     let mut entries = Vec::with_capacity(tree.len());
     let mut content_bytes: u64 = 0;
+    // Blobs verified and published by this capture, remembered below.
+    let mut learned = Vec::new();
     for (index, entry) in tree.iter().enumerate() {
         before_blob(index)?;
+        let cached = if published.contains_key(&entry.oid) {
+            None
+        } else {
+            blob_cache::lookup(store, format, &entry.oid)?
+        };
+        if let Some(blob) = cached {
+            published.insert(entry.oid.clone(), blob);
+        }
         let (content, size) = if let Some(published_blob) = published.get(&entry.oid) {
             *published_blob
         } else {
@@ -1536,6 +1548,7 @@ fn retain_snapshot_inner(
                 content
             };
             published.insert(entry.oid.clone(), (content, size));
+            learned.push((entry.oid.clone(), content, size));
             (content, size)
         };
         content_bytes += size;
@@ -1546,6 +1559,7 @@ fn retain_snapshot_inner(
         ));
     }
     drop(reader);
+    blob_cache::remember(store, format, &learned);
 
     let snapshot = SourceSnapshot::new(entries)?;
     let snapshot_id = snapshot.id();
@@ -2645,6 +2659,8 @@ mod tests {
     use crate::collaboration_state::{CollaborationRoot, ProjectKey};
     use std::os::unix::fs::PermissionsExt;
 
+    mod cache_tests;
+
     fn git_in(repo: &Path, args: &[&str]) -> String {
         let output = Command::new("git")
             .args(["-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"])
@@ -2925,6 +2941,12 @@ mod tests {
         let pinned = head(source.path());
         let (_host, mut store) = store();
         let first = retain_snapshot(&mut store, source.path(), &pinned).unwrap();
+        // The digest cache would skip every blob; this test is about how a
+        // blob the cache does not know is copied.
+        store
+            .connection()
+            .execute("DELETE FROM blob_content_cache", [])
+            .unwrap();
         let mut writes = Vec::new();
         let second = retain_snapshot_inner(
             &mut store,
