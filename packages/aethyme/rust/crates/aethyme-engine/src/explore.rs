@@ -62,6 +62,7 @@ mod observability;
 mod params;
 mod path_role;
 mod query_terms;
+mod quoted_phrase;
 mod ranking;
 mod response;
 mod source_fallback;
