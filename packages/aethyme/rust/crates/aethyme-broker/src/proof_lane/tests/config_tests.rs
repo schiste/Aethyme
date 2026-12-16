@@ -12,7 +12,7 @@ fn missing_table_is_the_disabled_default() {
     assert_eq!(config, ProofConfig::default());
     assert_eq!(config.adapter, DEFAULT_ADAPTER);
     assert_eq!(config.budget.max_targets_per_pr, 2);
-    assert_eq!(config.budget.max_tokens_per_target, 400_000);
+    assert_eq!(config.budget.max_tokens_per_target, 800_000);
     assert_eq!(config.kill.window_days, 14);
 }
 
@@ -21,7 +21,7 @@ fn defaults_fill_a_partial_table() {
     let config = parse("[proof]\nenabled = true\nrisk_paths = [\"src/**\"]\n[proof.budget]\nmax_runs_per_day = 3\n").unwrap();
     assert!(config.enabled);
     assert_eq!(config.budget.max_runs_per_day, 3);
-    assert_eq!(config.budget.max_tokens_per_day, 3_000_000);
+    assert_eq!(config.budget.max_tokens_per_day, 6_000_000);
     assert_eq!(config.kill.max_tokens_per_confirmed_bug, 8_000_000);
 }
 

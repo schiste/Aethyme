@@ -125,7 +125,7 @@ fn budgets_refuse_in_order_and_name_the_budget() {
         skipped[0].detail.as_deref(),
         Some("[proof.budget] max_targets_per_pr")
     );
-    assert_eq!(usage.tokens_today, 800_000);
+    assert_eq!(usage.tokens_today, 1_600_000);
     // Per day runs.
     let mut config = enabled(&["src/**"]);
     config.budget.max_targets_per_pr = 10;
@@ -136,9 +136,9 @@ fn budgets_refuse_in_order_and_name_the_budget() {
     let (targets, skipped, _) = select(candidates.clone(), &config, &[], spent);
     assert_eq!(targets.len(), 1);
     assert_eq!(skipped[0].reason, SkipReason::BudgetDayRuns);
-    // Per day tokens: the next reservation would pass 3,000,000.
+    // Per day tokens: one more 800,000 reservation fits under 6,000,000, a second would not.
     let spent = BudgetUsage {
-        tokens_today: 2_300_000,
+        tokens_today: 4_900_000,
         ..BudgetUsage::default()
     };
     let (targets, skipped, _) = select(candidates, &config, &[], spent);
