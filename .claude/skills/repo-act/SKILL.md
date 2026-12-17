@@ -90,6 +90,14 @@ description: Use after repo-onboarding or Explore when moving from orientation i
   does not propagate. When using prebuilt test binaries, verify they match the
   candidate and set `AETHYME_TESTKIT_PREBUILT_BINS=1` to avoid nested builds.
 
+- When validating an exact commit from a `git archive`, include the tracked
+  files that Rust crates embed outside `packages/aethyme/rust` with
+  `include_str!` or `include_bytes!`. Archive both `packages/aethyme` and
+  `packages/aethyme-eval` unless a checked inventory proves a smaller set
+  sufficient: a narrow archive can build the CLI but fail to compile broker
+  tests that embed docs or eval fixtures. Keep the archive and Cargo target
+  under the session's recorded `scratch_dir`.
+
 - For `release_contract` after building the release router and engine, run
   from the Rust workspace with `AETHYME_RELEASE_BINARY_DIR="$PWD/target/debug"`
   so the version check reuses those binaries instead of rebuilding them.
