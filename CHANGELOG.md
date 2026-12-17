@@ -4,6 +4,13 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.266] - 2026-12-17
+
+- Publishes the 0.8.265 changes. The v0.8.265 tag failed the release
+  provenance check because its pull request came from a branch not named
+  `agent/prepare-release-v*`, so no 0.8.265 binaries were built. There are
+  no other changes.
+
 ## [0.8.265] - 2026-12-17
 
 - The transcript scan in each cleanup pass now runs `lstat` only on entries
