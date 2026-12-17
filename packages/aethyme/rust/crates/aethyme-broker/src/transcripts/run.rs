@@ -531,13 +531,17 @@ impl Roots {
         }
     }
 
-    /// The source and destination roots for `provider`.
-    fn for_provider(&self, provider: Provider) -> Option<(&Root, &Root)> {
-        match provider {
-            Provider::Codex => self
-                .codex
-                .as_ref()
-                .map(|root| (root, self.codex_archive.as_ref().unwrap_or(root))),
+    /// The source and destination roots for `transcript`. A Codex source
+    /// already inside a followed archive directory is read beneath it.
+    fn for_transcript(&self, transcript: &Transcript) -> Option<(&Root, &Root)> {
+        match transcript.provider {
+            Provider::Codex => self.codex.as_ref().map(|codex| {
+                let archive = self.codex_archive.as_ref();
+                let source = archive
+                    .filter(|root| root.contains(&transcript.path))
+                    .unwrap_or(codex);
+                (source, archive.unwrap_or(codex))
+            }),
             Provider::Claude => self.claude.as_ref().zip(self.state.as_ref()),
         }
     }
@@ -941,7 +945,7 @@ impl Pass<'_> {
         report.removal_batches += 1;
         probes.open_files.renew();
         for (published, transcript) in pending.drain(..).zip(transcripts.drain(..)) {
-            let Some((source, destination)) = self.roots.for_provider(transcript.provider) else {
+            let Some((source, destination)) = self.roots.for_transcript(&transcript) else {
                 report.skip(
                     &transcript,
                     SkipReason::UnsafePath,
@@ -1055,7 +1059,7 @@ impl Pass<'_> {
             if self.layout.open_root(transcript.provider).is_none() {
                 continue;
             }
-            let Some((source, destination)) = self.roots.for_provider(transcript.provider) else {
+            let Some((source, destination)) = self.roots.for_transcript(&transcript) else {
                 report.skip(
                     &transcript,
                     SkipReason::UnsafePath,

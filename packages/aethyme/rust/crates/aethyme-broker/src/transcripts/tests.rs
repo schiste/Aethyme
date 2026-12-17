@@ -1206,13 +1206,19 @@ fn a_symlinked_codex_archive_directory_is_archived_into_and_restored_from() {
     let elsewhere = host.root.join("offload/archived_sessions");
     fs::create_dir_all(&elsewhere).unwrap();
     std::os::unix::fs::symlink(&elsewhere, host.codex_dir().join("archived_sessions")).unwrap();
+    // Codex also leaves uncompressed transcripts in `archived_sessions`.
+    let moved_name = "rollout-2026-01-02T03-04-05-2d3e4f5a-6b7c-4d8e-9f0a-1b2c3d4e5f6a.jsonl";
+    let moved = host.codex_dir().join("archived_sessions").join(moved_name);
+    fs::copy(&source, elsewhere.join(moved_name)).unwrap();
     let config = enabled(vec![Provider::Codex]);
     let mut open = probe(Vec::new());
 
     let report = pass(&host, &config, apply(), &mut open, &mut NoHooks);
-    assert_eq!(report.archived.len(), 1, "{report:?}");
+    assert_eq!(report.archived.len(), 2, "{report:?}");
     assert_eq!(report.skipped.get("unsafe_path"), None, "{report:?}");
     assert!(!source.exists());
+    assert!(!moved.exists());
+    assert!(elsewhere.join(format!("{moved_name}.zst")).is_file());
     let stored = elsewhere.join(codex_destination(&host, &source).file_name().unwrap());
     assert_eq!(decompress(&stored), original);
 
@@ -1244,6 +1250,25 @@ fn a_symlinked_codex_archive_directory_is_archived_into_and_restored_from() {
     );
     assert!(second.is_file());
     assert!(!outside.exists());
+
+    // A link naming nothing is refused with a warning, as before.
+    let host = Host::new();
+    let source = host.codex_transcript(UUID, Path::new("/work/invented"));
+    std::os::unix::fs::symlink(
+        host.root.join("missing"),
+        host.codex_dir().join("archived_sessions"),
+    )
+    .unwrap();
+    let report = pass(&host, &config, apply(), &mut open, &mut NoHooks);
+    assert!(report.archived.is_empty(), "{report:?}");
+    assert!(source.is_file());
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("Codex archive directory")),
+        "{report:?}"
+    );
 }
 
 #[test]

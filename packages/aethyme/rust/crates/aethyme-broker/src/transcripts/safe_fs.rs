@@ -172,9 +172,13 @@ impl Root {
         Self::open_resolved(path, path)
     }
 
-    /// [`Self::open`] on `opened`, a link-free path the caller resolved,
-    /// with paths below the root still named from `path`. Everything
-    /// beneath stays confined exactly as for any other root.
+    /// [`Self::open`] on `opened`, the target the caller resolved `path` (a
+    /// symbolic link) to, with paths below the root still named from `path`.
+    /// Everything beneath stays confined exactly as for any other root.
+    /// The opened directory must still be the one `path` names, and a
+    /// volume that ignores ownership is refused: there the owner check
+    /// proves nothing, and such file systems (exFAT, FAT) lack the hard
+    /// links publication needs.
     pub fn open_resolved(path: &Path, opened: &Path) -> io::Result<Self> {
         let name = c_name(opened.as_os_str())?;
         let fd = open_directory_at(libc::AT_FDCWD, &name).map_err(|error| {
@@ -196,6 +200,31 @@ impl Root {
                 io::ErrorKind::PermissionDenied,
                 "root is not owned by the current user",
             ));
+        }
+        if opened != path {
+            use std::os::unix::fs::MetadataExt as _;
+            let named = std::fs::metadata(path)?;
+            if named.dev() != stat.st_dev as u64 || named.ino() != stat.st_ino as u64 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "root changed while it was opened",
+                ));
+            }
+            #[cfg(target_os = "macos")]
+            {
+                // SAFETY: an all-zero `statfs` is a valid value for this
+                // plain C struct, and `fstatfs` only writes into it.
+                let mut volume: libc::statfs = unsafe { std::mem::zeroed() };
+                // SAFETY: `fd` is an open descriptor and `volume` writable
+                // memory of the right size.
+                check(unsafe { libc::fstatfs(fd.as_raw_fd(), &mut volume) })?;
+                if volume.f_flags & (libc::MNT_IGNORE_OWNERSHIP as u32) != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "root is on a volume that ignores ownership",
+                    ));
+                }
+            }
         }
         Ok(Self {
             path: path.to_path_buf(),
