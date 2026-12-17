@@ -4,6 +4,28 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.264] - 2026-12-17
+
+- The broker answers read-only Git queries in-process in repositories with
+  `extensions.relativeWorktrees` (written by Git 2.48+ for relative-path
+  linked worktrees). The reader refused such repositories outright, so every
+  read in them spawned a `git` child. On Mockup that was 818,705 reads a day
+  and about 1,640 git children per cleanup pass. Set
+  `AETHYME_GIT_IN_PROCESS=0`, or `[git] in_process = false` in
+  `.aethyme/config.toml`, to turn this off (#2407).
+- The transcript archiver archives into `~/.codex/archived_sessions` when it
+  is a symbolic link to another directory, for example on a larger volume.
+  The link is resolved once. The target must be a real directory owned by
+  you on a volume that enforces ownership, and nothing beneath it is
+  followed. Previously every Codex archive was refused as `unsafe_path`, and
+  each pass redid its whole selection for nothing (#2409).
+- The macOS release suite runs as two test shards instead of six, so fewer
+  of them are lost while waiting for a hosted runner (#2380).
+- The `repo-act` skill notes which files to include when validating a
+  commit from `git archive`, in both the Claude and Codex copies
+  (#2408, #2410). The status latency benchmark requests full status
+  (#2406).
+
 ## [0.8.263] - 2026-12-16
 
 - `submit` is faster: collaboration capture keeps a persistent cache of blob digests, so unchanged files are no longer re-read and re-hashed on every capture. The capture step went from 64.9 s to 7.4 s in a debug-build measurement.
