@@ -59,12 +59,12 @@ pub(super) fn pump(child: &mut Child, slots: &mut Slots) -> io::Result<()> {
     }
 }
 
-pub(super) fn forward(
+pub(super) fn forward<'a>(
     client: bool,
     mut line: Vec<u8>,
     slots: &mut Slots,
-    server: &mut dyn Write,
-    output: &mut dyn Write,
+    server: &'a mut dyn Write,
+    output: &'a mut dyn Write,
 ) -> io::Result<()> {
     let message: Value = serde_json::from_slice(&line)?;
     let kind = jsonrpc::kind(&message);
