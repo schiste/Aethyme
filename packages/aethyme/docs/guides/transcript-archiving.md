@@ -251,7 +251,8 @@ Each pass records phase timings (`transcripts_scan`,
 `transcripts_archive`, `transcripts_total`) into the background worker's
 command-metrics row, appends one line to
 `<host state>/transcripts/runs.jsonl` (with `enabled_source`,
-`first_run_gate`, `record_tails_read`, eligible count and bytes, archived
+`first_run_gate`, `record_tails_read`, `scan_entries_listed`,
+`scan_entries_stated`, eligible count and bytes, archived
 count, bytes in and out, skips by reason, and the open-file counters
 `open_listings` (observations taken), `open_observation_refreshes`,
 `open_files_judged`, `open_files_judged_max_per_observation`,

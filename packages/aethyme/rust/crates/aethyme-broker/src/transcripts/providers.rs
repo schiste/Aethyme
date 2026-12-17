@@ -118,6 +118,10 @@ pub(crate) struct Scan {
     pub unreadable: u64,
     /// True when [`MAX_SCAN_ENTRIES`] stopped the walk early.
     pub truncated: bool,
+    /// Directory entries listed, and the few of those whose name made them
+    /// worth an `lstat`.
+    pub entries_listed: u64,
+    pub entries_stated: u64,
 }
 
 /// True for a canonical 8-4-4-4-12 hexadecimal UUID.
@@ -306,8 +310,17 @@ struct Walker<'a> {
 }
 
 impl Walker<'_> {
-    /// Entries of `directory`, or `None` when it is absent or unreadable.
-    fn entries(&mut self, directory: &Path) -> Option<Vec<(PathBuf, fs::Metadata)>> {
+    /// Entries of `directory` that `wanted(name, is_dir)` keeps, or `None`
+    /// when it is absent or unreadable. The directory's own type field
+    /// screens entries before any `lstat`: the Codex archive holds tens of
+    /// thousands of compressed transcripts that can never be candidates, and
+    /// stating each one stalled the pass for minutes whenever cleanup was
+    /// deleting on the same disk.
+    fn entries(
+        &mut self,
+        directory: &Path,
+        wanted: impl Fn(&str, bool) -> bool,
+    ) -> Option<Vec<(PathBuf, fs::Metadata)>> {
         let reader = match fs::read_dir(directory) {
             Ok(reader) => reader,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
@@ -323,10 +336,21 @@ impl Walker<'_> {
                 self.scan.truncated = true;
                 break;
             }
+            self.scan.entries_listed += 1;
             let Ok(entry) = entry else {
                 self.scan.unreadable += 1;
                 continue;
             };
+            // A type the directory cannot report is stated below, as before.
+            let is_dir = entry.file_type().map_or(true, |kind| kind.is_dir());
+            if !entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| wanted(name, is_dir))
+            {
+                continue;
+            }
+            self.scan.entries_stated += 1;
             let path = entry.path();
             // Never follow a symbolic link: only real files are archived.
             match fs::symlink_metadata(&path) {
@@ -373,7 +397,11 @@ impl Walker<'_> {
 
     /// Codex's live tree: `sessions/YYYY/MM/DD/rollout-*.jsonl`.
     fn codex_sessions(&mut self, directory: &Path, archived_root: &Path, depth: usize) {
-        let Some(entries) = self.entries(directory) else {
+        let Some(entries) = self.entries(directory, |name, is_dir| {
+            (is_dir && depth < 3)
+                || name.starts_with("rollout-") && name.ends_with(".jsonl")
+                || name.starts_with(TEMP_PREFIX)
+        }) else {
             return;
         };
         for (path, metadata) in entries {
@@ -393,7 +421,10 @@ impl Walker<'_> {
 
     /// Transcripts Codex already archived but left uncompressed.
     fn codex_archived(&mut self, archived_root: &Path) {
-        let Some(entries) = self.entries(archived_root) else {
+        let Some(entries) = self.entries(archived_root, |name, _| {
+            name.starts_with("rollout-") && name.ends_with(".jsonl")
+                || name.starts_with(TEMP_PREFIX)
+        }) else {
             return;
         };
         for (path, metadata) in entries {
@@ -412,14 +443,16 @@ impl Walker<'_> {
 
     /// Claude Code: `projects/<project-dir>/<uuid>.jsonl`.
     fn claude_projects(&mut self, projects_root: &Path, archive_root: &Path) {
-        let Some(projects) = self.entries(projects_root) else {
+        let Some(projects) = self.entries(projects_root, |_, is_dir| is_dir) else {
             return;
         };
         for (project, metadata) in projects {
             if !metadata.is_dir() {
                 continue;
             }
-            let Some(entries) = self.entries(&project) else {
+            let Some(entries) = self.entries(&project, |name, _| {
+                session_id_from_file_name(Provider::Claude, name).is_some()
+            }) else {
                 continue;
             };
             for (path, metadata) in entries {
@@ -444,12 +477,15 @@ impl Walker<'_> {
 
     /// Temporary files left in the Claude archive tree.
     fn claude_archive_temps(&mut self, archive_root: &Path) {
-        let Some(projects) = self.entries(archive_root) else {
+        let Some(projects) = self.entries(archive_root, |name, is_dir| {
+            is_dir || name.starts_with(TEMP_PREFIX)
+        }) else {
             return;
         };
         for (project, metadata) in projects {
             if metadata.is_dir()
-                && let Some(entries) = self.entries(&project)
+                && let Some(entries) =
+                    self.entries(&project, |name, _| name.starts_with(TEMP_PREFIX))
             {
                 for (path, metadata) in entries {
                     self.note_temp(&path, &metadata);

@@ -2649,3 +2649,35 @@ fn broker_start_prints_the_notice_while_the_wait_runs() {
         .is_none()
     );
 }
+
+#[test]
+fn the_scan_states_only_entries_whose_name_can_be_a_candidate() {
+    let host = Host::new();
+    let config = enabled(vec![Provider::Codex, Provider::Claude]);
+    let live = host.codex_transcript("1a2b3c4d-0000-4000-8000-000000000001", &host.root);
+    let archived = host.codex_dir().join("archived_sessions");
+    fs::create_dir_all(&archived).unwrap();
+    // Already compressed, and files Codex or the user left beside them:
+    // none can ever be archived, so none needs an lstat.
+    for n in 0..50 {
+        fs::write(
+            archived.join(format!("rollout-2025-01-01T00-00-00-{n:032}.jsonl.zst")),
+            b"x",
+        )
+        .unwrap();
+    }
+    fs::write(archived.join("notes.txt"), b"x").unwrap();
+    let claude = host.claude_transcript("1a2b3c4d-0000-4000-8000-000000000002");
+    fs::write(claude.with_file_name("memory.md"), b"x").unwrap();
+
+    let report = pass(&host, &config, dry(), &mut probe(Vec::new()), &mut NoHooks);
+
+    assert_eq!(report.examined, 2, "{report:?}");
+    // Listed: sessions/2026/01/02 (3 dirs) + the live transcript, the 51
+    // archive files, the project directory and its 2 files.
+    assert_eq!(report.scan_entries_listed, 3 + 1 + 51 + 1 + 2, "{report:?}");
+    // Stated: the 3 dirs, the live transcript, the project directory and the
+    // Claude transcript.
+    assert_eq!(report.scan_entries_stated, 3 + 1 + 1 + 1, "{report:?}");
+    assert!(live.is_file() && claude.is_file());
+}

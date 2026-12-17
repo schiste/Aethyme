@@ -290,6 +290,9 @@ pub struct RunReport {
     /// Transcript tails read for their last record's timestamp (only for
     /// transcripts whose modification time was old enough).
     pub record_tails_read: u64,
+    /// Directory entries the scan listed and the ones it stated.
+    pub scan_entries_listed: u64,
+    pub scan_entries_stated: u64,
     pub eligible: Vec<TranscriptView>,
     pub eligible_bytes: u64,
     pub archived: Vec<ArchivedView>,
@@ -355,6 +358,8 @@ impl RunReport {
             lock: "not_taken",
             examined: 0,
             record_tails_read: 0,
+            scan_entries_listed: 0,
+            scan_entries_stated: 0,
             eligible: Vec::new(),
             eligible_bytes: 0,
             archived: Vec::new(),
@@ -604,6 +609,8 @@ fn append_run_log(host_dir: &Path, report: &RunReport) {
         "first_run_gate": report.first_run_gate,
         "examined": report.examined,
         "record_tails_read": report.record_tails_read,
+        "scan_entries_listed": report.scan_entries_listed,
+        "scan_entries_stated": report.scan_entries_stated,
         "eligible": report.eligible.len(),
         "eligible_bytes": report.eligible_bytes,
         "archived": report.archived.len(),
@@ -726,6 +733,8 @@ pub(crate) fn run_pass<P: OpenFileProbe>(
     report.examined = scan.transcripts.len() as u64;
     report.unreadable_entries = scan.unreadable;
     report.scan_truncated = scan.truncated;
+    report.scan_entries_listed = scan.entries_listed;
+    report.scan_entries_stated = scan.entries_stated;
     let phase = Instant::now();
     let roots = Roots::open(environment, &layout, &mut report.warnings);
     if options.apply {
