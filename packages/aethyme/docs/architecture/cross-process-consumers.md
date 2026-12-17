@@ -111,7 +111,10 @@ broker sessions' `last_activity_at` must be older than the setting.
 `automatic_archiving_from`, `notice`, `commands`); `config` renames
 `archive_after_days*` to `archive_after_inactive_days*`. Archive reports gain
 `enabled_source`, `first_run_gate`, `record_tails_read` and the skip reasons
-`recent_record` and `recent_session_activity`. On a default-on host
+`recent_record` and `recent_session_activity`. Each `runs.jsonl` line also
+carries `scan_entries_listed` and `scan_entries_stated`: the scan screens
+entries by name and directory type before any `lstat`, so the second stays
+near the candidate count however large the archive grows. On a default-on host
 `aethyme broker status` shows the advice `transcripts.archiving-default-on`
 (severity notice; in every status form including compact, its summary
 names the start time) and records when in
