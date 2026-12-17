@@ -1201,7 +1201,7 @@ impl MemoryAdmission {
         }
     }
 
-    fn from_sample(sample: crate::gc::unattended_pacing::PressureSample) -> Self {
+    pub(crate) fn from_sample(sample: crate::gc::unattended_pacing::PressureSample) -> Self {
         if sample.memory_elevated == Some(true) {
             Self::Critical
         } else if sample.memory_warning == Some(true) {
@@ -1217,7 +1217,7 @@ impl MemoryAdmission {
 /// warning, one unit at critical. Never zero, and [`plan_allocations`] also
 /// admits any request into a pool nobody holds, so pressure slows work down
 /// to one holder at a time but cannot stop it.
-fn pressure_adjusted_limit(limit: u32, memory: MemoryAdmission) -> u32 {
+pub(crate) fn pressure_adjusted_limit(limit: u32, memory: MemoryAdmission) -> u32 {
     match memory {
         MemoryAdmission::Normal => limit,
         MemoryAdmission::Warning => limit.div_ceil(2).max(1),

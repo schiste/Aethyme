@@ -37,6 +37,9 @@ written to any agent configuration; the owner pastes the snippet `config
 print` shows.
 
 Usage:
+  aethyme mcp headless-devtools <absolute-path-to-chrome-devtools-mcp> [idle-seconds]
+      Isolated stdio server with up to three host slots and native idle close
+      (default 300 seconds, requires --idleTimeout support). No attachments.
   aethyme mcp resolve <name> [--from-worktree] [--json]
       Resolve the entry's launcher chain (pnpm exec, npm exec, npx) to the
       installed executable and print the direct argv, the executable's
@@ -132,6 +135,7 @@ pub fn run(args: &[String]) -> u8 {
         "trust" => run_trust(rest),
         "hub" => run_hub(rest),
         "front-door" => super::front_door_host::run(rest),
+        "headless-devtools" => super::headless::run(rest),
         "manage" => super::managed_cli::run_manage(rest),
         "intercept" => super::managed_cli::run_intercept(rest),
         "repair" => super::managed_cli::run_repair(rest),

@@ -71,6 +71,8 @@ mod local_workflow;
 mod mcp_cli;
 #[path = "mcp_front_door_cli.rs"]
 mod mcp_front_door_cli;
+#[path = "mcp_headless.rs"]
+mod mcp_headless;
 #[path = "mcp_managed_cli.rs"]
 mod mcp_managed_cli;
 #[path = "operations_cli.rs"]
