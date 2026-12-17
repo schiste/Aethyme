@@ -4,6 +4,15 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.265] - 2026-12-17
+
+- The transcript scan in each cleanup pass now runs `lstat` only on entries
+  whose name could make them an archive candidate. Before, it stated every
+  entry, including the tens of thousands of transcripts already compressed
+  in the Codex archive directory. With cleanup deleting on the same disk,
+  those stats queued, and the scan took up to 12 minutes per pass on Mockup.
+  `runs.jsonl` gains `scan_entries_listed` and `scan_entries_stated` (#2412).
+
 ## [0.8.264] - 2026-12-17
 
 - The broker answers read-only Git queries in-process in repositories with
