@@ -169,7 +169,14 @@ impl Root {
     /// Validate `path` as a root: an existing directory, not a symbolic
     /// link, owned by the current user.
     pub fn open(path: &Path) -> io::Result<Self> {
-        let name = c_name(path.as_os_str())?;
+        Self::open_resolved(path, path)
+    }
+
+    /// [`Self::open`] on `opened`, a link-free path the caller resolved,
+    /// with paths below the root still named from `path`. Everything
+    /// beneath stays confined exactly as for any other root.
+    pub fn open_resolved(path: &Path, opened: &Path) -> io::Result<Self> {
+        let name = c_name(opened.as_os_str())?;
         let fd = open_directory_at(libc::AT_FDCWD, &name).map_err(|error| {
             if error.raw_os_error() == Some(libc::ELOOP) {
                 io::Error::new(io::ErrorKind::InvalidInput, "root is a symbolic link")

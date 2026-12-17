@@ -462,6 +462,9 @@ impl RunReport {
 struct Roots {
     /// The Codex home: Codex sources and their archives.
     codex: Option<Root>,
+    /// `archived_sessions` when it is a symbolic link to elsewhere: Codex
+    /// archives then live beneath this root instead of the Codex home.
+    codex_archive: Option<Root>,
     /// Claude Code's `projects/` directory: Claude sources.
     claude: Option<Root>,
     /// Aethyme's transcript state: Claude archives.
@@ -503,8 +506,22 @@ impl Roots {
                 None
             }
         };
+        let codex = validated(layout.codex_home.clone(), "Codex home", warnings);
+        let codex_archive = match (&codex, layout.codex_archived()) {
+            (Some(_), Some(archived)) => match super::archive_root::followed(&archived) {
+                Ok(root) => root,
+                Err(error) => {
+                    warnings.push(format!(
+                        "the Codex archive directory failed validation and is skipped: {error}"
+                    ));
+                    None
+                }
+            },
+            _ => None,
+        };
         Self {
-            codex: validated(layout.codex_home.clone(), "Codex home", warnings),
+            codex,
+            codex_archive,
             claude: validated(
                 layout.claude_projects(),
                 "Claude projects directory",
@@ -517,13 +534,18 @@ impl Roots {
     /// The source and destination roots for `provider`.
     fn for_provider(&self, provider: Provider) -> Option<(&Root, &Root)> {
         match provider {
-            Provider::Codex => self.codex.as_ref().map(|root| (root, root)),
+            Provider::Codex => self
+                .codex
+                .as_ref()
+                .map(|root| (root, self.codex_archive.as_ref().unwrap_or(root))),
             Provider::Claude => self.claude.as_ref().zip(self.state.as_ref()),
         }
     }
 
     fn all(&self) -> Vec<&Root> {
-        [&self.codex, &self.claude, &self.state]
+        // The archive root first: its paths also lie lexically beneath the
+        // Codex home, whose confinement would refuse them.
+        [&self.codex_archive, &self.codex, &self.claude, &self.state]
             .into_iter()
             .filter_map(Option::as_ref)
             .collect()
@@ -1488,7 +1510,12 @@ pub(crate) fn restore<P: OpenFileProbe>(
         let (archive_root, original_root, provider) =
             match (&roots.codex, &roots.claude, &roots.state) {
                 (Some(codex), _, _) if codex.contains(&plan.archive) => {
-                    (codex, codex, Provider::Codex)
+                    let archive = roots
+                        .codex_archive
+                        .as_ref()
+                        .filter(|root| root.contains(&plan.archive))
+                        .unwrap_or(codex);
+                    (archive, codex, Provider::Codex)
                 }
                 (_, Some(claude), Some(state)) if state.contains(&plan.archive) => {
                     (state, claude, Provider::Claude)
