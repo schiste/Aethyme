@@ -26,6 +26,7 @@
 
 mod agents;
 mod archive;
+mod archive_root;
 pub mod cli;
 mod config;
 mod eligibility;

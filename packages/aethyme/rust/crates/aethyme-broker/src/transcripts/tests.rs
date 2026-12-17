@@ -1198,6 +1198,80 @@ fn a_symlinked_provider_root_is_refused() {
 }
 
 #[test]
+fn a_symlinked_codex_archive_directory_is_archived_into_and_restored_from() {
+    let host = Host::new();
+    let source = host.codex_transcript(UUID, Path::new("/work/invented"));
+    let original = fs::read(&source).unwrap();
+    // The user moved archives to another volume with a symbolic link.
+    let elsewhere = host.root.join("offload/archived_sessions");
+    fs::create_dir_all(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, host.codex_dir().join("archived_sessions")).unwrap();
+    // Codex also leaves uncompressed transcripts in `archived_sessions`.
+    let moved_name = "rollout-2026-01-02T03-04-05-2d3e4f5a-6b7c-4d8e-9f0a-1b2c3d4e5f6a.jsonl";
+    let moved = host.codex_dir().join("archived_sessions").join(moved_name);
+    fs::copy(&source, elsewhere.join(moved_name)).unwrap();
+    let config = enabled(vec![Provider::Codex]);
+    let mut open = probe(Vec::new());
+
+    let report = pass(&host, &config, apply(), &mut open, &mut NoHooks);
+    assert_eq!(report.archived.len(), 2, "{report:?}");
+    assert_eq!(report.skipped.get("unsafe_path"), None, "{report:?}");
+    assert!(!source.exists());
+    assert!(!moved.exists());
+    assert!(elsewhere.join(format!("{moved_name}.zst")).is_file());
+    let stored = elsewhere.join(codex_destination(&host, &source).file_name().unwrap());
+    assert_eq!(decompress(&stored), original);
+
+    let restored = restore(&host, &config, UUID).unwrap();
+    assert_eq!(restored.len(), 1);
+    assert_eq!(fs::read(&source).unwrap(), original);
+
+    // A link inside the followed directory is still never followed, and
+    // the link must name a directory the user owns.
+    let second = host.codex_transcript(
+        "1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f",
+        Path::new("/work/invented"),
+    );
+    let name = codex_destination(&host, &second);
+    let outside = host.root.join("outside.zst");
+    std::os::unix::fs::symlink(&outside, elsewhere.join(name.file_name().unwrap())).unwrap();
+    let report = pass(&host, &config, apply(), &mut open, &mut NoHooks);
+    assert!(
+        report
+            .archived
+            .iter()
+            .all(|archived| archived.path != second),
+        "{report:?}"
+    );
+    assert_eq!(
+        report.skipped.get("destination_conflict"),
+        Some(&1),
+        "{report:?}"
+    );
+    assert!(second.is_file());
+    assert!(!outside.exists());
+
+    // A link naming nothing is refused with a warning, as before.
+    let host = Host::new();
+    let source = host.codex_transcript(UUID, Path::new("/work/invented"));
+    std::os::unix::fs::symlink(
+        host.root.join("missing"),
+        host.codex_dir().join("archived_sessions"),
+    )
+    .unwrap();
+    let report = pass(&host, &config, apply(), &mut open, &mut NoHooks);
+    assert!(report.archived.is_empty(), "{report:?}");
+    assert!(source.is_file());
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("Codex archive directory")),
+        "{report:?}"
+    );
+}
+
+#[test]
 fn confined_operations_never_follow_links_or_replace_entries() {
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
