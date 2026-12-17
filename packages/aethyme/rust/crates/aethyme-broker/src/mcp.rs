@@ -42,6 +42,7 @@ pub mod envfile;
 pub mod front_door;
 pub mod front_door_host;
 pub mod front_door_wiring;
+mod headless;
 pub mod http;
 pub mod hub;
 pub mod hub_client;

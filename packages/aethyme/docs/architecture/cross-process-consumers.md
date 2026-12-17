@@ -8131,3 +8131,42 @@ is kept). At most 2,000 repositories are removed per pass.
 - Span `storage_ledger_prune`: the whole prune step (listing the three ledgers, reading each repository's records, existence checks, removals). The pass report's `phases_ms` carries it as `ledger_prune`.
 - Counter `storage_ledger_pruned_repository`: one occurrence per repository whose records were removed in the pass (the span's occurrence count is the removal count).
 - No paths, repository names or hashes appear in either name.
+
+### Isolated Chrome DevTools MCP
+
+`aethyme mcp headless-devtools <absolute-server-path> [idle-seconds]` is
+an opt-in stdio entry. Use a stable, trusted chrome-devtools-mcp executable
+with native `--idleTimeout` support (tested with 1.17.0). For example, in
+Codex use a separate name and substitute the installed paths.
+
+```toml
+[mcp_servers.headless-devtools]
+command = "/opt/bin/aethyme"
+args = ["mcp", "headless-devtools", "/opt/bin/chrome-devtools-mcp", "300"]
+```
+
+Leave main-browser DevTools, extensions and attached MCP entries unchanged.
+The launcher always requests headless, isolated Chrome. No attachment flags
+or profile arguments are accepted. Each connection owns one server and
+reuses its own browser until idle close (default five minutes, configurable
+from 1 to 86400 seconds). After idle close tabs and temporary profile state
+are lost. A new tool call starts a fresh browser on the same connection.
+Client EOF closes server stdin and allows eight seconds for graceful exit
+before killing only that direct child. There is no process-name sweep.
+
+Discovery is free. The first tools/call acquires a per-user advisory lock
+under `<host state>/mcp/headless/browser-{0,1,2}.lock`. Leave these files
+in place even when unlocked. Admission follows the host memory policy
+(three sessions normally, two at warning, one at critical). Existing
+holders continue. Busy callers get a retryable JSON-RPC error without
+forwarding or replaying the call. The lock lasts through all outstanding
+tool replies and the server idle interval plus six seconds for teardown.
+Kernel locks release on proxy exit. This bounds admitted connections,
+not OS process counts. Browser teardown is delegated to the server and
+is not independently confirmed. Other launchers and host roots are outside
+this budget. Broker worktree finish does not end a live agent connection.
+
+Phase telemetry records `mcp_headless_spawn` (server launch),
+`mcp_headless_admit` (pressure sample and slot acquisition) and
+`mcp_headless_stop` (EOF, wait and forced shutdown). No message bodies,
+paths or tool arguments are included in these spans.
