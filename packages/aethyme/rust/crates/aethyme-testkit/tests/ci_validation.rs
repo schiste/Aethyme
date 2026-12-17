@@ -1254,17 +1254,17 @@ fn macos_tests_run_the_workspace_suite_per_release() {
     assert!(build.contains(&"          shared-key: rust-tests-macos"));
     assert!(build.contains(&"          save-if: ${{ github.ref == 'refs/heads/main' }}"));
 
-    // The shards: the Linux shard command, divided into six partitions, each
+    // The shards: the Linux shard command, divided into two partitions, each
     // of which the matrix names.
     let shard = block(&macos, "  macos-tests-shard:");
     assert!(shard.contains(&"      fail-fast: false"));
-    assert!(shard.contains(&"        shard: [1, 2, 3, 4, 5, 6]"));
+    assert!(shard.contains(&"        shard: [1, 2]"));
     let oss_shard: Vec<String> = run_lines(&oss, "  rust-tests-shard:")
         .into_iter()
         .filter(|line| line.contains("--from-archive"))
         .collect();
     assert_eq!(oss_shard.len(), 1);
-    let command = oss_shard[0].replace("/10\"", "/6\"");
+    let command = oss_shard[0].replace("/10\"", "/2\"");
     assert!(
         run_lines(&macos, "  macos-tests-shard:").contains(&command),
         "{command}"
