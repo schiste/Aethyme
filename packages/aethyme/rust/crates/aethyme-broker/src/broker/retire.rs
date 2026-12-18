@@ -8472,6 +8472,39 @@ mod tests {
         );
     }
 
+    /// A sandboxed run strips nothing and examines nothing for it: every
+    /// judgement would need the process table it cannot read. The backlogs
+    /// the last unsandboxed pass recorded stand.
+    #[test]
+    fn a_sandboxed_run_leaves_stripping_to_an_unsandboxed_pass() {
+        let (_owner, _storage, mut broker) = fixture();
+        exclude_node_modules(&broker);
+        let (_session, worktree) = closed(&mut broker, "sandboxed strip", |_| {});
+        std::fs::create_dir_all(worktree.join("node_modules/dep")).unwrap();
+        std::fs::write(worktree.join("node_modules/dep/index.js"), "x\n").unwrap();
+        std::fs::write(
+            worktree.join("node_modules/.modules.yaml"),
+            "layoutVersion: 5\n",
+        )
+        .unwrap();
+        broker
+            .store_ref()
+            .meta_set(super::super::strip_idle::IDLE_STRIP_BACKLOG_KEY, "7")
+            .unwrap();
+
+        let report = {
+            let _sandboxed = crate::sandbox_context::SandboxedOverride::set(true);
+            run(&mut broker)
+        };
+
+        assert_eq!(report.strip.checkouts_examined, 0, "{report:#?}");
+        assert_eq!(report.strip.directories_stripped, 0, "{report:#?}");
+        assert_eq!(report.idle_strip.strip.checkouts_examined, 0, "{report:#?}");
+        assert!(worktree.join("node_modules/dep/index.js").exists());
+        assert_eq!(broker.checkout_strip_progress().idle_backlog, 7);
+        assert!(broker.checkout_retirement_sandboxed_at_ms().is_some());
+    }
+
     /// The retirement run strips first, then judges the small tree that is
     /// left: the checkout retires clean in the same run.
     #[test]

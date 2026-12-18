@@ -134,6 +134,17 @@ fn registered(host_state: &Path) -> Vec<Registered> {
         .unwrap_or_default()
 }
 
+/// The main checkouts recorded with every registered worktree root, whether
+/// or not they still exist. Reads the registration file only: no root is
+/// opened.
+pub(crate) fn registered_repositories(host_state: &Path) -> Vec<PathBuf> {
+    registered(host_state)
+        .into_iter()
+        .filter(|entry| entry.kind == RootKind::WorktreeRoot)
+        .flat_map(|entry| entry.repositories)
+        .collect()
+}
+
 /// Every storage root `aethyme storage adopt` registered, mounted or not, in
 /// registration order (exact paths, never searched for).
 pub fn adopted_storage_roots(host_state: &Path) -> Vec<PathBuf> {
