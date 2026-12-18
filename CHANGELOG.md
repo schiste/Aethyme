@@ -4,6 +4,17 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.269] - 2026-12-18
+
+- `storage janitor` now empties checkout trash in every repository it visits.
+  In 0.8.267 an ordinary turn only confirmed the trash: the deleter starts
+  with other broker commands, which a quiet repository never runs. A turn
+  refused because another repository's deleter is busy is tried again on the
+  next pass (#2424).
+- `broker gc trash drain` succeeds at once in a repository with nothing to
+  delete, instead of being refused while another repository's deleter runs
+  (#2424).
+
 ## [0.8.268] - 2026-12-18
 
 - A marked preparation-cache root tolerates Finder metadata while still rejecting unknown entries and symlinks. This keeps the cache on the worktree volume instead of falling back to the host volume (#2418).
