@@ -66,6 +66,7 @@ mod service {
         crate::exit_status::REFUSED
     }
 }
+pub mod toolchains;
 pub mod toolgc;
 
 use policy::{Policy, TickDecision, Tier};
@@ -185,6 +186,8 @@ pub struct Seams<'a> {
     /// Whether host memory is critical: no repository child starts then.
     pub memory_critical: &'a mut dyn FnMut() -> bool,
     pub live_scratch: Vec<PathBuf>,
+    /// What could need an old toolchain, read by the given time.
+    pub toolchain_evidence: &'a mut dyn FnMut(Instant) -> toolchains::Evidence,
     /// Where package-manager tools are looked up ([`toolgc::search_path`]).
     pub tool_path: Vec<PathBuf>,
 }
@@ -290,6 +293,14 @@ fn discover(
             &mut out,
         );
     }
+    let evidence_deadline = deadline.min(Instant::now() + Duration::from_secs(120));
+    toolchains::discover(
+        &roots.home,
+        rules::days_ago(now, ages.toolchain_days),
+        deadline,
+        &mut || (seams.toolchain_evidence)(evidence_deadline),
+        &mut out,
+    );
     rules::task_outputs(
         &roots.agent_temp,
         rules::days_ago(now, ages.task_output_days),
@@ -480,7 +491,11 @@ fn pass_recorded(
     };
     if apply && rules_due {
         let cargo = roots.cargo();
-        let mut parents = vec![roots.derived_data()];
+        let mut parents = vec![
+            roots.derived_data(),
+            roots.home.join(".rustup/toolchains"),
+            roots.home.join(".volta/tools/image/node"),
+        ];
         // Interrupted scratchpad evictions are swept only from a trusted `s/`.
         if roots.scratch_root_distrust().is_none() {
             parents.push(roots.agent_temp.join("s"));
@@ -541,6 +556,16 @@ fn pass_recorded(
             let totals = receipt::rule(&mut report, candidate.rule);
             match removed {
                 Ok(removed) => {
+                    if candidate.rule == RuleId::RustToolchain
+                        && removed.refused == 0
+                        && let Some(name) = candidate.path.file_name()
+                    {
+                        // rustup compares this hash on the next install of
+                        // the same version; it must not outlive the files.
+                        let _ = std::fs::remove_file(
+                            roots.home.join(".rustup/update-hashes").join(name),
+                        );
+                    }
                     totals.removed += u64::from(removed.files > 0 || removed.bytes > 0);
                     totals.bytes_reclaimed = totals.bytes_reclaimed.saturating_add(removed.bytes);
                     totals.refused_at_removal += removed.refused;
@@ -800,6 +825,19 @@ fn production_pass(
     let mut repository = |path: &Path, args: &[&str], timeout: Duration| {
         toolgc::run_bounded_in(&own, args, timeout, &home, Some(path))
     };
+    let mut toolchain_evidence = |deadline: Instant| toolchains::Evidence {
+        pins: match toolgc::resolve("git", &toolgc::search_path(&home)) {
+            Some(git) => {
+                let ever: Vec<PathBuf> = repositories::ever_recorded(host_state)
+                    .into_iter()
+                    .collect();
+                let recorded = repositories::recorded(host_state);
+                toolchains::pins(&home, &recorded, &ever, &git, deadline)
+            }
+            None => Err("git was not found".into()),
+        },
+        open: scratch::process_paths(uid, "cwd,txt,mem", Duration::from_secs(30)),
+    };
     let mut memory_critical = || crate::checkout_trash::sample_host_pressure().memory_critical;
     let mut seams = Seams {
         now_ms: crate::storage_ledger::now_ms(),
@@ -810,6 +848,7 @@ fn production_pass(
         repository: &mut repository,
         memory_critical: &mut memory_critical,
         live_scratch: scratch::live_aethyme_scratch(),
+        toolchain_evidence: &mut toolchain_evidence,
         tool_path: toolgc::search_path(&roots.home),
     };
     pass(
@@ -952,3 +991,5 @@ pub fn cli(args: &[String]) -> u8 {
 mod repositories_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod toolchains_tests;

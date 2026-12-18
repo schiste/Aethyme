@@ -226,6 +226,12 @@ pub fn discover(
 /// times out, overflows its output bound or lists nothing at all (it always
 /// lists at least this process).
 pub fn process_cwds(uid: u32, budget: Duration) -> Cwds {
+    process_paths(uid, "cwd", budget)
+}
+
+/// [`process_cwds`] for any `lsof -d` descriptor set (`cwd,txt,mem`: also
+/// executables and mapped libraries).
+pub fn process_paths(uid: u32, descriptors: &str, budget: Duration) -> Cwds {
     use crate::bounded_output::{LimitedOutput, output_limited};
     let _span = crate::phase_telemetry::span("host_janitor_process_cwds");
     let lsof = Path::new("/usr/sbin/lsof");
@@ -237,7 +243,7 @@ pub fn process_cwds(uid: u32, budget: Duration) -> Cwds {
             "-w",
             "-a",
             "-d",
-            "cwd",
+            descriptors,
             "-u",
             &uid.to_string(),
             "-Fn",

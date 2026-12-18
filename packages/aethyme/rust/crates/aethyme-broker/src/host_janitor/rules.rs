@@ -35,6 +35,8 @@ pub enum RuleId {
     CargoRegistrySrc,
     CargoGitCheckouts,
     TaskOutput,
+    RustToolchain,
+    NodeImage,
 }
 
 impl RuleId {
@@ -47,6 +49,8 @@ impl RuleId {
             Self::CargoRegistrySrc => "cargo_registry_src",
             Self::CargoGitCheckouts => "cargo_git_checkouts",
             Self::TaskOutput => "task_output",
+            Self::RustToolchain => "rust_toolchain",
+            Self::NodeImage => "node_image",
         }
     }
 }

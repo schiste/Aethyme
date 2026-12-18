@@ -41,10 +41,8 @@ pub struct RepositoryReport {
 /// Runs `aethyme <args>` in one repository; tests replace it.
 pub type Runner<'a> = dyn FnMut(&Path, &[&str], Duration) -> String + 'a;
 
-/// Main checkouts recorded on this host that still exist. Records of deleted
-/// test repositories outnumber real ones, so a path must be an absolute, real
-/// directory holding a `.git` directory, outside temp and session scratch.
-pub fn recorded(host_state: &Path) -> Vec<PathBuf> {
+/// Every main checkout recorded on this host, deleted ones included.
+pub fn ever_recorded(host_state: &Path) -> BTreeSet<PathBuf> {
     let mut paths: BTreeSet<PathBuf> = crate::storage_ledger::checkout_counts(host_state)
         .into_keys()
         .map(PathBuf::from)
@@ -52,6 +50,14 @@ pub fn recorded(host_state: &Path) -> Vec<PathBuf> {
     paths.extend(crate::storage_ledger::check::registered_repositories(
         host_state,
     ));
+    paths
+}
+
+/// Main checkouts recorded on this host that still exist. Records of deleted
+/// test repositories outnumber real ones, so a path must be an absolute, real
+/// directory holding a `.git` directory, outside temp and session scratch.
+pub fn recorded(host_state: &Path) -> Vec<PathBuf> {
+    let mut paths = ever_recorded(host_state);
     paths.retain(|path| {
         path.is_absolute()
             && !path
