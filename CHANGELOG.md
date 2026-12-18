@@ -4,6 +4,15 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.270] - 2026-12-19
+
+Background cleanup stops repeating checks whose answer cannot have changed, and `broker start` attaches its branch faster in large JJ checkouts.
+
+### Changed
+
+- **Cleanup remembers checks that cannot change** (#2429). After a whole lap over the closed sessions that reclaimed nothing, the worker's cache lane rests for 4 hours. Low free space or any recovery request ends the rest, and a removal that was only put off does not count as an empty lap. The closed-checkout strip asks who owns a folder before walking it, and the likely-landed queue leaves out sessions whose guarded command has an unknown outcome (still reported as `operation_active`). New counters: `artifact_worker_cache_empty_lap_rest`, `artifact_worker_cache_resting`, `artifact_worker_cache_rest_ended_by_pressure`, `artifact_worker_cache_lap_restarted_postponed`, `artifact_worker_cache_lap_restarted_requested` and `landed_likely_skipped_unknown_outcome`.
+- **`broker start` reads a large JJ checkout's files in parallel** (#2429) before `git switch` checks them, for checkouts of 2,000 files or more. On a copy of a 17,457-file repository the step took a median of 22 s before and 4.6 s after (span `jj_workspace_read_ahead`).
+
 ## [0.8.269] - 2026-12-18
 
 - `storage janitor` now empties checkout trash in every repository it visits.
