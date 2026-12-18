@@ -217,7 +217,7 @@ const PREPARATION_ROOT_LOCK: &str = ".aethyme-preparation-cache-root.lock";
 const PREPARATION_ROOT_MARKER_SCHEMA: &str = "aethyme.preparation-cache-root";
 const PREPARATION_ROOT_MARKER_VERSION: u8 = 2;
 const PREPARATION_ROOT_LOCK_WAIT: Duration = Duration::from_secs(5);
-const PREPARATION_ROOT_MAX_ENTRIES: usize = 3;
+const PREPARATION_ROOT_MAX_ENTRIES: usize = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -352,6 +352,7 @@ fn read_preparation_cache_root_state(
             if child_identity.is_some() {
                 allowed.push(child_name.to_bytes());
             }
+            allowed.push(b".DS_Store");
             if !preparation_root_contains_only_names(directory, &allowed, deadline)? {
                 return Err(invalid_record(
                     "initialized preparation-cache root contains unknown entries",
@@ -550,6 +551,7 @@ pub(crate) fn initialize_preparation_cache_root(
                 &[
                     PREPARATION_ROOT_LOCK.as_bytes(),
                     PREPARATION_ROOT_MARKER.as_bytes(),
+                    b".DS_Store",
                 ],
                 deadline,
             )? {
@@ -588,6 +590,7 @@ pub(crate) fn initialize_preparation_cache_root(
             PREPARATION_ROOT_LOCK.as_bytes(),
             PREPARATION_ROOT_MARKER.as_bytes(),
             child_name.to_bytes(),
+            b".DS_Store",
         ],
         deadline,
     )? {
@@ -4962,8 +4965,17 @@ fn preparation_root_contains_only_names(
         if entry_name == b"." || entry_name == b".." {
             continue;
         }
+        let finder_metadata_is_regular = entry_name != b".DS_Store"
+            || matches!(
+                stat_component(
+                    directory.as_raw_fd(),
+                    &component(".DS_Store").expect("constant is a valid component"),
+                ),
+                Ok(stat) if stat.st_mode & libc::S_IFMT == libc::S_IFREG
+            );
         if found.len() >= allowed.len()
             || !allowed.contains(&entry_name)
+            || !finder_metadata_is_regular
             || found.iter().any(|known| known.as_slice() == entry_name)
         {
             // SAFETY: stream is live and is closed exactly once.
@@ -6608,6 +6620,26 @@ mod tests {
             })
             .unwrap();
         assert_eq!(retried, initialized);
+
+        // Finder can add this file after initialization. It must not move
+        // the cache to another volume, while unknown entries and symlinks
+        // remain refusals.
+        let finder_metadata = root.join(".DS_Store");
+        fs::write(&finder_metadata, b"finder").unwrap();
+        assert!(super::capture_preparation_cache_root(&root).is_ok());
+        assert!(
+            initialize_test_cache_root(&root, &root_identity, &captured.directory, || panic!(
+                "fully initialized root must not probe debt"
+            ),)
+            .is_ok()
+        );
+        let unknown = root.join("keep-me");
+        fs::write(&unknown, b"unowned").unwrap();
+        assert!(super::capture_preparation_cache_root(&root).is_err());
+        fs::remove_file(&unknown).unwrap();
+        fs::remove_file(&finder_metadata).unwrap();
+        std::os::unix::fs::symlink(&child, &finder_metadata).unwrap();
+        assert!(super::capture_preparation_cache_root(&root).is_err());
     }
 
     #[test]
