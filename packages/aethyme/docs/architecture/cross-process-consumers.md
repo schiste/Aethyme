@@ -8192,6 +8192,9 @@ likely-landed queue declined 25,821 judgements as `operation_active`
   sweep starts the lap over. `gc sweep`, `finish` and a closing session's own
   sweep never rest. Counters:
   `artifact_worker_cache_empty_lap_rest` (a rest began),
+  `artifact_worker_cache_lap_restarted_postponed` and
+  `artifact_worker_cache_lap_restarted_requested` (a pass started the lap
+  over: a removal was put off, or a request came in while it ran),
   `artifact_worker_cache_resting` (a check found it resting),
   `artifact_worker_cache_rest_ended_by_pressure`; span
   `artifact_worker_cache_rest_check`.

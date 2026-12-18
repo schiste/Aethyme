@@ -306,12 +306,15 @@ const ARTIFACT_SWEEP_WORKER_RETRY_MS: i64 = 10 * 60_000;
 const ARTIFACT_SWEEP_EMPTY_LAP_REST_MS: i64 = 4 * 60 * 60_000;
 
 /// Blockers that put off a removal already found and proved due, because
-/// something was busy or the pass ran out of time: trying again soon helps.
-const ARTIFACT_SWEEP_POSTPONED_REASONS: [&str; 4] = [
+/// something was busy, changed meanwhile or the pass ran out of time: trying
+/// again soon helps.
+const ARTIFACT_SWEEP_POSTPONED_REASONS: [&str; 6] = [
     "removal_budget_expired_before_admission",
     "removal_budget_expired_after_admission",
     "worktree_lifecycle_contended",
     "artifact_use_contended",
+    "closed_checkout_session_changed",
+    "closed_checkout_ownership_or_live_alias_changed",
 ];
 
 /// The empty lap after the cursor went forward from `before` to `after`, and
@@ -12585,6 +12588,8 @@ impl Broker {
             }
             passes = passes.saturating_add(1);
             let cursor_before = self.artifact_sweep_cursor()?;
+            let requested_before =
+                self.artifact_sweep_meta_get(ARTIFACT_SWEEP_RECOVERY_REQUESTED_KEY)?;
             let (outcome, pass_entries_reclaimed) = match sweep_pass(self, policy, remaining) {
                 Ok(outcome) => outcome,
                 Err(error) => {
@@ -12593,7 +12598,12 @@ impl Broker {
                 }
             };
             entries_reclaimed = entries_reclaimed.saturating_add(pass_entries_reclaimed);
-            if self.note_artifact_sweep_lap(&outcome, pass_entries_reclaimed, cursor_before)? {
+            if self.note_artifact_sweep_lap(
+                &outcome,
+                pass_entries_reclaimed,
+                cursor_before,
+                requested_before.as_deref(),
+            )? {
                 self.defer_artifact_sweep_worker(&format!(
                     "empty_lap_rest passes={passes} entries={entries_reclaimed}"
                 ))?;
@@ -12689,12 +12699,15 @@ impl Broker {
     /// ended a whole lap that reclaimed nothing; the lane then rests for
     /// [`ARTIFACT_SWEEP_EMPTY_LAP_REST_MS`]. Any reclaimed entry, or a lap
     /// that completed, starts the count again, and so does a removal that was
-    /// only put off ([`ARTIFACT_SWEEP_POSTPONED_REASONS`]).
+    /// only put off ([`ARTIFACT_SWEEP_POSTPONED_REASONS`]) and a recovery
+    /// request newer than `requested_before`, read before the pass: a closing
+    /// session finds the GC lock held exactly while a pass runs.
     fn note_artifact_sweep_lap(
         &mut self,
         outcome: &ArtifactSweepOutcome,
         pass_entries_reclaimed: usize,
         cursor_before: i64,
+        requested_before: Option<&str>,
     ) -> Result<bool, BrokerOpError> {
         let stored = self
             .artifact_sweep_meta_get(ARTIFACT_SWEEP_EMPTY_LAP_KEY)?
@@ -12702,7 +12715,20 @@ impl Broker {
         let postponed = ARTIFACT_SWEEP_POSTPONED_REASONS
             .iter()
             .any(|reason| outcome.blockers.by_reason.contains_key(*reason));
-        if pass_entries_reclaimed > 0 || outcome.complete || postponed {
+        let requested = self.artifact_sweep_requested_since(requested_before)?;
+        if pass_entries_reclaimed > 0 || outcome.complete || postponed || requested {
+            if postponed {
+                crate::phase_telemetry::add(
+                    "artifact_worker_cache_lap_restarted_postponed",
+                    Duration::ZERO,
+                );
+            }
+            if requested {
+                crate::phase_telemetry::add(
+                    "artifact_worker_cache_lap_restarted_requested",
+                    Duration::ZERO,
+                );
+            }
             if stored.is_some() {
                 self.artifact_sweep_meta_set(ARTIFACT_SWEEP_EMPTY_LAP_KEY, "")?;
             }
@@ -12728,11 +12754,26 @@ impl Broker {
             }
             return Ok(false);
         }
-        crate::phase_telemetry::add("artifact_worker_cache_empty_lap_rest", Duration::ZERO);
         self.artifact_sweep_meta_set(ARTIFACT_SWEEP_EMPTY_LAP_KEY, "")?;
         let until = now_ms().saturating_add(ARTIFACT_SWEEP_EMPTY_LAP_REST_MS);
         self.artifact_sweep_meta_set(ARTIFACT_SWEEP_REST_UNTIL_KEY, &until.to_string())?;
+        // A request writes its generation before it ends the rest, so one that
+        // raced the write above is seen here.
+        if self.artifact_sweep_requested_since(requested_before)? {
+            self.artifact_sweep_meta_set(ARTIFACT_SWEEP_REST_UNTIL_KEY, "")?;
+            return Ok(false);
+        }
+        crate::phase_telemetry::add("artifact_worker_cache_empty_lap_rest", Duration::ZERO);
         Ok(true)
+    }
+
+    /// Whether a recovery request came in after `before` was read.
+    fn artifact_sweep_requested_since(
+        &mut self,
+        before: Option<&str>,
+    ) -> Result<bool, BrokerOpError> {
+        let now = self.artifact_sweep_meta_get(ARTIFACT_SWEEP_RECOVERY_REQUESTED_KEY)?;
+        Ok(now.as_deref() != before)
     }
 
     /// Whether the worker's cache lane still rests after an empty lap. Free
@@ -19118,11 +19159,46 @@ mod tests {
     }
 
     #[test]
+    fn a_request_during_the_pass_keeps_the_lane_from_resting() {
+        for (requested, rests) in [(false, true), (true, false)] {
+            let (tmp, storage) = lap_loop_fixture();
+            let mut broker = storage.open(tmp.path()).unwrap();
+            let policy = load_retention_policy(tmp.path()).unwrap();
+            broker
+                .run_artifact_sweep_recovery_worker_loop(
+                    &policy,
+                    7,
+                    Some(1),
+                    None,
+                    |broker, _policy, _remaining| {
+                        if requested {
+                            broker.persist_artifact_sweep_recovery_request()?;
+                        }
+                        Ok((
+                            ArtifactSweepOutcome {
+                                lap_exhausted: true,
+                                ..ArtifactSweepOutcome::no_work(false, None)
+                            },
+                            0,
+                        ))
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                broker.artifact_sweep_worker_resting(now_ms()).unwrap(),
+                rests,
+                "requested during the pass: {requested}"
+            );
+        }
+    }
+
+    #[test]
     fn only_an_exhausted_lap_with_nothing_put_off_rests() {
         for (reason, rests) in [
             ("live_session", true),
             ("worktree_lifecycle_contended", false),
             ("removal_budget_expired_before_admission", false),
+            ("closed_checkout_session_changed", false),
         ] {
             let (tmp, storage) = lap_loop_fixture();
             let mut broker = storage.open(tmp.path()).unwrap();
