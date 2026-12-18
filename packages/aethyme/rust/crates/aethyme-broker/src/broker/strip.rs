@@ -1519,6 +1519,15 @@ impl Broker {
     ) -> CheckoutStripReport {
         let _span = crate::phase_telemetry::span("checkout_strip_pass");
         let mut report = CheckoutStripReport::default();
+        // Each candidate needs its recorded holder's liveness, and a
+        // sandboxed process cannot list processes: on the busiest repository
+        // such passes refused every candidate as `holder_unknown` (1,980
+        // refusals and 1,542 s in a day, nothing stripped). Leave it to an
+        // unsandboxed pass; the last observed backlog carries over.
+        if crate::sandbox_context::current_process_sandboxed() {
+            self.note_sandboxed_stand_down();
+            return report;
+        }
         let deadline = deadline.min(run.deadline());
         let rows = match self
             .store_ref()
