@@ -87,6 +87,8 @@ pub struct ConfigFile {
     pub notify_interval_hours: Option<u64>,
     /// Whether package-manager GC commands (brew, npm, pip, go, xcrun) run.
     pub tool_gc: Option<bool>,
+    /// Whether recorded repositories without a service of their own are swept.
+    pub repositories: Option<bool>,
     #[serde(default)]
     pub tier0: TierAges,
     #[serde(default)]
@@ -117,6 +119,7 @@ pub struct Policy {
     pub notify: bool,
     pub notify_interval_ms: u64,
     pub tool_gc: bool,
+    pub repositories: bool,
     tiers: [Ages; 3],
     pub roots: RootsConfig,
 }
@@ -235,6 +238,7 @@ impl Policy {
             notify: file.notify.unwrap_or(true),
             notify_interval_ms: notify_hours * HOUR_MS,
             tool_gc: file.tool_gc.unwrap_or(true),
+            repositories: file.repositories.unwrap_or(true),
             tiers: [tier0, tier1, tier2],
             roots: file.roots,
         })

@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::policy::{TickDecision, Tier};
+use super::repositories::RepositoryReport;
 use super::rules::{CandidateView, RuleId, Skip};
 use super::toolgc::ToolReport;
 
@@ -55,6 +56,9 @@ pub struct PassReport {
     pub bytes_reclaimed: u64,
     pub rules: BTreeMap<String, RuleReport>,
     pub tools: Vec<ToolReport>,
+    /// Each repository that had its turn (absent in older receipts).
+    #[serde(default)]
+    pub repositories: Vec<RepositoryReport>,
     pub candidates: Vec<CandidateView>,
     pub candidates_total: u64,
     pub skipped: Vec<Skip>,
@@ -85,6 +89,9 @@ pub struct Receipt {
     pub last_routine_unix_ms: Option<u64>,
     #[serde(default)]
     pub last_notified_unix_ms: Option<u64>,
+    /// When each repository last had its turn; only recorded ones are kept.
+    #[serde(default)]
+    pub repositories_served_unix_ms: BTreeMap<PathBuf, u64>,
     #[serde(default)]
     pub last_pass: Option<PassReport>,
     #[serde(default)]
@@ -98,6 +105,7 @@ impl Default for Receipt {
             last_tick: None,
             last_routine_unix_ms: None,
             last_notified_unix_ms: None,
+            repositories_served_unix_ms: BTreeMap::new(),
             last_pass: None,
             last_error: None,
         }
@@ -138,6 +146,7 @@ pub fn cap(receipt: &mut Receipt) -> Vec<u8> {
     }
     if let Some(pass) = receipt.last_pass.as_mut() {
         pass.errors.truncate(20);
+        pass.repositories.truncate(100);
         for error in &mut pass.errors {
             *error = bounded_text(error, 512);
         }

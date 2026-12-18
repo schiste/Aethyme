@@ -13,6 +13,8 @@
 //!   receipt read. The full tier 0 routine runs at most once per
 //!   `routine_interval_hours` (24); below a free-space threshold every tick
 //!   escalates at once to that tier's rules ([`policy::decide_tick`]).
+//! - **Every repository gets a turn.** Recorded repositories without a service
+//!   of their own run their own broker's cleanup ([`repositories`]).
 //! - **Never Aethyme's data.** `~/Library/Caches/Aethyme` and every host cache
 //!   directory a process could resolve are excluded; a scratchpad holding an
 //!   `ae<uid>` alias container, a session scratch container or any other
@@ -35,6 +37,7 @@ use serde_json::json;
 
 pub mod policy;
 pub mod receipt;
+pub mod repositories;
 pub mod rules;
 pub mod scratch;
 /// The launchd service installs, plans and rebinds only where its shared
@@ -177,6 +180,10 @@ pub struct Seams<'a> {
     pub cwds: &'a mut dyn FnMut() -> Cwds,
     pub tool: &'a mut toolgc::Runner<'a>,
     pub notify: &'a mut dyn FnMut(&str) -> bool,
+    /// Runs `aethyme` in one repository ([`repositories::serve`]).
+    pub repository: &'a mut repositories::Runner<'a>,
+    /// Whether host memory is critical: no repository child starts then.
+    pub memory_critical: &'a mut dyn FnMut() -> bool,
     pub live_scratch: Vec<PathBuf>,
     /// Where package-manager tools are looked up ([`toolgc::search_path`]).
     pub tool_path: Vec<PathBuf>,
@@ -414,7 +421,24 @@ fn pass_recorded(
         tier,
         free_bytes: free_before,
     };
-    if decision == TickDecision::Idle {
+    let recorded = if policy.repositories {
+        repositories::recorded(inputs.host_state)
+    } else {
+        Vec::new()
+    };
+    let due = repositories::due(
+        recorded.clone(),
+        &repositories::served_by_own_service(
+            &inputs.host_state.join("gc-sweep-services"),
+            seams.now_ms,
+        ),
+        &receipt.repositories_served_unix_ms,
+        tier,
+        seams.now_ms,
+    );
+    // An idle tick with a repository due runs that turn and nothing else.
+    let rules_due = decision != TickDecision::Idle;
+    if !rules_due && due.is_empty() {
         crate::phase_telemetry::add("host_janitor_tick_idle", Duration::ZERO);
         report.free_after_bytes = free_before;
         report.finished_at_unix_ms = crate::storage_ledger::now_ms().max(seams.now_ms);
@@ -454,7 +478,7 @@ fn pass_recorded(
             lost.set(true);
         }
     };
-    if apply {
+    if apply && rules_due {
         let cargo = roots.cargo();
         let mut parents = vec![roots.derived_data()];
         // Interrupted scratchpad evictions are swept only from a trusted `s/`.
@@ -468,7 +492,11 @@ fn pass_recorded(
         }
     }
 
-    let (discovery, cwds) = discover(inputs, tier, seams, deadline);
+    let (discovery, cwds) = if rules_due {
+        discover(inputs, tier, seams, deadline)
+    } else {
+        (Discovery::default(), Cwds::Known(Vec::new()))
+    };
     report.budget_exhausted |= discovery.deadline_hit;
     report.candidates_total = discovery.candidates.len() as u64;
     for skip in &discovery.skipped {
@@ -539,6 +567,21 @@ fn pass_recorded(
         );
     }
 
+    report.repositories = {
+        let memory_critical = &mut *seams.memory_critical;
+        repositories::serve(
+            &due,
+            tier,
+            !apply,
+            deadline,
+            &mut || {
+                beat();
+                lost.get() || memory_critical()
+            },
+            &mut *seams.repository,
+        )
+    };
+
     let free_after = if apply {
         (seams.free)(&roots.volume)
     } else {
@@ -585,6 +628,8 @@ fn pass_recorded(
             "kept": report.skipped_total,
             "bytes_reclaimed": report.bytes_reclaimed,
             "budget_exhausted": report.budget_exhausted,
+            "repositories_due": due.len(),
+            "repositories_served": report.repositories.len(),
         }),
     );
     report.phase_timings_ms = recorder.totals().0;
@@ -594,6 +639,13 @@ fn pass_recorded(
             // Even a pass the budget cut short counts: retrying the whole
             // routine every tick is the cost this cadence exists to avoid.
             receipt.last_routine_unix_ms = Some(seams.now_ms);
+        }
+        let served = &mut receipt.repositories_served_unix_ms;
+        served.retain(|path, _| recorded.contains(path));
+        for turn in &report.repositories {
+            // A failed turn counts too, so one broken repository cannot keep
+            // the others waiting; its outcome is in the receipt.
+            served.insert(turn.repository.clone(), seams.now_ms);
         }
         receipt.last_pass = Some(report.clone());
         receipt.last_error = None;
@@ -616,7 +668,8 @@ fn record_error(host_state: &Path, error: &str) {
 }
 
 const USAGE: &str = "aethyme storage janitor — tiered cleanup of regenerable host caches and
-idle agent scratch (never Aethyme's own data)
+idle agent scratch, and a cleanup turn for each recorded repository
+without a cleanup service of its own
 
   janitor plan [--json]           what a pass would remove now, per rule (no deletion)
   janitor run [--dry-run] [--scheduled] [--json]
@@ -684,6 +737,16 @@ fn print_pass(report: &PassReport) {
     for tool in &report.tools {
         println!("  tool {}: {}", tool.step, tool.outcome);
     }
+    for turn in &report.repositories {
+        println!(
+            "  repository {}: sweep {}{}",
+            turn.repository.display(),
+            turn.sweep,
+            turn.drain
+                .as_ref()
+                .map_or_else(String::new, |drain| format!(", trash drain {drain}"))
+        );
+    }
     let mut largest = report.candidates.clone();
     largest.sort_by_key(|candidate| std::cmp::Reverse(candidate.bytes));
     for candidate in largest.iter().take(10) {
@@ -731,12 +794,21 @@ fn production_pass(
         toolgc::run_bounded(program, args, timeout, &home)
     };
     let mut notify = |text: &str| toolgc::notify(text);
+    // The service runs the installer-managed pair, so children match it.
+    let own = std::env::current_exe()
+        .map_err(|error| PassError::Failed(format!("resolve this executable: {error}")))?;
+    let mut repository = |path: &Path, args: &[&str], timeout: Duration| {
+        toolgc::run_bounded_in(&own, args, timeout, &home, Some(path))
+    };
+    let mut memory_critical = || crate::checkout_trash::sample_host_pressure().memory_critical;
     let mut seams = Seams {
         now_ms: crate::storage_ledger::now_ms(),
         free: &mut free,
         cwds: &mut cwds,
         tool: &mut tool,
         notify: &mut notify,
+        repository: &mut repository,
+        memory_critical: &mut memory_critical,
         live_scratch: scratch::live_aethyme_scratch(),
         tool_path: toolgc::search_path(&roots.home),
     };
@@ -876,5 +948,7 @@ pub fn cli(args: &[String]) -> u8 {
     }
 }
 
+#[cfg(test)]
+mod repositories_tests;
 #[cfg(test)]
 mod tests;

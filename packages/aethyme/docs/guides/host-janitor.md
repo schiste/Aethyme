@@ -1,13 +1,14 @@
 # Host janitor
 
-Last Updated: 2026-12-12
+Last Updated: 2026-12-18
 
 `aethyme storage janitor` keeps the internal disk of a developer machine from
 filling up with things that are regenerated on demand: application caches,
 Xcode build intermediates, Cargo downloads, package-manager caches, and the
-scratchpads and task output that agent sessions leave in the temp folder. It
-never touches Aethyme's own data: the storage ledger (`aethyme storage
-status`) budgets that.
+scratchpads and task output that agent sessions leave in the temp folder. Its
+rules never touch Aethyme's own data: the storage ledger (`aethyme storage
+status`) budgets that, and each repository's broker cleans its own checkouts
+when the janitor gives it a turn ([Repositories](#repositories)).
 
 ## What it removes
 
@@ -49,11 +50,34 @@ Every removal re-reads the entry's recency just before it, renames a whole
 entry aside first and deletes it without following links; single files are
 unlinked in place.
 
+## Repositories
+
+`aethyme broker gc service` schedules cleanup for one repository. Every other
+repository Aethyme recorded on this host used to wait for someone to run a
+broker command in it, so checkout trash stayed on disk in repositories nobody
+had opened for a while. The janitor gives each of them a turn:
+
+- A turn runs `aethyme broker gc sweep --json` in the repository, then, below
+  the tier 1 threshold, `aethyme broker gc trash drain`. The repository's own
+  policy decides what goes, and the one host-wide deleter sets the pace.
+- The longest-waiting repository goes first. A turn is due every 6 hours,
+  hourly in tier 1 and on every tick in tier 2. It does not wait for the daily
+  routine.
+- A repository whose own service finished a pass in the last 2 hours is left
+  to it. When that service stops passing, the janitor takes over.
+- Deleted repositories, linked worktrees, and anything in a temp folder or a
+  session scratch directory are never visited.
+- Nothing starts while host memory is critical. Each command is stopped after
+  5 minutes, and the next repository waits for the next tick when the pass
+  budget is spent.
+
+Set `repositories = false` in `janitor.toml` to turn this off.
+
 ## Cadence
 
 The service ticks every 30 minutes. A tick at or above the tier 1 threshold,
-within 24 hours of the last routine, does nothing but one `statvfs` and one
-receipt read. The full routine runs at most once per
+within 24 hours of the last routine and with no repository due, reads only the
+free space, the receipt and the recorded repository list. The full routine runs at most once per
 `routine_interval_hours`. Below a threshold every tick escalates at once to
 that tier's rules (without the daily package-manager steps, which wait for the
 routine). Each pass stops at its time budget (`pass_budget_seconds`, 900);
@@ -117,6 +141,7 @@ pass_budget_seconds = 900
 notify = true
 notify_interval_hours = 6
 tool_gc = true            # brew, npm, xcrun, pip, go
+repositories = true       # sweep recorded repositories without their own service
 
 [tier0]
 cache_days = 30
