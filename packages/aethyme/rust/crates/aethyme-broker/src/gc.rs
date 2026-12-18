@@ -14030,6 +14030,22 @@ impl Broker {
                     continue;
                 }
             }
+            // A reused checkout keeps one row per session that held it. The
+            // removal below only ever acts for a retained (`closed`) row, so
+            // walking the folder for a row already cleaned cannot end in one:
+            // the retained row gets its own visit. An interrupted removal
+            // under the folder is still judged, and so is the opt-in ignored
+            // directory sweep, which acts for a whole cohort.
+            if session.cleanup_state == crate::SessionCleanupState::Cleaned
+                && ignored_directory_policy.is_none()
+                && interrupted_paths_valid
+                && !interrupted_paths
+                    .iter()
+                    .any(|path| Path::new(path.as_str()).starts_with(&root))
+            {
+                crate::phase_telemetry::add("artifact_sweep_cleaned_row_skipped", Duration::ZERO);
+                continue;
+            }
             let ownership = {
                 let _span = crate::phase_telemetry::span("artifact_sweep_ownership_proof");
                 let _git_deadline = crate::git::limit_git_until(discovery_deadline);
@@ -14408,9 +14424,16 @@ impl Broker {
                     || current_session.origin != session.origin
                     || current_session.updated_at != session.updated_at
                 {
+                    // A row that was not retained when the pass read it stays
+                    // so; only a change during the pass is worth a retry soon.
+                    let reason = if session.cleanup_state == crate::SessionCleanupState::Closed {
+                        "closed_checkout_session_changed"
+                    } else {
+                        "closed_checkout_not_retained"
+                    };
                     blocked_interrupted_paths.push(BlockedInterruptedPath {
                         path: Some(dir_key),
-                        reason: "closed_checkout_session_changed",
+                        reason,
                     });
                     session_scan_complete = false;
                     continue;
@@ -22308,6 +22331,59 @@ mod tests {
             broker.store().session(free_id).unwrap().status,
             crate::SessionStatus::Closed
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_sweep_skips_a_cleaned_row_whose_folder_is_still_there() {
+        let (_temporary, _storage, mut broker, root) = closed_artifact_sweep_fixture();
+        let (cleaned_id, _worktree, kept_cache) =
+            closed_artifact_cache(&mut broker, "cleaned row, reused folder");
+        let (_closed_id, _worktree, free_cache) =
+            closed_artifact_cache(&mut broker, "retained closed row");
+        enable_closed_artifact_sweep(&root);
+        rusqlite::Connection::open(root.join(".aethyme/broker.db"))
+            .unwrap()
+            .execute(
+                "UPDATE sessions SET status = 'cleaned', cleanup_state = 'cleaned' WHERE id = ?1",
+                [cleaned_id],
+            )
+            .unwrap();
+
+        let policy = load_retention_policy(&root).unwrap();
+        let sweep = |broker: &mut Broker| {
+            broker
+                .sweep_artifacts_autonomously_with_deadlines(
+                    &policy,
+                    ArtifactSweepScope::Drain,
+                    None,
+                    None,
+                    None,
+                    ARTIFACT_SWEEP_DISCOVERY_ENTRY_BUDGET,
+                )
+                .unwrap()
+                .0
+        };
+        let outcome = sweep(&mut broker);
+        assert!(outcome.complete, "a skipped row leaves nothing to retry");
+        assert_eq!(outcome.blockers.total, 0);
+        assert!(kept_cache.is_dir(), "no removal acts for a cleaned row");
+        assert!(!free_cache.exists(), "the retained row is still swept");
+
+        // An interrupted removal under the folder is judged as before, and
+        // its refusal is not one that trying again soon helps.
+        let key = kept_cache.canonicalize().unwrap();
+        broker
+            .artifact_sweep_meta_set(ARTIFACT_SWEEP_INTERRUPTED_KEY, &key.to_string_lossy())
+            .unwrap();
+        let outcome = sweep(&mut broker);
+        assert!(!outcome.complete);
+        assert_eq!(
+            outcome.blockers.by_reason.keys().collect::<Vec<_>>(),
+            ["closed_checkout_not_retained"]
+        );
+        assert!(kept_cache.is_dir());
+        assert!(!ARTIFACT_SWEEP_POSTPONED_REASONS.contains(&"closed_checkout_not_retained"));
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

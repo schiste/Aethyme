@@ -8198,6 +8198,11 @@ likely-landed queue declined 25,821 judgements as `operation_active`
   `artifact_worker_cache_resting` (a check found it resting),
   `artifact_worker_cache_rest_ended_by_pressure`; span
   `artifact_worker_cache_rest_check`.
+- The sweep does not search a folder for a session row already `cleaned`: a
+  reused checkout has one row per session, and only a retained (`closed`) row
+  can have its output removed. Counter `artifact_sweep_cleaned_row_skipped`.
+  Such a row with an interrupted removal is still judged and reported as
+  `closed_checkout_not_retained`.
 - The closed-checkout strip asks whether another row owns the folder before
   it walks it. The refusal stays `leftover_superseded` and is asked again
   under the lifecycle claim.
