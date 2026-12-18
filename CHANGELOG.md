@@ -4,6 +4,10 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.268] - 2026-12-18
+
+- A marked preparation-cache root tolerates Finder metadata while still rejecting unknown entries and symlinks. This keeps the cache on the worktree volume instead of falling back to the host volume (#2418).
+
 ## [0.8.267] - 2026-12-18
 
 - `storage janitor` now gives every repository recorded on the host a cleanup
