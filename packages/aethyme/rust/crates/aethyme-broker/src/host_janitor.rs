@@ -622,7 +622,6 @@ fn pass_recorded(
         let memory_critical = &mut *seams.memory_critical;
         repositories::serve(
             &due,
-            tier,
             !apply,
             deadline,
             &mut || {
@@ -698,7 +697,10 @@ fn pass_recorded(
         for turn in &report.repositories {
             // A failed turn counts too, so one broken repository cannot keep
             // the others waiting; its outcome is in the receipt.
-            served.insert(turn.repository.clone(), seams.now_ms);
+            // A refused drain is asked again on the next tick instead.
+            if turn.counts() {
+                served.insert(turn.repository.clone(), seams.now_ms);
+            }
         }
         receipt.last_pass = Some(report.clone());
         receipt.last_error = None;

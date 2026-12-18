@@ -77,9 +77,11 @@ repository Aethyme recorded on this host used to wait for someone to run a
 broker command in it, so checkout trash stayed on disk in repositories nobody
 had opened for a while. The janitor gives each of them a turn:
 
-- A turn runs `aethyme broker gc sweep --json` in the repository, then, below
-  the tier 1 threshold, `aethyme broker gc trash drain`. The repository's own
-  policy decides what goes, and the one host-wide deleter sets the pace.
+- A turn runs `aethyme broker gc sweep --json` in the repository, which
+  confirms its trash, then `aethyme broker gc trash drain`, which deletes it.
+  The repository's own policy decides what goes, and the one host-wide deleter
+  sets the pace. If another repository's deleter is busy, the turn is tried
+  again on the next tick.
 - The longest-waiting repository goes first. A turn is due every 6 hours,
   hourly in tier 1 and on every tick in tier 2. It does not wait for the daily
   routine.

@@ -32,10 +32,22 @@ pub struct RepositoryReport {
     /// `would_run`, `ok`, `failed:<code>`, `timed_out`, `output_limit` or
     /// `spawn_failed`.
     pub sweep: String,
-    /// The same for `gc trash drain`, which only runs under disk pressure.
+    /// The same for `gc trash drain`; absent when the sweep failed or no
+    /// time was left.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drain: Option<String>,
     pub elapsed_ms: u64,
+}
+
+impl RepositoryReport {
+    /// Whether this was the repository's turn. A drain that exits with an
+    /// error is refused at once, mostly because another repository's deleter
+    /// holds the one host-wide slot, so it costs little to ask again soon.
+    pub fn counts(&self) -> bool {
+        self.drain
+            .as_deref()
+            .is_none_or(|drain| !drain.starts_with("failed:"))
+    }
 }
 
 /// Runs `aethyme <args>` in one repository; tests replace it.
@@ -128,7 +140,6 @@ pub fn due(
 /// critical and another process would make it worse.
 pub fn serve(
     due: &[PathBuf],
-    tier: Tier,
     dry_run: bool,
     deadline: Instant,
     stop: &mut dyn FnMut() -> bool,
@@ -155,7 +166,9 @@ pub fn serve(
                 CHILD_TIMEOUT.min(left),
             );
             let left = deadline.saturating_duration_since(Instant::now());
-            if tier > Tier::Routine && report.sweep == "ok" && left >= CHILD_MINIMUM && !stop() {
+            // The sweep only confirms trash. Its deleter starts with ordinary
+            // broker commands, which a quiet repository never runs.
+            if report.sweep == "ok" && left >= CHILD_MINIMUM && !stop() {
                 report.drain = Some(run(
                     repository,
                     &[
