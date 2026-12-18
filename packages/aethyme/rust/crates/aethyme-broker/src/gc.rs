@@ -203,7 +203,8 @@ const ARTIFACT_SWEEP_RECOVERY_COMPLETED_KEY: &str = "gc.artifact_sweep.recovery_
 /// Retry time for an automatic continuation that made no filesystem progress.
 const ARTIFACT_SWEEP_RETRY_AFTER_KEY: &str = "gc.artifact_sweep.retry_after_ms";
 /// Where the worker's current lap without a single reclaimed entry began, as
-/// `<cursor>:<0|1>` (1 once the cursor wrapped past the newest session).
+/// `<start>:<0|1>:<last>`: the cursor it started at, 1 once the cursor wrapped
+/// past the newest session, and the cursor its latest pass left.
 const ARTIFACT_SWEEP_EMPTY_LAP_KEY: &str = "gc.artifact_sweep.empty_lap";
 /// End of the rest the worker's cache lane takes after a whole empty lap.
 const ARTIFACT_SWEEP_REST_UNTIL_KEY: &str = "gc.artifact_sweep.rest_until_ms";
@@ -301,21 +302,25 @@ const CHECKOUT_RETIREMENT_WORKER_BUDGET: Duration = Duration::from_secs(180);
 const ARTIFACT_SWEEP_WORKER_RETRY_MS: i64 = 10 * 60_000;
 /// How long the worker's cache lane rests after it went round every closed
 /// session and reclaimed nothing. Short against the 24 h an artifact may stay;
-/// low disk space or a command refused for lack of space ends it at once.
+/// low disk space or any recovery request ends it at once.
 const ARTIFACT_SWEEP_EMPTY_LAP_REST_MS: i64 = 4 * 60 * 60_000;
 
-/// The empty lap after one more pass that reclaimed nothing and moved the
-/// cursor from `before` to `after`, and whether that lap is now whole. A lap
-/// is whole once the cursor wrapped and is back where the lap began.
-fn empty_lap_step(lap: Option<(i64, bool)>, before: i64, after: i64) -> ((i64, bool), bool) {
-    let (start, wrapped) = lap.unwrap_or((before, false));
-    // A pass that began after the wrap and wraps again went all the way round.
-    let wrapped_again = wrapped && after < before;
-    let wrapped = wrapped || after < before;
-    (
-        (start, wrapped),
-        wrapped_again || (wrapped && after != before && after >= start),
-    )
+/// Blockers that put off a removal already found and proved due, because
+/// something was busy or the pass ran out of time: trying again soon helps.
+const ARTIFACT_SWEEP_POSTPONED_REASONS: [&str; 4] = [
+    "removal_budget_expired_before_admission",
+    "removal_budget_expired_after_admission",
+    "worktree_lifecycle_contended",
+    "artifact_use_contended",
+];
+
+/// The empty lap after the cursor went forward from `before` to `after`, and
+/// whether that lap is now whole: the cursor wrapped and is back where the lap
+/// began.
+fn empty_lap_step((start, wrapped): (i64, bool), before: i64, after: i64) -> ((i64, bool), bool) {
+    let wraps_now = after < before;
+    let whole = (wrapped && wraps_now) || (wrapped && after != before && after >= start);
+    ((start, wrapped || wraps_now), whole)
 }
 /// One cache pass of the detached worker holds the GC lock at most this
 /// long. Paced removal made a single pass run for minutes, and every other
@@ -8275,6 +8280,10 @@ impl Broker {
             &requested_at.to_string(),
         )?;
         self.artifact_sweep_meta_set(ARTIFACT_SWEEP_RETRY_AFTER_KEY, "")?;
+        // Someone found work or needs space now: the worker's cache lane does
+        // not rest, and a lap in progress may have passed that session.
+        self.artifact_sweep_meta_set(ARTIFACT_SWEEP_REST_UNTIL_KEY, "")?;
+        self.artifact_sweep_meta_set(ARTIFACT_SWEEP_EMPTY_LAP_KEY, "")?;
         Ok(())
     }
 
@@ -12679,7 +12688,8 @@ impl Broker {
     /// runs (one pass rarely covers all of them). Returns whether this pass
     /// ended a whole lap that reclaimed nothing; the lane then rests for
     /// [`ARTIFACT_SWEEP_EMPTY_LAP_REST_MS`]. Any reclaimed entry, or a lap
-    /// that completed, starts the count again.
+    /// that completed, starts the count again, and so does a removal that was
+    /// only put off ([`ARTIFACT_SWEEP_POSTPONED_REASONS`]).
     fn note_artifact_sweep_lap(
         &mut self,
         outcome: &ArtifactSweepOutcome,
@@ -12689,20 +12699,30 @@ impl Broker {
         let stored = self
             .artifact_sweep_meta_get(ARTIFACT_SWEEP_EMPTY_LAP_KEY)?
             .filter(|value| !value.is_empty());
-        if pass_entries_reclaimed > 0 || outcome.complete {
+        let postponed = ARTIFACT_SWEEP_POSTPONED_REASONS
+            .iter()
+            .any(|reason| outcome.blockers.by_reason.contains_key(*reason));
+        if pass_entries_reclaimed > 0 || outcome.complete || postponed {
             if stored.is_some() {
                 self.artifact_sweep_meta_set(ARTIFACT_SWEEP_EMPTY_LAP_KEY, "")?;
             }
             return Ok(false);
         }
         let lap = stored.as_deref().and_then(|value| {
-            let (start, wrapped) = value.split_once(':')?;
-            Some((start.parse::<i64>().ok()?, wrapped == "1"))
+            let mut fields = value.split(':');
+            let start = fields.next()?.parse::<i64>().ok()?;
+            let wrapped = fields.next()? == "1";
+            Some(((start, wrapped), fields.next()?.parse::<i64>().ok()?))
         });
         let cursor_after = self.artifact_sweep_cursor()?;
+        // Broker opens move the cursor on between worker passes.
+        let (lap, whole_between) = match lap {
+            Some((lap, last)) => empty_lap_step(lap, last, cursor_before),
+            None => ((cursor_before, false), false),
+        };
         let ((start, wrapped), whole) = empty_lap_step(lap, cursor_before, cursor_after);
-        if !(whole || outcome.lap_exhausted) {
-            let next = format!("{start}:{}", u8::from(wrapped));
+        if !(whole || whole_between || outcome.lap_exhausted) {
+            let next = format!("{start}:{}:{cursor_after}", u8::from(wrapped));
             if stored.as_deref() != Some(next.as_str()) {
                 self.artifact_sweep_meta_set(ARTIFACT_SWEEP_EMPTY_LAP_KEY, &next)?;
             }
@@ -12736,19 +12756,13 @@ impl Broker {
                 "artifact_worker_cache_rest_ended_by_pressure",
                 Duration::ZERO,
             );
-            self.end_artifact_sweep_rest()?;
+            self.artifact_sweep_meta_set(ARTIFACT_SWEEP_REST_UNTIL_KEY, "")?;
             return Ok(false);
         }
         crate::phase_telemetry::add("artifact_worker_cache_resting", Duration::ZERO);
         let retry_after = until.min(now.saturating_add(ARTIFACT_SWEEP_WORKER_RETRY_MS));
         self.artifact_sweep_meta_set(ARTIFACT_SWEEP_RETRY_AFTER_KEY, &retry_after.to_string())?;
         Ok(true)
-    }
-
-    /// End the cache lane's rest now: space is needed.
-    pub(crate) fn end_artifact_sweep_rest(&mut self) -> Result<(), BrokerOpError> {
-        self.artifact_sweep_meta_set(ARTIFACT_SWEEP_REST_UNTIL_KEY, "")?;
-        Ok(())
     }
 
     fn defer_artifact_sweep_worker(&mut self, reason: &str) -> Result<(), BrokerOpError> {
@@ -14651,6 +14665,8 @@ impl Broker {
                     ARTIFACT_SWEEP_CURSOR_KEY,
                     &session_id.saturating_sub(1).to_string(),
                 )?;
+                // The cursor jumped: the worker's lap starts over from here.
+                self.artifact_sweep_meta_set(ARTIFACT_SWEEP_EMPTY_LAP_KEY, "")?;
                 self.artifact_sweep_meta_set(ARTIFACT_SWEEP_STAMP_KEY, "0")?;
             }
         } else {
@@ -19013,16 +19029,15 @@ mod tests {
 
     #[test]
     fn an_empty_lap_is_whole_only_when_the_cursor_is_back_where_it_began() {
-        // Not wrapped, then wrapped, then past the start again.
-        let (lap, whole) = empty_lap_step(None, 50, 90);
-        assert_eq!((lap, whole), ((50, false), false));
-        let (lap, whole) = empty_lap_step(Some(lap), 90, 20);
-        assert_eq!((lap, whole), ((50, true), false));
-        assert_eq!(empty_lap_step(Some(lap), 20, 49), ((50, true), false));
-        assert_eq!(empty_lap_step(Some(lap), 20, 50), ((50, true), true));
+        let lap = (50, false);
+        assert_eq!(empty_lap_step(lap, 50, 90), ((50, false), false));
+        assert_eq!(empty_lap_step(lap, 90, 20), ((50, true), false));
+        let lap = (50, true);
+        assert_eq!(empty_lap_step(lap, 20, 49), ((50, true), false));
+        assert_eq!(empty_lap_step(lap, 20, 50), ((50, true), true));
+        assert_eq!(empty_lap_step(lap, 20, 10), ((50, true), true));
         // A pass that visited nothing (the GC lock was held) moves nothing on.
-        assert_eq!(empty_lap_step(Some(lap), 20, 20), ((50, true), false));
-        assert_eq!(empty_lap_step(None, 20, 20), ((20, false), false));
+        assert_eq!(empty_lap_step(lap, 60, 60), ((50, true), false));
     }
 
     /// Run one worker loop whose passes move the cursor along `cursors` and
@@ -19062,9 +19077,9 @@ mod tests {
         assert_eq!(run_lap_passes(&mut broker, &[60, 70], 0), 1);
         assert!(broker.artifact_sweep_worker_resting(now_ms()).unwrap());
 
-        // An ordinary request clears the retry time, not the rest.
-        broker.persist_artifact_sweep_recovery_request().unwrap();
-        assert!(!test_worker_retry_pending(&mut broker, now_ms()).unwrap());
+        broker
+            .artifact_sweep_meta_set(ARTIFACT_SWEEP_RETRY_AFTER_KEY, "")
+            .unwrap();
         assert!(broker.artifact_sweep_worker_resting(now_ms()).unwrap());
         assert!(
             test_worker_retry_pending(&mut broker, now_ms()).unwrap(),
@@ -19073,9 +19088,67 @@ mod tests {
         let later = now_ms() + ARTIFACT_SWEEP_EMPTY_LAP_REST_MS + 1;
         assert!(!broker.artifact_sweep_worker_resting(later).unwrap());
 
-        // A command refused for lack of space ends it.
-        broker.end_artifact_sweep_rest().unwrap();
+        // A request (a session that could not be swept, a command refused for
+        // lack of space) ends the rest, and forgets a lap in progress.
+        broker.persist_artifact_sweep_recovery_request().unwrap();
         assert!(!broker.artifact_sweep_worker_resting(now_ms()).unwrap());
+        assert_eq!(run_lap_passes(&mut broker, &[90, 20], 0), 2);
+        broker.persist_artifact_sweep_recovery_request().unwrap();
+        assert_eq!(run_lap_passes(&mut broker, &[75], 0), 1);
+        assert!(!broker.artifact_sweep_worker_resting(now_ms()).unwrap());
+    }
+
+    #[test]
+    fn a_lap_follows_the_cursor_moves_of_broker_opens() {
+        let (tmp, storage) = lap_loop_fixture();
+        let mut broker = storage.open(tmp.path()).unwrap();
+        let cursor = |broker: &mut Broker, value: &str| {
+            broker
+                .artifact_sweep_meta_set(ARTIFACT_SWEEP_CURSOR_KEY, value)
+                .unwrap();
+        };
+        cursor(&mut broker, "50");
+        assert_eq!(run_lap_passes(&mut broker, &[90], 0), 1);
+        // An open's inline pass wrapped the cursor between two worker runs.
+        cursor(&mut broker, "10");
+        assert_eq!(run_lap_passes(&mut broker, &[40], 0), 1);
+        assert!(!broker.artifact_sweep_worker_resting(now_ms()).unwrap());
+        assert_eq!(run_lap_passes(&mut broker, &[55], 0), 1);
+        assert!(broker.artifact_sweep_worker_resting(now_ms()).unwrap());
+    }
+
+    #[test]
+    fn only_an_exhausted_lap_with_nothing_put_off_rests() {
+        for (reason, rests) in [
+            ("live_session", true),
+            ("worktree_lifecycle_contended", false),
+            ("removal_budget_expired_before_admission", false),
+        ] {
+            let (tmp, storage) = lap_loop_fixture();
+            let mut broker = storage.open(tmp.path()).unwrap();
+            let policy = load_retention_policy(tmp.path()).unwrap();
+            broker
+                .run_artifact_sweep_recovery_worker_loop(
+                    &policy,
+                    7,
+                    Some(1),
+                    None,
+                    |_broker, _policy, _remaining| {
+                        let mut outcome = ArtifactSweepOutcome {
+                            lap_exhausted: true,
+                            ..ArtifactSweepOutcome::no_work(false, None)
+                        };
+                        outcome.blockers.by_reason.insert(reason.into(), 1);
+                        Ok((outcome, 0))
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                broker.artifact_sweep_worker_resting(now_ms()).unwrap(),
+                rests,
+                "{reason}"
+            );
+        }
     }
 
     #[test]

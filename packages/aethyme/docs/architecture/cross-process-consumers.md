@@ -8185,9 +8185,12 @@ likely-landed queue declined 25,821 judgements as `operation_active`
 - The worker's cache lane follows its lap over the closed sessions across
   runs (meta key `gc.artifact_sweep.empty_lap`). A whole lap that reclaimed
   nothing rests the lane for 4 hours (`gc.artifact_sweep.rest_until_ms`).
-  Free space below the sweep headroom, or a command refused for lack of
-  space, ends the rest. An ordinary recovery request does not. `gc sweep`,
-  `finish` and a closing session's own sweep never rest. Counters:
+  Free space below the sweep headroom, or any recovery request (a session
+  whose sweep found the GC lock held, a command refused for lack of space),
+  ends the rest. A removal put off because something was busy or the pass ran
+  out of time is no empty lap, and a cursor moved by a closing session's
+  sweep starts the lap over. `gc sweep`, `finish` and a closing session's own
+  sweep never rest. Counters:
   `artifact_worker_cache_empty_lap_rest` (a rest began),
   `artifact_worker_cache_resting` (a check found it resting),
   `artifact_worker_cache_rest_ended_by_pressure`; span
