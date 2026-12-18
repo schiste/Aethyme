@@ -162,6 +162,11 @@ blocked.
    aethyme broker start --task "<your task>" --short-name "<short name>" --path <planned-path>
    ```
 
+   The broker derives `agent/<slug>` from the start task text, not from
+   `--short-name`. When a workflow requires a branch prefix (for example,
+   `agent/prepare-release-v*` for release provenance), begin `--task` with
+   that phrase and version, then check the returned `branch` before editing.
+
    Routine status gives your worktree's session, its `next_action` and overlaps
    involving its paths or declared scope. Use `--session <id>` from another
    checkout. Outside a session, routine status shows repository counts.
