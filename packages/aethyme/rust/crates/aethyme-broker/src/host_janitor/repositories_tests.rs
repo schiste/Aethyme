@@ -44,7 +44,11 @@ fn turns_go_to_the_longest_waiting_and_come_round_faster_under_pressure() {
 fn only_a_service_that_passed_recently_exempts_its_repository() {
     let tmp = tempfile::tempdir().unwrap();
     let now = 100 * HOUR;
-    for (uuid, finished) in [("live", now - HOUR), ("stalled", now - 3 * HOUR)] {
+    for (uuid, finished, outcome) in [
+        ("live", now - HOUR, "sweep_paused"),
+        ("stalled", now - 3 * HOUR, "sweep_complete"),
+        ("failing", now, "error"),
+    ] {
         let dir = tmp.path().join(uuid);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -54,7 +58,7 @@ fn only_a_service_that_passed_recently_exempts_its_repository() {
         .unwrap();
         std::fs::write(
             dir.join("last-pass.json"),
-            format!(r#"{{"finished_at_unix_ms":{finished}}}"#),
+            format!(r#"{{"finished_at_unix_ms":{finished},"outcome":"{outcome}"}}"#),
         )
         .unwrap();
     }

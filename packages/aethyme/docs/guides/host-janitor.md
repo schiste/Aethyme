@@ -83,15 +83,18 @@ had opened for a while. The janitor gives each of them a turn:
 - The longest-waiting repository goes first. A turn is due every 6 hours,
   hourly in tier 1 and on every tick in tier 2. It does not wait for the daily
   routine.
-- A repository whose own service finished a pass in the last 2 hours is left
-  to it. When that service stops passing, the janitor takes over.
+- A repository whose own service finished a sweep in the last 2 hours is left
+  to it. When that service stops, or only records errors, the janitor takes
+  over.
 - Deleted repositories, linked worktrees, and anything in a temp folder or a
   session scratch directory are never visited.
 - Nothing starts while host memory is critical. Each command is stopped after
-  5 minutes, and the next repository waits for the next tick when the pass
-  budget is spent.
+  5 minutes. Half the pass budget is kept for repositories; those it does not
+  reach go first on the next tick.
 
-Set `repositories = false` in `janitor.toml` to turn this off.
+Set `repositories = false` in `janitor.toml` to turn this off. Versions before
+0.8.267 refuse a file holding that key, so leave it out until every service
+runs a newer one.
 
 ## Cadence
 
