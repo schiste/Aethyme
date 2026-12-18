@@ -554,6 +554,23 @@ impl BrokerStore {
             .map_err(BrokerError::from)
     }
 
+    /// Open sessions that own a guarded command whose outcome was never
+    /// observed (`outcome_unknown`). Such a receipt keeps its session open
+    /// whatever its age (`session_has_unresolved_operations_excluding`).
+    pub(crate) fn open_sessions_with_unknown_command_outcome(
+        &self,
+    ) -> Result<std::collections::BTreeSet<i64>, BrokerError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.id FROM sessions s
+             WHERE s.cleanup_state = 'open' AND EXISTS(
+                 SELECT 1 FROM guarded_exec_receipts r
+                 WHERE r.session_id = s.id AND r.phase = 'outcome_unknown')",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, i64>(0))?;
+        rows.collect::<Result<std::collections::BTreeSet<_>, _>>()
+            .map_err(BrokerError::from)
+    }
+
     /// Open adopted sessions whose checkout path and branch are those of an
     /// earlier session the broker spawned: a follow-up task started with
     /// `start --reuse` on a checkout the broker created, after its first

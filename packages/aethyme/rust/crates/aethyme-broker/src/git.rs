@@ -9969,6 +9969,15 @@ impl GitRepo {
     /// Attach the conventional broker branch to a JJ-created colocated Git
     /// worktree. This remains a local write in the fresh, reserved checkout.
     pub(crate) fn create_branch_at(&self, branch: &str, revision: &str) -> Result<(), GitError> {
+        // Only speed depends on the list: without it Git reads the files itself.
+        if let Ok(listed) = run_git(&self.root, &["ls-files", "-z"]) {
+            let files = listed
+                .split('\0')
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+                .collect::<Vec<_>>();
+            crate::checkout_warm::read_ahead(&self.root, &files);
+        }
         run_git(&self.root, &["switch", "-c", branch, revision]).map(|_| ())
     }
 

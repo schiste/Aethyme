@@ -8173,3 +8173,47 @@ Phase telemetry records `mcp_headless_spawn` (server launch),
 `mcp_headless_admit` (pressure sample and slot acquisition) and
 `mcp_headless_stop` (EOF, wait and forced shutdown). No message bodies,
 paths or tool arguments are included in these spans.
+
+### Cleanup remembers checks that cannot change
+
+Measured on the busiest repository over 24 h (2026-12-18, mostly 0.8.266):
+320 of 322 worker cache passes reclaimed nothing (146 min), 10,857 of 12,686
+closed-checkout strips walked a folder that another session row owned, and the
+likely-landed queue declined 25,821 judgements as `operation_active`
+(25.9 min).
+
+- The worker's cache lane follows its lap over the closed sessions across
+  runs (meta key `gc.artifact_sweep.empty_lap`). A whole lap that reclaimed
+  nothing rests the lane for 4 hours (`gc.artifact_sweep.rest_until_ms`).
+  Free space below the sweep headroom, or any recovery request (a session
+  whose sweep found the GC lock held, a command refused for lack of space),
+  ends the rest. A removal put off because something was busy or the pass ran
+  out of time is no empty lap, and a cursor moved by a closing session's
+  sweep starts the lap over. `gc sweep`, `finish` and a closing session's own
+  sweep never rest. Counters:
+  `artifact_worker_cache_empty_lap_rest` (a rest began),
+  `artifact_worker_cache_lap_restarted_postponed` and
+  `artifact_worker_cache_lap_restarted_requested` (a pass started the lap
+  over: a removal was put off, or a request came in while it ran),
+  `artifact_worker_cache_resting` (a check found it resting),
+  `artifact_worker_cache_rest_ended_by_pressure`; span
+  `artifact_worker_cache_rest_check`.
+- The closed-checkout strip asks whether another row owns the folder before
+  it walks it. The refusal stays `leftover_superseded` and is asked again
+  under the lifecycle claim.
+- The likely-landed queue leaves out sessions with an `outcome_unknown`
+  guarded command, read once for the queue. They are still reported as
+  `operation_active`; counter `landed_likely_skipped_unknown_outcome`.
+
+### Read-ahead before a JJ checkout gets its branch
+
+JJ writes a colocated checkout's Git index without file metadata, so the
+`git switch -c` that attaches the session branch hashes every file in turn.
+`start` reads the tracked files with eight threads first (checkouts of 2,000
+files or more, files up to 4 MiB, at most 15 s; a file that cannot be read is
+left to Git). Span `jj_workspace_read_ahead`, inside
+`jj_workspace_branch_setup`. Measured on a copy of the busiest repository
+(17,457 files, external volume): the step took a median of 22 s before
+(2 to 33 s, six starts) and 4.6 s after (3.7 to 5.5 s, three starts).
+Skipping the index refresh instead only moved 15 to 19 s to the first
+`git status`.
