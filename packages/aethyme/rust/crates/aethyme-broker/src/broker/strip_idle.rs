@@ -1030,6 +1030,15 @@ impl Broker {
             crate::phase_telemetry::add("checkout_idle_strip_off", Duration::ZERO);
             return report;
         }
+        // Proving a checkout idle needs the process table, which a sandboxed
+        // process cannot read: such passes examined 387 checkouts in a day on
+        // the busiest repository and stripped none. The recorded backlog
+        // stands until an unsandboxed pass counts it again.
+        if crate::sandbox_context::current_process_sandboxed() {
+            self.note_sandboxed_stand_down();
+            report.idle_backlog = self.meta_json(IDLE_STRIP_BACKLOG_KEY);
+            return report;
+        }
         let deadline = deadline.min(run.deadline());
         let now_ms = crate::clock::epoch_ms();
         let open: Vec<Session> = match self.store_ref().live_sessions() {
