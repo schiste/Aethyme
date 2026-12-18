@@ -78,6 +78,8 @@ struct Outside {
     free: RefCell<Vec<Option<u64>>>,
     tools: RefCell<Vec<String>>,
     notes: RefCell<Vec<String>>,
+    repositories: RefCell<Vec<String>>,
+    memory_critical: bool,
 }
 
 impl Outside {
@@ -86,6 +88,8 @@ impl Outside {
             free: RefCell::new(vec![Some(free)]),
             tools: RefCell::new(Vec::new()),
             notes: RefCell::new(Vec::new()),
+            repositories: RefCell::new(Vec::new()),
+            memory_critical: false,
         }
     }
 }
@@ -114,12 +118,23 @@ fn run(
         outside.notes.borrow_mut().push(text.to_string());
         true
     };
+    let mut repository = |path: &Path, args: &[&str], _: Duration| {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        outside
+            .repositories
+            .borrow_mut()
+            .push(format!("{name}:{}", args[2]));
+        "ok".to_string()
+    };
+    let mut memory_critical = || outside.memory_critical;
     let mut seams = Seams {
         now_ms,
         free: &mut free,
         cwds: &mut cwds,
         tool: &mut tool,
         notify: &mut notify,
+        repository: &mut repository,
+        memory_critical: &mut memory_critical,
         live_scratch: Vec::new(),
         tool_path: vec![fixture.roots.home.join(".cargo/bin")],
     };

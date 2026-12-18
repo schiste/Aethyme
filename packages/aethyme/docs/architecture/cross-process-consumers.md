@@ -895,7 +895,9 @@ as `phase_timings_ms`. Spans: `host_janitor_pass` (the pass),
 `host_janitor_tick` (the cadence decision), `host_janitor_discover` (all
 rules' walks), `host_janitor_scratch_discover`, `host_janitor_process_cwds`
 (the bounded `lsof`), `host_janitor_remove` (one candidate),
-`host_janitor_tool_gc`, `host_janitor_top_consumers`, `host_janitor_notify`,
+`host_janitor_tool_gc`, `host_janitor_repositories` (every repository turn;
+the pass report's `repositories` has each one's outcome and time),
+`host_janitor_top_consumers`, `host_janitor_notify`,
 and `host_janitor_service_refresh_for_update`; child processes add their
 usual spans. Counters: `host_janitor_tick_idle`,
 `host_janitor_budget_exhausted`, `host_janitor_kept_aethyme_owned`,
