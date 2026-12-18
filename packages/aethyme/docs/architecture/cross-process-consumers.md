@@ -8198,3 +8198,16 @@ likely-landed queue declined 25,821 judgements as `operation_active`
 - The likely-landed queue leaves out sessions with an `outcome_unknown`
   guarded command, read once for the queue. They are still reported as
   `operation_active`; counter `landed_likely_skipped_unknown_outcome`.
+
+### Read-ahead before a JJ checkout gets its branch
+
+JJ writes a colocated checkout's Git index without file metadata, so the
+`git switch -c` that attaches the session branch hashes every file in turn.
+`start` reads the tracked files with eight threads first (checkouts of 2,000
+files or more, files up to 4 MiB, at most 15 s; a file that cannot be read is
+left to Git). Span `jj_workspace_read_ahead`, inside
+`jj_workspace_branch_setup`. Measured on a copy of the busiest repository
+(17,457 files, external volume): the step took a median of 22 s before
+(2 to 33 s, six starts) and 4.6 s after (3.7 to 5.5 s, three starts).
+Skipping the index refresh instead only moved 15 to 19 s to the first
+`git status`.
