@@ -4,6 +4,25 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.267] - 2026-12-18
+
+- `storage janitor` now gives every repository recorded on the host a cleanup
+  turn, not only those with their own `gc` service: every 6 hours, every hour
+  below the first disk threshold, and on every pass below the second, when it
+  also drains that repository's trash. A repository whose own service finished
+  a sweep in the last 2 hours is left to it. Set `repositories = false` in
+  `janitor.toml` to turn this off; versions before 0.8.267 refuse a file
+  holding that key (#2417).
+- The janitor removes exact-version Rust toolchains, dated nightlies and Volta
+  Node images installed over 14 days ago (3 days under disk pressure) that no
+  setting, recorded repository or running process needs. It keeps Node images
+  holding global packages, and keeps everything when it cannot read the
+  evidence. `storage janitor plan` shows what it would do (#2420).
+- Cleanup passes started inside an agent sandbox no longer try to strip
+  checkouts they are not allowed to delete (#2416).
+- `aethyme mcp headless-devtools` runs an isolated stdio DevTools server with
+  at most three host slots and an idle close (#2415).
+
 ## [0.8.266] - 2026-12-17
 
 - Publishes the 0.8.265 changes. The v0.8.265 tag failed the release
