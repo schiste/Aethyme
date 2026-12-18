@@ -8173,3 +8173,28 @@ Phase telemetry records `mcp_headless_spawn` (server launch),
 `mcp_headless_admit` (pressure sample and slot acquisition) and
 `mcp_headless_stop` (EOF, wait and forced shutdown). No message bodies,
 paths or tool arguments are included in these spans.
+
+### Cleanup remembers checks that cannot change
+
+Measured on the busiest repository over 24 h (2026-12-18, mostly 0.8.266):
+320 of 322 worker cache passes reclaimed nothing (146 min), 10,857 of 12,686
+closed-checkout strips walked a folder that another session row owned, and the
+likely-landed queue declined 25,821 judgements as `operation_active`
+(25.9 min).
+
+- The worker's cache lane follows its lap over the closed sessions across
+  runs (meta key `gc.artifact_sweep.empty_lap`). A whole lap that reclaimed
+  nothing rests the lane for 4 hours (`gc.artifact_sweep.rest_until_ms`).
+  Free space below the sweep headroom, or a command refused for lack of
+  space, ends the rest. An ordinary recovery request does not. `gc sweep`,
+  `finish` and a closing session's own sweep never rest. Counters:
+  `artifact_worker_cache_empty_lap_rest` (a rest began),
+  `artifact_worker_cache_resting` (a check found it resting),
+  `artifact_worker_cache_rest_ended_by_pressure`; span
+  `artifact_worker_cache_rest_check`.
+- The closed-checkout strip asks whether another row owns the folder before
+  it walks it. The refusal stays `leftover_superseded` and is asked again
+  under the lifecycle claim.
+- The likely-landed queue leaves out sessions with an `outcome_unknown`
+  guarded command, read once for the queue. They are still reported as
+  `operation_active`; counter `landed_likely_skipped_unknown_outcome`.

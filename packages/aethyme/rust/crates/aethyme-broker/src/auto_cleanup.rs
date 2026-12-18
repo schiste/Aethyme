@@ -9020,6 +9020,24 @@ impl Broker {
                     ) && idle_past(merged_window_ms))
             })
             .collect::<Vec<_>>();
+        // A command whose outcome was never observed keeps its session open in
+        // every lane: one read for the whole queue gives the answer each of
+        // them otherwise cost a judgement for, in every slice of every pass.
+        let unknown_outcome = self
+            .store_ref()
+            .open_sessions_with_unknown_command_outcome()
+            .unwrap_or_default();
+        likely.retain(|session| {
+            if !unknown_outcome.contains(&session.id) {
+                return true;
+            }
+            let decline = crate::broker::LandedSessionDecline::OperationActive;
+            judged.insert(session.id);
+            *summary.landed_declined.entry(decline.code()).or_default() += 1;
+            crate::phase_telemetry::add(decline.telemetry_name(), Duration::ZERO);
+            crate::phase_telemetry::add("landed_likely_skipped_unknown_outcome", Duration::ZERO);
+            false
+        });
         // Sessions with a merged pull request first: they are the ones that
         // usually close. Branch ancestry alone follows, then the rotation.
         likely.sort_by_key(|session| likely_landed_order(session.id, &merged_pull_requests, after));
@@ -19485,6 +19503,58 @@ mod tests {
             .get("landed_likely_session_by_outcome")
             .expect("per-outcome attribution");
         assert_eq!(by_outcome["closed"]["count"], 1, "{by_outcome}");
+    }
+
+    /// A session whose guarded command never reported its outcome stays open
+    /// and is reported, without a judgement of its own; once the receipt is
+    /// settled the same queue closes it.
+    #[cfg(unix)]
+    #[test]
+    fn the_likely_landed_queue_skips_an_unknown_command_outcome() {
+        let (_owner, _storage, mut broker) = landed_lane_fixture(None);
+        let root = broker.main_root().to_path_buf();
+        git(&root, &["remote", "set-head", "origin", "main"]);
+        let (landed, _) = landed_lane_session(
+            &mut broker,
+            "landed with an unknown outcome",
+            Some(aethyme_testkit::MergeStyle::MergeCommit),
+        );
+        record_merged_pull_request(&mut broker, landed.id, 23);
+        let receipt = broker
+            .store()
+            .begin_guarded_exec_receipt(landed.id)
+            .unwrap();
+        let settle = |broker: &mut crate::Broker, phase: &str, outcome: &str| {
+            broker
+                .store()
+                .connection()
+                .execute(
+                    "UPDATE guarded_exec_receipts SET phase = ?2, command_outcome = ?3
+                     WHERE receipt_id = ?1",
+                    rusqlite::params![receipt, phase, outcome],
+                )
+                .unwrap();
+        };
+        settle(&mut broker, "outcome_unknown", "unknown");
+        quiet_with_gone_holder(&mut broker, &landed, 30);
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let report = {
+            let _installed = crate::phase_telemetry::install(recorder.clone());
+            broker.auto_cleanup_now(None).unwrap().unwrap()
+        };
+        assert_eq!(report.landed_sessions_closed, 0, "{report:#?}");
+        let (_, counts) = recorder.totals();
+        assert!(counts.contains_key("landed_likely_skipped_unknown_outcome"));
+        assert!(!counts.contains_key("landed_likely_examined"), "{counts:?}");
+        assert_eq!(
+            broker.store().session(landed.id).unwrap().cleanup_state,
+            SessionCleanupState::Open
+        );
+
+        settle(&mut broker, "completed", "succeeded");
+        quiet_with_gone_holder(&mut broker, &landed, 30);
+        let report = broker.auto_cleanup_now(None).unwrap().unwrap();
+        assert!(report.landed_sessions_closed >= 1, "{report:#?}");
     }
 
     /// The retirement cursor resumes where the last pass stopped instead of

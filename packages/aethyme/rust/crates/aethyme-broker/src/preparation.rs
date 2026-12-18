@@ -1489,7 +1489,11 @@ impl Broker {
     }
 
     fn persist_storage_recovery_request(&mut self) -> bool {
-        match self.persist_artifact_sweep_recovery_request() {
+        // Space is needed now: a cache lane resting after an empty lap wakes.
+        match self
+            .persist_artifact_sweep_recovery_request()
+            .and_then(|()| self.end_artifact_sweep_rest())
+        {
             Ok(()) => true,
             Err(recovery_error) => {
                 warn_preparation_cleanup_failure("persist cache recovery request", &recovery_error);
