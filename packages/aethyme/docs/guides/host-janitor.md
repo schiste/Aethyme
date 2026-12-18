@@ -57,14 +57,16 @@ or Volta Node image (`20.19.4`) goes when nothing needs it. A wrong removal
 costs a new download. It stays when any of these is true:
 
 - rustup's or Volta's own settings, or a tool installed through Volta, name it.
-- A tracked toolchain file, a `"node"` entry in a `package.json`, or a script
-  or workflow line calling `cargo +`, `rustup` or `volta` names it, in any
-  repository recorded on this host.
+- A tracked toolchain file, a `"node"` entry in a `package.json`, or any
+  tracked shell script, YAML file, makefile or justfile contains that version,
+  in the checked-out files of any repository recorded on this host.
 - A running process has a file in it open, or works inside it.
 - It is a Node image with global packages other than npm and corepack.
+- It changed recently, for example because a Rust target was added.
 - It follows a channel (`stable`, `beta`, `nightly`) or is a linked toolchain.
 
-When any of that cannot be read, or a recorded repository lies on a volume
+All of it is checked again just before each removal. When any of it cannot be
+read, or a recorded repository lies on a volume
 that is not mounted, every toolchain stays and the receipt says why. A project
 Aethyme never recorded is not consulted.
 

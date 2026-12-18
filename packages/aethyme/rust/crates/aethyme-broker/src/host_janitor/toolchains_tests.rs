@@ -2,9 +2,10 @@
 //! extends, and none when that could not be established.
 
 use super::rules::Discovery;
+use super::rules::RuleId;
 use super::rules::tests::age;
 use super::scratch::Cwds;
-use super::toolchains::{Evidence, discover, names, pins};
+use super::toolchains::{Evidence, discover, names, needed, pins};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -61,6 +62,11 @@ fn only_old_exact_versions_nothing_needs_are_proposed() {
     let global = install(&home, NODE, "24.15.0");
     std::fs::create_dir_all(global.join("lib/node_modules/@openai/codex")).unwrap();
     age(&global.join("lib"), 40);
+    let targets = install(&home, RUST, "1.93.0-aarch64-apple-darwin");
+    std::fs::create_dir_all(targets.join("lib/rustlib/wasm32")).unwrap();
+    age(&targets.join("lib"), 40);
+    let linked = install(&home, NODE, "25.1.0");
+    std::os::unix::fs::symlink(&built, linked.join("lib/node_modules/mine")).unwrap();
     let fresh = install(&home, NODE, "26.1.0");
     std::fs::write(fresh.join("new"), b"x").unwrap();
 
@@ -83,7 +89,9 @@ fn only_old_exact_versions_nothing_needs_are_proposed() {
         "nightly-aarch64-apple-darwin: not_an_exact_version",
         "22.1.0: in_use",
         "24.15.0: holds_global_packages",
-        "26.1.0: installed_recently",
+        "25.1.0: holds_global_packages",
+        "1.93.0-aarch64-apple-darwin: installed_or_changed_recently",
+        "26.1.0: installed_or_changed_recently",
     ] {
         assert!(
             kept.iter().any(|skip| skip == expected),
@@ -108,13 +116,31 @@ fn unknown_evidence_keeps_every_toolchain() {
 }
 
 #[test]
+fn a_build_started_after_discovery_keeps_its_toolchain() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let path = install(&home, RUST, "1.92.0-aarch64-apple-darwin");
+    let cutoff = super::rules::days_ago(crate::storage_ledger::now_ms(), 14);
+    let ask = |open: Vec<PathBuf>| {
+        let evidence = Evidence {
+            pins: Ok(String::new()),
+            open: Cwds::Known(open),
+        };
+        needed(RuleId::RustToolchain, &path, cutoff, &evidence)
+    };
+    assert_eq!(ask(Vec::new()), None);
+    assert_eq!(ask(vec![path.join("bin/rustc")]).as_deref(), Some("in_use"));
+}
+
+#[test]
 fn a_version_is_named_only_as_itself() {
     assert!(names("channel = \"1.96.0\"", "1.96.0"));
     assert!(names(
         "cargo +nightly-2026-01-31 build",
         "nightly-2026-01-31"
     ));
-    assert!(!names("1.96.01 11.96.0 1.96.0.1", "1.96.0"));
+    assert!(names("Install 1.96.0.", "1.96.0"));
+    assert!(!names("1.96.01 11.96.0 1.96.0.1 2.1.96.0", "1.96.0"));
 }
 
 #[test]
@@ -137,7 +163,7 @@ fn pins_come_from_settings_and_tracked_files_and_fail_closed() {
             "repo/package.json",
             "{\n\"node\": \"22.5.0\",\n\"left-pad\": \"1.92.0\"\n}",
         ),
-        ("repo/ci.sh", "cargo +1.91.0 test"),
+        ("repo/ci.sh", "RUST=1.91.0\ncargo +$RUST test"),
     ] {
         let path = home.join(path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

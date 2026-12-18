@@ -255,6 +255,10 @@ pub fn process_paths(uid: u32, descriptors: &str, budget: Duration) -> Cwds {
         // lsof exits 1 when it could not read some process; what it listed
         // is still a listing.
         Ok(LimitedOutput::Completed(output)) => {
+            // Killed part-way, its listing is not one.
+            if !matches!(output.status.code(), Some(0 | 1)) {
+                return Cwds::Unknown("lsof_ended_early".into());
+            }
             let cwds = parse_lsof_cwds(&String::from_utf8_lossy(&output.stdout));
             if cwds.is_empty() {
                 Cwds::Unknown("lsof_listed_nothing".into())

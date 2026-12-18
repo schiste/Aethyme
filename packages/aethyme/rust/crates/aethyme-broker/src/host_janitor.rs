@@ -538,6 +538,35 @@ fn pass_recorded(
                 report.budget_exhausted = true;
                 break;
             }
+            if matches!(candidate.rule, RuleId::RustToolchain | RuleId::NodeImage) {
+                let until = deadline.min(Instant::now() + Duration::from_secs(120));
+                let evidence = (seams.toolchain_evidence)(until);
+                let mut kept = toolchains::needed(
+                    candidate.rule,
+                    &candidate.path,
+                    candidate.cutoff_ms,
+                    &evidence,
+                );
+                // rustup compares this hash when the version is installed
+                // again, so it must not outlive the files. Going first is
+                // safe: without it rustup only downloads again.
+                if kept.is_none()
+                    && candidate.rule == RuleId::RustToolchain
+                    && let Some(name) = candidate.path.file_name()
+                    && let Err(error) =
+                        std::fs::remove_file(roots.home.join(".rustup/update-hashes").join(name))
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    kept = Some(format!("update_hash_kept: {error}"));
+                }
+                if let Some(reason) = kept {
+                    receipt::rule(&mut report, candidate.rule).refused_at_removal += 1;
+                    report
+                        .errors
+                        .push(format!("kept {}: {reason}", candidate.path.display()));
+                    continue;
+                }
+            }
             let removed = rules::remove(
                 candidate,
                 &|candidate| {
@@ -556,16 +585,6 @@ fn pass_recorded(
             let totals = receipt::rule(&mut report, candidate.rule);
             match removed {
                 Ok(removed) => {
-                    if candidate.rule == RuleId::RustToolchain
-                        && removed.refused == 0
-                        && let Some(name) = candidate.path.file_name()
-                    {
-                        // rustup compares this hash on the next install of
-                        // the same version; it must not outlive the files.
-                        let _ = std::fs::remove_file(
-                            roots.home.join(".rustup/update-hashes").join(name),
-                        );
-                    }
                     totals.removed += u64::from(removed.files > 0 || removed.bytes > 0);
                     totals.bytes_reclaimed = totals.bytes_reclaimed.saturating_add(removed.bytes);
                     totals.refused_at_removal += removed.refused;

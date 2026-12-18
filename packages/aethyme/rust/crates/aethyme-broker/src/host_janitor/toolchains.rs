@@ -38,18 +38,28 @@ const PIN_SEARCHES: &[(&str, &[&str])] = &[
     ),
     ("\"node\"[[:space:]]*:", &["*package.json"]),
     (
-        "cargo \\+|rustup |RUSTUP_TOOLCHAIN|volta ",
-        &["*.sh", "*.yml", "*.yaml", "*Makefile", "*justfile"],
+        // Every version in a script, not only the line that runs the tool:
+        // `RUST=1.96.0` may be read by `cargo +$RUST` further down.
+        "[0-9]+\\.[0-9]+\\.[0-9]+|nightly-[0-9]",
+        &["*.sh", "*.yml", "*.yaml", "*Makefile", "*.mk", "*justfile"],
     ),
 ];
 
 /// Whether `text` names `version` itself, not a longer number around it.
 pub fn names(text: &str, version: &str) -> bool {
-    let joins = |byte: Option<&u8>| byte.is_some_and(|b| b.is_ascii_digit() || *b == b'.');
+    let digit = |byte: Option<&u8>| byte.is_some_and(u8::is_ascii_digit);
     text.match_indices(version).any(|(at, _)| {
-        let bytes = text.as_bytes();
-        !joins(at.checked_sub(1).and_then(|before| bytes.get(before)))
-            && !joins(bytes.get(at + version.len()))
+        let (before, after) = (
+            &text.as_bytes()[..at],
+            &text.as_bytes()[at + version.len()..],
+        );
+        // A dot joins only with a digit beyond it; one that ends a sentence
+        // does not.
+        let joined_before = digit(before.last())
+            || (before.last() == Some(&b'.') && digit(before.iter().rev().nth(1)));
+        let joined_after =
+            digit(after.first()) || (after.first() == Some(&b'.') && digit(after.get(1)));
+        !joined_before && !joined_after
     })
 }
 
@@ -67,6 +77,10 @@ pub fn pins(
     use crate::bounded_output::{LimitedOutput, output_limited_in_owned_group};
     let _span = crate::phase_telemetry::span("host_janitor_toolchain_pins");
     for path in recorded {
+        // Where a link leads is not known here, so neither is what it pins.
+        if std::fs::symlink_metadata(path).is_ok_and(|found| found.is_symlink()) {
+            return Err(format!("{} is a link", path.display()));
+        }
         let mut parts = path.components().skip(1);
         if parts
             .next()
@@ -139,6 +153,94 @@ pub fn pins(
     Ok(text)
 }
 
+/// The exact version a toolchain directory holds, if it is one: `1.92.0` of
+/// `1.92.0-<host>`, `nightly-2026-01-31` of `nightly-2026-01-31-<host>`, or a
+/// Node image's whole name. Channel toolchains follow their channel and stay.
+fn exact_version(rule: RuleId, name: &str) -> Option<String> {
+    let exact = |version: &&str| {
+        version.split('.').count() == 3
+            && version
+                .split('.')
+                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+    };
+    if rule == RuleId::NodeImage {
+        return Some(name).filter(exact).map(str::to_string);
+    }
+    match name.strip_prefix("nightly-") {
+        Some(dated) => dated
+            .get(..10)
+            .filter(|date| date.bytes().filter(u8::is_ascii_digit).count() == 8)
+            .map(|date| format!("nightly-{date}")),
+        None => name
+            .split_once('-')
+            .map(|(version, _)| version)
+            .filter(exact)
+            .map(str::to_string),
+    }
+}
+
+/// Why the toolchain at `path` stays by what its own directory shows: it is
+/// no exact version, it changed since `cutoff_ms` (an added Rust target or
+/// component only touches `lib/rustlib`), or it holds packages a new download
+/// would not bring back. A directory that cannot be read counts as holding
+/// them.
+fn kept_by_itself(rule: RuleId, path: &Path, cutoff_ms: u64) -> Option<String> {
+    let name = path.file_name()?.to_string_lossy();
+    if exact_version(rule, &name).is_none() {
+        return Some("not_an_exact_version".into());
+    }
+    let parts = rules::shallow_recency(&path.join("lib/rustlib"));
+    let newest = rules::shallow_recency(path).map(|own| own.max(parts.unwrap_or(0)));
+    if newest.is_none_or(|newest| newest >= cutoff_ms) {
+        return Some("installed_or_changed_recently".into());
+    }
+    if rule == RuleId::NodeImage {
+        match std::fs::read_dir(path.join("lib/node_modules")) {
+            Ok(entries) => {
+                for entry in entries {
+                    let own = entry.is_ok_and(|entry| {
+                        let name = entry.file_name();
+                        name == "npm"
+                            || name == "corepack"
+                            || name.to_string_lossy().starts_with('.')
+                    });
+                    if !own {
+                        return Some("holds_global_packages".into());
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Some(format!("global_packages_unknown: {error}")),
+        }
+    }
+    None
+}
+
+/// Why the toolchain at `path` must stay, judged whole: by its own directory
+/// and by `evidence`. Asked at discovery, and again with fresh evidence just
+/// before a removal, since a build can start in between without changing it.
+pub fn needed(rule: RuleId, path: &Path, cutoff_ms: u64, evidence: &Evidence) -> Option<String> {
+    if let Some(reason) = kept_by_itself(rule, path, cutoff_ms) {
+        return Some(reason);
+    }
+    let version = exact_version(rule, &path.file_name()?.to_string_lossy())?;
+    // Open files are listed by their real path.
+    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    match (&evidence.pins, &evidence.open) {
+        (Err(why), _) => Some(format!("pins_unknown: {why}")),
+        (_, Cwds::Unknown(why)) => Some(format!("processes_unknown: {why}")),
+        (Ok(pins), _) if names(pins, &version) => Some("named_by_a_pin".into()),
+        (_, Cwds::Known(open))
+            if open
+                .iter()
+                .any(|file| file.starts_with(path) || file.starts_with(&real)) =>
+        {
+            Some("in_use".into())
+        }
+        _ => None,
+    }
+}
+
 /// Propose the toolchains nothing needs. `evidence` is read only when there
 /// is something old enough to judge.
 pub fn discover(
@@ -149,49 +251,17 @@ pub fn discover(
     out: &mut Discovery,
 ) {
     let _span = crate::phase_telemetry::span("host_janitor_toolchains");
-    let exact = |version: &str| {
-        version.split('.').count() == 3
-            && version
-                .split('.')
-                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
-    };
-    let mut old: Vec<(RuleId, PathBuf, PathBuf, String)> = Vec::new();
+    let mut old: Vec<(RuleId, PathBuf, PathBuf)> = Vec::new();
     for (rule, root) in [
         (RuleId::RustToolchain, home.join(".rustup/toolchains")),
         (RuleId::NodeImage, home.join(".volta/tools/image/node")),
     ] {
         // `child_directories` leaves out links: `rustup toolchain link`
         // builds are the owner's, not downloads.
-        for (name, path) in rules::child_directories(&root) {
-            let version = if rule == RuleId::NodeImage {
-                Some(name.clone()).filter(|name| exact(name))
-            } else if let Some(dated) = name.strip_prefix("nightly-") {
-                // `nightly-2026-01-31-<host>`; plain `nightly-<host>` follows
-                // its channel and stays.
-                dated
-                    .get(..10)
-                    .filter(|date| date.bytes().filter(u8::is_ascii_digit).count() == 8)
-                    .map(|date| format!("nightly-{date}"))
-            } else {
-                name.split_once('-')
-                    .map(|(version, _)| version.to_string())
-                    .filter(|version| exact(version))
-            };
-            let Some(version) = version else {
-                out.skip(rule, &path, "not_an_exact_version");
-                continue;
-            };
-            // Globally installed packages live in the image; a new download
-            // of Node would not bring them back.
-            let global = rules::child_directories(&path.join("lib/node_modules"))
-                .into_iter()
-                .any(|(name, _)| !matches!(name.as_str(), "npm" | "corepack"));
-            if rule == RuleId::NodeImage && global {
-                out.skip(rule, &path, "holds_global_packages");
-            } else if rules::shallow_recency(&path).is_none_or(|newest| newest >= cutoff_ms) {
-                out.skip(rule, &path, "installed_recently");
-            } else {
-                old.push((rule, root.clone(), path, version));
+        for (_, path) in rules::child_directories(&root) {
+            match kept_by_itself(rule, &path, cutoff_ms) {
+                Some(reason) => out.skip(rule, &path, reason),
+                None => old.push((rule, root.clone(), path)),
             }
         }
     }
@@ -199,17 +269,8 @@ pub fn discover(
         return;
     }
     let evidence = evidence();
-    for (rule, root, path, version) in old {
-        let reason = match (&evidence.pins, &evidence.open) {
-            (Err(why), _) => Some(format!("pins_unknown: {why}")),
-            (_, Cwds::Unknown(why)) => Some(format!("processes_unknown: {why}")),
-            (Ok(pins), _) if names(pins, &version) => Some("named_by_a_pin".into()),
-            (_, Cwds::Known(open)) if open.iter().any(|file| file.starts_with(&path)) => {
-                Some("in_use".into())
-            }
-            _ => None,
-        };
-        if let Some(reason) = reason {
+    for (rule, root, path) in old {
+        if let Some(reason) = needed(rule, &path, cutoff_ms, &evidence) {
             out.skip(rule, &path, reason);
             continue;
         }
