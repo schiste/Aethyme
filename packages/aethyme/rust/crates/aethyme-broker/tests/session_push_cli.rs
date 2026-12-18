@@ -3593,11 +3593,8 @@ fn colocated_train_runs_git_pre_push_before_native_bookmark_transfer() {
             operation.command_json.contains("\"fetch\"")
                 && operation.command_json.contains("refs/remotes/origin/main")
                 && operation.status.as_str() == "succeeded"
-                && operation.details_json.as_deref().is_some_and(|details| {
-                    serde_json::from_str::<serde_json::Value>(details).unwrap()["transport"] == "jj"
-                })
         }),
-        "expected the exact native fetch in the operation journal: {operations:#?}"
+        "expected the exact default-branch fetch in the operation journal: {operations:#?}"
     );
 }
 

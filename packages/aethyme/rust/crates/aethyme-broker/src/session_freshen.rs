@@ -545,14 +545,7 @@ impl Broker {
             }
         };
         if needs_fetch {
-            let backend = if jj {
-                crate::vcs::VcsBackend::JjColocated
-            } else {
-                crate::vcs::VcsBackend::GitOnly
-            };
-            if let Err(note) =
-                self.fetch_default_branch_using(session_id, &default, None, &main_root, backend)
-            {
+            if let Err(note) = self.fetch_default_branch(session_id, &default, None, &main_root) {
                 counter("session_freshen_failed");
                 return (
                     report.fail("fetch_failed", format!("warning: not freshened, {note}")),

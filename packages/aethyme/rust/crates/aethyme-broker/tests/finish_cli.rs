@@ -117,6 +117,18 @@ exec "$AETHYME_TEST_REAL_GIT" "$@"
     (output, removal_marker, discovery_marker)
 }
 
+/// Plain Git worktrees, for a test that injects a fault into
+/// `git worktree remove`: JJ unregisters a colocated checkout itself, so that
+/// command never runs for one.
+fn use_git_backend(repo: &Path) {
+    std::fs::create_dir_all(repo.join(".aethyme")).unwrap();
+    std::fs::write(
+        repo.join(".aethyme/config.toml"),
+        "[vcs]\nbackend = \"git\"\n",
+    )
+    .unwrap();
+}
+
 fn landed_fixture() -> (isolation::FixtureRepo, i64, std::path::PathBuf, String) {
     landed_fixture_with_worktree_root(None)
 }
@@ -124,18 +136,19 @@ fn landed_fixture() -> (isolation::FixtureRepo, i64, std::path::PathBuf, String)
 fn landed_fixture_with_worktree_root(
     worktree_root: Option<&Path>,
 ) -> (isolation::FixtureRepo, i64, std::path::PathBuf, String) {
-    landed_fixture_with_worktree_root_and_gitignore(worktree_root, "/.aethyme/\n")
+    landed_fixture_with(worktree_root, "/.aethyme/\n", |_| ())
 }
 
 fn landed_fixture_with_gitignore(
     gitignore: &str,
 ) -> (isolation::FixtureRepo, i64, std::path::PathBuf, String) {
-    landed_fixture_with_worktree_root_and_gitignore(None, gitignore)
+    landed_fixture_with(None, gitignore, |_| ())
 }
 
-fn landed_fixture_with_worktree_root_and_gitignore(
+fn landed_fixture_with(
     worktree_root: Option<&Path>,
     gitignore: &str,
+    configure: fn(&Path),
 ) -> (isolation::FixtureRepo, i64, std::path::PathBuf, String) {
     let tmp = isolation::FixtureRepo::new();
     git(tmp.path(), &["init", "-q", "-b", "main"]);
@@ -144,6 +157,7 @@ fn landed_fixture_with_worktree_root_and_gitignore(
     git(tmp.path(), &["add", "-A"]);
     git(tmp.path(), &["commit", "-qm", "init"]);
     aethyme_testkit::ensure_origin(tmp.path());
+    configure(tmp.path());
 
     let mut broker = match worktree_root {
         Some(worktree_root) => isolation::open_with_worktree_root(tmp.path(), worktree_root),
@@ -544,6 +558,7 @@ fn finish_timeout_does_not_kill_worktree_removal_after_the_session_closes() {
     std::fs::write(tmp.path().join(".gitignore"), "/.aethyme/\n").unwrap();
     git(tmp.path(), &["add", "-A"]);
     git(tmp.path(), &["commit", "-qm", "init"]);
+    use_git_backend(tmp.path());
     let mut broker = isolation::open(tmp.path());
     let session = broker
         .start_worktree("slow worktree removal", None)
@@ -1130,7 +1145,8 @@ mod json_error;
 #[cfg(unix)]
 #[test]
 fn invalid_finish_cleanup_proof_keeps_checkout_after_transient_git_errors() {
-    let (tmp, session_id, worktree, branch) = landed_fixture();
+    let (tmp, session_id, worktree, branch) =
+        landed_fixture_with(None, "/.aethyme/\n", use_git_backend);
     aethyme_testkit::disable_unattended_checkout_removal(tmp.path());
 
     let session = session_id.to_string();

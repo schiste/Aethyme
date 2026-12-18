@@ -78,7 +78,6 @@ pub(crate) type RemoteTipCheck<'a> = (&'a str, &'a dyn Fn(Option<&str>) -> Resul
 /// Native JJ only replaces the child process. The Git-shaped request still
 /// declares the exact ref footprint for locking, policy and reconciliation.
 enum JjTransport<'a> {
-    FetchBranch(&'a str),
     BookmarkPush {
         operation: &'a str,
         bookmark: &'a str,
@@ -3518,25 +3517,6 @@ impl Broker {
         )
     }
 
-    pub(crate) fn run_coordinated_jj_branch_fetch(
-        &mut self,
-        request: CoordinatedCommand,
-        cwd: &Path,
-        queue_wait: QueueWait,
-        branch: &str,
-    ) -> Result<CoordinatedOperationReport, BrokerOpError> {
-        self.run_coordinated_operation_observing(
-            request,
-            cwd,
-            queue_wait,
-            || Ok(()),
-            |_, _| Ok(None),
-            None,
-            None,
-            Some(JjTransport::FetchBranch(branch)),
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn run_coordinated_operation_observing<P, F>(
         &mut self,
@@ -4809,27 +4789,6 @@ impl Broker {
                 let mut command = crate::vcs::jj_command();
                 command.args(["--config", &git_config]);
                 match transport {
-                    JjTransport::FetchBranch(branch) => {
-                        let refspec = format!(
-                            "refs/heads/{branch}:refs/remotes/{}/{branch}",
-                            target.remote_name
-                        );
-                        if !repeatable_fetch || request.args.last() != Some(&refspec) {
-                            return Err(
-                                "cannot prove the single branch selected for JJ fetch".into()
-                            );
-                        }
-                        let branch = format!("exact:{branch}");
-                        command.args([
-                            "--ignore-working-copy",
-                            "git",
-                            "fetch",
-                            "--remote",
-                            &target.remote_name,
-                            "--branch",
-                            &branch,
-                        ]);
-                    }
                     JjTransport::BookmarkPush {
                         operation,
                         bookmark,
