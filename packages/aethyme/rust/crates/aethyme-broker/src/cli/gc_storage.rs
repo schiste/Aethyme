@@ -1948,7 +1948,8 @@ fn run_gc_trash(parsed: Parsed) -> Result<(), UsageError> {
 }
 
 /// The lane `gc trash drain` runs, and what it reports; a refusal when
-/// another catch-up lane is live on this host.
+/// another catch-up lane is live on this host and this repository has
+/// something to delete.
 fn gc_trash_drain(
     broker: &Broker,
     host_dir: Option<&std::path::Path>,
@@ -1972,9 +1973,16 @@ fn gc_trash_drain(
         },
         sample,
     );
-    if laps
+    let lane_busy = laps
         .first()
-        .is_some_and(|lap| lap.end == crate::broker::TrashCatchupEnd::LaneBusy)
+        .is_some_and(|lap| lap.end == crate::broker::TrashCatchupEnd::LaneBusy);
+    // With nothing to delete the other lane is not in the way: a caller that
+    // tries a refused drain again must not do so for an empty trash.
+    if lane_busy
+        && broker
+            .checkout_trash_deletable_backlog(&broker.checkout_trash_rows())
+            .entries
+            > 0
     {
         return Err(UsageError::Message(GC_TRASH_DRAIN_LANE_BUSY.into()));
     }
@@ -1998,7 +2006,11 @@ fn gc_trash_drain(
     Ok(serde_json::json!({
         "rebound": rebind.rebound,
         "rebind_refused": rebind.refused,
-        "end_reason": laps.last().map_or("none", |lap| lap.end.as_str()),
+        "end_reason": if lane_busy {
+            crate::broker::TrashCatchupEnd::CaughtUp.as_str()
+        } else {
+            laps.last().map_or("none", |lap| lap.end.as_str())
+        },
         "laps": laps.len(),
         "slices": laps.iter().map(|lap| u64::from(lap.slices)).sum::<u64>(),
         "entries_removed": laps.iter().map(|lap| lap.entries_removed).sum::<usize>(),
@@ -3554,7 +3566,8 @@ mod artifact_worker_tests {
     }
 
     /// `gc trash drain` refuses, removing nothing, while another catch-up
-    /// lane holds the host lock, and runs once it is free.
+    /// lane holds the host lock, and runs once it is free. An empty trash
+    /// is caught up whoever holds the lock.
     #[test]
     fn gc_trash_drain_refuses_while_another_lane_is_live() {
         let (owner, _storage, broker) = worker_environment_fixture();
@@ -3566,6 +3579,25 @@ mod artifact_worker_tests {
         .unwrap()
         .unwrap();
         let no_pressure = crate::checkout_trash::HostPressure::default;
+        let empty = gc_trash_drain(
+            &broker,
+            Some(&host),
+            std::time::Duration::from_secs(60),
+            no_pressure,
+        )
+        .unwrap();
+        assert_eq!(empty["end_reason"], "caught_up", "{empty}");
+        let gone = owner.path().join("pool/.aethyme-checkout-trash");
+        broker
+            .record_checkout_trash_row_cause(
+                &gone,
+                &format!("{}-1-1-0", crate::clock::epoch_ms()),
+                serde_json::from_value(
+                    serde_json::json!({"device": 1, "inode": 1, "session_id": 1}),
+                )
+                .unwrap(),
+            )
+            .unwrap();
         let refused = gc_trash_drain(
             &broker,
             Some(&host),
@@ -3579,15 +3611,18 @@ mod artifact_worker_tests {
             other => panic!("expected the lane-busy refusal, got {other:?}"),
         }
         drop(lane);
-        let ran = gc_trash_drain(
-            &broker,
-            Some(&host),
-            std::time::Duration::from_secs(60),
-            no_pressure,
-        )
-        .unwrap();
-        assert_eq!(ran["end_reason"], "caught_up", "{ran}");
-        assert_eq!(ran["entries_remaining"], 0, "{ran}");
+        // The first free run drops the row, whose entry never existed.
+        for end_reason in ["no_progress", "caught_up"] {
+            let ran = gc_trash_drain(
+                &broker,
+                Some(&host),
+                std::time::Duration::from_secs(60),
+                no_pressure,
+            )
+            .unwrap();
+            assert_eq!(ran["end_reason"], end_reason, "{ran}");
+            assert_eq!(ran["entries_remaining"], 0, "{ran}");
+        }
         assert!(
             gc_trash_drain(
                 &broker,
