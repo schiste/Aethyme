@@ -126,6 +126,10 @@ fn run(
             .push(format!("{name}:{}", args[2]));
         "ok".to_string()
     };
+    let mut toolchain_evidence = |_: Instant| toolchains::Evidence {
+        pins: Ok(String::new()),
+        open: Cwds::Known(Vec::new()),
+    };
     let mut memory_critical = || outside.memory_critical;
     let mut seams = Seams {
         now_ms,
@@ -136,6 +140,7 @@ fn run(
         repository: &mut repository,
         memory_critical: &mut memory_critical,
         live_scratch: Vec::new(),
+        toolchain_evidence: &mut toolchain_evidence,
         tool_path: vec![fixture.roots.home.join(".cargo/bin")],
     };
     pass(

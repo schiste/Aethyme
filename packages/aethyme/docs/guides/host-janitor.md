@@ -16,8 +16,8 @@ The tier comes from free space on `/` (configurable):
 
 | Tier | When | Rules |
 |------|------|-------|
-| 0 | always (the daily routine) | files in `~/Library/Caches/*` unchanged for 30 days; Claude Code scratchpads (`/private/tmp/claude-<uid>/s/<id>`) idle 72 h; background-task output (`<agent temp>/<project>/<session>/tasks/*`) older than 7 days; Xcode DerivedData project directories unchanged for 14 days; Cargo `registry/cache` files, `registry/src` crate directories and `git/checkouts` revisions unchanged for 60 days; `brew cleanup --prune=14`, `npm cache verify`, `xcrun simctl delete unavailable` |
-| 1 | below 25 GB free | caches 3 days, scratchpads idle 12 h, DerivedData 1 day; `pip3 cache purge`, `go clean -cache` |
+| 0 | always (the daily routine) | files in `~/Library/Caches/*` unchanged for 30 days; Claude Code scratchpads (`/private/tmp/claude-<uid>/s/<id>`) idle 72 h; background-task output (`<agent temp>/<project>/<session>/tasks/*`) older than 7 days; Xcode DerivedData project directories unchanged for 14 days; Cargo `registry/cache` files, `registry/src` crate directories and `git/checkouts` revisions unchanged for 60 days; old toolchains installed over 14 days ago ([below](#toolchains)); `brew cleanup --prune=14`, `npm cache verify`, `xcrun simctl delete unavailable` |
+| 1 | below 25 GB free | caches 3 days, scratchpads idle 12 h, DerivedData 1 day, toolchains 3 days; `pip3 cache purge`, `go clean -cache` |
 | 2 | below 10 GB free | scratchpads idle 3 h; the largest directories are listed in the receipt and a desktop notification is shown (at most every 6 hours) |
 
 What is kept, whatever its age:
@@ -49,6 +49,26 @@ What is kept, whatever its age:
 Every removal re-reads the entry's recency just before it, renames a whole
 entry aside first and deletes it without following links; single files are
 unlinked in place.
+
+## Toolchains
+
+An exact-version Rust toolchain (`1.92.0-<host>`, `nightly-2026-01-31-<host>`)
+or Volta Node image (`20.19.4`) goes when nothing needs it. A wrong removal
+costs a new download. It stays when any of these is true:
+
+- rustup's or Volta's own settings, or a tool installed through Volta, name it.
+- A tracked toolchain file, a `"node"` entry in a `package.json`, or any
+  tracked shell script, YAML file, makefile or justfile contains that version,
+  in the checked-out files of any repository recorded on this host.
+- A running process has a file in it open, or works inside it.
+- It is a Node image with global packages other than npm and corepack.
+- It changed recently, for example because a Rust target was added.
+- It follows a channel (`stable`, `beta`, `nightly`) or is a linked toolchain.
+
+All of it is checked again just before each removal. When any of it cannot be
+read, or a recorded repository lies on a volume
+that is not mounted, every toolchain stays and the receipt says why. A project
+Aethyme never recorded is not consulted.
 
 ## Repositories
 
@@ -152,11 +172,13 @@ scratch_idle_hours = 72
 task_output_days = 7
 derived_data_days = 14
 cargo_days = 60
+toolchain_days = 14
 
 [tier1]                   # unset values inherit tier 0; a tier never keeps longer than a milder one
 cache_days = 3
 scratch_idle_hours = 12
 derived_data_days = 1
+toolchain_days = 3
 
 [tier2]
 scratch_idle_hours = 3
