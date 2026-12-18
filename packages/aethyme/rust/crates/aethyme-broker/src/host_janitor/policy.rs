@@ -59,6 +59,9 @@ pub struct TierAges {
     /// (`registry/src` crate directories, `git/checkouts` revisions) unchanged
     /// this long go; sources only ever as whole directories.
     pub cargo_days: Option<u64>,
+    /// An exact-version Rust toolchain or Volta Node image nothing names or
+    /// runs goes whole this long after it was installed.
+    pub toolchain_days: Option<u64>,
 }
 
 /// Roots the janitor reads. Defaults derive from `HOME` and the user id;
@@ -107,6 +110,7 @@ pub struct Ages {
     pub task_output_days: u64,
     pub derived_data_days: u64,
     pub cargo_days: u64,
+    pub toolchain_days: u64,
 }
 
 /// The resolved policy.
@@ -137,6 +141,7 @@ const TIER0: Ages = Ages {
     task_output_days: 7,
     derived_data_days: 14,
     cargo_days: 60,
+    toolchain_days: 14,
 };
 
 fn tier1_defaults() -> TierAges {
@@ -144,6 +149,7 @@ fn tier1_defaults() -> TierAges {
         cache_days: Some(3),
         scratch_idle_hours: Some(12),
         derived_data_days: Some(1),
+        toolchain_days: Some(3),
         ..TierAges::default()
     }
 }
@@ -163,6 +169,7 @@ fn layer(base: TierAges, over: TierAges) -> TierAges {
         task_output_days: over.task_output_days.or(base.task_output_days),
         derived_data_days: over.derived_data_days.or(base.derived_data_days),
         cargo_days: over.cargo_days.or(base.cargo_days),
+        toolchain_days: over.toolchain_days.or(base.toolchain_days),
     }
 }
 
@@ -176,6 +183,7 @@ fn tighten(milder: Ages, own: TierAges) -> Ages {
         task_output_days: pick(own.task_output_days, milder.task_output_days),
         derived_data_days: pick(own.derived_data_days, milder.derived_data_days),
         cargo_days: pick(own.cargo_days, milder.cargo_days),
+        toolchain_days: pick(own.toolchain_days, milder.toolchain_days),
     }
 }
 
@@ -207,6 +215,7 @@ impl Policy {
             task_output_days: own0.task_output_days.unwrap_or(TIER0.task_output_days),
             derived_data_days: own0.derived_data_days.unwrap_or(TIER0.derived_data_days),
             cargo_days: own0.cargo_days.unwrap_or(TIER0.cargo_days),
+            toolchain_days: own0.toolchain_days.unwrap_or(TIER0.toolchain_days),
         };
         let tier1 = tighten(tier0, layer(tier1_defaults(), file.tier1));
         let tier2 = tighten(tier1, layer(tier2_defaults(), file.tier2));
@@ -217,6 +226,7 @@ impl Policy {
                 || ages.task_output_days == 0
                 || ages.derived_data_days == 0
                 || ages.cargo_days == 0
+                || ages.toolchain_days == 0
             {
                 return Err("every age and idle time must be at least 1".into());
             }
