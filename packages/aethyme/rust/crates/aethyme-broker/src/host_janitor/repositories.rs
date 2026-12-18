@@ -5,7 +5,7 @@
 //!
 //! The janitor decides only who is next. What goes, and at what pace, stays
 //! with that repository's broker, its policy and the one host-wide deleter.
-//! This process reads recorded paths and one `stat` per repository; it never
+//! This process reads recorded paths and file metadata only; it never
 //! lists a worktree root, because a launchd job that opens a directory on a
 //! removable volume can wait for ever on a privacy prompt nobody sees. Only
 //! the bounded child opens those, and a timeout ends it.
@@ -41,10 +41,8 @@ pub struct RepositoryReport {
 /// Runs `aethyme <args>` in one repository; tests replace it.
 pub type Runner<'a> = dyn FnMut(&Path, &[&str], Duration) -> String + 'a;
 
-/// Main checkouts recorded on this host that still exist. Records of deleted
-/// test repositories outnumber real ones, so a path must be an absolute, real
-/// directory holding a `.git` directory, outside temp and session scratch.
-pub fn recorded(host_state: &Path) -> Vec<PathBuf> {
+/// Every main checkout recorded on this host, deleted ones included.
+pub fn ever_recorded(host_state: &Path) -> BTreeSet<PathBuf> {
     let mut paths: BTreeSet<PathBuf> = crate::storage_ledger::checkout_counts(host_state)
         .into_keys()
         .map(PathBuf::from)
@@ -52,6 +50,14 @@ pub fn recorded(host_state: &Path) -> Vec<PathBuf> {
     paths.extend(crate::storage_ledger::check::registered_repositories(
         host_state,
     ));
+    paths
+}
+
+/// Main checkouts recorded on this host that still exist. Records of deleted
+/// test repositories outnumber real ones, so a path must be an absolute, real
+/// directory holding a `.git` directory, outside temp and session scratch.
+pub fn recorded(host_state: &Path) -> Vec<PathBuf> {
+    let mut paths = ever_recorded(host_state);
     paths.retain(|path| {
         path.is_absolute()
             && !path
@@ -64,8 +70,9 @@ pub fn recorded(host_state: &Path) -> Vec<PathBuf> {
     paths.into_iter().collect()
 }
 
-/// Repositories whose own scheduled service finished a pass recently. A
-/// service that stopped passing does not exempt its repository.
+/// Repositories whose own scheduled service recently finished a sweep. A
+/// service that stopped, or that records an error on every tick, does not
+/// exempt its repository.
 pub fn served_by_own_service(services: &Path, now_ms: u64) -> BTreeSet<PathBuf> {
     let read = |path: PathBuf| -> Option<serde_json::Value> {
         serde_json::from_slice(&std::fs::read(path).ok()?).ok()
@@ -75,10 +82,15 @@ pub fn served_by_own_service(services: &Path, now_ms: u64) -> BTreeSet<PathBuf> 
         .flatten()
         .flatten()
         .filter_map(|entry| {
-            let finished = read(entry.path().join("last-pass.json"))?["finished_at_unix_ms"]
-                .as_u64()
-                .filter(|finished| now_ms.saturating_sub(*finished) < OWN_SERVICE_FRESH_MS);
-            finished?;
+            let last = read(entry.path().join("last-pass.json"))?;
+            let swept = matches!(
+                last["outcome"].as_str(),
+                Some("sweep_complete" | "sweep_paused")
+            );
+            let finished = last["finished_at_unix_ms"].as_u64()?;
+            if !swept || now_ms.saturating_sub(finished) >= OWN_SERVICE_FRESH_MS {
+                return None;
+            }
             Some(PathBuf::from(
                 read(entry.path().join("plan.json"))?["repository"].as_str()?,
             ))

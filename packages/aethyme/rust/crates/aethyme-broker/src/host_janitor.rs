@@ -427,7 +427,7 @@ fn pass_recorded(
         Vec::new()
     };
     let due = repositories::due(
-        recorded.clone(),
+        recorded,
         &repositories::served_by_own_service(
             &inputs.host_state.join("gc-sweep-services"),
             seams.now_ms,
@@ -492,8 +492,15 @@ fn pass_recorded(
         }
     }
 
+    // The rules and tools may spend half the pass while a repository waits;
+    // under pressure they could otherwise use all of it on every tick.
+    let rules_deadline = if due.is_empty() {
+        deadline
+    } else {
+        started + policy.pass_budget / 2
+    };
     let (discovery, cwds) = if rules_due {
-        discover(inputs, tier, seams, deadline)
+        discover(inputs, tier, seams, rules_deadline)
     } else {
         (Discovery::default(), Cwds::Known(Vec::new()))
     };
@@ -519,7 +526,7 @@ fn pass_recorded(
                     .push("the janitor lock was taken over; pass stopped".into());
                 break;
             }
-            if Instant::now() >= deadline {
+            if Instant::now() >= rules_deadline {
                 report.budget_exhausted = true;
                 break;
             }
@@ -532,11 +539,11 @@ fn pass_recorded(
                         &cwds,
                         &seams.live_scratch,
                         seams.now_ms,
-                        deadline,
+                        rules_deadline,
                     )
                 },
                 &mut beat,
-                deadline,
+                rules_deadline,
             );
             let totals = receipt::rule(&mut report, candidate.rule);
             match removed {
@@ -561,7 +568,7 @@ fn pass_recorded(
             &steps,
             &path,
             !apply,
-            deadline,
+            rules_deadline,
             &mut || free(&volume),
             &mut *seams.tool,
         );
@@ -641,7 +648,9 @@ fn pass_recorded(
             receipt.last_routine_unix_ms = Some(seams.now_ms);
         }
         let served = &mut receipt.repositories_served_unix_ms;
-        served.retain(|path, _| recorded.contains(path));
+        // Not `recorded`: a repository on an unmounted volume keeps its place.
+        let known = repositories::ever_recorded(inputs.host_state);
+        served.retain(|path, _| known.contains(path));
         for turn in &report.repositories {
             // A failed turn counts too, so one broken repository cannot keep
             // the others waiting; its outcome is in the receipt.
