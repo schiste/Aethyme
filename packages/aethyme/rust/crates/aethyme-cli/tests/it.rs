@@ -95,6 +95,8 @@ mod repository_upgrade_cli;
 mod resolution_cli;
 #[path = "session_start_brief_cli.rs"]
 mod session_start_brief_cli;
+#[path = "session_task_cli.rs"]
+mod session_task_cli;
 #[path = "skill_templates.rs"]
 mod skill_templates;
 #[path = "skills_cli.rs"]

@@ -166,7 +166,8 @@ fn a_session_worktree_gets_its_state_and_next_command() {
 
     let context = fixture.session_start(&worktree);
     let brief_text = brief(&context);
-    assert!(brief_text.lines().count() <= 5, "{context}");
+    // Five lines of state and the session's task.
+    assert!(brief_text.lines().count() <= 6, "{context}");
     assert!(
         brief_text.starts_with(&format!("Aethyme session {id} (active)")),
         "{context}"
