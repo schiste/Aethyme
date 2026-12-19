@@ -8225,6 +8225,9 @@ likely-landed queue declined 25,821 judgements as `operation_active`
   branch. The receipt keeps saying `outcome_unknown`, and an ambiguous Git or
   GitHub write still holds its session. Counter
   `operation_lost_outcome_keep_skipped`.
+  The queue picks these sessions from the branch tips it already listed and one
+  read of the parked records (span `landed_likely_lost_outcomes`, no Git); the
+  close asks the full question again.
 
 - The landing proof does not search for a head the fetched default branch
   already contains: that ancestry is the whole landing. Counter
