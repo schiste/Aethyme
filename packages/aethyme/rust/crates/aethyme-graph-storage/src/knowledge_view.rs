@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod index;
+pub mod pool;
 #[cfg(test)]
 mod tests;
 mod view;
