@@ -106,3 +106,6 @@ mod update_cli;
 
 #[path = "content_gate_compare_cli.rs"]
 mod content_gate_compare_cli;
+
+#[path = "knowledge_enrollment.rs"]
+mod knowledge_enrollment;

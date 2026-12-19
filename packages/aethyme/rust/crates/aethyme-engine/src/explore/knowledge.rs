@@ -55,6 +55,20 @@ pub(crate) fn run(
     limit: usize,
     native: bool,
 ) -> Result<Value, String> {
+    run_pinned(root, request, operation, limit, native, None)?
+        .ok_or_else(|| "missing unpinned result".to_string())
+}
+
+/// A revision mismatch returns no view. Check against the same snapshot used
+/// for projection, before constructing the catalog or opening any local inputs.
+pub(crate) fn run_pinned(
+    root: &Path,
+    request: &str,
+    operation: &str,
+    limit: usize,
+    native: bool,
+    expected: Option<&str>,
+) -> Result<Option<Value>, String> {
     if std::env::var("AETHYME_KNOWLEDGE_K4").as_deref() != Ok("1") {
         return Err("knowledge unavailable".into());
     }
@@ -73,6 +87,9 @@ pub(crate) fn run(
         let _span = span("knowledge_snapshot");
         store::load(root).map_err(|_| "invalid snapshot, verify or rebuild".to_string())?
     };
+    if expected.is_some_and(|revision| revision != snapshot.revision) {
+        return Ok(None);
+    }
     let mut catalog = project::visible(&snapshot);
     let mut stats = index::Stats::default();
     let indexed = native
@@ -130,5 +147,41 @@ pub(crate) fn run(
         });
         output["observability"]["document_index"] = json!(stats);
     }
-    Ok(output)
+    Ok(Some(output))
+}
+pub mod collections;
+pub mod maintenance;
+
+pub(crate) fn health(snapshot: &Snapshot) -> Value {
+    let catalog = project::visible(snapshot);
+    let mut ids = BTreeSet::new();
+    let mut current = 0usize;
+    let mut archived = 0usize;
+    let mut disputed = 0usize;
+    for fact in &catalog.facts {
+        if !ids.insert(&fact.item.id) {
+            continue;
+        }
+        if fact.item.historical {
+            archived += 1;
+        } else if fact.item.fields.contains_key("gap") {
+            disputed += 1;
+        } else if fact.authoritative {
+            current += 1;
+        }
+    }
+    let samples = ids.len();
+    let unknown = samples - current - archived - disputed;
+    let mut reasons = Vec::new();
+    if samples == 0 {
+        reasons.push("empty_public_view");
+    }
+    if unknown > 0 {
+        reasons.push("authority_or_source_unknown");
+    }
+    if disputed > 0 {
+        reasons.push("implementation_or_evidence_gap");
+    }
+    let coverage = (samples > 0).then(|| (samples - unknown) as f64 / samples as f64);
+    json!({"samples":samples,"current":current,"archived":archived,"unknown":unknown,"disputed":disputed,"coverage":coverage,"reasons":reasons})
 }

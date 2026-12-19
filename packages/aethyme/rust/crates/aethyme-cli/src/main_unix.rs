@@ -345,6 +345,7 @@ fn main_with_args(args: &[String]) -> ExitCode {
             print_version();
             ExitCode::SUCCESS
         }
+        "knowledge" => ExitCode::from(aethyme_engine::knowledge_service::run(&args[1..])),
         "explore" => measured_engine_command(&args, || run_explore(&args[1..])),
         "verify-targets" => run_verify_targets(&args[1..]),
         // Reader sibling of verify-targets over the SAME saved
@@ -719,6 +720,8 @@ Usage: aethyme <command> [args...]
        aethyme --version | -V
 
 Hot path:
+  knowledge enroll|mint-id    Isolated operator CLI only, requires --allow-write
+  knowledge request|mcp|html  Local opt-in JSON service, stdio tool or offline view
   explore --repo <path> --request \"<task>\"
                               ranked text search, about 1-2 s; verify the spans
   explore-summary --from explore.json

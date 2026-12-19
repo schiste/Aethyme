@@ -294,12 +294,25 @@ fn decide(
                 })
             });
             let peers = scoped.and_then(|session| peer_view_update(&broker, session, true));
+            let context = scoped.and_then(|s| knowledge::update(&broker, s, event_json, true));
             with_installation_notice(
-                append_context(append_context(start, own), peers),
+                append_context(append_context(append_context(start, own), peers), context),
                 &installation_notice,
             )
         }
-        HookEvent::UserPromptSubmit => on_user_prompt_submit(&mut broker, session.as_ref()),
+        HookEvent::UserPromptSubmit => {
+            let outcome = on_user_prompt_submit(&mut broker, session.as_ref());
+            if matches!(outcome, HookOutcome::Deny(_)) {
+                outcome
+            } else {
+                append_context(
+                    outcome,
+                    session
+                        .as_ref()
+                        .and_then(|s| knowledge::update(&broker, s, event_json, false)),
+                )
+            }
+        }
         HookEvent::PreToolUse => {
             let coordination = if targets.is_empty() {
                 HookOutcome::Silent
@@ -2593,3 +2606,4 @@ mod tests {
         assert!(reloaded.first_time("a.rs|209|40–90"));
     }
 }
+pub(crate) mod knowledge;
