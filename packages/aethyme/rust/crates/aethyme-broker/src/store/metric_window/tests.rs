@@ -4,8 +4,7 @@ use crate::insights::Window;
 #[test]
 fn metric_window_sql_series_share_bounds_and_keep_missing_duration_unknown() {
     let root = tempfile::tempdir().unwrap();
-    std::fs::create_dir(root.path().join(".aethyme")).unwrap();
-    let store = BrokerStore::open_in_repo(root.path()).unwrap();
+    let store = BrokerStore::open(&root.path().join("metrics.db")).unwrap();
     let mut report = Report {
         window: Window {
             from_ms: 100,
