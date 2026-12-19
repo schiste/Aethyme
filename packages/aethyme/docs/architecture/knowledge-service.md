@@ -128,6 +128,22 @@ excluding duration and other measurement fields.
   raw paths, labels or identifiers leave the aggregation. Rates and deltas
   are null without observations. This is diagnostic only, never a paired
   quality claim. The monitor span is knowledge_monitor.
+  Each baseline and candidate reports attribution_samples out of samples
+  with usable coverage data. Add unknown to samples for the total row count.
+  exclusive_wall_ms is a sparse object of summed milliseconds over the
+  attributed subset only, or null without qualifying samples. A missing
+  bucket means no measurement. The explicit unknown bucket includes
+  uninstrumented wall time and rounding, even for an entirely unattributed
+  command. For example, two accepted 10 ms partitions can give
+  `{"attribution_samples":2,"exclusive_wall_ms":{"git":8,"unknown":12}}`.
+  M0 v1 must have zero censored and dropped spans. Its exact partition
+  sum, elapsed_ms, command duration and coverage duration must agree.
+  Only broker_service, child_process_wait, git, network_provider_wait,
+  repository_setup, repository_dependency, hook_execution, repository_test,
+  ci_queue_wait, ci_execution, lock_wait, capacity_wait and the mandatory
+  unknown remainder are permitted. An invalid or missing partition leaves
+  coverage intact and marks the comparison partial. Older clients can
+  ignore both fields. Older producers leave attribution unavailable.
 * review uses request as the resource ID. It suggests proposals and always
   requires human review. preview uses the same gated canonical mutation
   string as its intended operation. It returns a dry candidate revision
