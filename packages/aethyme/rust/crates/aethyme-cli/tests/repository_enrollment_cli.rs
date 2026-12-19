@@ -34,7 +34,7 @@ fn command_with_env(repo: &Path, args: &[&str], extra: Option<(&str, &str)>) -> 
     command
         .args(args)
         .current_dir(repo)
-        .env("XDG_CONFIG_HOME", repo.join("config-home"))
+        .env("XDG_CONFIG_HOME", repo.join(".git/config-home"))
         .env("AETHYME_HOST_STATE_DIR", repo.join(".git/host-state"))
         .env("PATH", std::env::join_paths(paths).unwrap())
         .env("GIT_AUTHOR_NAME", "Aethyme Test")

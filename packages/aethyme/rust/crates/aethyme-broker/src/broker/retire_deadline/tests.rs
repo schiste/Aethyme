@@ -1281,7 +1281,7 @@ fn a_snapshot_the_environment_refuses_still_blocks_removal() {
 /// leaves it: an orphan.
 fn orphan(worktree: &Path) {
     let pointer = std::fs::read_to_string(worktree.join(".git")).unwrap();
-    let admin = PathBuf::from(pointer.trim().strip_prefix("gitdir:").unwrap().trim());
+    let admin = worktree.join(pointer.trim().strip_prefix("gitdir:").unwrap().trim());
     std::fs::remove_dir_all(&admin).unwrap();
 }
 

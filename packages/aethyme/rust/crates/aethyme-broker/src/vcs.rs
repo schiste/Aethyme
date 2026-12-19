@@ -191,10 +191,26 @@ impl VcsBackend {
     }
 }
 
+/// JJ's own name for the workspace of the repository's main checkout.
+const JJ_MAIN_WORKSPACE: &str = "default";
+
+/// The JJ workspace name of a checkout directory or branch slug. Equal to
+/// the slug, except for the one name JJ already gives the main checkout: a
+/// session named `default` could not start, and forgetting its workspace
+/// would have named the main one. Slugs never contain a dot.
+pub(crate) fn workspace_name_for(slug: &str) -> &str {
+    if slug == JJ_MAIN_WORKSPACE {
+        "default.session"
+    } else {
+        slug
+    }
+}
+
 fn session_workspace_name(branch: &str) -> Result<&str, String> {
     branch
         .strip_prefix("agent/")
         .filter(|name| !name.is_empty())
+        .map(workspace_name_for)
         .ok_or_else(|| format!("spawned JJ workspace has no agent/<slug> branch: {branch}"))
 }
 
@@ -476,6 +492,26 @@ pub(crate) fn run_jj_within(
         .to_string())
 }
 
+/// The paths whose content in the workspace's `@` differs from `git_head`,
+/// one per line. An inspection: new files are left untracked, because JJ
+/// would otherwise mark each one intent-to-add in the checkout's Git index.
+/// Git status already reports them.
+pub(crate) fn working_copy_changes(worktree: &Path, git_head: &str) -> Result<String, String> {
+    run_jj(
+        worktree,
+        &[
+            "--config",
+            "snapshot.auto-track=none()",
+            "diff",
+            "--from",
+            git_head,
+            "--to",
+            "@",
+            "--name-only",
+        ],
+    )
+}
+
 pub(crate) fn parse_conflicted_file_paths_json(output: &str) -> Result<Vec<String>, String> {
     let mut files = serde_json::from_str::<Vec<String>>(output)
         .map_err(|error| format!("JJ returned invalid conflicted file JSON: {error}"))?;
@@ -494,10 +530,45 @@ fn jj_is_available() -> bool {
         .is_some_and(|output| output.status.success())
 }
 
+/// Whether the ignored path `relative` is `.jj/` or an entry of it.
+pub(crate) fn is_workspace_metadata_path(relative: &str) -> bool {
+    relative.split('/').next() == Some(".jj")
+}
+
+/// [`is_shared_workspace_metadata`] for a caller that knows only the
+/// checkout: the repository is the one the checkout's `.git` file names.
+pub(crate) fn is_generated_workspace_metadata(worktree: &Path) -> bool {
+    let main_root = || -> Option<std::path::PathBuf> {
+        let pointer = fs::read_to_string(worktree.join(".git")).ok()?;
+        let admin = worktree.join(pointer.strip_prefix("gitdir:")?.trim());
+        let common = fs::read_to_string(admin.join("commondir")).ok()?;
+        let common = admin.join(common.trim()).canonicalize().ok()?;
+        Some(common.parent()?.to_path_buf())
+    };
+    main_root().is_some_and(|root| is_shared_workspace_metadata(&root, worktree))
+}
+
+/// What an interrupted removal may have left of a workspace's metadata:
+/// nothing but the entries JJ generates, with the pointer, when it is still
+/// there, naming this repository's store.
+pub(crate) fn is_shared_workspace_residue(repository_root: &Path, worktree: &Path) -> bool {
+    workspace_metadata(repository_root, worktree, MetadataCheck::Residue)
+}
+
 /// Recognize a linked workspace's generated metadata without treating an
 /// independent JJ repository or unknown ignored files as disposable.
 pub(crate) fn is_shared_workspace_metadata(repository_root: &Path, worktree: &Path) -> bool {
-    fn exact_entries(dir: &Path, names: &[&str]) -> Option<()> {
+    workspace_metadata(repository_root, worktree, MetadataCheck::Complete)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum MetadataCheck {
+    Complete,
+    Residue,
+}
+
+fn workspace_metadata(repository_root: &Path, worktree: &Path, check: MetadataCheck) -> bool {
+    fn known_entries(dir: &Path, names: &[&str], check: MetadataCheck) -> Option<()> {
         if !fs::symlink_metadata(dir).ok()?.is_dir() {
             return None;
         }
@@ -509,7 +580,14 @@ pub(crate) fn is_shared_workspace_metadata(repository_root: &Path, worktree: &Pa
             }
             count += 1;
         }
-        (count == names.len()).then_some(())
+        (check == MetadataCheck::Residue || count == names.len()).then_some(())
+    }
+
+    /// `true` when a residue check finds `path` already removed.
+    fn gone(path: &Path, check: MetadataCheck) -> bool {
+        check == MetadataCheck::Residue
+            && fs::symlink_metadata(path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
     }
 
     fn bounded_text(path: &Path) -> Option<String> {
@@ -535,21 +613,31 @@ pub(crate) fn is_shared_workspace_metadata(repository_root: &Path, worktree: &Pa
         (content.len() <= 4096).then_some(content)
     }
 
-    fn validate(repository_root: &Path, worktree: &Path) -> Option<()> {
+    fn validate(repository_root: &Path, worktree: &Path, check: MetadataCheck) -> Option<()> {
         let metadata = worktree.join(".jj");
         let working_copy = metadata.join("working_copy");
-        exact_entries(&metadata, &[".gitignore", "repo", "working_copy"])?;
-        exact_entries(&working_copy, &["checkout", "tree_state", "type"])?;
-        if bounded_text(&metadata.join(".gitignore"))? != "/*\n"
-            || bounded_text(&working_copy.join("type"))? != "local"
-            || !fs::symlink_metadata(working_copy.join("checkout"))
-                .ok()?
-                .is_file()
-            || !fs::symlink_metadata(working_copy.join("tree_state"))
-                .ok()?
-                .is_file()
-        {
-            return None;
+        known_entries(&metadata, &[".gitignore", "repo", "working_copy"], check)?;
+        if !gone(&working_copy, check) {
+            known_entries(&working_copy, &["checkout", "tree_state", "type"], check)?;
+        }
+        for (path, expected) in [
+            (metadata.join(".gitignore"), "/*\n"),
+            (working_copy.join("type"), "local"),
+        ] {
+            if !gone(&path, check) && bounded_text(&path)? != expected {
+                return None;
+            }
+        }
+        for path in [
+            working_copy.join("checkout"),
+            working_copy.join("tree_state"),
+        ] {
+            if !gone(&path, check) && !fs::symlink_metadata(&path).ok()?.is_file() {
+                return None;
+            }
+        }
+        if gone(&metadata.join("repo"), check) {
+            return Some(());
         }
         let pointer = bounded_text(&metadata.join("repo"))?;
         let source = metadata.join(pointer.trim_end()).canonicalize().ok()?;
@@ -560,14 +648,14 @@ pub(crate) fn is_shared_workspace_metadata(repository_root: &Path, worktree: &Pa
         (source == expected.canonicalize().ok()?).then_some(())
     }
 
-    validate(repository_root, worktree).is_some()
+    validate(repository_root, worktree, check).is_some()
 }
 
 pub(crate) fn workspace_name(worktree: &Path) -> Option<String> {
     worktree
         .file_name()
         .and_then(|name| name.to_str())
-        .map(str::to_owned)
+        .map(|name| workspace_name_for(name).to_owned())
 }
 
 #[cfg(test)]
@@ -711,6 +799,46 @@ mod tests {
         fs::remove_file(metadata.join("repo")).unwrap();
         fs::create_dir(metadata.join("repo")).unwrap();
         assert!(!is_shared_workspace_metadata(&root, &checkout));
+    }
+
+    /// An interrupted removal leaves any subset of the generated entries.
+    /// What JJ did not generate, or another store, is still preserved.
+    #[test]
+    fn workspace_residue_accepts_only_what_is_left_of_the_generated_layout() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("repo");
+        let checkout = fixture.path().join("checkout");
+        let metadata = checkout.join(".jj");
+        fs::create_dir_all(root.join(".jj/repo")).unwrap();
+        fs::create_dir_all(metadata.join("working_copy")).unwrap();
+        fs::write(metadata.join("working_copy/type"), "local").unwrap();
+        assert!(is_shared_workspace_residue(&root, &checkout));
+        assert!(!is_shared_workspace_metadata(&root, &checkout));
+
+        fs::write(metadata.join("notes"), "preserve me").unwrap();
+        assert!(!is_shared_workspace_residue(&root, &checkout));
+        fs::remove_file(metadata.join("notes")).unwrap();
+
+        fs::create_dir(fixture.path().join("other-store")).unwrap();
+        fs::write(metadata.join("repo"), "../../other-store").unwrap();
+        assert!(!is_shared_workspace_residue(&root, &checkout));
+        fs::write(metadata.join("repo"), "../../repo/.jj/repo").unwrap();
+        assert!(is_shared_workspace_residue(&root, &checkout));
+    }
+
+    /// JJ names the main checkout's workspace `default`. A session with that
+    /// slug needs another name, and must never forget the main workspace.
+    #[test]
+    fn a_session_named_default_never_names_the_main_workspace() {
+        assert_eq!(
+            session_workspace_name("agent/default").unwrap(),
+            "default.session"
+        );
+        assert_eq!(
+            workspace_name(Path::new("/worktrees/default")).as_deref(),
+            Some("default.session")
+        );
+        assert_eq!(session_workspace_name("agent/fix-it").unwrap(), "fix-it");
     }
 
     #[test]
