@@ -1,6 +1,8 @@
 //! Atomically published in-process catalogue generations. An Arc is a reader
 //! pin. The pool owns no filesystem paths and can only reclaim its own entries.
+mod admission;
 use super::{Generation, Key};
+pub use admission::{Admission, Build};
 #[cfg(test)]
 mod tests;
 use std::collections::BTreeMap;
@@ -16,6 +18,7 @@ pub enum Refusal {
 #[derive(Default)]
 struct State {
     next: u64,
+    building: std::collections::BTreeSet<Key>,
     entries: BTreeMap<Key, Arc<Generation>>,
 }
 
@@ -28,6 +31,7 @@ pub struct Pool {
 pub struct Inspection {
     pub resident: usize,
     pub pinned: usize,
+    pub building: usize,
     pub selected: usize,
     pub removed: usize,
 }
@@ -60,7 +64,10 @@ impl Pool {
         if let Some(existing) = state.entries.get(&generation.key) {
             return Ok(Arc::clone(existing));
         }
-        if state.entries.len() >= self.limit {
+        if state.entries.len() >= self.limit
+            || (!state.building.contains(&generation.key)
+                && state.entries.len() + state.building.len() >= self.limit)
+        {
             return Err(Refusal::Full);
         }
         state
@@ -76,6 +83,7 @@ impl Pool {
         let mut state = self.state.lock().map_err(|_| Refusal::Poisoned)?;
         let mut report = Inspection {
             resident: state.entries.len(),
+            building: state.building.len(),
             ..Default::default()
         };
         let mut keys = Vec::new();
