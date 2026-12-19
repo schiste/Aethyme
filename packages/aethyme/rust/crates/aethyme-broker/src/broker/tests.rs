@@ -749,6 +749,16 @@ fn a_new_worktree_folder_is_named_after_its_short_name() {
         start("Another task", Some("Fix search PRs")),
         pair("fix-search-prs-2", "agent/another-task")
     );
+    // So does one that is another session's slug.
+    assert_eq!(
+        start("Yet another", Some("Another task")),
+        pair("another-task-2", "agent/yet-another")
+    );
+    // Part of a word is still a name of its own.
+    assert_eq!(
+        start("Circular deps", Some("ci")),
+        pair("ci", "agent/circular-deps")
+    );
     // No name, one that cannot name a folder, or the task's own words.
     assert_eq!(
         start("Third task", None),

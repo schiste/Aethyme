@@ -1752,6 +1752,12 @@ fn a_followed_checkout_left_on_no_branch_is_reported_until_it_is_back() {
     };
     git(&["init", "-q", "-b", "main"]);
     git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+    git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    git(&[
+        "symbolic-ref",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main",
+    ]);
     git(&["switch", "-q", "--detach"]);
     std::fs::write(root.join(".git/MERGE_HEAD"), "").unwrap();
     let store = store(&dir);
@@ -1763,7 +1769,7 @@ fn a_followed_checkout_left_on_no_branch_is_reported_until_it_is_back() {
         ..MainCheckoutStatus::default()
     };
 
-    // Never synced by the broker: a colocated JJ checkout is always detached.
+    // Never kept in step by the broker: not a move away from anything.
     save_state(
         &store,
         &MainCheckoutStatus {
@@ -1798,6 +1804,13 @@ fn a_followed_checkout_left_on_no_branch_is_reported_until_it_is_back() {
     assert!(line.starts_with("warning:"), "{line}");
 
     std::fs::remove_file(root.join(".git/MERGE_HEAD")).unwrap();
+    // JJ detaches a colocated checkout on purpose, and says so in the reflog.
+    git(&["commit", "-q", "--allow-empty", "-m", "two"]);
+    git(&["update-ref", "-m", "export from jj", "HEAD", "HEAD~1"]);
+    assert_eq!(stuck_notice(&store, &root, now), None);
+    assert!(behind_advice(&store, &root, now).is_none());
+    assert_eq!(start_reminder(&store, &root, now), None);
+
     git(&["switch", "-q", "main"]);
     assert_eq!(stuck_notice(&store, &root, now), None);
     assert!(behind_advice(&store, &root, now).is_none());
