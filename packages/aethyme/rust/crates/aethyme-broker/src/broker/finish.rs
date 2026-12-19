@@ -1258,9 +1258,11 @@ impl Broker {
     }
 
     /// [`Self::head_delivery`] for the landing proof, which reads only
-    /// `head_is_delivered`, `on_remote_default` and `default_landing`: the
-    /// count of unsubmitted commits (a submission plan and a `rev-list`, spent
-    /// only when the head is not delivered) is left at 0.
+    /// `on_remote_default` and `default_landing`. The other delivery targets
+    /// are not searched, so `head_is_delivered` is true only for work the
+    /// fetched default branch holds or a recorded representation, and the
+    /// count of unsubmitted commits (a submission plan and a `rev-list`,
+    /// spent only when the head is not delivered) is left at 0.
     pub(crate) fn head_delivery_for_landing<'q>(
         &self,
         session: &Session,
@@ -1342,10 +1344,21 @@ impl Broker {
         } else {
             false
         };
+        // The landing proof is decided on the fetched default branch alone,
+        // which `default_branch_landing` searches below when nothing was
+        // searched here. The integration branch is frozen: against it a
+        // session seems to change every file the default branch changed since
+        // (11,000 to 14,000 on the busiest repository), and reading those
+        // spent the whole budget before the default branch was reached.
+        let searched: &[String] = if count_unsubmitted {
+            &delivery_targets
+        } else {
+            &[]
+        };
         let landing = if representation.is_some() || remotely_durable_no_net {
             None
         } else {
-            self.landing_on_delivery_targets(head, &delivery_targets)?
+            self.landing_on_delivery_targets(head, searched)?
         };
 
         // A promoted queue row is a trusted acceptance only while both its
@@ -1393,11 +1406,12 @@ impl Broker {
         // remote, so it needs no further confirmation. It is asked even when
         // ancestry already proved delivery, since a merge commit lands work
         // too and its verified rows become terminal the same way. `landing`
-        // was searched whenever it is consulted here.
+        // was searched whenever it is consulted here, except for the landing
+        // proof, whose search happens in this call.
         let default_landing = if representation.is_some() || remotely_durable_no_net {
             None
         } else {
-            self.default_branch_landing(head, landing.as_ref(), &delivery_targets)?
+            self.default_branch_landing(head, landing.as_ref(), searched)?
         };
 
         let remote_default_tip = self.remote_tracking_default_tip();

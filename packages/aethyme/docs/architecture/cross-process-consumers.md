@@ -8227,6 +8227,14 @@ likely-landed queue declined 25,821 judgements as `operation_active`
   the first half hour of 0.8.272). Replayed there at background priority,
   2,000 candidates took 1.0 to 1.2 s in 32 batches and 0.2 to 0.3 s in 4.
 
+- The landing proof of the landed lanes searches the fetched default branch
+  only. It used to search the frozen integration branch and the primary
+  checkout too, and neither could change the answer. Against the integration
+  branch six sessions of the busiest repository seemed to change 11,025 to
+  14,049 files (1 to 23 against the default branch), which spent the budget
+  before the default branch was asked: `landing_unknown`, every pass.
+  `finish` and the cleanup plan still ask every target.
+
 ### Read-ahead before a JJ checkout gets its branch
 
 JJ writes a colocated checkout's Git index without file metadata, so the
