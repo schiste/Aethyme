@@ -4,6 +4,14 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.279] - 2026-12-19
+
+Landed sessions with a lost command result close at full speed.
+
+### Fixed
+
+- **Choosing landed sessions to close no longer runs Git per session** (#2520). 0.8.278 asked the full question about a lost command result while it was still choosing what to judge, which took about 6 seconds per round on a busy repository and left little time to close anything. The choice now uses the branch list already read. The full check still runs before each close, so which sessions may close has not changed.
+
 ## [0.8.278] - 2026-12-19
 
 Cleanup workers start where they can do their work, and landed sessions are no longer held by a command result that a restart lost.
