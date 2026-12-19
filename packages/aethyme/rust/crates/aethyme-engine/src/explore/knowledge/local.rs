@@ -180,7 +180,7 @@ fn log(root: &Path, deadline: Instant) -> Option<Vec<u8>> {
     child.wait().ok()?.success().then_some(bytes).flatten()
 }
 
-fn parse(catalog: &mut Catalog, scan: &mut native_scan::Scan, path: &str, text: &str) {
+pub(super) fn parse(catalog: &mut Catalog, scan: &mut native_scan::Scan, path: &str, text: &str) {
     for item in native::discover(path, text) {
         if catalog.facts.len() >= 4096 {
             scan.item_limit = true;

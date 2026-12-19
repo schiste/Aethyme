@@ -77,6 +77,17 @@ The search response adds `focused` and `unparsed` under
 `observability.native_scan`. See [the K4 contract](knowledge-discovery.md)
 for scope and incompleteness. Existing consumers can ignore both fields.
 
+The opt-in local posting path records `knowledge_index` around listing,
+`knowledge_index_open`, `knowledge_index_refresh`, `knowledge_index_lookup`
+and live `knowledge_sections` projection. These spans use constant names.
+On indexed search, `observability.cache` distinguishes `documents_v1`,
+`fallback` and `unavailable`. The `document_index` object records tracked_only,
+partial and fallback flags, checked, reused, shared and built document
+counts, refresh_bytes, candidates and listing_us, refresh_us, query_us and
+parse_us durations. Refresh bytes are additional to native_scan.bytes_read.
+Partial refresh can leave counters for attempted work. A zero timing after
+an error gives no latency evidence. These fields contain no content.
+
 ## Code-shape diagnostics
 
 `aethyme quality code-shape` is an opt-in CLI for source-shape diagnostics.

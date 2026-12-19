@@ -1,4 +1,4 @@
-//! Bounded, read-only K4 projection. No cache or second store.
+//! Bounded, read-only K4 projection. Optional local postings are disposable.
 use crate::phase_spans::span;
 use aethyme_graph_storage::knowledge::{self as store, Snapshot};
 use aethyme_producers::native::Item;
@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 mod drift;
+mod index;
 mod lexical;
 mod local;
 mod native_scan;
@@ -71,7 +72,28 @@ pub(crate) fn run(
         store::load(root).map_err(|_| "invalid snapshot, verify or rebuild".to_string())?
     };
     let mut catalog = project::visible(&snapshot);
-    if native {
+    let mut stats = index::Stats::default();
+    let indexed = native
+        && operation == "search"
+        && matches!(
+            std::env::var("AETHYME_KNOWLEDGE_K4_INDEX").as_deref(),
+            Ok("1" | "tracked")
+        );
+    if indexed {
+        stats.fallback = index::collect(
+            root,
+            &mut catalog,
+            request,
+            started + Duration::from_secs(2),
+            &mut stats,
+        )
+        .is_none();
+    }
+    if stats.fallback && stats.tracked_only {
+        catalog.incomplete = true;
+        catalog.scan.listing_incomplete = true;
+        catalog.scan.history_unavailable = true;
+    } else if native && (!indexed || stats.fallback) {
         local::collect(
             root,
             &mut catalog,
@@ -95,6 +117,16 @@ pub(crate) fn run(
     output["observability"] = json!({"samples":catalog.facts.len(),"omitted_inputs":catalog.skipped,"incomplete":catalog.incomplete,"commits":catalog.commits,"duration_us":started.elapsed().as_micros(),"cache":"none","graph":"unverified","judged_recall":null});
     if native {
         output["observability"]["native_scan"] = json!(catalog.scan);
+    }
+    if indexed {
+        output["observability"]["cache"] = json!(if stats.fallback && stats.tracked_only {
+            "unavailable"
+        } else if stats.fallback {
+            "fallback"
+        } else {
+            "documents_v1"
+        });
+        output["observability"]["document_index"] = json!(stats);
     }
     Ok(output)
 }
