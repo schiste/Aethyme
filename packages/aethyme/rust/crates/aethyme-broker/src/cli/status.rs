@@ -232,6 +232,7 @@ pub(super) fn run_status(parsed: Parsed) -> Result<(), UsageError> {
     // newer than this binary) keeps the check strictly read-only: classify,
     // count and advise.
     let gc_service_may_repair = super::gc_service_may_repair(&parsed);
+    let broker_open = crate::phase_telemetry::span("status_broker_open");
     let mut broker = if routine {
         let cwd = std::env::current_dir()
             .map_err(|error| UsageError::Message(format!("cannot resolve cwd: {error}")))?;
@@ -239,6 +240,7 @@ pub(super) fn run_status(parsed: Parsed) -> Result<(), UsageError> {
     } else {
         open_broker(parsed.read_only_snapshot)?
     };
+    drop(broker_open);
     let open_ms = opened.elapsed().as_millis() as u64;
     let session_id = if form == StatusForm::Compact && parsed.session.is_none() {
         let _span = crate::phase_telemetry::span("status_session_lookup");
@@ -400,16 +402,22 @@ pub(super) fn run_status(parsed: Parsed) -> Result<(), UsageError> {
         return Ok(());
     }
     if form == StatusForm::Compact {
-        let mut brief = if parsed.read_only_snapshot {
-            broker.status_brief_snapshot(now_ms())?
-        } else {
-            broker.status_brief(now_ms())?
+        let mut brief = {
+            let _span = crate::phase_telemetry::span("status_brief_build");
+            if parsed.read_only_snapshot {
+                broker.status_brief_snapshot(now_ms())?
+            } else {
+                broker.status_brief(now_ms())?
+            }
         };
         brief
             .advice
             .extend(broker.gc_service_status_advice(true, gc_service_may_repair));
         let context_started = std::time::Instant::now();
-        let context = broker.routine_status_context(now_ms())?;
+        let context = {
+            let _span = crate::phase_telemetry::span("status_routine_context");
+            broker.routine_status_context(now_ms())?
+        };
         brief.phase_timings_ms.insert(
             "context_records".into(),
             context_started.elapsed().as_millis() as u64,
@@ -419,24 +427,42 @@ pub(super) fn run_status(parsed: Parsed) -> Result<(), UsageError> {
             .phase_timings_ms
             .insert("command_total".into(), opened.elapsed().as_millis() as u64);
         let phase_timings_ms = brief.phase_timings_ms.clone();
-        let compact = super::status_compact::CompactStatus::from_brief(brief, context);
+        let compact = {
+            let _span = crate::phase_telemetry::span("status_compact_projection");
+            super::status_compact::CompactStatus::from_brief(brief, context)
+        };
         // Outside the revision: who holds the write lock right now is not a
         // repository change a `--since-revision` reader should see.
-        let write_lock = crate::db_busy::long_held_write_lock(broker.store_ref().db_path());
+        let write_lock = {
+            let _span = crate::phase_telemetry::span("status_write_lock_snapshot");
+            crate::db_busy::long_held_write_lock(broker.store_ref().db_path())
+        };
         if parsed.json {
+            let _render = crate::phase_telemetry::span("status_compact_render");
             let value = serde_json::to_value(&compact)?;
-            let mut value = super::status_revision::render(
-                value,
-                broker.main_root(),
-                None,
-                parsed.status_revision.as_deref(),
-            )?;
+            let mut value = {
+                let _span = crate::phase_telemetry::span("status_revision_render");
+                super::status_revision::render(
+                    value,
+                    broker.main_root(),
+                    None,
+                    parsed.status_revision.as_deref(),
+                )?
+            };
             value["form"] = serde_json::json!(StatusForm::Compact.as_str());
             value["hint"] = serde_json::json!(super::status_extras::COMPACT_HINT);
-            if let Some(stacks) = broker.repository_stack_view() {
+            let stacks = {
+                let _span = crate::phase_telemetry::span("status_repository_stack_view");
+                broker.repository_stack_view()
+            };
+            if let Some(stacks) = stacks {
                 value["session_stacks"] = stacks;
             }
-            if let Some(advice) = broker.remote_branch_cleanup_advice() {
+            let cleanup_advice = {
+                let _span = crate::phase_telemetry::span("status_remote_branch_cleanup_advice");
+                broker.remote_branch_cleanup_advice()
+            };
+            if let Some(advice) = cleanup_advice {
                 value["remote_branch_cleanup"] = advice;
             }
             if let Some(lock) = &write_lock {
@@ -444,18 +470,27 @@ pub(super) fn run_status(parsed: Parsed) -> Result<(), UsageError> {
             }
             out!("{}", serde_json::to_string_pretty(&value)?);
         } else {
+            let _render = crate::phase_telemetry::span("status_compact_render");
             out!("{}", compact.render_text().trim_end());
             if let Some(lock) = &write_lock {
                 out!("{}", lock.message);
             }
-            if let Some(stacks) = broker.repository_stack_view() {
+            let stacks = {
+                let _span = crate::phase_telemetry::span("status_repository_stack_view");
+                broker.repository_stack_view()
+            };
+            if let Some(stacks) = stacks {
                 out!(
                     "Stacks: {} stacked session(s), {} needing attention.",
                     stacks["count"],
                     stacks["needs_attention"]
                 );
             }
-            if let Some(advice) = broker.remote_branch_cleanup_advice() {
+            let cleanup_advice = {
+                let _span = crate::phase_telemetry::span("status_remote_branch_cleanup_advice");
+                broker.remote_branch_cleanup_advice()
+            };
+            if let Some(advice) = cleanup_advice {
                 out!(
                     "Remote branches: {} merged-session branch(es) await cleanup; {}",
                     advice["backlog"],

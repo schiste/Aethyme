@@ -1374,9 +1374,13 @@ fn run_resolved_with_mode_inner(args: &[String], mode: CompatibilityMode) -> u8 
     // Before anything touches a disk: launchd starts the scheduled GC tick
     // throttled, and the storage check and broker open below then wait on a
     // busy volume for tens of minutes. Only that tick is raised.
+    let sweep_priority = crate::phase_telemetry::span("command_setup_sweep_priority");
     crate::gc::raise_scheduled_sweep_priority(args);
+    drop(sweep_priority);
     // Names this process in broker-database write-lock holder records.
+    let process_label = crate::phase_telemetry::span("command_setup_process_label");
     crate::db_busy::set_process_command(safe_command_surface(args));
+    drop(process_label);
     // The opt-in host service has its own bounded parser and never opens a
     // repository, runs startup maintenance or fast-forwards a checkout.
     if args.first().map(String::as_str) == Some("service") {
@@ -1389,9 +1393,12 @@ fn run_resolved_with_mode_inner(args: &[String], mode: CompatibilityMode) -> u8 
         );
     // A command killed by SIGINT, SIGTERM or SIGHUP still writes its metric
     // row, naming the span it was in, before dying of the signal.
-    let interrupted_scope = (mode == CompatibilityMode::Normal && !internal_hook)
-        .then(|| interrupted::enter(args, started, &spans))
-        .flatten();
+    let interrupted_scope = {
+        let _setup = crate::phase_telemetry::span("command_setup_interruption_monitor");
+        (mode == CompatibilityMode::Normal && !internal_hook)
+            .then(|| interrupted::enter(args, started, &spans))
+            .flatten()
+    };
     interrupted::test_hold();
     // O(1) storage check: a statvfs per root and a read of the ledger
     // summary. Starts the storage worker when a budget or floor is breached;

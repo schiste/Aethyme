@@ -57,3 +57,50 @@ fn waits_and_provider_time_do_not_inflate_broker_service() {
     assert_eq!(report.exclusive_wall_ms["unknown"], 0);
     assert_eq!(report.exclusive_wall_ms.values().sum::<u64>(), 100);
 }
+
+#[test]
+fn status_operation_spans_keep_nested_git_and_unobserved_time_distinct() {
+    for operation in [
+        "command_setup_sweep_priority",
+        "command_setup_process_label",
+        "command_setup_interruption_monitor",
+        "status_broker_open",
+        "status_brief_build",
+        "status_routine_context",
+        "status_compact_projection",
+        "status_write_lock_snapshot",
+        "status_compact_render",
+        "status_revision_render",
+        "status_repository_stack_view",
+        "status_remote_branch_cleanup_advice",
+    ] {
+        assert_eq!(Bucket::for_operation(operation), Bucket::BrokerService);
+    }
+
+    let spans = [
+        interval(
+            0,
+            80,
+            Bucket::for_operation("status_broker_open"),
+            1,
+            1,
+            None,
+            "status_broker_open",
+        ),
+        interval(
+            30,
+            60,
+            Bucket::for_operation("git_program_resolve"),
+            1,
+            2,
+            Some(1),
+            "git_program_resolve",
+        ),
+    ];
+    let report = attribute(100 * NANOS_PER_MILLISECOND, &spans, 2, 0, 0, 0);
+    assert_eq!(report.exclusive_wall_ms["broker_service"], 50);
+    assert_eq!(report.exclusive_wall_ms["git"], 30);
+    assert_eq!(report.exclusive_wall_ms["unknown"], 20);
+    assert_eq!(report.exclusive_wall_ms.values().sum::<u64>(), 100);
+    assert_eq!(report.unknown_fraction_ppm, Some(200_000));
+}
