@@ -4,6 +4,14 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.272] - 2026-12-19
+
+The cleanup worker closes merged sessions it used to time out on.
+
+### Fixed
+
+- **The landing proof no longer searches for work the default branch already contains** (#2433). It knew the session's head was on the fetched default branch, then still searched the primary checkout and the retired integration branch for the same work. On the busiest repository that took about 11 minutes per hour and ran past every budget, so merged sessions were retried each pass and never closed. Ancestry on the fetched default tip is now the landing. Unsaved files, later commits, pull-request state and the re-check before closing are judged as before. New counter `landed_landing_search_skipped_on_default`.
+
 ## [0.8.271] - 2026-12-19
 
 The cleanup worker's cache lane can now rest in repositories whose checkouts were reused by several sessions.
