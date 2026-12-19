@@ -1848,7 +1848,24 @@ impl Broker {
         &self,
         session_id: i64,
     ) -> Result<bool, crate::BrokerError> {
-        self.session_operations_unresolved_excluding_orphans(session_id, None)
+        self.session_operations_unresolved_excluding_orphans(session_id, None, false)
+    }
+
+    /// Whether all that still holds `session` is guarded commands whose
+    /// outcome was lost to a restart, on a checkout the broker itself removed
+    /// with nothing unsaved in it. The restart ended every process of those
+    /// commands, and the parked record proves the kept branch holds all the
+    /// checkout did (a missing path alone would not: its drive may be
+    /// unmounted). For the lanes that then prove the branch landed, and no
+    /// other: the outcome itself stays unknown and the receipts are untouched.
+    pub(crate) fn only_lost_outcomes_hold(
+        &self,
+        session: &crate::Session,
+    ) -> Result<bool, crate::BrokerError> {
+        Ok(
+            !self.session_operations_unresolved_excluding_orphans(session.id, None, true)?
+                && self.parked_head(session).is_some(),
+        )
     }
 
     /// The session's coordinated writes still marked `running` that went
@@ -1882,6 +1899,7 @@ impl Broker {
         &self,
         session_id: i64,
         stale_receipts_before_ms: Option<i64>,
+        ignore_lost_outcomes: bool,
     ) -> Result<bool, crate::BrokerError> {
         let orphaned = self
             .orphaned_running_operations(session_id)?
@@ -1900,6 +1918,7 @@ impl Broker {
                 &crate::host_boot::BootEvidence::current(),
                 stale_receipts_before_ms,
                 &orphaned,
+                ignore_lost_outcomes,
             )
     }
 
@@ -1912,7 +1931,11 @@ impl Broker {
         session_id: i64,
         stale_before_ms: i64,
     ) -> Result<bool, crate::BrokerError> {
-        self.session_operations_unresolved_excluding_orphans(session_id, Some(stale_before_ms))
+        self.session_operations_unresolved_excluding_orphans(
+            session_id,
+            Some(stale_before_ms),
+            false,
+        )
     }
 
     /// The keep decision of the lanes that judge a session whose holder is
@@ -1944,8 +1967,11 @@ impl Broker {
             self.storage_context().host_state_dir.as_deref(),
         ));
         let stale_before = crate::clock::epoch_ms().saturating_sub(quiet_ms);
-        let unresolved =
-            self.session_operations_unresolved_excluding_orphans(session_id, Some(stale_before))?;
+        let unresolved = self.session_operations_unresolved_excluding_orphans(
+            session_id,
+            Some(stale_before),
+            false,
+        )?;
         if !unresolved {
             crate::phase_telemetry::add("receipt_stale_keep_skipped", std::time::Duration::ZERO);
         }
@@ -3744,7 +3770,10 @@ impl Broker {
     /// The running-work checks every lane asks first once it looks at
     /// operations: a running gate, an unresolved operation and, when
     /// `check_merge_queue`, a submission still in flight. Database and run
-    /// directory reads only, no Git. `None` when none keeps the session.
+    /// directory reads only, no Git but for the branch of a parked session
+    /// held by a lost outcome ([`Self::only_lost_outcomes_hold`], asked with
+    /// `landing_proved_later`: by the landed lanes, whose close still needs
+    /// the landing proof). `None` when none keeps the session.
     /// One definition for the judgement under the claims and for the
     /// landed pre-check, so the two cannot disagree.
     fn running_work_keep(
@@ -3752,6 +3781,7 @@ impl Broker {
         session_id: i64,
         deadline: Option<std::time::Instant>,
         check_merge_queue: bool,
+        landing_proved_later: bool,
     ) -> Option<(AbandonmentKeepReason, AbandonedSessionCloseOutcome)> {
         let gates = {
             let _span = crate::phase_telemetry::span("session_close_gates");
@@ -3776,7 +3806,22 @@ impl Broker {
         }
         let unresolved_operations = {
             let _span = crate::phase_telemetry::span("session_close_operations");
-            self.session_operations_unresolved_ignoring_dead_receipts(session_id)
+            match self.session_operations_unresolved_ignoring_dead_receipts(session_id) {
+                Ok(true) if landing_proved_later => self
+                    .store_ref()
+                    .session(session_id)
+                    .and_then(|session| self.only_lost_outcomes_hold(&session))
+                    .map(|lost| {
+                        if lost {
+                            crate::phase_telemetry::add(
+                                "operation_lost_outcome_keep_skipped",
+                                std::time::Duration::ZERO,
+                            );
+                        }
+                        !lost
+                    }),
+                other => other,
+            }
         };
         match unresolved_operations {
             Ok(true) => {
@@ -3876,7 +3921,7 @@ impl Broker {
             .as_ref()
             .is_some_and(crate::session_holder::task_lease_binding_present);
         if (merged_lane || task_lease_binding_present)
-            && let Some(kept) = self.running_work_keep(session_id, deadline, merged_lane)
+            && let Some(kept) = self.running_work_keep(session_id, deadline, merged_lane, true)
         {
             return Some(kept);
         }
@@ -4927,6 +4972,7 @@ impl Broker {
                 session_id,
                 deadline,
                 merged_lane || no_work_lane || moved_on_to.is_some(),
+                require_landed,
             ) {
                 return Ok(keep_with(process_table, reason, outcome));
             }
@@ -11025,8 +11071,16 @@ mod generic_guarded_exec_tests {
             .unwrap();
         assert_eq!(phase, "running");
         // The close lanes judge it the same way.
-        assert!(broker.running_work_keep(quiet.id, None, false).is_none());
-        assert!(broker.running_work_keep(recent.id, None, false).is_some());
+        assert!(
+            broker
+                .running_work_keep(quiet.id, None, false, false)
+                .is_none()
+        );
+        assert!(
+            broker
+                .running_work_keep(recent.id, None, false, false)
+                .is_some()
+        );
     }
 
     /// A coordinated write still `running` whose owner process is proven

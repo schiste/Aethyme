@@ -8209,6 +8209,13 @@ likely-landed queue declined 25,821 judgements as `operation_active`
 - The likely-landed queue leaves out sessions with an `outcome_unknown`
   guarded command, read once for the queue. They are still reported as
   `operation_active`; counter `landed_likely_skipped_unknown_outcome`.
+  Since 2026-12-19 the landed lanes judge such a session when all of this
+  holds: every unknown outcome dates from before the last restart (by boot id),
+  the broker removed the checkout with nothing unsaved in it, and nothing else
+  is unresolved. It then closes only if its work is proven to be on the default
+  branch. The receipt keeps saying `outcome_unknown`, and an ambiguous Git or
+  GitHub write still holds its session. Counter
+  `operation_lost_outcome_keep_skipped`.
 
 - The landing proof does not search for a head the fetched default branch
   already contains: that ancestry is the whole landing. Counter

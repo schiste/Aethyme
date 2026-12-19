@@ -9064,15 +9064,18 @@ impl Broker {
                     ) && idle_past(merged_window_ms))
             })
             .collect::<Vec<_>>();
-        // A command whose outcome was never observed keeps its session open in
-        // every lane: one read for the whole queue gives the answer each of
-        // them otherwise cost a judgement for, in every slice of every pass.
+        // A command whose outcome was never observed keeps its session open:
+        // one read for the whole queue gives the answer each of them otherwise
+        // cost a judgement for, in every slice of every pass. Only an outcome
+        // lost to a restart, on a cleanly parked checkout, is judged.
         let unknown_outcome = self
             .store_ref()
             .open_sessions_with_unknown_command_outcome()
             .unwrap_or_default();
         likely.retain(|session| {
-            if !unknown_outcome.contains(&session.id) {
+            if !unknown_outcome.contains(&session.id)
+                || self.only_lost_outcomes_hold(session).unwrap_or(false)
+            {
                 return true;
             }
             let decline = crate::broker::LandedSessionDecline::OperationActive;
@@ -19654,6 +19657,35 @@ mod tests {
         let (_, counts) = recorder.totals();
         assert!(counts.contains_key("landed_likely_skipped_unknown_outcome"));
         assert!(!counts.contains_key("landed_likely_examined"), "{counts:?}");
+        assert_eq!(
+            broker.store().session(landed.id).unwrap().cleanup_state,
+            SessionCleanupState::Open
+        );
+
+        // Once a restart ended the command and the checkout is parked clean,
+        // the queue judges the session and closes it.
+        let (lost, _) = landed_lane_session(
+            &mut broker,
+            "landed with an outcome lost to a restart",
+            Some(aethyme_testkit::MergeStyle::MergeCommit),
+        );
+        record_merged_pull_request(&mut broker, lost.id, 24);
+        let lost_receipt = broker.store().begin_guarded_exec_receipt(lost.id).unwrap();
+        broker
+            .store()
+            .connection()
+            .execute(
+                "UPDATE guarded_exec_receipts SET phase = 'outcome_unknown',
+                 created_at_ms = 1, updated_at_ms = 1 WHERE receipt_id = ?1",
+                [&lost_receipt],
+            )
+            .unwrap();
+        quiet_with_gone_holder(&mut broker, &lost, 30);
+        broker.park_for_test(lost.id);
+        crate::host_boot::set_boot_time_ms_for_tests(Some(super::now_ms() - 3_600_000));
+        let report = broker.auto_cleanup_now(None).unwrap().unwrap();
+        crate::host_boot::set_boot_time_ms_for_tests(None);
+        assert_eq!(report.landed_sessions_closed, 1, "{report:#?}");
         assert_eq!(
             broker.store().session(landed.id).unwrap().cleanup_state,
             SessionCleanupState::Open
