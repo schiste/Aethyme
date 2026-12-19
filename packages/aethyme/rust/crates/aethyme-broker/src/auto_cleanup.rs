@@ -9072,9 +9072,29 @@ impl Broker {
             .store_ref()
             .open_sessions_with_unknown_command_outcome()
             .unwrap_or_default();
+        let (outcome_lost, boot) = {
+            let _span = crate::phase_telemetry::span("landed_likely_lost_outcomes");
+            let held = likely
+                .iter()
+                .filter(|session| unknown_outcome.contains(&session.id));
+            (
+                self.cleanly_parked_among(held, &tips),
+                crate::host_boot::BootEvidence::current(),
+            )
+        };
         likely.retain(|session| {
             if !unknown_outcome.contains(&session.id)
-                || self.only_lost_outcomes_hold(session).unwrap_or(false)
+                || outcome_lost.contains(&session.id)
+                    && self
+                        .store_ref()
+                        .session_has_unresolved_operations_excluding(
+                            session.id,
+                            &boot,
+                            None,
+                            &[],
+                            true,
+                        )
+                        .is_ok_and(|unresolved| !unresolved)
             {
                 return true;
             }
