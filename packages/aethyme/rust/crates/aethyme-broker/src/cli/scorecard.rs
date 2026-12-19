@@ -157,7 +157,7 @@ pub(super) fn run(parsed: &Parsed, raw: &str, format: &str) -> Result<(), UsageE
         report[name]["repository_context"] = json!({"scope":"whole_repository","gate_runs":gates.iter().map(|(_,n,_)|n).sum::<i64>(),
             "hits":hits.len(),"observed_saved_ms":saved,"coverage":coverage.json()});
     }
-    report["query_us"] = started.elapsed().as_micros().into();
+    report["query_us"] = json!(u64::try_from(started.elapsed().as_micros()).ok());
     if format == "json" {
         out!("{}", serde_json::to_string_pretty(&report)?);
     } else {
