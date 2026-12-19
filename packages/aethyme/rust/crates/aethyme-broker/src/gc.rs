@@ -749,6 +749,14 @@ const ARTIFACT_WORKER_STEADY_REMOVED_RETRY_MS: i64 = 60_000;
 /// reaching its end: the rest of the lap is judged a minute later instead of
 /// waiting out the idle back-off.
 const ARTIFACT_WORKER_STEADY_LAP_UNFINISHED_RETRY_MS: i64 = 60_000;
+/// How long commands inside an agent sandbox leave a due worker to one
+/// outside it. A worker inherits its caller's sandbox, where it can neither
+/// list processes nor write the repository's Git directory, so it closes no
+/// session and snapshots no checkout while it holds the host's only slot.
+const SANDBOXED_WORKER_WAIT_MS: i64 = 15 * 60_000;
+/// When a sandboxed command first left a due worker to another command, in
+/// epoch milliseconds; empty once a worker was launched.
+const SANDBOXED_WORKER_WAIT_KEY: &str = "artifact_worker.sandboxed_wait_since";
 /// After the first steady slice in a row that reached the end of the lap
 /// (or could not move it) with nothing removed.
 const ARTIFACT_WORKER_STEADY_IDLE_RETRY_MS: i64 = 5 * 60_000;
@@ -9720,9 +9728,10 @@ impl Broker {
         let checkout_retirement_due = self.checkout_retirement_due(now_ms());
         // The main-checkout sync timer (one metadata read; claimed at most
         // once per interval, so a worker that cannot start is not retried on
-        // every open).
-        let main_checkout_sync_due =
-            crate::main_checkout_sync::claim_timer_slot(self.store_ref(), &root, now_ms());
+        // every open). A sandboxed worker cannot move the checkout, so a
+        // sandboxed command leaves the slot for another one.
+        let main_checkout_sync_due = !crate::sandbox_context::current_process_sandboxed()
+            && crate::main_checkout_sync::claim_timer_slot(self.store_ref(), &root, now_ms());
         if !(artifact_pending
             || checkout_cleanup_pending
             || session_retirement_pending
@@ -9769,6 +9778,10 @@ impl Broker {
         .triggers();
         drop(due_checks);
         if self.unattended_pass_paced(&triggers) {
+            return Ok(());
+        }
+        if !pressure_request && self.worker_left_to_unsandboxed_command(now) {
+            crate::phase_telemetry::add("worker_admission_left_to_unsandboxed", Duration::ZERO);
             return Ok(());
         }
         let _launch = crate::phase_telemetry::span("worker_admission_launch");
@@ -9910,6 +9923,12 @@ impl Broker {
                 return Ok(());
             }
         };
+        if self.sandboxed_worker_wait().is_some() {
+            crate::warn_unrecorded(
+                "end the wait for an unsandboxed cleanup worker",
+                self.store_ref().meta_set(SANDBOXED_WORKER_WAIT_KEY, ""),
+            );
+        }
         // The advisory lock is intentionally content-free. Writing a PID
         // here could truncate another file if the lock path were hard-linked
         // between validation and open. Dropping the parent lock lets the
@@ -10029,6 +10048,39 @@ impl Broker {
                 fingerprint: end,
             },
         );
+    }
+
+    /// The wait recorded by [`Self::worker_left_to_unsandboxed_command`].
+    fn sandboxed_worker_wait(&self) -> Option<i64> {
+        self.store_ref()
+            .meta_get(SANDBOXED_WORKER_WAIT_KEY)
+            .ok()
+            .flatten()
+            .and_then(|since| since.parse().ok())
+    }
+
+    /// Whether this command is sandboxed and leaves the due worker to one
+    /// that is not. The request stays durable. The wait is bounded, so a
+    /// repository used only from sandboxes still gets the lanes that work
+    /// there. A wait far past its end (or from another clock) belongs to
+    /// work that has since been served, and a new one starts.
+    fn worker_left_to_unsandboxed_command(&self, now: i64) -> bool {
+        if !crate::sandbox_context::current_process_sandboxed() {
+            return false;
+        }
+        match self.sandboxed_worker_wait().map(|since| now - since) {
+            Some(waited) if (0..SANDBOXED_WORKER_WAIT_MS).contains(&waited) => true,
+            Some(waited)
+                if (SANDBOXED_WORKER_WAIT_MS..4 * SANDBOXED_WORKER_WAIT_MS).contains(&waited) =>
+            {
+                false
+            }
+            // A wait that cannot be recorded would never end.
+            _ => self
+                .store_ref()
+                .meta_set(SANDBOXED_WORKER_WAIT_KEY, &now.to_string())
+                .is_ok(),
+        }
     }
 
     /// Whether pacing skips this admission: only soft lanes asked for it, the
@@ -16901,6 +16953,50 @@ mod tests {
             Some(&1),
             "{counters:?}"
         );
+    }
+
+    /// A worker started from a sandbox can close no session, so a sandboxed
+    /// command leaves it to another one, for a bounded time.
+    #[test]
+    fn a_sandboxed_command_leaves_the_worker_to_an_unsandboxed_one_for_a_while() {
+        const LEFT: &str = "worker_admission_left_to_unsandboxed";
+        let root = tempfile::tempdir().unwrap();
+        let (_storage, mut broker) = pacing_fixture_broker(root.path());
+        admission_counters(&mut broker, root.path());
+        idle_last_pass(&broker, now_ms());
+        std::thread::sleep(Duration::from_millis(2));
+        broker.request_checkout_retirement_run();
+
+        let wait_from = |broker: &Broker, age_ms: i64| {
+            broker
+                .store_ref()
+                .meta_set(SANDBOXED_WORKER_WAIT_KEY, &(now_ms() - age_ms).to_string())
+                .unwrap();
+        };
+        {
+            let _sandboxed = crate::sandbox_context::SandboxedOverride::set(true);
+            let counters = admission_counters(&mut broker, root.path());
+            assert_eq!(counters.get(LEFT), Some(&1), "{counters:?}");
+            assert!(!counters.contains_key("worker_admission_launch"));
+            let since = broker
+                .sandboxed_worker_wait()
+                .expect("the wait is recorded");
+            admission_counters(&mut broker, root.path());
+            assert_eq!(broker.sandboxed_worker_wait(), Some(since), "one wait");
+
+            // Nobody came: the sandboxed command starts it after all.
+            wait_from(&broker, SANDBOXED_WORKER_WAIT_MS + 1_000);
+            let counters = admission_counters(&mut broker, root.path());
+            assert!(!counters.contains_key(LEFT), "{counters:?}");
+            assert!(counters.contains_key("worker_admission_launch"));
+
+            // An old wait belonged to work that was served since.
+            wait_from(&broker, 5 * SANDBOXED_WORKER_WAIT_MS);
+            assert!(admission_counters(&mut broker, root.path()).contains_key(LEFT));
+        }
+        let counters = admission_counters(&mut broker, root.path());
+        assert!(!counters.contains_key(LEFT), "{counters:?}");
+        assert!(counters.contains_key("worker_admission_launch"));
     }
 
     #[test]
