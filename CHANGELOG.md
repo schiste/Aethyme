@@ -4,6 +4,16 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.278] - 2026-12-19
+
+Cleanup workers start where they can do their work, and landed sessions are no longer held by a command result that a restart lost.
+
+### Fixed
+
+- **A sandboxed command leaves the cleanup worker to another one** (#2444). A worker inherits its caller's sandbox, where it cannot list processes or write the Git directory, so it closed no session while it held the host's only slot. A sandboxed command now waits up to 15 minutes for an unsandboxed one to start the worker, then starts it itself.
+- **Landed sessions with a lost command outcome close** (#2445). This needs all of: the outcome dates from before the last restart, the broker removed the checkout with nothing unsaved in it, and the work is proven to be on the default branch. An ambiguous Git or GitHub write still holds its session.
+- **An unknown command outcome is asked about in every landed lane** (#2445). A session whose agent was recorded without a task lease used to skip the question.
+
 ## [0.8.277] - 2026-12-19
 
 Worktree folders carry the name you gave the session, and a main checkout that leaves its branch is reported.
