@@ -18,6 +18,33 @@ pub(super) fn call(root: &Path, r: Request, write: bool) -> Value {
     if matches!(r.operation.as_str(), "propose" | "link" | "transition") {
         return mutate(root, r, write);
     }
+    if r.operation == "obligations" || r.operation == "export" {
+        let Ok(items) = serde_json::from_str::<Vec<String>>(&r.request) else {
+            return error("invalid");
+        };
+        if items.len() > 256 || items.iter().any(|s| s.len() > 512) {
+            return error("invalid");
+        }
+        let output = if r.operation == "obligations" {
+            crate::explore::knowledge::maintenance::review(root, &items, r.noop_reason.as_deref())
+        } else {
+            crate::explore::knowledge::collections::export(
+                root,
+                &r.revision,
+                &items.into_iter().collect(),
+            )
+        };
+        let Ok(result) = output else {
+            return error("unavailable");
+        };
+        if r.operation == "obligations" && result["revision"] != r.revision {
+            return error("stale");
+        }
+        if result.to_string().len() > 49152 {
+            return error("invalid");
+        }
+        return json!({"schema_version":1,"ok":true,"status":if result["pending"].as_u64().unwrap_or_default()>0{"partial"}else{"ok"},"revision":r.revision,"result":result,"next_cursor":null});
+    }
     let op = match r.operation.as_str() {
         "context" => "reading-list",
         "explain" => "why",
@@ -90,7 +117,17 @@ fn mutate(root: &Path, r: Request, write: bool) -> Value {
         return error("denied");
     }
     let _span = crate::phase_spans::span("knowledge_mutation");
-    match store::mutate(root, &request, false) {
+    let Ok(snapshot) = store::load(root) else {
+        return error("unavailable");
+    };
+    if snapshot.revision == request.expected_revision
+        && !super::protected::allowed(&snapshot, &request.changes[0])
+    {
+        return error("denied");
+    }
+    let stale = snapshot.revision != request.expected_revision;
+    match store::mutate(root, &request, stale) {
+        Ok(receipt) if stale && !receipt.duplicate => error("stale"),
         Ok(receipt) => {
             json!({"schema_version":1,"ok":true,"status":"ok","revision":receipt.revision,"next_cursor":null,"result":{"duplicate":receipt.duplicate,"bytes_written":receipt.bytes_written}})
         }

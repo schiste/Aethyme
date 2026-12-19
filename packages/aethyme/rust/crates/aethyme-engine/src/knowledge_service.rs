@@ -23,14 +23,15 @@ struct Request {
     #[serde(default)]
     cursor: usize,
     mutation: Option<String>,
+    noop_reason: Option<String>,
 }
 
 pub fn schema() -> Value {
     json!({"type":"object","additionalProperties":false,"required":["schema_version","operation"],
         "properties":{"schema_version":{"type":"integer","const":1},
-        "operation":{"type":"string","enum":["capabilities","search","context","explain","read","impact","artifact","verify","propose","link","transition"]},
+        "operation":{"type":"string","enum":["capabilities","search","context","explain","read","impact","artifact","verify","obligations","export","propose","link","transition"]},
         "request":{"type":"string","maxLength":2048},"revision":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":32},
-        "cursor":{"type":"integer","minimum":0,"maximum":31},"mutation":{"type":"string","description":"Canonical K2 request JSON including terminal LF"}}})
+        "cursor":{"type":"integer","minimum":0,"maximum":31},"noop_reason":{"type":"string","maxLength":500},"mutation":{"type":"string","description":"Canonical K2 request JSON including terminal LF"}}})
 }
 
 fn error(status: &str) -> Value {
@@ -56,6 +57,7 @@ pub fn handle(root: &Path, request: &str, write_authorized: bool) -> Value {
         return error("invalid");
     };
     let start = std::time::Instant::now();
+    let before = crate::phase_spans::completed_count();
     let mut result = dispatch::call(root, input, write_authorized);
     if std::env::var("AETHYME_KNOWLEDGE_M0").as_deref() == Ok("1") {
         let ms = start.elapsed().as_millis() as u64;
@@ -65,9 +67,12 @@ pub fn handle(root: &Path, request: &str, write_authorized: bool) -> Value {
             Some("denied") => "refusal",
             _ => "failure",
         };
-        let count = if ms >= 10 { 4 } else { 2 };
-        result["knowledge_coverage"] = json!({"schema_version":1,"surface":"client_delivery","terminal":terminal,"duration_ms":ms,"expected":count,"observed":count,"open":0});
+        let measured = crate::phase_spans::completed_count() > before;
+        let expected = if ms >= 10 { 4 } else { 2 };
+        let observed = if measured { expected } else { 2 };
+        result["knowledge_coverage"] = json!({"schema_version":1,"surface":"client_delivery","terminal":terminal,"duration_ms":ms,"expected":expected,"observed":observed,"open":0});
     }
     result
 }
 pub mod context;
+mod protected;

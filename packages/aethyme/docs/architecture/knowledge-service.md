@@ -71,3 +71,37 @@ output under the existing broker view lock. M0 spans are
 knowledge_task_context, knowledge_scope_capture and knowledge_hook_delta.
 Test the enabled paths only with synthetic local inputs and independent
 Playground tasks. Concurrent delivery and overhead require host validation.
+
+## Maintenance and collection boundaries (#2487 and #2488)
+
+With K6_AUTO enabled, commit, advance, submit and finish inspect the session
+diff against its recorded base. The knowledge_maintenance span and attachment
+record elapsed time, pending count and reviewed path count. Warnings advise
+review only. K5 checks remain authoritative. For CI use operation obligations
+and a pinned revision, with request containing a JSON-encoded list of changed
+paths. Save the local result with the candidate and proposed edits. An optional
+noop_reason (12–500 characters) can explain an unmatched refactor. The
+result can acknowledge the reason but cannot clear identified obligations
+or authorize publication. Record that rationale with the reviewed change.
+Check documentation, terminology, acceptance evidence, decisions and lessons.
+Unresolved aliases and unmapped changes need a human. No autonomous source
+edits or implicit approvals occur.
+
+Only isolated, advisory draft proposals, references among advisory drafts
+and draft-to-review transitions are accepted by the writer. Approved facts,
+strategies and policy changes require a separate authenticated review path.
+These restrictions are additive to K5.
+
+Host code may supply explicit namespace grants to collections::resolve for
+public, companion, local or ephemeral inputs. Never deserialize grants from
+a client. Qualified terms use namespace::ID. External ADR, OpenSpec and task
+identifiers use existing external terms. No companion is required for public
+reads. Remove the grant to revoke access. No cached entries survive a call.
+
+Export takes a JSON-encoded list of up to 16 public IDs and returns selected
+source citations with a manifest digest. Verify before use with verify_export
+against the pinned source. A changed revision, digest or visibility requires
+a new projection. Keep exports local. Collection, export and obligation spans
+are knowledge_collection, knowledge_export and knowledge_obligations.
+Replay M1 labelled changes before activation. Synthetic tests cannot establish
+correct classification or absence of production boundary violations.

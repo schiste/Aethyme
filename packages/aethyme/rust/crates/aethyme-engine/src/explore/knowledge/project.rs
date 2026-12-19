@@ -5,6 +5,9 @@ use aethyme_graph_schema::knowledge::{
 };
 
 pub(super) fn visible(snapshot: &Snapshot) -> Catalog {
+    scoped(snapshot, Visibility::Public)
+}
+pub(super) fn scoped(snapshot: &Snapshot, clearance: Visibility) -> Catalog {
     let _span = span("knowledge_visibility");
     let mut catalog = Catalog::default();
     let domains = snapshot
@@ -27,7 +30,7 @@ pub(super) fn visible(snapshot: &Snapshot) -> Catalog {
         let Ok((policy, _)) = domains::resolve(&domains, home) else {
             continue;
         };
-        if policy.denied.is_empty() && resource.visible(policy.visibility, Visibility::Public) {
+        if policy.denied.is_empty() && resource.visible(policy.visibility, clearance) {
             permitted.insert(id.clone());
         }
     }

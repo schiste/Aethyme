@@ -81,3 +81,5 @@ pub(crate) fn run(
     output["observability"] = json!({"samples":catalog.facts.len(),"omitted_inputs":catalog.skipped,"incomplete":catalog.incomplete,"commits":catalog.commits,"duration_us":started.elapsed().as_micros(),"cache":"none","graph":"unverified","judged_recall":null});
     Ok(output)
 }
+pub mod collections;
+pub mod maintenance;
