@@ -1621,6 +1621,75 @@ fn the_landing_proof_skips_the_unsubmitted_commit_count_the_proof_never_reads() 
     assert_eq!(counted("head_delivery_unsubmitted_count_skipped"), 1);
 }
 
+/// The landing proof is decided on the fetched default branch alone, so the
+/// frozen integration branch and the primary checkout are not searched.
+#[test]
+fn the_landing_proof_searches_only_the_default_branch() {
+    let (repo, git) = landing_fixture();
+    git(&["remote", "add", "origin", "."]);
+    let storage = crate::test_storage::TestStorage::new();
+    let mut broker = storage.open(repo.path()).unwrap();
+    let session = broker.start_worktree("default-only", None).unwrap();
+    let worktree = Path::new(&session.worktree_path);
+    let work_git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(worktree)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}");
+    };
+    std::fs::write(worktree.join("feature.txt"), "work\n").unwrap();
+    work_git(&["add", "feature.txt"]);
+    work_git(&["commit", "-qm", "feature"]);
+    let checkout = crate::GitRepo::discover(worktree).unwrap();
+    let head = checkout.head_commit().unwrap();
+    // Three different tips: integration, the default branch holding a squash
+    // of the work, and a primary checkout on neither.
+    git(&["checkout", "-q", "-b", "frozen"]);
+    git(&["commit", "--allow-empty", "-qm", "frozen integration"]);
+    git(&["update-ref", "refs/heads/aethyme/integration", "HEAD"]);
+    git(&["checkout", "-q", "main"]);
+    std::fs::write(repo.path().join("feature.txt"), "work\n").unwrap();
+    git(&["add", "feature.txt"]);
+    git(&["commit", "-qm", "squash"]);
+    let squash = git(&["rev-parse", "HEAD"]);
+    git(&["update-ref", "refs/remotes/origin/main", &squash]);
+    git(&[
+        "symbolic-ref",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main",
+    ]);
+    git(&["checkout", "-q", "--detach", "HEAD~1"]);
+    git(&["commit", "--allow-empty", "-qm", "elsewhere"]);
+
+    let searches = crate::representation::test_landing_search_calls;
+    let before = searches();
+    let proof = broker
+        .head_delivery_for_landing(&session, &checkout, &head, &[])
+        .unwrap();
+    let landing = proof.default_landing.expect("the squash landed the work");
+    assert_eq!(landing.landed_by.as_deref(), Some(squash.as_str()));
+    assert!(!proof.on_remote_default, "a squash is not ancestry");
+    assert_eq!(searches(), before + 1, "only the default branch");
+
+    // A commit the default branch does not hold is still not landed.
+    std::fs::write(worktree.join("later.txt"), "unlanded\n").unwrap();
+    work_git(&["add", "later.txt"]);
+    work_git(&["commit", "-qm", "later"]);
+    let moved = checkout.head_commit().unwrap();
+    let before = searches();
+    let proof = broker
+        .head_delivery_for_landing(&session, &checkout, &moved, &[])
+        .unwrap();
+    assert!(proof.default_landing.is_none() && !proof.on_remote_default);
+    assert_eq!(searches(), before + 1, "only the default branch");
+}
+
 /// The integration branch is a frozen ref that falls ever further behind the
 /// default branch; the finish count must not walk and patch-hash all of that
 /// distance (it ran ten minutes on a 29,000-commit gap).
