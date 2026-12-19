@@ -26,7 +26,13 @@ pub(super) fn load(root: &Path) -> Result<Snapshot> {
         });
     }
     let bytes = read_file(root, &pointer)?;
-    let manifest: Manifest = codec::read(&bytes)?;
+    from_blobs(&bytes, |name| read_file(root, &dir.join(name)))
+}
+
+/// Rebuild from exact Git blobs without materializing another checkout.
+pub fn from_blobs(bytes: &[u8], mut blob: impl FnMut(&str) -> Result<Vec<u8>>) -> Result<Snapshot> {
+    let manifest: Manifest = codec::read(bytes)?;
+    let mut budget = 128 * 1024 * 1024usize;
     if manifest.schema_version != VERSION {
         return Err("upgrade client before opening authoritative inputs".into());
     }
@@ -35,7 +41,10 @@ pub(super) fn load(root: &Path) -> Result<Snapshot> {
         if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("invalid shard digest".into());
         }
-        let shard = read_file(root, &dir.join(format!("{hash}.jsonl")))?;
+        let shard = blob(&format!("{hash}.jsonl"))?;
+        budget = budget
+            .checked_sub(shard.len())
+            .ok_or("knowledge snapshot exceeds read budget")?;
         if codec::digest(&shard) != *hash || shard.is_empty() {
             return Err("edited or empty shard".into());
         }
@@ -54,7 +63,7 @@ pub(super) fn load(root: &Path) -> Result<Snapshot> {
     let snapshot = Snapshot {
         entries,
         manifest,
-        revision: codec::digest(&bytes),
+        revision: codec::digest(bytes),
     };
     snapshot.validate()?;
     Ok(snapshot)
