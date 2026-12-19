@@ -662,6 +662,9 @@ pub(super) fn command_metric_line(
 ) -> String {
     details.insert("session_id".into(), serde_json::json!(session_id));
     details.insert("attribution".into(), attribution);
+    if let Some(key) = super::scorecard::recording_key() {
+        details.insert("measurement_cohort".into(), key.into());
+    }
     let outcome = if details.contains_key("interrupted") {
         "interrupted"
     } else {

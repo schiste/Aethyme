@@ -71,6 +71,56 @@ The command records `metrics_command_history`, `metrics_gate_history`,
 boundary and missing-history checks with
 `packages/aethyme/scripts/with-host-capacity.sh --units 2 -- cargo test --locked -j1 --manifest-path packages/aethyme/rust/Cargo.toml -p aethyme-broker --lib metric_window`.
 
+## Pinned operator scorecard (M0, opt-in)
+
+Use `broker advanced metrics --scorecard '<json>' --format json` for a
+sanitized export, or omit the format for a short local comparison. This
+reader has no network or publication step. It requires the complete M0
+producer set. Existing hourly metrics keep their normal arguments.
+
+For a controlled Playground run, opt in only in the measured subprocesses.
+
+```sh
+export AETHYME_KNOWLEDGE_M0=1
+export AETHYME_MEASUREMENT_COHORT='{"fixture":"playground-rev-1","host":"small","workload":"warm","domain":"docs","concurrency":"1"}'
+```
+
+Record the exact fixture revision, host profile, workload, logical domain
+and concurrency band. All five are required. The writer stores only a local
+fingerprint in `measurement_cohort`. Malformed labels are ignored by the
+writer and never block work. The reader needs one common cohort and command
+for both periods. The issued version can vary. This example uses illustrative
+UTC millisecond boundaries and versions. Substitute the actual measurements.
+
+```sh
+aethyme broker advanced metrics --format json --scorecard '{
+  "command":"status",
+  "cohort":{"fixture":"playground-rev-1","host":"small","workload":"warm","domain":"docs","concurrency":"1"},
+  "baseline":{"from_ms":1790000000000,"until_ms":1790003600000,"version":"0.8.277"},
+  "candidate":{"from_ms":1790003600000,"until_ms":1790007200000,"version":"0.8.278"}
+}'
+```
+
+The `aethyme.broker.scorecard/v1` export includes sample counts, known
+session counts, success rates, wall latency, observed and expected event
+counts, exclusive stage totals, and observed resource samples. Unmeasured
+quality and absent RSS are unknown. Repository gate and cache counts have
+their own coverage. They are context for diagnosis and never enter cohort
+deltas. The query has a `metrics_scorecard` span and `query_us` cost.
+No raw event payloads, commands, cohort labels, paths or identities are
+copied to the export. Keep exported files separate from the source log.
+The existing `[retention].command_metrics_days` controls source retention.
+
+Compare only equal-length disjoint past windows. p95 requires 20 samples
+per period, p99 requires 100. Incomplete history, missing cohort evidence,
+missing spans or different observed stage sets give a null comparison with
+`refused_reason`. Consumers must inspect that field. Per-owner changes are
+mean milliseconds per call. The largest positive change suggests a place
+to investigate, without implying causation. Reproduce the injected Git
+slowdown, refusal and privacy cases with the metric window test command
+above, substituting `scorecard` for `metric_window`. Disable by unsetting
+both variables. Existing retained rows remain readable.
+
 ## Session coordination consumers
 
 Routine `broker status --json` in a registered worktree and
