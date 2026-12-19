@@ -14,25 +14,29 @@ pub(super) fn monitor(root: &Path, r: &Request) -> Value {
         let partial = result["reasons"].as_array().is_none_or(|a| !a.is_empty());
         (result, partial)
     } else {
-        let rows = window(root).unwrap_or_default();
-        let mid = rows.len() / 2;
-        let a = aggregate(&rows[..mid]);
-        let b = aggregate(&rows[mid..]);
-        let delta = a["mean_ms"]
-            .as_f64()
-            .zip(b["mean_ms"].as_f64())
-            .map(|(a, b)| b - a);
-        let partial = delta.is_none()
-            || a["unknown"] != 0
-            || b["unknown"] != 0
-            || a["attribution_samples"] != a["samples"]
-            || b["attribution_samples"] != b["samples"];
-        (
-            json!({"baseline":a,"candidate":b,"delta_ms":delta}),
-            partial,
-        )
+        comparison(window(root).as_deref())
     };
     json!({"schema_version":1,"ok":true,"revision":snapshot.revision,"status":if partial{"partial"}else{"ok"},"next_cursor":null,"result":result})
+}
+
+fn comparison(rows: Option<&[Value]>) -> (Value, bool) {
+    let absent = rows.is_none();
+    let rows = rows.unwrap_or_default();
+    let (a, b) = rows.split_at(rows.len() / 2);
+    let baseline = aggregate(a);
+    let candidate = aggregate(b);
+    let delta = baseline["mean_ms"]
+        .as_f64()
+        .zip(candidate["mean_ms"].as_f64())
+        .map(|(a, b)| b - a);
+    let partial = [&baseline, &candidate]
+        .iter()
+        .any(|w| w["reasons"].as_array().is_none_or(|v| !v.is_empty()));
+    (
+        json!({"baseline":baseline,"candidate":candidate,"delta_ms":delta,
+       "log_status": if absent {"unavailable"} else if rows.is_empty() {"empty"} else {"observed"}}),
+        partial,
+    )
 }
 
 /// Read the tail only. Never return user labels, session identifiers or raw rows.
@@ -117,98 +121,97 @@ fn add_partition(
     Some(())
 }
 
+// The engine recorder always records enrollment. Compaction retains either
+// the count (sub-millisecond) or duration. A command label alone is ambiguous.
+fn engine_row(metric: &Value) -> bool {
+    let Some(command) = metric["command"].as_str() else {
+        return false;
+    };
+    matches!(
+        command.split('.').next(),
+        Some("explore" | "graph" | "task" | "query" | "facts" | "analyze")
+    ) && ["phase_timings_ms", "phase_counts"].iter().any(|field| {
+        metric[*field]["engine_metric_enrollment"]
+            .as_u64()
+            .is_some_and(|n| n > 0)
+    })
+}
+
 fn aggregate(rows: &[Value]) -> Value {
     let mut observed = 0u64;
     let mut expected = 0u64;
-    let mut samples = 0;
-    let mut elapsed = 0.0;
+    let mut samples = 0usize;
+    let mut elapsed = 0u64;
+    let mut engine_samples = 0usize;
+    let mut engine_ms = 0u64;
     let mut totals = std::collections::BTreeMap::new();
     let mut attribution_samples = 0usize;
+    let mut partition_ms = 0u64;
+    let mut reasons = std::collections::BTreeSet::new();
     for metric in rows {
         let row = &metric["knowledge_coverage"];
         if row["schema_version"] == 1
-            && let (Some(ms), Some(n), Some(m)) = (
+            && let (Some(ms), Some(n), Some(m), Some(open)) = (
                 row["duration_ms"].as_u64(),
                 row["observed"].as_u64(),
                 row["expected"].as_u64(),
+                row["open"].as_u64(),
             )
             && matches!(m, 2 | 4)
             && n <= m
+            && metric["duration_ms"].as_u64() == Some(ms)
+            && let Some(next_elapsed) = elapsed.checked_add(ms)
         {
+            if open > 0 {
+                reasons.insert("open_events");
+            }
             if add_partition(&mut totals, metric, ms).is_some() {
                 attribution_samples += 1;
+                partition_ms += ms;
+            }
+            if engine_row(metric) {
+                engine_samples += 1;
+                engine_ms += ms;
             }
             samples += 1;
-            elapsed += ms as f64;
+            elapsed = next_elapsed;
             observed += n;
             expected += m;
         }
     }
-    let mean = (samples > 0).then(|| elapsed / samples as f64);
+    let mean = (samples > 0).then(|| elapsed as f64 / samples as f64);
     let coverage = (expected > 0).then(|| observed as f64 / expected as f64);
-    json!({"samples":samples,"unknown":rows.len()-samples,"coverage":coverage,"mean_ms":mean,
+    // All valid durations stay in the denominator, even without a partition.
+    let attributed = partition_ms - totals.get("unknown").copied().unwrap_or_default();
+    let unknown = elapsed - attributed;
+    let wall = (elapsed > 0 && attribution_samples > 0).then(|| attributed as f64 / elapsed as f64);
+    if samples == 0 {
+        reasons.insert("no_samples");
+    }
+    if rows.len() != samples {
+        reasons.insert("missing_or_invalid_events");
+    }
+    if observed < expected {
+        reasons.insert("event_gap");
+    }
+    if samples > attribution_samples {
+        reasons.insert("missing_or_invalid_partition");
+    }
+    if elapsed == 0 && samples > 0 {
+        reasons.insert("zero_elapsed");
+    }
+    if unknown > 0 {
+        reasons.insert("unattributed_wall_time");
+    }
+    json!({"samples":samples,"unknown":rows.len()-samples,"coverage":coverage,"event_coverage":coverage,
+        "mean_ms":mean,"elapsed_ms":(samples>0).then_some(elapsed),
+        "wall_time_coverage":wall,"attributed_ms":(attribution_samples>0).then_some(attributed),
+        "unknown_ms":(samples>0).then_some(unknown),"reasons":reasons,
+        "engine_status":if engine_samples>0 {"observed"}else{"no_engine_samples"},
+        "engine_samples":engine_samples,"engine_mean_ms":(engine_samples>0).then(|| engine_ms as f64/engine_samples as f64),
         "attribution_samples":attribution_samples,
         "exclusive_wall_ms":(attribution_samples > 0).then_some(totals)})
 }
 
 #[cfg(test)]
-#[test]
-fn omissions_are_unknown() {
-    let result = aggregate(&[
-        Value::Null,
-        json!({"knowledge_coverage":{"schema_version":1,"duration_ms":100,"expected":4,"observed":2,"secret":"not returned"}}),
-    ]);
-    assert_eq!(
-        result,
-        json!({"samples":1,"unknown":1,"coverage":0.5,"mean_ms":100.0,"attribution_samples":0,"exclusive_wall_ms":null})
-    );
-    assert!(aggregate(&[])["coverage"].is_null());
-}
-
-#[cfg(test)]
-fn metric() -> Value {
-    json!({"duration_ms":10,"knowledge_coverage":{"schema_version":1,"duration_ms":10,"observed":2,"expected":2},
-        "latency_attribution":{"schema_version":1,"elapsed_ms":10,"censored_spans":0,"dropped_spans":0,
-            "critical_path_intervals":[{"operation":"private"}],"exclusive_wall_ms":{"git":8,"unknown":2}}})
-}
-
-#[cfg(test)]
-#[test]
-fn partitions_are_sparse_and_do_not_disclose_dimensions() {
-    let mut idle = metric();
-    idle["latency_attribution"]["exclusive_wall_ms"] = json!({"unknown":10});
-    let result = aggregate(&[metric(), idle, metric()]);
-    assert_eq!(result["attribution_samples"], 3);
-    assert_eq!(result["exclusive_wall_ms"], json!({"git":16,"unknown":14}));
-    assert!(!result.to_string().contains("private"));
-}
-
-#[cfg(test)]
-#[test]
-fn reject_invalid_partitions_without_losing_coverage_or_leaking_partial_totals() {
-    for (path, value) in [
-        ("/duration_ms", json!(9)),
-        ("/latency_attribution/schema_version", json!(2)),
-        ("/latency_attribution/elapsed_ms", json!(9)),
-        ("/latency_attribution/censored_spans", json!(1)),
-        ("/latency_attribution/dropped_spans", Value::Null),
-        ("/latency_attribution/dropped_spans", json!(1)),
-        (
-            "/latency_attribution/exclusive_wall_ms",
-            json!({"private":9,"unknown":1}),
-        ),
-        ("/latency_attribution/exclusive_wall_ms", json!({"git":10})),
-        (
-            "/latency_attribution/exclusive_wall_ms",
-            json!({"git":u64::MAX,"unknown":11}),
-        ),
-        ("/latency_attribution/exclusive_wall_ms/unknown", json!(1)),
-    ] {
-        let mut bad = metric();
-        *bad.pointer_mut(path).unwrap() = value;
-        let result = aggregate(&[metric(), bad]);
-        assert_eq!(result["samples"], 2);
-        assert_eq!(result["attribution_samples"], 1, "{path}");
-        assert_eq!(result["exclusive_wall_ms"], json!({"git":8,"unknown":2}));
-    }
-}
+mod tests;

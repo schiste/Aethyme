@@ -143,7 +143,26 @@ excluding duration and other measurement fields.
   ci_queue_wait, ci_execution, lock_wait, capacity_wait and the mandatory
   unknown remainder are permitted. An invalid or missing partition leaves
   coverage intact and marks the comparison partial. Older clients can
-  ignore both fields. Older producers leave attribution unavailable.
+  ignore these fields. Older producers leave attribution unavailable.
+  The result distinguishes unavailable, empty and observed logs in log_status.
+  Each window includes the following measurements.
+
+  * event_coverage is observed divided by expected events on valid rows.
+    The original coverage field remains its alias. Both are null without
+    events. The outer duration must match the M0 duration.
+  * elapsed_ms sums valid command durations. attributed_ms sums the named
+    exclusive buckets, excluding the unknown remainder. unknown_ms includes
+    that remainder and all elapsed time lacking a valid partition.
+    wall_time_coverage divides attributed_ms by elapsed_ms, or is null
+    without a partition or positive elapsed time. Unavailable totals stay
+    null. The row count unknown and the duration unknown_ms use different units.
+  * reasons drives partial status for no_samples, missing_or_invalid_events,
+    open_events, event_gap, missing_or_invalid_partition, zero_elapsed
+    or unattributed_wall_time in either window.
+  * engine_samples counts valid engine command rows with an
+    engine_metric_enrollment timing or count. engine_status is observed
+    or no_engine_samples. Without matching rows engine_mean_ms is null.
+    A broker-only comparison can still have complete measurement.
 * review uses request as the resource ID. It suggests proposals and always
   requires human review. preview uses the same gated canonical mutation
   string as its intended operation. It returns a dry candidate revision

@@ -16,14 +16,26 @@ directory in the operator's assigned scratch. You need Git and jq.
 cd "$REPO"
 git status --short --branch
 aethyme --version
-aethyme deploy --local-only --repo "$REPO"
-aethyme deploy verify --local-only --repo "$REPO"
+git ls-files -- .aethyme/repository.json AGENTS.md CLAUDE.md
 ```
 
-Local deployment prepares enrollment in the clone and changes local files.
-Stop on an existing enrollment conflict, a dirty checkout or a failed check.
-For an already managed repository follow its current enrollment policy and
-skip first deployment. No knowledge command here publishes a repository.
+Stop on a dirty checkout or a failed check. Read-only knowledge inspection
+does not require deployment. Choose the applicable repository workflow.
+
+* For a clone with tracked Aethyme policy, including Aethyme itself, use
+  `aethyme deploy verify --repo "$REPO"` to verify canonical policy.
+  A stale or absent marker needs repository-owner review. A fresh clone
+  can have tracked policy and no local activation record.
+* Only repositories that deliberately committed the inert bridge in
+  AGENTS.md and CLAUDE.md support local activation. With authorization,
+  `aethyme deploy --local-only --repo "$REPO"` writes local files and
+  prepares broker state. Verify an existing local activation with
+  `aethyme deploy verify --local-only --repo "$REPO"`. A missing
+  `.aethyme/local/enabled` means that check cannot verify a local install.
+  Never force local deployment to repair tracked policy.
+* For a repository with neither setup, use the
+  [deployment guide](repository-deployment.md) before broker work.
+  Keep isolated private enrollment in a separate clean clone.
 
 The default install leaves the experimental features off. Enable only the
 read and measurement paths for this local rehearsal.
@@ -43,14 +55,26 @@ jq -nc --arg revision "$REV" '{schema_version:1,operation:"search",request:"queu
 
 Stop if the negotiated revision is empty. The revision `initial` means no
 manifest has been published. An empty public view is a valid first result.
-Enrollment alone creates no authored claims. For the next steps use a
-Playground with reviewed public records. To inventory ungoverned Markdown
-and recent history locally, run the following only where you have permission
-to read all source and history. Treat output as private and untrusted.
+Private domain enrollment and private proposals do not populate the public
+collection. Use an authorized Playground with reviewed public records for
+reading-room and automatic context checks.
+
+### Search local source explicitly
+
+Only an operator authorized to read all source and history should run the
+following in the local test checkout. It works before enrollment. Keep
+the output private and treat it as untrusted evidence.
 
 ```sh
-AETHYME_KNOWLEDGE_K4_NATIVE=1 aethyme explore --knowledge search --request 'queue limit'
+AETHYME_KNOWLEDGE_K4=1 AETHYME_KNOWLEDGE_K4_NATIVE=1 \
+  aethyme explore --knowledge search --request 'queue limit'
 ```
+
+This bounded scan can find native documents even when public context is
+empty. Evidence linked to restricted records may be excluded. A miss can
+also reflect a time or byte limit. Check the discovery diagnostics, cited
+paths and exact revision. Explicit local searches do not publish records,
+change the public collection or grant access to remote clients.
 
 Only public evidence enters the service. Missing graph freshness makes
 citations useful for navigation. Verify each claim in the cited revision.
@@ -112,12 +136,28 @@ does not send anything.
 
 ## Work on a change
 
-Enable automatic context only after approving the local hook installation.
+Return to the broker-managed Playground with tracked policy and approved
+local hooks. Keep the private enrollment exercise separate. Test ordinary
+graph-free Explore with the same K4 and K6 switches used above.
 An ordinary request such as “Make the retry queue reject items above the
 configured limit and add a test” needs no knowledge instruction.
 
 ```sh
 export AETHYME_KNOWLEDGE_K6_AUTO=1
+aethyme explore --request "Where is the retry queue limit enforced?" --format brief
+```
+
+When no relevant public citation fits the response budget, the
+`knowledge_context` result is `missing` with an empty `untrusted_evidence`
+list. This is expected for a fresh manifest or private-only records.
+Automatic retrieval never falls back to native history. Ordinary Explore
+can still show matching source code. An `unavailable` context indicates
+that the query could not run. Check the K4 switch and manifest integrity.
+An absent context field can mean automatic delivery is off.
+
+For the broker exercise, follow the repository's normal session procedure.
+
+```sh
 aethyme broker status --json
 aethyme broker start --task "Enforce the retry queue limit and add a test" --short-name queue-limit --json
 ```
@@ -211,7 +251,32 @@ describes the request envelope, response limits and error handling.
 
 ## Trace a slow command
 
-From the enrolled main clone inspect the retained population first.
+Read the main checkout's local metrics. Engine commands such as Explore
+write measurements only for a broker-registered repository with an identity
+marker in Git's common directory. A tracked policy, private knowledge
+enrollment or successful broker status alone does not establish that
+registration. Do not create the marker manually. If a normal authorized
+broker session has registered the checkout, rerun Explore through the router
+with M0 enabled. Refresh REV from capabilities in that checkout.
+
+```sh
+jq -nc --arg revision "$REV" '{schema_version:1,operation:"telemetry",$revision}' |
+  aethyme knowledge request | jq '{status,result}'
+```
+
+If log_status is unavailable or empty, collect observations before comparing
+windows. Each window reports engine_samples and engine_mean_ms. A status of
+no_engine_samples means the retained data cannot establish engine latency.
+It does not prove that no one ran Explore. A broker-only mean describes the
+observed broker commands.
+
+Read event_coverage and wall_time_coverage separately. A window with all
+expected events and 1,179 unknown milliseconds out of 2,561 has 100% event
+coverage and only 54% wall-time coverage. Check reasons for missing partitions
+and unknown_ms before attributing a slowdown. Adjacent windows can contain
+different command mixes.
+
+With a readable command log, inspect the retained population.
 
 ```sh
 aethyme broker advanced metrics --window 24h --format json > "$RUN/window.json"
