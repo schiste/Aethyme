@@ -1306,3 +1306,8 @@ fn rank(
 mod bm25f;
 #[cfg(test)]
 mod tests;
+
+pub(super) fn knowledge_paths(root: &Path, deadline: Instant) -> (Vec<String>, bool) {
+    let listing = list_files(root, deadline);
+    (listing.paths, listing.incomplete_reason.is_some())
+}

@@ -66,6 +66,7 @@ mod quoted_phrase;
 mod ranking;
 mod response;
 mod source_fallback;
+pub mod knowledge;
 mod surface_coverage;
 mod symbol_index;
 mod text_search;
