@@ -62,7 +62,12 @@ fn bounded_scan_reports_real_exclusions_without_false_completeness() {
     for i in 0..18 {
         fs::write(dir.join(format!("{i}.txt")), vec![b'a'; 256 * 1024]).unwrap();
     }
-    fs::write(dir.join("z-last.md"), "# Document limit\n").unwrap();
+    fs::write(
+        dir.join("z-last.md"),
+        "# Document limit\nUse a bounded reading allowance.\n",
+    )
+    .unwrap();
+    fs::write(dir.join("a.md"), "# Reading tips\nChoose an allowance.\n").unwrap();
     let mut catalog = Catalog::default();
     local::collect(
         &dir,
@@ -72,6 +77,10 @@ fn bounded_scan_reports_real_exclusions_without_false_completeness() {
         Instant::now() + Duration::from_secs(10),
     );
     assert!(catalog.incomplete);
+    assert_eq!(
+        rank::search(&catalog, "reading allowance", "search", 1)["citations"][0]["path"],
+        "z-last.md"
+    );
     assert!(catalog.scan.byte_limit > 0);
     assert!(catalog.scan.bytes_read <= 4 * 1024 * 1024);
     assert_eq!(

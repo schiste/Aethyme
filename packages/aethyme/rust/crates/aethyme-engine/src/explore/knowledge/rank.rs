@@ -12,18 +12,24 @@ fn matches(f: &Fact, q: &str, terms: &[&str], op: &str) -> usize {
     let text = format!("{} {} {} {}", item.title, item.path, item.id, item.text).to_lowercase();
     let hits = terms.iter().filter(|t| text.contains(**t)).count();
     let title = item.title.to_lowercase();
-    let heading = if title == q {
+    let relevance = if title == q {
         24
     } else if title.contains(q) {
-        10
+        16
+    } else if terms.len() > 1 && text.contains(q) {
+        12
     } else {
-        terms.iter().filter(|term| title.contains(**term)).count()
+        terms
+            .iter()
+            .filter(|term| title.contains(**term))
+            .count()
+            .min(8)
     };
     let reference = item.references.iter().any(|s| s.eq_ignore_ascii_case(q));
     usize::from(direct) * 100
         + usize::from(alias) * 80
         + usize::from(reference) * 50
-        + (hits + heading).min(29)
+        + (hits + relevance).min(29)
 }
 
 pub(super) fn citation(f: &Fact) -> Value {
