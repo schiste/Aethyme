@@ -34,7 +34,7 @@ fn entry(id: &str, path: &str) -> Entry {
     }
 }
 
-fn base() -> (Key, Snapshot) {
+pub(super) fn base() -> (Key, Snapshot) {
     let mut snap = Snapshot::default();
     snap.revision = "one".into();
     snap.entries.insert("root".into(), entry("root", "domain"));
