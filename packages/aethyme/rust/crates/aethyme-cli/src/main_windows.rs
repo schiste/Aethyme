@@ -23,6 +23,7 @@ fn main() -> ExitCode {
         "env" => env_unavailable(&args[1..]),
         "broker" | "certify" | "init" | "hook" | "plugin" | "update" | "self-update"
         | "upgrade" => broker_unavailable(),
+        "knowledge" => ExitCode::from(aethyme_engine::knowledge_service::run(&args[1..])),
         "explore" => run_explore(&args[1..]),
         "graph" => run_graph(&args[1..]),
         "deploy" => run_deploy(&args[1..]),

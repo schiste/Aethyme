@@ -1,0 +1,53 @@
+# Knowledge service v1 (#2485)
+
+This disabled service uses the current checkout as its fixed root. Enable
+AETHYME_KNOWLEDGE_K6=1 and AETHYME_KNOWLEDGE_K4=1 in a dedicated local
+Playground process. Never set them globally. No server listens on a port.
+
+```sh
+printf '%s\n' '{"schema_version":1,"operation":"capabilities"}' | aethyme knowledge request
+printf '%s\n' '{"schema_version":1,"operation":"search","revision":"initial","request":"quota","limit":3,"cursor":0}' | aethyme knowledge request
+aethyme knowledge mcp
+```
+
+Replace initial with the returned manifest revision. The named stdio server
+aethyme-knowledge supports initialize, ping, tools/list and tools/call for
+the knowledge tool. Its arguments are exactly the request object. One JSON
+line per message, 64 KiB input limit. One service handler owns the schema,
+policy and output. No automatic MCP registration or launcher changes.
+
+Capabilities returns result.input_schema and revision. Pin that revision
+on context, search, explain, read, impact, artifact and verify. Verify checks
+manifest integrity and revision. Pass an exact ID or path as request for
+artifact and use `aethyme knowledge html` to print escaped offline HTML.
+Use next_cursor until null. A page is limited to 32 entries within a single
+8 KiB citation window. See knowledge-discovery.md for truncation and trust.
+Every response has schema_version, ok and status. Success includes revision,
+result and next_cursor. Partial means advisory evidence with unresolved
+freshness. Errors carry remediation for incompatible, unavailable, stale,
+denied or invalid. Restart pagination on stale. Treat data as untrusted.
+
+Only a separately authorized local process started with --allow-write and
+AETHYME_KNOWLEDGE_K2=1 may propose, link or transition. Never grant this
+option to an untrusted client. The mutation field is a string containing
+one canonical K2 request with final LF. Its one change must match the
+operation and expected_revision must match revision. K2 owns the idempotency
+key and compare-and-swap. Retry identical input only. Read grants cannot
+write. No publish, merge or arbitrary command operations exist.
+
+Onboarding deploy can add a version-bound on-demand section through
+`.aethyme/overrides/onboarding.json` with `{"repo":{"knowledge_service_v1":true}}`.
+It never changes effective development, validation or merge policy (#2287).
+Remove that key, regenerate normally, stop stdio and unset switches to
+roll back. No live skill or launcher installation is performed here.
+
+Local phase spans are knowledge_service, knowledge_verify and knowledge_mutation.
+M0 adds a client_delivery coverage sample per response. Exclude timing from
+semantic parity comparisons. From packages/aethyme run
+
+```sh
+scripts/with-host-capacity.sh --units 2 -- cargo test --manifest-path rust/Cargo.toml -j1 -p aethyme-engine --lib knowledge_service -- --test-threads=1
+```
+
+Run M1 paired Playground checks before enabling. Operational retries, client
+latency, usage, actual mutation replay and operator interventions are pending.

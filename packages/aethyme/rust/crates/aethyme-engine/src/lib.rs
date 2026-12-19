@@ -27,3 +27,6 @@ pub mod store;
 pub mod task_cli;
 pub mod verify_targets_cli;
 pub mod workspace;
+
+/// Disabled knowledge protocol shared by CLI, MCP and local integrations.
+pub mod knowledge_service;

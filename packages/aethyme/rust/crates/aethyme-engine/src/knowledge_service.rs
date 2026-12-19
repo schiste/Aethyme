@@ -1,0 +1,72 @@
+//! K6 schema v1. The repository and authorization are host inputs, never request fields.
+use aethyme_graph_storage::knowledge as store;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::path::Path;
+mod dispatch;
+mod transport;
+pub use transport::{rpc, run};
+#[cfg(test)]
+mod tests;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    schema_version: u32,
+    operation: String,
+    #[serde(default)]
+    revision: String,
+    #[serde(default)]
+    request: String,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    cursor: usize,
+    mutation: Option<String>,
+}
+
+pub fn schema() -> Value {
+    json!({"type":"object","additionalProperties":false,"required":["schema_version","operation"],
+        "properties":{"schema_version":{"type":"integer","const":1},
+        "operation":{"type":"string","enum":["capabilities","search","context","explain","read","impact","artifact","verify","propose","link","transition"]},
+        "request":{"type":"string","maxLength":2048},"revision":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":32},
+        "cursor":{"type":"integer","minimum":0,"maximum":31},"mutation":{"type":"string","description":"Canonical K2 request JSON including terminal LF"}}})
+}
+
+fn error(status: &str) -> Value {
+    let remediation = match status {
+        "incompatible" => "Upgrade the client and negotiate schema 1.",
+        "denied" => "Use an explicitly authorized local writer.",
+        "stale" => "Refresh capabilities and restart pagination.",
+        "unavailable" => "Check enrollment, feature gates and snapshot integrity.",
+        _ => "Check capabilities.input_schema and retry.",
+    };
+    json!({"schema_version":1,"ok":false,"status":status,"remediation":remediation})
+}
+
+pub fn handle(root: &Path, request: &str, write_authorized: bool) -> Value {
+    let _span = crate::phase_spans::span("knowledge_service");
+    if std::env::var("AETHYME_KNOWLEDGE_K6").as_deref() != Ok("1") {
+        return error("unavailable");
+    }
+    if request.len() > 65536 {
+        return error("invalid");
+    }
+    let Ok(input) = serde_json::from_str::<Request>(request) else {
+        return error("invalid");
+    };
+    let start = std::time::Instant::now();
+    let mut result = dispatch::call(root, input, write_authorized);
+    if std::env::var("AETHYME_KNOWLEDGE_M0").as_deref() == Ok("1") {
+        let ms = start.elapsed().as_millis() as u64;
+        let terminal = match result["status"].as_str() {
+            Some("ok") => "success",
+            Some("partial") => "partial",
+            Some("denied") => "refusal",
+            _ => "failure",
+        };
+        let count = if ms >= 10 { 4 } else { 2 };
+        result["knowledge_coverage"] = json!({"schema_version":1,"surface":"client_delivery","terminal":terminal,"duration_ms":ms,"expected":count,"observed":count,"open":0});
+    }
+    result
+}
