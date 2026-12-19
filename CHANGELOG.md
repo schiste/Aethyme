@@ -4,6 +4,14 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.275] - 2026-12-19
+
+Re-verifying the closed-checkout index no longer walks the whole history for each session.
+
+### Performance
+
+- **A session's stored ancestors are found by session** (#2438). Saving a page of the closed-checkout index read each session's stored ancestors through the primary key, which narrows by namespace alone, so every row walked all 143,798 ancestor rows of the busiest repository. The query now names the existing session index: 16 rows fell from 530 ms to 0.3 ms at background priority. The rows returned are the same.
+
 ## [0.8.274] - 2026-12-19
 
 The cleanup worker reaches the default branch when it judges a merged session.
