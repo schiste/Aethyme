@@ -56,11 +56,14 @@ def fixture(delta=0.1):
         },
         "agent": {"decision": "accept"},
     }
+    repeat = report | {
+        "sentinel": report["sentinel"] | {"rows": [{"status": "pass", "cost_ratio": 0.96}]}
+    }
     return {
         "plan": plan,
         "baseline": receipt | {"baseline": 0.5},
         "run": receipt | {"report": report},
-        "verify": receipt | {"report": report | {"repeat": 2}},
+        "verify": receipt | {"report": repeat},
     }
 
 
@@ -112,3 +115,31 @@ def test_guardrails(tmp_path):
     assert execute(None, "observe", sentinel) == [
         {"severity": "fail", "samples": 30, "worst_ratio": 2, "row": 0}
     ]
+
+
+def test_baseline_requires_planned_candidate(tmp_path):
+    path = tmp_path / "ledger.db"
+    f = fixture()
+    f["baseline"]["candidate"] = "9" * 64
+    with pytest.raises(ValueError, match="candidate drift"):
+        cycle(path, f)
+    (row,) = execute(path, "history", {})
+    assert row["stage"] == "planned" and row["cost"] == 0
+
+
+@pytest.mark.parametrize("unknown", [None, ["cpu_ms"], []])
+def test_verification_requires_explicit_complete_measurements(tmp_path, unknown):
+    f = fixture()
+    profile = f["run"]["report"]["profile"]
+    profile.update(source="physical", qualified=True)
+    if unknown is not None:
+        profile["unknown_physical_metrics"] = unknown
+    result = cycle(tmp_path / "ledger.db", f)
+    assert result["verified_gain"] is (unknown == [])
+
+
+def test_different_metadata_cannot_replay_same_observation(tmp_path):
+    f = fixture()
+    f["verify"]["report"] = f["run"]["report"] | {"repeat": 99}
+    with pytest.raises(ValueError, match="replayed evidence"):
+        cycle(tmp_path / "ledger.db", f)

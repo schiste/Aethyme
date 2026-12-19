@@ -94,6 +94,10 @@ def judge(plan, report, baseline):
         "unknown": missing,
         "coverage": n / (n + missing) if n + missing else None,
         "guardrails_unknown": unknown,
-        "physical_unknown": profile["source"] != "physical" or profile["qualified"] is not True,
+        "physical_unknown": (
+            profile["source"] != "physical"
+            or profile["qualified"] is not True
+            or profile.get("unknown_physical_metrics") != []
+        ),
         "delta": metric["delta"],
     }

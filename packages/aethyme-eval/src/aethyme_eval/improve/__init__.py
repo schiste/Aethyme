@@ -134,6 +134,8 @@ def transition(state, action, data):
         or data["independent"] != plan["independent"]
     ):
         raise ValueError("drift")
+    if data["candidate"] != plan["candidate"]:
+        raise ValueError("candidate drift")
     p["cost"] += number(data["cost"])
     p["duration_ms"] += number(data["duration_ms"])
     if p["cost"] > plan["budget"] or p["duration_ms"] > plan["max_ms"]:
@@ -145,9 +147,8 @@ def transition(state, action, data):
         state["baseline"] = baseline
         p["stage"] = "baseline"
         return
-    if data["candidate"] != plan["candidate"]:
-        raise ValueError("candidate drift")
-    receipt = digest(data["report"])
+    families = ("sentinel", "retrieval", "maintenance", "profile", "agent")
+    receipt = digest({key: data["report"][key] for key in families})
     if receipt in state.setdefault("used", []):
         raise ValueError("replayed evidence")
     state["used"].append(receipt)

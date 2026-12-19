@@ -43,8 +43,9 @@ Use the same invocation with one action and one JSON object on stdin.
 2. baseline, run and verify take id, pin, the four digests, cost and
    duration_ms. Baseline adds the frozen primary baseline value. Run and
    verify add report. Use the same frozen evaluation environment for both,
-   with fresh independent observations. Exact duplicate report bytes after
-   JSON normalization are rejected. Digest matching detects drift, not
+   with fresh independent observations. Each receipt must match the planned
+   candidate digest, including baseline. Reusing the five normalized reports
+   with different top-level metadata is rejected. Digest matching detects drift, not
    forgery. Verify provenance and isolation separately before importing.
 3. compare takes id and pin after run. Verify follows compare. A post-release
    followup accepts another receipt after verification and records persistence.
@@ -73,7 +74,10 @@ blocks and missed violations. A positive primary interval must clear the
 frozen minimum gain with at least 30 pairs, full coverage and clear guardrails.
 Verify requires improvement on both observations. Simulated profiles can
 exercise dry outcomes but cannot establish a verified gain. Physical evidence
-requires source physical and qualified true on both runs.
+requires source physical, qualified true and an explicit empty
+unknown_physical_metrics array on both runs. These are assertions from the
+independent measurement environment. The ledger cannot certify the host or
+prove independence from report contents alone.
 
 History is a versioned local Chau7 projection with stage, attempt, duplicate
 count, cost, duration, coverage, unknowns, comparison, verification,
