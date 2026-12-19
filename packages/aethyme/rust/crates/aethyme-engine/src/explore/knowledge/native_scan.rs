@@ -9,6 +9,8 @@ pub(super) const TOTAL_LIMIT: u64 = 4 * 1024 * 1024;
 pub(super) struct Scan {
     #[serde(skip)]
     pub frequencies: [usize; 16],
+    #[serde(skip)]
+    pub indexed: bool,
     pub exact_path: bool,
     pub focused: bool,
     pub unparsed: usize,
@@ -86,7 +88,13 @@ pub(super) fn prioritize(paths: &mut Vec<String>, request: &str, operation: &str
 
 pub(super) fn eligible(path: &str, excluded: &BTreeSet<String>) -> bool {
     !excluded.contains(path)
-        && !path.contains("generated")
+        && (!path.contains("generated")
+            || (path.ends_with(".md")
+                && !path.ends_with(".generated.md")
+                && path.rsplit('/').next() != Some("generated.md")
+                && !path
+                    .rsplit_once('/')
+                    .is_some_and(|(dir, _)| dir.contains("generated"))))
         && [
             ".md", ".mdx", ".rst", ".txt", ".toml", ".yaml", ".json", ".rs", ".go", ".ts", ".js",
             ".swift", ".py",

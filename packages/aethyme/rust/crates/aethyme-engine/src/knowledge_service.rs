@@ -51,14 +51,20 @@ fn error(status: &str) -> Value {
 }
 
 pub fn handle(root: &Path, request: &str, write_authorized: bool) -> Value {
+    process(root, write_authorized, || {
+        if request.len() > 65536 {
+            return None;
+        }
+        serde_json::from_str(request).ok()
+    })
+}
+
+fn process(root: &Path, write_authorized: bool, decode: impl FnOnce() -> Option<Request>) -> Value {
     let _span = crate::phase_spans::span("knowledge_service");
     if std::env::var("AETHYME_KNOWLEDGE_K6").as_deref() != Ok("1") {
         return error("unavailable");
     }
-    if request.len() > 65536 {
-        return error("invalid");
-    }
-    let Ok(input) = serde_json::from_str::<Request>(request) else {
+    let Some(input) = decode() else {
         return error("invalid");
     };
     let start = std::time::Instant::now();

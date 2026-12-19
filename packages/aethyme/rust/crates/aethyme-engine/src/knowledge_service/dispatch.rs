@@ -73,12 +73,18 @@ pub(super) fn call(root: &Path, r: Request, write: bool) -> Value {
     {
         return error("invalid");
     }
-    let Ok(mut result) = crate::explore::knowledge::query(root, &r.request, op, 32) else {
-        return error("unavailable");
+    let mut result = match crate::explore::knowledge::run_pinned(
+        root,
+        &r.request,
+        op,
+        32,
+        false,
+        Some(&r.revision),
+    ) {
+        Ok(Some(result)) => result,
+        Ok(None) => return error("stale"),
+        Err(_) => return error("unavailable"),
     };
-    if result["revision"] != r.revision {
-        return error("stale");
-    }
     if r.operation == "review" {
         result["actions"] = json!(["propose"]);
         result["requires_human"] = json!(true);
