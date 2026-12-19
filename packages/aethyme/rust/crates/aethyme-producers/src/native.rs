@@ -74,3 +74,4 @@ fn kind(path: &str) -> &'static str {
     }
     "document"
 }
+pub mod history;
