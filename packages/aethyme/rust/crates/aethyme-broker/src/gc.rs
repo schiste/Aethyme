@@ -5579,7 +5579,10 @@ impl Broker {
         if let Some(namespace) = self.artifact_sweep_namespace.get() {
             return Ok(namespace.clone());
         }
-        let namespace = self.storage_context().artifact_sweep_namespace()?;
+        let namespace = {
+            let _span = crate::phase_telemetry::span("artifact_sweep_namespace_resolve");
+            self.storage_context().artifact_sweep_namespace()?
+        };
         let registration = self.store().register_artifact_sweep_namespace(&namespace)?;
         match registration {
             crate::broker::ArtifactSweepNamespaceRegistration::Registered => {
@@ -5624,6 +5627,7 @@ impl Broker {
     ) -> Result<Option<String>, BrokerOpError> {
         self.ensure_artifact_sweep_namespace()?;
         let key = self.artifact_sweep_key(legacy_key)?;
+        let _span = crate::phase_telemetry::span("artifact_sweep_meta_read");
         Ok(self.store().meta_get(&key)?)
     }
 
@@ -13559,7 +13563,10 @@ impl Broker {
     ) -> Result<(ArtifactSweepOutcome, usize), BrokerOpError> {
         let main_root = self.main_root().to_path_buf();
         let now = now_ms();
-        let (budget_ms, urgency) = self.artifact_sweep_budget(policy, scope);
+        let (budget_ms, urgency) = {
+            let _span = crate::phase_telemetry::span("artifact_sweep_budget_probe");
+            self.artifact_sweep_budget(policy, scope)
+        };
         // Below gate headroom, freeing space is the priority: lift the
         // unattended rate limit for this pass (priority stays lowered and the
         // memory/load back-off stays on). No-op without an installed pacer.

@@ -6285,12 +6285,16 @@ impl Broker {
         &mut self,
         deadline: Option<Instant>,
     ) -> Result<Option<crate::store::cleanup_cohort::CleanupCohortScanState>, BrokerOpError> {
-        let page = self.store().cleanup_cohort_scan_page(
-            crate::store::cleanup_cohort::CLEANUP_COHORT_NAMESPACE,
-            cleanup_cohort_scan_page_size(),
-            now_ms(),
-        )?;
+        let page = {
+            let _span = crate::phase_telemetry::span("cleanup_cohort_page");
+            self.store().cleanup_cohort_scan_page(
+                crate::store::cleanup_cohort::CLEANUP_COHORT_NAMESPACE,
+                cleanup_cohort_scan_page_size(),
+                now_ms(),
+            )?
+        };
         if !page.dirty_sessions.is_empty() {
+            let resolve = crate::phase_telemetry::span("cleanup_cohort_dirty_resolve");
             let mut dirty_rows = Vec::with_capacity(page.dirty_sessions.len());
             for dirty in &page.dirty_sessions {
                 if deadline_expired(deadline) {
@@ -6330,18 +6334,22 @@ impl Broker {
                     },
                 );
             }
+            drop(resolve);
             if dirty_rows.is_empty() {
                 return Ok(self.store().cleanup_cohort_scan_state(
                     crate::store::cleanup_cohort::CLEANUP_COHORT_NAMESPACE,
                 )?);
             }
-            let outcome = self.store().persist_cleanup_cohort_dirty_page(
-                crate::store::cleanup_cohort::CLEANUP_COHORT_NAMESPACE,
-                page.state.generation,
-                page.state.alias_refresh_generation,
-                &dirty_rows,
-                now_ms(),
-            )?;
+            let outcome = {
+                let _span = crate::phase_telemetry::span("cleanup_cohort_dirty_persist");
+                self.store().persist_cleanup_cohort_dirty_page(
+                    crate::store::cleanup_cohort::CLEANUP_COHORT_NAMESPACE,
+                    page.state.generation,
+                    page.state.alias_refresh_generation,
+                    &dirty_rows,
+                    now_ms(),
+                )?
+            };
             if outcome == crate::store::cleanup_cohort::CleanupCohortPersistOutcome::Changed {
                 return Ok(self.store().cleanup_cohort_scan_state(
                     crate::store::cleanup_cohort::CLEANUP_COHORT_NAMESPACE,
