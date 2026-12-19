@@ -11,6 +11,7 @@ use std::path::Path;
 mod apply;
 mod codec;
 mod disk;
+pub use disk::from_blobs;
 pub mod policy;
 pub mod reconcile;
 mod records;

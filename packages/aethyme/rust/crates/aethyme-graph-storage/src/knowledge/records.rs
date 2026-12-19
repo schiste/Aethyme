@@ -56,9 +56,14 @@ impl Snapshot {
 
     pub(super) fn shards(&mut self) -> Result<BTreeMap<String, Vec<u8>>> {
         let mut grouped = BTreeMap::<String, Vec<u8>>::new();
+        let mut budget = 128 * 1024 * 1024usize;
         for entry in self.entries.values() {
             let shard = grouped.entry(entry.domain()?.into()).or_default();
-            shard.extend(codec::line(entry)?);
+            let row = codec::line(entry)?;
+            budget = budget
+                .checked_sub(row.len())
+                .ok_or("knowledge snapshot exceeds read budget")?;
+            shard.extend(row);
             if shard.len() > 32 * 1024 * 1024 {
                 return Err("domain exceeds shard limit".into());
             }

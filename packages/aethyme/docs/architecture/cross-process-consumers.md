@@ -3170,6 +3170,42 @@ changed since review:
 - **Abandon.** `gc abandon` accepts schema 2, 3 and 4 journals, as it already
   did; only its help text said otherwise.
 
+### Exact candidate knowledge evidence (#2484)
+
+Contract decision: introduce
+
+With `AETHYME_KNOWLEDGE_K5=1`, submit checks governed trees and their
+bases using Git objects. This is disabled pending K4 and K5 qualification.
+The local `knowledge.candidate.v1` event stores base, commit, tree,
+ordered input digest and approved policy digest in the subject, manifest
+revisions, check times, rule findings and a list of gate receipts. Each
+receipt includes runner, definition, execution profile, class, duration,
+run ID, cache status and outcome. Missing evidence is explicitly absent.
+No event authorizes a later run. A rejected queue entry can include
+`knowledge_blocked` in its details. Phase spans are
+`knowledge_candidate_scope`, `knowledge_candidate_check` and `knowledge_ci`.
+
+The approved base gates declare runners by name using
+`knowledge-deterministic-`, `knowledge-threshold-` or `knowledge-rubric-`.
+Only matching, newly executed deterministic and threshold gates can
+support evidence. Each evidence ID names the gate. Its implementation
+revision must be the exact base or an input commit, distinct from the
+governed record revision. Rubrics require review. The provider ledger
+does not authenticate a human, so this adapter supplies no inferred
+approvals or exceptions. Protected changes stay blocked without a
+trusted human integration. A missing profile, host fault, cache hit,
+duplicate or stale run, policy or candidate mismatch cannot prove success.
+Only the submit process consumes fresh observations. No receipt is
+committed into its own subject.
+
+CI can call `Broker::verify_knowledge_ci` with expected head, base and
+merged tree. It submits again with cache bypass and refuses no-op or
+group results. Unset the variable to disable. Never rewrite a receipt.
+Re-run on the new base after a rebase. Run
+`packages/aethyme/scripts/with-host-capacity.sh --units 2 -- cargo test --manifest-path packages/aethyme/rust/Cargo.toml -p aethyme-broker --lib merge::knowledge`
+for local controls. Coverage on independent Playground merges, invalidation
+rates, cache benefit and human approval latency remain unmeasured.
+
 ### Unattended command-metrics trim (changed 2026-11-26)
 
 The `command_metrics_days` policy (default 30) was applied only by a reviewed
