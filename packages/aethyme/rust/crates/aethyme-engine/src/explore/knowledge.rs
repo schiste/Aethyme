@@ -83,3 +83,37 @@ pub(crate) fn run(
 }
 pub mod collections;
 pub mod maintenance;
+
+pub(crate) fn health(snapshot: &Snapshot) -> Value {
+    let catalog = project::visible(snapshot);
+    let mut ids = BTreeSet::new();
+    let mut current = 0usize;
+    let mut archived = 0usize;
+    let mut disputed = 0usize;
+    for fact in &catalog.facts {
+        if !ids.insert(&fact.item.id) {
+            continue;
+        }
+        if fact.item.historical {
+            archived += 1;
+        } else if fact.item.fields.contains_key("gap") {
+            disputed += 1;
+        } else if fact.authoritative {
+            current += 1;
+        }
+    }
+    let samples = ids.len();
+    let unknown = samples - current - archived - disputed;
+    let mut reasons = Vec::new();
+    if samples == 0 {
+        reasons.push("empty_public_view");
+    }
+    if unknown > 0 {
+        reasons.push("authority_or_source_unknown");
+    }
+    if disputed > 0 {
+        reasons.push("implementation_or_evidence_gap");
+    }
+    let coverage = (samples > 0).then(|| (samples - unknown) as f64 / samples as f64);
+    json!({"samples":samples,"current":current,"archived":archived,"unknown":unknown,"disputed":disputed,"coverage":coverage,"reasons":reasons})
+}

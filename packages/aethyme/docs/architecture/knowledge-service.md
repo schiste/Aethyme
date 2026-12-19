@@ -105,3 +105,42 @@ a new projection. Keep exports local. Collection, export and obligation spans
 are knowledge_collection, knowledge_export and knowledge_obligations.
 Replay M1 labelled changes before activation. Synthetic tests cannot establish
 correct classification or absence of production boundary violations.
+
+## Chau7 reading-room adapter (#2492)
+
+The consumer uses the same JSON request and response with collection public
+(default). Negotiate capabilities for each root and pin its revision. An
+incompatible response requires a matching binary and a new capability check.
+Treat partial as navigation only. An unavailable source is not an empty
+successful result. See knowledge-service-fixtures.json for deterministic
+schema examples on an empty offline Playground. Compare semantic fields,
+excluding duration and other measurement fields.
+
+* search, reading-list and neighborhood return results under result.citations.
+  Declared citations also include domain, audience, edition, summary and up
+  to twelve visible related IDs in relations. The client can resolve those
+  IDs with read on the same revision.
+* health counts public identities once across editions. Reasons explain
+  missing authority, incomplete evidence and empty selections.
+* telemetry reads at most 256 KiB and 128 lines from the local command
+  metrics tail. It compares two consecutive windows. Each reports samples,
+  unknown, mean_ms and coverage. delta_ms is candidate minus baseline. No
+  raw paths, labels or identifiers leave the aggregation. Rates and deltas
+  are null without observations. This is diagnostic only, never a paired
+  quality claim. The monitor span is knowledge_monitor.
+* review uses request as the resource ID. It suggests proposals and always
+  requires human review. preview uses the same gated canonical mutation
+  string as its intended operation. It returns a dry candidate revision
+  and byte estimate, without changing the selected manifest.
+* handoff requires an exact visible ID as request and an explicit target
+  string. It returns one citation, target, ID, pinned_revision and
+  executed false. It never sends anything. Validate the returned target
+  and manifest revision against the active client before separate approval.
+* cancelled true refuses work before touching the store. A client cancelling
+  a running read should close the short-lived request process and discard
+  its result. For writes interrupted in flight, recheck the manifest and
+  use only the exact original idempotency key and payload for reconciliation.
+
+The client needs no database access or separate index. Broker and live
+transport integration, actual transfer cost and paired Playground outcomes
+still require release qualification.

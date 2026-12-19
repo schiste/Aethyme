@@ -83,6 +83,13 @@ pub(super) fn search(c: &Catalog, request: &str, op: &str, limit: usize) -> Valu
             continue;
         }
         let mut row = citation(f);
+        if f.origin == "declared" {
+            row["domain"] = json!(f.item.fields.get("domain"));
+            row["audience"] = json!(f.item.fields.get("audience"));
+            row["edition"] = json!(f.item.anchor);
+            row["summary"] = json!(f.item.text.chars().take(180).collect::<String>());
+            row["relations"] = json!(f.item.references.iter().take(12).collect::<Vec<_>>());
+        }
         if let Some(kind) = f.item.fields.get("kind") {
             row["kind"] = json!(kind);
         }

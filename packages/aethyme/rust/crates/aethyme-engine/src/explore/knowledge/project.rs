@@ -65,6 +65,13 @@ pub(super) fn scoped(snapshot: &Snapshot, clearance: Visibility) -> Catalog {
             && !entry.node.partial
             && !historical;
         let mut fields = BTreeMap::new();
+        if let Some(home) = &entry.node.home {
+            fields.insert("domain".into(), home.clone());
+        }
+        fields.insert(
+            "audience".into(),
+            format!("{:?}", resource.lifecycle.visibility).to_lowercase(),
+        );
         if let Some(alternative) = resource.provenance.rejected_alternatives.first() {
             fields.insert("rejected".into(), alternative.chars().take(120).collect());
         }

@@ -4,6 +4,15 @@ pub(super) fn call(root: &Path, r: Request, write: bool) -> Value {
     if r.schema_version != 1 {
         return error("incompatible");
     }
+    if r.cancelled == Some(true) {
+        return error("cancelled");
+    }
+    if r.collection.as_deref().is_some_and(|s| s != "public") {
+        return error("denied");
+    }
+    if matches!(r.operation.as_str(), "telemetry" | "health") {
+        return super::operator::monitor(root, &r);
+    }
     if r.operation == "capabilities" || r.operation == "verify" {
         let _span = crate::phase_spans::span("knowledge_verify");
         let Ok(snapshot) = store::load(root) else {
@@ -13,9 +22,12 @@ pub(super) fn call(root: &Path, r: Request, write: bool) -> Value {
             return error("stale");
         }
         return json!({"schema_version":1,"ok":true,"status":"ok","revision":snapshot.revision,"next_cursor":null,
-            "result":{"input_schema":schema(),"write_authorized":write && std::env::var("AETHYME_KNOWLEDGE_K2").as_deref()==Ok("1"),"max_bytes":65536,"max_candidates":32,"server":"aethyme-knowledge"}});
+            "result":{"input_schema":schema(),"write_authorized":write && std::env::var("AETHYME_KNOWLEDGE_K2").as_deref()==Ok("1"),"max_bytes":65536,"max_candidates":32,"server":"aethyme-knowledge","collections":["public"],"features":["reading","health","telemetry","review","handoff"]}});
     }
-    if matches!(r.operation.as_str(), "propose" | "link" | "transition") {
+    if matches!(
+        r.operation.as_str(),
+        "propose" | "link" | "transition" | "preview"
+    ) {
         return mutate(root, r, write);
     }
     if r.operation == "obligations" || r.operation == "export" {
@@ -48,8 +60,8 @@ pub(super) fn call(root: &Path, r: Request, write: bool) -> Value {
     let op = match r.operation.as_str() {
         "context" => "reading-list",
         "explain" => "why",
-        "artifact" => "read",
-        "search" | "read" | "impact" => r.operation.as_str(),
+        "artifact" | "handoff" | "review" => "read",
+        "search" | "read" | "impact" | "neighborhood" | "reading-list" => r.operation.as_str(),
         _ => return error("invalid"),
     };
     let limit = r.limit.unwrap_or(5);
@@ -61,11 +73,38 @@ pub(super) fn call(root: &Path, r: Request, write: bool) -> Value {
     {
         return error("invalid");
     }
-    let Ok(result) = crate::explore::knowledge::query(root, &r.request, op, 32) else {
+    let Ok(mut result) = crate::explore::knowledge::query(root, &r.request, op, 32) else {
         return error("unavailable");
     };
     if result["revision"] != r.revision {
         return error("stale");
+    }
+    if r.operation == "review" {
+        result["actions"] = json!(["propose"]);
+        result["requires_human"] = json!(true);
+    }
+    if r.operation == "handoff" {
+        let Some(target) = r.target else {
+            return error("invalid");
+        };
+        if target.trim().is_empty()
+            || target.len() > 160
+            || target.chars().any(char::is_control)
+            || r.cursor != 0
+        {
+            return error("invalid");
+        }
+        if result["citations"]
+            .get(0)
+            .is_none_or(|v| v["id"] != r.request)
+        {
+            return error("unavailable");
+        }
+        result["citations"].as_array_mut().unwrap().truncate(1);
+        result["target"] = json!(target);
+        result["id"] = json!(r.request);
+        result["executed"] = json!(false);
+        result["pinned_revision"] = json!(r.revision);
     }
     page(result, r.cursor, limit, r.operation == "artifact")
 }
@@ -108,12 +147,14 @@ fn mutate(root: &Path, r: Request, write: bool) -> Value {
         return error("invalid");
     }
     use store::Change;
-    if !matches!(
-        (r.operation.as_str(), &request.changes[0]),
-        ("propose", Change::Propose { .. })
-            | ("link", Change::Link { .. })
-            | ("transition", Change::Transition { .. })
-    ) {
+    if r.operation != "preview"
+        && !matches!(
+            (r.operation.as_str(), &request.changes[0]),
+            ("propose", Change::Propose { .. })
+                | ("link", Change::Link { .. })
+                | ("transition", Change::Transition { .. })
+        )
+    {
         return error("denied");
     }
     let _span = crate::phase_spans::span("knowledge_mutation");
@@ -126,10 +167,10 @@ fn mutate(root: &Path, r: Request, write: bool) -> Value {
         return error("denied");
     }
     let stale = snapshot.revision != request.expected_revision;
-    match store::mutate(root, &request, stale) {
+    match store::mutate(root, &request, stale || r.operation == "preview") {
         Ok(receipt) if stale && !receipt.duplicate => error("stale"),
         Ok(receipt) => {
-            json!({"schema_version":1,"ok":true,"status":"ok","revision":receipt.revision,"next_cursor":null,"result":{"duplicate":receipt.duplicate,"bytes_written":receipt.bytes_written}})
+            json!({"schema_version":1,"ok":true,"status":"ok","revision":if r.operation=="preview"{r.revision}else{receipt.revision.clone()},"next_cursor":null,"result":{"preview":r.operation=="preview","candidate_revision":receipt.revision,"duplicate":receipt.duplicate,"bytes_written":receipt.bytes_written}})
         }
         Err(e) if e == "revision mismatch" => error("stale"),
         Err(_) => error("invalid"),

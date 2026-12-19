@@ -1,0 +1,8 @@
+[
+  {"case":"offline","request":{"schema_version":1,"operation":"capabilities"},"expect":{"ok":true,"revision":"initial","status":"ok"}},
+  {"case":"incompatible","request":{"schema_version":2,"operation":"capabilities"},"expect":{"ok":false,"status":"incompatible"}},
+  {"case":"partial","request":{"schema_version":1,"operation":"health","revision":"initial"},"expect":{"ok":true,"status":"partial","result":{"samples":0,"coverage":null}}},
+  {"case":"denied","request":{"schema_version":1,"operation":"search","collection":"private","revision":"initial","request":"task"},"expect":{"ok":false,"status":"denied"}},
+  {"case":"cancelled","request":{"schema_version":1,"operation":"search","cancelled":true,"request":"task"},"expect":{"ok":false,"status":"cancelled"}},
+  {"case":"stale","request":{"schema_version":1,"operation":"verify","revision":"old"},"expect":{"ok":false,"status":"stale"}}
+]

@@ -46,3 +46,20 @@ fn pages_and_offline_artifacts() {
             .contains("<script>")
     );
 }
+
+#[test]
+fn cancellation_and_unauthorized_collections_do_not_read() {
+    for (fields, code) in [
+        (json!({"collection":"private"}), "denied"),
+        (json!({"cancelled":true}), "cancelled"),
+    ] {
+        let mut req = fields;
+        req["operation"] = json!("health");
+        req["schema_version"] = json!(1);
+        let request = serde_json::from_value(req).unwrap();
+        assert_eq!(
+            dispatch::call(Path::new("/missing"), request, false)["status"],
+            code
+        );
+    }
+}
