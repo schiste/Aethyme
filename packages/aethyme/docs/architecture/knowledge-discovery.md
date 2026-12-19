@@ -11,7 +11,7 @@ Use search for text, why or neighborhood for linked evidence, read for an
 exact ID, alias or path#anchor, reading-list for bootstrap, and impact for
 advisory documentation or CI review. Drift accepts a changed path or ID for
 per-diff triage and * for a nightly scan. These are review suggestions only.
-No CI narrowing, execution, editing, posting cache or mirrored source files.
+No CI narrowing, execution, editing or mirrored source files.
 Unset both switches to roll back. An invalid manifest requires verification
 and recovery from authoritative inputs before retrying.
 
@@ -85,6 +85,44 @@ historical or migrations directory names or an explicit Scope declaration.
 Repeated headers get numeric anchors. Complex Markdown, generated includes,
 relative path aliases and facts beyond caps may be unresolved. Class counts
 and exact-reference misses are diagnostics, not precision estimates.
+
+### Optional local document index
+
+With K4 and local native access enabled, set `AETHYME_KNOWLEDGE_K4_INDEX=1`
+for document search. Use `tracked` for the lower-cost Git-tracked view.
+Both read current worktree bytes, including unstaged edits. Only the first
+discovers new nonignored files before staging. Unset the variable to return
+to ordinary search. Read, drift, history operations and public queries
+do not consult this index.
+
+The scope is up to 1,024 visible Markdown, MDX, text or reStructuredText
+files. Generated directories, generated.md, *.generated.md and the DO NOT
+EDIT marker are excluded. A handwritten guide can discuss generated files.
+A refresh has a separate 4 MiB allowance and commits partial progress to
+reserve time for lookup within the two-second collection deadline. Cold
+repositories can need several calls. Check the reuse counts before timing.
+The engine reopens up to eight documents under the ordinary read limits
+and compares their path and content digests before projecting sections.
+It omits source code and history. Treat the results as partial navigation.
+
+The Unix host cache uses a private knowledge-docs-v3 directory under the
+host cache base. A disposable SQLite database per Git common directory
+stores contentless FTS5 postings, paths, section bounds and freshness
+metadata. Terms and paths are sensitive. Protect this cache like the source.
+Linked checkouts share identical postings. Each request admits only current
+bindings after listing, visibility and metadata checks. Ranks use shared
+corpus statistics. Inactive worktree bindings can persist until the cache
+is cleared. Stop readers before removing the disposable directory.
+The main database is capped at 64 MiB with additional SQLite journal space.
+On failure, mode 1 reports fallback to the ordinary scan. Tracked mode
+reports unavailable and omits native results to preserve its scope.
+
+Section BM25 weights heading matches above body matches. Established
+guide and reference directories get a modest preference over incidental
+fixture or experiment matches. These weights never confer authority.
+Review the exact citation before relying on it. For the environment and
+scope limits, see [Git file listing](https://git-scm.com/docs/git-ls-files)
+and [SQLite FTS5](https://www.sqlite.org/fts5.html#the_bm25_function).
 
 Run serial tests from packages/aethyme
 

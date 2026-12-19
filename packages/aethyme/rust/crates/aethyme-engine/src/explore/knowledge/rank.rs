@@ -16,7 +16,14 @@ fn matches(f: &Fact, q: &str, terms: &[&str], op: &str, scan: &native_scan::Scan
         if item.references.iter().any(|s| s.eq_ignore_ascii_case(q)) {
             return 50;
         }
-        return lexical::score(item, q, terms, scan);
+        let score = lexical::score(item, q, terms, scan);
+        // In the posting path, the facts already have section BM25 order.
+        // Keep literal matches and identifiers above ordinary evidence.
+        return if scan.indexed && (1..40).contains(&score) {
+            1
+        } else {
+            score
+        };
     }
     let text = format!("{} {} {} {}", item.title, item.path, item.id, item.text).to_lowercase();
     let hits = terms.iter().filter(|t| text.contains(**t)).count();
