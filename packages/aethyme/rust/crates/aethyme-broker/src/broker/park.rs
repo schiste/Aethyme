@@ -616,6 +616,36 @@ impl Broker {
             .then_some(parked.head)
     }
 
+    /// Of `sessions`, those [`Self::parked_head`] would answer for, judged
+    /// by branch tips the caller already listed: the parked records are read
+    /// once and no Git runs, so a queue can ask for every session it holds.
+    pub(crate) fn cleanly_parked_among<'a>(
+        &self,
+        sessions: impl Iterator<Item = &'a Session>,
+        tips: &BTreeMap<String, String>,
+    ) -> std::collections::BTreeSet<i64> {
+        let parked = self
+            .store_ref()
+            .meta_get(CHECKOUT_PARKED_KEY)
+            .ok()
+            .flatten()
+            .and_then(|value| serde_json::from_str::<BTreeMap<i64, ParkedCheckout>>(&value).ok())
+            .unwrap_or_default();
+        sessions
+            .filter(|session| {
+                parked.get(&session.id).is_some_and(|parked| {
+                    parked.snapshot.is_none()
+                        && parked.path == session.worktree_path
+                        && parked.branch == session.branch
+                        && tips.get(&format!("refs/heads/{}", parked.branch)) == Some(&parked.head)
+                        && std::fs::symlink_metadata(&session.worktree_path)
+                            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                })
+            })
+            .map(|session| session.id)
+            .collect()
+    }
+
     /// Park `session_id` as the pass would, without its judgement: record
     /// the commit the kept branch holds and remove the checkout (tests only).
     #[cfg(test)]
