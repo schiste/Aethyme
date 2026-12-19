@@ -4,6 +4,14 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.276] - 2026-12-19
+
+Background checkout cleanup asks each open session once per run instead of on every pass.
+
+### Performance
+
+- **The worker's session lane rests after a whole round** (#2441). While a checkout removal was pending, the worker repeated its pass every few seconds and judged every open session again each time: up to 25 times in one five-minute run on the busiest repository, 29 minutes in 1.5 hours for two closed sessions. The lane now rests for 10 minutes after a round that judged every session. Sessions that were put off keep the cleanup request pending, and `broker status` keeps their reasons. Foreground cleanup and explicit session-retirement requests still judge at once.
+
 ## [0.8.275] - 2026-12-19
 
 Re-verifying the closed-checkout index no longer walks the whole history for each session.
