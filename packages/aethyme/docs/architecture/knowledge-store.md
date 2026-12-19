@@ -72,3 +72,27 @@ with filter `knowledge::reconcile` for offline and conflicting fixtures.
 Capture compared IDs, independent decisions, conflicts, elapsed and
 publication hold microseconds. The fixture does not establish starvation,
 retry percentiles, precision or recall under live concurrency.
+
+## Trusted native checks (#2482)
+
+`knowledge::policy::evaluate` compares an independently verified base
+snapshot and a proposed snapshot. For a stack the reviewed parent
+is the base, even when the candidate supplies a new policy. The trusted
+adapter supplies exact candidate identity, time, authenticated human
+authorities, explicit approvals and current external proof bindings.
+Never deserialize these from governed input. No review text, similarity
+score or agent statement grants authority.
+
+Only a nonempty scope with passing or inapplicable findings and explicit
+narrow exceptions can proceed. Error and unknown results block. Route
+review_required IDs to review. Exceptions require a named trusted
+reviewer, nonempty reason, matching rule, target and subject and an
+unexpired deadline. They can cover only policy findings. Protected
+transitions and missing evidence always require direct resolution.
+No CEL interpreter or inferred semantic rejection is used.
+
+Run the graph-storage command above with filter `knowledge::policy`.
+Count checked IDs and verdicts and record elapsed microseconds. The
+fixtures provide positive and negative controls. False-block and
+missed-violation rates require labeled Playground results. This library
+does not activate product enforcement. Leave the K5 switch unset.
