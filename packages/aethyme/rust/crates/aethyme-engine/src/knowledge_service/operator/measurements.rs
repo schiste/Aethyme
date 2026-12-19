@@ -140,6 +140,6 @@ pub(super) fn aggregate(rows: &[Value]) -> Value {
         "unknown_ms":(samples>0).then_some(unknown),"reasons":reasons,
         "engine_status":if engine_samples>0 {"observed"}else{"no_engine_samples"},
         "engine_samples":engine_samples,"engine_mean_ms":(engine_samples>0).then(|| engine_ms as f64/engine_samples as f64),
-        "attribution_samples":attribution_samples,
+        "attribution_samples":attribution_samples,"context_delivery":super::delivery::summary(rows),
         "exclusive_wall_ms":(attribution_samples > 0).then_some(totals)})
 }

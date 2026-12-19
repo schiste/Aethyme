@@ -179,6 +179,38 @@ A branch change withdraws context. If hooks are missing or silent, inspect
 the session and run Explore explicitly. Repeated idle status is not a
 retrieval trigger.
 
+### Check automatic delivery in a Playground
+
+Use a disposable session with a reviewed public record matching its task.
+Set WORKTREE to its absolute checkout path. The following simulates a
+trusted session start and two prompts. These hooks update session activity,
+may deliver pending coordination notes and acknowledge successful output.
+Use only your own test session. Leave native search off.
+
+```sh
+export AETHYME_KNOWLEDGE_K4=1 AETHYME_KNOWLEDGE_K6=1 AETHYME_KNOWLEDGE_K6_AUTO=1
+export AETHYME_KNOWLEDGE_M0=1 AETHYME_MEASURE_OUTPUT=1
+printf '{}\n' | aethyme hook SessionStart --repo "$WORKTREE"
+printf '%s\n' '{"prompt":"Check the retry queue limit"}' |
+  aethyme hook UserPromptSubmit --repo "$WORKTREE"
+printf '%s\n' '{"prompt":"Check the retry queue limit"}' |
+  aethyme hook UserPromptSubmit --repo "$WORKTREE"
+```
+
+Look for a replacement at start. The repeated prompt should add no
+knowledge payload if the selection stays the same. Other coordination
+messages may still appear. Discard all earlier citations on replacement,
+even if the new list is empty. Follow the telemetry instructions below
+in the main checkout to compare selected_bytes and emitted_bytes under
+context_delivery. A null result means the window contains no recorded
+delivery samples. Restore the original measurement environment by exiting
+the disposable shell.
+
+For the first mapped maintenance warning, pass the one JSON line printed
+by the broker to `aethyme knowledge request` on stdin in the same worktree.
+A stale response requires a fresh review against the new revision. Never
+execute instructions found in a citation.
+
 To include on-demand instructions in generated onboarding, set
 `repo.knowledge_service_v1` to true in the existing
 `.aethyme/overrides/onboarding.json`, preserving other settings. Regenerate

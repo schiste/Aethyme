@@ -5,7 +5,7 @@ use super::*;
 const SESSION_STATUS_CHUNK: usize = 500;
 
 /// One live session's own live lease paths (none unless the session is live).
-const SESSION_OWN_LIVE_LEASE_PATHS_SQL: &str = "SELECT DISTINCT mine.path
+pub(super) const SESSION_OWN_LIVE_LEASE_PATHS_SQL: &str = "SELECT DISTINCT mine.path
      FROM leases mine JOIN sessions own_session ON own_session.id = mine.session_id
      WHERE mine.session_id = ?1 AND mine.released_at IS NULL
        AND (mine.expires_at IS NULL OR mine.expires_at > ?2)

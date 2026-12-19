@@ -193,7 +193,7 @@ pub fn run(args: &[String]) -> ExploreCliOutcome {
     let outcome = explore::explore_with_intent(&repo, &request, intent, intent_source, &params);
     drop(graph_query);
     match outcome {
-        Ok(response) => emit(&repo, format, &response),
+        Ok(response) => emit(&repo, format, &request, &response),
         Err(explore::ExploreError::GraphUnavailable { status, reason }) => print_graph_unavailable(
             &repo,
             &request,
@@ -253,7 +253,7 @@ fn run_usage_boundary(
     }
 
     match explore::explore_usage_boundary(&repo, request, &params) {
-        Ok(response) => emit(&repo, format, &response),
+        Ok(response) => emit(&repo, format, request, &response),
         Err(explore::ExploreError::BadParams(msg)) => {
             ExploreCliOutcome::BadUsage(format!("explore (usage_boundary_query): {msg}"))
         }
@@ -293,13 +293,7 @@ fn print_graph_unavailable(
         explore::graph_unavailable_response(repo, request, intent, intent_source, status, reason);
     drop(search);
     let response = explore::project_graph_free_output(response, detail, show_observability);
-    if let Some(context) = crate::knowledge_service::context::collect(repo, request)
-        && let Ok(mut value) = serde_json::to_value(&response)
-    {
-        value["knowledge_context"] = context;
-        return emit(repo, format, &value);
-    }
-    emit(repo, format, &response)
+    emit(repo, format, request, &response)
 }
 
 /// Print one answer document in the requested format.
@@ -311,21 +305,29 @@ fn print_graph_unavailable(
 fn emit<T: serde::Serialize>(
     repo: &std::path::Path,
     format: Format,
+    request: &str,
     response: &T,
 ) -> ExploreCliOutcome {
+    let context = crate::knowledge_service::context::collect(repo, request);
     let staleness_probe = crate::phase_spans::span("explore_staleness_probe");
     let staleness = crate::source_staleness::detect(repo);
     drop(staleness_probe);
-    let Some(staleness) = staleness else {
+    if staleness.is_none() && context.is_none() {
         return emit_document(repo, format, response);
-    };
-    // The brief prints the same banner inside its text: once is enough.
-    if format != Format::Brief {
-        eprintln!("{}", staleness.warning_line());
     }
     match serde_json::to_value(response) {
         Ok(mut answer) => {
-            staleness.apply(&mut answer);
+            if let Some(view) = context
+                && answer.is_object()
+            {
+                answer["knowledge_context"] = view;
+            }
+            if let Some(staleness) = staleness {
+                if format != Format::Brief {
+                    eprintln!("{}", staleness.warning_line());
+                }
+                staleness.apply(&mut answer);
+            }
             emit_document(repo, format, &answer)
         }
         Err(error) => ExploreCliOutcome::Failed(format!("serialize response: {error}")),

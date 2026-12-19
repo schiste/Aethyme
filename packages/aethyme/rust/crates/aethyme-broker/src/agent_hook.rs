@@ -294,8 +294,9 @@ fn decide(
                 })
             });
             let peers = scoped.and_then(|session| peer_view_update(&broker, session, true));
+            let context = scoped.and_then(|s| knowledge::update(&broker, s, event_json, true));
             with_installation_notice(
-                append_context(append_context(start, own), peers),
+                append_context(append_context(append_context(start, own), peers), context),
                 &installation_notice,
             )
         }
@@ -308,7 +309,7 @@ fn decide(
                     outcome,
                     session
                         .as_ref()
-                        .and_then(|s| knowledge::update(&broker, s, event_json)),
+                        .and_then(|s| knowledge::update(&broker, s, event_json, false)),
                 )
             }
         }
