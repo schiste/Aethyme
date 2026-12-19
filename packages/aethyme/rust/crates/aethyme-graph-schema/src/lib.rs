@@ -94,3 +94,6 @@ pub use nodes::{
     TraitConstructionError, TypeAlias, TypeAliasConstructionError, UnresolvedSymbol,
     UnresolvedSymbolConstructionError, is_surface_flow_kind,
 };
+
+/// Experimental, offline K2 schema. No active writer.
+pub mod knowledge;
