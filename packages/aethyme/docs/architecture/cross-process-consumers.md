@@ -1629,6 +1629,15 @@ or moved something, deferred a deletion, or changed the fingerprint.
   `_ran_no_prior_pass`, `_ran_clock_went_back` (soft admission allowed, with
   the reason); `gc_pass_pacing_bypassed_hard_trigger` (an explicit request was
   due). Span `worker_admission_pacing`.
+- **Sandboxed launches (2026-12-19), admitting command's row.** A worker
+  inherits its caller's sandbox, where it can neither list processes nor write
+  the repository's Git directory. A sandboxed command therefore leaves a due
+  worker to an unsandboxed one for 15 minutes and counts
+  `worker_admission_left_to_unsandboxed`; after that it starts the worker
+  itself. The start of the wait is broker meta
+  `artifact_worker.sandboxed_wait_since` (epoch milliseconds, empty once a
+  worker was launched). A pressure recovery request never waits, and a
+  sandboxed command never claims the main-checkout sync timer.
 - **Trigger source, worker's row.** The launcher passes the due lanes in
   `AETHYME_GC_PASS_TRIGGER`; the worker counts each as
   `gc_pass_trigger_<name>`: `compact`, `retirement_timer`, `steady_removal`,
