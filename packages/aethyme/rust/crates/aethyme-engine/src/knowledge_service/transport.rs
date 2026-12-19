@@ -26,6 +26,11 @@ pub fn rpc(root: &Path, frame: &Value, write: bool) -> Option<Value> {
 
 pub fn run(args: &[String]) -> u8 {
     let mode = args.first().map(String::as_str);
+    if matches!(mode, Some("enroll" | "mint-id")) {
+        let reply = super::enrollment::run(args);
+        println!("{reply}");
+        return u8::from(reply["ok"] != true);
+    }
     if !matches!(mode, Some("request" | "mcp" | "html"))
         || args.len() > 2
         || args.get(1).is_some_and(|s| s != "--allow-write")

@@ -160,3 +160,25 @@ excluding duration and other measurement fields.
 The client needs no database access or separate index. Broker and live
 transport integration, actual transfer cost and paired Playground outcomes
 still require release qualification.
+
+## Local first enrollment
+
+Two Unix CLI commands require both AETHYME_KNOWLEDGE_K6=1 and
+AETHYME_KNOWLEDGE_K2=1 and the literal second argument --allow-write.
+Neither command is available to request, MCP or Chau7. The isolated Git
+root check and K2 writer fence both apply. No real entropy means no ID.
+
+* `knowledge enroll --allow-write ROOT [CHILD ...]` accepts 1 to 32 distinct
+  lowercase ASCII alphanumeric slugs with single internal hyphens and
+  at most 80 bytes each. The single create batch pins the initial revision
+  and requires an empty store. result.ids lists root through leaf in order.
+  result.visibility is private. No policy override is available.
+* `knowledge mint-id --allow-write REVISION KIND SLUG` checks the current
+  nonempty manifest, takes the schema kind spelling and returns result.id
+  and result.reserved false. It checks for collisions without reserving
+  a record. Revalidate on creation. A competing writer may change the head.
+
+Both return schema_version 1, ok, status, revision and result on success.
+Refusals use the normal service error envelope and nonzero exit status.
+Follow the [operator guide](../guides/knowledge-operations.md) for a
+scratch rehearsal. Keep receipts private along with the authored shards.

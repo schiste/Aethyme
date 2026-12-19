@@ -720,6 +720,7 @@ Usage: aethyme <command> [args...]
        aethyme --version | -V
 
 Hot path:
+  knowledge enroll|mint-id    Isolated operator CLI only, requires --allow-write
   knowledge request|mcp|html  Local opt-in JSON service, stdio tool or offline view
   explore --repo <path> --request \"<task>\"
                               ranked text search, about 1-2 s; verify the spans

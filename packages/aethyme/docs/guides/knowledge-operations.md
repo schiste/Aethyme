@@ -60,6 +60,33 @@ On unavailable, check the selected root, enrollment and switches before
 examining the manifest. On denied, ask the collection owner to review the
 grant. Never expand permissions to suppress an error.
 
+## Create the first private domain
+
+For an authorized Unix operator only, use a separate isolated Playground
+Git clone before starting any broker session. Run at the clone root with
+a real .git directory and no knowledge manifest. Do not use a linked
+worktree or a directory under a broker-managed checkout. Never remove a
+broker marker to bypass a refusal. The private domain will remain invisible
+to public search and Chau7. Preserve its receipt in private scratch.
+
+```sh
+cd "$REPO"
+AETHYME_KNOWLEDGE_K6=1 AETHYME_KNOWLEDGE_K2=1 \
+  aethyme knowledge enroll --allow-write product queue > "$RUN/enrollment.json"
+REV=$(jq -er 'select(.ok) | .revision' "$RUN/enrollment.json")
+jq '.result.ids' "$RUN/enrollment.json"
+AETHYME_KNOWLEDGE_K6=1 AETHYME_KNOWLEDGE_K2=1 \
+  aethyme knowledge mint-id --allow-write "$REV" requirement queue-limit
+```
+
+The example creates product and its child queue in one transaction. Supply
+just product for a single root. The mint command prints an unreserved ID
+for a future proposal and changes no file. Keep its kind and home domain
+consistent with the request. Stop on any error. If enrollment was interrupted,
+inspect the manifest and verify the revision before proceeding. Repeating
+enrollment against a published manifest returns stale. Never erase that
+manifest or publish private files to gain access.
+
 ## Launch Chau7's reading room
 
 Set the following in the environment that **starts the Chau7 process**.

@@ -4,6 +4,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
 mod dispatch;
+mod enrollment;
 mod transport;
 pub use transport::{rpc, run};
 #[cfg(test)]
