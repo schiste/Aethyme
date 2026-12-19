@@ -36,6 +36,7 @@ mod render;
 mod report;
 mod resources;
 mod review;
+mod scorecard;
 mod service;
 mod session;
 mod status;
@@ -963,7 +964,7 @@ Usage:
   aethyme broker events prune --keep-days <n> [--json]
       Retention: delete events older than <n> days. Event ids stay
       strictly increasing, so existing --since cursors remain valid.
-  aethyme broker metrics [--window <duration>] [--format json|table] [--json]
+  aethyme broker metrics [--window <duration> | --scorecard <json>] [--format json|table] [--json]
       Cost/benefit accounting from safe local telemetry: broker command
       latency, gate executions vs cache hits, and VCS train, rebase, conflict,
       throughput, and starvation metrics from SQLite audit events.
@@ -1799,6 +1800,7 @@ struct Parsed {
     days: Option<i64>,
     /// `broker metrics --window`: duration such as `24h` or `7d`.
     window: Option<String>,
+    scorecard: Option<String>,
     /// `broker metrics --format`: `json` or `table`.
     output_format: Option<String>,
     /// `insights --session-limit`: cap on per-session rows.
@@ -2009,6 +2011,7 @@ fn parse(args: &[String]) -> Result<Parsed, UsageError> {
         keep_days: None,
         days: None,
         window: None,
+        scorecard: None,
         output_format: None,
         session_limit: None,
         pull_request_limit: None,
@@ -2416,6 +2419,15 @@ fn parse(args: &[String]) -> Result<Parsed, UsageError> {
                 parsed.days = Some(value.parse().map_err(|_| {
                     UsageError::Message("--days must be a non-negative integer".into())
                 })?);
+            }
+            "--scorecard" => {
+                parsed.scorecard = Some(
+                    iter.next()
+                        .ok_or(UsageError::Message(
+                            "--scorecard requires a pinned comparison JSON object".into(),
+                        ))?
+                        .clone(),
+                );
             }
             "--window" => {
                 parsed.window = Some(

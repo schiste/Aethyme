@@ -970,6 +970,9 @@ pub(super) fn run_metrics(parsed: Parsed) -> Result<(), UsageError> {
             "--json cannot be combined with --format table".into(),
         ));
     }
+    if let Some(raw) = &parsed.scorecard {
+        return super::scorecard::run(&parsed, raw, output_format);
+    }
     let window_seconds = parse_metrics_window(parsed.window.as_deref().unwrap_or("24h"))?;
     let now = crate::audit::utc_now_ms();
     let from_ms =
