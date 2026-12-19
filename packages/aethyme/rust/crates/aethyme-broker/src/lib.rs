@@ -146,6 +146,7 @@ pub mod import_boundaries;
 pub mod import_boundary_coverage;
 pub mod init;
 pub(crate) mod inline_exec_supervisor;
+pub mod initiative;
 pub mod insights;
 pub mod install_health;
 pub mod install_replacement;
