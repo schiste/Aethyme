@@ -162,8 +162,10 @@ blocked.
    aethyme broker start --task "<your task>" --short-name "<short name>" --path <planned-path>
    ```
 
-   The broker derives `agent/<slug>` from the start task text, not from
-   `--short-name`. When a workflow requires a branch prefix (for example,
+   The broker derives the branch `agent/<slug>` from the start task text and
+   names the worktree folder after `--short-name`. Take the folder from the
+   returned `worktree_path`, never from a search by name: an empty result makes
+   `cd ""` stay in the main checkout. When a workflow requires a branch prefix (for example,
    `agent/prepare-release-v*` for release provenance), begin `--task` with
    that phrase and version, then check the returned `branch` before editing.
 

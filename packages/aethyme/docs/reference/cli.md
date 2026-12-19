@@ -1106,7 +1106,10 @@ stashing multi-worktree changes.
 `--short-name` is an optional concise label of at most 48 characters, trimmed
 of surrounding whitespace and without control characters. When it is omitted,
 a new session takes the task's leading words, cut at a word boundary to fit
-the limit; `--reuse` without it keeps the session's existing name. When Chau7 is available, the broker names the matching tab
+the limit; `--reuse` without it keeps the session's existing name. `start` also
+names the new worktree folder after it, so the folder can be found by the name
+the caller chose; the branch stays `agent/<task slug>`. Take the folder from
+`worktree_path` in the JSON rather than searching for it. When Chau7 is available, the broker names the matching tab
 `<session-id> - <short-name>`; a missing tab leaves the session registered
 with a pending rename, while ambiguous or mismatched identity is refused with
 a reason.
@@ -3209,7 +3212,7 @@ human is the most it should do.
 Directories whose name begins with `.` in the unclaimed reconciliation list
 are the broker's own shared state — the per-root Cargo home, the root marker —
 and are never reported there. A session
-worktree name is derived from the task slug, which contains only `[a-z0-9-]`,
+worktree name is derived from the short name or the task slug, each of which contains only `[a-z0-9-]`,
 so the two sets cannot overlap.
 
 ### Build caches and orphaned roots

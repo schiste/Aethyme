@@ -713,6 +713,57 @@ fn slugify_is_safe_for_branches_and_paths() {
     assert!(slugify(&"x".repeat(100)).len() <= 40);
 }
 
+/// Callers look for a checkout by the short name they chose; the branch keeps
+/// the task's slug, which release checks and JJ workspace names are read from.
+#[test]
+fn a_new_worktree_folder_is_named_after_its_short_name() {
+    let (repo, _) = landing_fixture();
+    let storage = crate::test_storage::TestStorage::new();
+    let mut broker = storage.open(repo.path()).unwrap();
+    let mut start = |task: &str, short_name: Option<&str>| {
+        let session = broker
+            .start_worktree_with_planned_paths_and_context(
+                task,
+                &[],
+                None,
+                crate::SessionContext::default().with_short_name(short_name.map(str::to_string)),
+                None,
+            )
+            .unwrap()
+            .session;
+        let folder = std::path::Path::new(&session.worktree_path)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        (folder, session.branch)
+    };
+    let pair = |folder: &str, branch: &str| (folder.to_string(), branch.to_string());
+
+    assert_eq!(
+        start("Review and approve the procedure", Some("Fix search PRs")),
+        pair("fix-search-prs", "agent/review-and-approve-the-procedure")
+    );
+    // A taken name gets a number, like a taken slug.
+    assert_eq!(
+        start("Another task", Some("Fix search PRs")),
+        pair("fix-search-prs-2", "agent/another-task")
+    );
+    // No name, one that cannot name a folder, or the task's own words.
+    assert_eq!(
+        start("Third task", None),
+        pair("third-task", "agent/third-task")
+    );
+    assert_eq!(
+        start("Fourth task", Some("\u{2022}\u{2022}")),
+        pair("fourth-task", "agent/fourth-task")
+    );
+    assert_eq!(
+        start("Fifth task here", Some("Fifth task")),
+        pair("fifth-task-here", "agent/fifth-task-here")
+    );
+}
+
 #[test]
 fn integration_based_start_requires_an_explicit_pull_request_target() {
     assert!(super::Broker::reject_integration_based_review_task(None).is_ok());

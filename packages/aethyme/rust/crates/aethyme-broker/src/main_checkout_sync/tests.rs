@@ -1730,3 +1730,76 @@ fn a_hold_recorded_before_head_was_read_is_returned_as_recorded() {
         "no recorded head means nothing to compare, never a missing state"
     );
 }
+
+/// A checkout the broker kept in step and somebody then detached: the sync
+/// stops before counting commits, so no threshold on them would ever fire.
+/// Once it is back on a branch the warning ends without another attempt.
+#[test]
+fn a_followed_checkout_left_on_no_branch_is_reported_until_it_is_back() {
+    let now = 1_000 * HOUR_MS;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("checkout");
+    std::fs::create_dir_all(&root).unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+    git(&["switch", "-q", "--detach"]);
+    std::fs::write(root.join(".git/MERGE_HEAD"), "").unwrap();
+    let store = store(&dir);
+    let detached = MainCheckoutStatus {
+        last_result: Some("held".into()),
+        reason: Some(SyncReason::Detached),
+        last_sync_at: Some(now - HOUR_MS),
+        last_attempt_at: Some(now),
+        ..MainCheckoutStatus::default()
+    };
+
+    // Never synced by the broker: a colocated JJ checkout is always detached.
+    save_state(
+        &store,
+        &MainCheckoutStatus {
+            last_sync_at: None,
+            ..detached.clone()
+        },
+    );
+    assert_eq!(stuck_notice(&store, &root, now), None);
+    assert!(behind_advice(&store, &root, now).is_none());
+    assert_eq!(start_reminder(&store, &root, now), None);
+
+    save_state(&store, &detached);
+    assert_eq!(
+        stuck_notice(&store, &root, now).expect("reported")["reason"],
+        "detached"
+    );
+    let advice = behind_advice(&store, &root, now).expect("advice");
+    assert_eq!(advice.severity, crate::StatusAdviceSeverity::Blocked);
+    assert!(advice.summary.contains("on no branch"), "{advice:?}");
+    assert!(
+        advice.summary.contains("a merge is in progress"),
+        "{advice:?}"
+    );
+    assert!(
+        advice
+            .commands
+            .iter()
+            .any(|command| command.contains(" switch ")),
+        "{advice:?}"
+    );
+    let line = start_reminder(&store, &root, now).expect("start warns");
+    assert!(line.starts_with("warning:"), "{line}");
+
+    std::fs::remove_file(root.join(".git/MERGE_HEAD")).unwrap();
+    git(&["switch", "-q", "main"]);
+    assert_eq!(stuck_notice(&store, &root, now), None);
+    assert!(behind_advice(&store, &root, now).is_none());
+    assert_eq!(start_reminder(&store, &root, now), None);
+}
