@@ -275,11 +275,15 @@ impl BrokerStore {
         repository_root: &Path,
         since_utc: &str,
         window_seconds: u64,
+        report: Option<&mut crate::metric_window::Report>,
     ) -> Result<serde_json::Value, BrokerError> {
         let _span = crate::phase_telemetry::span("broker_optimization_metrics");
         use std::collections::{BTreeMap, BTreeSet};
 
-        let events = self.broker_events_since(since_utc)?;
+        let events = match report {
+            Some(report) => self.metric_audit(report)?,
+            None => self.broker_events_since(since_utc)?,
+        };
         let mut first_push = BTreeMap::<i64, i64>::new();
         let mut pr_groups = BTreeSet::new();
         let mut rebases_by_session = BTreeMap::<i64, u64>::new();
@@ -533,7 +537,7 @@ fn metric_thresholds(repository_root: &Path) -> (u32, u32) {
     )
 }
 
-fn broker_event_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BrokerEvent> {
+pub(super) fn broker_event_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BrokerEvent> {
     let stage: String = row.get(6)?;
     let outcome: String = row.get(7)?;
     let files_json: String = row.get(12)?;
@@ -1113,7 +1117,7 @@ mod tests {
 
         let since = format_utc_ms(now - 3_600_000);
         let metrics = store
-            .broker_optimization_metrics(repository.path(), &since, 3_600)
+            .broker_optimization_metrics(repository.path(), &since, 3_600, None)
             .unwrap();
         assert_eq!(metrics["throughput"]["sessions_pushed"], 2);
         assert_eq!(metrics["throughput"]["sessions_completed"], 2);

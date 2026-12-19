@@ -2876,6 +2876,7 @@ pub(crate) enum OperationSettlement {
 
 mod base_incidents;
 mod broker_events;
+mod metric_window;
 pub(crate) use broker_events::VerifiedTrainSession;
 pub(crate) mod cleanup_cohort;
 mod coordination;

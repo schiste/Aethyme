@@ -972,34 +972,44 @@ pub(super) fn run_metrics(parsed: Parsed) -> Result<(), UsageError> {
     }
     let window_seconds = parse_metrics_window(parsed.window.as_deref().unwrap_or("24h"))?;
     let now = crate::audit::utc_now_ms();
-    let since_utc = crate::audit::format_utc_ms(
-        now.saturating_sub(i64::try_from(window_seconds.saturating_mul(1_000)).unwrap_or(i64::MAX)),
-    );
+    let from_ms =
+        now.saturating_sub(i64::try_from(window_seconds.saturating_mul(1_000)).unwrap_or(i64::MAX));
+    let since_utc = crate::audit::format_utc_ms(from_ms);
+    let mut report = crate::metric_window::enabled().then(|| crate::metric_window::Report {
+        window: crate::insights::Window {
+            from_ms,
+            until_ms: now,
+        },
+        series: Default::default(),
+    });
     let mut broker = open_broker(parsed.read_only_snapshot)?;
     let repository_root = broker.main_root().to_path_buf();
-    let optimization =
-        broker
-            .store()
-            .broker_optimization_metrics(&repository_root, &since_utc, window_seconds)?;
+    let optimization = broker.store().broker_optimization_metrics(
+        &repository_root,
+        &since_utc,
+        window_seconds,
+        report.as_mut(),
+    )?;
     // Gate executions (pass/fail) vs cache hits with saved time.
-    let executed = broker.store().gate_execution_totals()?;
-    let cached = broker
-        .store()
-        .events_after_filtered(0, i64::MAX, Some("gate.cached"))?;
+    let executed = match report.as_mut() {
+        Some(r) => broker.store().metric_gates(r)?,
+        None => broker.store().gate_execution_totals()?,
+    };
+    let mut events = |kind: &'static str| match report.as_mut() {
+        Some(r) => broker.store().metric_events(kind, r),
+        None => broker
+            .store()
+            .events_after_filtered(0, i64::MAX, Some(kind)),
+    };
+    let cached = events("gate.cached")?;
     let saved_ms: i64 = cached
         .iter()
         .filter_map(|e| e.payload_json.as_deref())
         .filter_map(|p| serde_json::from_str::<serde_json::Value>(p).ok())
         .filter_map(|v| v.get("saved_ms").and_then(|s| s.as_i64()))
         .sum();
-    let conflicts = broker
-        .store()
-        .events_after_filtered(0, i64::MAX, Some("merge.conflict"))?
-        .len();
-    let overlaps = broker
-        .store()
-        .events_after_filtered(0, i64::MAX, Some("lease.overlap"))?
-        .len();
+    let conflicts = events("merge.conflict")?.len();
+    let overlaps = events("lease.overlap")?.len();
 
     // Command latency from the safe telemetry file.
     // (calls, total_ms, total_output_bytes, calls_that_recorded_bytes).
@@ -1011,35 +1021,47 @@ pub(super) fn run_metrics(parsed: Parsed) -> Result<(), UsageError> {
     let metrics_path = broker
         .main_root()
         .join(".aethyme/logs/command-metrics.jsonl");
-    let mut by_release = serde_json::Value::Array(Vec::new());
-    if let Ok(text) = std::fs::read_to_string(&metrics_path) {
+    let observe = |v: &serde_json::Map<String, serde_json::Value>| {
+        let name = v
+            .get("command")
+            .and_then(|c| c.as_str())
+            .unwrap_or("?")
+            .to_string();
+        let ms = v.get("duration_ms").and_then(|d| d.as_i64()).unwrap_or(0);
+        let bytes = v.get("output_bytes").and_then(|b| b.as_i64());
+        let entry = commands.entry(name).or_insert((0, 0, 0, 0));
+        entry.0 += 1;
+        entry.1 += ms;
+        if let Some(bytes) = bytes {
+            entry.2 += bytes;
+            entry.3 += 1;
+        }
+    };
+    let by_release = if let Some(r) = report.as_mut() {
+        crate::metric_window::history::read(
+            &metrics_path,
+            r.window,
+            r.series.entry("commands").or_default(),
+            observe,
+        )
+    } else if let Ok(text) = std::fs::read_to_string(&metrics_path) {
         let _span = crate::phase_telemetry::span("metrics_command_history");
-        by_release = crate::scoreboard::summarize(text.lines(), |v| {
-            let name = v
-                .get("command")
-                .and_then(|c| c.as_str())
-                .unwrap_or("?")
-                .to_string();
-            let ms = v.get("duration_ms").and_then(|d| d.as_i64()).unwrap_or(0);
-            let bytes = v.get("output_bytes").and_then(|b| b.as_i64());
-            let entry = commands.entry(name).or_insert((0, 0, 0, 0));
-            entry.0 += 1;
-            entry.1 += ms;
-            if let Some(bytes) = bytes {
-                entry.2 += bytes;
-                entry.3 += 1;
-            }
-        });
-    }
+        crate::scoreboard::summarize(text.lines(), observe)
+    } else {
+        serde_json::Value::Array(Vec::new())
+    };
 
-    // Why commands failed over the last week, from the failure events the
-    // command runner records with the message each one printed.
     const FAILURE_WINDOW_DAYS: i64 = 7;
-    let failed = broker.store().recent_events_of_kind(
-        crate::events::BROKER_COMMAND_FAILED,
-        now_ms() - FAILURE_WINDOW_DAYS * 24 * 60 * 60 * 1000,
-        50_000,
-    )?;
+    let failed = match report.as_mut() {
+        Some(r) => broker
+            .store()
+            .metric_events(crate::events::BROKER_COMMAND_FAILED, r)?,
+        None => broker.store().recent_events_of_kind(
+            crate::events::BROKER_COMMAND_FAILED,
+            now_ms() - FAILURE_WINDOW_DAYS * 24 * 60 * 60 * 1000,
+            50_000,
+        )?,
+    };
     let failed: Vec<(String, u64, String, Option<String>)> = failed
         .iter()
         .filter_map(|event| {
@@ -1073,7 +1095,7 @@ pub(super) fn run_metrics(parsed: Parsed) -> Result<(), UsageError> {
         }));
 
     if output_format == "json" {
-        let out = serde_json::json!({
+        let mut out = serde_json::json!({
             "optimization": optimization,
             "failure_reasons": {
                 "window_days": FAILURE_WINDOW_DAYS,
@@ -1094,8 +1116,46 @@ pub(super) fn run_metrics(parsed: Parsed) -> Result<(), UsageError> {
             })).collect::<Vec<_>>(),
             "by_release": by_release,
         });
+        if let Some(r) = &report {
+            out["measurement"] = r.json();
+            out["failure_reasons"]["window_days"] =
+                serde_json::json!(window_seconds as f64 / 86_400.0);
+            out["failure_reasons"]["window_seconds"] = window_seconds.into();
+        }
         out!("{}", serde_json::to_string_pretty(&out)?);
     } else {
+        if let Some(r) = &report {
+            out!(
+                "UTC window [{}, {})",
+                since_utc,
+                crate::audit::format_utc_ms(now)
+            );
+            for (name, sample) in &r.series {
+                out!(
+                    "  {name} {} n={} scanned={} excluded={} invalid={} unattributed={} truncated={}",
+                    sample.state(),
+                    sample.included,
+                    sample.scanned,
+                    sample.excluded,
+                    sample.invalid,
+                    sample.unattributed,
+                    sample.truncated
+                );
+            }
+            out!("  starvation is a live snapshot");
+            for release in by_release.as_array().into_iter().flatten() {
+                out!(
+                    "  release {} calls={}",
+                    release["aethyme_version"],
+                    release["calls"]
+                );
+            }
+            out!(
+                "  failures={} wrapped={}",
+                failed.len() - wrapped_command_failures,
+                wrapped_command_failures
+            );
+        }
         let throughput = optimization.get("throughput").expect("metrics throughput");
         let conflicts = optimization.get("conflicts").expect("metrics conflicts");
         out!("Optimization metrics (last {}s):", window_seconds);
