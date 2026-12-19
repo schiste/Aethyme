@@ -17,7 +17,7 @@ mod tests;
 
 pub(crate) use bucket::{Bucket, child_process_bucket};
 pub(crate) use gate::enabled;
-pub(crate) use report::{Interval, PathInterval, Report, attribute};
+pub(crate) use report::{Interval, attribute};
 
 pub(crate) const MAX_RECORDED_SPANS: usize = 512;
 pub(crate) const MAX_CRITICAL_PATH_INTERVALS: usize = 64;

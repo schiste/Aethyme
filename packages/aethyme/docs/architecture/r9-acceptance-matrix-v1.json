@@ -1,0 +1,95 @@
+{
+  "schema": "aethyme.knowledge.r9-acceptance-matrix/v1",
+  "schema_version": 1,
+  "release": {
+    "parent_issue": 2448,
+    "package_issue": 2458,
+    "predecessor_gate": "C8",
+    "default_enabled": false
+  },
+  "required_gates": [
+    { "id": "M0", "issue": 2449 },
+    { "id": "M1", "issue": 2450 },
+    { "id": "K2", "issue": 2451 },
+    { "id": "K3", "issue": 2452 },
+    { "id": "K4", "issue": 2453 },
+    { "id": "K5", "issue": 2454 },
+    { "id": "K6", "issue": 2455 },
+    { "id": "K7", "issue": 2456 },
+    { "id": "C8", "issue": 2457, "children": ["2492", "Aeptus/chau7#480", "Aeptus/chau7#481", "Aeptus/chau7#482", "Aeptus/chau7#483"] },
+    { "id": "R9.1", "issue": 2493 },
+    { "id": "R9.2", "issue": 2494 },
+    { "id": "R9.3", "issue": 2495 },
+    { "id": "R9.4", "issue": 2496 }
+  ],
+  "runtime_packages": [
+    {
+      "id": "aethyme",
+      "components": ["aethyme CLI", "aethyme-engine CLI", "generated skills and hooks"],
+      "identity_fields": ["cli_version", "engine_version", "artifact_sha256", "schema_version"]
+    },
+    {
+      "id": "chau7",
+      "components": ["Chau7 library", "reading room", "review and monitoring surfaces"],
+      "identity_fields": ["version", "artifact_sha256", "consumer_contract_version"]
+    }
+  ],
+  "cohorts": [
+    { "id": "discovery_only", "mode": "discovery-only", "promote_to": "advisory" },
+    { "id": "advisory", "mode": "advisory", "promote_to": "governed" },
+    { "id": "governed", "mode": "governed", "promote_to": "default_enablement" }
+  ],
+  "required_scenarios": [
+    "offline_operation",
+    "public_private_separation",
+    "realistic_agent_tasks",
+    "documentation_impact",
+    "ci_selection_fallback",
+    "interrupted_distillation",
+    "stale_authority",
+    "cross_worktree_isolation",
+    "hot_domains",
+    "active_agents_100",
+    "active_agents_250",
+    "active_agents_500",
+    "participants_1000",
+    "constrained_cpu_memory_disk",
+    "quality_regression_rejected",
+    "inconclusive_comparison_blocked",
+    "partial_failure_stops",
+    "independent_actual_sessions"
+  ],
+  "thresholds": {
+    "policy_version": "r9-thresholds-v1",
+    "policy_status": "pending_human_signoff",
+    "confidence_level": 0.95,
+    "uncertainty_method": "paired_stratified_bootstrap",
+    "minimum_paired_samples_per_slice": 30,
+    "task_success_lower_delta_pp_min": 0.0,
+    "required_evidence_recall_lower_delta_pp_min": 0.0,
+    "latency_ratio_warn": 1.5,
+    "latency_ratio_stop": 2.0,
+    "token_ratio_warn": 1.25,
+    "token_ratio_stop": 1.5,
+    "cost_ratio_warn": 1.25,
+    "cost_ratio_stop": 1.75,
+    "duration_ratio_warn": 1.5,
+    "duration_ratio_stop": 2.0,
+    "quality_tradeoff_points": 5.0,
+    "resource_ceiling_ratio": 1.0,
+    "required_case_coverage_ppm_min": 1000000,
+    "required_case_unknown_count_max": 0,
+    "minimum_full_observation_windows_per_cohort": 1,
+    "notes": "Token, cost, duration and quality tradeoff values match the current aethyme-eval sentinel defaults. Confidence, paired sample and non-inferiority thresholds are proposed for this release matrix. The exact matrix digest and human sign-off must be recorded before qualification starts. Host CPU, memory, disk and I/O ceilings must come from the frozen workload profile; missing ceilings block promotion."
+  },
+  "promotion_policy": {
+    "unknown_blocks": true,
+    "all_required_gates_must_pass": true,
+    "all_required_scenarios_must_pass": true,
+    "each_package_cohort_pair_requires_promotion_evidence": true,
+    "each_package_cohort_pair_requires_rollback_evidence": true,
+    "rollback_required_before_next_cohort": true,
+    "human_signoff_required": true,
+    "automatic_rollout": false
+  }
+}
