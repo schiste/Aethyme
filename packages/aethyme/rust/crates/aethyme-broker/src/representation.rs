@@ -316,10 +316,28 @@ fn tree_entries_equal(
     })
 }
 
-/// Candidates asked about per `cat-file` batch. Most landings are found near
-/// the start of the window, so the search stops long before asking about all
-/// of it; a batch keeps one query list from growing with the whole window.
+/// Candidates asked about in the first `cat-file` batch. Most landings are
+/// found near the start of the window, so the search usually stops here.
 const CANDIDATE_BATCH: usize = 64;
+/// Each later batch is this many times larger, up to
+/// [`CANDIDATE_BATCH_MAX`]: the cost is the child process, not the query. The
+/// background cleanup worker paid about 0.3 s per child, so 32 equal batches
+/// ran past the time budget and the same search began again every pass.
+const CANDIDATE_BATCH_GROWTH: usize = 8;
+/// Candidates in one batch at most.
+const CANDIDATE_BATCH_MAX: usize = 1_024;
+/// Bytes a grown batch may ask about when every candidate matches the first
+/// path: half of what one Git batch accepts. A deleted path matches every
+/// commit that lacks it, so the remaining paths are then read for them all.
+const CANDIDATE_BATCH_BYTES: usize = 8 * 1024 * 1024;
+
+/// The largest batch for these paths; never below [`CANDIDATE_BATCH`].
+fn candidate_batch_max<'p>(paths: impl Iterator<Item = &'p String>) -> usize {
+    // A query is an object id (64 at most), a colon, the path and a line
+    // end; a missing entry is echoed back with ` missing`.
+    let per_candidate = paths.map(|path| path.len() + 74).sum::<usize>().max(1);
+    (CANDIDATE_BATCH_BYTES / per_candidate).clamp(CANDIDATE_BATCH, CANDIDATE_BATCH_MAX)
+}
 
 /// Find the earliest commit on `branch_tip` that carries the session's work.
 ///
@@ -518,6 +536,8 @@ fn find_landing_with_limits_cached(
     let paths = content.paths.iter().collect::<Vec<_>>();
     let mut best: Option<(String, usize, String)> = None;
     let mut examined = 0;
+    let mut batch_limit = CANDIDATE_BATCH;
+    let batch_max = candidate_batch_max(content.paths.keys());
 
     // Charge only candidates actually read, including the base above. Reserving
     // the entire possible window rejects early matches merely because unrelated
@@ -528,7 +548,7 @@ fn find_landing_with_limits_cached(
             .ok_or_else(|| unavailable("landing candidate/path query count overflowed".into()))?;
         let batch_len = ((query_budget - spent) / paths.len())
             .min(crate::git::MAX_GIT_BATCH_QUERY_COUNT / paths.len())
-            .min(CANDIDATE_BATCH)
+            .min(batch_limit)
             .min(window.len() - examined);
         if batch_len == 0 {
             let needed = spent.checked_add(paths.len()).ok_or_else(|| {
@@ -544,6 +564,7 @@ fn find_landing_with_limits_cached(
                 window.len()
             )));
         }
+        crate::phase_telemetry::add("landing_search_candidate_batch", Duration::ZERO);
         let matches = matching_path_prefixes(repo, batch, &paths)
             .map_err(|source| unavailable(format!("cannot read candidate content: {source}")))?;
         for (offset, (candidate, matched)) in batch.iter().zip(matches).enumerate() {
@@ -570,6 +591,9 @@ fn find_landing_with_limits_cached(
             }
         }
         examined += batch.len();
+        batch_limit = batch_limit
+            .saturating_mul(CANDIDATE_BATCH_GROWTH)
+            .min(batch_max);
     }
 
     // A truncated window says nothing about the history beyond it, and the
@@ -1368,6 +1392,79 @@ mod tests {
             .map(|path| (path.clone(), repo.blob_at(&head, path)))
             .collect::<BTreeMap<_, _>>();
         assert_eq!(content.paths, expected);
+    }
+
+    /// A long window is read in a few growing batches, and the landing is
+    /// still the earliest commit that holds the content, whichever batch it
+    /// falls in.
+    #[test]
+    fn a_long_window_is_searched_in_a_few_growing_batches() {
+        use std::io::Write as _;
+        let (tmp, repo, base) = seeded();
+        git(tmp.path(), &["checkout", "-q", "-b", "session"]);
+        write(tmp.path(), "work.txt", "session work\n");
+        let head = commit(tmp.path(), "session work");
+        let content = session_content(&repo, &base, &head).unwrap();
+
+        let landing_at = CANDIDATE_BATCH * (1 + CANDIDATE_BATCH_GROWTH) + 10;
+        let mut stream = String::new();
+        for index in 0..landing_at + 20 {
+            stream.push_str(&format!(
+                "commit refs/heads/main\ncommitter t <t@example.test> {} +0000\ndata 1\nc\n",
+                1_700_000_000 + index
+            ));
+            if index == 0 {
+                stream.push_str(&format!("from {base}\n"));
+            }
+            if index == landing_at {
+                stream.push_str("M 100644 inline work.txt\ndata 13\nsession work\n\n");
+            } else {
+                stream.push_str(&format!(
+                    "M 100644 inline other.txt\ndata 4\n{index:03}\n\n"
+                ));
+            }
+        }
+        let mut import = Command::new("git")
+            .args(["fast-import", "--quiet"])
+            .current_dir(tmp.path())
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        import
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stream.as_bytes())
+            .unwrap();
+        assert!(import.wait().unwrap().success());
+
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+        let search = find_landing(&repo, &content, "main", DEFAULT_SEARCH_CAP).unwrap();
+        assert_eq!(
+            search.landing().expect("the work landed").position,
+            landing_at
+        );
+        assert_eq!(
+            recorder.totals().1.get("landing_search_candidate_batch"),
+            Some(&3),
+            "64, 512, then the rest"
+        );
+    }
+
+    /// A grown batch stays inside one Git batch even when every candidate
+    /// matches the first path and all paths are read for all of them.
+    #[test]
+    fn a_grown_batch_never_exceeds_one_git_batch() {
+        let few = vec!["src/lib.rs".to_string(); 3];
+        assert_eq!(candidate_batch_max(few.iter()), CANDIDATE_BATCH_MAX);
+        // 1,024 candidates over these would ask for more than 16 MiB.
+        let many = vec!["p".repeat(70); 150];
+        let batch = candidate_batch_max(many.iter());
+        assert!(batch < CANDIDATE_BATCH_MAX, "{batch}");
+        assert!(batch * many.len() * (70 + 74) <= CANDIDATE_BATCH_BYTES);
+        let huge = vec!["p".repeat(200); 10_000];
+        assert_eq!(candidate_batch_max(huge.iter()), CANDIDATE_BATCH);
     }
 
     /// Point a gitlink at `target` without a checkout of the submodule.
