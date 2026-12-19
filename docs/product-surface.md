@@ -85,6 +85,7 @@ These commands are the public product path and should stay easy to explain:
 - `aethyme broker status`
 - `aethyme broker start`
 - `aethyme broker start --adopt`
+- `aethyme broker task`
 - `aethyme broker advanced exec`
 - `aethyme broker advanced git`
 - `aethyme broker advanced gh`

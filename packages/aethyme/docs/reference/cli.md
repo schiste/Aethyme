@@ -1115,6 +1115,10 @@ with a pending rename, while ambiguous or mismatched identity is refused with
 a reason.
 - `aethyme broker submit prepare status --session <id> [--json]` — `authorized_by_policy` is true when `next_action` is the prepare command and `[authorization] prepare_session_worktrees` (default `true`) grants it, so an agent runs it without asking.
 - `aethyme broker submit prepare --session <id> [--offline] [--wait <duration>] [--json]` — a shared cache held by another session is waited for, 10 minutes by default; `--wait 0s` fails fast instead.
+- `aethyme broker task [--session <id>] [--json]` — show the session's task, and the one it began with when it changed.
+- `aethyme broker task --set "<text>" [--session <id>] [--take-over] [--json]` — update the task when the goal changes. The baseline and owned commits stay, unlike a reuse with a new task.
+  Every session needs a task: adopting a checkout or replacing a stale session refuses without `--task`, a blank one is refused everywhere, and a plain reuse keeps the current one.
+  Agent hooks repeat the task when a context begins (start, resume, clear, compaction), on the first prompt after the branch moved, and once when someone else changed it; an agent working outside its worktree is recognized by its process.
 - `aethyme broker advanced heartbeat --session <id> [--json]` — renew the exact current holder's task lease during quiet work; guarded commands renew automatically.
 - `aethyme broker advanced exec --session <id> [--non-interactive] [--json] -- <command>`
 - `aethyme broker advanced exec-status --session <id> [--receipt <32-hex-id> | --limit <1..100>] [--json]`

@@ -241,6 +241,7 @@ pub(crate) fn session_block(
     });
     json!({
         "id": session.id,
+        "task": session.task,
         "status": session.status.as_str(),
         "branch": session.branch,
         "worktree": session.worktree_path,

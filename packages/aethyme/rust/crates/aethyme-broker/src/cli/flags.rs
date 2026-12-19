@@ -84,6 +84,7 @@ pub(super) const VALUE_FLAGS: &[&str] = &[
     "--session",
     "--session-limit",
     "--service-directory",
+    "--set",
     "--short-name",
     "--since",
     "--since-revision",
@@ -683,6 +684,7 @@ pub(super) const FLAG_RULES: &[(&str, &[&str])] = &[
         ],
     ),
     ("heartbeat", &["--session"]),
+    ("task", &["--session", "--set", "--take-over"]),
     (
         "cleanup",
         &[

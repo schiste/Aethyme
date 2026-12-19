@@ -20,6 +20,9 @@ pub const OPERATION_FETCH_RECONCILED: &str = "operation.fetch_reconciled";
 pub const OPERATION_INSPECTED: &str = "operation.inspected";
 pub const SESSION_REGISTERED: &str = "session.registered";
 pub const SESSION_REUSED: &str = "session.reused";
+/// The wording or goal of the same session's task changed; its baseline and
+/// ownership did not. Payload `{previous, task}`.
+pub const SESSION_TASK_UPDATED: &str = "session.task_updated";
 /// A session retired by `start --adopt --replace-stale` while its successor
 /// kept the same checkout; payload `{"successor_session_id": N}`.
 pub const SESSION_REPLACED: &str = "session.replaced";
@@ -140,6 +143,11 @@ pub fn session_abandoned_payload(
 
 pub fn session_reused_payload(task: Option<&str>, diff_base: Option<&str>) -> String {
     json!({ "task": task, "diff_base": diff_base }).to_string()
+}
+
+/// `session.task_updated`: the task before and after.
+pub fn session_task_updated_payload(previous: Option<&str>, task: &str) -> String {
+    json!({ "previous": previous, "task": task }).to_string()
 }
 
 /// `session.holder_bound`: the agent process that now holds the session, why
