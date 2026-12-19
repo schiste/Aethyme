@@ -140,7 +140,7 @@ fn mutate(root: &Path, r: Request, write: bool) -> Value {
     let Some(line) = r.mutation else {
         return error("invalid");
     };
-    let Ok(request) = store::parse_request(&line) else {
+    let Ok(request) = store::parse_request(line.as_bytes()) else {
         return error("invalid");
     };
     if request.expected_revision != r.revision || request.changes.len() != 1 {
