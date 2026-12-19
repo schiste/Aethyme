@@ -1,0 +1,134 @@
+//! Bounded, read-only K4 projection. Optional local postings are disposable.
+use crate::phase_spans::span;
+use aethyme_graph_storage::knowledge::{self as store, Snapshot};
+use aethyme_producers::native::Item;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::time::{Duration, Instant};
+mod drift;
+mod index;
+pub(crate) use index::batch::run as search_batch;
+pub(crate) use index::brief::project as brief_search;
+mod lexical;
+mod local;
+mod native_scan;
+#[cfg(test)]
+mod performance_tests;
+mod project;
+mod rank;
+#[cfg(test)]
+mod scan_tests;
+#[cfg(test)]
+mod tests;
+mod window;
+
+struct Fact {
+    item: Item,
+    revision: String,
+    language: String,
+    origin: &'static str,
+    state: &'static str,
+    authoritative: bool,
+    aliases: BTreeSet<String>,
+}
+
+#[derive(Default)]
+struct Catalog {
+    facts: Vec<Fact>,
+    skipped: usize,
+    scan: native_scan::Scan,
+    incomplete: bool,
+    commits: usize,
+    excluded: BTreeSet<String>,
+}
+
+/// Safe for remote projection. Never opens native files or history.
+pub fn query(root: &Path, request: &str, operation: &str, limit: usize) -> Result<Value, String> {
+    run(root, request, operation, limit, false)
+}
+
+pub(crate) fn run(
+    root: &Path,
+    request: &str,
+    operation: &str,
+    limit: usize,
+    native: bool,
+) -> Result<Value, String> {
+    if std::env::var("AETHYME_KNOWLEDGE_K4").as_deref() != Ok("1") {
+        return Err("knowledge unavailable".into());
+    }
+    if request.trim().is_empty()
+        || request.len() > 2048
+        || !(1..=32).contains(&limit)
+        || !matches!(
+            operation,
+            "why" | "search" | "impact" | "neighborhood" | "reading-list" | "read" | "drift"
+        )
+    {
+        return Err("invalid knowledge query".into());
+    }
+    let started = Instant::now();
+    let snapshot = {
+        let _span = span("knowledge_snapshot");
+        store::load(root).map_err(|_| "invalid snapshot, verify or rebuild".to_string())?
+    };
+    let mut catalog = project::visible(&snapshot);
+    let mut stats = index::Stats::default();
+    let indexed = native
+        && operation == "search"
+        && matches!(
+            std::env::var("AETHYME_KNOWLEDGE_K4_INDEX").as_deref(),
+            Ok("1" | "tracked")
+        );
+    if indexed {
+        stats.fallback = index::collect(
+            root,
+            &mut catalog,
+            request,
+            started + Duration::from_secs(2),
+            &mut stats,
+        )
+        .is_none();
+    }
+    if stats.fallback && stats.tracked_only {
+        catalog.incomplete = true;
+        catalog.scan.listing_incomplete = true;
+        catalog.scan.history_unavailable = true;
+    } else if native && (!indexed || stats.fallback) {
+        local::collect(
+            root,
+            &mut catalog,
+            request,
+            operation,
+            started + Duration::from_secs(2),
+        );
+    }
+    let mut output = if operation == "drift" {
+        drift::assess(&catalog, request, limit)
+    } else {
+        rank::search(&catalog, request, operation, limit)
+    };
+    output["schema_version"] = json!(1);
+    output["operation"] = json!(operation);
+    output["revision"] = json!(snapshot.revision);
+    if native {
+        output["discovery"] = project::diagnostics(&catalog);
+    }
+    output["advisory_only"] = json!(true);
+    output["observability"] = json!({"samples":catalog.facts.len(),"omitted_inputs":catalog.skipped,"incomplete":catalog.incomplete,"commits":catalog.commits,"duration_us":started.elapsed().as_micros(),"cache":"none","graph":"unverified","judged_recall":null});
+    if native {
+        output["observability"]["native_scan"] = json!(catalog.scan);
+    }
+    if indexed {
+        output["observability"]["cache"] = json!(if stats.fallback && stats.tracked_only {
+            "unavailable"
+        } else if stats.fallback {
+            "fallback"
+        } else {
+            "documents_v1"
+        });
+        output["observability"]["document_index"] = json!(stats);
+    }
+    Ok(output)
+}
