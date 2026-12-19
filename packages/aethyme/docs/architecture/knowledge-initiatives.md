@@ -27,3 +27,26 @@ The storage fixture uses tiny diagram, trace, screenshot and recording
 stand-ins, duplicated recording bytes, a corrupt payload and a missing
 file. Real media throughput, token savings, missing ratios and production
 retention cost require independent Playground measurements.
+
+## Distillation (K7.2, #2490)
+
+A registered initiative requires K5 and a fresh, passing submit. The
+broker compares immutable manifests at base and candidate and stages a
+closure with queue ID, head, candidate, finding IDs, revisions and source
+lineage. Edit existing records before creating replacements. Entries with
+known temporary references fail closed. Store skill suggestions as a
+`skill:` proposal in draft or review. No suggestion installs or rewrites
+a skill. This keeps proposal review distinct from #813 and #1807.
+
+After submit, call `distill_initiative` with the current revision and
+explicit media access policy. With no findings, supply a justification.
+For an abandoned spike use the abandon option and a negative result before
+abandoning. Finish checks the current branch and latest verified queue.
+On stale evidence submit again, then distill. Repeating distillation with
+the same binding is safe. Clearing K7 disables enforcement without erasing
+lineage. No automatic promotion. The initiative tests cover missing and
+transient justification, retry, head drift and preserving existing findings.
+
+Spans `initiative_stage`, `initiative_distill`, `initiative_finish` track
+latency. Count findings, consolidation and obligations in Playground review.
+Accepted and corrected proposals and human review effort remain unknown.

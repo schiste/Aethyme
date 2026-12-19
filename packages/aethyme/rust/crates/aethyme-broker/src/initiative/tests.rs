@@ -16,6 +16,7 @@ fn shared_recording_is_lazy_and_verified() {
         visibility: Visibility::Restricted,
         retention: Retention::Protected,
         artifacts: vec![],
+        closure: None,
     };
     for (kind, bytes) in [
         (MediaKind::Diagram, "dots"),
