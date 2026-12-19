@@ -4,6 +4,14 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.271] - 2026-12-19
+
+The cleanup worker's cache lane can now rest in repositories whose checkouts were reused by several sessions.
+
+### Fixed
+
+- **The sweep no longer searches a folder for a session already `cleaned`** (#2431). A reused checkout has one row per session, and only a retained (`closed`) row can have its output removed. The sweep searched the folder for the cleaned rows too and then refused every removal, which restarted the lap and kept the rest added in 0.8.270 from starting. A cleaned row with an interrupted removal is still judged and is reported as `closed_checkout_not_retained`. New counter `artifact_sweep_cleaned_row_skipped`.
+
 ## [0.8.270] - 2026-12-19
 
 Background cleanup stops repeating checks whose answer cannot have changed, and `broker start` attaches its branch faster in large JJ checkouts.
