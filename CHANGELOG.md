@@ -4,6 +4,14 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.274] - 2026-12-19
+
+The cleanup worker reaches the default branch when it judges a merged session.
+
+### Fixed
+
+- **The landing proof searches the default branch alone** (#2437). It searched the frozen integration branch first. Against that branch six sessions of the busiest repository seemed to change 11,025 to 14,049 files, where the default branch shows 1 to 23, and reading them spent the budget before the default branch was asked. The proof ended `landing_unknown` and began again every pass. Only the default branch can decide it, so no verdict changes. `finish` and the cleanup plan still ask every target.
+
 ## [0.8.273] - 2026-12-19
 
 The cleanup worker finishes landing searches it used to abandon and repeat.
