@@ -85,3 +85,21 @@ persistence and rollback state where known. No task, paths, prompts, raw
 labels or binary identifiers are exported. No physical qualification,
 post-release persistence or independent review is established by the fixtures.
 Keep M1 disabled until all siblings qualify.
+
+## Inspecting a quality decision
+
+The history fields `quality` and `verification_quality` contain the paired
+recall, precision and unsafe-answer deltas. Each value carries the sample
+count, unknown count and paired 95% interval. A null value means missing or
+malformed input. Positive unsafe-answer deltas mean worse performance.
+
+The local replay requires 30 or more complete pairs per aggregate guard
+and an interval entirely on the neutral or favorable side of zero. Missing
+or ambiguous comparisons withhold a gain. A clear loss in any aggregate
+or any supplied slice with at least 30 pairs overrides a positive primary
+result. History exposes only the number of regressed slices. Review the
+original independent report locally to identify the affected cases.
+Sparse slices still require separate release review. This diagnostic
+does not certify statistical significance across multiple slices.
+Changing this evaluator changes the criteria digest. Keep prior ledgers for
+history and restart active cycles with a freshly pinned plan.

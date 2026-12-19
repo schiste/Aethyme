@@ -2,6 +2,8 @@
 
 import math
 
+from .quality import assess
+
 
 def number(x):
     if type(x) not in (int, float) or not math.isfinite(x) or x < 0:
@@ -82,7 +84,9 @@ def judge(plan, report, baseline):
         or maintenance["false_blocks"]
         or maintenance["missed_violations"]
     )
-    if regressed or (ci is not None and n >= 30 and high < 0):
+    quality, slices, uncertain, loss = assess(report["retrieval"])
+    unknown |= uncertain
+    if regressed or loss or (ci is not None and n >= 30 and high < 0):
         outcome = "regressed"
     elif unknown or low <= plan["minimum_gain"]:
         outcome = "inconclusive"
@@ -90,6 +94,8 @@ def judge(plan, report, baseline):
         outcome = "improved"
     return {
         "decision": outcome,
+        "quality": quality,
+        "regressed_slices": slices,
         "samples": n,
         "unknown": missing,
         "coverage": n / (n + missing) if n + missing else None,

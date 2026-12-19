@@ -163,6 +163,9 @@ def transition(state, action, data):
             and not result["physical_unknown"]
         )
         p["verification"] = result["decision"]
+        p["verification_quality"] = result["quality"]
+        p["verification_regressed_slices"] = result["regressed_slices"]
+        p["verification_physical_unknown"] = result["physical_unknown"]
         p["stage"] = "verified"
         p["cycle_ms"] = (time.time_ns() - state["start"]) // 1_000_000
     else:

@@ -56,6 +56,9 @@ def fixture(delta=0.1):
         },
         "agent": {"decision": "accept"},
     }
+    metrics = report["retrieval"]["all"]
+    metrics["precision"] = metrics["recall"] | {"delta": 0.0, "ci95": [0.0, 0.0]}
+    metrics["unsafe"] = metrics["precision"] | {"baseline": 0.0}
     repeat = report | {
         "sentinel": report["sentinel"] | {"rows": [{"status": "pass", "cost_ratio": 0.96}]}
     }
