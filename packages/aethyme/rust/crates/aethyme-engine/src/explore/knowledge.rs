@@ -53,6 +53,20 @@ pub(crate) fn run(
     limit: usize,
     native: bool,
 ) -> Result<Value, String> {
+    run_pinned(root, request, operation, limit, native, None)?
+        .ok_or_else(|| "missing unpinned result".to_string())
+}
+
+/// A revision mismatch returns no view. Check against the same snapshot used
+/// for projection, before constructing the catalog or opening any local inputs.
+pub(crate) fn run_pinned(
+    root: &Path,
+    request: &str,
+    operation: &str,
+    limit: usize,
+    native: bool,
+    expected: Option<&str>,
+) -> Result<Option<Value>, String> {
     if std::env::var("AETHYME_KNOWLEDGE_K4").as_deref() != Ok("1") {
         return Err("knowledge unavailable".into());
     }
@@ -71,6 +85,9 @@ pub(crate) fn run(
         let _span = span("knowledge_snapshot");
         store::load(root).map_err(|_| "invalid snapshot, verify or rebuild".to_string())?
     };
+    if expected.is_some_and(|revision| revision != snapshot.revision) {
+        return Ok(None);
+    }
     let mut catalog = project::visible(&snapshot);
     let mut stats = index::Stats::default();
     let indexed = native
@@ -128,7 +145,7 @@ pub(crate) fn run(
         });
         output["observability"]["document_index"] = json!(stats);
     }
-    Ok(output)
+    Ok(Some(output))
 }
 pub mod collections;
 pub mod maintenance;

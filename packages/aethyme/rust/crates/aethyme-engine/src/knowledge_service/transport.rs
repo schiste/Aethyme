@@ -2,6 +2,10 @@ use super::*;
 use std::io::{BufRead, Read, Write};
 
 pub fn rpc(root: &Path, frame: &Value, write: bool) -> Option<Value> {
+    framed(root, frame, write, false)
+}
+
+fn framed(root: &Path, frame: &Value, write: bool, bounded: bool) -> Option<Value> {
     let id = frame.get("id")?;
     let result = match frame["method"].as_str() {
         Some("initialize") => {
@@ -12,7 +16,15 @@ pub fn rpc(root: &Path, frame: &Value, write: bool) -> Option<Value> {
             json!({"tools":[{"name":"knowledge","description":"Read revision-pinned public evidence or submit an explicitly authorized change.","inputSchema":schema()}]})
         }
         Some("tools/call") if frame["params"]["name"] == "knowledge" => {
-            let value = handle(root, &frame["params"]["arguments"].to_string(), write);
+            let args = &frame["params"]["arguments"];
+            let value = process(root, write, || {
+                // Stdin already bounded the entire encoded frame. The public
+                // in-memory API has no transport limit, so retain its byte check.
+                if !bounded && args.to_string().len() > 65536 {
+                    return None;
+                }
+                Request::deserialize(args).ok()
+            });
             json!({"content":[{"type":"text","text":value.to_string()}],"isError":value["ok"]!=true})
         }
         _ => {
@@ -21,7 +33,9 @@ pub fn rpc(root: &Path, frame: &Value, write: bool) -> Option<Value> {
             );
         }
     };
-    Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+    let mut reply = json!({"jsonrpc":"2.0","id":id});
+    reply["result"] = result;
+    Some(reply)
 }
 
 pub fn run(args: &[String]) -> u8 {
@@ -61,7 +75,7 @@ pub fn run(args: &[String]) -> u8 {
             let Ok(frame) = serde_json::from_str(&line) else {
                 return 2;
             };
-            rpc(&root, &frame, write)
+            framed(&root, &frame, write, true)
         } else {
             Some(handle(&root, &line, write))
         };
@@ -88,3 +102,6 @@ pub fn run(args: &[String]) -> u8 {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
