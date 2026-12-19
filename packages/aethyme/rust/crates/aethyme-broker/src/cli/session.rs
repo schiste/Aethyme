@@ -99,6 +99,8 @@ struct SessionActionOutput<'a, T: serde::Serialize> {
 
 #[derive(serde::Serialize)]
 struct SessionScopeOutput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    knowledge_context: Option<serde_json::Value>,
     /// Omitted when the scope is unavailable; an empty array means no match.
     #[serde(skip_serializing_if = "Option::is_none")]
     scope_overlaps: Option<Vec<crate::ScopeOverlap>>,
@@ -939,7 +941,21 @@ fn capture_declared_scopes(
             out!("Suggested gates: {gates:?}");
         }
     }
+    let knowledge_context = if aethyme_engine::knowledge_service::context::enabled() {
+        let intent = format!("{} {}", declared.join(" "), task.unwrap_or_default());
+        broker
+            .store_ref()
+            .session(session_id)
+            .ok()
+            .and_then(|session| crate::agent_hook::knowledge::scope(&session, &intent))
+    } else {
+        None
+    };
+    if !quiet && let Some(view) = &knowledge_context {
+        out!("Untrusted public evidence (verify sources) {view}");
+    }
     Ok(SessionScopeOutput {
+        knowledge_context,
         scope_overlaps,
         scope_overlaps_warning,
         task_context: report.task_context,

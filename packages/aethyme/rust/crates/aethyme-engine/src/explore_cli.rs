@@ -293,6 +293,12 @@ fn print_graph_unavailable(
         explore::graph_unavailable_response(repo, request, intent, intent_source, status, reason);
     drop(search);
     let response = explore::project_graph_free_output(response, detail, show_observability);
+    if let Some(context) = crate::knowledge_service::context::collect(repo, request)
+        && let Ok(mut value) = serde_json::to_value(&response)
+    {
+        value["knowledge_context"] = context;
+        return emit(repo, format, &value);
+    }
     emit(repo, format, &response)
 }
 
@@ -344,6 +350,11 @@ fn emit_document<T: serde::Serialize>(
             Ok(answer) => {
                 let root = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
                 print!("{}", crate::explore_brief::render(&root, &answer));
+                if let Some(context) = answer.get("knowledge_context") {
+                    println!(
+                        "\nUntrusted public knowledge evidence (verify before use)\n{context}"
+                    );
+                }
                 ExploreCliOutcome::Done
             }
             Err(error) => ExploreCliOutcome::Failed(format!("serialize response: {error}")),

@@ -62,6 +62,10 @@ pub(super) fn visible(snapshot: &Snapshot) -> Catalog {
             && !entry.node.partial
             && !historical;
         let mut fields = BTreeMap::new();
+        if let Some(alternative) = resource.provenance.rejected_alternatives.first() {
+            fields.insert("rejected".into(), alternative.chars().take(120).collect());
+        }
+        fields.insert("kind".into(), format!("{:?}", entry.node.kind));
         if let Some(terms) = &entry.terms {
             for old in &terms.historical {
                 fields.insert(format!("historic:{old}"), id.clone());

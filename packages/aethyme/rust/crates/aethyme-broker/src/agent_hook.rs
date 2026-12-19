@@ -299,7 +299,19 @@ fn decide(
                 &installation_notice,
             )
         }
-        HookEvent::UserPromptSubmit => on_user_prompt_submit(&mut broker, session.as_ref()),
+        HookEvent::UserPromptSubmit => {
+            let outcome = on_user_prompt_submit(&mut broker, session.as_ref());
+            if matches!(outcome, HookOutcome::Deny(_)) {
+                outcome
+            } else {
+                append_context(
+                    outcome,
+                    session
+                        .as_ref()
+                        .and_then(|s| knowledge::update(&broker, s, event_json)),
+                )
+            }
+        }
         HookEvent::PreToolUse => {
             let coordination = if targets.is_empty() {
                 HookOutcome::Silent
@@ -2593,3 +2605,4 @@ mod tests {
         assert!(reloaded.first_time("a.rs|209|40–90"));
     }
 }
+pub(crate) mod knowledge;
