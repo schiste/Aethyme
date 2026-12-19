@@ -4,6 +4,15 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.277] - 2026-12-19
+
+Worktree folders carry the name you gave the session, and a main checkout that leaves its branch is reported.
+
+### Fixed
+
+- **Worktree folders are named after the short name** (#2443). They were named after the task, so an agent looking for a checkout by its short name found nothing and ran its commands in the main checkout. The branch still comes from the task text. Take the folder from `worktree_path`.
+- **A main checkout on no branch is reported** (#2443). `broker start` says so at once, and `broker status` and the agent hook after the next sync attempt, with any unfinished merge and the command that restores it. Before, the sync stopped without counting commits and no warning fired. A checkout that JJ detached is left alone.
+
 ## [0.8.276] - 2026-12-19
 
 Background checkout cleanup asks each open session once per run instead of on every pass.
