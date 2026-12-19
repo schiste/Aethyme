@@ -10062,19 +10062,15 @@ impl Broker {
     /// Whether this command is sandboxed and leaves the due worker to one
     /// that is not. The request stays durable. The wait is bounded, so a
     /// repository used only from sandboxes still gets the lanes that work
-    /// there. A wait far past its end (or from another clock) belongs to
-    /// work that has since been served, and a new one starts.
+    /// there: every launch ends the wait, so one past its bound was ended by
+    /// nobody, however long ago it began. One from a later clock starts over.
     fn worker_left_to_unsandboxed_command(&self, now: i64) -> bool {
         if !crate::sandbox_context::current_process_sandboxed() {
             return false;
         }
         match self.sandboxed_worker_wait().map(|since| now - since) {
             Some(waited) if (0..SANDBOXED_WORKER_WAIT_MS).contains(&waited) => true,
-            Some(waited)
-                if (SANDBOXED_WORKER_WAIT_MS..4 * SANDBOXED_WORKER_WAIT_MS).contains(&waited) =>
-            {
-                false
-            }
+            Some(waited) if waited >= SANDBOXED_WORKER_WAIT_MS => false,
             // A wait that cannot be recorded would never end.
             _ => self
                 .store_ref()
@@ -16990,8 +16986,12 @@ mod tests {
             assert!(!counters.contains_key(LEFT), "{counters:?}");
             assert!(counters.contains_key("worker_admission_launch"));
 
-            // An old wait belonged to work that was served since.
-            wait_from(&broker, 5 * SANDBOXED_WORKER_WAIT_MS);
+            // Also when sandboxed commands are hours apart.
+            wait_from(&broker, 20 * SANDBOXED_WORKER_WAIT_MS);
+            assert!(!admission_counters(&mut broker, root.path()).contains_key(LEFT));
+
+            // A wait from a later clock starts over.
+            wait_from(&broker, -SANDBOXED_WORKER_WAIT_MS);
             assert!(admission_counters(&mut broker, root.path()).contains_key(LEFT));
         }
         let counters = admission_counters(&mut broker, root.path());
