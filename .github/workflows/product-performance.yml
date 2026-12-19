@@ -143,3 +143,21 @@ jobs:
           path: packages/aethyme/rust/target/criterion
           if-no-files-found: warn
           retention-days: 14
+
+      - name: Model participant pressure and check a bounded Playground pair
+        if: ${{ vars.AETHYME_KNOWLEDGE_M1 == '1' && vars.AETHYME_M0_QUALIFIED == '1' && runner.environment == 'github-hosted' }}
+        timeout-minutes: 8
+        env:
+          AETHYME_KNOWLEDGE_M1: '1'
+        run: |
+          set -euo pipefail
+          bench=packages/aethyme-eval/benchmarks/performance
+          python3 -B -m unittest discover -s "$bench" -p test_knowledge_profiles.py
+          private="$(mktemp -d "$RUNNER_TEMP/knowledge.XXXXXXXX")"
+          python3 -B "$bench/knowledge_profiles.py" --simulate > "$private/model.json"
+          python3 -B -c 'import json,sys; r=json.load(open(sys.argv[1])); print(r["model_sha256"],r["samples"],"simulations")' "$private/model.json"
+          if (( $(nproc) < 2 || $(awk '/^MemAvailable:/ {print $2}' /proc/meminfo) < 2097152 || $(df -Pk "$private" | awk 'NR==2 {print $4}') < 1048576 )); then
+            echo "::warning::Insufficient capacity for Playground pair. Result inconclusive."
+            exit 0
+          fi
+          python3 -B "$bench/broker_concurrent_submit.py" --binary "$CARGO_TARGET_DIR/release/aethyme" --output "$private/pair" > "$private/summary.json"
