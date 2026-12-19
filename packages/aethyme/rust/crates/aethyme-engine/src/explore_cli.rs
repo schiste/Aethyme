@@ -87,6 +87,20 @@ pub fn run(args: &[String]) -> ExploreCliOutcome {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(5);
+        if op == "search-batch" {
+            return match explore::knowledge::search_batch(
+                std::path::Path::new(&repo_str),
+                &request,
+                limit,
+                native,
+            ) {
+                Ok(reply) => {
+                    println!("{reply}");
+                    ExploreCliOutcome::Done
+                }
+                Err(error) => ExploreCliOutcome::Failed(error),
+            };
+        }
         return match explore::knowledge::run(
             std::path::Path::new(&repo_str),
             &request,

@@ -105,7 +105,7 @@ The engine reopens up to eight documents under the ordinary read limits
 and compares their path and content digests before projecting sections.
 It omits source code and history. Treat the results as partial navigation.
 
-The Unix host cache uses a private knowledge-docs-v3 directory under the
+The Unix host cache uses a private knowledge-docs-v4 directory under the
 host cache base. A disposable SQLite database per Git common directory
 stores contentless FTS5 postings, paths, section bounds and freshness
 metadata. Terms and paths are sensitive. Protect this cache like the source.
@@ -123,6 +123,30 @@ fixture or experiment matches. These weights never confer authority.
 Review the exact citation before relying on it. For the environment and
 scope limits, see [Git file listing](https://git-scm.com/docs/git-ls-files)
 and [SQLite FTS5](https://www.sqlite.org/fts5.html#the_bm25_function).
+
+The local CLI can share one visible snapshot, Git listing and refresh
+across a short list of independent searches.
+
+```sh
+AETHYME_KNOWLEDGE_K4=1 AETHYME_KNOWLEDGE_K4_NATIVE=1 AETHYME_KNOWLEDGE_K4_INDEX=1 \
+  aethyme explore --knowledge search-batch --request '["index refresh","branch scopes"]' --max-answer-items 5
+```
+
+Send one to eight nonempty strings of up to 2,048 bytes each, with
+16,384 bytes for the JSON array and one to eight results per question.
+The two-second collection budget is shared. Compare completed with
+requested and retry missing questions after the returned prefix.
+Check native_scan.timed_out for individual partial results. A failed
+index setup returns an error. This operation is unavailable over MCP.
+Each question rechecks the live documents it cites. Edits during a
+batch can remove a match. Start another request to discover new files.
+
+Refresh parses sections outside the writer transaction. It publishes
+pending changes after reaching 32 documents or 256 KiB of input, and
+flushes the remainder on exit. Version 4 uses BLAKE3 for disposable
+document fingerprints. Old caches can be retired after old readers
+stop. The selected excerpt favors a matching paragraph within the
+cited section and retains the original line range for inspection.
 
 Run serial tests from packages/aethyme
 

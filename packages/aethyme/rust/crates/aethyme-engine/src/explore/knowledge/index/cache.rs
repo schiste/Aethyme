@@ -35,7 +35,7 @@ fn location(root: &Path) -> Option<PathBuf> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     let common = identity(root)?;
     let loc = super::super::super::symbol_index::default_location(&common)?;
-    let dir = loc.ancestors().nth(3)?.join("knowledge-docs-v3");
+    let dir = loc.ancestors().nth(3)?.join("knowledge-docs-v4");
     if !dir.is_absolute() || dir.starts_with(root) {
         return None;
     }
@@ -69,10 +69,10 @@ pub(super) fn open(root: &Path, deadline: Instant) -> Option<Connection> {
     let path = location(root)?;
     let fresh = !path.exists();
     let db = Connection::open(path).ok()?;
-    db.busy_timeout(Duration::from_millis(25)).ok()?;
+    db.busy_timeout(Duration::from_millis(180)).ok()?;
     db.progress_handler(2000, Some(move || Instant::now() >= deadline));
     db.execute_batch(
-        "PRAGMA trusted_schema=OFF; PRAGMA cache_size=-2048; PRAGMA max_page_count=16384;",
+        "PRAGMA trusted_schema=OFF; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-2048; PRAGMA max_page_count=16384;",
     )
     .ok()?;
     if fresh

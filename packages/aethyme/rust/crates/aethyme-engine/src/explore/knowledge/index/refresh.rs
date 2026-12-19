@@ -1,26 +1,29 @@
 use super::*;
 type Map<'a> = BTreeMap<i64, &'a str>;
-#[cfg(unix)]
 fn stamp(p: &Path) -> Option<String> {
-    use std::os::unix::fs::MetadataExt;
-    let m = p.symlink_metadata().ok()?;
-    if !m.is_file() {
-        return None;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = p.symlink_metadata().ok()?;
+        if !m.is_file() {
+            return None;
+        }
+        Some(format!(
+            "{}:{}:{}:{}:{}:{}:{}",
+            m.dev(),
+            m.ino(),
+            m.len(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec()
+        ))
     }
-    Some(format!(
-        "{}:{}:{}:{}:{}:{}:{}",
-        m.dev(),
-        m.ino(),
-        m.len(),
-        m.mtime(),
-        m.mtime_nsec(),
-        m.ctime(),
-        m.ctime_nsec()
-    ))
-}
-#[cfg(not(unix))]
-fn stamp(_: &Path) -> Option<String> {
-    None
+    #[cfg(not(unix))]
+    {
+        let _ = p;
+        None
+    }
 }
 
 pub(super) fn sync<'a>(
@@ -32,8 +35,7 @@ pub(super) fn sync<'a>(
 ) -> rusqlite::Result<Map<'a>> {
     let _span = span("knowledge_index_refresh");
     let key = Sha256::digest(root.as_os_str().as_encoded_bytes()).to_vec();
-    let tx = db.transaction()?;
-    let mut previous = tx
+    let mut previous = db
         .prepare("SELECT path,stamp,id FROM bindings WHERE root=?")?
         .query_map([&key], |r| {
             Ok((
@@ -44,10 +46,10 @@ pub(super) fn sync<'a>(
         .collect::<Result<BTreeMap<_, _>, _>>()?;
     let mut active = Map::new();
     let mut scan = native_scan::Scan::default();
+    let mut pending = Vec::new();
+    let mut bytes = 0;
     for path in paths {
         if Instant::now() >= deadline {
-            // Preserve unchecked bindings for the next refresh, but never
-            // admit them to this query. Commit completed work before timeout.
             previous.clear();
             break;
         }
@@ -68,19 +70,35 @@ pub(super) fn sync<'a>(
         if stamp(&p).as_ref() != Some(&version) {
             continue;
         }
-        let id = insert(&tx, path, &text, s)?;
-        active.insert(id, path);
         previous.remove(path);
-        tx.execute(
-            "INSERT OR REPLACE INTO bindings VALUES(?,?,?,?)",
-            params![key, path, version, id],
-        )?;
+        let digest = super::digest(path, &text);
+        let known = db
+            .prepare_cached("SELECT id FROM docs WHERE digest=?")?
+            .query_row([&digest[..]], |r| r.get::<_, i64>(0))
+            .optional()?;
+        let sections = known
+            .is_none()
+            .then(|| aethyme_producers::native::index_sections(path, &text));
+        bytes += text.len();
+        pending.push(Pending {
+            path,
+            version,
+            digest,
+            sections,
+        });
+        if pending.len() >= 32 || bytes >= 256 * 1024 {
+            flush(db, root, &key, &mut pending, &mut active, s)?;
+            bytes = 0;
+        }
     }
+    flush(db, root, &key, &mut pending, &mut active, s)?;
     if !previous.is_empty() || s.built + s.shared > 0 {
-        for path in previous.keys() {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // A concurrent refresh may already have rebound a removed file.
+        for (path, (version, id)) in previous {
             tx.execute(
-                "DELETE FROM bindings WHERE root=? AND path=?",
-                params![key, path],
+                "DELETE FROM bindings WHERE root=? AND path=? AND stamp=? AND id=?",
+                params![key, path, version, id],
             )?;
         }
         tx.execute("DELETE FROM terms WHERE rowid IN (SELECT id FROM sections WHERE doc NOT IN (SELECT id FROM bindings))",[])?;
@@ -92,44 +110,77 @@ pub(super) fn sync<'a>(
             "DELETE FROM docs WHERE id NOT IN (SELECT id FROM bindings)",
             [],
         )?;
+        tx.commit()?;
     }
-    tx.commit()?;
     Ok(active)
 }
 
-fn insert(db: &Connection, path: &str, text: &str, s: &mut Stats) -> rusqlite::Result<i64> {
-    let digest = Sha256::new()
-        .chain_update(path)
-        .chain_update([0])
-        .chain_update(text)
-        .finalize()
-        .to_vec();
-    if let Some(id) = db
-        .query_row("SELECT id FROM docs WHERE digest=?", [&digest], |r| {
-            r.get(0)
-        })
-        .optional()?
-    {
-        s.shared += 1;
-        return Ok(id);
+struct Pending<'a> {
+    path: &'a str,
+    version: String,
+    digest: [u8; 32],
+    sections: Option<Vec<Item>>,
+}
+
+fn flush<'a>(
+    db: &mut Connection,
+    root: &Path,
+    key: &[u8],
+    pending: &mut Vec<Pending<'a>>,
+    active: &mut Map<'a>,
+    s: &mut Stats,
+) -> rusqlite::Result<()> {
+    if pending.is_empty() {
+        return Ok(());
     }
+    let _span = span("knowledge_index_publish");
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    for item in pending.drain(..) {
+        let path = item.path;
+        if stamp(&root.join(path)).as_ref() != Some(&item.version) {
+            continue;
+        }
+        let current = tx
+            .prepare_cached("SELECT id FROM docs WHERE digest=?")?
+            .query_row([&item.digest[..]], |r| r.get::<_, i64>(0))
+            .optional()?;
+        let id = if let Some(id) = current {
+            s.shared += 1;
+            id
+        } else if let Some(sections) = item.sections {
+            insert(&tx, path, &item.digest, sections, s)?
+        } else {
+            continue;
+        };
+        active.insert(id, path);
+        tx.prepare_cached("INSERT INTO bindings VALUES(?,?,?,?) ON CONFLICT(root,path) DO UPDATE SET stamp=excluded.stamp,id=excluded.id WHERE stamp!=excluded.stamp OR id!=excluded.id")?.execute(params![key,path,item.version,id])?;
+    }
+    tx.commit()?;
+    s.publications += 1;
+    Ok(())
+}
+
+fn insert(
+    db: &Connection,
+    path: &str,
+    digest: &[u8],
+    sections: Vec<Item>,
+    s: &mut Stats,
+) -> rusqlite::Result<i64> {
     db.prepare_cached("INSERT INTO docs(digest) VALUES(?)")?
         .execute([digest])?;
     let id = db.last_insert_rowid();
-    let title = text
-        .lines()
-        .find_map(|line| line.strip_prefix("# "))
-        .unwrap_or("");
+    let title = sections
+        .iter()
+        .find_map(|i| i.text.lines().next()?.strip_prefix("# ").map(str::to_owned))
+        .unwrap_or_default();
     let file = path.rsplit('/').next().unwrap_or(path);
     let mut bounds = db.prepare_cached(
         "INSERT INTO sections(doc,first,last,historical,duplicate) VALUES(?,?,?,?,?)",
     )?;
     let mut terms = db
         .prepare_cached("INSERT INTO terms(rowid,title,filename,heading,body) VALUES(?,?,?,?,?)")?;
-    for item in aethyme_producers::native::discover(path, text)
-        .into_iter()
-        .filter(|i| i.kind != "inventory")
-    {
+    for item in sections {
         let heading = if item.title == path {
             ""
         } else {

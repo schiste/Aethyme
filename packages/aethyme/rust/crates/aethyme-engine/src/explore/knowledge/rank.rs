@@ -1,4 +1,6 @@
 use super::*;
+#[path = "index/excerpt.rs"]
+mod excerpt;
 
 fn matches(f: &Fact, q: &str, terms: &[&str], op: &str, scan: &native_scan::Scan) -> usize {
     let item = &f.item;
@@ -148,11 +150,14 @@ pub(super) fn search(c: &Catalog, request: &str, op: &str, limit: usize) -> Valu
         }
         row["basis"] = json!(basis);
         row["excerpt"] = json!(
-            f.item
-                .text
-                .chars()
-                .take(if op == "read" { 1200 } else { 240 })
-                .collect::<String>()
+            (if c.scan.indexed && f.origin == "native" {
+                excerpt::extract(&f.item.text, &q, &native_terms)
+            } else {
+                &f.item.text
+            })
+            .chars()
+            .take(if op == "read" { 1200 } else { 240 })
+            .collect::<String>()
         );
         let bytes = row.to_string().len();
         if used + bytes > 8192 {

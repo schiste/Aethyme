@@ -88,6 +88,14 @@ parse_us durations. Refresh bytes are additional to native_scan.bytes_read.
 Partial refresh can leave counters for attempted work. A zero timing after
 an error gives no latency evidence. These fields contain no content.
 
+The local CLI records `knowledge_batch` for the whole batch and
+`knowledge_index_publish` for each publication transaction. The
+`publications` counter counts committed groups. Batch observability
+reports shared setup in document_index and total live bytes_read.
+Each result reports its own native_scan, query_us, parse_us and
+duration_us. Compare batch wall time separately from amortized time
+per completed question. Neither is equivalent to single-query latency.
+
 ## Code-shape diagnostics
 
 `aethyme quality code-shape` is an opt-in CLI for source-shape diagnostics.
