@@ -61,9 +61,14 @@ fn waits_and_provider_time_do_not_inflate_broker_service() {
 #[test]
 fn status_operation_spans_keep_nested_git_and_unobserved_time_distinct() {
     for operation in [
+        "command_arguments_parse",
+        "command_output_exit_code",
+        "command_interruption_monitor_stop",
         "command_setup_sweep_priority",
         "command_setup_process_label",
         "command_setup_interruption_monitor",
+        "status_preflight_validation",
+        "status_phase_timing_snapshot",
         "status_broker_open",
         "status_brief_build",
         "status_routine_context",
@@ -73,6 +78,11 @@ fn status_operation_spans_keep_nested_git_and_unobserved_time_distinct() {
         "status_revision_render",
         "status_repository_stack_view",
         "status_branch_cleanup_advice",
+        "status_compact_projection_release",
+        "status_write_lock_release",
+        "status_broker_release",
+        "status_metric_detail_record",
+        "status_phase_timing_release",
     ] {
         assert_eq!(Bucket::for_operation(operation), Bucket::BrokerService);
     }

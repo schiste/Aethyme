@@ -154,6 +154,7 @@ fn status_flag_error(parsed: &Parsed, conflict: &str) -> UsageError {
 
 /// `broker status`.
 pub(super) fn run_status(parsed: Parsed) -> Result<(), UsageError> {
+    let preflight = crate::phase_telemetry::span("status_preflight_validation");
     // Status reports and never decides, so it may reuse changed-path answers.
     crate::worktree_watch::allow_reuse_for_this_command();
     if parsed.session_view
@@ -217,6 +218,7 @@ pub(super) fn run_status(parsed: Parsed) -> Result<(), UsageError> {
         ));
     }
     let form = StatusForm::of(&parsed);
+    drop(preflight);
     let opened = std::time::Instant::now();
     // Compact is the default for text and JSON alike; only `--full` and
     // `--refresh` build the full `StatusView`.
@@ -418,15 +420,18 @@ pub(super) fn run_status(parsed: Parsed) -> Result<(), UsageError> {
             let _span = crate::phase_telemetry::span("status_routine_context");
             broker.routine_status_context(now_ms())?
         };
-        brief.phase_timings_ms.insert(
-            "context_records".into(),
-            context_started.elapsed().as_millis() as u64,
-        );
-        brief.phase_timings_ms.insert("open".into(), open_ms);
-        brief
-            .phase_timings_ms
-            .insert("command_total".into(), opened.elapsed().as_millis() as u64);
-        let phase_timings_ms = brief.phase_timings_ms.clone();
+        let phase_timings_ms = {
+            let _span = crate::phase_telemetry::span("status_phase_timing_snapshot");
+            brief.phase_timings_ms.insert(
+                "context_records".into(),
+                context_started.elapsed().as_millis() as u64,
+            );
+            brief.phase_timings_ms.insert("open".into(), open_ms);
+            brief
+                .phase_timings_ms
+                .insert("command_total".into(), opened.elapsed().as_millis() as u64);
+            brief.phase_timings_ms.clone()
+        };
         let compact = {
             let _span = crate::phase_telemetry::span("status_compact_projection");
             super::status_compact::CompactStatus::from_brief(brief, context)
@@ -498,7 +503,26 @@ pub(super) fn run_status(parsed: Parsed) -> Result<(), UsageError> {
                 );
             }
         }
-        record_status_metric(&parsed, form, &phase_timings_ms, 0);
+        {
+            let _span = crate::phase_telemetry::span("status_compact_projection_release");
+            drop(compact);
+        }
+        {
+            let _span = crate::phase_telemetry::span("status_write_lock_release");
+            drop(write_lock);
+        }
+        {
+            let _span = crate::phase_telemetry::span("status_broker_release");
+            drop(broker);
+        }
+        {
+            let _span = crate::phase_telemetry::span("status_metric_detail_record");
+            record_status_metric(&parsed, form, &phase_timings_ms, 0);
+        }
+        {
+            let _span = crate::phase_telemetry::span("status_phase_timing_release");
+            drop(phase_timings_ms);
+        }
         return Ok(());
     }
     // The mandated first step of every session, so its cost is a tax
