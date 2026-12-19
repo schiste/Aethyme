@@ -67,16 +67,6 @@ pub(super) fn transaction(
     interrupt: bool,
 ) -> Result<Receipt> {
     let root = root.canonicalize().map_err(|e| e.to_string())?;
-    let _guard = if dry {
-        None
-    } else {
-        crate::ensure_isolated_graph_write(&root).map_err(|e| e.to_string())?;
-        let directory = File::open(&root).map_err(|e| e.to_string())?;
-        directory
-            .try_lock()
-            .map_err(|_| "writer busy or unsupported directory lock")?;
-        Some(directory)
-    };
     let started = Instant::now();
     let mut snapshot = load(&root)?;
     let mut result = Receipt {
@@ -109,6 +99,25 @@ pub(super) fn transaction(
     }
     snapshot.validate()?;
     snapshot.manifest.requests.insert(key, fingerprint);
+    publish(&root, &mut snapshot, &mut result, dry, interrupt)?;
+    Ok(result)
+}
+
+pub(super) fn publish(
+    root: &Path,
+    snapshot: &mut Snapshot,
+    result: &mut Receipt,
+    dry: bool,
+    interrupt: bool,
+) -> Result<()> {
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    if !dry {
+        crate::ensure_isolated_graph_write(&root).map_err(|e| e.to_string())?;
+    }
+    snapshot
+        .manifest
+        .shards
+        .retain(|domain, _| snapshot.entries.contains_key(domain));
     let serial = Instant::now();
     let shards = snapshot.shards()?;
     let manifest = codec::line(&snapshot.manifest)?;
@@ -130,8 +139,25 @@ pub(super) fn transaction(
         if interrupt {
             return Err("interrupted before manifest publication".into());
         }
-        atomic_write(&root, &dir.join("manifest.json"), &manifest).map_err(|e| e.to_string())?;
+        // Only the final compare and rename serialize. Shards are immutable.
+        let guard = File::open(&root).map_err(|e| e.to_string())?;
+        guard
+            .try_lock()
+            .map_err(|_| "writer busy or unsupported directory lock")?;
+        let held = Instant::now();
+        let pointer = dir.join("manifest.json");
+        ensure_output_path(&root, &pointer).map_err(|e| e.to_string())?;
+        let observed = if pointer.try_exists().map_err(|e| e.to_string())? {
+            codec::digest(&read_file(&root, &pointer)?)
+        } else {
+            "initial".into()
+        };
+        if observed != snapshot.revision {
+            return Err("publication race: reload and reconcile".into());
+        }
+        atomic_write(&root, &pointer, &manifest).map_err(|e| e.to_string())?;
         directory.sync_all().map_err(|e| e.to_string())?;
+        result.publication_hold_us = held.elapsed().as_micros();
     }
-    Ok(result)
+    Ok(())
 }
