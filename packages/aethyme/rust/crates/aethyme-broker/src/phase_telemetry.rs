@@ -12,14 +12,35 @@
 //! `subprocess_git` time) and worker threads add to the same total, so a span
 //! can exceed the command's wall time and spans must not be summed.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Default)]
 struct Totals {
     micros: u64,
     count: u64,
+}
+
+#[derive(Clone, Copy)]
+struct OpenSpanState {
+    name: &'static str,
+    started: Instant,
+    thread_id: Option<u64>,
+    parent_span_id: Option<u64>,
+    bucket: crate::latency_attribution::Bucket,
+}
+
+#[derive(Clone, Copy)]
+struct RecordedInterval {
+    name: &'static str,
+    started: Instant,
+    ended: Instant,
+    thread_id: u64,
+    span_id: u64,
+    parent_span_id: Option<u64>,
+    bucket: crate::latency_attribution::Bucket,
 }
 
 #[derive(Clone, Default)]
@@ -30,11 +51,48 @@ struct Accumulated {
     distinct: BTreeMap<&'static str, BTreeSet<i64>>,
     /// Spans opened and not yet dropped, by opening order: what an
     /// interrupted command was doing, and since when.
-    open: BTreeMap<u64, (&'static str, Instant)>,
+    open: BTreeMap<u64, OpenSpanState>,
     next_open: u64,
+    latency_enabled: bool,
+    latency_intervals: Vec<RecordedInterval>,
+    latency_span_count: u64,
+    latency_dropped_spans: u64,
+    latency_censored_spans: u64,
+    thread_ids: HashMap<ThreadId, u64>,
+    next_thread_id: u64,
 }
 
 impl Accumulated {
+    fn thread_key(&mut self, thread_id: ThreadId) -> u64 {
+        if let Some(id) = self.thread_ids.get(&thread_id) {
+            return *id;
+        }
+        let id = self.next_thread_id;
+        self.next_thread_id = self.next_thread_id.saturating_add(1);
+        self.thread_ids.insert(thread_id, id);
+        id
+    }
+
+    fn parent_for_thread(&self, thread_id: u64) -> Option<u64> {
+        self.open
+            .iter()
+            .filter(|(_, span)| span.thread_id == Some(thread_id))
+            .max_by_key(|(id, span)| (span.started, **id))
+            .map(|(id, _)| *id)
+    }
+
+    fn add_latency_interval(&mut self, interval: RecordedInterval) {
+        if !self.latency_enabled {
+            return;
+        }
+        self.latency_span_count = self.latency_span_count.saturating_add(1);
+        if self.latency_intervals.len() >= crate::latency_attribution::MAX_RECORDED_SPANS {
+            self.latency_dropped_spans = self.latency_dropped_spans.saturating_add(1);
+            return;
+        }
+        self.latency_intervals.push(interval);
+    }
+
     /// See [`add_keyed`]; under the caller's lock, in this recorder.
     fn add_keyed(&mut self, name: &'static str, key: &str, elapsed: Duration) {
         let millis = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
@@ -99,11 +157,47 @@ pub(crate) struct OpenSpan {
 }
 
 /// One command's accumulated spans, shared with its worker threads.
-#[derive(Clone, Default)]
-pub(crate) struct Recorder(Arc<Mutex<Accumulated>>);
+#[derive(Clone)]
+pub(crate) struct Recorder(Arc<Mutex<Accumulated>>, Option<u64>);
+
+impl Default for Recorder {
+    fn default() -> Self {
+        let mut accumulated = Accumulated::default();
+        accumulated.latency_enabled = crate::latency_attribution::enabled();
+        Self(Arc::new(Mutex::new(accumulated)), None)
+    }
+}
+
+impl Recorder {
+    #[cfg(test)]
+    fn with_latency_attribution(enabled: bool) -> Self {
+        let mut accumulated = Accumulated::default();
+        accumulated.latency_enabled = enabled;
+        Self(Arc::new(Mutex::new(accumulated)), None)
+    }
+
+    fn parent_for_current_thread(&self) -> Option<u64> {
+        let Ok(mut accumulated) = self.0.lock() else {
+            return self.1;
+        };
+        if !accumulated.latency_enabled {
+            return self.1;
+        }
+        let thread_id = accumulated.thread_key(std::thread::current().id());
+        accumulated.parent_for_thread(thread_id).or(self.1)
+    }
+}
 
 thread_local! {
     static ACTIVE: std::cell::RefCell<Option<Recorder>> = const { std::cell::RefCell::new(None) };
+}
+
+fn duration_nanos(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
+fn monotonic_offset_ns(origin: Instant, point: Instant) -> u64 {
+    duration_nanos(point.saturating_duration_since(origin))
 }
 
 /// Restores the thread's previous recorder when dropped.
@@ -122,7 +216,12 @@ pub(crate) fn install(recorder: Recorder) -> Installed {
 
 /// The recorder a thread about to hand work to other threads should pass on.
 pub(crate) fn active() -> Option<Recorder> {
-    ACTIVE.with(|active| active.borrow().clone())
+    ACTIVE.with(|active| {
+        active
+            .borrow()
+            .as_ref()
+            .map(|recorder| Recorder(recorder.0.clone(), recorder.parent_for_current_thread()))
+    })
 }
 
 /// Adds its lifetime to the named span when dropped.
@@ -135,6 +234,10 @@ pub(crate) struct Span {
     /// A Git child's subcommand key: on drop the span's time is also added
     /// to the `git_child_by_subcommand` breakdown.
     git_subcommand: Option<&'static str>,
+    span_id: Option<u64>,
+    thread_id: Option<u64>,
+    parent_span_id: Option<u64>,
+    bucket: crate::latency_attribution::Bucket,
 }
 
 impl Drop for Span {
@@ -146,6 +249,17 @@ impl Drop for Span {
             if let Ok(mut accumulated) = recorder.0.lock() {
                 accumulated.open.remove(&id);
                 accumulated.add(self.name, self.started, ended);
+                if let Some(thread_id) = self.thread_id {
+                    accumulated.add_latency_interval(RecordedInterval {
+                        name: self.name,
+                        started: self.started,
+                        ended,
+                        thread_id,
+                        span_id: self.span_id.unwrap_or(id),
+                        parent_span_id: self.parent_span_id,
+                        bucket: self.bucket,
+                    });
+                }
                 // The same recorder and lock as `subprocess_git`, so the
                 // breakdown and the total cannot diverge.
                 if let Some(key) = self.git_subcommand {
@@ -174,20 +288,52 @@ pub(crate) fn span(name: &'static str) -> Span {
     let started = Instant::now();
     let open = ACTIVE.with(|active| {
         let recorder = active.borrow().clone()?;
-        let id = {
+        let (id, thread_id, parent_span_id, bucket) = {
             let mut accumulated = recorder.0.lock().ok()?;
             let id = accumulated.next_open;
             accumulated.next_open += 1;
-            accumulated.open.insert(id, (name, started));
-            id
+            let latency_enabled = accumulated.latency_enabled;
+            let thread_id = accumulated
+                .latency_enabled
+                .then(|| accumulated.thread_key(std::thread::current().id()));
+            let bucket = if latency_enabled {
+                crate::latency_attribution::Bucket::for_operation(name)
+            } else {
+                crate::latency_attribution::Bucket::BrokerService
+            };
+            let parent_span_id = thread_id
+                .and_then(|thread_id| accumulated.parent_for_thread(thread_id))
+                .or(recorder.1);
+            accumulated.open.insert(
+                id,
+                OpenSpanState {
+                    name,
+                    started,
+                    thread_id,
+                    parent_span_id,
+                    bucket,
+                },
+            );
+            (id, thread_id, parent_span_id, bucket)
         };
-        Some((recorder, id))
+        Some((recorder, id, thread_id, parent_span_id, bucket))
     });
+    let span_id = open.as_ref().map(|(_, id, _, _, _)| *id);
+    let thread_id = open.as_ref().and_then(|(_, _, thread_id, _, _)| *thread_id);
+    let parent_span_id = open.as_ref().and_then(|(_, _, _, parent, _)| *parent);
+    let bucket = open.as_ref().map_or(
+        crate::latency_attribution::Bucket::BrokerService,
+        |(_, _, _, _, bucket)| *bucket,
+    );
     Span {
         name,
         started,
-        open,
+        open: open.map(|(recorder, id, _, _, _)| (recorder, id)),
         git_subcommand: None,
+        span_id,
+        thread_id,
+        parent_span_id,
+        bucket,
     }
 }
 
@@ -203,6 +349,21 @@ fn record(name: &'static str, start: Instant, end: Instant) {
             && let Ok(mut accumulated) = recorder.0.lock()
         {
             accumulated.add(name, start, end);
+            if accumulated.latency_enabled {
+                let thread_id = accumulated.thread_key(std::thread::current().id());
+                let parent_span_id = accumulated.parent_for_thread(thread_id).or(recorder.1);
+                let span_id = accumulated.next_open;
+                accumulated.next_open = accumulated.next_open.saturating_add(1);
+                accumulated.add_latency_interval(RecordedInterval {
+                    name,
+                    started: start,
+                    ended: end,
+                    thread_id,
+                    span_id,
+                    parent_span_id,
+                    bucket: crate::latency_attribution::Bucket::for_operation(name),
+                });
+            }
         }
     });
 }
@@ -314,6 +475,7 @@ pub(crate) fn add_distinct(name: &'static str, id: i64) {
 /// The span name for a child process: Git is by far the most frequent child
 /// and the one whose cost depends on the repository, so it is told apart.
 pub(crate) fn subprocess_span(command: &std::process::Command) -> Span {
+    let program = command.get_program().to_string_lossy();
     let git = std::path::Path::new(command.get_program())
         .file_stem()
         .is_some_and(|stem| stem == "git");
@@ -322,13 +484,33 @@ pub(crate) fn subprocess_span(command: &std::process::Command) -> Span {
     } else {
         "subprocess_other"
     });
-    if git {
-        let args = command
+    let args = git.then(|| {
+        command
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        let args = args.iter().map(String::as_str).collect::<Vec<_>>();
-        span.git_subcommand = Some(crate::git::git_subcommand_key(&args));
+            .collect::<Vec<_>>()
+    });
+    let git_subcommand = args.as_ref().map(|args| {
+        let words = args.iter().map(String::as_str).collect::<Vec<_>>();
+        crate::git::git_subcommand_key(&words)
+    });
+    span.git_subcommand = git_subcommand;
+    if span.thread_id.is_some() {
+        let args = args.unwrap_or_else(|| {
+            command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect()
+        });
+        span.bucket =
+            crate::latency_attribution::child_process_bucket(&program, git_subcommand, &args);
+    }
+    if span.thread_id.is_some()
+        && let Some((recorder, id)) = &span.open
+        && let Ok(mut accumulated) = recorder.0.lock()
+        && let Some(open) = accumulated.open.get_mut(id)
+    {
+        open.bucket = span.bucket;
     }
     span
 }
@@ -359,22 +541,34 @@ impl Recorder {
                 Err(std::sync::TryLockError::WouldBlock) => return None,
             }
         };
-        let mut open: Vec<(u64, &'static str, Instant)> = std::mem::take(&mut copy.open)
-            .into_iter()
-            .map(|(id, (name, started))| (id, name, started))
-            .collect();
-        open.sort_by_key(|&(id, _, started)| (started, id));
+        let mut open: Vec<(u64, OpenSpanState)> =
+            std::mem::take(&mut copy.open).into_iter().collect();
+        open.sort_by_key(|(id, span)| (span.started, *id));
         let open = open
             .into_iter()
-            .map(|(_, name, started)| {
-                copy.add(name, started, now);
+            .map(|(id, span)| {
+                copy.add(span.name, span.started, now);
+                if copy.latency_enabled {
+                    copy.latency_censored_spans = copy.latency_censored_spans.saturating_add(1);
+                    if let Some(thread_id) = span.thread_id {
+                        copy.add_latency_interval(RecordedInterval {
+                            name: span.name,
+                            started: span.started,
+                            ended: now,
+                            thread_id,
+                            span_id: id,
+                            parent_span_id: span.parent_span_id,
+                            bucket: span.bucket,
+                        });
+                    }
+                }
                 OpenSpan {
-                    name,
-                    elapsed: now.saturating_duration_since(started),
+                    name: span.name,
+                    elapsed: now.saturating_duration_since(span.started),
                 }
             })
             .collect();
-        Some((Recorder(Arc::new(Mutex::new(copy))), open))
+        Some((Recorder(Arc::new(Mutex::new(copy)), self.1), open))
     }
 
     /// The spans open right now, outermost first, without closing them.
@@ -383,12 +577,16 @@ impl Recorder {
         let Ok(accumulated) = self.0.try_lock() else {
             return Vec::new();
         };
-        let mut open: Vec<_> = accumulated.open.iter().map(|(id, v)| (*id, *v)).collect();
-        open.sort_by_key(|&(id, (_, started))| (started, id));
+        let mut open: Vec<_> = accumulated
+            .open
+            .iter()
+            .map(|(id, state)| (*id, *state))
+            .collect();
+        open.sort_by_key(|(id, state)| (state.started, *id));
         open.into_iter()
-            .map(|(_, (name, started))| OpenSpan {
-                name,
-                elapsed: now.saturating_duration_since(started),
+            .map(|(_, state)| OpenSpan {
+                name: state.name,
+                elapsed: now.saturating_duration_since(state.started),
             })
             .collect()
     }
@@ -426,16 +624,118 @@ impl Recorder {
             }
             previous = at;
         }
-        let wall_ms = (ended - started).as_millis() as u64;
+        let elapsed = ended.saturating_duration_since(started);
+        let wall_ms = elapsed.as_millis() as u64;
         let child_ms = child.as_millis() as u64;
         let queue_ms = queue.as_millis() as u64;
-        serde_json::json!({
+        let retries = accumulated
+            .totals
+            .get("push_remote_tip_redecided")
+            .map_or(0, |span| span.count);
+        let mut attribution = serde_json::json!({
             "schema_version": 1,
             "child_command_ms": child_ms,
             "queue_wait_ms": queue_ms,
             "broker_and_unattributed_ms": wall_ms - queue_ms - child_ms,
-            "retries": accumulated.totals.get("push_remote_tip_redecided").map_or(0, |span| span.count),
-        })
+            "retries": retries,
+        });
+        if accumulated.latency_enabled {
+            let elapsed_ns = duration_nanos(elapsed);
+            let mut intervals: Vec<_> = accumulated
+                .latency_intervals
+                .iter()
+                .map(|interval| crate::latency_attribution::Interval {
+                    start_ns: monotonic_offset_ns(started, interval.started),
+                    end_ns: monotonic_offset_ns(started, interval.ended),
+                    bucket: interval.bucket,
+                    thread_id: interval.thread_id,
+                    span_id: interval.span_id,
+                    parent_span_id: interval.parent_span_id,
+                    operation: interval.name,
+                })
+                .collect();
+            let mut span_count = accumulated.latency_span_count;
+            let mut censored_spans = accumulated.latency_censored_spans;
+            let mut dropped_spans = accumulated.latency_dropped_spans;
+            for (id, span) in &accumulated.open {
+                let Some(thread_id) = span.thread_id else {
+                    continue;
+                };
+                span_count = span_count.saturating_add(1);
+                censored_spans = censored_spans.saturating_add(1);
+                if intervals.len() >= crate::latency_attribution::MAX_RECORDED_SPANS {
+                    dropped_spans = dropped_spans.saturating_add(1);
+                    continue;
+                }
+                intervals.push(crate::latency_attribution::Interval {
+                    start_ns: monotonic_offset_ns(started, span.started),
+                    end_ns: monotonic_offset_ns(started, ended),
+                    bucket: span.bucket,
+                    thread_id,
+                    span_id: *id,
+                    parent_span_id: span.parent_span_id,
+                    operation: span.name,
+                });
+            }
+            let report = crate::latency_attribution::attribute(
+                elapsed_ns,
+                &intervals,
+                span_count,
+                censored_spans,
+                dropped_spans,
+                retries,
+            );
+            let critical_path_intervals = report
+                .critical_path_intervals
+                .iter()
+                .map(|interval| {
+                    let mut fields = serde_json::Map::new();
+                    fields.insert(
+                        "bucket".into(),
+                        interval
+                            .bucket
+                            .map_or("unknown", crate::latency_attribution::Bucket::key)
+                            .into(),
+                    );
+                    fields.insert("start_us".into(), (interval.start_ns / 1_000).into());
+                    fields.insert("end_us".into(), (interval.end_ns / 1_000).into());
+                    if let Some(operation) = interval.operation {
+                        fields.insert("operation".into(), operation.into());
+                    }
+                    if let Some(span_id) = interval.span_id {
+                        fields.insert("span_id".into(), span_id.into());
+                    }
+                    if let Some(parent_span_id) = interval.parent_span_id {
+                        fields.insert("parent_span_id".into(), parent_span_id.into());
+                    }
+                    serde_json::Value::Object(fields)
+                })
+                .collect::<Vec<_>>();
+            if let serde_json::Value::Object(fields) = &mut attribution {
+                fields.insert(
+                    "latency_attribution".into(),
+                    serde_json::json!({
+                        "schema_version": 1,
+                        "elapsed_ms": report.elapsed_ms,
+                        "exclusive_wall_ms": report.exclusive_wall_ms,
+                        "parallel_work_ms": report.parallel_work_ms,
+                        "critical_path_intervals": critical_path_intervals,
+                        "critical_path_intervals_truncated": report.critical_path_intervals_truncated,
+                        "span_count": report.span_count,
+                        "censored_spans": report.censored_spans,
+                        "dropped_spans": report.dropped_spans,
+                        "unknown_fraction_ppm": report.unknown_fraction_ppm,
+                        "retries": report.retries,
+                        "pressure_evidence": {
+                            "host_cpu": "unknown",
+                            "host_memory": "unknown",
+                            "host_io": "unknown",
+                        },
+                    }),
+                );
+            }
+        }
+        attribution
     }
 
     /// Milliseconds and occurrence counts per span, by name.
@@ -494,6 +794,48 @@ impl Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latency_attribution_is_opt_in_and_counts_censored_spans() {
+        let disabled = Recorder::with_latency_attribution(false);
+        let started = Instant::now();
+        {
+            let _installed = install(disabled.clone());
+            drop(span("lifecycle_lock_wait"));
+        }
+        assert!(
+            disabled
+                .attribution(started, Instant::now())
+                .get("latency_attribution")
+                .is_none()
+        );
+
+        let enabled = Recorder::with_latency_attribution(true);
+        let _installed = install(enabled.clone());
+        let started = Instant::now();
+        let open = span("lifecycle_lock_wait");
+        let now = Instant::now();
+        let (snapshot, open_spans) = enabled
+            .snapshot_closing_open_spans(now, Duration::ZERO)
+            .expect("the recorder lock is free");
+        assert_eq!(open_spans.len(), 1);
+        let attributed = snapshot.attribution(started, now);
+        let latency = &attributed["latency_attribution"];
+        assert_eq!(latency["schema_version"], 1);
+        assert_eq!(latency["span_count"], 1);
+        assert_eq!(latency["censored_spans"], 1);
+        assert_eq!(latency["pressure_evidence"]["host_memory"], "unknown");
+        assert_eq!(
+            latency["exclusive_wall_ms"]["lock_wait"]
+                .as_u64()
+                .unwrap_or(0)
+                + latency["exclusive_wall_ms"]["unknown"]
+                    .as_u64()
+                    .unwrap_or(0),
+            latency["elapsed_ms"]
+        );
+        drop(open);
+    }
 
     #[test]
     fn spans_accumulate_across_threads_and_only_while_installed() {

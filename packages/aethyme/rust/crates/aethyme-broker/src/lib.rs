@@ -47,6 +47,7 @@ mod cleanup_batch;
 mod cleanup_config;
 mod cleanup_resolve;
 mod clock;
+mod latency_attribution;
 mod phase_telemetry;
 pub mod service;
 pub mod vcs;

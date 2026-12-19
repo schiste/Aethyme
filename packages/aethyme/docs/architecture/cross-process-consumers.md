@@ -8283,3 +8283,67 @@ left to Git). Span `jj_workspace_read_ahead`, inside
 (2 to 33 s, six starts) and 4.6 s after (3.7 to 5.5 s, three starts).
 Skipping the index refresh instead only moved 15 to 19 s to the first
 `git status`.
+
+## Critical-path latency attribution (Knowledge M0.2, #2460)
+
+Set `AETHYME_KNOWLEDGE_M0=1` when launching Aethyme to record opt-in interval
+evidence in the local `.aethyme/logs/command-metrics.jsonl` row. With the
+variable unset, the broker does not collect the additional intervals and does
+not write `latency_attribution`. The metric remains best effort and cannot
+change the command result. Existing `ts`, `aethyme_version`, `command`,
+`duration_ms`, `exit` and `cpu_ms` fields keep their meanings.
+
+The optional top-level object uses `aethyme.broker.latency-attribution/v1`,
+represented by `schema_version: 1`. Its fields are:
+
+- `elapsed_ms`: monotonic command wall time, in milliseconds.
+- `exclusive_wall_ms`: evidence-backed wall buckets. The fixed keys are
+  `broker_service`, `child_process_wait`, `git`, `network_provider_wait`,
+  `repository_setup`, `repository_dependency`, `hook_execution`,
+  `repository_test`, `ci_queue_wait`, `ci_execution`, `lock_wait`,
+  `capacity_wait`, and `unknown`. A known key appears only when a span of that
+  kind was observed. `unknown` always appears; it includes uninstrumented
+  wall time and millisecond-rounding remainder. The bucket values sum to
+  `elapsed_ms` exactly. A known wait or child interval takes precedence over
+  its containing broker operation, so a slow provider call or repository test
+  does not add wall time to `broker_service`.
+- `critical_path_intervals`: up to 64 disjoint, coalesced segments with
+  `bucket`, `start_us`, and `end_us` offsets from the command's monotonic start.
+  Measured segments also have a static `operation` label and command-local
+  numeric `span_id` and `parent_span_id` links. Unknown gaps use the `unknown`
+  bucket and have no span IDs. These IDs stay in the local log; they are not
+  exported as labels.
+- `critical_path_intervals_truncated`: whether the 64-segment limit omitted
+  later segments. Bucket totals still use every retained span.
+- `parallel_work_ms`: extra unioned span time on concurrent worker threads,
+  reported outside the wall partition.
+- `span_count`, `censored_spans`, and `dropped_spans`: recorded interval count,
+  spans still open at command end or closed by interruption, and intervals
+  omitted after the 512-span in-memory cap. If any span was dropped, the
+  complete wall interval is reported as `unknown` rather than treating a
+  partial bucket set as representative.
+- `unknown_fraction_ppm`: unknown share of elapsed wall time in millionths;
+  it is absent when the elapsed duration rounds to zero milliseconds.
+- `retries`: the existing remote-tip redecision count.
+- `pressure_evidence`: `host_cpu`, `host_memory`, and `host_io` are `unknown`
+  until the process has direct host-pressure evidence. Per-process CPU remains
+  in the existing top-level `cpu_ms` object and is not treated as host pressure.
+
+`ci_queue_wait` and `ci_execution` are emitted only for explicit spans that
+separate those stages. A combined provider wait such as `gh run watch` stays in
+`network_provider_wait`; it does not claim queue and execution durations that
+the command did not expose. Human or agent idle time is measured across command
+rows by the metric-window consumer, not charged to one command. Missing host
+pressure, stage timing, or command spans remains unknown rather than zero.
+
+Run the focused tests with the repository's host-capacity wrapper:
+
+```sh
+packages/aethyme/scripts/with-host-capacity.sh --units 2 -- cargo test \
+  --manifest-path packages/aethyme/rust/Cargo.toml \
+  -p aethyme-broker latency_attribution --lib
+```
+
+To roll back measurement, unset `AETHYME_KNOWLEDGE_M0`. No database migration
+or remote telemetry is involved; existing command rows and consumers that
+ignore the optional field remain valid.
