@@ -7346,6 +7346,116 @@ mod lane_tests {
         assert!(!is_open(&broker, idle.id));
     }
 
+    /// A command outcome lost to a restart stops keeping a session only when
+    /// the broker removed its checkout with nothing unsaved and its work
+    /// landed. Take any one of these away and the session stays open.
+    #[test]
+    fn a_command_outcome_lost_to_a_restart_closes_only_landed_cleanly_parked_work() {
+        use crate::broker::AbandonedSessionCloseOutcome::Closed;
+        let (_owner, _storage, mut broker) = fixture("");
+        crate::host_boot::set_boot_time_ms_for_tests(Some(now_ms() - HOUR_MS));
+        let root = broker.main_root().to_path_buf();
+        let before_boot = 1;
+        let candidate = |broker: &mut crate::Broker, label: &str, landed: bool, at_ms: i64| {
+            let (session, _) = if landed {
+                merged_candidate(broker, label)
+            } else {
+                session(broker, label, false)
+            };
+            let receipt = format!("{:032x}", session.id);
+            left_receipt(broker, session.id, &receipt, "outcome_unknown", at_ms);
+            quiet(broker, &session, 80);
+            // Every lane asks for unresolved work under a task lease.
+            let holder = crate::session_holder::AgentProcess {
+                pid: i64::MAX,
+                started: "Mon Jan 1 00:00:00 2024".into(),
+                command: "fixture-agent".into(),
+            };
+            broker
+                .store()
+                .append_event(
+                    crate::events::SESSION_HOLDER_BOUND,
+                    Some(session.id),
+                    Some(&crate::events::session_holder_task_lease_bound_payload(
+                        &holder, "fixture", None,
+                    )),
+                )
+                .unwrap();
+            session
+        };
+        let lost = candidate(&mut broker, "outcome lost", true, before_boot);
+        broker.park_for_test(lost.id);
+        let this_boot = candidate(&mut broker, "outcome unknown this boot", true, now_ms());
+        broker.park_for_test(this_boot.id);
+        let present = candidate(&mut broker, "checkout still there", true, before_boot);
+        let unsaved = candidate(&mut broker, "parked with edits", true, before_boot);
+        std::fs::write(Path::new(&unsaved.worktree_path).join("edit.txt"), "work\n").unwrap();
+        broker.park_dirty_for_test(unsaved.id);
+        let unlanded = candidate(&mut broker, "not in main", false, before_boot);
+        aethyme_testkit::push_branch(&root, &unlanded.branch);
+        broker.park_for_test(unlanded.id);
+        let remote_write = candidate(&mut broker, "ambiguous remote write", true, before_boot);
+        broker.park_for_test(remote_write.id);
+        broker
+            .store()
+            .connection()
+            .execute(
+                "INSERT INTO coordinated_operations (session_id, provider, repository, scope, \
+                 effect, status, command_json, pid, created_at, updated_at) \
+                 VALUES (?1, 'github', 'fixture', 'fixture', 'write', 'outcome_unknown', \
+                 '[]', 1, 1, 1)",
+                [remote_write.id],
+            )
+            .unwrap();
+
+        for kept in [&this_boot, &present, &unsaved, &unlanded, &remote_write] {
+            for close in [
+                close_directly,
+                close_landed_directly,
+                close_abandoned_directly,
+            ] {
+                let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+                assert_ne!(
+                    close(&mut broker, kept, &mut table),
+                    Closed,
+                    "{:?}",
+                    kept.task
+                );
+            }
+            assert!(is_open(&broker, kept.id));
+        }
+        // A holder bound without a task lease is asked the same.
+        quiet(&mut broker, &present, 80);
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        assert_ne!(
+            close_landed_directly(&mut broker, &present, &mut table),
+            Closed
+        );
+        // The abandonment window proves no landing, so it never closes it.
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        assert_ne!(
+            close_abandoned_directly(&mut broker, &lost, &mut table),
+            Closed
+        );
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        let outcome = close_directly(&mut broker, &lost, &mut table);
+        crate::host_boot::set_boot_time_ms_for_tests(None);
+        assert_eq!(outcome, Closed, "{:?}", table.keep_reason());
+        assert!(phase_count(&recorder, "operation_lost_outcome_keep_skipped") >= 1);
+        let phase: String = broker
+            .store_ref()
+            .connection()
+            .query_row(
+                "SELECT phase FROM guarded_exec_receipts WHERE session_id = ?1",
+                [lost.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(phase, "outcome_unknown", "the outcome stays unknown");
+    }
+
     /// A parked session whose branch moved since the park is kept, not
     /// closed: its recorded commit no longer stands for the branch. Once its
     /// checkout is recreated the full checks run again, and a dirty checkout

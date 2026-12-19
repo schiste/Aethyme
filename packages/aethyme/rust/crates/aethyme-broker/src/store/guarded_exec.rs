@@ -17,7 +17,16 @@ const RETAIN_TERMINAL_RECEIPTS_PER_SESSION: i64 = 100;
 /// a boot id is dead when that id differs from the current one; one written
 /// without a boot id (by an older version) is dead only when its last write
 /// predates the cutoff, which keeps a wide margin before the boot.
+/// [`LOST_OUTCOME_SQL`] asks the same of an `outcome_unknown` receipt.
 const DEAD_RECEIPT_SQL: &str = "phase IN ('starting', 'running') AND (
+         (boot_id IS NOT NULL AND ?2 IS NOT NULL AND boot_id <> ?2)
+         OR (boot_id IS NULL AND ?3 IS NOT NULL AND updated_at_ms < ?3))";
+
+/// An `outcome_unknown` receipt of an earlier boot, by the same proof as
+/// [`DEAD_RECEIPT_SQL`]: nothing its command started can still be running.
+/// What the command did stays unknown, so a caller must hold other proof
+/// that nothing of the session can be lost.
+const LOST_OUTCOME_SQL: &str = "phase = 'outcome_unknown' AND (
          (boot_id IS NOT NULL AND ?2 IS NOT NULL AND boot_id <> ?2)
          OR (boot_id IS NULL AND ?3 IS NOT NULL AND updated_at_ms < ?3))";
 
@@ -459,18 +468,27 @@ impl super::BrokerStore {
         evidence: &crate::host_boot::BootEvidence,
         stale_before_ms: Option<i64>,
     ) -> Result<bool, BrokerError> {
-        self.session_has_unresolved_operations_excluding(session_id, evidence, stale_before_ms, &[])
+        self.session_has_unresolved_operations_excluding(
+            session_id,
+            evidence,
+            stale_before_ms,
+            &[],
+            false,
+        )
     }
 
     /// As above, additionally not counting the coordinated operations in
     /// `orphaned_operation_ids` (rows the caller proved left behind by a
-    /// gone owner). Only the keep decision changes; the rows are untouched.
+    /// gone owner) and, with `ignore_lost_outcomes`, the `outcome_unknown`
+    /// receipts of an earlier boot ([`LOST_OUTCOME_SQL`]; never a coordinated
+    /// operation). Only the keep decision changes; the rows are untouched.
     pub(crate) fn session_has_unresolved_operations_excluding(
         &self,
         session_id: i64,
         evidence: &crate::host_boot::BootEvidence,
         stale_before_ms: Option<i64>,
         orphaned_operation_ids: &[i64],
+        ignore_lost_outcomes: bool,
     ) -> Result<bool, BrokerError> {
         let orphaned = serde_json::to_string(orphaned_operation_ids)
             .expect("operation ids serialize as a JSON array");
@@ -487,6 +505,7 @@ impl super::BrokerStore {
                         WHERE session_id = ?1
                           AND phase IN ('starting', 'running', 'outcome_unknown')
                           AND NOT ({DEAD_RECEIPT_SQL})
+                          AND NOT (?6 AND {LOST_OUTCOME_SQL})
                           AND NOT (?4 IS NOT NULL
                                    AND phase IN ('starting', 'running')
                                    AND updated_at_ms < ?4)
@@ -497,7 +516,8 @@ impl super::BrokerStore {
                     evidence.boot_id,
                     evidence.cutoff_ms,
                     stale_before_ms,
-                    orphaned
+                    orphaned,
+                    ignore_lost_outcomes
                 ],
                 |row| row.get(0),
             )
@@ -1010,6 +1030,19 @@ mod tests {
                 .unwrap(),
             "an outcome_unknown receipt stays unresolved whatever its boot"
         );
+        // Only a caller that asks for it, and only for an earlier boot.
+        let lost = |store: &super::super::BrokerStore| {
+            !store
+                .session_has_unresolved_operations_excluding(1, &evidence, None, &[], true)
+                .unwrap()
+        };
+        assert!(lost(&store));
+        set_receipt(&store, &ambiguous, Some("boot-b"), 1_000);
+        assert!(!lost(&store), "this boot: its processes may still run");
+        set_receipt(&store, &ambiguous, None, cutoff + 1);
+        assert!(!lost(&store), "no boot id and too close to the boot");
+        set_receipt(&store, &ambiguous, None, cutoff - 1);
+        assert!(lost(&store));
     }
 
     /// Past the staleness cutoff a `starting` or `running` receipt is a
