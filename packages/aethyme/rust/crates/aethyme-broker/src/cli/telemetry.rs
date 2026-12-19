@@ -682,6 +682,22 @@ pub(super) fn command_metric_line(
             .entry("outcome_reason")
             .or_insert(crate::exit_status::fallback_reason_for_exit(exit).into());
     }
+    if aethyme_engine::phase_spans::coverage::enabled() {
+        let terminal = match (label, exit) {
+            ("leases.wait", crate::exit_status::LEASE_WAIT_TIMED_OUT) => "timeout",
+            ("leases.wait", crate::exit_status::LEASE_WAIT_CANCELLED) => "cancelled",
+            ("leases.wait", crate::exit_status::LEASE_WAIT_GRANTED) => "succeeded",
+            ("leases.wait", crate::exit_status::LEASE_WAIT_DECLINED) => "refused",
+            _ => outcome,
+        };
+        let report = aethyme_engine::phase_spans::coverage::command(
+            label,
+            terminal,
+            duration_ms.max(0) as u64,
+            &details,
+        );
+        details.insert("knowledge_coverage".into(), report);
+    }
     compact_row_fields(&mut details);
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

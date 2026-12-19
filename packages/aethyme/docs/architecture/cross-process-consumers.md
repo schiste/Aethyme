@@ -1,5 +1,8 @@
 # Cross-process consumers of Aethyme entry points
 
+The [M0 coverage registry](knowledge-coverage.md) defines the optional local
+`knowledge_coverage` v1 field for command metrics and Explore observability.
+
 Last Updated: 2026-12-05
 
 When code outside the `packages/aethyme/` Rust source tree invokes an

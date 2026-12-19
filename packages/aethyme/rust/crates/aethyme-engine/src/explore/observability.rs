@@ -16,6 +16,7 @@ pub(super) fn enrich_explore_observability(
     callsite_items: &[AnswerItem],
     surface_flow: &SurfaceFlowExploreEvidence,
 ) -> serde_json::Value {
+    let started = crate::phase_spans::coverage::enabled().then(std::time::Instant::now);
     let top_signals_used = explore_top_signals_used(
         answers,
         nav_hints,
@@ -57,6 +58,24 @@ pub(super) fn enrich_explore_observability(
     };
 
     if let Some(obj) = observability.as_object_mut() {
+        if let Some(started) = started {
+            let outcome = if degraded_reasons.is_empty() {
+                "succeeded"
+            } else {
+                "partial"
+            };
+            obj.insert(
+                "knowledge_coverage".into(),
+                crate::phase_spans::coverage::sample(
+                    "explore",
+                    outcome,
+                    "",
+                    started.elapsed().as_millis() as u64,
+                    true,
+                    0,
+                ),
+            );
+        }
         obj.insert(
             "ranking_explainability".into(),
             serde_json::json!({
@@ -109,6 +128,9 @@ pub(super) fn compact_explore_observability(
         surface_flow,
     );
     let mut compact = serde_json::Map::new();
+    if let Some(value) = enriched.get("knowledge_coverage").cloned() {
+        compact.insert("knowledge_coverage".into(), value);
+    }
     if let Some(value) = enriched.get("graph_store").cloned() {
         compact.insert("graph_store".into(), value);
     }

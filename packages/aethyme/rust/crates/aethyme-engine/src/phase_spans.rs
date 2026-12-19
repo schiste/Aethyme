@@ -8,6 +8,8 @@
 //! row. Spans are totals per name, not a partition, and only the thread that
 //! opened them is counted.
 
+pub mod coverage;
+
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
