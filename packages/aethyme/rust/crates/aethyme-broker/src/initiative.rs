@@ -4,8 +4,11 @@ use aethyme_graph_schema::knowledge::Visibility;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read};
 
+mod close;
+pub use close::{Closure, Finding};
 mod media;
 mod registry;
+pub mod retention;
 #[cfg(test)]
 mod tests;
 
@@ -69,6 +72,8 @@ pub struct Initiative {
     pub visibility: Visibility,
     pub retention: Retention,
     pub artifacts: Vec<Artifact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closure: Option<Closure>,
 }
 
 /// Supplied by trusted caller policy, never taken from an artifact.

@@ -26,7 +26,7 @@ pub(super) fn governed(
     )
 }
 
-fn snapshot(repo: &GitRepo, commit: &str) -> Result<store::Snapshot, BrokerOpError> {
+pub(crate) fn snapshot(repo: &GitRepo, commit: &str) -> Result<store::Snapshot, BrokerOpError> {
     let error = |reason| BrokerOpError::GraphImpactInvalid { reason };
     if !repo.tree_has_path(commit, ".aethyme/knowledge")? {
         return Ok(store::Snapshot::default());

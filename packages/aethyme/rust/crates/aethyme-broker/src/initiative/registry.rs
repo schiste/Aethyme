@@ -13,6 +13,7 @@ impl Broker {
             || item.objective.trim().is_empty()
             || item.scope.is_empty()
             || item.scope.iter().any(|id| id.trim().is_empty())
+            || item.closure.is_some()
             || !item.artifacts.is_empty()
             || self
                 .store_ref()
