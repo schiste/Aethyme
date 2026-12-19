@@ -2990,6 +2990,29 @@ struct SessionRetirementSummary {
     /// `lease_expired`, `unbound`.
     closed_by_holder_evidence: std::collections::BTreeMap<&'static str, usize>,
     cursor: Option<SessionRetirementCursorPosition>,
+    /// Some session was passed over for lack of time or evidence.
+    cut_short: bool,
+}
+
+impl SessionRetirementSummary {
+    /// Whether this pass ended a round over the open sessions without
+    /// passing any of them over.
+    fn ended_whole_round(&self) -> bool {
+        !self.cut_short
+            && self.cursor.is_some_and(|cursor| {
+                cursor.high_water_session_id > 0
+                    && cursor.after_session_id >= cursor.high_water_session_id
+            })
+            && !self.reasons.iter().any(|reason| {
+                matches!(
+                    reason,
+                    SessionRetirementDeferredReason::DeadlineExceeded { .. }
+                        | SessionRetirementDeferredReason::MoreSessionsRemain { .. }
+                        | SessionRetirementDeferredReason::CursorBusy
+                        | SessionRetirementDeferredReason::DatabaseBusy { .. }
+                )
+            })
+    }
 }
 
 impl Broker {
@@ -5681,6 +5704,11 @@ const LANDED_DECLINE_MEMO_KEY: &str = "auto_cleanup.landed_decline_memo";
 const LANDED_DECLINE_MEMO_MAX_ENTRIES: usize = 4096;
 /// Where the likely-landed queue resumes, so one session whose proof keeps
 /// running out of budget cannot hold the front of the queue.
+/// Until when the checkout worker's loop leaves its session lane alone.
+const SESSION_LANE_REST_KEY: &str = "auto_cleanup.session_lane_rest_until";
+/// How long that lane rests after a whole round over the open sessions: the
+/// worker's own retry, so each worker run asks every session once.
+const SESSION_LANE_REST_MS: i64 = 10 * 60_000;
 const LIKELY_LANDED_CURSOR_KEY: &str = "auto_cleanup.likely_landed_after";
 /// Likely-landed sessions one pass may take, before the oldest-first cursor.
 const LIKELY_LANDED_PASS_LIMIT: usize = 64;
@@ -8489,6 +8517,7 @@ impl Broker {
                     Duration::ZERO,
                 );
                 landed_reserve_reached = true;
+                summary.cut_short = true;
             }
             if landed_backed_off {
                 crate::phase_telemetry::add("landed_proof_budget_backed_off", Duration::ZERO);
@@ -8597,6 +8626,7 @@ impl Broker {
                             "session_abandonment_deferred_process_table_denied",
                             Duration::ZERO,
                         );
+                        summary.cut_short = true;
                     } else {
                         *summary.abandonment_kept.entry(reason.code()).or_default() += 1;
                     }
@@ -8938,6 +8968,7 @@ impl Broker {
         let _span = crate::phase_telemetry::span("landed_likely_queue");
         let mut judged = std::collections::BTreeSet::new();
         if deadline_expired(deadline) {
+            summary.cut_short = true;
             return Ok(judged);
         }
         let now = now_ms();
@@ -9074,6 +9105,7 @@ impl Broker {
         }
         for session in likely {
             if deadline_expired(deadline) {
+                summary.cut_short = true;
                 break;
             }
             // A session the landed pre-check declines (a held claim, running
@@ -9235,6 +9267,7 @@ impl Broker {
                         crate::broker::LandedSessionDecline::BudgetExhausted
                             | crate::broker::LandedSessionDecline::Busy
                     ) {
+                        summary.cut_short = true;
                         break;
                     }
                 }
@@ -9286,6 +9319,38 @@ impl Broker {
         &mut self,
         deadline: Option<Instant>,
     ) -> Result<AutoCleanupReport, BrokerOpError> {
+        self.auto_remove_checkouts(deadline, false)
+    }
+
+    /// [`Self::auto_remove_disposable_checkouts`] for the worker's loop,
+    /// which runs it again every few seconds while a removal is pending. The
+    /// session lane rests for [`SESSION_LANE_REST_MS`] once it has gone over
+    /// every open session: on the busiest repository it asked the same
+    /// sessions up to 25 times in one five-minute run, and its moving cursor
+    /// counted as progress, so the loop never stopped for want of any.
+    pub(crate) fn auto_remove_disposable_checkouts_in_worker(
+        &mut self,
+        deadline: Option<Instant>,
+    ) -> Result<AutoCleanupReport, BrokerOpError> {
+        self.auto_remove_checkouts(deadline, true)
+    }
+
+    /// Whether the worker's session lane still rests. A stamp further away
+    /// than one rest was written under another clock and is ignored.
+    fn session_lane_resting(&self, now: i64) -> bool {
+        self.store_ref()
+            .meta_get(SESSION_LANE_REST_KEY)
+            .ok()
+            .flatten()
+            .and_then(|value| value.parse::<i64>().ok())
+            .is_some_and(|until| until > now && until <= now.saturating_add(SESSION_LANE_REST_MS))
+    }
+
+    fn auto_remove_checkouts(
+        &mut self,
+        deadline: Option<Instant>,
+        rest_sessions: bool,
+    ) -> Result<AutoCleanupReport, BrokerOpError> {
         let pass_started = Instant::now();
         let capacity_pressure = self.checkout_capacity_pressure(deadline);
         // Retirement only prepares capacity (a closed checkout still waits
@@ -9302,9 +9367,21 @@ impl Broker {
             ),
             ..AutoCleanupLanes::default()
         };
-        let retirement = {
+        let retirement = if rest_sessions && self.session_lane_resting(now_ms()) {
+            crate::phase_telemetry::add("auto_cleanup_session_lane_resting", Duration::ZERO);
+            SessionRetirementSummary::default()
+        } else {
             let _span = crate::phase_telemetry::span("auto_cleanup_retirement_lane");
-            self.retire_abandoned_sessions(retirement_deadline)?
+            let summary = self.retire_abandoned_sessions(retirement_deadline)?;
+            if rest_sessions && summary.ended_whole_round() {
+                let until = now_ms().saturating_add(SESSION_LANE_REST_MS);
+                crate::warn_unrecorded(
+                    "rest the worker's session lane",
+                    self.store_ref()
+                        .meta_set(SESSION_LANE_REST_KEY, &until.to_string()),
+                );
+            }
+            summary
         };
         let removal_started = Instant::now();
         lanes.retirement_elapsed_ms = duration_ms(Some(removal_started - pass_started));
@@ -19555,6 +19632,54 @@ mod tests {
         quiet_with_gone_holder(&mut broker, &landed, 30);
         let report = broker.auto_cleanup_now(None).unwrap().unwrap();
         assert!(report.landed_sessions_closed >= 1, "{report:#?}");
+    }
+
+    /// The worker's checkout loop asks the session lane once, not on every
+    /// pass: after a whole round it rests, while a foreground pass still runs
+    /// it, and a round that was cut short does not rest it.
+    #[cfg(unix)]
+    #[test]
+    fn a_whole_round_rests_the_session_lane_of_the_worker_only() {
+        let (_owner, _storage, mut broker) = landed_lane_fixture(None);
+        let (session, _) = landed_lane_session(&mut broker, "never landed", None);
+        quiet_with_gone_holder(&mut broker, &session, 30);
+        let lane_runs = |broker: &mut crate::Broker, worker: bool| {
+            let recorder = crate::phase_telemetry::Recorder::default();
+            let _installed = crate::phase_telemetry::install(recorder.clone());
+            if worker {
+                broker
+                    .auto_remove_disposable_checkouts_in_worker(None)
+                    .unwrap();
+            } else {
+                broker.auto_remove_disposable_checkouts(None).unwrap();
+            }
+            recorder
+                .totals()
+                .1
+                .get("auto_cleanup_retirement_lane")
+                .copied()
+                .unwrap_or(0)
+        };
+
+        // An expired deadline judges nothing, so the lane is asked again.
+        broker
+            .auto_remove_disposable_checkouts_in_worker(Some(Instant::now()))
+            .unwrap();
+        assert!(!broker.session_lane_resting(super::now_ms()));
+
+        assert_eq!(lane_runs(&mut broker, true), 1);
+        assert!(broker.session_lane_resting(super::now_ms()));
+        assert_eq!(lane_runs(&mut broker, true), 0, "the worker rests");
+        assert_eq!(
+            lane_runs(&mut broker, false),
+            1,
+            "a foreground pass does not"
+        );
+
+        let later = super::now_ms() + super::SESSION_LANE_REST_MS + 1;
+        assert!(!broker.session_lane_resting(later));
+        // A stamp further away than one rest came from another clock.
+        assert!(!broker.session_lane_resting(super::now_ms() - super::SESSION_LANE_REST_MS));
     }
 
     /// The retirement cursor resumes where the last pass stopped instead of
