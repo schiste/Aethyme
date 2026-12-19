@@ -25,6 +25,16 @@ fn item(
 }
 
 pub fn discover(path: &str, body: &str) -> Vec<Item> {
+    parse(path, body, true)
+}
+
+/// Same heading and fence rules as discovery. Skip links and inventory rows
+/// that the posting writer never stores.
+pub fn index_sections(path: &str, body: &str) -> Vec<Item> {
+    parse(path, body, false)
+}
+
+fn parse(path: &str, body: &str, details: bool) -> Vec<Item> {
     let lower = path.to_ascii_lowercase();
     let historical = lower
         .split('/')
@@ -85,7 +95,7 @@ pub fn discover(path: &str, body: &str) -> Vec<Item> {
             }
             current = Some(section);
         }
-        if !fenced && trimmed.starts_with('|') {
+        if details && !fenced && trimmed.starts_with('|') {
             if let Some(row) = tables::row(
                 &mut header,
                 trimmed,
@@ -107,7 +117,7 @@ pub fn discover(path: &str, body: &str) -> Vec<Item> {
         section.end = (i + 1) as u32;
         section.text.push_str(line);
         section.text.push('\n');
-        if !fenced {
+        if details && !fenced {
             section.references.extend(references(line));
         }
     }

@@ -6,6 +6,7 @@ pub(super) struct Hit<'a> {
     pub last: u32,
     pub historical: bool,
     pub duplicate: bool,
+    pub related: Option<(u32, u32, bool)>,
 }
 
 pub(super) fn best<'a>(
@@ -27,60 +28,141 @@ pub(super) fn best<'a>(
     if parts.len() > 1 {
         parts.push(format!("\"{}\"", lower.replace('"', "\"\"")));
     }
-    let mut stmt = db.prepare(
-        "SELECT bm25(terms,1,1,3,1),doc,first,last,historical,duplicate,docs.digest
-        FROM terms JOIN sections ON terms.rowid=sections.id JOIN docs ON docs.id=sections.doc
-        WHERE terms MATCH ? ORDER BY 1,doc,first",
+    // FTS rank is negative. Stream the postings instead of sorting every
+    // matching row (including rows belonging to other worktrees) in SQLite.
+    let mut stmt = db.prepare_cached(
+        "SELECT doc,first,last,historical,duplicate,bm25(terms,1,1,3,1)
+         FROM terms JOIN sections ON terms.rowid=sections.id WHERE terms MATCH ?",
     )?;
-    let mut hits = Vec::new();
-    let mut seen = BTreeSet::new();
+    let mut scores = BTreeMap::<i64, [(f64, u32, u32, bool, bool); 2]>::new();
     let mut rows = stmt.query([parts.join(" OR ")])?;
     while let Some(row) = rows.next()? {
-        let doc: i64 = row.get(1)?;
-        if let Some(&path) = active.get(&doc)
-            && seen.insert(doc)
-        {
-            let quality = if path.split('/').any(|name| {
-                matches!(
-                    name,
-                    "tests" | "fixtures" | "snapshots" | "spikes" | "plans" | "experiments"
-                )
-            }) {
-                0.60
-            } else if path.split('/').any(|name| {
-                matches!(
-                    name,
-                    "guides" | "manual" | "reference" | "architecture" | "tutorials" | "how-to"
-                )
-            }) {
-                1.20
-            } else {
-                1.0
-            };
-            hits.push((
-                row.get::<_, f64>(0)? * quality,
-                Hit {
-                    path,
-                    first: row.get(2)?,
-                    last: row.get(3)?,
-                    historical: row.get(4)?,
-                    duplicate: row.get(5)?,
-                    digest: row.get(6)?,
-                },
-            ));
+        let doc: i64 = row.get(0)?;
+        if !active.contains_key(&doc) {
+            continue;
+        }
+        let pair = scores.entry(doc).or_default();
+        let score: f64 = row.get(5)?;
+        if score > pair[1].0 {
+            continue;
+        }
+        let entry = (score, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?);
+        if entry < pair[0] {
+            pair[1] = pair[0];
+            pair[0] = entry
+        } else if entry < pair[1] {
+            pair[1] = entry
         }
     }
-    hits.sort_by(|(a, x), (b, y)| {
-        x.historical
-            .cmp(&y.historical)
-            .then_with(|| a.total_cmp(b))
-            .then_with(|| x.path.cmp(y.path))
+    let mut hits = Vec::new();
+    for (doc, pair) in scores {
+        let path = active[&doc];
+        let quality = if path.split('/').any(|name| {
+            matches!(
+                name,
+                "tests" | "fixtures" | "snapshots" | "spikes" | "plans" | "experiments"
+            )
+        }) {
+            0.60
+        } else if path.split('/').any(|name| {
+            matches!(
+                name,
+                "guides" | "manual" | "reference" | "architecture" | "tutorials" | "how-to"
+            )
+        }) {
+            1.20
+        } else {
+            1.0
+        };
+        let (score, first, last, historical, duplicate) = pair[0];
+        let other = pair[1];
+        hits.push((
+            historical,
+            score * quality,
+            doc,
+            first,
+            last,
+            duplicate,
+            other,
+        ));
+    }
+    hits.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.total_cmp(&b.1))
+            .then_with(|| active[&a.2].cmp(active[&b.2]))
     });
-    Ok(hits
-        .into_iter()
-        .take(MAX_CANDIDATES)
-        .map(|(_, hit)| hit)
-        .collect())
+    let mut lookup = db.prepare_cached("SELECT digest FROM docs WHERE id=?")?;
+    let mut out = Vec::new();
+    for (historical, _, doc, first, last, duplicate, other) in hits.into_iter().take(MAX_CANDIDATES)
+    {
+        let Some(digest) = lookup.query_row([doc], |r| r.get(0)).optional()? else {
+            continue;
+        };
+        out.push(Hit {
+            path: active[&doc],
+            digest,
+            first,
+            last,
+            historical,
+            duplicate,
+            related: if other.1 > 0 {
+                Some((other.1, other.2, other.4))
+            } else {
+                None
+            },
+        });
+    }
+    Ok(out)
+}
+
+pub(super) fn project_hit(
+    c: &mut Catalog,
+    scan: &mut native_scan::Scan,
+    hit: Hit<'_>,
+    text: &str,
+    q: &str,
+) {
+    let before = c.facts.len();
+    let other = hit.related;
+    let path = hit.path;
+    let historical = hit.historical;
+    hydrate(c, scan, hit, text);
+    if c.facts.len() != before + 1 {
+        return;
+    }
+    let item = &c.facts[before].item;
+    if item.text.len() > 140 || item.title.eq_ignore_ascii_case(q) {
+        return;
+    }
+    if let Some((first, last, false)) = other {
+        // A heading with no substantive text can displace an actionable
+        // passage in the same file. Keep exact titles and literal matches.
+        let words = lexical::terms(q);
+        let a = lexical::score(item, q, &words, scan);
+        if a >= 40 {
+            return;
+        }
+        hydrate(
+            c,
+            scan,
+            Hit {
+                path,
+                digest: Vec::new(),
+                first,
+                last,
+                historical,
+                duplicate: false,
+                related: None,
+            },
+            text,
+        );
+        if c.facts.len() == before + 2
+            && lexical::score(&c.facts[before + 1].item, q, &words, scan) > a
+        {
+            c.facts.swap(before, before + 1);
+        }
+        c.facts.truncate(before + 1);
+    }
 }
 
 pub(super) fn hydrate(c: &mut Catalog, scan: &mut native_scan::Scan, hit: Hit<'_>, text: &str) {

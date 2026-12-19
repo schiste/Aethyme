@@ -87,6 +87,24 @@ pub fn run(args: &[String]) -> ExploreCliOutcome {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(5);
+        if op == "search-batch" {
+            return match explore::knowledge::search_batch(
+                std::path::Path::new(&repo_str),
+                &request,
+                limit,
+                native,
+            ) {
+                Ok(reply) => {
+                    if format == Format::Brief && matches!(op.as_str(), "search" | "search-batch") {
+                        println!("{}", explore::knowledge::brief_search(&reply));
+                    } else {
+                        println!("{reply}");
+                    }
+                    ExploreCliOutcome::Done
+                }
+                Err(error) => ExploreCliOutcome::Failed(error),
+            };
+        }
         return match explore::knowledge::run(
             std::path::Path::new(&repo_str),
             &request,
@@ -95,7 +113,11 @@ pub fn run(args: &[String]) -> ExploreCliOutcome {
             native,
         ) {
             Ok(reply) => {
-                println!("{reply}");
+                if format == Format::Brief && matches!(op.as_str(), "search" | "search-batch") {
+                    println!("{}", explore::knowledge::brief_search(&reply));
+                } else {
+                    println!("{reply}");
+                }
                 ExploreCliOutcome::Done
             }
             Err(error) => ExploreCliOutcome::Failed(error),

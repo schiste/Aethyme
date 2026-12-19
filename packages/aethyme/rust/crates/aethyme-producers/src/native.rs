@@ -3,7 +3,7 @@ use aethyme_graph_schema::{DocSection, NodeId, NodeKind, SourceRange};
 use std::collections::{BTreeMap, BTreeSet};
 mod sections;
 mod tables;
-pub use sections::discover;
+pub use sections::{discover, index_sections};
 #[cfg(test)]
 mod tests;
 
