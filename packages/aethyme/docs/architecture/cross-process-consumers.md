@@ -8242,13 +8242,15 @@ likely-landed queue declined 25,821 judgements as `operation_active`
   at background priority, 0.3 ms with the index.
 
 - The session lane of the worker's checkout loop rests for 10 minutes after a
-  whole round over the open sessions (meta
-  `auto_cleanup.session_lane_rest_until`; counter
-  `auto_cleanup_session_lane_resting`, one per pass that skipped it). The loop
-  had run it up to 25 times in a five-minute run, and its moving cursor counted
-  as progress, so the loop ran to its time limit. A round that ran out of time,
-  budget or evidence does not rest it. Foreground passes and the
-  session-retirement request lane are unchanged.
+  whole round over the open sessions (meta `auto_cleanup.session_lane_rest`;
+  counter `auto_cleanup_session_lane_resting`, one per pass that skipped it).
+  The loop had run it up to 25 times in a five-minute run, and its moving
+  cursor counted as progress, so the loop ran to its time limit. A resting pass
+  repeats the deferral reasons of the round before it, so the cleanup request
+  stays pending. A round that ran out of time or budget, could not list
+  processes, or had more likely-landed sessions than one pass takes does not
+  rest the lane. Foreground passes and the session-retirement request lane are
+  unchanged.
 
 ### Read-ahead before a JJ checkout gets its branch
 
