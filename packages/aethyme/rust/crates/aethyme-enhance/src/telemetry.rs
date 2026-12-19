@@ -36,6 +36,8 @@ use crate::pyjson::{self, Value};
 use crate::timeutil::now_iso_utc;
 use crate::util::{py_splitlines, resolve_path};
 
+mod projections;
+
 pub const TELEMETRY_LOG_PATH: &str = ".aethyme/generated/experience-telemetry.jsonl";
 pub const STATUS_JSON_PATH: &str = ".aethyme/generated/experience-status.json";
 pub const STATUS_MARKDOWN_PATH: &str = ".aethyme/generated/experience-status.md";
@@ -154,6 +156,8 @@ pub fn detailed_report(repo_path: &Path) -> Result<Value, String> {
     let repo_path = resolve_path(repo_path);
     let log_path = repo_path.join(TELEMETRY_LOG_PATH);
     let summary = summarize_events(&repo_path)?;
+    #[cfg(test)]
+    projections::FRESHNESS_CHECKS.with(|count| count.set(count.get() + 1));
     let freshness = override_freshness(&repo_path);
     if !log_path.exists() {
         let kpis = derive_kpis(
@@ -562,16 +566,7 @@ pub fn render_status_markdown(status: &Value) -> Result<String, String> {
 pub fn render_status_artifacts(repo_path: &Path) -> Result<Vec<RenderedStatusArtifact>, String> {
     let repo_path = resolve_path(repo_path);
     let status = build_status_artifact(&repo_path)?;
-    Ok(vec![
-        RenderedStatusArtifact {
-            path: STATUS_JSON_PATH,
-            bytes: format!("{}\n", pyjson::dumps_indent2(&status)).into_bytes(),
-        },
-        RenderedStatusArtifact {
-            path: STATUS_MARKDOWN_PATH,
-            bytes: render_status_markdown(&status)?.into_bytes(),
-        },
-    ])
+    projections::render(&status)
 }
 
 /// Write repo-local experience status artifacts; return the status payload.
@@ -583,7 +578,7 @@ pub fn write_status_artifacts(repo_path: &Path) -> Result<Value, String> {
     if let Some(parent) = status_json_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
-    for artifact in render_status_artifacts(&repo_path)? {
+    for artifact in projections::render(&status)? {
         let path = repo_path.join(artifact.path);
         ensure_no_symlink_in_path(&repo_path, &path)?;
         std::fs::write(&path, artifact.bytes).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -1016,12 +1011,19 @@ mod tests {
         let mut payload = Value::object();
         payload.set("force", Value::Bool(false));
         append_event(&repo, "enhance.deploy", payload).unwrap();
+        projections::FRESHNESS_CHECKS.with(|count| count.set(0));
         let status = write_status_artifacts(&repo).unwrap();
+        assert_eq!(projections::FRESHNESS_CHECKS.with(|count| count.get()), 1);
+        assert_eq!(
+            std::fs::read_to_string(repo.join(STATUS_JSON_PATH)).unwrap(),
+            format!("{}\n", pyjson::dumps_indent2(&status))
+        );
         let signals = status.get("signals").unwrap().as_array().unwrap();
         assert!(signals.iter().any(
             |s| s.get("code").and_then(Value::as_str) == Some("enhanced_but_no_wrapper_usage")
         ));
         let markdown = std::fs::read_to_string(repo.join(STATUS_MARKDOWN_PATH)).unwrap();
+        assert_eq!(markdown, render_status_markdown(&status).unwrap());
         assert!(markdown.contains("# Aethyme Experience Status"));
         assert!(markdown.contains("- Enhancement installed: `yes`"));
         std::fs::remove_dir_all(&repo).unwrap();
