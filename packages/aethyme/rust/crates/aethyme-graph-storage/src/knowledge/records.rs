@@ -37,7 +37,10 @@ impl Snapshot {
         let mut forest = domains::Forest::new();
         let mut nodes = Vec::new();
         let mut edges = Vec::new();
-        for entry in self.entries.values() {
+        for (id, entry) in &self.entries {
+            if id != &entry.node.id {
+                return Err("entry key diverged from stable identity".into());
+            }
             entry.validate()?;
             if let Some(policy) = &entry.governance {
                 forest.insert(entry.node.id.clone(), policy.clone());

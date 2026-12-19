@@ -11,6 +11,7 @@ use std::path::Path;
 mod apply;
 mod codec;
 mod disk;
+pub mod reconcile;
 mod records;
 #[cfg(test)]
 mod tests;
@@ -66,6 +67,7 @@ pub struct Receipt {
     pub records_rewritten: usize,
     pub serialization_us: u128,
     pub recovery_us: u128,
+    pub publication_hold_us: u128,
 }
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
@@ -76,7 +78,7 @@ struct Manifest {
     requests: BTreeMap<String, String>,
 }
 
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 pub struct Snapshot {
     manifest: Manifest,
     pub revision: String,

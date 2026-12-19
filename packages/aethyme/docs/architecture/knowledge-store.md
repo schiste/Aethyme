@@ -44,3 +44,31 @@ and profile transitions. Use receipt bytes, records, diff length, duplicate
 flag and serialization and reload microseconds as local measurements.
 Count rejected requests separately. No activation before M0 and M1
 Playground checks and the remaining K2 qualification gates.
+
+## Three-way integration (#2481)
+
+The K5 library narrows the lock described above to the final revision
+comparison, manifest rename and sync. This is the sequence point relevant
+to #2141. A writer never reserves a domain during a task. A competing writer
+gets a busy or stale revision error. Reload, recompare, and use a new key
+for a changed request. Retry an ambiguous outcome with the original key
+and revisions.
+
+CI and optional Git adapters supply three separately checked out trees
+and trusted manifest digests to `knowledge::reconcile::integrate`.
+Obtain the common ancestor externally. No Git merge driver or network
+is required. Dry-run returns structural changes and conflict paths.
+A missing receipt blocks publication. Resolve conflicts against the
+candidate, which retains unrelated edits and prefers local values for
+disputed fields. Validate the entire graph again before publishing.
+The library treats edition, profile and evidence lists as atomic fields.
+Conflicting criteria in one profile field require review. Cross-record
+natural language contradictions still require independent review.
+
+Only both `AETHYME_KNOWLEDGE_K5=1` and `AETHYME_KNOWLEDGE_K2=1`
+allow integration writes. Leave unset before package qualification.
+Rollback follows the manifest procedure above. Use the same test command
+with filter `knowledge::reconcile` for offline and conflicting fixtures.
+Capture compared IDs, independent decisions, conflicts, elapsed and
+publication hold microseconds. The fixture does not establish starvation,
+retry percentiles, precision or recall under live concurrency.
