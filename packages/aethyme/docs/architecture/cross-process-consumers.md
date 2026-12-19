@@ -8235,6 +8235,12 @@ likely-landed queue declined 25,821 judgements as `operation_active`
   before the default branch was asked: `landing_unknown`, every pass.
   `finish` and the cleanup plan still ask every target.
 
+- `cleanup_cohort_scan_persist` (saving one page of the session index) reads a
+  session's stored ancestors through the session index. SQLite had chosen the
+  primary key, which narrows by namespace alone, so each session row walked all
+  143,798 ancestor rows of the busiest repository: about 530 ms per 16-row page
+  at background priority, 0.3 ms with the index.
+
 ### Read-ahead before a JJ checkout gets its branch
 
 JJ writes a colocated checkout's Git index without file metadata, so the
