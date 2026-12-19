@@ -36,6 +36,41 @@ consumer. This file exists so that doesn't happen again.
    `scripts/eval/verify-playground.sh` against any deployed
    playground; it asserts a subset of the contracts below.
 
+## Broker metric windows (M0, opt-in)
+
+Run `AETHYME_KNOWLEDGE_M0=1 aethyme broker advanced metrics --window 24h --format json`
+for local validation. Leave the variable unset for the existing hourly consumer.
+No migration or persistent writes are needed to roll back the reader.
+
+The additive `measurement` object uses `aethyme.broker.measurement/v1`.
+One UTC millisecond interval includes `from_ms` and excludes `until_ms`.
+The cohort is retained data for this repository. Command counts and
+`by_release` share one fold. Missing or blank versions go to `unversioned`
+and increment `unattributed`. Gate execution uses pass/fail completion records
+with a known duration. Savings require an observed nonnegative duration.
+Failure rows require a surface and exit code. The failure summary uses
+`window_seconds` and fractional days. Starvation describes current active
+sessions and is labelled separately from historical rates.
+
+Each series reports scanned, included, excluded and invalid rows, earliest
+and latest included timestamps, truncation, read microseconds and logical
+source bytes when available (null for SQLite). Exclusions include ineligible
+statuses and rows outside the interval. Valid fraction describes parsed rows,
+not the fraction of all operations instrumented. Zero scanned rows have no
+fraction. Unknown versions are a subset of included commands. `empty` and
+`outside_window` differ from `missing`, `unreadable`, `invalid`, `partial`
+and `truncated`. Do not treat unavailable or incomplete populations as
+zero or use them for a release comparison. SQL errors fail the command.
+The reader samples at most the latest 50,000 rows per source or event kind
+before filtering, plus one lookahead. JSONL has an additional 8 MiB tail
+limit with one byte of boundary lookbehind. Retention before that tail
+cannot be reconstructed. This is a local report, not a public export.
+
+The command records `metrics_command_history`, `metrics_gate_history`,
+`metrics_event_history` and `metrics_audit_history` spans. Reproduce the
+boundary and missing-history checks with
+`packages/aethyme/scripts/with-host-capacity.sh --units 2 -- cargo test --locked -j1 --manifest-path packages/aethyme/rust/Cargo.toml -p aethyme-broker --lib metric_window`.
+
 ## Session coordination consumers
 
 Routine `broker status --json` in a registered worktree and

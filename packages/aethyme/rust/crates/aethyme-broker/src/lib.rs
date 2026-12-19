@@ -201,6 +201,7 @@ mod pr_link;
 mod pr_monitoring;
 mod runtime_paths;
 pub use runtime_paths::broker_runtime_ignore_patterns;
+mod metric_window;
 mod scopes;
 pub mod scoreboard;
 mod submission_ownership;
