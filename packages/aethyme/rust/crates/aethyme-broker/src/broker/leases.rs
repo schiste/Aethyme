@@ -2954,7 +2954,22 @@ impl Broker {
                 .store_ref()
                 .latest_merge_queue_for_session_and_head(session.id, &head)
                 .map_err(|_| LandedSessionDecline::LandingUnknown)?;
-            let landed = remembered.is_some() || {
+            // The fetched default branch already contains this head: that is
+            // the whole landing. The delivery read below asks the older
+            // targets (the primary checkout, the retired integration branch)
+            // first, and the content search over them ran past every budget
+            // on the busiest repository, so a merged session was never judged.
+            let on_default_tip = on_upstream
+                && remembered.is_none()
+                && self.remote_tracking_default_tip().as_deref() == Some(upstream.as_str());
+            if on_default_tip {
+                crate::phase_telemetry::add(
+                    "landed_landing_search_skipped_on_default",
+                    std::time::Duration::ZERO,
+                );
+                evidence = "ancestry";
+            }
+            let landed = remembered.is_some() || on_default_tip || {
                 let _span = crate::phase_telemetry::span("landed_landing_search");
                 // A Git call the deadline stopped inside the search can read
                 // as "not delivered" (an ancestry check that answers false
@@ -9563,6 +9578,51 @@ mod generic_guarded_exec_tests {
             LandedSessionDecline::ProofTimedOut.telemetry_name(),
             "landed_sessions_declined_proof_timed_out"
         );
+    }
+
+    /// A head the fetched default branch contains is landed by ancestry. The
+    /// primary checkout is behind and tracks nothing here, so no delivery
+    /// target holds the head and the content search would run over it.
+    #[cfg(unix)]
+    #[test]
+    fn a_head_on_the_default_branch_is_landed_without_a_search() {
+        let (repository, _storage, mut broker) = fixture();
+        git(repository.path(), &["branch", "behind"]);
+        let session = landed_by_pull_request(
+            &mut broker,
+            repository.path(),
+            "merged by a merge commit",
+            aethyme_testkit::MergeStyle::MergeCommit,
+        );
+        git(repository.path(), &["checkout", "-q", "--detach", "behind"]);
+        let searches = crate::representation::test_landing_search_calls;
+        let recorder = crate::phase_telemetry::Recorder::default();
+        let _installed = crate::phase_telemetry::install(recorder.clone());
+
+        let before = searches();
+        let proof = broker.landed_session_decline(&session, None).unwrap();
+        assert_eq!(searches(), before, "ancestry needs no content search");
+        assert_eq!(proof.evidence, "ancestry");
+        assert!(!proof.memoized);
+        assert_eq!(
+            recorder
+                .totals()
+                .1
+                .get("landed_landing_search_skipped_on_default"),
+            Some(&1)
+        );
+
+        // Work in the checkout still keeps the session.
+        let checkout = Path::new(&session.worktree_path);
+        std::fs::write(checkout.join("unsaved.txt"), "keep\n").unwrap();
+        assert_eq!(
+            broker.landed_session_decline(&session, None).err(),
+            Some(LandedSessionDecline::WorktreeUnclean)
+        );
+        // So does a commit the default branch does not hold.
+        git(checkout, &["add", "unsaved.txt"]);
+        git(checkout, &["commit", "-qm", "after the merge"]);
+        assert!(broker.landed_session_decline(&session, None).is_err());
     }
 
     /// A squash leaves only content behind. With a merged pull request on
