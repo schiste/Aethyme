@@ -103,3 +103,11 @@ mod tests {
         assert_eq!(resolve(&f, "255"), Err(Error::Missing));
     }
 }
+
+mod identity;
+mod terminology;
+pub use identity::{allocate, merge_created, valid_id};
+pub use terminology::{Lookup, lookup};
+
+#[cfg(test)]
+mod controls;
