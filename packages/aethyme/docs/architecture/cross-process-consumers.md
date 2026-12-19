@@ -8210,6 +8210,14 @@ likely-landed queue declined 25,821 judgements as `operation_active`
   guarded command, read once for the queue. They are still reported as
   `operation_active`; counter `landed_likely_skipped_unknown_outcome`.
 
+- The landing proof does not search for a head the fetched default branch
+  already contains: that ancestry is the whole landing. Counter
+  `landed_landing_search_skipped_on_default`. The search asked the primary
+  checkout and the retired integration branch first, ran past every budget,
+  and was repeated each pass. Measured on the busiest repository over
+  0.8.269 and 0.8.270: `landing_search` took 11 minutes per hour, and three
+  merged sessions had timed out 39, 68 and 90 times in a row.
+
 ### Read-ahead before a JJ checkout gets its branch
 
 JJ writes a colocated checkout's Git index without file metadata, so the
