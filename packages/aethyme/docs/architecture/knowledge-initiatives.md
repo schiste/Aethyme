@@ -50,3 +50,31 @@ transient justification, retry, head drift and preserving existing findings.
 Spans `initiative_stage`, `initiative_distill`, `initiative_finish` track
 latency. Count findings, consolidation and obligations in Playground review.
 Accepted and corrected proposals and human review effort remain unknown.
+
+## Retention rehearsal (K7.3, #2491)
+
+Use `initiative_gc_plan` alongside a complete broker GC plan. A trusted
+administrator supplies the root generation, pins, uncommitted drafts,
+retention exceptions, missing worktrees and authorized collection
+references. Refuse an incomplete snapshot. The broker reads all local
+initiative records to include other worktrees, up to 4096 records and
+16 MiB. Over budget defers the whole assessment. The cleaned-session
+timestamp archives the distilled record and starts the caller-selected
+positive grace period. The pressure report counts logical bytes, distinct
+digests, blocked references, exceptions and uniquely eligible bytes.
+
+Use `Rehearsal::apply` with the reviewed plan, a newly calculated plan and
+a positive batch count. Persist the returned journal in evaluation scratch
+between batches. On interruption deserialize it and repeat the same checks.
+A changed generation requires replanning. Tombstones preserve owner,
+revision, digest and size. Reclaimed is a simulated state only. The API
+cannot unlink a payload or apply the ordinary GC plan. Roll back by
+discarding the rehearsal journal. Removing a tracked path cannot shrink
+existing Git history.
+
+The initiative test filter above includes shared, protected, active pin,
+draft, lost worktree, retention exception, generation drift and restart
+fixtures. Spans `initiative_gc_plan` and `initiative_gc_rehearse` cover
+plan and batch latency. Physical reclamation, pressure under contention,
+recovery rates and root-provider completeness need Playground validation
+before any destructive adapter can be considered.

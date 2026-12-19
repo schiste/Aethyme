@@ -8,6 +8,7 @@ mod close;
 pub use close::{Closure, Finding};
 mod media;
 mod registry;
+pub mod retention;
 #[cfg(test)]
 mod tests;
 
