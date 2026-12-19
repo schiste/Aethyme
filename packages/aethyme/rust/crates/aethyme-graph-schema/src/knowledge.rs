@@ -1,6 +1,7 @@
 //! Private-upgrade boundary. Use named JSON fields and variants only.
 use serde::{Deserialize, Serialize};
 
+pub mod profiles;
 mod validation;
 pub use validation::Audit;
 
