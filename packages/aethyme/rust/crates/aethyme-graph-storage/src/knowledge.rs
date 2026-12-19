@@ -11,6 +11,7 @@ use std::path::Path;
 mod apply;
 mod codec;
 mod disk;
+pub mod policy;
 pub mod reconcile;
 mod records;
 #[cfg(test)]
