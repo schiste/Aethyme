@@ -114,6 +114,7 @@ dependencies = [
  "aethyme-producers",
  "aethyme-testkit",
  "bincode",
+ "blake3",
  "dhat",
  "libc",
  "rayon",

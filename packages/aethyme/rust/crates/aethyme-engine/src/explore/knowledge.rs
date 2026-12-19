@@ -8,6 +8,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 mod drift;
 mod index;
+pub(crate) use index::batch::run as search_batch;
+pub(crate) use index::brief::project as brief_search;
 mod lexical;
 mod local;
 mod native_scan;
