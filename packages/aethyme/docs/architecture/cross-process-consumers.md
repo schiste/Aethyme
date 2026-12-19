@@ -8218,6 +8218,14 @@ likely-landed queue declined 25,821 judgements as `operation_active`
   0.8.269 and 0.8.270: `landing_search` took 11 minutes per hour, and three
   merged sessions had timed out 39, 68 and 90 times in a row.
 
+- The landing search asks about candidate commits in batches of 64, 512 and
+  then 1,024 instead of always 64; counter `landing_search_candidate_batch`.
+  The cost is the child process: the background worker paid about 0.3 s for
+  each, so 32 batches ran past the search budget, ended `landing_unknown` and
+  began again every pass (4.8 minutes per hour on the busiest repository in
+  the first half hour of 0.8.272). Replayed there at background priority,
+  2,000 candidates took 1.0 to 1.2 s in 32 batches and 0.2 to 0.3 s in 4.
+
 ### Read-ahead before a JJ checkout gets its branch
 
 JJ writes a colocated checkout's Git index without file metadata, so the
