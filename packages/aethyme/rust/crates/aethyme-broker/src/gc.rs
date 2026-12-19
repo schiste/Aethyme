@@ -12383,7 +12383,7 @@ impl Broker {
                 false,
             )));
         }
-        let report = self.auto_remove_disposable_checkouts(Some(deadline))?;
+        let report = self.auto_remove_disposable_checkouts_in_worker(Some(deadline))?;
         let removed_ids = report
             .removed
             .iter()

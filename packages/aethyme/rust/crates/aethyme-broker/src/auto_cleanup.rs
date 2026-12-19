@@ -2990,6 +2990,31 @@ struct SessionRetirementSummary {
     /// `lease_expired`, `unbound`.
     closed_by_holder_evidence: std::collections::BTreeMap<&'static str, usize>,
     cursor: Option<SessionRetirementCursorPosition>,
+    /// Some session was passed over: no time or budget left, no process
+    /// table, or a likely-landed queue longer than one pass takes.
+    cut_short: bool,
+}
+
+impl SessionRetirementSummary {
+    /// Whether this pass ended a round over the open sessions and judged
+    /// each of them. A session put off by its own evidence (a running
+    /// command, a busy lock) was judged; one the pass had no time for was not.
+    fn ended_whole_round(&self) -> bool {
+        !self.cut_short
+            && self.cursor.is_some_and(|cursor| {
+                cursor.high_water_session_id > 0
+                    && cursor.after_session_id >= cursor.high_water_session_id
+            })
+            && !self.reasons.iter().any(|reason| {
+                matches!(
+                    reason,
+                    SessionRetirementDeferredReason::DeadlineExceeded { .. }
+                        | SessionRetirementDeferredReason::MoreSessionsRemain { .. }
+                        | SessionRetirementDeferredReason::CursorBusy
+                        | SessionRetirementDeferredReason::DatabaseBusy { .. }
+                )
+            })
+    }
 }
 
 impl Broker {
@@ -5679,6 +5704,22 @@ pub(crate) fn blocked_by_ignored_from_meta(raw: Option<&str>) -> Vec<BlockedByIg
 /// request and representation evidence stay the same.
 const LANDED_DECLINE_MEMO_KEY: &str = "auto_cleanup.landed_decline_memo";
 const LANDED_DECLINE_MEMO_MAX_ENTRIES: usize = 4096;
+/// The checkout worker's rest from its session lane ([`SessionLaneRest`]).
+const SESSION_LANE_REST_KEY: &str = "auto_cleanup.session_lane_rest";
+/// How long that lane rests after a whole round over the open sessions: the
+/// worker's own retry, so each worker run asks every session once.
+const SESSION_LANE_REST_MS: i64 = 10 * 60_000;
+
+/// What the round before the rest put off. A resting pass reports it again,
+/// so the cleanup request stays pending and is retried, and `broker status`
+/// keeps the reasons.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct SessionLaneRest {
+    until_ms: i64,
+    deferred: usize,
+    reasons: Vec<SessionRetirementDeferredReason>,
+}
+
 /// Where the likely-landed queue resumes, so one session whose proof keeps
 /// running out of budget cannot hold the front of the queue.
 const LIKELY_LANDED_CURSOR_KEY: &str = "auto_cleanup.likely_landed_after";
@@ -8489,6 +8530,7 @@ impl Broker {
                     Duration::ZERO,
                 );
                 landed_reserve_reached = true;
+                summary.cut_short = true;
             }
             if landed_backed_off {
                 crate::phase_telemetry::add("landed_proof_budget_backed_off", Duration::ZERO);
@@ -8597,6 +8639,7 @@ impl Broker {
                             "session_abandonment_deferred_process_table_denied",
                             Duration::ZERO,
                         );
+                        summary.cut_short = true;
                     } else {
                         *summary.abandonment_kept.entry(reason.code()).or_default() += 1;
                     }
@@ -8938,6 +8981,7 @@ impl Broker {
         let _span = crate::phase_telemetry::span("landed_likely_queue");
         let mut judged = std::collections::BTreeSet::new();
         if deadline_expired(deadline) {
+            summary.cut_short = true;
             return Ok(judged);
         }
         let now = now_ms();
@@ -9041,6 +9085,7 @@ impl Broker {
         // Sessions with a merged pull request first: they are the ones that
         // usually close. Branch ancestry alone follows, then the rotation.
         likely.sort_by_key(|session| likely_landed_order(session.id, &merged_pull_requests, after));
+        summary.cut_short |= likely.len() > LIKELY_LANDED_PASS_LIMIT;
         likely.truncate(LIKELY_LANDED_PASS_LIMIT);
         drop(selection_span);
         if likely.is_empty() {
@@ -9074,6 +9119,7 @@ impl Broker {
         }
         for session in likely {
             if deadline_expired(deadline) {
+                summary.cut_short = true;
                 break;
             }
             // A session the landed pre-check declines (a held claim, running
@@ -9235,6 +9281,7 @@ impl Broker {
                         crate::broker::LandedSessionDecline::BudgetExhausted
                             | crate::broker::LandedSessionDecline::Busy
                     ) {
+                        summary.cut_short = true;
                         break;
                     }
                 }
@@ -9286,6 +9333,40 @@ impl Broker {
         &mut self,
         deadline: Option<Instant>,
     ) -> Result<AutoCleanupReport, BrokerOpError> {
+        self.auto_remove_checkouts(deadline, false)
+    }
+
+    /// [`Self::auto_remove_disposable_checkouts`] for the worker's loop,
+    /// which runs it again every few seconds while a removal is pending. The
+    /// session lane rests for [`SESSION_LANE_REST_MS`] once it has gone over
+    /// every open session: on the busiest repository it asked the same
+    /// sessions up to 25 times in one five-minute run, and its moving cursor
+    /// counted as progress, so the loop never stopped for want of any.
+    pub(crate) fn auto_remove_disposable_checkouts_in_worker(
+        &mut self,
+        deadline: Option<Instant>,
+    ) -> Result<AutoCleanupReport, BrokerOpError> {
+        self.auto_remove_checkouts(deadline, true)
+    }
+
+    /// The worker's session lane rest, while it lasts. A stamp further away
+    /// than one rest was written under another clock and is ignored.
+    fn session_lane_rest(&self, now: i64) -> Option<SessionLaneRest> {
+        self.store_ref()
+            .meta_get(SESSION_LANE_REST_KEY)
+            .ok()
+            .flatten()
+            .and_then(|value| serde_json::from_str::<SessionLaneRest>(&value).ok())
+            .filter(|rest| {
+                rest.until_ms > now && rest.until_ms <= now.saturating_add(SESSION_LANE_REST_MS)
+            })
+    }
+
+    fn auto_remove_checkouts(
+        &mut self,
+        deadline: Option<Instant>,
+        rest_sessions: bool,
+    ) -> Result<AutoCleanupReport, BrokerOpError> {
         let pass_started = Instant::now();
         let capacity_pressure = self.checkout_capacity_pressure(deadline);
         // Retirement only prepares capacity (a closed checkout still waits
@@ -9302,9 +9383,36 @@ impl Broker {
             ),
             ..AutoCleanupLanes::default()
         };
-        let retirement = {
+        let rest = if rest_sessions {
+            self.session_lane_rest(now_ms())
+        } else {
+            None
+        };
+        let retirement = if let Some(rest) = rest {
+            crate::phase_telemetry::add("auto_cleanup_session_lane_resting", Duration::ZERO);
+            SessionRetirementSummary {
+                deferred: rest.deferred,
+                reasons: rest.reasons,
+                ..SessionRetirementSummary::default()
+            }
+        } else {
             let _span = crate::phase_telemetry::span("auto_cleanup_retirement_lane");
-            self.retire_abandoned_sessions(retirement_deadline)?
+            let summary = self.retire_abandoned_sessions(retirement_deadline)?;
+            if rest_sessions && summary.ended_whole_round() {
+                let rest = SessionLaneRest {
+                    until_ms: now_ms().saturating_add(SESSION_LANE_REST_MS),
+                    deferred: summary.deferred,
+                    reasons: summary.reasons.clone(),
+                };
+                crate::warn_unrecorded(
+                    "rest the worker's session lane",
+                    self.store_ref().meta_set(
+                        SESSION_LANE_REST_KEY,
+                        &serde_json::to_string(&rest).unwrap_or_default(),
+                    ),
+                );
+            }
+            summary
         };
         let removal_started = Instant::now();
         lanes.retirement_elapsed_ms = duration_ms(Some(removal_started - pass_started));
@@ -19555,6 +19663,145 @@ mod tests {
         quiet_with_gone_holder(&mut broker, &landed, 30);
         let report = broker.auto_cleanup_now(None).unwrap().unwrap();
         assert!(report.landed_sessions_closed >= 1, "{report:#?}");
+    }
+
+    /// The worker's checkout loop asks the session lane once, not on every
+    /// pass: after a whole round it rests and repeats what that round put
+    /// off, while a foreground pass still runs it. A round that was cut short
+    /// does not rest it, and the lane runs again once the rest is over.
+    #[cfg(unix)]
+    #[test]
+    fn a_whole_round_rests_the_session_lane_of_the_worker_only() {
+        let (_owner, _storage, mut broker) = landed_lane_fixture(None);
+        // No work of its own, so only its running command keeps it open.
+        let session = broker.start_worktree("command running", None).unwrap();
+        let receipt = broker
+            .store()
+            .begin_guarded_exec_receipt(session.id)
+            .unwrap();
+        broker
+            .store()
+            .connection()
+            .execute(
+                "UPDATE guarded_exec_receipts SET phase = 'outcome_unknown'
+                 WHERE receipt_id = ?1",
+                [&receipt],
+            )
+            .unwrap();
+        // A task lease: without one an abandoned session closes unasked.
+        let holder = crate::session_holder::AgentProcess {
+            pid: i64::MAX,
+            started: "Mon Jan 1 00:00:00 2024".into(),
+            command: "fixture-agent".into(),
+        };
+        broker
+            .store()
+            .append_event(
+                crate::events::SESSION_HOLDER_BOUND,
+                Some(session.id),
+                Some(&crate::events::session_holder_task_lease_bound_payload(
+                    &holder, "fixture", None,
+                )),
+            )
+            .unwrap();
+        age_session_activity(&mut broker, &session, 24 * 30);
+        // Whether the lane ran, and the report of the pass.
+        let pass = |broker: &mut crate::Broker, worker: bool| {
+            let recorder = crate::phase_telemetry::Recorder::default();
+            let _installed = crate::phase_telemetry::install(recorder.clone());
+            let report = if worker {
+                broker.auto_remove_disposable_checkouts_in_worker(None)
+            } else {
+                broker.auto_remove_disposable_checkouts(None)
+            }
+            .unwrap();
+            let ran = recorder
+                .totals()
+                .1
+                .contains_key("auto_cleanup_retirement_lane");
+            (ran, report)
+        };
+
+        // An expired deadline judges nothing, so the lane is asked again.
+        broker
+            .auto_remove_disposable_checkouts_in_worker(Some(Instant::now()))
+            .unwrap();
+        assert!(broker.session_lane_rest(super::now_ms()).is_none());
+
+        let (ran, judged) = pass(&mut broker, true);
+        assert!(ran);
+        let put_off = |report: &super::AutoCleanupReport| {
+            report.retirement_deferred_reasons.iter().any(|reason| {
+                matches!(
+                    reason,
+                    super::SessionRetirementDeferredReason::OperationActive { session_id }
+                        if *session_id == session.id
+                )
+            })
+        };
+        assert!(put_off(&judged), "{judged:#?}");
+        let (ran, resting) = pass(&mut broker, true);
+        assert!(!ran, "the worker rests");
+        assert!(resting.deferred > 0, "the cleanup request stays pending");
+        assert!(put_off(&resting), "status keeps the reason: {resting:#?}");
+        assert!(
+            pass(&mut broker, false).0,
+            "a foreground pass does not rest"
+        );
+
+        let mut rest = broker.session_lane_rest(super::now_ms()).unwrap();
+        let now = super::now_ms();
+        for (until_ms, rests) in [
+            (now - 1, false),
+            // Further away than one rest: written under another clock.
+            (now + 2 * super::SESSION_LANE_REST_MS, false),
+            (now + super::SESSION_LANE_REST_MS / 2, true),
+        ] {
+            rest.until_ms = until_ms;
+            broker
+                .store()
+                .meta_set(
+                    super::SESSION_LANE_REST_KEY,
+                    &serde_json::to_string(&rest).unwrap(),
+                )
+                .unwrap();
+            assert_eq!(!pass(&mut broker, true).0, rests, "{until_ms}");
+        }
+    }
+
+    /// A round is whole only when every session was judged: a session put
+    /// off by its own evidence was, one the pass had no time for was not.
+    #[test]
+    fn only_a_round_that_judged_every_session_is_whole() {
+        let whole = || super::SessionRetirementSummary {
+            cursor: Some(super::SessionRetirementCursorPosition {
+                after_session_id: 9,
+                high_water_session_id: 9,
+            }),
+            ..super::SessionRetirementSummary::default()
+        };
+        assert!(whole().ended_whole_round());
+        let with = |reason| super::SessionRetirementSummary {
+            deferred: 1,
+            reasons: vec![reason],
+            ..whole()
+        };
+        assert!(
+            with(super::SessionRetirementDeferredReason::OperationActive { session_id: 3 })
+                .ended_whole_round()
+        );
+        assert!(
+            !with(super::SessionRetirementDeferredReason::DeadlineExceeded {
+                after_session_id: 3
+            })
+            .ended_whole_round()
+        );
+        let cut = super::SessionRetirementSummary {
+            cut_short: true,
+            ..whole()
+        };
+        assert!(!cut.ended_whole_round());
+        assert!(!super::SessionRetirementSummary::default().ended_whole_round());
     }
 
     /// The retirement cursor resumes where the last pass stopped instead of
