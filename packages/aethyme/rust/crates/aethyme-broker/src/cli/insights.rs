@@ -110,7 +110,18 @@ fn assemble(
     let mut broker = open_read_only()?;
     let root = broker.main_root().to_path_buf();
     let store = broker.store();
+    let measured = insights::turn::enabled();
+    let _span = measured.then(|| crate::phase_telemetry::span("insights_snapshot"));
+    let snapshot = measured
+        .then(|| store.connection().unchecked_transaction())
+        .transpose()
+        .map_err(crate::BrokerError::from)?;
+    if let Some(tx) = &snapshot {
+        tx.query_row("SELECT MAX(id) FROM events", [], |_| Ok(()))
+            .map_err(crate::BrokerError::from)?;
+    }
     let now = crate::clock::epoch_ms();
+    let until = if measured { now } else { i64::MAX };
 
     // `--days 0` means all recorded history, expressed as no window at all —
     // which also leaves every rate unset, because a rate over an unbounded log
@@ -132,20 +143,35 @@ fn assemble(
     for prefix in insights::STAGE_EVENT_PREFIXES {
         events.extend(store.events_after_filtered(0, i64::MAX, Some(prefix))?);
     }
-    events.retain(|event| event.ts >= since_ms);
+    events.retain(|event| event.ts >= since_ms && event.ts < until);
     // Merge events arrive out of order across prefixes; the fold takes the
     // first of each kind by timestamp, so order does not change the answer.
     events.sort_by_key(|event| event.id);
     let folded = insights::fold_events(&events);
 
-    let pull_requests = load_pull_requests(store)?;
-    let stage_times = insights::stage_map(&folded, &pull_requests);
-    let activity = store.session_activity_totals()?;
+    let mut pull_requests = load_pull_requests(store)?;
+    if measured {
+        pull_requests.retain_mut(|pr| {
+            if pr.opened_at.is_some_and(|at| at >= until) {
+                return false;
+            }
+            pr.merged_at = pr
+                .merged_at
+                .filter(|at| *at < until && pr.opened_at.is_none_or(|opened| opened <= *at));
+            true
+        });
+    }
+    let mut stage_times = insights::stage_map(&folded, &pull_requests);
+    let activity = store.activity_until(until)?;
 
     let sessions: Vec<SessionInsightRow> = store
         .insight_session_rows()?
         .into_iter()
+        .filter(|row| row.created_at < until)
         .map(|row| {
+            if measured && let Some(times) = stage_times.get_mut(&row.session_id) {
+                times.retain(|_, at| *at >= row.created_at && *at < until);
+            }
             let (active_ms, signals) = activity
                 .get(&row.session_id)
                 .copied()
@@ -154,9 +180,9 @@ fn assemble(
                 session_id: row.session_id,
                 origin: row.origin,
                 created_at: row.created_at,
-                closed_at: row.closed_at,
+                closed_at: row.closed_at.filter(|ts| *ts < until),
                 in_flight: row.in_flight,
-                active_ms,
+                active_ms: active_ms.filter(|ms| !measured || (*ms > 0 && signals > 1)),
                 signals,
             }
         })
@@ -167,21 +193,22 @@ fn assemble(
     // cache hits for every repository.
     let mut cache_hits =
         store.events_after_filtered(0, i64::MAX, Some(crate::events::GATE_CACHED))?;
-    cache_hits.retain(|event| event.ts >= since_ms);
+    cache_hits.retain(|event| event.ts >= since_ms && event.ts < until);
     let (cached, cached_saved_ms) = cached_gate_totals(&cache_hits);
 
     let mut cache_misses =
         store.events_after_filtered(0, i64::MAX, Some(crate::events::GATE_CACHE_MISSED))?;
-    cache_misses.retain(|event| event.ts >= since_ms);
+    cache_misses.retain(|event| event.ts >= since_ms && event.ts < until);
 
-    let (succeeded, failed, outcome_unknown) = store.insight_operation_counts(since_ms)?;
+    let (succeeded, failed, outcome_unknown) =
+        store.insight_operation_counts_until(since_ms, until)?;
 
     let input = InsightsInput {
         sessions,
         stage_times,
         failure_times: folded.failures,
         gates: store
-            .insight_gate_rows(since_ms)?
+            .insight_gate_rows_until(since_ms, until)?
             .into_iter()
             .map(Into::into)
             .collect(),
@@ -197,7 +224,6 @@ fn assemble(
         operations_outcome_unknown: outcome_unknown,
     };
 
-    let report = insights::report(query, &input);
     for kind in [
         crate::events::SESSION_REUSED,
         "session.closed",
@@ -206,9 +232,28 @@ fn assemble(
     ] {
         events.extend(store.events_after_filtered(0, i64::MAX, Some(kind))?);
     }
+    if measured {
+        events.extend(store.insight_turn_events(since_ms, until)?);
+        events.retain(|event| event.ts < until);
+    }
+    drop(snapshot);
+    drop(_span);
     events.extend(cache_hits);
     events.sort_by_key(|event| (event.ts, event.id));
-    let costs = attribution::collect(&root, since_ms, session_limit, &input, &events);
+    let window = measured.then_some(insights::Window {
+        from_ms: since_ms,
+        until_ms: until,
+    });
+    let costs = attribution::collect(&root, since_ms, session_limit, &input, &events, window);
+    let mut report = insights::report(query, &input);
+    if measured
+        && (report.coverage.sessions == 0
+            || report.funnel.pr_merged != report.coverage.sessions
+            || report.coverage.prs_without_open_time > 0
+            || report.funnel.registered != report.coverage.sessions)
+    {
+        report.funnel.per_day = None;
+    }
     Ok((report, costs))
 }
 

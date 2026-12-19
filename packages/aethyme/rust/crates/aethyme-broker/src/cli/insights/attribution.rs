@@ -1,3 +1,4 @@
+mod measurement;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
@@ -9,6 +10,8 @@ const MAX_HISTORY_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Default, Serialize)]
 pub(super) struct TaskCosts {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    measurement: Option<measurement::Measurement>,
     completed_tasks: usize,
     completed_tasks_with_metrics: usize,
     history_limited: bool,
@@ -89,6 +92,8 @@ struct Record {
     duration_ms: u64,
     output_bytes: u64,
     outcome: String,
+    outcome_reason: Option<String>,
+    hook_delivery: Option<String>,
     attribution: Attribution,
 }
 
@@ -160,9 +165,14 @@ pub(super) fn collect(
     limit: usize,
     input: &crate::insights::InsightsInput,
     events: &[crate::types::Event],
+    window: Option<crate::insights::Window>,
 ) -> TaskCosts {
+    let _span = window.map(|_| crate::phase_telemetry::span("insights_attribution"));
     let windows = TaskWindows::new(input, events);
-    let mut report = TaskCosts::default();
+    let mut report = TaskCosts {
+        measurement: window.map(|w| measurement::Measurement::collect(input, events, &windows, w)),
+        ..Default::default()
+    };
     let mut costs = BTreeMap::<TaskKey, Costs>::new();
     let mut completed = BTreeSet::new();
     let mut mark_completion = |id: i64, at: i64| {
@@ -213,7 +223,14 @@ pub(super) fn collect(
             _ => {}
         }
     }
-    if let Err(error) = read_command_costs(root, since_ms, &windows, &mut report, &mut costs) {
+    if let Err(error) = read_command_costs(
+        root,
+        since_ms,
+        window.map_or(i64::MAX, |w| w.until_ms),
+        &windows,
+        &mut report,
+        &mut costs,
+    ) {
         report.history_read_error = Some(error.kind().to_string());
     }
 
@@ -245,6 +262,7 @@ pub(super) fn collect(
 fn read_command_costs(
     root: &Path,
     since_ms: i64,
+    until: i64,
     windows: &TaskWindows,
     report: &mut TaskCosts,
     costs: &mut BTreeMap<TaskKey, Costs>,
@@ -265,10 +283,21 @@ fn read_command_costs(
             report.legacy_or_invalid_command_rows += 1;
             continue;
         };
-        if row.ts < since_ms {
+        if row.ts < since_ms || row.ts >= until {
             continue;
         }
-        if let Some(key) = row.session_id.and_then(|id| windows.at(id, row.ts)) {
+        if let Some(key) = row.session_id.and_then(|id| windows.at(id, row.ts))
+            && report.measurement.as_ref().is_none_or(|m| {
+                m.closed.get(&key).is_none_or(|end| row.ts <= *end)
+                    && row
+                        .ts
+                        .saturating_sub(i64::try_from(row.duration_ms).unwrap_or(i64::MAX))
+                        >= key.1
+            })
+        {
+            if let Some(m) = report.measurement.as_mut() {
+                *m.outcomes.entry(row.terminal()).or_default() += 1;
+            }
             costs.entry(key).or_default().add_record(row);
         } else {
             report.unattributed_command_rows += 1;
@@ -377,7 +406,7 @@ mod tests {
             event(3, 120, "session.closed"),
             event(4, 130, crate::events::SESSION_REUSED),
         ];
-        let report = collect(root.path(), 50, 5, &input, &events);
+        let report = collect(root.path(), 50, 5, &input, &events, None);
         assert_eq!(report.completed_tasks, 3);
         assert_eq!(report.completed_tasks_with_metrics, 1);
         assert_eq!(report.unattributed_command_rows, 1);
