@@ -11,7 +11,11 @@ from aethyme_eval.improve.cycle import cycle
 
 @pytest.mark.parametrize(
     ("name", "delta", "expected"),
-    [("precision", -0.1, "regressed"), ("unsafe", 0.05, "regressed"), ("precision", 0, "inconclusive")],
+    [
+        ("precision", -0.1, "regressed"),
+        ("unsafe", 0.05, "regressed"),
+        ("precision", 0, "inconclusive"),
+    ],
 )
 def test_quality_guardrails(tmp_path, name, delta, expected):
     bundle = fixture()

@@ -103,3 +103,22 @@ Sparse slices still require separate release review. This diagnostic
 does not certify statistical significance across multiple slices.
 Changing this evaluator changes the criteria digest. Keep prior ledgers for
 history and restart active cycles with a freshly pinned plan.
+
+## M1 package check
+
+After assembling #2464 through #2468, run the following command from
+`packages/aethyme-eval` in the isolated candidate.
+
+```sh
+PYTHONPATH=src:benchmarks/performance .venv/bin/python -m pytest -q \
+  tests/m1_package.py tests/test_improve.py tests/test_improve_quality.py \
+  tests/test_maintenance.py tests/test_knowledge.py tests/test_retrieval.py \
+  benchmarks/performance/test_knowledge_profiles.py
+```
+
+The explicit package test imports fixtures from the sibling changes.
+It sends all five report families through JSON and the local ledger.
+A separate verification round includes a failed hidden check. Both
+rounds use the simulator and must withhold physical qualification.
+The package check requires all sibling modules even when individual PR
+checks pass. No provider, agent or installed broker is launched.
