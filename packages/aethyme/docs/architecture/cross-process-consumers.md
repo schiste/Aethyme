@@ -66,6 +66,17 @@ blocker observations at prompt and tool boundaries, alongside pending lease
 release requests. Session and blocker checks run at most once every 30 seconds
 during a continuing session. An idle agent receives updates on its next turn.
 
+## Local native discovery costs (#2476)
+
+Within `knowledge_native`, the optional command recorder attributes file
+selection to `knowledge_listing`, path scoring to `knowledge_order`,
+file reads and initial screening to `knowledge_discover`, and deferred
+search parsing to `knowledge_sections`. Non-search discovery parses inline.
+These names are constant and contain no query, path, branch or user data.
+The search response adds `focused` and `unparsed` under
+`observability.native_scan`. See [the K4 contract](knowledge-discovery.md)
+for scope and incompleteness. Existing consumers can ignore both fields.
+
 ## Code-shape diagnostics
 
 `aethyme quality code-shape` is an opt-in CLI for source-shape diagnostics.

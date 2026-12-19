@@ -7,14 +7,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 mod drift;
+mod lexical;
 mod local;
 mod native_scan;
+#[cfg(test)]
+mod performance_tests;
 mod project;
 mod rank;
 #[cfg(test)]
 mod scan_tests;
 #[cfg(test)]
 mod tests;
+mod window;
 
 struct Fact {
     item: Item,

@@ -11,7 +11,14 @@ pub(super) fn collect(
     deadline: Instant,
 ) {
     let _span = span("knowledge_native");
-    let (mut paths, incomplete) = super::super::source_fallback::knowledge_paths(root, deadline);
+    let (mut paths, incomplete) = {
+        let _listing = span("knowledge_listing");
+        super::super::source_fallback::knowledge_paths(
+            root,
+            deadline,
+            (operation == "read").then_some(request),
+        )
+    };
     let mut scan = native_scan::Scan {
         listing_incomplete: incomplete,
         ..Default::default()
@@ -19,7 +26,10 @@ pub(super) fn collect(
     let original = paths.len();
     paths.retain(|p| native_scan::eligible(p, &catalog.excluded));
     scan.filtered = original - paths.len();
-    scan.exact_path = native_scan::prioritize(&mut paths, request, operation);
+    scan.exact_path = {
+        let _order = span("knowledge_order");
+        native_scan::prioritize(&mut paths, request, operation)
+    };
     scan.eligible = paths.len();
     let Ok(base) = root.canonicalize() else {
         scan.unvisited = paths.len();
@@ -28,39 +38,62 @@ pub(super) fn collect(
         catalog.incomplete = true;
         return;
     };
+    let discovery = span("knowledge_discover");
+    let search = operation == "search";
+    let query = request.trim().to_lowercase();
+    let words = lexical::terms(&query);
+    let mut candidates = window::Window::default();
+    let probe_until = if search {
+        deadline
+            .checked_sub(Duration::from_millis(350))
+            .unwrap_or(deadline)
+    } else {
+        deadline
+    };
     for (index, path) in paths.iter().enumerate() {
-        scan.timed_out = Instant::now() >= deadline;
+        scan.timed_out = Instant::now() >= probe_until;
         scan.item_limit |= catalog.facts.len() >= 4096;
-        if scan.timed_out || scan.item_limit {
+        scan.focused = candidates.focused(scan.files_read);
+        // A near-empty allowance otherwise incurs a metadata probe per
+        // remaining path. Report the unvisited tail separately.
+        let exhausted =
+            search && scan.byte_limit > 0 && native_scan::TOTAL_LIMIT - scan.bytes_read < 4096;
+        if scan.timed_out || scan.item_limit || scan.focused || exhausted {
             scan.unvisited = paths.len() - index;
             break;
         }
         let Some(text) = scan.read(&base, path) else {
             continue;
         };
-        for item in native::discover(path, &text) {
+        if search {
+            candidates.offer(index, path, text, &query, &words);
+        } else {
+            parse(catalog, &mut scan, path, &text);
+        }
+    }
+    drop(discovery);
+    if search {
+        let _sections = span("knowledge_sections");
+        scan.frequencies = candidates.frequencies;
+        let mut parsed = 0;
+        for (index, text) in candidates.finish() {
+            if Instant::now() >= deadline {
+                scan.timed_out = true;
+                break;
+            }
             if catalog.facts.len() >= 4096 {
                 scan.item_limit = true;
                 break;
             }
-            catalog.facts.push(Fact {
-                state: if item.historical {
-                    "archived"
-                } else {
-                    "unknown"
-                },
-                item,
-                revision: "working_tree".into(),
-                language: "und".into(),
-                origin: "native",
-                authoritative: false,
-                aliases: BTreeSet::new(),
-            });
+            parse(catalog, &mut scan, &paths[index], &text);
+            parsed += 1;
         }
+        scan.unparsed = scan.files_read - parsed;
     }
-    let omitted = scan.file_limit + scan.byte_limit + scan.unreadable + scan.unvisited;
+    let omitted =
+        scan.unparsed + scan.file_limit + scan.byte_limit + scan.unreadable + scan.unvisited;
     catalog.skipped = scan.filtered + omitted;
-    catalog.incomplete = incomplete || omitted > 0 || scan.item_limit;
+    catalog.incomplete = incomplete || omitted > 0 || scan.item_limit || scan.timed_out;
     catalog.scan = scan;
     if !catalog.scan.exact_path {
         history(root, catalog, deadline);
@@ -145,4 +178,26 @@ fn log(root: &Path, deadline: Instant) -> Option<Vec<u8>> {
         let _ = child.kill();
     }
     child.wait().ok()?.success().then_some(bytes).flatten()
+}
+
+fn parse(catalog: &mut Catalog, scan: &mut native_scan::Scan, path: &str, text: &str) {
+    for item in native::discover(path, text) {
+        if catalog.facts.len() >= 4096 {
+            scan.item_limit = true;
+            break;
+        }
+        catalog.facts.push(Fact {
+            state: if item.historical {
+                "archived"
+            } else {
+                "unknown"
+            },
+            item,
+            revision: "working_tree".into(),
+            language: "und".into(),
+            origin: "native",
+            authoritative: false,
+            aliases: BTreeSet::new(),
+        });
+    }
 }

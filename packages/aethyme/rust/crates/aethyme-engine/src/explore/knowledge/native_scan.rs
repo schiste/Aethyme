@@ -3,11 +3,15 @@ use super::*;
 use std::io::Read;
 
 const FILE_LIMIT: u64 = 256 * 1024;
-const TOTAL_LIMIT: u64 = 4 * 1024 * 1024;
+pub(super) const TOTAL_LIMIT: u64 = 4 * 1024 * 1024;
 
 #[derive(Default, serde::Serialize)]
 pub(super) struct Scan {
+    #[serde(skip)]
+    pub frequencies: [usize; 16],
     pub exact_path: bool,
+    pub focused: bool,
+    pub unparsed: usize,
     pub eligible: usize,
     pub files_read: usize,
     pub bytes_read: u64,
@@ -29,22 +33,24 @@ pub(super) fn prioritize(paths: &mut Vec<String>, request: &str, operation: &str
         return true;
     }
     let lower = request.to_lowercase();
-    let words: BTreeSet<_> = lower
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|s| s.len() > 1)
-        .take(16)
-        .collect();
+    let words: Vec<_> = if operation == "search" {
+        lexical::terms(&lower)
+    } else {
+        lower
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|s| s.len() > 1)
+            .take(16)
+            .collect()
+    };
     // Stable sort preserves the existing path order for ties.
     paths.sort_by_cached_key(|p| {
         let name = p.to_lowercase();
         let file = name.rsplit('/').next().unwrap_or_default();
+        let parts: Vec<_> = file.split(|c: char| !c.is_alphanumeric()).collect();
         let score = words
             .iter()
             .map(|w| {
-                if file
-                    .split(|c: char| !c.is_alphanumeric())
-                    .any(|part| part == *w)
-                {
+                if parts.contains(w) {
                     5
                 } else if file.contains(*w) {
                     3
@@ -58,7 +64,18 @@ pub(super) fn prioritize(paths: &mut Vec<String>, request: &str, operation: &str
             .any(|ext| file.ends_with(ext));
         (
             !p.eq_ignore_ascii_case(path),
-            std::cmp::Reverse(score + usize::from(prose && !name.contains('/')) * 4),
+            std::cmp::Reverse(
+                score
+                    + usize::from(prose && !name.contains('/')) * 8
+                    + usize::from(operation == "search" && prose) * 3
+                    + usize::from(
+                        operation == "search"
+                            && prose
+                            && name
+                                .split('/')
+                                .any(|p| matches!(p, "docs" | "doc" | "guides" | "specs")),
+                    ) * 3,
+            ),
             !prose,
             !file.ends_with(".txt"),
             name.matches('/').count(),
