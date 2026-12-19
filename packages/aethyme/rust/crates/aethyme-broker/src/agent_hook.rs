@@ -311,6 +311,10 @@ fn decide(
         HookEvent::Stop => {
             if let Err(error) = touch(&mut broker, session.as_ref()) {
                 crate::warn_unrecorded::<(), _>("record stopped session activity", Err(error));
+            } else if crate::insights::turn::enabled()
+                && let Some(session) = session.as_ref()
+            {
+                crate::insights::turn::record(broker.store(), session, event_json);
             }
             HookOutcome::Silent
         }

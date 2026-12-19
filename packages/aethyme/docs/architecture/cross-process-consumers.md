@@ -7915,6 +7915,42 @@ Measured on Mockup, 2026-12-02 to 12-08 (`.aethyme/logs/command-metrics.jsonl`):
 - **Stale-request grant reads pending requests only.** `grant_stale_lease_requests` (inside `status_stale_lease_requests`) used the full-history `lease_release_requests()` and now uses the pending-only read. It measured 7.5 s in one full run on Mockup and about 0.4 s after the change.
 - **Resource-lease blockers.** `blockers_resource_lease_owners` now maps leases to sessions by the recorded worktree path digest first and adds the canonical-path digest (one `stat` chain per live checkout, counter `blockers_resource_lease_owner_canonicalized`) only when a lease of this repository names no recorded path.
 
+## Opt-in task measurement (#2461)
+
+Only `AETHYME_KNOWLEDGE_M0=1` enables collection and reporting. Unset it
+to roll back without migrating or deleting any records. Existing local
+receipts remain subject to normal broker event retention.
+
+After a registered Stop hook, `insights.turn.v1` stores SHA-256 digests of
+the client turn ID and session diff base, plus optional per-turn usage
+counts (input, output and cached tokens, observed and estimated micro-USD).
+No transcript, task, prompt, raw client identifier or provider query is
+needed. A missing usage field stays unknown. A failed append warns and
+does not interrupt the agent. Producers must supply per-turn deltas and
+globally unique turn IDs, never cumulative session counters.
+
+Run `AETHYME_KNOWLEDGE_M0=1 aethyme broker advanced insights --json`
+on a Playground fixture. Inspect `task_attribution.measurement`. The stage
+cohort starts in [from_ms, until_ms). Unobserved landings are censored,
+PR creation alone proves no landing, and incomplete merge observations
+suppress per-day rates. Missing activity and signal-only sessions have no
+active duration. The reporting snapshot pins SQLite while the command
+journal has its own bounded tail (16 MiB). Commands crossing a task start
+or recorded closure remain unmatched. Outcomes require explicit evidence,
+including hook output errors for lost responses. A shared receipt counts
+once by turn ID in timestamp and event order. Missing IDs, changed base
+revisions and unmatched ownership contribute to unallocated usage.
+The unallocated share is by unique turns plus unidentified receipts.
+Each token and cost total includes its sample count. Do not sum the two
+cost series. Spans are `insights_turn`, `insights_snapshot` and
+`insights_attribution`.
+
+From the repository root, verify with
+`packages/aethyme/scripts/with-host-capacity.sh --units 2 -- cargo test --manifest-path packages/aethyme/rust/Cargo.toml -p aethyme-broker --lib insights`.
+The concurrent fixture expects one landing, two censored sessions, one
+duplicate receipt and one late unallocated turn. With the variable unset,
+the measurement object is absent.
+
 ## Countable failure reasons in command metrics (2026-12-08)
 
 Contract decision: `introduce`. `.aethyme/logs/command-metrics.jsonl` rows for a
