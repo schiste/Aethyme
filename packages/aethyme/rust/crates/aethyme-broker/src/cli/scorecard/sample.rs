@@ -66,6 +66,7 @@ impl Sample {
             || latency["schema_version"] != 1
             || latency["elapsed_ms"] != ms
             || latency["censored_spans"] != 0
+            || latency["dropped_spans"] != 0
             || sum != u128::from(ms)
             || parts["unknown"].as_u64().is_none()
             || parts.as_object().is_none_or(|m| {
