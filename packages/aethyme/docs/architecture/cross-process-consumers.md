@@ -90,11 +90,22 @@ an error gives no latency evidence. These fields contain no content.
 
 The local CLI records `knowledge_batch` for the whole batch and
 `knowledge_index_publish` for each publication transaction. The
-`publications` counter counts committed groups. Batch observability
+`publications` counter counts committed groups. The `open_retries`
+counter tracks busy or locked SQLite setup retries. At most four retries
+share a 240 ms backoff and lock budget within the collection deadline.
+Filesystem operations can outlast the budget. Unknown versions fail closed. Batch observability
 reports shared setup in document_index and total live bytes_read.
 Each result reports its own native_scan, query_us, parse_us and
 duration_us. Compare batch wall time separately from amortized time
 per completed question. Neither is equivalent to single-query latency.
+
+The CLI-only `--format brief` projection for knowledge search and
+search-batch returns a version 1 JSON object with operation, revision,
+advisory_only, safe_to_use_as_answer, ci_narrowing, cache, requested,
+completed, columns and results. Each result includes incomplete,
+timed_out and spans ordered as path, start_line, end_line, title and
+status. Null ranges or timings indicate unavailable information.
+The default response and public reader are unchanged.
 
 ## Code-shape diagnostics
 

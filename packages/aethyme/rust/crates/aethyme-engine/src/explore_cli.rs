@@ -95,7 +95,11 @@ pub fn run(args: &[String]) -> ExploreCliOutcome {
                 native,
             ) {
                 Ok(reply) => {
-                    println!("{reply}");
+                    if format == Format::Brief && matches!(op.as_str(), "search" | "search-batch") {
+                        println!("{}", explore::knowledge::brief_search(&reply));
+                    } else {
+                        println!("{reply}");
+                    }
                     ExploreCliOutcome::Done
                 }
                 Err(error) => ExploreCliOutcome::Failed(error),
@@ -109,7 +113,11 @@ pub fn run(args: &[String]) -> ExploreCliOutcome {
             native,
         ) {
             Ok(reply) => {
-                println!("{reply}");
+                if format == Format::Brief && matches!(op.as_str(), "search" | "search-batch") {
+                    println!("{}", explore::knowledge::brief_search(&reply));
+                } else {
+                    println!("{reply}");
+                }
                 ExploreCliOutcome::Done
             }
             Err(error) => ExploreCliOutcome::Failed(error),

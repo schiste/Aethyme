@@ -64,24 +64,8 @@ fn location(_: &Path) -> Option<PathBuf> {
     None
 }
 
-pub(super) fn open(root: &Path, deadline: Instant) -> Option<Connection> {
+pub(super) fn open(root: &Path, deadline: Instant, stats: &mut Stats) -> Option<Connection> {
     let _span = span("knowledge_index_open");
     let path = location(root)?;
-    let fresh = !path.exists();
-    let db = Connection::open(path).ok()?;
-    db.busy_timeout(Duration::from_millis(180)).ok()?;
-    db.progress_handler(2000, Some(move || Instant::now() >= deadline));
-    db.execute_batch(
-        "PRAGMA trusted_schema=OFF; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-2048; PRAGMA max_page_count=16384;",
-    )
-    .ok()?;
-    if fresh
-        || db
-            .query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
-            .ok()?
-            == 0
-    {
-        super::schema::init(&db).ok()?;
-    }
-    Some(db)
+    super::schema::connect(&path, deadline, stats).ok()
 }

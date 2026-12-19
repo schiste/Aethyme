@@ -141,6 +141,12 @@ index setup returns an error. This operation is unavailable over MCP.
 Each question rechecks the live documents it cites. Edits during a
 batch can remove a match. Start another request to discover new files.
 
+Add `--format brief` to a knowledge `search` or `search-batch` to
+see the ordered locations and titles without excerpts. This projection
+is for navigation. Read the cited section before acting. Check status,
+incomplete, timed_out and the completed count. Omit the option for full
+evidence, source diagnostics and performance measurements.
+
 Refresh parses sections outside the writer transaction. It publishes
 pending changes after reaching 32 documents or 256 KiB of input, and
 flushes the remainder on exit. Version 4 uses BLAKE3 for disposable

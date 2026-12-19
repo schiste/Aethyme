@@ -4,6 +4,7 @@ use super::*;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 pub(super) mod batch;
+pub(super) mod brief;
 mod cache;
 mod refresh;
 mod schema;
@@ -21,6 +22,7 @@ pub(super) struct Stats {
     pub reused: usize,
     pub shared: usize,
     pub built: usize,
+    pub open_retries: usize,
     pub publications: usize,
     pub refresh_bytes: u64,
     pub refresh_us: u128,
@@ -78,7 +80,7 @@ fn prepare<'a>(
     if paths.is_empty() || paths.len() > MAX_DOCUMENTS {
         return None;
     }
-    let mut db = cache::open(&base, deadline)?;
+    let mut db = cache::open(&base, deadline, stats)?;
     let now = Instant::now();
     let active = refresh::sync(
         &mut db,
