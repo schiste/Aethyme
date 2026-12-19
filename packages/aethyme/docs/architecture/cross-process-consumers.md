@@ -8219,7 +8219,8 @@ likely-landed queue declined 25,821 judgements as `operation_active`
   merged sessions had timed out 39, 68 and 90 times in a row.
 
 - The landing search asks about candidate commits in batches of 64, 512 and
-  then 1,024 instead of always 64; counter `landing_search_candidate_batch`.
+  then 1,024 instead of always 64 (less when a session changed so many paths
+  that a batch could pass 8 MiB); counter `landing_search_candidate_batch`.
   The cost is the child process: the background worker paid about 0.3 s for
   each, so 32 batches ran past the search budget, ended `landing_unknown` and
   began again every pass (4.8 minutes per hour on the busiest repository in

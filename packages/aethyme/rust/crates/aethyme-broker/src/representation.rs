@@ -326,6 +326,18 @@ const CANDIDATE_BATCH: usize = 64;
 const CANDIDATE_BATCH_GROWTH: usize = 8;
 /// Candidates in one batch at most.
 const CANDIDATE_BATCH_MAX: usize = 1_024;
+/// Bytes a grown batch may ask about when every candidate matches the first
+/// path: half of what one Git batch accepts. A deleted path matches every
+/// commit that lacks it, so the remaining paths are then read for them all.
+const CANDIDATE_BATCH_BYTES: usize = 8 * 1024 * 1024;
+
+/// The largest batch for these paths; never below [`CANDIDATE_BATCH`].
+fn candidate_batch_max<'p>(paths: impl Iterator<Item = &'p String>) -> usize {
+    // A query is an object id (64 at most), a colon, the path and a line
+    // end; a missing entry is echoed back with ` missing`.
+    let per_candidate = paths.map(|path| path.len() + 74).sum::<usize>().max(1);
+    (CANDIDATE_BATCH_BYTES / per_candidate).clamp(CANDIDATE_BATCH, CANDIDATE_BATCH_MAX)
+}
 
 /// Find the earliest commit on `branch_tip` that carries the session's work.
 ///
@@ -525,6 +537,7 @@ fn find_landing_with_limits_cached(
     let mut best: Option<(String, usize, String)> = None;
     let mut examined = 0;
     let mut batch_limit = CANDIDATE_BATCH;
+    let batch_max = candidate_batch_max(content.paths.keys());
 
     // Charge only candidates actually read, including the base above. Reserving
     // the entire possible window rejects early matches merely because unrelated
@@ -580,7 +593,7 @@ fn find_landing_with_limits_cached(
         examined += batch.len();
         batch_limit = batch_limit
             .saturating_mul(CANDIDATE_BATCH_GROWTH)
-            .min(CANDIDATE_BATCH_MAX);
+            .min(batch_max);
     }
 
     // A truncated window says nothing about the history beyond it, and the
@@ -1437,6 +1450,21 @@ mod tests {
             Some(&3),
             "64, 512, then the rest"
         );
+    }
+
+    /// A grown batch stays inside one Git batch even when every candidate
+    /// matches the first path and all paths are read for all of them.
+    #[test]
+    fn a_grown_batch_never_exceeds_one_git_batch() {
+        let few = vec!["src/lib.rs".to_string(); 3];
+        assert_eq!(candidate_batch_max(few.iter()), CANDIDATE_BATCH_MAX);
+        // 1,024 candidates over these would ask for more than 16 MiB.
+        let many = vec!["p".repeat(70); 150];
+        let batch = candidate_batch_max(many.iter());
+        assert!(batch < CANDIDATE_BATCH_MAX, "{batch}");
+        assert!(batch * many.len() * (70 + 74) <= CANDIDATE_BATCH_BYTES);
+        let huge = vec!["p".repeat(200); 10_000];
+        assert_eq!(candidate_batch_max(huge.iter()), CANDIDATE_BATCH);
     }
 
     /// Point a gitlink at `target` without a checkout of the submodule.
