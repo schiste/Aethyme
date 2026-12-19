@@ -1596,13 +1596,14 @@ fn a_tampered_review_authorizes_nothing() {
         .parent()
         .unwrap()
         .join(format!(".aethyme-reclaim-plan-{digest}.json"));
+    let other_folder = other.file_name().unwrap().to_string_lossy();
     // The unscoped plan spells the other path exactly as the scan does.
     let other_target = reclaim_plan_json(repo.path(), container.path())["candidates"]
         .as_array()
         .unwrap()
         .iter()
         .map(|candidate| candidate["path"].as_str().unwrap().to_owned())
-        .find(|path| path.contains("not-reviewed"))
+        .find(|path| path.contains(&*other_folder))
         .expect("the unreviewed session's output is a candidate");
     let mut saved: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&snapshot).unwrap()).unwrap();
