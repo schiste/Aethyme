@@ -4,6 +4,14 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.273] - 2026-12-19
+
+The cleanup worker finishes landing searches it used to abandon and repeat.
+
+### Performance
+
+- **The landing search reads candidate commits in growing batches** (#2435): 64, then 512, then 1,024, instead of always 64. The background worker pays about 0.3 s for each Git child, so long windows ran past the search budget, ended `landing_unknown` and began again every pass. Replayed on the busiest repository at background priority, 2,000 candidates took 0.2 to 0.3 s instead of 1.0 to 1.2 s. A batch stays within half of one Git batch however many paths a session changed. New counter `landing_search_candidate_batch`.
+
 ## [0.8.272] - 2026-12-19
 
 The cleanup worker closes merged sessions it used to time out on.
