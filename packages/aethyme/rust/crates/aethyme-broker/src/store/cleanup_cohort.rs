@@ -2008,6 +2008,15 @@ fn cleanup_cohort_row_ancestors(row: &CleanupCohortResolvedRow) -> BTreeSet<Stri
     ancestors
 }
 
+/// The ancestor rows stored for one session. The index is named because the
+/// planner otherwise prefers the primary key, which covers the column read but
+/// narrows by namespace alone: it walked every ancestor row of the history
+/// (143,798 on the busiest repository) for each session row verified.
+const STORED_ANCESTORS_SQL: &str = "SELECT ancestor_path
+     FROM cleanup_cohort_scan_path_ancestors
+     INDEXED BY cleanup_cohort_scan_path_ancestors_session
+     WHERE namespace = ?1 AND session_id = ?2";
+
 /// Bring the stored row, its ancestor rows and the groups of its old and new
 /// canonical paths to exactly what removing the row and inserting `row`
 /// would leave, writing only what differs. A full re-verification lap over an
@@ -2078,10 +2087,7 @@ fn replace_cleanup_cohort_row(
 
     let wanted = cleanup_cohort_row_ancestors(row);
     let existing = {
-        let mut stmt = tx.prepare(
-            "SELECT ancestor_path FROM cleanup_cohort_scan_path_ancestors
-             WHERE namespace = ?1 AND session_id = ?2",
-        )?;
+        let mut stmt = tx.prepare(STORED_ANCESTORS_SQL)?;
         let rows = stmt.query_map(params![namespace, row.session_id], |ancestor| {
             ancestor.get::<_, String>(0)
         })?;
@@ -2256,6 +2262,23 @@ pub(crate) fn cohort_writes_for_test(conn: &rusqlite::Connection) -> Vec<(String
 mod tests {
     use super::*;
     use std::process::Command;
+
+    /// Verifying one session reads that session's ancestor rows, not the
+    /// whole namespace's.
+    #[test]
+    fn stored_ancestors_are_found_by_session() {
+        let storage = tempfile::tempdir().unwrap();
+        let store = BrokerStore::open(&storage.path().join("broker.db")).unwrap();
+        let plan: String = store
+            .conn
+            .query_row(
+                &format!("EXPLAIN QUERY PLAN {STORED_ANCESTORS_SQL}"),
+                params!["checkouts", 1],
+                |row| row.get(3),
+            )
+            .unwrap();
+        assert!(plan.contains("session_id=?"), "{plan}");
+    }
 
     type IndexSnapshot = (
         Vec<(i64, String, String, Option<String>, Option<String>, String)>,
