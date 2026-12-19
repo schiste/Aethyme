@@ -2072,6 +2072,28 @@ pub(crate) fn load_current_state(
     now_ms: i64,
 ) -> Option<MainCheckoutStatus> {
     let recorded = load_state(store)?;
+    if recorded.reason == Some(SyncReason::Detached) {
+        // Someone may have put the checkout back on a branch since: look, so
+        // the warning ends with its cause instead of at the next attempt.
+        let _span = crate::phase_telemetry::span("main_checkout_state_refresh");
+        let branch = GitRepo::discover(main_root)
+            .ok()
+            .and_then(|checkout| checkout.current_branch().ok())
+            .filter(|branch| branch != "HEAD");
+        if branch.is_none() {
+            return Some(recorded);
+        }
+        let fresh = MainCheckoutStatus {
+            branch,
+            reason: None,
+            detail: None,
+            next_command: None,
+            last_result: None,
+            ..recorded
+        };
+        save_state(store, &fresh);
+        return Some(fresh);
+    }
     // An attempt that held before it read HEAD recorded none: nothing to
     // compare, so the record stands.
     let Some(recorded_head) = recorded.head.clone() else {
@@ -2468,6 +2490,9 @@ fn behind_verdict(
     config: &SyncConfig,
     now_ms: i64,
 ) -> Option<&'static str> {
+    if left_its_branch(state) {
+        return Some(SyncReason::Detached.as_str());
+    }
     let behind = state.behind.unwrap_or(0);
     let threshold = config.threshold_ms();
     let since = state.last_sync_at.or(state.behind_since);
@@ -2501,12 +2526,67 @@ fn escalates(reason: SyncReason) -> bool {
     )
 }
 
+/// Whether a checkout the broker used to keep in step is now on no branch. A
+/// sync that finds it detached stops before it can count commits, so every
+/// threshold on them would stay silent for good. Readers first rule out one
+/// that JJ keeps detached on purpose ([`detached_by_jj`]).
+fn left_its_branch(state: &MainCheckoutStatus) -> bool {
+    state.reason == Some(SyncReason::Detached) && state.last_sync_at.is_some()
+}
+
+/// Whether JJ, not a person, detached the checkout. JJ works on a colocated
+/// checkout with HEAD detached and records each move in HEAD's reflog.
+fn detached_by_jj(checkout: &GitRepo) -> bool {
+    checkout
+        .last_head_move()
+        .is_some_and(|subject| subject == "export from jj")
+}
+
+/// [`detached_by_jj`] for a recorded state: no Git unless it says detached.
+fn state_detached_by_jj(state: &MainCheckoutStatus, main_root: &Path) -> bool {
+    left_its_branch(state)
+        && GitRepo::discover(main_root).is_ok_and(|checkout| detached_by_jj(&checkout))
+}
+
+/// What the checkout is doing while on no branch, and the command that puts
+/// it back on its default branch, when that branch is known. The switch
+/// refuses rather than overwrite local changes, and while a merge or rebase
+/// is unfinished.
+fn left_branch_recovery(main_root: &Path) -> (String, Option<String>) {
+    let checkout = GitRepo::discover(main_root).ok();
+    let operation = checkout
+        .as_ref()
+        .and_then(|checkout| checkout.in_progress_operation().ok().flatten())
+        .map_or_else(String::new, |operation| format!(", and {operation} there"));
+    let branch = checkout
+        .as_ref()
+        .and_then(GitRepo::upstream_default)
+        .and_then(|(upstream, _)| upstream.split_once('/').map(|(_, name)| name.to_string()));
+    (
+        operation,
+        branch.map(|branch| {
+            format!(
+                "git -C {} switch {}",
+                crate::broker::shell_quote(&main_root.to_string_lossy()),
+                crate::broker::shell_quote(&branch)
+            )
+        }),
+    )
+}
+
 /// How long a stuck checkout has been held, when it is stuck: behind its
 /// upstream, held for a reason that does not resolve itself, and either
 /// behind for more than `stuck_hold_hours` (measured from `behind_since`,
 /// which marks the first time it fell behind, not the last attempt) or more
 /// than `stuck_behind_commits` commits behind.
 fn stuck_verdict(state: &MainCheckoutStatus, config: &SyncConfig, now_ms: i64) -> Option<i64> {
+    if left_its_branch(state) {
+        return Some(
+            state
+                .last_sync_at
+                .map_or(0, |at| now_ms.saturating_sub(at).max(0)),
+        );
+    }
     let behind = state.behind.unwrap_or(0);
     let reason = state.reason?;
     if behind == 0 || !escalates(reason) || state.last_result.as_deref() != Some("held") {
@@ -2552,7 +2632,8 @@ fn human_age(ms: i64) -> String {
 
 /// `main-checkout.behind`: the primary checkout is behind its default branch
 /// by more than the configured threshold, or the timer lane's fetch has been
-/// failing that long. Read from the recorded state only (no Git).
+/// failing that long. Read from the recorded state; Git is asked only to refresh
+/// a HEAD that moved, and about a checkout recorded on no branch.
 pub(crate) fn status_advice(
     store: &crate::BrokerStore,
     main_root: &Path,
@@ -2570,6 +2651,9 @@ fn behind_advice(
     now_ms: i64,
 ) -> Option<crate::StatusAdvice> {
     let state = load_current_state(store, main_root, now_ms)?;
+    if state_detached_by_jj(&state, main_root) {
+        return None;
+    }
     let (config, config_problem) = load_config(main_root);
     let reason = behind_verdict(&state, &config, now_ms)?;
     let stuck = stuck_verdict(&state, &config, now_ms);
@@ -2591,24 +2675,31 @@ fn behind_advice(
             human_age(held_ms)
         )
     });
-    let summary = format!(
-        "{stuck_prefix}main checkout is {behind} commit(s) behind {upstream} ({since}); held: {reason}{}. Read code in your session worktree, not the main checkout",
-        if path_count > 0 {
-            format!(
-                " by {path_count} path(s): {}{}",
-                state.blocking_paths.join(", "),
-                if state.blocking_paths_omitted > 0 {
-                    format!(" (and {} more)", state.blocking_paths_omitted)
-                } else {
-                    String::new()
-                }
-            )
-        } else if let (Some(_), Some(detail)) = (state.blocking_session_id, &state.detail) {
-            format!(": {detail}")
-        } else {
-            String::new()
-        }
-    );
+    let detached = left_its_branch(&state).then(|| left_branch_recovery(main_root));
+    let summary = if let Some((operation, _)) = &detached {
+        format!(
+            "main checkout is on no branch (detached){operation}, so it no longer follows its default branch ({since}). Someone switched it by hand or by mistake: ask its owner before restoring it, and read code in your session worktree, not the main checkout"
+        )
+    } else {
+        format!(
+            "{stuck_prefix}main checkout is {behind} commit(s) behind {upstream} ({since}); held: {reason}{}. Read code in your session worktree, not the main checkout",
+            if path_count > 0 {
+                format!(
+                    " by {path_count} path(s): {}{}",
+                    state.blocking_paths.join(", "),
+                    if state.blocking_paths_omitted > 0 {
+                        format!(" (and {} more)", state.blocking_paths_omitted)
+                    } else {
+                        String::new()
+                    }
+                )
+            } else if let (Some(_), Some(detail)) = (state.blocking_session_id, &state.detail) {
+                format!(": {detail}")
+            } else {
+                String::new()
+            }
+        )
+    };
     let mut evidence = vec![
         format!("checkout: {root_text}"),
         format!("branch: {}", state.branch.as_deref().unwrap_or("unknown")),
@@ -2659,6 +2750,9 @@ fn behind_advice(
     let mut commands = Vec::new();
     if let Some(command) = &state.next_command {
         commands.push(command.clone());
+    }
+    if let Some((_, Some(command))) = detached {
+        commands.push(command);
     }
     match reason {
         "local_changes_overlap" if !state.blocking_paths.is_empty() => {
@@ -2724,7 +2818,9 @@ fn behind_advice(
         } else {
             crate::StatusAdviceSeverity::Warning
         },
-        reason: if stuck.is_some() {
+        reason: if left_its_branch(&state) {
+            "the primary checkout was moved off its branch, so it no longer follows the remote default branch and tools that expect a branch there can refuse to run"
+        } else if stuck.is_some() {
             "the primary checkout is held and trails its remote default branch past the stuck threshold; it will not move until its hold is resolved"
         } else {
             "the primary checkout trails its remote default branch, so anything reading it sees stale code"
@@ -2749,14 +2845,17 @@ pub(crate) fn stuck_notice(
     let state = load_current_state(store, main_root, now_ms)?;
     let (config, _) = load_config(main_root);
     stuck_verdict(&state, &config, now_ms)?;
+    if state_detached_by_jj(&state, main_root) {
+        return None;
+    }
     Some(serde_json::json!({
         "advice": ADVICE_ID,
         "reason": state.reason.map_or("held", SyncReason::as_str),
     }))
 }
 
-/// The one line `broker start` prints when the primary checkout is behind by
-/// more than the threshold. Measures the commit count fresh (start has just
+/// The one line `broker start` prints when the primary checkout left its
+/// branch, or is behind by more than the threshold. Measures the commit count fresh (start has just
 /// fetched the default branch); the time since the last sync comes from the
 /// recorded state.
 pub(crate) fn start_reminder(
@@ -2765,6 +2864,20 @@ pub(crate) fn start_reminder(
     now_ms: i64,
 ) -> Option<String> {
     let checkout = GitRepo::discover(main_root).ok()?;
+    let state = load_state(store).unwrap_or_default();
+    if state.last_sync_at.is_some()
+        && checkout.current_branch().is_ok_and(|name| name == "HEAD")
+        && !detached_by_jj(&checkout)
+    {
+        let (operation, command) = left_branch_recovery(main_root);
+        let restore = command
+            .map(|command| format!(", who can restore it with `{command}`"))
+            .unwrap_or_default();
+        return Some(format!(
+            "warning: the main checkout {} is on no branch (detached){operation}, so it no longer follows its default branch; work in your session worktree, and tell the owner{restore} (details: aethyme broker status --full --json)",
+            main_root.display(),
+        ));
+    }
     let (upstream, upstream_commit) = checkout.upstream_default()?;
     let head = checkout.head_commit().ok()?;
     if head == upstream_commit {
@@ -2774,8 +2887,8 @@ pub(crate) fn start_reminder(
         .commit_count_between(&head, &upstream_commit)
         .ok()?;
     let (config, _) = load_config(main_root);
-    let state = load_state(store).unwrap_or_default();
     let mut probe = state.clone();
+    probe.reason = None;
     probe.behind = Some(behind);
     probe.fetch_failures = 0;
     behind_verdict(&probe, &config, now_ms)?;

@@ -7793,7 +7793,12 @@ impl Broker {
             worktree_placement,
             selected_promote_branch,
             reservation,
-        } = self.create_session_worktree(task, explicit_base, &planned_paths)?;
+        } = self.create_session_worktree(
+            task,
+            context.short_name.as_deref(),
+            explicit_base,
+            &planned_paths,
+        )?;
         // Until this start's row and reports are done, inline nonblocking
         // lifecycle claims stay "busy", as when start held the lock throughout.
         let _decline_inline_claims = crate::file_lock::DeclineNonblockingLifecycleClaims::enter();
@@ -7972,7 +7977,8 @@ impl Broker {
             worktree_placement,
             selected_promote_branch,
             reservation,
-        } = self.create_session_worktree(task, explicit_base, &[])?;
+        } =
+            self.create_session_worktree(task, context.short_name.as_deref(), explicit_base, &[])?;
         // Until this start's row and reports are done, inline nonblocking
         // lifecycle claims stay "busy", as when start held the lock throughout.
         let _decline_inline_claims = crate::file_lock::DeclineNonblockingLifecycleClaims::enter();
@@ -8292,6 +8298,7 @@ impl Broker {
     fn create_session_worktree(
         &mut self,
         task: &str,
+        short_name: Option<&str>,
         explicit_base: Option<&str>,
         planned_paths: &[String],
     ) -> Result<CreatedSessionWorktree, BrokerOpError> {
@@ -8468,7 +8475,7 @@ impl Broker {
         // the rollback below.
         let (slug, worktree_path, branch, reservation) =
             timed_start_phase(&mut phase_timings_ms, "start_reservation", || {
-                self.reserve_session_checkout(task, &placement.root, &start_base.commit)
+                self.reserve_session_checkout(task, short_name, &placement.root, &start_base.commit)
             })?;
         let reserve_held = reserve_hold_started.elapsed();
         drop(lifecycle_claim);
@@ -8637,6 +8644,7 @@ impl Broker {
     fn reserve_session_checkout(
         &self,
         task: &str,
+        short_name: Option<&str>,
         root: &Path,
         base: &str,
     ) -> Result<
@@ -8652,7 +8660,7 @@ impl Broker {
         // `Taken` here means a directory appeared in between; try the next.
         for _ in 0..8 {
             let slug = self.next_worktree_slug(task, root);
-            let worktree_path = root.join(&slug);
+            let worktree_path = self.next_worktree_path(&slug, short_name, root);
             refuse_nested_pool_destination(root, &worktree_path)?;
             let branch = format!("agent/{slug}");
             match crate::start_reservation::reserve(
@@ -11225,6 +11233,51 @@ impl Broker {
         self.store
             .any_session_records_worktree(&candidates)
             .unwrap_or(true)
+    }
+
+    /// The directory for the checkout whose branch is `agent/<slug>`: named
+    /// after the short name the caller chose, which is what they look for in
+    /// `git worktree list`. The branch keeps the task's slug, because release
+    /// checks and JJ workspace names are read from it. A short name that only
+    /// repeats the slug's first words changes nothing, and one that another
+    /// branch's slug already uses gets a number: the JJ fallback forgets a
+    /// workspace by folder name.
+    pub(super) fn next_worktree_path(
+        &self,
+        slug: &str,
+        short_name: Option<&str>,
+        worktree_root: &Path,
+    ) -> PathBuf {
+        let named = short_name
+            .filter(|name| name.chars().any(|ch| ch.is_ascii_alphanumeric()))
+            .map(slugify)
+            .filter(|name| {
+                !slug
+                    .strip_prefix(name.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+            });
+        let Some(name) = named else {
+            return worktree_root.join(slug);
+        };
+        (0..1000)
+            .map(|attempt| match attempt {
+                0 => name.clone(),
+                _ => format!("{name}-{}", attempt + 1),
+            })
+            .find(|folder| {
+                let path = worktree_root.join(folder);
+                !path.exists()
+                    && self
+                        .repo
+                        .resolve_ref(&format!("refs/heads/agent/{folder}"))
+                        .is_none()
+                    && !crate::start_reservation::slug_is_reserved(&self.main_root, folder)
+                    && !self.session_row_records_path(&path)
+            })
+            .map_or_else(
+                || worktree_root.join(slug),
+                |folder| worktree_root.join(folder),
+            )
     }
 
     pub(super) fn next_worktree_slug(&self, task: &str, worktree_root: &Path) -> String {

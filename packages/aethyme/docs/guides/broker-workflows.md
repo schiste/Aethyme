@@ -1422,6 +1422,15 @@ repository information, not only in `status`. `status` also compares the
 recorded state with the checkout's real HEAD, so a checkout you moved by hand
 reads `current` at once.
 
+A checkout the broker used to keep in step and that is now on no branch
+(detached, often with a merge left unfinished) is `blocked` at once, whatever
+the thresholds: nothing can measure how far behind it is, and repository tools
+that expect a branch there may refuse to run. `broker start` says so at once,
+`status` and the hook once the next sync attempt has recorded it, and they name
+the command that restores it. The broker never restores it itself. A checkout
+that JJ detached is left alone: JJ works that way on purpose, and HEAD's reflog
+says `export from jj`.
+
 `regenerable_outputs` is owner policy for files your own tooling rewrites
 (design-system manifests, generated indexes). An unstaged modification of a
 tracked file matching one of these globs (`*` one segment, `**` any number;

@@ -6806,6 +6806,13 @@ impl GitRepo {
             .any(|tag| tag.is_ascii_lowercase() || *tag == b'S'))
     }
 
+    /// What last moved HEAD, as its reflog describes it.
+    pub(crate) fn last_head_move(&self) -> Option<String> {
+        run_git(&self.root, &["reflog", "-1", "--format=%gs", "HEAD"])
+            .ok()
+            .map(|subject| subject.trim().to_string())
+    }
+
     /// The first Git operation left in progress in this checkout, or a held
     /// index lock: a merge, cherry-pick, revert, bisect or rebase that a
     /// person or agent is in the middle of. Paths resolve through
