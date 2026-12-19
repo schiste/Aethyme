@@ -7,11 +7,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 mod drift;
+mod lexical;
 mod local;
+mod native_scan;
+#[cfg(test)]
+mod performance_tests;
 mod project;
 mod rank;
 #[cfg(test)]
+mod scan_tests;
+#[cfg(test)]
 mod tests;
+mod window;
 
 struct Fact {
     item: Item,
@@ -27,6 +34,7 @@ struct Fact {
 struct Catalog {
     facts: Vec<Fact>,
     skipped: usize,
+    scan: native_scan::Scan,
     incomplete: bool,
     commits: usize,
     excluded: BTreeSet<String>,
@@ -64,7 +72,13 @@ pub(crate) fn run(
     };
     let mut catalog = project::visible(&snapshot);
     if native {
-        local::collect(root, &mut catalog, started + Duration::from_secs(2));
+        local::collect(
+            root,
+            &mut catalog,
+            request,
+            operation,
+            started + Duration::from_secs(2),
+        );
     }
     let mut output = if operation == "drift" {
         drift::assess(&catalog, request, limit)
@@ -79,6 +93,9 @@ pub(crate) fn run(
     }
     output["advisory_only"] = json!(true);
     output["observability"] = json!({"samples":catalog.facts.len(),"omitted_inputs":catalog.skipped,"incomplete":catalog.incomplete,"commits":catalog.commits,"duration_us":started.elapsed().as_micros(),"cache":"none","graph":"unverified","judged_recall":null});
+    if native {
+        output["observability"]["native_scan"] = json!(catalog.scan);
+    }
     Ok(output)
 }
 pub mod collections;

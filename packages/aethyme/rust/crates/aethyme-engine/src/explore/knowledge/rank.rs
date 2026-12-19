@@ -1,6 +1,6 @@
 use super::*;
 
-fn matches(f: &Fact, q: &str, terms: &[&str], op: &str) -> usize {
+fn matches(f: &Fact, q: &str, terms: &[&str], op: &str, scan: &native_scan::Scan) -> usize {
     let item = &f.item;
     let direct = (!item.id.is_empty() && item.id.eq_ignore_ascii_case(q))
         || item.path.eq_ignore_ascii_case(q)
@@ -9,10 +9,36 @@ fn matches(f: &Fact, q: &str, terms: &[&str], op: &str) -> usize {
     if op == "read" && !direct && !alias {
         return 0;
     }
+    if op == "search" && matches!(f.origin, "native" | "commit") {
+        if direct {
+            return 100;
+        }
+        if item.references.iter().any(|s| s.eq_ignore_ascii_case(q)) {
+            return 50;
+        }
+        return lexical::score(item, q, terms, scan);
+    }
     let text = format!("{} {} {} {}", item.title, item.path, item.id, item.text).to_lowercase();
     let hits = terms.iter().filter(|t| text.contains(**t)).count();
+    let title = item.title.to_lowercase();
+    let relevance = if title == q {
+        24
+    } else if title.contains(q) {
+        16
+    } else if terms.len() > 1 && text.contains(q) {
+        12
+    } else {
+        terms
+            .iter()
+            .filter(|term| title.contains(**term))
+            .count()
+            .min(8)
+    };
     let reference = item.references.iter().any(|s| s.eq_ignore_ascii_case(q));
-    usize::from(direct) * 100 + usize::from(alias) * 80 + usize::from(reference) * 50 + hits
+    usize::from(direct) * 100
+        + usize::from(alias) * 80
+        + usize::from(reference) * 50
+        + (hits + relevance).min(29)
 }
 
 pub(super) fn citation(f: &Fact) -> Value {
@@ -24,10 +50,16 @@ pub(super) fn search(c: &Catalog, request: &str, op: &str, limit: usize) -> Valu
     let _span = span("knowledge_rank");
     let q = request.trim().to_lowercase();
     let terms: Vec<_> = q.split_whitespace().take(16).collect();
+    let native_terms = lexical::terms(&q);
     let mut ranked = Vec::new();
     let mut seeds = BTreeSet::new();
     for (index, f) in c.facts.iter().enumerate() {
-        let score = matches(f, &q, &terms, op);
+        let selected = if op == "search" && matches!(f.origin, "native" | "commit") {
+            &native_terms
+        } else {
+            &terms
+        };
+        let score = matches(f, &q, selected, op, &c.scan);
         if score > 0 {
             ranked.push((index, score, "text"));
         }
@@ -63,6 +95,22 @@ pub(super) fn search(c: &Catalog, request: &str, op: &str, limit: usize) -> Valu
             index,
         )
     });
+    if op == "search" {
+        let mut paths = BTreeSet::new();
+        // Keep the strongest section from each native file in the first
+        // pass, leaving further sections as backfill in the same class.
+        let mut backfill = BTreeSet::new();
+        for &(i, _, _) in &ranked {
+            let f = &c.facts[i];
+            if f.origin == "native" && !paths.insert(&f.item.path) {
+                backfill.insert(i);
+            }
+        }
+        ranked.sort_by_key(|&(i, _, _)| {
+            let f = &c.facts[i];
+            (f.item.historical, !f.authoritative, backfill.contains(&i))
+        });
+    }
     let mut seen = BTreeSet::new();
     let mut used = 0;
     let mut results = Vec::new();
