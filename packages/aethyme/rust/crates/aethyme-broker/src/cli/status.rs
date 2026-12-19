@@ -459,7 +459,7 @@ pub(super) fn run_status(parsed: Parsed) -> Result<(), UsageError> {
                 value["session_stacks"] = stacks;
             }
             let cleanup_advice = {
-                let _span = crate::phase_telemetry::span("status_remote_branch_cleanup_advice");
+                let _span = crate::phase_telemetry::span("status_branch_cleanup_advice");
                 broker.remote_branch_cleanup_advice()
             };
             if let Some(advice) = cleanup_advice {
@@ -487,7 +487,7 @@ pub(super) fn run_status(parsed: Parsed) -> Result<(), UsageError> {
                 );
             }
             let cleanup_advice = {
-                let _span = crate::phase_telemetry::span("status_remote_branch_cleanup_advice");
+                let _span = crate::phase_telemetry::span("status_branch_cleanup_advice");
                 broker.remote_branch_cleanup_advice()
             };
             if let Some(advice) = cleanup_advice {

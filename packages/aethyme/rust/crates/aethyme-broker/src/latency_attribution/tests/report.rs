@@ -72,7 +72,7 @@ fn status_operation_spans_keep_nested_git_and_unobserved_time_distinct() {
         "status_compact_render",
         "status_revision_render",
         "status_repository_stack_view",
-        "status_remote_branch_cleanup_advice",
+        "status_branch_cleanup_advice",
     ] {
         assert_eq!(Bucket::for_operation(operation), Bucket::BrokerService);
     }
