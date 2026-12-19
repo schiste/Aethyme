@@ -38,6 +38,23 @@ and at most 32 recent Git commits, 512 KiB. No fetch. History completeness
 is unknown, including shallow clones. Native and historical references are
 inferences. A test name never implies a pass.
 
+A native read of an eligible listed path or path with a heading fragment
+limits collection to the matching file and skips history. Other operations
+consider exact paths first, then filename and path terms, favoring root
+guides and structured prose. Within a visibility and authority class, an
+exact heading match ranks above scattered query terms. A heading match
+alone never establishes a graph link.
+
+Inspect `observability.native_scan` for the selection mode, eligible count
+after path selection, accepted files, bytes consumed, intentional filters
+(including generated headers), file and aggregate byte exclusions, unreadable
+and unvisited files, item cap, deadline, listing and history status.
+Limits, read failures and incomplete listings make the result incomplete.
+A filtered file alone does not. The 4 MiB allowance includes rejected
+content read from disk. Files larger than the remaining allowance are
+skipped without reading a prefix. A partial scan may still yield a useful
+citation. Check the cited lines before relying on it.
+
 The producer recognizes simple ATX headings, local links, prose paths,
 configuration, comments, include_str! help, Diátaxis path hints and Markdown
 tables headed ID. Chau7-style Feature, Swift source, Tests, Rust, Status and
