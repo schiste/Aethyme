@@ -17,6 +17,17 @@ The 2026-05-08 hard-delete of `python -m src.cli explore` broke the
 deployed `aethyme-explore` wrapper because we hadn't tracked it as a
 consumer. This file exists so that doesn't happen again.
 
+## K5 scope advice
+
+With `AETHYME_KNOWLEDGE_K5=1`, full broker status readers must consult
+`scope_overlap_summary` v1 for the eligible and suppressed pair counts.
+The first 64 rows retain severity and target order. Membership includes
+idle or stale sessions and implies no guarantee of liveness. A failed
+scope query is an error. For an uncapped snapshot or rollback unset K5
+before running `aethyme broker status --full --json`.
+Run `cargo test -p aethyme-broker --lib scopes::index` for reference
+parity and simulated contention. Scope advice never acquires a lock.
+
 ## How to use this file
 
 1. **Adding a new wrapper / hook / external invocation?** Add a row
