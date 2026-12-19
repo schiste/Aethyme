@@ -1856,14 +1856,18 @@ impl Broker {
     /// with nothing unsaved in it. The restart ended every process of those
     /// commands, and the parked record proves the kept branch holds all the
     /// checkout did (a missing path alone would not: its drive may be
-    /// unmounted). For the lanes that then prove the branch landed, and no
-    /// other: the outcome itself stays unknown and the receipts are untouched.
+    /// unmounted, so the directory it was in must exist too). For the lanes
+    /// that then prove the branch landed, and no other: the outcome itself
+    /// stays unknown and the receipts are untouched.
     pub(crate) fn only_lost_outcomes_hold(
         &self,
         session: &crate::Session,
     ) -> Result<bool, crate::BrokerError> {
         Ok(
             !self.session_operations_unresolved_excluding_orphans(session.id, None, true)?
+                && std::path::Path::new(&session.worktree_path)
+                    .parent()
+                    .is_some_and(std::path::Path::is_dir)
                 && self.parked_head(session).is_some(),
         )
     }
@@ -3880,8 +3884,10 @@ impl Broker {
     /// full, unchanged. Each answer is the later check's own:
     ///
     /// - Operations: the same [`Self::running_work_keep`] the judgement asks,
-    ///   and only where the judgement asks it (the merged lane, or a holder
-    ///   binding that carries a task lease). A holder that moved on adds the
+    ///   where the judgement asks it (the merged lane, or a holder binding
+    ///   that carries a task lease), and for any session with an
+    ///   `outcome_unknown` receipt, which the judgement of an older binding
+    ///   would not ask about. A holder that moved on adds the
     ///   check there too; it is not known here, so it is left to the full
     ///   judgement.
     /// - Explicit claims: the same unreleased, unexpired explicit leases and
@@ -3920,7 +3926,12 @@ impl Broker {
         let task_lease_binding_present = holder_event
             .as_ref()
             .is_some_and(crate::session_holder::task_lease_binding_present);
-        if (merged_lane || task_lease_binding_present)
+        if (merged_lane
+            || task_lease_binding_present
+            || self
+                .store_ref()
+                .open_sessions_with_unknown_command_outcome()
+                .map_or(true, |sessions| sessions.contains(&session_id)))
             && let Some(kept) = self.running_work_keep(session_id, deadline, merged_lane, true)
         {
             return Some(kept);

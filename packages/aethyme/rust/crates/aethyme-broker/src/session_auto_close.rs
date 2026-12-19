@@ -7424,6 +7424,13 @@ mod lane_tests {
             }
             assert!(is_open(&broker, kept.id));
         }
+        // A holder bound without a task lease is asked the same.
+        quiet(&mut broker, &present, 80);
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        assert_ne!(
+            close_landed_directly(&mut broker, &present, &mut table),
+            Closed
+        );
         // The abandonment window proves no landing, so it never closes it.
         let mut table = crate::session_holder::RecordedHolderProcessTable::default();
         assert_ne!(
