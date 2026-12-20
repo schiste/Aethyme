@@ -1,5 +1,6 @@
 mod delivery;
 mod measurements;
+mod quality;
 use super::*;
 use measurements::aggregate;
 use std::io::{Read, Seek, SeekFrom};
@@ -17,7 +18,10 @@ pub(super) fn monitor(root: &Path, r: &Request) -> Value {
         let partial = result["reasons"].as_array().is_none_or(|a| !a.is_empty());
         (result, partial)
     } else {
-        comparison(window(root).as_deref())
+        let (mut result, partial) = comparison(window(root).as_deref());
+        result["offline_quality"] = quality::read(root);
+        let invalid = result["offline_quality"]["status"] == "unavailable";
+        (result, partial || invalid)
     };
     json!({"schema_version":1,"ok":true,"revision":snapshot.revision,"status":if partial{"partial"}else{"ok"},"next_cursor":null,"result":result})
 }

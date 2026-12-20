@@ -1,21 +1,39 @@
 //! Informational diagnostics. The K5 candidate gate remains authoritative.
 use super::SessionOperationContext;
+mod packet;
 
 pub(super) fn check(context: &SessionOperationContext) {
     let _span = crate::phase_telemetry::span("knowledge_maintenance");
     match report(context) {
         Some(result) => {
+            let saved = packet::persist(context, &result);
+            if !saved {
+                eprintln!(
+                    "Current knowledge review could not be saved. Ignore any earlier packet."
+                );
+            }
             if result["pending"].as_u64().unwrap_or_default() > 0 {
                 eprintln!("{}", advice(&result));
+                if saved {
+                    eprintln!(
+                        "Open knowledge-review.json in session scratch for the pinned review list."
+                    );
+                }
             }
             crate::phase_telemetry::attach(
                 "knowledge_maintenance",
-                serde_json::json!({"pending":result["pending"],"changed":result["changed"],"unclassified":result["unclassified"],"justified_noop":result["justified_noop"]}),
+                serde_json::json!({"packet_written":saved,"pending":result["pending"],"changed":result["changed"],"unclassified":result["unclassified"],"justified_noop":result["justified_noop"]}),
             );
         }
-        None => eprintln!(
-            "Knowledge review unavailable. Verify the pinned candidate and run the obligations check."
-        ),
+        None => {
+            let _ = packet::persist(
+                context,
+                &serde_json::json!({"status":"unavailable","publication_authorized":false}),
+            );
+            eprintln!(
+                "Knowledge review unavailable. Verify the pinned candidate and run the obligations check."
+            );
+        }
     }
 }
 

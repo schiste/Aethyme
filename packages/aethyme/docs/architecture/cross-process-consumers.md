@@ -8577,3 +8577,20 @@ The operator-only `knowledge curate` command records `knowledge_curate`
 for validation, Git excerpt collection and manifest publication. Its preview
 digest, input and public output are described in [knowledge-service.md](knowledge-service.md).
 The JSON CLI and MCP service cannot publish or refresh curated documents.
+
+The opt-in broker `knowledge_review_packet` span measures atomic replacement
+of the session-local `knowledge-review.json` (64 KiB maximum). The
+`knowledge_maintenance` attachment records `packet_written` on successful
+assessment. The v1 obligations result adds `packet`, `omitted` and
+`refresh_previews`. These are bounded review aids only. An unavailable
+assessment can replace the packet with an unavailable status. Ignore prior
+contents after any failure. No excerpts or changed paths enter these spans.
+
+Telemetry v1 optionally includes `offline_quality`. Null means no report was
+selected for this root. An unreadable or malformed selected report yields
+`status=unavailable`. The `knowledge_quality_report` span measures reading
+and validating up to 16 KiB plus one overflow byte. With `status=observed`,
+split, k and six named numeric aggregates come from the offline M1 scorer.
+No task labels, free text, paths or per-task evidence enter the response.
+Only the operator can choose a local report. This comparison is descriptive
+and remains separate from live logs and release decisions.

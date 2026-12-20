@@ -122,6 +122,32 @@ Check documentation, terminology, acceptance evidence, decisions and lessons.
 Unresolved aliases and unmapped changes need a human. No autonomous source
 edits or implicit approvals occur.
 
+With K6_AUTO enabled the broker atomically replaces `knowledge-review.json`
+in the session scratch directory. Ignore older packets if saving failed.
+Check the revision against the current catalogue before using any packet.
+The `obligations` result has the same shape. Its `packet` lists at most 16
+actions with pinned review and impact requests. Draft templates are available
+for advisory updates. A positive `omitted` count means the list is incomplete.
+Recheck smaller groups of changed paths and review remaining claims manually.
+Unmapped paths remain visible even when the change includes mapped paths.
+
+`refresh_previews` carries selections for directly changed, curated public
+excerpts and their references. The combined selection budget is 24 KiB.
+Missing, protected or unsupported groups need individual review. Inspect
+each line range after a move. In an isolated operator checkout of the reviewed
+commit, preview the first selection with K2 and K6 enabled.
+
+```sh
+packet="$SESSION_SCRATCH/knowledge-review.json"
+base=$(jq -er '.revision' "$packet")
+jq -ec '.refresh_previews[0] // error("manual review required")' "$packet" |
+  aethyme knowledge curate --allow-write "$base" preview
+```
+
+Check the proposed public content and use the exact returned selection and
+candidate digest as described below. Neither generating nor previewing a
+selection publishes it. Disable K6_AUTO to stop writing review packets.
+
 Only isolated, advisory draft proposals, references among advisory drafts
 and draft-to-review transitions are accepted by the writer. Approved facts,
 strategies and policy changes require a separate authenticated review path.
@@ -286,3 +312,29 @@ binary control characters and unresolved references are refused. The command
 reads one pinned Git commit and ignores staged and working changes. Public
 records are advisory drafts. A document revision is distinct from the
 catalogue revision that pins a reading session.
+
+## Labelled quality in Timing & quality
+
+Prepare an independent Playground freeze and two recorded result sets with
+the same task IDs, revisions, cutoff and split. From packages/aethyme-eval
+run the offline scorer. Replace the sample split with the actual split.
+Use a private scratch directory and an isolated target repository.
+
+```sh
+PYTHONPATH=src python3 -m aethyme_eval.retrieval.monitor tuning \
+  "$RUN/frozen.json" "$RUN/baseline.json" "$RUN/candidate.json" > "$RUN/report.json"
+```
+
+After reviewing this aggregate, place it in the chosen root's local
+`.aethyme/logs/reading-quality.json`. Set `AETHYME_KNOWLEDGE_M1_REPORT`
+to its absolute canonical path for the reader process only and open Timing &
+quality. Unset the variable and restart the reader to withdraw the projection.
+Only the selected root can serve it. Do not commit the report or input data.
+
+The panel compares recorded offline runs, independent of today's checkout and
+the two live timing windows. It reports per-metric paired counts, missing tasks,
+macro means, changes in percentage points and paired 95% bootstrap intervals
+for 30 or more scored pairs. Missing evidence stays unknown. The displayed
+cutoff applies to ranked results. Candidate recall uses the entire candidate
+set. Unsafe answers are better when lower. The aggregate carries no release
+authority. Keep the freeze and both original runs separately for audit.

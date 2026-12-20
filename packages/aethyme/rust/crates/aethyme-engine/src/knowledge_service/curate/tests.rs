@@ -92,9 +92,16 @@ fn preview_commit_refresh_and_public_read() {
     assert_eq!(run(&root, &snapshot, choice(), "preview"), Err("unchanged"));
     std::fs::write(&file, "private\nUpdated\nBounded\n").unwrap();
     git(&root, &["commit", "-qam", "update"]);
-    let next = run(&root, &snapshot, choice(), "preview").unwrap();
+    let review =
+        crate::explore::knowledge::maintenance::review(&root, &["README.md".into()], None).unwrap();
+    assert_eq!(review["pending"], 2);
+    assert_eq!(review["publication_authorized"], false);
+    assert!(!review.to_string().contains("Updated"));
+    let generated = serde_json::from_value(review["refresh_previews"][0].clone()).unwrap();
+    let next = run(&root, &snapshot, generated, "preview").unwrap();
     let token2 = next["result"]["candidate_revision"].as_str().unwrap();
-    run(&root, &snapshot, choice(), token2).unwrap();
+    let pinned = serde_json::from_value(next["result"]["selection"].clone()).unwrap();
+    run(&root, &snapshot, pinned, token2).unwrap();
     assert_eq!(read(token, "read")["status"], "stale");
     assert_eq!(
         read(token2, "read")["result"]["citations"][0]["excerpt"],
