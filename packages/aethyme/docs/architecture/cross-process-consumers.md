@@ -8559,3 +8559,11 @@ packages/aethyme/scripts/with-host-capacity.sh --units 2 -- cargo test \
 To roll back measurement, unset `AETHYME_KNOWLEDGE_M0`. No database migration
 or remote telemetry is involved; existing command rows and consumers that
 ignore the optional field remain valid.
+
+### Offline knowledge installer rehearsal
+
+The development-only [pair drill](../guides/knowledge-pair-drill.md)
+emits `aethyme.pair-rehearsal/v1`. Its steps report elapsed milliseconds
+per subprocess, observed exit and expected refusals. Coverage is optional
+per probe. Missing samples and disk peak remain unknown. The report never
+grants activation and is separate from signed release evidence.
