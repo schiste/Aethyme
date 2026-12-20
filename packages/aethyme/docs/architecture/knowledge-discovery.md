@@ -1,5 +1,7 @@
 # K4 read-only Explore contract (#2476 through #2479)
 
+Last Updated: 2026-12-20
+
 Disabled by default. From a verified Playground checkout run
 
 ```sh

@@ -1,5 +1,7 @@
 # Knowledge R9 acceptance runbook (v1)
 
+Last Updated: 2026-12-20
+
 This matrix is the offline acceptance contract for parent issue #2448 and
 package issue #2458. It stages discovery-only, advisory, and governed cohorts.
 It does not authorize publication, deployment, activation, or automatic

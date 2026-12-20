@@ -1,5 +1,7 @@
 # Qualification protocol for a derived knowledge store
 
+Last Updated: 2026-12-20
+
 This opt-in example compares equal posting sets. It never writes repository
 indexes. Only development targets link the extra SQLite dependency.
 Selection remains pending until independent runs satisfy both budgets below.

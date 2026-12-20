@@ -1,5 +1,7 @@
 # Offline installer and rollback drill for Knowledge R9
 
+Last Updated: 2026-12-20
+
 This developer check exercises the repository's `install.sh` and the real
 `aethyme update bootstrap` command with two reviewed development pairs of
 the **same version**. It is separate from signed production qualification,

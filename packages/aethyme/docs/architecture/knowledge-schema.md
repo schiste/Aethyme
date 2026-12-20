@@ -1,5 +1,7 @@
 # K2 graph contract (#2469)
 
+Last Updated: 2026-12-20
+
 Inactive module aethyme_graph_schema::knowledge. No live reader or writer.
 V2 uses snake_case JSON strings and rejects unknown fields. Enum declaration
 order has no wire meaning. Check schema_version before decoding, then call

@@ -1,6 +1,6 @@
 # CLI Reference
 
-Last Updated: 2026-11-16
+Last Updated: 2026-12-20
 
 ## Install
 

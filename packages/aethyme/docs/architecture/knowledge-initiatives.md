@@ -1,5 +1,7 @@
 # Knowledge initiatives (K7.1, #2489)
 
+Last Updated: 2026-12-20
+
 Disabled pending K6 and K7 qualification. Only a trusted local caller
 using `AETHYME_KNOWLEDGE_K7=1` may register an initiative against an open
 session, then attach content with its current revision. Unset the switch

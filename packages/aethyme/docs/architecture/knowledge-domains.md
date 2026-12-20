@@ -1,5 +1,7 @@
 # Inactive K2 domains and identity (#2470)
 
+Last Updated: 2026-12-20
+
 Use knowledge::domains::Forest keyed by stable domain ID. A missing parent
 field denotes a root. A parent ID with no matching domain fails closed.
 Resolve from leaf to root. Effective visibility is the most restrictive

@@ -1,5 +1,7 @@
 # Knowledge M0 instrumentation registry
 
+Last Updated: 2026-12-20
+
 This warning-only contract (#2462) ships disabled. Set
 `AETHYME_KNOWLEDGE_M0=1` for an isolated local diagnostic run. Unset it
 to roll back. Activate only after all of #2449 qualifies. No exporter,

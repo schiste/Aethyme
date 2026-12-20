@@ -1,5 +1,7 @@
 # Product profiles (K2.3, #2471)
 
+Last Updated: 2026-12-20
+
 This schema is a library only. Ordinary product paths do not invoke it.
 Keep disabled until the package gates pass. Discard experimental derived
 outputs to roll back. Never rewrite a source document to repair a profile.

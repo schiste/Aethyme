@@ -1,5 +1,7 @@
 # Knowledge service v1 (#2485)
 
+Last Updated: 2026-12-20
+
 This disabled service uses the current checkout as its fixed root. Enable
 AETHYME_KNOWLEDGE_K6=1 and AETHYME_KNOWLEDGE_K4=1 in a dedicated local
 Playground process. Never set them globally. No server listens on a port.

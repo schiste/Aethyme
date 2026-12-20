@@ -1,5 +1,7 @@
 # Authoritative domain store (#2472)
 
+Last Updated: 2026-12-20
+
 The graph-storage library exposes an experimental `knowledge` module.
 No command automatically enrolls a repository. Only isolated clones may
 publish with `AETHYME_KNOWLEDGE_K2=1`. Existing graph writer fences still

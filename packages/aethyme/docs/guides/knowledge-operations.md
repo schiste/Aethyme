@@ -1,5 +1,7 @@
 # Knowledge operator guide
 
+Last Updated: 2026-12-20
+
 **Qualification draft for #2495.** These examples target the combined release
 candidate. Commands have been checked against source. Shipping-binary replay,
 independent Playground acceptance and unaided recovery are still pending.

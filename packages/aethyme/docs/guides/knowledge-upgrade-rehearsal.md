@@ -1,5 +1,7 @@
 # Knowledge upgrade and rollback rehearsal
 
+Last Updated: 2026-12-20
+
 R9.1 (#2493) is disabled. [Repository upgrades](repository-upgrades.md)
 and signed release manifests still govern production. The production
 manifest requires a router and engine. Never substitute this rehearsal
