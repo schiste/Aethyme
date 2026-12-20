@@ -1940,6 +1940,34 @@ mod tests {
                 .map(|(_, _, status)| *status),
             Some(crate::SessionStatus::Cleaned)
         );
+
+        // A path may be reused after cleanup. The live owner must win over
+        // the older cleaned record when a lease names that path's digest.
+        let reused = broker
+            .store()
+            .register_session(&crate::types::NewSession {
+                worktree_path: missing.worktree_path.clone(),
+                branch: "agent/reused".into(),
+                origin: crate::SessionOrigin::Adopted,
+                task: Some("reused checkout".into()),
+                diff_base: None,
+                adoption_base: None,
+                adopted_head: None,
+                repository_contract: None,
+                pid: None,
+                command: None,
+                log_path: None,
+                agent_identity: None,
+            })
+            .unwrap();
+        let reused_mapping = broker.sessions_by_worktree_fingerprint(false).unwrap();
+        assert_eq!(
+            reused_mapping
+                .iter()
+                .find(|(fingerprint, _, _)| *fingerprint == sha256_text(&missing.worktree_path))
+                .map(|(_, id, status)| (*id, *status)),
+            Some((reused.id, crate::SessionStatus::Active))
+        );
     }
 
     #[test]
