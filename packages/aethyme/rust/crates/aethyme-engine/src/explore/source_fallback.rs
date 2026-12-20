@@ -363,7 +363,7 @@ struct Listing {
 }
 
 fn list_files(root: &Path, deadline: Instant) -> Listing {
-    match git_listing(root, deadline) {
+    match git_listing(root, deadline, None, None) {
         GitListing::Listed(paths, incomplete_reason) => Listing {
             paths,
             source: "git",
@@ -396,17 +396,26 @@ enum GitListing {
 /// Tracked files plus untracked files Git does not ignore: the files a
 /// developer would search, without secrets or build output named in
 /// `.gitignore`. Hidden paths (`.env`, `.git/`) are always excluded.
-fn git_listing(root: &Path, deadline: Instant) -> GitListing {
+fn git_listing(
+    root: &Path,
+    deadline: Instant,
+    literal: Option<&str>,
+    documents_tracked_only: Option<bool>,
+) -> GitListing {
     let Ok(mut child) = Command::new("git")
-        .args([
-            "ls-files",
-            "-t",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-            "-z",
-            "--",
-        ])
+        .args(["ls-files", "-t", "--cached"])
+        .args(if documents_tracked_only == Some(true) {
+            &[][..]
+        } else {
+            &["--others", "--exclude-standard"][..]
+        })
+        .args(["-z", "--"])
+        .args(if documents_tracked_only.is_some() {
+            &["*.md", "*.mdx", "*.rst", "*.txt"][..]
+        } else {
+            &[]
+        })
+        .args(literal.map(|path| format!(":(literal,icase){path}")))
         .current_dir(root)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
@@ -1306,3 +1315,28 @@ fn rank(
 mod bm25f;
 #[cfg(test)]
 mod tests;
+
+pub(super) fn document_paths(root: &Path, deadline: Instant, tracked: bool) -> (Vec<String>, bool) {
+    match git_listing(root, deadline, None, Some(tracked)) {
+        GitListing::Listed(paths, reason) => (paths, reason.is_some()),
+        _ => (Vec::new(), true),
+    }
+}
+pub(super) fn knowledge_paths(
+    root: &Path,
+    deadline: Instant,
+    read: Option<&str>,
+) -> (Vec<String>, bool) {
+    // Ask Git for the literal candidate first. Never open caller-provided
+    // paths. Misses can be aliases or IDs, so keep the full discovery path.
+    if let Some(path) = read.and_then(|q| q.trim().split('#').next())
+        && visible(path)
+        && !path.contains('\0')
+        && let GitListing::Listed(paths, None) = git_listing(root, deadline, Some(path), None)
+        && paths.iter().any(|entry| entry.eq_ignore_ascii_case(path))
+    {
+        return (paths, false);
+    }
+    let listing = list_files(root, deadline);
+    (listing.paths, listing.incomplete_reason.is_some())
+}

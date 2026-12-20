@@ -154,6 +154,47 @@ blocker observations at prompt and tool boundaries, alongside pending lease
 release requests. Session and blocker checks run at most once every 30 seconds
 during a continuing session. An idle agent receives updates on its next turn.
 
+## Local native discovery costs (#2476)
+
+Within `knowledge_native`, the optional command recorder attributes file
+selection to `knowledge_listing`, path scoring to `knowledge_order`,
+file reads and initial screening to `knowledge_discover`, and deferred
+search parsing to `knowledge_sections`. Non-search discovery parses inline.
+These names are constant and contain no query, path, branch or user data.
+The search response adds `focused` and `unparsed` under
+`observability.native_scan`. See [the K4 contract](knowledge-discovery.md)
+for scope and incompleteness. Existing consumers can ignore both fields.
+
+The opt-in local posting path records `knowledge_index` around listing,
+`knowledge_index_open`, `knowledge_index_refresh`, `knowledge_index_lookup`
+and live `knowledge_sections` projection. These spans use constant names.
+On indexed search, `observability.cache` distinguishes `documents_v1`,
+`fallback` and `unavailable`. The `document_index` object records tracked_only,
+partial and fallback flags, checked, reused, shared and built document
+counts, refresh_bytes, candidates and listing_us, refresh_us, query_us and
+parse_us durations. Refresh bytes are additional to native_scan.bytes_read.
+Partial refresh can leave counters for attempted work. A zero timing after
+an error gives no latency evidence. These fields contain no content.
+
+The local CLI records `knowledge_batch` for the whole batch and
+`knowledge_index_publish` for each publication transaction. The
+`publications` counter counts committed groups. The `open_retries`
+counter tracks busy or locked SQLite setup retries. At most four retries
+share a 240 ms backoff and lock budget within the collection deadline.
+Filesystem operations can outlast the budget. Unknown versions fail closed. Batch observability
+reports shared setup in document_index and total live bytes_read.
+Each result reports its own native_scan, query_us, parse_us and
+duration_us. Compare batch wall time separately from amortized time
+per completed question. Neither is equivalent to single-query latency.
+
+The CLI-only `--format brief` projection for knowledge search and
+search-batch returns a version 1 JSON object with operation, revision,
+advisory_only, safe_to_use_as_answer, ci_narrowing, cache, requested,
+completed, columns and results. Each result includes incomplete,
+timed_out and spans ordered as path, start_line, end_line, title and
+status. Null ranges or timings indicate unavailable information.
+The default response and public reader are unchanged.
+
 ## Code-shape diagnostics
 
 `aethyme quality code-shape` is an opt-in CLI for source-shape diagnostics.

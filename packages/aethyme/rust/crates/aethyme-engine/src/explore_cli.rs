@@ -78,6 +78,51 @@ pub fn run(args: &[String]) -> ExploreCliOutcome {
         }
     };
 
+    if has_flag(args, "--knowledge") {
+        let Ok(op) = read_option(args, "--knowledge") else {
+            return ExploreCliOutcome::BadUsage("missing knowledge operation".into());
+        };
+        let native = std::env::var("AETHYME_KNOWLEDGE_K4_NATIVE").as_deref() == Ok("1");
+        let limit = read_option(args, "--max-answer-items")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(5);
+        if op == "search-batch" {
+            return match explore::knowledge::search_batch(
+                std::path::Path::new(&repo_str),
+                &request,
+                limit,
+                native,
+            ) {
+                Ok(reply) => {
+                    if format == Format::Brief && matches!(op.as_str(), "search" | "search-batch") {
+                        println!("{}", explore::knowledge::brief_search(&reply));
+                    } else {
+                        println!("{reply}");
+                    }
+                    ExploreCliOutcome::Done
+                }
+                Err(error) => ExploreCliOutcome::Failed(error),
+            };
+        }
+        return match explore::knowledge::run(
+            std::path::Path::new(&repo_str),
+            &request,
+            &op,
+            limit,
+            native,
+        ) {
+            Ok(reply) => {
+                if format == Format::Brief && matches!(op.as_str(), "search" | "search-batch") {
+                    println!("{}", explore::knowledge::brief_search(&reply));
+                } else {
+                    println!("{reply}");
+                }
+                ExploreCliOutcome::Done
+            }
+            Err(error) => ExploreCliOutcome::Failed(error),
+        };
+    }
     let max_answer_items: usize = read_option(args, "--max-answer-items")
         .ok()
         .and_then(|s| s.parse().ok())

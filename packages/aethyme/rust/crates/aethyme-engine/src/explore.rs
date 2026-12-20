@@ -58,6 +58,7 @@ mod callsite;
 mod filename_match;
 mod graph_free;
 mod graph_path;
+pub mod knowledge;
 mod observability;
 mod params;
 mod path_role;
