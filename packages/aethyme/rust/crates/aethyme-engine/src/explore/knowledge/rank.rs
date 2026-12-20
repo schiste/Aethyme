@@ -81,6 +81,12 @@ pub(super) fn search(c: &Catalog, request: &str, op: &str, limit: usize) -> Valu
     if seeds.is_empty() && matches!(op, "reading-list" | "impact" | "why" | "neighborhood") {
         ranked.sort_by_key(|&(i, n, _)| (c.facts[i].item.historical, std::cmp::Reverse(n), i));
         seeds.extend(ranked.iter().take(3).map(|r| r.0));
+        // Preserve the best direct answer before adding neighbours to a task brief.
+        if op == "reading-list"
+            && let Some(first) = ranked.first_mut()
+        {
+            first.1 = first.1.max(80);
+        }
     }
     let walk = walk::expand(c, &seeds, op);
     for (&index, &(_, depth, _)) in &walk.via {
@@ -143,6 +149,7 @@ pub(super) fn search(c: &Catalog, request: &str, op: &str, limit: usize) -> Valu
         if f.origin == "declared" {
             row["domain"] = json!(f.item.fields.get("domain"));
             row["audience"] = json!(f.item.fields.get("audience"));
+            row["editorial"] = json!(f.item.fields.get("editorial"));
             row["edition"] = json!(f.item.anchor);
             row["summary"] = json!(f.item.text.chars().take(180).collect::<String>());
             row["relations"] = json!(f.item.references.iter().take(12).collect::<Vec<_>>());

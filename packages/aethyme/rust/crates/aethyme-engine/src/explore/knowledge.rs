@@ -44,6 +44,8 @@ struct Catalog {
     excluded: BTreeSet<String>,
 }
 
+pub(crate) use project::public_ids;
+
 /// Safe for remote projection. Never opens native files or history.
 pub fn query(root: &Path, request: &str, operation: &str, limit: usize) -> Result<Value, String> {
     run(root, request, operation, limit, false)

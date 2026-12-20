@@ -82,6 +82,14 @@ pub(super) fn scoped(snapshot: &Snapshot, clearance: Visibility) -> Catalog {
         if let Some(alternative) = resource.provenance.rejected_alternatives.first() {
             fields.insert("rejected".into(), alternative.chars().take(120).collect());
         }
+        fields.insert(
+            "editorial".into(),
+            serde_json::to_value(resource.lifecycle.editorial)
+                .unwrap_or_default()
+                .as_str()
+                .unwrap_or("unknown")
+                .to_owned(),
+        );
         fields.insert("kind".into(), format!("{:?}", entry.node.kind));
         if let Some(terms) = &entry.terms {
             for old in &terms.historical {
@@ -178,4 +186,13 @@ pub(super) fn diagnostics(c: &Catalog) -> Value {
         }
     }
     json!({"by_kind":classes,"duplicates":duplicates,"references":total,"unresolved":unknown,"history_limit":32,"history_complete":null})
+}
+
+pub(crate) fn public_ids(snapshot: &Snapshot) -> BTreeSet<String> {
+    visible(snapshot)
+        .facts
+        .into_iter()
+        .filter(|f| !f.item.historical)
+        .map(|f| f.item.id)
+        .collect()
 }

@@ -19,7 +19,7 @@ pub(super) fn run(args: &[String]) -> Value {
     execute(&root, &args[0], &args[2..]).unwrap_or_else(error)
 }
 
-fn isolated(root: &Path) -> bool {
+pub(super) fn isolated(root: &Path) -> bool {
     if !root.join(".git").is_dir()
         || aethyme_graph_storage::ensure_isolated_graph_write(root).is_err()
     {

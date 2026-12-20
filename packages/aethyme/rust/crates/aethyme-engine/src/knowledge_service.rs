@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 mod curate;
 mod dispatch;
+mod editorial;
 mod enrollment;
 mod transport;
 pub use transport::{rpc, run};
@@ -25,6 +26,7 @@ struct Request {
     #[serde(default)]
     cursor: usize,
     mutation: Option<String>,
+    edit: Option<editorial::Edit>,
     noop_reason: Option<String>,
     collection: Option<String>,
     target: Option<String>,
@@ -34,8 +36,8 @@ struct Request {
 pub fn schema() -> Value {
     json!({"type":"object","additionalProperties":false,"required":["schema_version","operation"],
         "properties":{"schema_version":{"type":"integer","const":1},
-        "operation":{"type":"string","enum":["capabilities","search","context","explain","read","impact","artifact","verify","obligations","export","review","preview","telemetry","health","handoff","reading-list","neighborhood","propose","link","transition"]},
-        "request":{"type":"string","maxLength":2048},"revision":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":32},
+        "operation":{"type":"string","enum":["capabilities","brief","editorial","search","context","explain","read","impact","artifact","verify","obligations","export","review","preview","telemetry","health","handoff","reading-list","neighborhood","propose","link","transition"]},
+        "edit":editorial::schema(),"request":{"type":"string","maxLength":2048},"revision":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":32},
         "cursor":{"type":"integer","minimum":0,"maximum":31},"collection":{"type":"string","const":"public"},"target":{"type":"string","maxLength":160},"cancelled":{"type":"boolean"},"noop_reason":{"type":"string","maxLength":500},"mutation":{"type":"string","description":"Canonical K2 request JSON including terminal LF"}}})
 }
 
@@ -43,6 +45,10 @@ fn error(status: &str) -> Value {
     let remediation = match status {
         "incompatible" => "Upgrade the client and negotiate schema 1.",
         "cancelled" => "Start a fresh request when ready.",
+        "approval_required" => {
+            "Have an authorized reviewer sign the exact preview statement. No approval is accepted from request data."
+        }
+        "blocked" => "Check repository policy, evidence and source visibility before retrying.",
         "denied" => "Use an explicitly authorized local writer.",
         "unchanged" => "The public selection already matches this revision.",
         "stale" => "Refresh capabilities and restart pagination.",

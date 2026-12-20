@@ -3,7 +3,7 @@
 The [M0 coverage registry](knowledge-coverage.md) defines the optional local
 `knowledge_coverage` v1 field for command metrics and Explore observability.
 
-Last Updated: 2026-12-05
+Last Updated: 2026-12-20
 
 When code outside the `packages/aethyme/` Rust source tree invokes an
 Aethyme command, it crosses a process boundary. Static
@@ -8594,3 +8594,13 @@ split, k and six named numeric aggregates come from the offline M1 scorer.
 No task labels, free text, paths or per-task evidence enter the response.
 Only the operator can choose a local report. This comparison is descriptive
 and remains separate from live logs and release decisions.
+
+### Reading Room operations
+
+The [knowledge service](knowledge-service.md) owns the schema 1 brief,
+proposal preview, confirmation and signature checks. Chau7 retains its
+read-only MCP session and launches a distinct `knowledge editorial`
+process for explicitly enabled operator commands. The
+[experiment adapter](../../../aethyme-eval/docs/improve.md) accepts a fixed
+action and state revision over stdin. Configure it independently. With
+either capability absent the reader continues to use public read methods.

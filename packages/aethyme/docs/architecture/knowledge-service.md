@@ -338,3 +338,43 @@ for 30 or more scored pairs. Missing evidence stays unknown. The displayed
 cutoff applies to ranked results. Candidate recall uses the entire candidate
 set. Unsafe answers are better when lower. The aggregate carries no release
 authority. Keep the freeze and both original runs separately for audit.
+
+## Agent brief and governed proposals
+
+Run `aethyme knowledge brief "task in plain language"` or send
+`{"schema_version":1,"operation":"brief","request":"task in plain language"}`.
+The first response gives up to three public citations within 3072 bytes of
+evidence and ready-to-send read, impact and review requests. The evidence
+can be incomplete. Verify it against the named source. Automatic task packs
+use the same follow-ups under K6_AUTO. On stale, fetch a new brief.
+
+For proposals, the operator enables K2, K4 and K6 with an isolated Git
+checkout and sets `AETHYME_KNOWLEDGE_EDITOR_ROOT` to its canonical absolute
+path. Use `aethyme knowledge editorial` with a single input object or a
+separate authorized write-mode MCP server. The ordinary reader stays
+read-only. Use the manifest revision and record ID from the brief.
+
+```json
+{"schema_version":1,"operation":"editorial","revision":"<manifest>","request":"<record>","edit":{"action":"correct","body":"Complete new wording","rationale":"Explain the correction"}}
+```
+
+- Use `inspect` to retrieve full wording, reason and allowed actions.
+  Use `pending` with an empty request, then the returned `after` ID as
+  request to fetch more. These two actions have no confirmation.
+- Propose and correct create linked public advisory drafts. Amend replaces
+  draft text. Each takes a complete body up to 4096 bytes and a reason of
+  8 to 512 bytes. Submit, return, withdraw and approve take no text.
+- Present before, after, reason, action, ID and candidate revision before
+  confirming. Send the exact returned `result.confirmation` to the same
+  endpoint. A changed revision requires a new preview. Successful transitions
+  return the new pin. No action replaces or publishes the original.
+- For approval the human reviews and signs the exact UTF-8 bytes of
+  `result.statement`, including the final newline, with OpenSSH namespace
+  `aethyme-review`. The operator sets `AETHYME_KNOWLEDGE_REVIEWER`,
+  `AETHYME_KNOWLEDGE_SIGNERS` (allowed signers) and
+  `AETHYME_KNOWLEDGE_SIGNATURE` (detached signature). Both files must have
+  absolute canonical paths outside the checkout. The host verifies identity,
+  checkout, base, candidate and proposal. K5 still decides compliance.
+
+Remove the editor root and restart to disable edits. Keep the signature and
+review evidence externally. An approved proposal grants no release authority.

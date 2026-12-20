@@ -17,7 +17,7 @@ type Outcome<T> = Result<T, &'static str>;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Selection {
+pub(super) struct Selection {
     domain: String,
     #[serde(default)]
     domain_id: Option<String>,
@@ -59,7 +59,7 @@ pub(super) fn invoke(root: &Path, snapshot: &store::Snapshot, args: &[String]) -
     run(root, snapshot, selection, token)
 }
 
-fn run(
+pub(super) fn run(
     root: &Path,
     snapshot: &store::Snapshot,
     mut choice: Selection,

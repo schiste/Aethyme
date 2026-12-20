@@ -10,6 +10,15 @@ pub(super) fn call(root: &Path, r: Request, write: bool) -> Value {
     if r.collection.as_deref().is_some_and(|s| s != "public") {
         return error("denied");
     }
+    if r.operation == "editorial" {
+        return super::editorial::dispatch(root, r, write);
+    }
+    if r.edit.is_some() {
+        return error("invalid");
+    }
+    if r.operation == "brief" {
+        return brief(root, &r);
+    }
     if matches!(r.operation.as_str(), "telemetry" | "health") {
         return super::operator::monitor(root, &r);
     }
@@ -22,7 +31,7 @@ pub(super) fn call(root: &Path, r: Request, write: bool) -> Value {
             return error("stale");
         }
         return json!({"schema_version":1,"ok":true,"status":"ok","revision":snapshot.revision,"next_cursor":null,
-            "result":{"input_schema":schema(),"write_authorized":write && std::env::var("AETHYME_KNOWLEDGE_K2").as_deref()==Ok("1"),"max_bytes":65536,"max_candidates":32,"server":"aethyme-knowledge","collections":["public"],"features":["reading","health","telemetry","review","handoff"]}});
+            "result":{"input_schema":schema(),"write_authorized":write && std::env::var("AETHYME_KNOWLEDGE_K2").as_deref()==Ok("1"),"max_bytes":65536,"max_candidates":32,"server":"aethyme-knowledge","collections":["public"],"features":["reading","health","telemetry","review","handoff","brief","editorial"],"editorial_authorized":write && super::editorial::enabled(root)}});
     }
     if matches!(
         r.operation.as_str(),
@@ -187,5 +196,29 @@ fn mutate(root: &Path, r: Request, write: bool) -> Value {
         }
         Err(e) if e == "revision mismatch" => error("stale"),
         Err(_) => error("invalid"),
+    }
+}
+
+/// Resolve a plain-language task in one call. Follow-ups bind to the same snapshot.
+fn brief(root: &Path, r: &Request) -> Value {
+    if r.request.trim().is_empty()
+        || r.request.len() > 2048
+        || r.mutation.is_some()
+        || r.cursor != 0
+    {
+        return error("invalid");
+    }
+    let pin = (!r.revision.is_empty()).then_some(r.revision.as_str());
+    match crate::explore::knowledge::run_pinned(root, &r.request, "reading-list", 3, false, pin) {
+        Ok(Some(view)) => {
+            let result = super::context::bounded(&view);
+            let partial = result["status"] == "missing"
+                || view["trust_policy"]["degraded"] == true
+                || view["traversal_truncated"] == true
+                || result["omitted"].as_u64().unwrap_or_default() > 0;
+            json!({"schema_version":1,"ok":true,"status":if partial{"partial"}else{"ok"},"revision":view["revision"],"result":result,"next_cursor":null})
+        }
+        Ok(None) => error("stale"),
+        Err(_) => error("unavailable"),
     }
 }

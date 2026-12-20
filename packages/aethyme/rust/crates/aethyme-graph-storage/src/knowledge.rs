@@ -9,6 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 mod apply;
+mod candidate;
+pub use candidate::check_candidate;
 mod codec;
 mod disk;
 pub use disk::from_blobs;
