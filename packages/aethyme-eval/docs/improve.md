@@ -7,6 +7,12 @@ publishing a change. Keep the SQLite ledger and unredacted input files in
 operator-owned session scratch, outside the isolated candidate's access.
 Use only Playground workloads and the frozen split protocol in retrieval.md.
 
+## Pinned comparison
+
+Use the [paired diagnostic](qualification.md) to freeze reviewed case IDs
+and inspect confidence bounds before recording an improvement. Its output
+does not activate the product or replace the release gates.
+
 ## Manual start
 
 From packages/aethyme-eval, run the synthetic controls and inspect a local
