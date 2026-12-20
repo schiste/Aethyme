@@ -427,6 +427,12 @@ blocked.
    aethyme broker push --session <your-session-id> --pr
    ```
 
+   If session status says no PR is recorded for an already-pushed branch,
+   check GitHub for a PR on that exact head branch, including closed PRs,
+   and match its full head SHA before running `push --pr` again. The local
+   PR field can be empty while a remote PR exists. Use the live PR state
+   and checks for delivery; after a confirmed merge, finish the session.
+
    The draft body is composed from the session task, commit sections, and the
    default pull-request template on the fetched base branch. Prepare the
    reviewed body from the repository template, preserving its required
