@@ -40,6 +40,22 @@ fn framed(root: &Path, frame: &Value, write: bool, bounded: bool) -> Option<Valu
 
 pub fn run(args: &[String]) -> u8 {
     let mode = args.first().map(String::as_str);
+    if args.len() == 1 && matches!(mode, Some("--help" | "-h")) {
+        println!(
+            "Usage: aethyme knowledge <operation>
+
+  request [--allow-write]   Read one JSON request from stdin
+  mcp [--allow-write]       Serve JSON-RPC requests over stdio
+  html                      Render one JSON request as an offline view
+  enroll --allow-write <domain> [subdomain ...]
+  mint-id --allow-write <revision> <kind> <slug>
+
+Set AETHYME_KNOWLEDGE_K6=1 to opt in. Writes require explicit permission.
+Enrollment and ID generation also require AETHYME_KNOWLEDGE_K2=1
+and an isolated Git repository. The HTML view is read-only."
+        );
+        return 0;
+    }
     if matches!(mode, Some("enroll" | "mint-id")) {
         let reply = super::enrollment::run(args);
         println!("{reply}");

@@ -1,0 +1,14 @@
+exit: 0
+--- stdout
+Usage: aethyme knowledge <operation>
+
+  request [--allow-write]   Read one JSON request from stdin
+  mcp [--allow-write]       Serve JSON-RPC requests over stdio
+  html                      Render one JSON request as an offline view
+  enroll --allow-write <domain> [subdomain ...]
+  mint-id --allow-write <revision> <kind> <slug>
+
+Set AETHYME_KNOWLEDGE_K6=1 to opt in. Writes require explicit permission.
+Enrollment and ID generation also require AETHYME_KNOWLEDGE_K2=1
+and an isolated Git repository. The HTML view is read-only.
+--- stderr
