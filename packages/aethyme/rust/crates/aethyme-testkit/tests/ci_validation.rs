@@ -1136,6 +1136,9 @@ fn release_builds_overlap_the_gates_and_publication_requires_them() {
     ));
     assert!(fast.contains("PYTHONPATH=src .venv/bin/python -m pytest -q tests"));
     assert!(fast.contains("pytest==9.1.1"));
+    assert!(fast.contains("sh scripts/test-knowledge-coverage.sh"));
+    assert!(fast.contains("-m unittest -v scripts/test_verify_r9_acceptance.py"));
+    assert!(fast.contains("-p test_knowledge_profiles.py"));
 
     let tap = block(&release, "  homebrew-tap:");
     assert!(tap.contains(&"    needs: [release]"));
