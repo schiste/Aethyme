@@ -35,7 +35,6 @@ aethyme-producers = { path = "../aethyme-producers" }
 aethyme-graph-indexer = { path = "../aethyme-graph-indexer" }
 
 [dev-dependencies]
-rusqlite = { workspace = true }
 aethyme-testkit = { path = "../aethyme-testkit" }
 tempfile = { workspace = true }
 
