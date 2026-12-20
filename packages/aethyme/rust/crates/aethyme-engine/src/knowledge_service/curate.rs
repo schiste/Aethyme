@@ -1,0 +1,101 @@
+//! Opt-in publication of reviewed, bounded excerpts. No request or MCP route.
+use super::*;
+use aethyme_graph_schema::knowledge::{
+    Edge, Kind, Layer, Node, ProfileRef, Relation, SourceRange, Visibility,
+    domains::{self, Domain, Policy},
+    profiles::*,
+};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
+mod plan;
+mod source;
+#[cfg(test)]
+mod tests;
+
+type Outcome<T> = Result<T, &'static str>;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Selection {
+    domain: String,
+    #[serde(default)]
+    domain_id: Option<String>,
+    documents: Vec<Document>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Document {
+    slug: String,
+    #[serde(default)]
+    id: Option<String>,
+    title: String,
+    path: String,
+    first: u32,
+    last: u32,
+    language: String,
+    #[serde(default)]
+    references: BTreeSet<String>,
+}
+
+pub(super) fn invoke(root: &Path, snapshot: &store::Snapshot, args: &[String]) -> Outcome<Value> {
+    let [base, token] = args else {
+        return Err("invalid");
+    };
+    if *base != snapshot.revision {
+        return Err("stale");
+    }
+    let mut bytes = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take(65537)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "invalid")?;
+    if bytes.len() > 65536 {
+        return Err("invalid");
+    }
+    let selection = serde_json::from_slice(&bytes).map_err(|_| "invalid")?;
+    run(root, snapshot, selection, token)
+}
+
+fn run(
+    root: &Path,
+    snapshot: &store::Snapshot,
+    mut choice: Selection,
+    token: &str,
+) -> Outcome<Value> {
+    let _span = crate::phase_spans::span("knowledge_curate");
+    let (changes, extracts) = plan::build(root, snapshot, &mut choice)?;
+    let encoded = serde_json::to_vec(&(&snapshot.revision, &changes)).map_err(|_| "invalid")?;
+    let request = store::Request {
+        expected_revision: snapshot.revision.clone(),
+        idempotency_key: format!("curate:{}", blake3::hash(&encoded).to_hex()),
+        changes,
+    };
+    let receipt = store::mutate(root, &request, true).map_err(map_error)?;
+    let preview = token == "preview";
+    if !preview && token != receipt.revision {
+        return Err("stale");
+    }
+    let revision = if preview {
+        snapshot.revision.clone()
+    } else {
+        store::mutate(root, &request, false)
+            .map_err(map_error)?
+            .revision
+    };
+    Ok(
+        json!({"schema_version":1,"ok":true,"status":"ok","revision":revision,"result":{
+        "selection":choice,"public_excerpts":extracts,"preview":preview,
+        "candidate_revision":receipt.revision,"diff":receipt.diff,"authority":"advisory"}}),
+    )
+}
+
+fn map_error(e: String) -> &'static str {
+    if e == "revision mismatch" {
+        "stale"
+    } else {
+        "invalid"
+    }
+}

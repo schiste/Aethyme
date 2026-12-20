@@ -48,6 +48,7 @@ pub fn run(args: &[String]) -> u8 {
   mcp [--allow-write]       Serve JSON-RPC requests over stdio
   html                      Render one JSON request as an offline view
   enroll --allow-write <domain> [subdomain ...]
+  curate --allow-write <revision> <preview|candidate-revision>
   mint-id --allow-write <revision> <kind> <slug>
 
 Set AETHYME_KNOWLEDGE_K6=1 to opt in. Writes require explicit permission.
@@ -56,7 +57,7 @@ and an isolated Git repository. The HTML view is read-only."
         );
         return 0;
     }
-    if matches!(mode, Some("enroll" | "mint-id")) {
+    if matches!(mode, Some("enroll" | "mint-id" | "curate")) {
         let reply = super::enrollment::run(args);
         println!("{reply}");
         return u8::from(reply["ok"] != true);

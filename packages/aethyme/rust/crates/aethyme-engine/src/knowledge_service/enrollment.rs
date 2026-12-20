@@ -52,7 +52,11 @@ fn entropy() -> Option<[u8; 10]> {
     }
 }
 
-fn allocate(kind: Kind, slug: &str, used: &mut BTreeSet<String>) -> Result<String, &'static str> {
+pub(super) fn allocate(
+    kind: Kind,
+    slug: &str,
+    used: &mut BTreeSet<String>,
+) -> Result<String, &'static str> {
     domains::allocate(kind, slug, used, entropy)
         .map(|(id, _)| id)
         .map_err(|e| {
@@ -69,6 +73,9 @@ fn execute(root: &Path, mode: &str, args: &[String]) -> Result<Value, &'static s
         return Err("denied");
     }
     let snapshot = store::load(root).map_err(|_| "unavailable")?;
+    if mode == "curate" {
+        return super::curate::invoke(root, &snapshot, args);
+    }
     if mode == "mint-id" {
         let [revision, kind, slug] = args else {
             return Err("invalid");

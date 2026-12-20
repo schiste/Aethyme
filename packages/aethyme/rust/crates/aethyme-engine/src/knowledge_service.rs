@@ -3,6 +3,7 @@ use aethyme_graph_storage::knowledge as store;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
+mod curate;
 mod dispatch;
 mod enrollment;
 mod transport;
@@ -43,6 +44,7 @@ fn error(status: &str) -> Value {
         "incompatible" => "Upgrade the client and negotiate schema 1.",
         "cancelled" => "Start a fresh request when ready.",
         "denied" => "Use an explicitly authorized local writer.",
+        "unchanged" => "The public selection already matches this revision.",
         "stale" => "Refresh capabilities and restart pagination.",
         "unavailable" => "Check enrollment, feature gates and snapshot integrity.",
         _ => "Check capabilities.input_schema and retry.",

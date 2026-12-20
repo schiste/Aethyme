@@ -1,0 +1,121 @@
+use super::*;
+use std::process::Command;
+
+fn git(root: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .current_dir(root)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_WORK_TREE")
+        .args([
+            "-c",
+            "user.name=Reader",
+            "-c",
+            "user.email=reader@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+}
+
+fn selection() -> Selection {
+    serde_json::from_value(json!({"domain":"product","documents":[
+ {"slug":"source","title":"Librarian","language":"en","path":"README.md","first":2,"last":2,"references":["rules"]},
+ {"slug":"rules","title":"Rules","language":"en","path":"README.md","first":3,"last":3}
+ ]})).unwrap()
+}
+
+#[test]
+#[cfg(unix)]
+fn preview_commit_refresh_and_public_read() {
+    if std::env::var_os("AETHYME_CURATE_TEST").is_none() {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "knowledge_service::curate::tests::preview_commit_refresh_and_public_read",
+            ])
+            .env("AETHYME_CURATE_TEST", "1")
+            .env("AETHYME_KNOWLEDGE_K6", "1")
+            .env("AETHYME_KNOWLEDGE_K2", "1")
+            .env("AETHYME_KNOWLEDGE_K4", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    git(&root, &["init", "-q"]);
+    let file = root.join("README.md");
+    std::fs::write(&file, "never select this\nRead only\nBounded\n").unwrap();
+    git(&root, &["add", "README.md"]);
+    git(&root, &["commit", "-qm", "fixture"]);
+    std::fs::write(&file, "uncommitted\nnever read this\nbad\n").unwrap();
+    let snapshot = store::load(&root).unwrap();
+    let p = run(&root, &snapshot, selection(), "preview").unwrap();
+    assert_eq!(store::load(&root).unwrap().revision, "initial");
+    assert!(!p.to_string().contains("never"));
+    let choice = || serde_json::from_value(p["result"]["selection"].clone()).unwrap();
+    let token = p["result"]["candidate_revision"].as_str().unwrap();
+    assert_eq!(run(&root, &snapshot, choice(), "wrong"), Err("stale"));
+    let result = run(&root, &snapshot, choice(), token).unwrap();
+    assert_eq!(result["revision"], token);
+    let id = p["result"]["selection"]["documents"][0]["id"]
+        .as_str()
+        .unwrap();
+    let read = |rev: &str, op: &str| {
+        handle(
+            &root,
+            &json!({"schema_version":1,"operation":op,"revision":rev,"request":id}).to_string(),
+            false,
+        )
+    };
+    assert_eq!(
+        read(token, "read")["result"]["citations"][0]["excerpt"],
+        "Read only"
+    );
+    assert_eq!(read(token, "review")["result"]["actions"], json!([]));
+    assert_eq!(read(token, "curate")["status"], "invalid");
+    assert_eq!(
+        read(token, "neighborhood")["result"]["citations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let snapshot = store::load(&root).unwrap();
+    assert_eq!(run(&root, &snapshot, choice(), "preview"), Err("unchanged"));
+    std::fs::write(&file, "private\nUpdated\nBounded\n").unwrap();
+    git(&root, &["commit", "-qam", "update"]);
+    let next = run(&root, &snapshot, choice(), "preview").unwrap();
+    let token2 = next["result"]["candidate_revision"].as_str().unwrap();
+    run(&root, &snapshot, choice(), token2).unwrap();
+    assert_eq!(read(token, "read")["status"], "stale");
+    assert_eq!(
+        read(token2, "read")["result"]["citations"][0]["excerpt"],
+        "Updated"
+    );
+}
+
+#[test]
+fn rejects_unsafe_sources_before_reading() {
+    let mut pick = selection();
+    for path in [
+        "../README.md",
+        ".private/a.md",
+        "/etc/file.md",
+        "x:foo.md",
+        "bad.txt",
+    ] {
+        pick.documents[0].path = path.into();
+        assert_eq!(
+            source::excerpt(Path::new("/missing"), "HEAD", &pick.documents[0]),
+            Err("invalid")
+        );
+    }
+}

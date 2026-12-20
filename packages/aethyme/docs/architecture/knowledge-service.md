@@ -236,3 +236,53 @@ Both return schema_version 1, ok, status, revision and result on success.
 Refusals use the normal service error envelope and nonzero exit status.
 Follow the [operator guide](../guides/knowledge-operations.md) for a
 scratch rehearsal. Keep receipts private along with the authored shards.
+
+## Public reading-room selection
+
+The isolated operator command `knowledge curate --allow-write BASE preview`
+is separate from private enrollment. It creates a new public root or uses
+an existing unrestricted public root. The K2 and K6 switches and isolated
+Git root check apply. The read-only service cannot call this command.
+Only select material approved for public reading. The committed excerpts,
+titles, locations and links become available to all public readers of the
+checkout. Neither the command nor the candidate digest grants human approval
+or changes the authority of a protected record.
+
+For an empty scratch Playground, provide a selection on standard input.
+Adjust the paths and line numbers for that repository.
+
+```json
+{"domain":"library","documents":[
+ {"slug":"overview","title":"Product overview","language":"en","path":"README.md","first":1,"last":3,"references":["rules"]},
+ {"slug":"rules","title":"Rules","language":"en","path":"docs/rules.md","first":1,"last":2}
+]}
+```
+
+```sh
+aethyme knowledge curate --allow-write initial preview < "$RUN/selection.json" > "$RUN/preview.json"
+jq '.result | {selection,public_excerpts,diff}' "$RUN/preview.json"
+```
+
+Review each exact excerpt, including its source revision and proposed links.
+If publication is authorized, replay the returned selection with its allocated
+identities and the preview digest. Keep the saved selection for future refreshes.
+
+```sh
+jq '.result.selection' "$RUN/preview.json" > "$RUN/pinned.json"
+candidate=$(jq -er '.result.candidate_revision' "$RUN/preview.json")
+aethyme knowledge curate --allow-write initial "$candidate" < "$RUN/pinned.json"
+```
+
+Read the current base from capabilities for subsequent calls. Refresh with
+the saved IDs, adjusting ranges when text moves. Preview again before applying.
+A mismatched candidate or base refuses the operation. An unchanged selection
+returns `unchanged`. Existing records outside the selection remain in place.
+Omission cannot retract prior publication or remove Git history.
+
+Each request accepts up to 16 records and 64 KiB of input. Each selection
+covers 1–80 inclusive lines and up to 4 KiB in one regular committed Markdown
+file of at most 256 KiB. Hidden components, symlinks, traversal, missing lines,
+binary control characters and unresolved references are refused. The command
+reads one pinned Git commit and ignores staged and working changes. Public
+records are advisory drafts. A document revision is distinct from the
+catalogue revision that pins a reading session.

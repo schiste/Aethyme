@@ -29,6 +29,13 @@ impl Snapshot {
                 }
                 format!("link {} {:?} {}", edge.from, edge.relation, edge.to)
             }
+            Change::RefreshDocument { entry } => {
+                let id = &entry.node.id;
+                let old = self.entries.get_mut(id).ok_or("missing document")?;
+                refresh(old, entry)?;
+                *old = *entry.clone();
+                format!("refresh document {id}")
+            }
             Change::Amend { resource } => {
                 let entry = self
                     .entries
@@ -85,4 +92,43 @@ impl Entry {
         self.resource = Some(next);
         Ok(())
     }
+}
+
+fn refresh(old: &Entry, next: &Entry) -> Result<()> {
+    use aethyme_graph_schema::knowledge::{
+        Relation, Visibility,
+        profiles::{Actor, Applicability, Authority, Implementation},
+    };
+    let curated = |e: &Entry| {
+        e.node.kind == Kind::Document
+            && e.terms.is_none()
+            && !e.node.partial
+            && e.links
+                .iter()
+                .all(|l| l.relation == Relation::References && l.qualifier.is_none())
+            && e.resource.as_ref().is_some_and(|r| {
+                let p = &r.provenance;
+                r.profiles.is_empty()
+                    && r.evidence.is_empty()
+                    && r.lifecycle.editorial == Editorial::Draft
+                    && r.lifecycle.authority == Authority::Advisory
+                    && r.lifecycle.visibility == Visibility::Public
+                    && r.lifecycle.applicability == Applicability::Current
+                    && r.lifecycle.implementation == Implementation::NotApplicable
+                    && p.actor == Actor::Automation
+                    && p.rationale == "Selected public document excerpt"
+                    && e.node
+                        .source
+                        .as_ref()
+                        .is_some_and(|s| s.path == p.source && s.revision == p.source_revision)
+            })
+    };
+    if !curated(old)
+        || !curated(next)
+        || old.node.home != next.node.home
+        || old.node.profile == next.node.profile
+    {
+        return Err("only a versioned public excerpt can be refreshed".into());
+    }
+    Ok(())
 }

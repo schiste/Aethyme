@@ -39,6 +39,9 @@ pub enum Change {
     Link {
         edge: Edge,
     },
+    RefreshDocument {
+        entry: Box<Entry>,
+    },
     Amend {
         resource: Box<Resource>,
     },

@@ -8572,3 +8572,8 @@ The local `knowledge_links` span covers traversal of the visible catalogue.
 Linked citations may include `via` with the preceding ID, hops, direction
 and relation. A true `traversal_truncated` indicates an incomplete walk.
 Review returns an empty action list when the client has no proposal grant.
+
+The operator-only `knowledge curate` command records `knowledge_curate`
+for validation, Git excerpt collection and manifest publication. Its preview
+digest, input and public output are described in [knowledge-service.md](knowledge-service.md).
+The JSON CLI and MCP service cannot publish or refresh curated documents.
