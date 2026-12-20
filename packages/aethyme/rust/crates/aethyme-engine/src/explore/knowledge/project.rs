@@ -72,6 +72,13 @@ pub(super) fn scoped(snapshot: &Snapshot, clearance: Visibility) -> Catalog {
             "audience".into(),
             format!("{:?}", resource.lifecycle.visibility).to_lowercase(),
         );
+        for edge in entry.links.iter().filter(|e| permitted.contains(&e.to)) {
+            let relation = serde_json::to_value(edge.relation).expect("serializable relation");
+            fields.insert(
+                format!("edge:{}", edge.to),
+                relation.as_str().unwrap_or("references").to_owned(),
+            );
+        }
         if let Some(alternative) = resource.provenance.rejected_alternatives.first() {
             fields.insert("rejected".into(), alternative.chars().take(120).collect());
         }

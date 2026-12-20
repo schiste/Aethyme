@@ -63,7 +63,9 @@ pub(super) fn search(c: &Catalog, request: &str, op: &str, limit: usize) -> Valu
     let mut ranked = Vec::new();
     let mut seeds = BTreeSet::new();
     for (index, f) in c.facts.iter().enumerate() {
-        let selected = if op == "search" && matches!(f.origin, "native" | "commit") {
+        let selected = if (op == "search" && matches!(f.origin, "native" | "commit"))
+            || op == "reading-list"
+        {
             &native_terms
         } else {
             &terms
@@ -72,28 +74,25 @@ pub(super) fn search(c: &Catalog, request: &str, op: &str, limit: usize) -> Valu
         if score > 0 {
             ranked.push((index, score, "text"));
         }
-        if score >= 80 || score > 0 && op == "reading-list" && seeds.len() < 16 {
-            seeds.insert(f.item.path.as_str());
-            if !f.item.id.is_empty() {
-                seeds.insert(&f.item.id);
-            }
+        if score >= 80 {
+            seeds.insert(index);
         }
     }
-    if matches!(op, "impact" | "why" | "neighborhood" | "reading-list") {
-        let mut targets = BTreeSet::new();
-        for f in &c.facts {
-            if seeds.contains(f.item.id.as_str()) || seeds.contains(f.item.path.as_str()) {
-                targets.extend(f.item.references.iter().map(String::as_str));
-            }
-        }
-        for (index, f) in c.facts.iter().enumerate() {
-            if targets.contains(f.item.id.as_str())
-                || targets.contains(f.item.path.as_str())
-                || f.item.references.iter().any(|s| seeds.contains(s.as_str()))
-            {
-                ranked.push((index, if op == "impact" { 110 } else { 60 }, "relation"));
-            }
-        }
+    if seeds.is_empty() && matches!(op, "reading-list" | "impact" | "why" | "neighborhood") {
+        ranked.sort_by_key(|&(i, n, _)| (c.facts[i].item.historical, std::cmp::Reverse(n), i));
+        seeds.extend(ranked.iter().take(3).map(|r| r.0));
+    }
+    let walk = walk::expand(c, &seeds, op);
+    for (&index, &(_, depth, _)) in &walk.via {
+        ranked.push((
+            index,
+            if op == "impact" {
+                112 - depth * 2
+            } else {
+                64 - depth * 2
+            },
+            "relation",
+        ));
     }
     ranked.sort_by_key(|&(index, n, _)| {
         let f = &c.facts[index];
@@ -140,6 +139,7 @@ pub(super) fn search(c: &Catalog, request: &str, op: &str, limit: usize) -> Valu
             continue;
         }
         let mut row = citation(f);
+        walk::explain(c, index, &walk, &mut row);
         if f.origin == "declared" {
             row["domain"] = json!(f.item.fields.get("domain"));
             row["audience"] = json!(f.item.fields.get("audience"));
@@ -193,5 +193,5 @@ pub(super) fn search(c: &Catalog, request: &str, op: &str, limit: usize) -> Valu
             "Symbol freshness unverified. Check cited revisions and applicability before acting."
                 .into(),
     };
-    json!({"trust_policy":trust,"citations":results,"applicable_declarations":declared,"omitted":omitted,"citation_bytes":used,"context_token_upper_bound":used,"ci_narrowing":false})
+    json!({"traversal_truncated":walk.truncated,"trust_policy":trust,"citations":results,"applicable_declarations":declared,"omitted":omitted,"citation_bytes":used,"context_token_upper_bound":used,"ci_narrowing":false})
 }

@@ -21,6 +21,7 @@ mod rank;
 mod scan_tests;
 #[cfg(test)]
 mod tests;
+mod walk;
 mod window;
 
 struct Fact {

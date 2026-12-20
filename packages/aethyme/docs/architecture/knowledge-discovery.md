@@ -168,3 +168,14 @@ knowledge_native, knowledge_history, knowledge_rank and knowledge_drift.
 Run independent M1 retrieval and maintenance assessments on frozen
 Playground cases before activation. Accuracy, population coverage, costs,
 cache behavior and time to first useful citation remain unqualified.
+
+## Following evidence across documents
+
+An exact ID anchors a walk without treating every record in the same file
+as a starting point. For free text, up to three top hits seed the walk.
+Neighborhood follows one link, reading lists two and impact or why up to four.
+Only visible records participate. Historical neighbors end a branch.
+Each linked citation identifies the preceding record, link direction and
+distance. A relation is evidence for review and cannot confer approval.
+The walk stops at 256 visited records or 4096 reference and endpoint steps.
+Check traversal_truncated and omitted before inferring coverage.

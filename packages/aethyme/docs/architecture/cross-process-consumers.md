@@ -8567,3 +8567,8 @@ emits `aethyme.pair-rehearsal/v1`. Its steps report elapsed milliseconds
 per subprocess, observed exit and expected refusals. Coverage is optional
 per probe. Missing samples and disk peak remain unknown. The report never
 grants activation and is separate from signed release evidence.
+
+The local `knowledge_links` span covers traversal of the visible catalogue.
+Linked citations may include `via` with the preceding ID, hops, direction
+and relation. A true `traversal_truncated` indicates an incomplete walk.
+Review returns an empty action list when the client has no proposal grant.

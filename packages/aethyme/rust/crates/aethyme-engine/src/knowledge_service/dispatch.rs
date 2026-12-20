@@ -86,7 +86,13 @@ pub(super) fn call(root: &Path, r: Request, write: bool) -> Value {
         Err(_) => return error("unavailable"),
     };
     if r.operation == "review" {
-        result["actions"] = json!(["propose"]);
+        let can_propose = write && std::env::var("AETHYME_KNOWLEDGE_K2").as_deref() == Ok("1");
+        result["actions"] = if can_propose {
+            json!(["propose"])
+        } else {
+            json!([])
+        };
+        result["write_authorized"] = json!(can_propose);
         result["requires_human"] = json!(true);
     }
     if r.operation == "handoff" {
@@ -126,7 +132,8 @@ pub(super) fn page(mut result: Value, cursor: usize, limit: usize, artifact: boo
     let next = (end < items.len()).then_some(end);
     *items = items.drain(cursor..end).collect();
     let revision = result["revision"].take();
-    let partial = result["trust_policy"]["degraded"] == true
+    let partial = result["traversal_truncated"] == true
+        || result["trust_policy"]["degraded"] == true
         || result["omitted"].as_u64().unwrap_or_default() > 0;
     if artifact {
         let rendered = result["citations"]
