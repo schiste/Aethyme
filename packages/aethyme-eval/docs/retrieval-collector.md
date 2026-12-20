@@ -1,0 +1,59 @@
+# Blinded retrieval collection
+
+Prepare a frozen manifest with this shape:
+
+```json
+{"schema_version":1,"git_head":"<git rev-parse HEAD>","revision":"<capabilities revision>","tasks":[{"id":"q1","question":"Where is the configuration loaded?"}]}
+```
+
+The manifest allows exactly the four top-level keys shown above, with nonempty
+Git HEAD and revision pins. Tasks deliberately allow only `id` and `question`. Do not put expected answers,
+grades, aliases, evidence spans, or scorer fields in this file. The collector
+requests capabilities, then search results at the pinned revision with a limit
+of 10. It enables K4 and K6 and invokes the service without `--allow-write`.
+Every citation must include `id`, `path`, `start_line`, and `end_line`.
+
+```sh
+PYTHONPATH=src python3 scripts/collect_retrieval.py frozen.json \
+  --binary /path/to/aethyme --repo /path/to/Playground --output baseline.json
+```
+
+Run the same manifest against the candidate service/repository root and call
+`validate_pair(baseline, candidate)` before scoring. The output records a
+canonical manifest hash, exact Playground Git HEAD, service revision, split,
+binary SHA-256, and task ids. Binary hashes are per-run provenance and may
+differ between arms. Each task retains the service status (`ok` or
+`partial`) and raw citations; `ranked` deduplicates paths in citation order.
+No candidate-pool claim is emitted. Pair validation fails if any run pin or
+task ids differ.
+The collector does not construct grading labels or claim human verification.
+
+## Score the paired files off-line
+
+Before collection, an independent evaluator freezes the heldout array from
+[retrieval](retrieval.md) and records its SHA-256 outside the runner. For
+returned paths, add the same `knowledge_revision` to each task and use a
+single Playground checkout pin and cutoff K ≤ 10. The scorer reconstructs
+the blind manifest in the original task order. Each path needs a grade,
+including zero for distractors. Keep the tuning array with at least the
+ID and question for each tuning prompt. Review related paraphrases manually.
+
+```sh
+PYTHONPATH=src python3 -m aethyme_eval.retrieval.qualify \
+  heldout.json baseline.json candidate.json --rank-only \
+  --freeze-sha256 "$FROZEN_DIGEST" --tuning tuning.json --provenance reviewers.json
+```
+
+With `--rank-only`, distinct measured binaries must agree on Git HEAD,
+manifest and catalogue pins. Metrics apply to the first K distinct paths.
+Partial results stay visible. Full qualification omits that flag and needs
+the two original annotated run files including pre-ranking candidates,
+claims, tokens and exact spans. Use answerable tasks with one shared cutoff.
+Test abstention separately with the general offline scorer.
+
+The [review record](qualification.md) binds the label array's exact bytes.
+Check the attestation independently. Omit the record to run diagnostics.
+Any unknown, unjudged path, missing review, fewer than 30 paired observations
+or adverse confidence bound in any required slice prevents qualification.
+The command exits 0 for qualified evidence, 2 for regression or input error
+and 3 for inconclusive evidence. No outcome grants release authority.

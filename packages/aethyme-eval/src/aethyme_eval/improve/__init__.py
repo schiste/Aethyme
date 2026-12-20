@@ -88,6 +88,7 @@ def execute(path, action, data):
             else:
                 state = rows[data["id"]]
                 transition(state, action, data)
+                state["generation"] = state.get("generation", 0) + 1
                 duplicate = False
             public = state["public"]
             db.execute(

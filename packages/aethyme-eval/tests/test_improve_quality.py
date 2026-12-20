@@ -70,3 +70,10 @@ def test_independent_verification_loss(tmp_path):
     assert result["decision"] == "improved" and result["verification"] == "regressed"
     assert result["verification_quality"]["unsafe"]["delta"] == 0.05
     assert not result["verified_gain"]
+
+
+def test_unknown_slice_does_not_inherit_aggregate_success(tmp_path):
+    bundle = fixture()
+    metrics = bundle["run"]["report"]["retrieval"]
+    metrics["narrow"] = metrics["all"] | {"unsafe": metrics["all"]["unsafe"] | {"n": 29}}
+    assert cycle(tmp_path / "ledger.db", bundle)["decision"] == "inconclusive"

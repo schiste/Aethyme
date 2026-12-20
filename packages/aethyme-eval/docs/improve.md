@@ -128,3 +128,36 @@ A separate verification round includes a failed hidden check. Both
 rounds use the simulator and must withhold physical qualification.
 The package check requires all sibling modules even when individual PR
 checks pass. No provider, agent or installed broker is launched.
+
+## Reading Room controller
+
+The installed `aethyme-experiment` entrypoint accepts one JSON line, up to
+4096 bytes, in the selected knowledge repository. Set the process-local
+`CHAU7_EXPERIMENT_CONFIG` to an external absolute JSON path. Configure the
+same path and the absolute executable as `CHAU7_EXPERIMENT_BIN` in Chau7.
+Use a private directory for this adapter's ledger and evidence. Use the
+same plan and receipt objects as the improvement cycle above.
+```json
+{
+  "schema": "chau7.experiment/1",
+  "knowledge_root": "/absolute/path/to/knowledge",
+  "playground_root": "/absolute/path/to/Playground/unit",
+  "candidate_path": "/absolute/path/to/Playground/unit/candidate",
+  "ledger": "/absolute/path/to/operator-config-directory/ledger.db",
+  "evidence": {
+    "plan": "/absolute/path/to/operator-config-directory/plan.json",
+    "baseline": "/absolute/path/to/operator-config-directory/baseline.json",
+    "run": "/absolute/path/to/operator-config-directory/run.json",
+    "verify": "/absolute/path/to/operator-config-directory/verify.json"
+  }
+}
+```
+
+Start with `{"action":"inspect"}`. Replay the returned revision in
+`{"action":"plan","revision":"…"}` and use each new revision for
+`baseline`, `start`, `compare` and `verify`. Pause and resume preserve
+the stage. Stop reverts an active attempt. The revision covers configuration,
+all four parsed inputs and ledger state. A changed input blocks progression.
+The adapter replays measurements, never executes candidate code, and
+reports the decision and verification separately from verified gain.
+Keep the controller, evaluator and reports on the same criteria digest.

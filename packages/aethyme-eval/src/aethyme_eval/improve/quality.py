@@ -44,9 +44,10 @@ def assess(retrieval):
     quality = {key: measure(retrieval["all"].get(key)) for key in GUARDS}
     decisions = {verdict(key, row) for key, row in quality.items()}
     slices = 0
+    unknown = "unknown" in decisions
     for name, metrics in retrieval.items():
-        if name != "all" and any(
-            verdict(key, measure(metrics.get(key))) == "regressed" for key in GUARDS
-        ):
-            slices += 1
-    return quality, slices, "unknown" in decisions, bool(slices or "regressed" in decisions)
+        if name != "all":
+            outcomes = {verdict(key, measure(metrics.get(key))) for key in GUARDS}
+            slices += int("regressed" in outcomes)
+            unknown |= "unknown" in outcomes
+    return quality, slices, unknown, bool(slices or "regressed" in decisions)

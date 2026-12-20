@@ -105,20 +105,7 @@ def qualify_candidate(
     if candidate.get("label_manifest_sha256") != lock.get("label_manifest_sha256"):
         reasons.append("candidate label manifest differs from frozen baseline")
 
-    reviewers = label_provenance.get("reviewers")
-    normalized_reviewers = {
-        name.strip() for name in reviewers if isinstance(name, str) and name.strip()
-    } if isinstance(reviewers, list) else set()
-    labels_verified = (
-        label_provenance.get("status") == "independent-human-reviewed"
-        and label_provenance.get("independent") is True
-        and label_provenance.get("blinded") is True
-        and label_provenance.get("agent_generated") is False
-        and len(normalized_reviewers) >= 2
-        and label_provenance.get("manifest_sha256") == lock.get("label_manifest_sha256")
-        and isinstance(label_provenance.get("attestation_sha256"), str)
-        and len(label_provenance["attestation_sha256"]) == 64
-    )
+    labels_verified = independent_labels(label_provenance, lock.get("label_manifest_sha256"))
 
     base_samples = baseline.get("samples")
     new_samples = candidate.get("samples")
@@ -259,3 +246,21 @@ def qualify_candidate(
     else:
         report["reasons"] = ["paired confidence interval does not clear the pre-registered gain threshold"]
     return report
+
+
+def independent_labels(label_provenance: dict[str, Any], manifest_sha256: str | None) -> bool:
+    """Check declared review provenance. Authenticate the external attestation separately."""
+    reviewers = label_provenance.get("reviewers")
+    normalized_reviewers = {
+        name.strip().casefold() for name in reviewers if isinstance(name, str) and name.strip()
+    } if isinstance(reviewers, list) else set()
+    return (
+        label_provenance.get("status") == "independent-human-reviewed"
+        and label_provenance.get("independent") is True
+        and label_provenance.get("blinded") is True
+        and label_provenance.get("agent_generated") is False
+        and len(normalized_reviewers) >= 2
+        and label_provenance.get("manifest_sha256") == manifest_sha256
+        and isinstance(label_provenance.get("attestation_sha256"), str)
+        and len(label_provenance["attestation_sha256"]) == 64
+    )
