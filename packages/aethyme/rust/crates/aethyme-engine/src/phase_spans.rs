@@ -44,6 +44,11 @@ pub fn take() -> Vec<(&'static str, Duration)> {
     RECORDED.with(|recorded| std::mem::take(&mut *recorded.borrow_mut()))
 }
 
+/// Snapshot the local counter without draining the command recorder.
+pub(crate) fn completed_count() -> usize {
+    RECORDED.with(|recorded| recorded.borrow().len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -59,9 +64,4 @@ mod tests {
         assert_eq!(names, ["inner", "outer"]);
         assert!(take().is_empty());
     }
-}
-
-/// Snapshot the local counter without draining the command recorder.
-pub(crate) fn completed_count() -> usize {
-    RECORDED.with(|recorded| recorded.borrow().len())
 }

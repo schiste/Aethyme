@@ -162,17 +162,16 @@ pub(crate) struct Recorder(Arc<Mutex<Accumulated>>, Option<u64>);
 
 impl Default for Recorder {
     fn default() -> Self {
-        let mut accumulated = Accumulated::default();
-        accumulated.latency_enabled = crate::latency_attribution::enabled();
-        Self(Arc::new(Mutex::new(accumulated)), None)
+        Self::with_latency_attribution(crate::latency_attribution::enabled())
     }
 }
 
 impl Recorder {
-    #[cfg(test)]
     fn with_latency_attribution(enabled: bool) -> Self {
-        let mut accumulated = Accumulated::default();
-        accumulated.latency_enabled = enabled;
+        let accumulated = Accumulated {
+            latency_enabled: enabled,
+            ..Accumulated::default()
+        };
         Self(Arc::new(Mutex::new(accumulated)), None)
     }
 
