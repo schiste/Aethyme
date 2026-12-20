@@ -89,3 +89,24 @@ as passed to make the validator succeed.
 The checked-in evidence template is deliberately unmeasured and unsigned. The
 validator must reject it. No qualification run, promotion, rollback exercise,
 publication, deployment, or activation is performed by this tooling.
+
+## Measurement exports
+
+Each scenario and comparison reference must point to a UTF-8 JSON object
+exported by the measuring process. Use `scripts/r9_measurements.py` and its
+`measurement` helper to serialize the observed record before preparing the
+manifest. Preserve the original report separately for reviewer inspection.
+
+- `schema` is `aethyme.knowledge.r9-measurement/v1`.
+- `matrix_sha256` binds the exact matrix. The `releases` object maps
+  `aethyme` and `chau7` to their corresponding artifact SHA-256 digests.
+- `subject` contains only `scenario` for scenarios, or only `package` and
+  `cohort` for observations.
+- `metrics` is the scenario row or observation object without its own
+  `evidence` field. Preserve JSON value types and the resource profile reference.
+
+The verifier rejects duplicate keys, unrelated files and inconsistent claims.
+Windows must be distinct and non-overlapping in promotion order. A matched
+window is shared across products within one stage. This consistency check
+cannot establish authorship, independently reproduce statistical estimates
+or replace human review of the underlying runs.

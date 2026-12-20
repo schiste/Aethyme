@@ -23,6 +23,7 @@ from r9_acceptance_matrix import (  # noqa: E402
     SCENARIO_LOADS,
     validate_matrix,
 )
+from r9_measurements import measurement  # noqa: E402
 from verify_r9_acceptance import load_json, validate_evidence  # noqa: E402
 
 PACKAGE_ROOT = SCRIPT_DIR.parent
@@ -69,10 +70,11 @@ def passing_manifest(matrix_digest: str, root: Path) -> dict:
     for row in evidence["cohort_evidence"]:
         package, cohort = row["package"], row["cohort"]
         row["artifact_sha256"] = identities[package]["artifact_sha256"]
+        day = list(COHORT_TARGETS).index(cohort) + 1
         row["observation"] = {
             "window_id": f"window-{cohort}",
-            "started_at": "2026-01-01T00:00:00Z",
-            "ended_at": "2026-01-01T01:00:00Z",
+            "started_at": f"2026-01-0{day}T00:00:00Z",
+            "ended_at": f"2026-01-0{day}T01:00:00Z",
             "full_windows": 1,
             "actual_sessions": 30,
             "paired_samples": 30,
@@ -109,10 +111,18 @@ def passing_manifest(matrix_digest: str, root: Path) -> dict:
         "status": "approved",
         "reviewer": "test reviewer",
         "role": "test only",
-        "signed_at": "2026-01-01T00:00:00Z",
+        "signed_at": f"2026-01-0{day}T00:00:00Z",
         "matrix_sha256": matrix_digest,
         "evidence": proof,
     }
+    exports = [({"scenario": key}, row) for key, row in evidence["scenario_evidence"].items()]
+    exports.extend(({"package": row["package"], "cohort": row["cohort"]}, row["observation"])
+                   for row in evidence["cohort_evidence"])
+    for index, (subject, row) in enumerate(exports):
+        path = root / f"measurement-{index}.json"
+        data = measurement(matrix_digest, identities, subject, row)
+        path.write_text(json.dumps(data), encoding="utf-8")
+        row["evidence"] = {"path": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
     return evidence
 
 
@@ -143,6 +153,24 @@ class R9AcceptanceTests(unittest.TestCase):
     def test_complete_digest_bound_evidence_passes_offline_checks(self) -> None:
         evidence = passing_manifest(self.matrix_digest, self.root)
         self.assertEqual([], validate_evidence(self.matrix, evidence, self.root, self.matrix_digest))
+
+    def test_measurement_claims_are_bound_to_the_export(self) -> None:
+        evidence = passing_manifest(self.matrix_digest, self.root)
+        row = evidence["cohort_evidence"][0]["observation"]
+        row["actual_sessions"] += 1
+        evidence["scenario_evidence"]["offline_operation"]["evidence"] = evidence_reference(self.root)
+        errors = validate_evidence(self.matrix, evidence, self.root, self.matrix_digest)
+        self.assertEqual(2, sum("measurement export" in error for error in errors))
+        row["required_case_unknown_count"] = False
+        errors = validate_evidence(self.matrix, evidence, self.root, self.matrix_digest)
+        self.assertTrue(any("unknowns block" in error for error in errors))
+
+    def test_stages_cannot_share_observation_windows(self) -> None:
+        evidence = passing_manifest(self.matrix_digest, self.root)
+        for row in evidence["cohort_evidence"]:
+            row["observation"].update(started_at="2026-01-01T00:00:00Z", ended_at="2026-01-01T01:00:00Z")
+        errors = validate_evidence(self.matrix, evidence, self.root, self.matrix_digest)
+        self.assertTrue(any("out-of-order" in error for error in errors))
 
     def test_missing_rollback_evidence_blocks_a_package_cohort(self) -> None:
         evidence = passing_manifest(self.matrix_digest, self.root)

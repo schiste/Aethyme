@@ -11,6 +11,7 @@ import sys
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
+from r9_measurements import check_sequence, matches, measurement
 from r9_acceptance_matrix import (
     COHORT_TARGETS,
     EVIDENCE_SCHEMA,
@@ -76,7 +77,7 @@ def validate_evidence(
     except (OSError, ValueError) as error:
         return errors + [f"evidence root: {error}"]
 
-    def evidence_ref(ref: Any, label: str) -> bool:
+    def evidence_ref(ref: Any, label: str, expected=None) -> bool:
         if not isinstance(ref, dict) or set(ref) != {"path", "sha256"}:
             errors.append(f"{label}: evidence reference must contain only path and sha256")
             return False
@@ -114,6 +115,9 @@ def validate_evidence(
             return False
         if actual != digest:
             errors.append(f"{label}: evidence digest mismatch")
+            return False
+        if expected is not None and not matches(raw, expected):
+            errors.append(f"{label}: measurement export does not match the manifest")
             return False
         return True
 
@@ -153,6 +157,8 @@ def validate_evidence(
                 continue
             evidence_ref(row.get("evidence"), f"gate {gate}")
 
+    releases = evidence.get("release_identities")
+    releases = releases if isinstance(releases, dict) else {}
     scenario_evidence = evidence.get("scenario_evidence")
     if not isinstance(scenario_evidence, dict) or set(scenario_evidence) != set(SCENARIO_IDS):
         errors.append("evidence: every required scenario must have exactly one record")
@@ -175,7 +181,8 @@ def validate_evidence(
                 errors.append(f"scenario {scenario}: required-case unknowns block acceptance")
             if not is_int(row.get("coverage_ppm")) or row["coverage_ppm"] != thresholds.get("required_case_coverage_ppm_min"):
                 errors.append(f"scenario {scenario}: required-case coverage is incomplete")
-            evidence_ref(row.get("evidence"), f"scenario {scenario}")
+            export = measurement(matrix_sha256, releases, {"scenario": scenario}, row)
+            evidence_ref(row.get("evidence"), f"scenario {scenario}", export)
 
     identities = evidence.get("release_identities")
     if not isinstance(identities, dict) or set(identities) != set(PACKAGE_IDS):
@@ -294,13 +301,14 @@ def validate_evidence(
             value = observation.get(measure)
             if not finite_number(value) or value < 0 or value > thresholds.get("resource_ceiling_ratio", 1.0):
                 errors.append(f"{label}: {measure} exceeds the frozen host ceiling or is unknown")
-        if observation.get("required_case_coverage_ppm") != thresholds.get("required_case_coverage_ppm_min"):
+        if not is_int(observation.get("required_case_coverage_ppm")) or observation.get("required_case_coverage_ppm") != thresholds.get("required_case_coverage_ppm_min"):
             errors.append(f"{label}: required-case coverage is incomplete")
-        if observation.get("required_case_unknown_count") != thresholds.get("required_case_unknown_count_max"):
+        if not is_int(observation.get("required_case_unknown_count")) or observation.get("required_case_unknown_count") != thresholds.get("required_case_unknown_count_max"):
             errors.append(f"{label}: required-case unknowns block promotion")
         if observation.get("stop_conditions_triggered") != []:
             errors.append(f"{label}: a stop condition was triggered")
-        evidence_ref(observation.get("evidence"), f"{label} comparison")
+        export = measurement(matrix_sha256, releases, {"package": package, "cohort": cohort}, observation)
+        evidence_ref(observation.get("evidence"), f"{label} comparison", export)
 
         promotion = row.get("promotion")
         expected_target = COHORT_TARGETS[cohort]
@@ -321,6 +329,7 @@ def validate_evidence(
 
     if set(by_pair) != expected_pairs:
         errors.append("evidence: all Aethyme/Chau7 × discovery-only/advisory/governed pairs are required")
+    windows = []
     for cohort in COHORT_TARGETS:
         aethyme_row = by_pair.get(("aethyme", cohort), {})
         chau7_row = by_pair.get(("chau7", cohort), {})
@@ -330,9 +339,12 @@ def validate_evidence(
             left = {}
         if not isinstance(right, dict):
             right = {}
+        windows.append((cohort, left))
         keys = ("window_id", "started_at", "ended_at")
         if any(left.get(key) != right.get(key) for key in keys):
             errors.append(f"cohort {cohort}: Aethyme and Chau7 do not share the same matched observation window")
+
+    check_sequence(windows, timestamp, errors)
 
     signoff = evidence.get("policy_signoff")
     if not isinstance(signoff, dict) or set(signoff) != {"status", "reviewer", "role", "signed_at", "matrix_sha256", "evidence"} or signoff.get("status") != "approved":
@@ -361,7 +373,7 @@ def main(argv: list[str] | None = None) -> int:
         errors = validate_matrix(matrix)
         if not errors:
             errors.extend(validate_evidence(matrix, evidence, args.evidence_root, matrix_digest))
-    except (OSError, UnicodeError, json.JSONDecodeError, ValueError, TypeError, OverflowError) as error:
+    except (OSError, UnicodeError, json.JSONDecodeError, ValueError, TypeError, OverflowError, RecursionError) as error:
         errors = [str(error)]
         matrix_digest = None
     result = {
