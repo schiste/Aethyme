@@ -264,10 +264,13 @@ description: Use after repo-onboarding or Explore when moving from orientation i
   policy with deterministic tests; assess elapsed time in dedicated performance
   runs rather than wall-clock assertions in ordinary tests. Match the recorded
   workload to the claimed scaling dimension: released lease history does not
-  establish behavior with many sessions or worktrees. Retain complete CLI
-  wall time, workload and binary identity, and raw samples. Do not equate an
-  internal phase or coordinated-operation interval with end-to-end or network
-  time. Use the existing non-gating performance workflow before adding builds.
+  establish behavior with many sessions or worktrees. For status ownership
+  scans, match closed-session rows, surviving checkout directories, and
+  their `.git` pointers; missing paths bypass ownership checks. Retain
+  complete CLI wall time, workload and binary identity, and raw samples.
+  Do not equate an internal phase or coordinated-operation interval with
+  end-to-end or network time. Use the existing non-gating performance workflow
+  before adding builds.
 - When adding non-Rust controls to a fast lane, verify that mixed and full
   changes also execute them. Test positive fast-lane and negative/full-lane
   classification cases; a green Rust suite does not establish that the
