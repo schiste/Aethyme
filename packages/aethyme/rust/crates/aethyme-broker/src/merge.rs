@@ -30,7 +30,7 @@ use crate::types::{MergeQueueEntry, MergeStatus, VerificationCandidate};
 
 #[path = "merge_batch.rs"]
 mod batch;
-mod knowledge;
+pub(crate) mod knowledge;
 pub(crate) use batch::BatchRequest;
 pub use batch::{BatchMember, QueuedBatchReceipt};
 
@@ -2557,6 +2557,16 @@ impl Broker {
             clear_action_required(Path::new(&session.worktree_path));
             let verified_entry = self.queue_entry(entry.id)?;
             self.record_review_submission(&verified_entry)?;
+            self.stage_distillation(
+                &verified_entry,
+                &candidate.base,
+                &candidate.commit,
+                std::env::var("AETHYME_KNOWLEDGE_K5").as_deref() == Ok("1")
+                    && !gate_outcomes.is_empty()
+                    && gate_outcomes
+                        .iter()
+                        .all(|run| !run.cached && run.status == crate::GateStatus::Pass),
+            )?;
         } else {
             self.store().set_merge_status_with_candidate(
                 entry.id,
