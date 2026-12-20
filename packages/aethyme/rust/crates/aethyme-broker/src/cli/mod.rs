@@ -36,6 +36,7 @@ mod render;
 mod report;
 mod resources;
 mod review;
+mod scorecard;
 mod service;
 mod session;
 mod status;
@@ -963,7 +964,7 @@ Usage:
   aethyme broker events prune --keep-days <n> [--json]
       Retention: delete events older than <n> days. Event ids stay
       strictly increasing, so existing --since cursors remain valid.
-  aethyme broker metrics [--window <duration>] [--format json|table] [--json]
+  aethyme broker metrics [--window <duration> | --scorecard <json>] [--format json|table] [--json]
       Cost/benefit accounting from safe local telemetry: broker command
       latency, gate executions vs cache hits, and VCS train, rebase, conflict,
       throughput, and starvation metrics from SQLite audit events.
@@ -1374,9 +1375,13 @@ fn run_resolved_with_mode_inner(args: &[String], mode: CompatibilityMode) -> u8 
     // Before anything touches a disk: launchd starts the scheduled GC tick
     // throttled, and the storage check and broker open below then wait on a
     // busy volume for tens of minutes. Only that tick is raised.
+    let sweep_priority = crate::phase_telemetry::span("command_setup_sweep_priority");
     crate::gc::raise_scheduled_sweep_priority(args);
+    drop(sweep_priority);
     // Names this process in broker-database write-lock holder records.
+    let process_label = crate::phase_telemetry::span("command_setup_process_label");
     crate::db_busy::set_process_command(safe_command_surface(args));
+    drop(process_label);
     // The opt-in host service has its own bounded parser and never opens a
     // repository, runs startup maintenance or fast-forwards a checkout.
     if args.first().map(String::as_str) == Some("service") {
@@ -1389,9 +1394,12 @@ fn run_resolved_with_mode_inner(args: &[String], mode: CompatibilityMode) -> u8 
         );
     // A command killed by SIGINT, SIGTERM or SIGHUP still writes its metric
     // row, naming the span it was in, before dying of the signal.
-    let interrupted_scope = (mode == CompatibilityMode::Normal && !internal_hook)
-        .then(|| interrupted::enter(args, started, &spans))
-        .flatten();
+    let interrupted_scope = {
+        let _setup = crate::phase_telemetry::span("command_setup_interruption_monitor");
+        (mode == CompatibilityMode::Normal && !internal_hook)
+            .then(|| interrupted::enter(args, started, &spans))
+            .flatten()
+    };
     interrupted::test_hold();
     // O(1) storage check: a statvfs per root and a read of the ledger
     // summary. Starts the storage worker when a budget or floor is breached;
@@ -1446,10 +1454,16 @@ fn run_resolved_with_mode_inner(args: &[String], mode: CompatibilityMode) -> u8 
         }
         Err(UsageError::SilentExit(code)) => (code, true, None),
     };
-    let code = crate::cli_output::exit_code_after_output(command_output, code);
+    let code = {
+        let _span = crate::phase_telemetry::span("command_output_exit_code");
+        crate::cli_output::exit_code_after_output(command_output, code)
+    };
     // The command returned: from here a signal kills as it always did, so
     // the row is written once, below.
-    drop(interrupted_scope);
+    {
+        let _span = crate::phase_telemetry::span("command_interruption_monitor_stop");
+        drop(interrupted_scope);
+    }
     if mode == CompatibilityMode::Normal && !internal_hook && !idle_delivery_poll(code) {
         let ended = std::time::Instant::now();
         if record_outcome {
@@ -1799,6 +1813,7 @@ struct Parsed {
     days: Option<i64>,
     /// `broker metrics --window`: duration such as `24h` or `7d`.
     window: Option<String>,
+    scorecard: Option<String>,
     /// `broker metrics --format`: `json` or `table`.
     output_format: Option<String>,
     /// `insights --session-limit`: cap on per-session rows.
@@ -2009,6 +2024,7 @@ fn parse(args: &[String]) -> Result<Parsed, UsageError> {
         keep_days: None,
         days: None,
         window: None,
+        scorecard: None,
         output_format: None,
         session_limit: None,
         pull_request_limit: None,
@@ -2416,6 +2432,15 @@ fn parse(args: &[String]) -> Result<Parsed, UsageError> {
                 parsed.days = Some(value.parse().map_err(|_| {
                     UsageError::Message("--days must be a non-negative integer".into())
                 })?);
+            }
+            "--scorecard" => {
+                parsed.scorecard = Some(
+                    iter.next()
+                        .ok_or(UsageError::Message(
+                            "--scorecard requires a pinned comparison JSON object".into(),
+                        ))?
+                        .clone(),
+                );
             }
             "--window" => {
                 parsed.window = Some(
@@ -3003,18 +3028,23 @@ fn run_inner(args: &[String], mode: &CompatibilityMode) -> Result<(), UsageError
     } else {
         args[1..].to_vec()
     };
-    let mut parsed = parse(&rest).map_err(|error| {
-        if subcommand == "operations" && args.get(1).map(String::as_str) == Some("reconcile") {
-            match error {
-                UsageError::Message(message) if !message.contains(OPERATIONS_RECONCILE_USAGE) => {
-                    operations_reconcile_error(message)
+    let mut parsed = {
+        let _span = crate::phase_telemetry::span("command_arguments_parse");
+        parse(&rest).map_err(|error| {
+            if subcommand == "operations" && args.get(1).map(String::as_str) == Some("reconcile") {
+                match error {
+                    UsageError::Message(message)
+                        if !message.contains(OPERATIONS_RECONCILE_USAGE) =>
+                    {
+                        operations_reconcile_error(message)
+                    }
+                    other => other,
                 }
-                other => other,
+            } else {
+                error
             }
-        } else {
-            error
-        }
-    })?;
+        })?
+    };
     mark_read_only_snapshot(args, mode, &mut parsed);
     if subcommand == "exec-status" {
         parsed.read_only_snapshot = true;

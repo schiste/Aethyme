@@ -1,6 +1,8 @@
 //! End-to-end audit ledger persistence and broker metrics CLI contract.
 
 mod common;
+#[path = "telemetry_metrics_cli/window.rs"]
+mod window;
 
 use std::path::Path;
 use std::process::{Command, Output};

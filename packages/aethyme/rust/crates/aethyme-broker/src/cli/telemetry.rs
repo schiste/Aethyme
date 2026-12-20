@@ -660,8 +660,18 @@ pub(super) fn command_metric_line(
     attribution: serde_json::Value,
     mut details: serde_json::Map<String, serde_json::Value>,
 ) -> String {
+    let mut attribution = attribution;
+    let latency_attribution = attribution
+        .as_object_mut()
+        .and_then(|fields| fields.remove("latency_attribution"));
+    if let Some(latency_attribution) = latency_attribution {
+        details.insert("latency_attribution".into(), latency_attribution);
+    }
     details.insert("session_id".into(), serde_json::json!(session_id));
     details.insert("attribution".into(), attribution);
+    if let Some(key) = super::scorecard::recording_key() {
+        details.insert("measurement_cohort".into(), key.into());
+    }
     let outcome = if details.contains_key("interrupted") {
         "interrupted"
     } else {
@@ -681,6 +691,22 @@ pub(super) fn command_metric_line(
         details
             .entry("outcome_reason")
             .or_insert(crate::exit_status::fallback_reason_for_exit(exit).into());
+    }
+    if aethyme_engine::phase_spans::coverage::enabled() {
+        let terminal = match (label, exit) {
+            ("leases.wait", crate::exit_status::LEASE_WAIT_TIMED_OUT) => "timeout",
+            ("leases.wait", crate::exit_status::LEASE_WAIT_CANCELLED) => "cancelled",
+            ("leases.wait", crate::exit_status::LEASE_WAIT_GRANTED) => "succeeded",
+            ("leases.wait", crate::exit_status::LEASE_WAIT_DECLINED) => "refused",
+            _ => outcome,
+        };
+        let report = aethyme_engine::phase_spans::coverage::command(
+            label,
+            terminal,
+            duration_ms.max(0) as u64,
+            &details,
+        );
+        details.insert("knowledge_coverage".into(), report);
     }
     compact_row_fields(&mut details);
     let ts = std::time::SystemTime::now()
@@ -1171,6 +1197,40 @@ mod tests {
         engine_command_label, engine_command_repository, measure_engine_command, metric_line,
         safe_command_surface, with_spans,
     };
+
+    #[test]
+    fn command_metric_line_promotes_latency_and_preserves_legacy_fields() {
+        let latency = serde_json::json!({
+            "schema_version": 1,
+            "elapsed_ms": 10,
+            "exclusive_wall_ms": {"unknown": 10},
+        });
+        let line = super::command_metric_line(
+            "status",
+            10,
+            crate::exit_status::SUCCESS,
+            0,
+            None,
+            serde_json::json!({
+                "schema_version": 1,
+                "child_command_ms": 0,
+                "queue_wait_ms": 0,
+                "broker_and_unattributed_ms": 10,
+                "retries": 0,
+                "latency_attribution": latency,
+            }),
+            serde_json::Map::new(),
+        );
+        let row: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(row["command"], "status");
+        assert_eq!(row["duration_ms"], 10);
+        assert_eq!(row["exit"], crate::exit_status::SUCCESS);
+        assert!(row["ts"].is_i64());
+        assert!(row["aethyme_version"].is_string());
+        assert_eq!(row["latency_attribution"]["elapsed_ms"], 10);
+        assert_eq!(row["attribution"]["schema_version"], 1);
+        assert!(row["attribution"].get("latency_attribution").is_none());
+    }
 
     #[cfg(unix)]
     #[test]

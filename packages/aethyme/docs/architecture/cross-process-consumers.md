@@ -1,5 +1,8 @@
 # Cross-process consumers of Aethyme entry points
 
+The [M0 coverage registry](knowledge-coverage.md) defines the optional local
+`knowledge_coverage` v1 field for command metrics and Explore observability.
+
 Last Updated: 2026-12-05
 
 When code outside the `packages/aethyme/` Rust source tree invokes an
@@ -35,6 +38,91 @@ consumer. This file exists so that doesn't happen again.
 3. **Suspect something is stale?** Run
    `scripts/eval/verify-playground.sh` against any deployed
    playground; it asserts a subset of the contracts below.
+
+## Broker metric windows (M0, opt-in)
+
+Run `AETHYME_KNOWLEDGE_M0=1 aethyme broker advanced metrics --window 24h --format json`
+for local validation. Leave the variable unset for the existing hourly consumer.
+No migration or persistent writes are needed to roll back the reader.
+
+The additive `measurement` object uses `aethyme.broker.measurement/v1`.
+One UTC millisecond interval includes `from_ms` and excludes `until_ms`.
+The cohort is retained data for this repository. Command counts and
+`by_release` share one fold. Missing or blank versions go to `unversioned`
+and increment `unattributed`. Gate execution uses pass/fail completion records
+with a known duration. Savings require an observed nonnegative duration.
+Failure rows require a surface and exit code. The failure summary uses
+`window_seconds` and fractional days. Starvation describes current active
+sessions and is labelled separately from historical rates.
+
+Each series reports scanned, included, excluded and invalid rows, earliest
+and latest included timestamps, truncation, read microseconds and logical
+source bytes when available (null for SQLite). Exclusions include ineligible
+statuses and rows outside the interval. Valid fraction describes parsed rows,
+not the fraction of all operations instrumented. Zero scanned rows have no
+fraction. Unknown versions are a subset of included commands. `empty` and
+`outside_window` differ from `missing`, `unreadable`, `invalid`, `partial`
+and `truncated`. Do not treat unavailable or incomplete populations as
+zero or use them for a release comparison. SQL errors fail the command.
+The reader samples at most the latest 50,000 rows per source or event kind
+before filtering, plus one lookahead. JSONL has an additional 8 MiB tail
+limit with one byte of boundary lookbehind. Retention before that tail
+cannot be reconstructed. This is a local report, not a public export.
+
+The command records `metrics_command_history`, `metrics_gate_history`,
+`metrics_event_history` and `metrics_audit_history` spans. Reproduce the
+boundary and missing-history checks with
+`packages/aethyme/scripts/with-host-capacity.sh --units 2 -- cargo test --locked -j1 --manifest-path packages/aethyme/rust/Cargo.toml -p aethyme-broker --lib metric_window`.
+
+## Pinned operator scorecard (M0, opt-in)
+
+Use `broker advanced metrics --scorecard '<json>' --format json` for a
+sanitized export, or omit the format for a short local comparison. This
+reader has no network or publication step. It requires the complete M0
+producer set. Existing hourly metrics keep their normal arguments.
+
+For a controlled Playground run, opt in only in the measured subprocesses.
+
+```sh
+export AETHYME_KNOWLEDGE_M0=1
+export AETHYME_MEASUREMENT_COHORT='{"fixture":"playground-rev-1","host":"small","workload":"warm","domain":"docs","concurrency":"1"}'
+```
+
+Record the exact fixture revision, host profile, workload, logical domain
+and concurrency band. All five are required. The writer stores only a local
+fingerprint in `measurement_cohort`. Malformed labels are ignored by the
+writer and never block work. The reader needs one common cohort and command
+for both periods. The issued version can vary. This example uses illustrative
+UTC millisecond boundaries and versions. Substitute the actual measurements.
+
+```sh
+aethyme broker advanced metrics --format json --scorecard '{
+  "command":"status",
+  "cohort":{"fixture":"playground-rev-1","host":"small","workload":"warm","domain":"docs","concurrency":"1"},
+  "baseline":{"from_ms":1790000000000,"until_ms":1790003600000,"version":"0.8.277"},
+  "candidate":{"from_ms":1790003600000,"until_ms":1790007200000,"version":"0.8.278"}
+}'
+```
+
+The `aethyme.broker.scorecard/v1` export includes sample counts, known
+session counts, success rates, wall latency, observed and expected event
+counts, exclusive stage totals, and observed resource samples. Unmeasured
+quality and absent RSS are unknown. Repository gate and cache counts have
+their own coverage. They are context for diagnosis and never enter cohort
+deltas. The query has a `metrics_scorecard` span and `query_us` cost.
+No raw event payloads, commands, cohort labels, paths or identities are
+copied to the export. Keep exported files separate from the source log.
+The existing `[retention].command_metrics_days` controls source retention.
+
+Compare only equal-length disjoint past windows. p95 requires 20 samples
+per period, p99 requires 100. Incomplete history, missing cohort evidence,
+missing spans or different observed stage sets give a null comparison with
+`refused_reason`. Consumers must inspect that field. Per-owner changes are
+mean milliseconds per call. The largest positive change suggests a place
+to investigate, without implying causation. Reproduce the injected Git
+slowdown, refusal and privacy cases with the metric window test command
+above, substituting `scorecard` for `metric_window`. Disable by unsetting
+both variables. Existing retained rows remain readable.
 
 ## Session coordination consumers
 
@@ -7915,6 +8003,42 @@ Measured on Mockup, 2026-12-02 to 12-08 (`.aethyme/logs/command-metrics.jsonl`):
 - **Stale-request grant reads pending requests only.** `grant_stale_lease_requests` (inside `status_stale_lease_requests`) used the full-history `lease_release_requests()` and now uses the pending-only read. It measured 7.5 s in one full run on Mockup and about 0.4 s after the change.
 - **Resource-lease blockers.** `blockers_resource_lease_owners` now maps leases to sessions by the recorded worktree path digest first and adds the canonical-path digest (one `stat` chain per live checkout, counter `blockers_resource_lease_owner_canonicalized`) only when a lease of this repository names no recorded path.
 
+## Opt-in task measurement (#2461)
+
+Only `AETHYME_KNOWLEDGE_M0=1` enables collection and reporting. Unset it
+to roll back without migrating or deleting any records. Existing local
+receipts remain subject to normal broker event retention.
+
+After a registered Stop hook, `insights.turn.v1` stores SHA-256 digests of
+the client turn ID and session diff base, plus optional per-turn usage
+counts (input, output and cached tokens, observed and estimated micro-USD).
+No transcript, task, prompt, raw client identifier or provider query is
+needed. A missing usage field stays unknown. A failed append warns and
+does not interrupt the agent. Producers must supply per-turn deltas and
+globally unique turn IDs, never cumulative session counters.
+
+Run `AETHYME_KNOWLEDGE_M0=1 aethyme broker advanced insights --json`
+on a Playground fixture. Inspect `task_attribution.measurement`. The stage
+cohort starts in [from_ms, until_ms). Unobserved landings are censored,
+PR creation alone proves no landing, and incomplete merge observations
+suppress per-day rates. Missing activity and signal-only sessions have no
+active duration. The reporting snapshot pins SQLite while the command
+journal has its own bounded tail (16 MiB). Commands crossing a task start
+or recorded closure remain unmatched. Outcomes require explicit evidence,
+including hook output errors for lost responses. A shared receipt counts
+once by turn ID in timestamp and event order. Missing IDs, changed base
+revisions and unmatched ownership contribute to unallocated usage.
+The unallocated share is by unique turns plus unidentified receipts.
+Each token and cost total includes its sample count. Do not sum the two
+cost series. Spans are `insights_turn`, `insights_snapshot` and
+`insights_attribution`.
+
+From the repository root, verify with
+`packages/aethyme/scripts/with-host-capacity.sh --units 2 -- cargo test --manifest-path packages/aethyme/rust/Cargo.toml -p aethyme-broker --lib insights`.
+The concurrent fixture expects one landing, two censored sessions, one
+duplicate receipt and one late unallocated turn. With the variable unset,
+the measurement object is absent.
+
 ## Countable failure reasons in command metrics (2026-12-08)
 
 Contract decision: `introduce`. `.aethyme/logs/command-metrics.jsonl` rows for a
@@ -8283,3 +8407,67 @@ left to Git). Span `jj_workspace_read_ahead`, inside
 (2 to 33 s, six starts) and 4.6 s after (3.7 to 5.5 s, three starts).
 Skipping the index refresh instead only moved 15 to 19 s to the first
 `git status`.
+
+## Critical-path latency attribution (Knowledge M0.2, #2460)
+
+Set `AETHYME_KNOWLEDGE_M0=1` when launching Aethyme to record opt-in interval
+evidence in the local `.aethyme/logs/command-metrics.jsonl` row. With the
+variable unset, the broker does not collect the additional intervals and does
+not write `latency_attribution`. The metric remains best effort and cannot
+change the command result. Existing `ts`, `aethyme_version`, `command`,
+`duration_ms`, `exit` and `cpu_ms` fields keep their meanings.
+
+The optional top-level object uses `aethyme.broker.latency-attribution/v1`,
+represented by `schema_version: 1`. Its fields are:
+
+- `elapsed_ms`: monotonic command wall time, in milliseconds.
+- `exclusive_wall_ms`: evidence-backed wall buckets. The fixed keys are
+  `broker_service`, `child_process_wait`, `git`, `network_provider_wait`,
+  `repository_setup`, `repository_dependency`, `hook_execution`,
+  `repository_test`, `ci_queue_wait`, `ci_execution`, `lock_wait`,
+  `capacity_wait`, and `unknown`. A known key appears only when a span of that
+  kind was observed. `unknown` always appears; it includes uninstrumented
+  wall time and millisecond-rounding remainder. The bucket values sum to
+  `elapsed_ms` exactly. A known wait or child interval takes precedence over
+  its containing broker operation, so a slow provider call or repository test
+  does not add wall time to `broker_service`.
+- `critical_path_intervals`: up to 64 disjoint, coalesced segments with
+  `bucket`, `start_us`, and `end_us` offsets from the command's monotonic start.
+  Measured segments also have a static `operation` label and command-local
+  numeric `span_id` and `parent_span_id` links. Unknown gaps use the `unknown`
+  bucket and have no span IDs. These IDs stay in the local log; they are not
+  exported as labels.
+- `critical_path_intervals_truncated`: whether the 64-segment limit omitted
+  later segments. Bucket totals still use every retained span.
+- `parallel_work_ms`: extra unioned span time on concurrent worker threads,
+  reported outside the wall partition.
+- `span_count`, `censored_spans`, and `dropped_spans`: recorded interval count,
+  spans still open at command end or closed by interruption, and intervals
+  omitted after the 512-span in-memory cap. If any span was dropped, the
+  complete wall interval is reported as `unknown` rather than treating a
+  partial bucket set as representative.
+- `unknown_fraction_ppm`: unknown share of elapsed wall time in millionths;
+  it is absent when the elapsed duration rounds to zero milliseconds.
+- `retries`: the existing remote-tip redecision count.
+- `pressure_evidence`: `host_cpu`, `host_memory`, and `host_io` are `unknown`
+  until the process has direct host-pressure evidence. Per-process CPU remains
+  in the existing top-level `cpu_ms` object and is not treated as host pressure.
+
+`ci_queue_wait` and `ci_execution` are emitted only for explicit spans that
+separate those stages. A combined provider wait such as `gh run watch` stays in
+`network_provider_wait`; it does not claim queue and execution durations that
+the command did not expose. Human or agent idle time is measured across command
+rows by the metric-window consumer, not charged to one command. Missing host
+pressure, stage timing, or command spans remains unknown rather than zero.
+
+Run the focused tests with the repository's host-capacity wrapper:
+
+```sh
+packages/aethyme/scripts/with-host-capacity.sh --units 2 -- cargo test \
+  --manifest-path packages/aethyme/rust/Cargo.toml \
+  -p aethyme-broker latency_attribution --lib
+```
+
+To roll back measurement, unset `AETHYME_KNOWLEDGE_M0`. No database migration
+or remote telemetry is involved; existing command rows and consumers that
+ignore the optional field remain valid.
