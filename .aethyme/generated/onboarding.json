@@ -108,7 +108,7 @@
         "member_count": 13,
         "ci_mentions": 98,
         "executable_entrypoints": 2,
-        "source_files": 1372
+        "source_files": 1374
       }
     },
     {
@@ -543,7 +543,7 @@
       "member_count": 13,
       "ci_mentions": 98,
       "executable_entrypoints": 2,
-      "source_files": 1372
+      "source_files": 1374
     }
   },
   "commands": [
@@ -802,9 +802,9 @@
     ]
   },
   "freshness": {
-    "source_digest": "3bae7d22451f94ad5b078582ad09b48290363ac7700c16249618c5776d8efcb2",
+    "source_digest": "a0c062161ef496e915b175e9c7163b3192bc81b2697777f804fa7eba6fedb8bd",
     "source_commit": null,
-    "source_file_count": 4363,
+    "source_file_count": 4365,
     "generator": "deterministic"
   },
   "notes": [
