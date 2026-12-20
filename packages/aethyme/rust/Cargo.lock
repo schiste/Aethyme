@@ -179,6 +179,7 @@ name = "aethyme-graph-storage"
 version = "0.8.279"
 dependencies = [
  "aethyme-config",
+ "aethyme-contracts",
  "aethyme-graph-schema",
  "bincode",
  "libc",
