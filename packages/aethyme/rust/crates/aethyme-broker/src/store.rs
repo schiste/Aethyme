@@ -2883,6 +2883,7 @@ mod coordination;
 #[path = "store/fresh_database.rs"]
 pub(crate) mod fresh_database;
 pub(crate) mod guarded_exec;
+mod knowledge_scope;
 mod open;
 pub(crate) use open::SessionCheckoutRow;
 mod pull_requests;

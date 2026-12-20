@@ -3180,6 +3180,14 @@ fn run_inner(args: &[String], mode: &CompatibilityMode) -> Result<(), UsageError
     // session. The guarded snapshot above already established that the row is
     // closed, and its shared operation guard stays held through the handler.
     // Holder admission still applies to open sessions and every other command.
+    if matches!(
+        subcommand.as_str(),
+        "advance" | "submit" | "commit" | "finish"
+    ) && aethyme_engine::knowledge_service::context::enabled()
+        && let Some(context) = session_operation.as_ref().filter(|c| c.session_open)
+    {
+        knowledge_maintenance::check(context);
+    }
     let closed_finish_retry = subcommand == "finish"
         && session_operation
             .as_ref()
@@ -3979,3 +3987,4 @@ fn surface_command_advisories(subcommand: &str, parsed: &Parsed) {
         }
     }
 }
+mod knowledge_maintenance;

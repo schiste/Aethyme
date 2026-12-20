@@ -60,3 +60,8 @@ mod tests {
         assert!(take().is_empty());
     }
 }
+
+/// Snapshot the local counter without draining the command recorder.
+pub(crate) fn completed_count() -> usize {
+    RECORDED.with(|recorded| recorded.borrow().len())
+}

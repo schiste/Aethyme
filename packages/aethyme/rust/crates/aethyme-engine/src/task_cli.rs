@@ -66,12 +66,17 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
 
     match subcommand.as_str() {
         "pack" => {
-            let raw = pack_json(&repo, &task_text()?)?;
+            let intent = task_text()?;
+            let raw =
+                crate::knowledge_service::context::pack(&repo, &intent, pack_json(&repo, &intent)?);
             if json_output {
                 println!("{}", pretty_json(&raw));
             } else {
                 let payload: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
                 println!("{}", render_pack_summary(&payload));
+                if let Some(view) = payload.get("knowledge_context") {
+                    println!("Untrusted public evidence (verify sources) {view}");
+                }
             }
         }
         "context" => {
@@ -79,17 +84,22 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(80_000);
             let store = GraphStore::open_read_only(&repo).map_err(|e| e.to_string())?;
-            let task = TaskInput::from_task_text(&task_text()?);
+            let intent = task_text()?;
+            let task = TaskInput::from_task_text(&intent);
             let pack = build_context_pack_with_content_redb(&repo, &store, task, content_budget)
                 .map_err(|e| e.to_string())?;
             let mut raw = Vec::new();
             crate::json::write_context_pack(&mut raw, &pack).map_err(|e| e.to_string())?;
             let raw = String::from_utf8(raw).map_err(|e| e.to_string())?;
+            let raw = crate::knowledge_service::context::pack(&repo, &intent, raw);
             if json_output {
                 println!("{}", compact_json_python_style(&raw));
             } else {
                 let payload: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
                 println!("{}", render_pack_summary(&payload));
+                if let Some(view) = payload.get("knowledge_context") {
+                    println!("Untrusted public evidence (verify sources) {view}");
+                }
             }
         }
         "anchors" => {
