@@ -30,6 +30,7 @@ use crate::types::{MergeQueueEntry, MergeStatus, VerificationCandidate};
 
 #[path = "merge_batch.rs"]
 mod batch;
+mod knowledge;
 pub(crate) use batch::BatchRequest;
 pub use batch::{BatchMember, QueuedBatchReceipt};
 
@@ -2196,6 +2197,14 @@ impl Broker {
             &attribution,
             simulation.history_parent.as_deref(),
         )?;
+        // Governed submissions require the candidate's own fresh receipts.
+        let governed = knowledge::governed(self.repo_handle(), &candidate)?;
+        let coordinator = coordinator.filter(|_| !governed);
+        let cache_policy = if governed {
+            crate::gates::CachePolicy::Bypass
+        } else {
+            cache_policy
+        };
         let merge_commit = candidate.commit.as_str();
         let verify_base = pre_refresh.as_deref().unwrap_or(&base);
         let changed = self
@@ -2355,6 +2364,9 @@ impl Broker {
         )
         .with_trash(&trash);
         let gate_run_id = format!("submit:{}:{}", entry.id, simulation.tree);
+        let proof_start = governed
+            .then(|| knowledge::begin(self.store_ref()))
+            .transpose()?;
         let gates_started = std::time::Instant::now();
         let gate_outcomes = crate::gates::run_affected_for_submit_in(
             self.store(),
@@ -2452,11 +2464,27 @@ impl Broker {
         // rejection, so a deferral can never hide one. The finding is still
         // printed and recorded in the entry's details -- `Deferred`, not
         // silent success.
-        let verdict = gate_verdict(&gate_outcomes);
+        let knowledge_pass = match proof_start {
+            Some(start) => knowledge::check(
+                self,
+                entry.session_id,
+                &candidate,
+                &gates,
+                &gate_outcomes,
+                start,
+            )?,
+            None => true,
+        };
+        let verdict = match gate_verdict(&gate_outcomes) {
+            GateVerdict::Passed if !knowledge_pass => GateVerdict::Failed,
+            result => result,
+        };
         let deferred = verdict == GateVerdict::Deferred;
         let all_pass = verdict == GateVerdict::Passed;
         let gate_verification = SubmissionGateVerification {
-            status: if !gate_configuration_present {
+            status: if !knowledge_pass && !deferred {
+                SubmissionGateVerificationStatus::Failed
+            } else if !gate_configuration_present {
                 SubmissionGateVerificationStatus::NoConfiguration
             } else if gate_outcomes.is_empty() {
                 SubmissionGateVerificationStatus::NoGatesTriggered
@@ -2499,6 +2527,9 @@ impl Broker {
                 gate
             }).collect::<Vec<_>>(),
         });
+        if !knowledge_pass && !deferred {
+            details["knowledge_blocked"] = serde_json::Value::Bool(true);
+        }
         if deferred {
             // The explicit marker is what `status` and `finish` read to tell a
             // deferred entry from one still in flight; both are `Submitted`.

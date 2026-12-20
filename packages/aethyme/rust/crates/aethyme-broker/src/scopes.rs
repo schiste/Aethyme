@@ -10,6 +10,8 @@
 //! Detection is a pure function of the declared pairs. Nothing here consults a
 //! model, so the same two scopes always produce the same verdict.
 
+pub(crate) mod index;
+
 use std::collections::HashSet;
 
 use crate::types::{ScopeKind, ScopeOperation, SessionScope};

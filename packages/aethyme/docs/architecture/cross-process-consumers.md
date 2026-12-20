@@ -20,6 +20,17 @@ The 2026-05-08 hard-delete of `python -m src.cli explore` broke the
 deployed `aethyme-explore` wrapper because we hadn't tracked it as a
 consumer. This file exists so that doesn't happen again.
 
+## K5 scope advice
+
+With `AETHYME_KNOWLEDGE_K5=1`, full broker status readers must consult
+`scope_overlap_summary` v1 for the eligible and suppressed pair counts.
+The first 64 rows retain severity and target order. Membership includes
+idle or stale sessions and implies no guarantee of liveness. A failed
+scope query is an error. For an uncapped snapshot or rollback unset K5
+before running `aethyme broker status --full --json`.
+Run `cargo test -p aethyme-broker --lib scopes::index` for reference
+parity and simulated contention. Scope advice never acquires a lock.
+
 ## How to use this file
 
 1. **Adding a new wrapper / hook / external invocation?** Add a row
@@ -3298,6 +3309,42 @@ changed since review:
   `gc_journal_resume_backoff_skipped`.
 - **Abandon.** `gc abandon` accepts schema 2, 3 and 4 journals, as it already
   did; only its help text said otherwise.
+
+### Exact candidate knowledge evidence (#2484)
+
+Contract decision: introduce
+
+With `AETHYME_KNOWLEDGE_K5=1`, submit checks governed trees and their
+bases using Git objects. This is disabled pending K4 and K5 qualification.
+The local `knowledge.candidate.v1` event stores base, commit, tree,
+ordered input digest and approved policy digest in the subject, manifest
+revisions, check times, rule findings and a list of gate receipts. Each
+receipt includes runner, definition, execution profile, class, duration,
+run ID, cache status and outcome. Missing evidence is explicitly absent.
+No event authorizes a later run. A rejected queue entry can include
+`knowledge_blocked` in its details. Phase spans are
+`knowledge_candidate_scope`, `knowledge_candidate_check` and `knowledge_ci`.
+
+The approved base gates declare runners by name using
+`knowledge-deterministic-`, `knowledge-threshold-` or `knowledge-rubric-`.
+Only matching, newly executed deterministic and threshold gates can
+support evidence. Each evidence ID names the gate. Its implementation
+revision must be the exact base or an input commit, distinct from the
+governed record revision. Rubrics require review. The provider ledger
+does not authenticate a human, so this adapter supplies no inferred
+approvals or exceptions. Protected changes stay blocked without a
+trusted human integration. A missing profile, host fault, cache hit,
+duplicate or stale run, policy or candidate mismatch cannot prove success.
+Only the submit process consumes fresh observations. No receipt is
+committed into its own subject.
+
+CI can call `Broker::verify_knowledge_ci` with expected head, base and
+merged tree. It submits again with cache bypass and refuses no-op or
+group results. Unset the variable to disable. Never rewrite a receipt.
+Re-run on the new base after a rebase. Run
+`packages/aethyme/scripts/with-host-capacity.sh --units 2 -- cargo test --manifest-path packages/aethyme/rust/Cargo.toml -p aethyme-broker --lib merge::knowledge`
+for local controls. Coverage on independent Playground merges, invalidation
+rates, cache benefit and human approval latency remain unmeasured.
 
 ### Unattended command-metrics trim (changed 2026-11-26)
 
