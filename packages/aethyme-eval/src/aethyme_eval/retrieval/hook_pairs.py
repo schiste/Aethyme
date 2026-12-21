@@ -75,6 +75,15 @@ def audit(rows, expected):
         for arm in ARMS:
             records = samples[phase, arm]
             metrics[phase][arm] = {k: _summary([r[k] for r in records]) for k in FIELDS}
+            # Older builds may omit a phase. Never substitute zero or
+            # narrow just one side of the paired comparison.
+            for field in ("database", "git_processes", "git_ms"):
+                if complete and all(
+                    type(r.get(field)) is int and r[field] >= 0
+                    for side in ARMS
+                    for r in samples[phase, side]
+                ):
+                    metrics[phase][arm][field] = _summary([r[field] for r in records])
         metrics[phase]["paired_wall_delta"] = _summary(
             [
                 b["wall"] - a["wall"]

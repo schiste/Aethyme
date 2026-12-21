@@ -52,19 +52,14 @@ def parse_rows(lines, expected):
                     "succeeded": "ok",
                     "environment_failure": "failed",
                 }.get(outcome, outcome)
-                if row.get("hook_delivery") == "silent" and outcome in (
-                    "ok",
-                    "verify_revision",
-                ):
-                    outcome = "silent"
-                elif (
-                    row.get("hook_delivery") == "output_error"
-                    or row.get("exit", 0) != 0
-                    and outcome in ("ok", "partial", "unknown")
+                if outcome == "verify_revision":
+                    outcome = "ok"
+                if row.get("hook_delivery") == "output_error" or (
+                    row.get("exit", 0) != 0 and outcome in ("ok", "partial", "unknown", "silent")
                 ):
                     outcome = "failed"
-                elif outcome == "verify_revision":
-                    outcome = "ok"
+                elif row.get("hook_delivery") == "silent" and outcome == "ok":
+                    outcome = "silent"
                 row = {
                     "invocation_id": row.get("knowledge_trace"),
                     "surface": surface,

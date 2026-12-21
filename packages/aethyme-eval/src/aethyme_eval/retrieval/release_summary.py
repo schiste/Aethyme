@@ -54,15 +54,13 @@ def summarize(evidence, validator, matrix_digest):
                 isinstance(obs.get(key), str) and obs[key] and obs[key] == counterpart.get(key)
                 for key in ("window_id", "started_at", "ended_at")
             )
-            relevant = [
-                error
-                for error in errors
-                if (
-                    any(error.startswith(f"cohort record {index}:") for index, _ in matches)
-                    or error.startswith(f"cohort {cohort}:")
-                    or error.startswith(f"package {package}:")
-                )
-            ]
+            # The verifier qualifies artifact errors with a suffix before
+            # the colon, e.g. "cohort record 0 comparison: ...". Require a
+            # delimiter so index 1 cannot collect errors for index 10.
+            scopes = [f"cohort record {index}" for index, _ in matches]
+            scopes.extend((f"cohort {cohort}", f"package {package}"))
+            prefixes = tuple(prefix + sep for prefix in scopes for sep in (":", " "))
+            relevant = [error for error in errors if error.startswith(prefixes)]
             complete = len(matches) == 1 and window_match and not relevant
             output.append(
                 {
@@ -77,6 +75,7 @@ def summarize(evidence, validator, matrix_digest):
                     "required_case_unknown_count": obs.get("required_case_unknown_count"),
                     "row_level_checks_passed": complete,
                     "row_level_errors": len(relevant),
+                    "row_error_scopes": sorted({error.partition(":")[0] for error in relevant}),
                 }
             )
     return {

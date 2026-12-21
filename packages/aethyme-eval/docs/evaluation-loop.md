@@ -63,3 +63,45 @@ A write prunes expired evaluator-owned segments and refuses growth above the con
 ## Qualify independently
 
 Follow [the paired diagnostic and matched cohort review](release-pairs.md) with the approved R9 matrix and the existing verifier. A result from this development loop cannot fill missing real sessions, replace human review, waive a release gate or change deployment state.
+
+## Inspect a live trial without mixing traffic
+
+Use the local command log and independently captured host expectations. Supply
+UTC epoch milliseconds with an inclusive start and an exclusive end. Use a
+fresh private output file. Run from the evaluator package with PYTHONPATH=src.
+
+```sh
+"$PY" -m aethyme_eval.retrieval.command_window "$METRICS" "$START_MS" "$END_MS" \
+  --expected "$HOOK_EXPECTATIONS" --expected "$REQUEST_EXPECTATIONS" > "$REPORT"
+```
+
+Match trace IDs across transports before investigating a particular session.
+Some knowledge requests have no broker session ID. Use `--session` for a
+separate session report with only that session's expected traces. The report
+limits the interval to 250,000 observations. Malformed lines count across the
+input because their timestamps may be missing. Each latency statistic reports
+its own sample count. Phases can overlap. Git subprocess time includes work
+inside database opening. Keep CPU, elapsed time and peak resident bytes separate.
+
+The report separates known trial IDs from unclassified observations.
+The known_reconciliation field checks expected stages and outcomes within
+the supplied --grace-ms interval (default 1000 ms). Host-wide coverage stays
+unknown because only the known IDs have an independent denominator. Neither
+group proves adoption. Missing or repeated trace IDs require investigation
+with `host_audit` by surface, stage, timestamp and outcome. Balanced internal
+counters cannot detect a missing invocation. A nonzero exit during a revision
+check counts as failure even if the hook produced no text.
+
+For a paired experiment, pass the same optimized CLI for both arms to isolate
+the warm-scope switch. It enables the symbolic branch check and allows the
+one-shot prompt command to reuse validated checkout discovery within a process.
+Each new process starts empty. Repository overrides still disable identity
+memory. Branch, policy and session checks remain active. Compare database
+time, Git process counts and elapsed time only when both sides measured them.
+
+- Import [independent worksheets](review-intake.md) in evaluator custody before
+  signing a label freeze. Keep the independent questions out of prompt trials.
+- Reconcile [host usage](pilot-usage.md) using an independent inventory of every
+  turn. Unknown charges remain unknown.
+- Run the [two-writer diagnostic](writer-contention.md) in private scratch.
+  It cannot supply a production cohort or replace full observation windows.
