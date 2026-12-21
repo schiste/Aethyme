@@ -18,6 +18,13 @@ import time
 HERE = Path(__file__).resolve().parent
 MAX_AGED_RELEASED_RESOURCE_LEASES = 50_000
 MAX_BROKER_LATENCY_SESSIONS = 64
+MAX_RETAINED_CLOSED_SESSIONS = 16
+PLAYGROUND_CONFIG = (
+    '[delivery]\npush_session_branches = true\n'
+    '[cleanup]\nauto_remove = false\n'
+    '[worktrees]\n'
+    f'max_checkouts = {MAX_BROKER_LATENCY_SESSIONS + MAX_RETAINED_CLOSED_SESSIONS + 1}\n'
+)
 HOST_RESOURCE_STORE_SCHEMA_VERSION = 2
 
 
@@ -390,8 +397,8 @@ def run_playground(binary, samples, output, aged_released_resource_leases=0,
     aged_released_resource_leases = validate_aged_released_resource_lease_count(
         aged_released_resource_leases)
     session_count = validate_session_count(session_count)
-    if not 0 <= retained_closed_sessions <= 16:
-        raise ValueError('retained closed-session count must be 0..16')
+    if not 0 <= retained_closed_sessions <= MAX_RETAINED_CLOSED_SESSIONS:
+        raise ValueError(f'retained closed-session count must be 0..{MAX_RETAINED_CLOSED_SESSIONS}')
     collect_status_diagnostics = status_diagnostics_enabled(
         session_count, request_status_diagnostics)
     receipts = []
@@ -500,8 +507,7 @@ def run_playground(binary, samples, output, aged_released_resource_leases=0,
         command([git, 'config', 'core.sshCommand', shlex.quote(str(tools / 'ssh'))])
         (repo / '.gitignore').write_text('.aethyme/*\n!.aethyme/config.toml\n')
         (repo / '.aethyme').mkdir()
-        (repo / '.aethyme/config.toml').write_text(
-            '[delivery]\npush_session_branches = true\n[cleanup]\nauto_remove = false\n')
+        (repo / '.aethyme/config.toml').write_text(PLAYGROUND_CONFIG)
         (repo / 'tracked.txt').write_text('synthetic Playground\n')
         command([git, 'add', '-A'])
         command([git, 'commit', '-qm', 'chore(perf): seed Playground'])
@@ -689,8 +695,10 @@ def main():
         '--aged-released-resource-leases', type=int, default=0, metavar='N',
         help=('opt in to seed N old released host-resource lease records in the isolated '
               f'Playground fixture (0..{MAX_AGED_RELEASED_RESOURCE_LEASES}; default: 0)'))
-    parser.add_argument('--retained-closed-sessions', type=int, choices=range(17), default=0,
-                        metavar='N', help='retain N terminal rows and adopted linked checkouts (0..16)')
+    parser.add_argument(
+        '--retained-closed-sessions', type=int,
+        choices=range(MAX_RETAINED_CLOSED_SESSIONS + 1), default=0,
+        metavar='N', help='retain N terminal rows and adopted linked checkouts (0..16)')
     args = parser.parse_args()
     try:
         aged_released_resource_leases = validate_aged_released_resource_lease_count(
