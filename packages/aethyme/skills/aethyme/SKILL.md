@@ -73,6 +73,14 @@ AETHYME_JSON="$(mktemp -t aethyme-explore.XXXXXX.json)"
 5. Escalate deliberately: one deeper call (`--depth 1/2/3`) beats several
    unrelated commands, and only when the last result lacked evidence to act.
 
+## Checking telemetry coverage
+
+For a trial, record a unique trace ID before each dispatch. Match observations
+by trace, surface and stage before filtering by broker session. CLI and MCP
+events can omit the session ID. Count missing, duplicate and failed outcomes
+separately. Balanced internal counters alone cannot establish host coverage.
+Keep known trial traffic separate from unclassified observations.
+
 ## Load References Only When Needed
 
 - `references/explore.md`: depth, intent, trust/observability, retry rules.

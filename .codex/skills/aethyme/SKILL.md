@@ -110,6 +110,14 @@ claim; trace the consumer's check and state its limits.
    commands. Use `--depth 1/2/3` only when the previous result did not provide
    enough evidence to act.
 
+## Checking telemetry coverage
+
+For a trial, record a unique trace ID before each dispatch. Match observations
+by trace, surface and stage before filtering by broker session. CLI and MCP
+events can omit the session ID. Count missing, duplicate and failed outcomes
+separately. Balanced internal counters alone cannot establish host coverage.
+Keep known trial traffic separate from unclassified observations.
+
 ## Load References Only When Needed
 
 - `references/explore.md`: depth, intent, trust/observability, retry rules.
