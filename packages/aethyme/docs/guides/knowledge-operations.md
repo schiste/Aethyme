@@ -60,6 +60,14 @@ directory atomically through the repository runtime selector. Keep the
 previous selector for recovery. A binary rollback must never downgrade
 the database. Point the absolute reader symlink at the same build.
 
+The repository launcher enables output measurement for SessionStart and
+UserPromptSubmit after checking the Git common directory. Check both the
+delivered prompt and its unchanged repeat in the primary command log.
+Compare knowledge_delivery with hook_delivery and output_bytes. A silent
+repeat should have a row with zero output bytes. A missing row means the
+delivery was unobserved. Measure launcher startup separately from the native
+command duration.
+
 ## First read in an offline Playground
 
 Use a disposable, clean Playground clone and an absolute path to the candidate

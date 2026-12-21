@@ -12,6 +12,11 @@ if [[ -z "$common" || ! "$common" -ef "$(cat "$bundle/common-dir")" ]]; then
 fi
 export AETHYME_KNOWLEDGE_M0=1 AETHYME_KNOWLEDGE_K4=1 AETHYME_KNOWLEDGE_K5=1
 export AETHYME_KNOWLEDGE_K6=1 AETHYME_KNOWLEDGE_K6_AUTO=1
+# The broker records hook delivery separately from knowledge phase coverage.
+# Keep the stream probe and high-frequency pre/post tool hooks out of this opt-in.
+case "${1:-}:${2:-}" in
+    hook:SessionStart|hook:UserPromptSubmit) export AETHYME_MEASURE_OUTPUT=1 ;;
+esac
 case "${1:-}" in
     knowledge|explore|task|hook|broker)
         root=$(git rev-parse --show-toplevel)
