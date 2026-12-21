@@ -18,6 +18,7 @@ mod native_scan;
 mod performance_tests;
 mod project;
 mod rank;
+pub mod replay;
 #[cfg(test)]
 mod scan_tests;
 #[cfg(test)]

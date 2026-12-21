@@ -3,6 +3,7 @@ use super::{Broker, PENDING_PEER_VIEWS, Session, hook_state_path};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::Path;
+mod branch;
 mod delivery;
 #[cfg(test)]
 mod tests;
@@ -13,8 +14,7 @@ pub(crate) fn scope(session: &Session, intent: &str) -> Option<Value> {
     }
     let _span = crate::phase_telemetry::span("knowledge_scope_capture");
     let root = Path::new(&session.worktree_path);
-    let branch = crate::GitRepo::discover(root).and_then(|repo| repo.current_branch());
-    if branch.as_deref().ok() != Some(session.branch.as_str()) {
+    if !branch::matches(root, &session.branch) {
         return Some(
             json!({"status":"branch_changed","untrusted_evidence":[],"safe_to_use_as_answer":false,"bytes":0}),
         );

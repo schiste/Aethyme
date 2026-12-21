@@ -83,6 +83,18 @@ pub(super) fn citation(f: &Fact) -> Value {
 }
 
 pub(super) fn search(c: &Catalog, request: &str, op: &str, limit: usize) -> Value {
+    observed(c, request, op, limit, None)
+}
+
+mod diversity;
+
+pub(super) fn observed(
+    c: &Catalog,
+    request: &str,
+    op: &str,
+    limit: usize,
+    mut probe: Option<&mut replay::Probe>,
+) -> Value {
     let _span = span("knowledge_rank");
     let q = request.trim().to_lowercase();
     let terms: Vec<_> = q.split_whitespace().take(16).collect();
@@ -163,6 +175,11 @@ pub(super) fn search(c: &Catalog, request: &str, op: &str, limit: usize) -> Valu
             (f.item.historical, !f.authoritative, backfill.contains(&i))
         });
     }
+    if let Some(p) = probe.as_deref_mut() {
+        if p.diverse {
+            diversity::backfill(c, &mut ranked);
+        }
+    }
     let mut seen = BTreeSet::new();
     let mut used = 0;
     let mut results = Vec::new();
@@ -179,6 +196,9 @@ pub(super) fn search(c: &Catalog, request: &str, op: &str, limit: usize) -> Valu
         };
         if !seen.insert(key) {
             continue;
+        }
+        if let Some(p) = probe.as_deref_mut() {
+            p.candidates.push(replay::location(f));
         }
         if results.len() >= limit {
             over_limit += 1;
