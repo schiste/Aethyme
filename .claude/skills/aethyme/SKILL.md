@@ -12,6 +12,24 @@ dead-code analysis, graph context, compact task packs, and the repository's
 broker and commit policy. Start with this contract; load a reference only if
 the first result is insufficient.
 
+## Knowledge changes
+
+Whenever you build, curate or change a product knowledge layer, open the
+handoff with a short summary in plain language. Include it even when work is
+partial or the change only affects retrieval or enforcement.
+
+- **Intent** — What outcome should change, for whom, and why?
+- **Rules** — State each material rule once. Say when it applies, what must
+  happen, and any exception. Mark proposals, approved policy and observed
+  behavior separately. Say explicitly when no rule changed.
+- **Evidence and gaps** — Point to the source and a check of the expected
+  behavior. Flag contradictions, missing evidence and decisions still needing
+  approval. Never infer approval from a passing check.
+
+Group rules by intent. Check for duplicates and conflicting scope before
+reporting. Keep the summary short enough to review before implementation
+details. For a larger change, use one row per intent.
+
 ## Setup
 
 ```bash
