@@ -18,6 +18,9 @@ import time
 from broker_latency_leases import (seed_active_path_leases,
                                    validate_active_path_lease_count,
                                    MAX_ACTIVE_PATH_LEASES)
+from broker_latency_sessions import (seed_cleaned_session_history,
+                                     validate_cleaned_session_history_count,
+                                     MAX_CLEANED_SESSION_HISTORY)
 
 HERE = Path(__file__).resolve().parent
 MAX_AGED_RELEASED_RESOURCE_LEASES = 50_000
@@ -398,15 +401,17 @@ def seed_released_resource_history(binary, command, root, cwd, repo, count):
 
 def run_playground(binary, samples, output, aged_released_resource_leases=0,
                    session_count=1, request_status_diagnostics=False, retained_closed_sessions=0,
-                   active_path_leases=0):
+                   active_path_leases=0, cleaned_session_history=0):
     aged_released_resource_leases = validate_aged_released_resource_lease_count(
         aged_released_resource_leases)
     active_path_leases = validate_active_path_lease_count(active_path_leases)
+    cleaned_session_history = validate_cleaned_session_history_count(cleaned_session_history)
     session_count = validate_session_count(session_count)
     if not 0 <= retained_closed_sessions <= MAX_RETAINED_CLOSED_SESSIONS:
         raise ValueError(f'retained closed-session count must be 0..{MAX_RETAINED_CLOSED_SESSIONS}')
     collect_status_diagnostics = status_diagnostics_enabled(
-        session_count, request_status_diagnostics or active_path_leases > 0)
+        session_count, request_status_diagnostics or active_path_leases > 0
+        or cleaned_session_history > 0)
     receipts = []
     with tempfile.TemporaryDirectory(prefix='aethyme-broker-latency-') as temporary:
         root = Path(temporary).resolve()
@@ -450,6 +455,8 @@ def run_playground(binary, samples, output, aged_released_resource_leases=0,
             'terminal_queue_entries': 0,
             'active_path_leases_requested': active_path_leases,
             'active_path_lease_seed': None,
+            'cleaned_session_history_requested': cleaned_session_history,
+            'cleaned_session_history_seed': None,
             'full_status_output_bytes': [],
             'aged_released_host_resource_leases_requested': aged_released_resource_leases,
             'aged_released_host_resource_leases': 0,
@@ -618,6 +625,8 @@ def run_playground(binary, samples, output, aged_released_resource_leases=0,
         workload['active_path_lease_seed'] = seed_active_path_leases(
             binary, command, root, repo, worktree, [item['id'] for item in sessions],
             active_path_leases, fixture_path)
+        workload['cleaned_session_history_seed'] = seed_cleaned_session_history(
+            root, repo, cleaned_session_history, fixture_path)
         (output / 'workload.json').write_text(json.dumps(workload, indent=2) + '\n')
         commands = {
             'routine_status': [str(binary), 'broker', 'status', '--summary', '--json'],
@@ -746,11 +755,17 @@ def main():
         '--retained-closed-sessions', type=int,
         choices=range(MAX_RETAINED_CLOSED_SESSIONS + 1), default=0,
         metavar='N', help='retain N terminal rows and adopted linked checkouts (0..16)')
+    parser.add_argument(
+        '--cleaned-session-history', type=int, default=0, metavar='N',
+        help=('opt in to seed N cleaned session rows with absent worktrees in the isolated '
+              f'Playground database (0..{MAX_CLEANED_SESSION_HISTORY}; default: 0)'))
     args = parser.parse_args()
     try:
         aged_released_resource_leases = validate_aged_released_resource_lease_count(
             args.aged_released_resource_leases)
         active_path_leases = validate_active_path_lease_count(args.active_path_leases)
+        cleaned_session_history = validate_cleaned_session_history_count(
+            args.cleaned_session_history)
         session_count = validate_session_count(args.sessions)
     except ValueError as error:
         parser.error(str(error))
@@ -761,14 +776,15 @@ def main():
     budgets = json.loads(budget_bytes)
     measured, diagnostic_samples, history_samples, workload, binary_version_raw = run_playground(
         binary, args.samples, args.output, aged_released_resource_leases, session_count,
-        args.status_diagnostics, args.retained_closed_sessions, active_path_leases)
+        args.status_diagnostics, args.retained_closed_sessions, active_path_leases,
+        cleaned_session_history)
     results = assess(budgets, measured)
     diagnostics = {name: summarize_diagnostic(values)
                    for name, values in diagnostic_samples.items()}
     if history_samples:
         diagnostics['resource_history_list'] = summarize_diagnostic(history_samples)
     profile = ('parcel_playground_one_session_unchanged_push'
-               if session_count == 1 and not args.status_diagnostics
+               if session_count == 1 and not workload['status_diagnostics_enabled']
                else f'parcel_playground_{session_count}_sessions_status_scale')
     report = {'schema_version': 2, 'enforcement': 'warning',
               'binary_argument': binary_argument,
@@ -812,6 +828,11 @@ def main():
                 f"\nSeeded {workload['active_path_lease_seed']['active_path_leases']} active path "
                 'leases in the isolated Playground; full-status output bytes are '
                 f"{workload['full_status_output_bytes']}.\n"
+            )
+        if workload['cleaned_session_history_seed']['enabled']:
+            summary += (
+                f"\nSeeded {workload['cleaned_session_history_seed']['cleaned_sessions']} "
+                'cleaned session rows with absent worktrees in the isolated Playground.\n'
             )
         if workload['status_diagnostics_enabled']:
             summary += (

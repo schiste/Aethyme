@@ -146,6 +146,15 @@ alone does not match session ages, historical events, retained worktrees or
 host contention. This is diagnostic only; it does not change the four warning
 budgets or establish a production speedup.
 
+Pass `--cleaned-session-history N` (1 through 20,000) to add terminal session
+rows whose worktree paths are absent. The runner checks the fixture database
+schema, live-session presence, inserted count, foreign keys and integrity in
+one transaction. It retains the requested and actual counts in `workload.json`.
+This isolates the cost of removed-session history; it does not model retained
+checkout ownership checks, operation or event history, or a live repository's
+filesystem. Combine it with `--retained-closed-sessions` for the separately
+created linked worktrees and compare phase timings before claiming a match.
+
 ### Report schema 2
 
 `report.json` now declares `schema_version: 2`. Existing `results` retain the
