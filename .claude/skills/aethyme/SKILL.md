@@ -30,6 +30,11 @@ Group rules by intent. Check for duplicates and conflicting scope before
 reporting. Keep the summary short enough to review before implementation
 details. For a larger change, use one row per intent.
 
+For automatic retrieval, report what the agent actually received. Compare
+the hook’s ordered citations with a direct brief for the same full question
+and catalogue revision. Repeat it to check duplicate suppression. Report
+agreement separately from relevance, grounding and human approval.
+
 ## Setup
 
 ```bash
