@@ -15,9 +15,20 @@ import subprocess
 import tempfile
 import time
 
+from broker_latency_leases import (seed_active_path_leases,
+                                   validate_active_path_lease_count,
+                                   MAX_ACTIVE_PATH_LEASES)
+
 HERE = Path(__file__).resolve().parent
 MAX_AGED_RELEASED_RESOURCE_LEASES = 50_000
 MAX_BROKER_LATENCY_SESSIONS = 64
+MAX_RETAINED_CLOSED_SESSIONS = 16
+PLAYGROUND_CONFIG = (
+    '[delivery]\npush_session_branches = true\n'
+    '[cleanup]\nauto_remove = false\n'
+    '[worktrees]\n'
+    f'max_checkouts = {MAX_BROKER_LATENCY_SESSIONS + MAX_RETAINED_CLOSED_SESSIONS + 1}\n'
+)
 HOST_RESOURCE_STORE_SCHEMA_VERSION = 2
 
 
@@ -386,14 +397,16 @@ def seed_released_resource_history(binary, command, root, cwd, repo, count):
 
 
 def run_playground(binary, samples, output, aged_released_resource_leases=0,
-                   session_count=1, request_status_diagnostics=False, retained_closed_sessions=0):
+                   session_count=1, request_status_diagnostics=False, retained_closed_sessions=0,
+                   active_path_leases=0):
     aged_released_resource_leases = validate_aged_released_resource_lease_count(
         aged_released_resource_leases)
+    active_path_leases = validate_active_path_lease_count(active_path_leases)
     session_count = validate_session_count(session_count)
-    if not 0 <= retained_closed_sessions <= 16:
-        raise ValueError('retained closed-session count must be 0..16')
+    if not 0 <= retained_closed_sessions <= MAX_RETAINED_CLOSED_SESSIONS:
+        raise ValueError(f'retained closed-session count must be 0..{MAX_RETAINED_CLOSED_SESSIONS}')
     collect_status_diagnostics = status_diagnostics_enabled(
-        session_count, request_status_diagnostics)
+        session_count, request_status_diagnostics or active_path_leases > 0)
     receipts = []
     with tempfile.TemporaryDirectory(prefix='aethyme-broker-latency-') as temporary:
         root = Path(temporary).resolve()
@@ -435,6 +448,9 @@ def run_playground(binary, samples, output, aged_released_resource_leases=0,
             'closed_broker_sessions': 0,
             'retained_registered_worktrees': 0,
             'terminal_queue_entries': 0,
+            'active_path_leases_requested': active_path_leases,
+            'active_path_lease_seed': None,
+            'full_status_output_bytes': [],
             'aged_released_host_resource_leases_requested': aged_released_resource_leases,
             'aged_released_host_resource_leases': 0,
             'host_resource_history_seed_status': 'pending',
@@ -500,8 +516,7 @@ def run_playground(binary, samples, output, aged_released_resource_leases=0,
         command([git, 'config', 'core.sshCommand', shlex.quote(str(tools / 'ssh'))])
         (repo / '.gitignore').write_text('.aethyme/*\n!.aethyme/config.toml\n')
         (repo / '.aethyme').mkdir()
-        (repo / '.aethyme/config.toml').write_text(
-            '[delivery]\npush_session_branches = true\n[cleanup]\nauto_remove = false\n')
+        (repo / '.aethyme/config.toml').write_text(PLAYGROUND_CONFIG)
         (repo / 'tracked.txt').write_text('synthetic Playground\n')
         command([git, 'add', '-A'])
         command([git, 'commit', '-qm', 'chore(perf): seed Playground'])
@@ -600,6 +615,10 @@ def run_playground(binary, samples, output, aged_released_resource_leases=0,
             'aged_host_resource_history': history,
         })
         (output / 'workload.json').write_text(json.dumps(workload, indent=2) + '\n')
+        workload['active_path_lease_seed'] = seed_active_path_leases(
+            binary, command, root, repo, worktree, [item['id'] for item in sessions],
+            active_path_leases, fixture_path)
+        (output / 'workload.json').write_text(json.dumps(workload, indent=2) + '\n')
         commands = {
             'routine_status': [str(binary), 'broker', 'status', '--summary', '--json'],
             'guard_overhead': [str(binary), 'broker', 'advanced', 'exec', '--session', sid,
@@ -644,6 +663,16 @@ def run_playground(binary, samples, output, aged_released_resource_leases=0,
                     measured[name].append(elapsed)
                 elif name == 'status_full':
                     _, open_ms = parse_status_diagnostics(stdout, session_count)
+                    status_payload = json.loads(stdout)
+                    workload['full_status_output_bytes'].append(len(stdout.encode('utf-8')))
+                    if active_path_leases:
+                        for field in ('leases', 'lease_liveness'):
+                            rows = status_payload.get(field)
+                            if not isinstance(rows, list) or len(rows) != active_path_leases:
+                                raise RuntimeError(
+                                    f'full status {field} count does not match seeded leases')
+                    (output / 'workload.json').write_text(
+                        json.dumps(workload, indent=2) + '\n')
                     diagnostic_samples['status_full'].append(elapsed)
                     diagnostic_samples['status_open_phase_full'].append(open_ms)
                 elif name == 'doctor':
@@ -670,6 +699,26 @@ def run_playground(binary, samples, output, aged_released_resource_leases=0,
                 1 + len(worktrees) + retained_closed_sessions
             ):
                 raise RuntimeError('retained checkout registrations changed during measurement')
+        metrics_path = repo / '.aethyme' / 'logs' / 'command-metrics.jsonl'
+        metrics_path = fixture_path(
+            metrics_path, root, 'fixture command metrics', must_exist=True)
+        status_metrics = []
+        for line in metrics_path.read_text().splitlines():
+            row = json.loads(line)
+            if row.get('command') == 'status' and row.get('status_form') == 'full':
+                status_metrics.append({
+                    key: row.get(key) for key in
+                    ('aethyme_version', 'duration_ms', 'output_bytes', 'outcome',
+                     'phase_timings_ms', 'phase_counts')
+                })
+        expected_status_metrics = samples if collect_status_diagnostics else 0
+        if (len(status_metrics) != expected_status_metrics
+                or any(row['outcome'] != 'succeeded' for row in status_metrics)
+                or [row['output_bytes'] for row in status_metrics]
+                != workload['full_status_output_bytes']):
+            raise RuntimeError('full-status telemetry does not match the Playground receipts')
+        (output / 'status-metrics.json').write_text(
+            json.dumps(status_metrics, indent=2) + '\n')
         return measured, diagnostic_samples, history_samples, workload, binary_version_raw
 
 
@@ -689,12 +738,19 @@ def main():
         '--aged-released-resource-leases', type=int, default=0, metavar='N',
         help=('opt in to seed N old released host-resource lease records in the isolated '
               f'Playground fixture (0..{MAX_AGED_RELEASED_RESOURCE_LEASES}; default: 0)'))
-    parser.add_argument('--retained-closed-sessions', type=int, choices=range(17), default=0,
-                        metavar='N', help='retain N terminal rows and adopted linked checkouts (0..16)')
+    parser.add_argument(
+        '--active-path-leases', type=int, default=0, metavar='N',
+        help=('opt in to seed N active path leases in the isolated Playground broker '
+              f'database (0..{MAX_ACTIVE_PATH_LEASES}; default: 0); enables full-status diagnostics'))
+    parser.add_argument(
+        '--retained-closed-sessions', type=int,
+        choices=range(MAX_RETAINED_CLOSED_SESSIONS + 1), default=0,
+        metavar='N', help='retain N terminal rows and adopted linked checkouts (0..16)')
     args = parser.parse_args()
     try:
         aged_released_resource_leases = validate_aged_released_resource_lease_count(
             args.aged_released_resource_leases)
+        active_path_leases = validate_active_path_lease_count(args.active_path_leases)
         session_count = validate_session_count(args.sessions)
     except ValueError as error:
         parser.error(str(error))
@@ -705,7 +761,7 @@ def main():
     budgets = json.loads(budget_bytes)
     measured, diagnostic_samples, history_samples, workload, binary_version_raw = run_playground(
         binary, args.samples, args.output, aged_released_resource_leases, session_count,
-        args.status_diagnostics, args.retained_closed_sessions)
+        args.status_diagnostics, args.retained_closed_sessions, active_path_leases)
     results = assess(budgets, measured)
     diagnostics = {name: summarize_diagnostic(values)
                    for name, values in diagnostic_samples.items()}
@@ -750,6 +806,12 @@ def main():
             summary += (
                 f"\nSeeded {workload['aged_released_host_resource_leases']} aged released "
                 'host-resource lease records in the isolated Playground; budgets are unchanged.\n'
+            )
+        if workload['active_path_lease_seed']['enabled']:
+            summary += (
+                f"\nSeeded {workload['active_path_lease_seed']['active_path_leases']} active path "
+                'leases in the isolated Playground; full-status output bytes are '
+                f"{workload['full_status_output_bytes']}.\n"
             )
         if workload['status_diagnostics_enabled']:
             summary += (

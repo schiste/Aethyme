@@ -128,6 +128,13 @@ description: Use after repo-onboarding or Explore when moving from orientation i
   and require a telemetry hit in the smoke test. Measure a fresh-state
   control too.
 
+- For stdlib-only Python benchmark tests that execute generated
+  `#!{sys.executable}` helpers, use a compatible interpreter whose path has no
+  spaces when the prepared venv lives under a broker worktree path with spaces.
+  Keep `TMPDIR` in the session scratch; a helper can exit 126 before its code
+  runs even though the suite starts. Re-run the exact helper with both launch
+  paths before attributing that failure to product code.
+
 - For paired gate benchmarks, give every sample a fresh exact tree shared by
   both arms. Keep PATH and the tool environment stable so unrelated discovery
   caches behave normally. Count an avoided execution only when a reused verdict
@@ -271,6 +278,12 @@ description: Use after repo-onboarding or Explore when moving from orientation i
   Do not equate an internal phase or coordinated-operation interval with
   end-to-end or network time. Use the existing non-gating performance workflow
   before adding builds.
+- For full-status tail comparisons, match active path leases, lease-request
+  history, live and retained session/worktree state, and JSON output bytes to
+  the observed workload. Verify seeded lease and liveness counts in the CLI
+  result and retain phase telemetry for those same calls. Similar output size
+  or session count alone does not qualify a timing comparison: request-history
+  and retention phases may still be absent from the Playground.
 - When adding non-Rust controls to a fast lane, verify that mixed and full
   changes also execute them. Test positive fast-lane and negative/full-lane
   classification cases; a green Rust suite does not establish that the
