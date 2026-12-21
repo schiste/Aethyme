@@ -57,3 +57,35 @@ Any unknown, unjudged path, missing review, fewer than 30 paired observations
 or adverse confidence bound in any required slice prevents qualification.
 The command exits 0 for qualified evidence, 2 for regression or input error
 and 3 for inconclusive evidence. No outcome grants release authority.
+
+## Display rank-only diagnostics in Timing & quality
+
+The monitor can project the same paired collector results directly into its
+numeric v1 report. Verify the frozen label file against the independently
+recorded digest and review the qualification outcome before creating the
+aggregate.
+
+```sh
+PYTHONPATH=src python3 -m aethyme_eval.retrieval.monitor \
+  heldout heldout.json baseline.json candidate.json --rank-only > "$RUN/report.json"
+```
+
+The report uses the same pinned recorded paths and grades as rank-only
+qualification. Precision, recall and nDCG have paired counts, means,
+deltas and intervals. Candidate-pool recall, grounded answers and unsafe
+answers have zero scored pairs and an unknown count equal to the full task
+count. The output contains aggregate values without source paths or prompts.
+Results are diagnostic even when all paths are graded. Label independence,
+unjudged paths and qualification status remain in the separate qualification
+record. The full monitor mode remains available for annotated runs.
+
+Follow the [knowledge service guide](../../aethyme/docs/architecture/knowledge-service.md#labelled-quality-in-timing--quality)
+to display the reviewed aggregate in the reader. Keep the freeze and both
+original runs private for audit.
+
+For one repository, pipe command metrics JSONL into
+`python -m aethyme_eval.retrieval.outcomes`. Each confirmed context delivery
+opens a window until the next delivery in that session. Only the first later
+submission counts, including verification runs. Missing outcomes stay unknown.
+Unmatched windows include sessions still in progress. Counts describe sequence
+only. They cannot establish that an agent used a record or that it helped.
