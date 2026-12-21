@@ -8,22 +8,54 @@ struct Matches {
     words: usize,
 }
 
+mod support;
+
 fn count(text: &str, weight: u16, terms: &[&str], row: &mut Matches) {
-    for word in text
+    // Preserve literal identifiers. Also match a leading word such as
+    // "Queue" in QueueWorker, without scoring arbitrary substrings.
+    for token in text
         .split(|c: char| !c.is_alphanumeric())
         .filter(|v| !v.is_empty())
     {
-        if weight == 1 {
-            row.words += 1;
-        }
-        let stem = lexical::stem(word);
-        if let Some(i) = terms.iter().position(|t| *t == word || *t == stem) {
-            row.freq[i] = row.freq[i].saturating_add(weight);
+        row.words += usize::from(weight == 1);
+        let folded;
+        let lower = if token
+            .bytes()
+            .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+        {
+            token
+        } else {
+            folded = token.to_lowercase();
+            folded.as_str()
+        };
+        let stem = lexical::stem(lower);
+        let prefix = support::prefix(token);
+        let base = if stem.len() >= 7 {
+            stem.strip_suffix("ing").or_else(|| stem.strip_suffix("ed"))
+        } else {
+            None
+        };
+        for (i, &term) in terms.iter().enumerate() {
+            if term == lower || term == stem || Some(term) == base {
+                row.freq[i] = row.freq[i].saturating_add(weight);
+            } else if prefix.is_some_and(|p| p.eq_ignore_ascii_case(term)) {
+                row.freq[i] = row.freq[i].saturating_add(1);
+            }
         }
     }
 }
 
 pub(super) fn scores(c: &Catalog, terms: &[&str]) -> Vec<usize> {
+    let content: Vec<_> = terms
+        .iter()
+        .copied()
+        .filter(|t| !matches!(*t, "only" | "even" | "though"))
+        .collect();
+    let terms = if content.len() >= 3 {
+        &content[..]
+    } else {
+        terms
+    };
     let mut rows = Vec::new();
     let mut df = [0usize; 16];
     let mut total = 0usize;
@@ -34,9 +66,9 @@ pub(super) fn scores(c: &Catalog, terms: &[&str]) -> Vec<usize> {
         .filter(|(_, f)| f.origin == "declared")
     {
         let mut row = Matches::default();
-        count(&f.item.title.to_lowercase(), 3, terms, &mut row);
-        count(&f.item.text.to_lowercase(), 1, terms, &mut row);
-        count(&f.item.path.to_lowercase(), 1, terms, &mut row);
+        count(&f.item.title, 3, terms, &mut row);
+        count(&f.item.text, 1, terms, &mut row);
+        count(&f.item.path, 1, terms, &mut row);
         for (freq, docs) in row.freq.iter().zip(&mut df) {
             *docs += usize::from(*freq > 0);
         }
@@ -59,9 +91,16 @@ pub(super) fn scores(c: &Catalog, terms: &[&str]) -> Vec<usize> {
             let tf = f64::from(freq);
             score += weight * tf * 2.2 / (tf + norm);
         }
+        // One repeated keyword should not dominate a multi-concept question.
+        if terms.len() >= 3 && row.freq.iter().filter(|&&n| n > 0).count() == 1 {
+            score *= 0.75;
+        }
         if score > 0. {
             out[i] = (score * 5.).round().clamp(1., 49.) as usize;
         }
+    }
+    if terms.len() >= 3 {
+        support::corroborate(c, &mut out);
     }
     out
 }

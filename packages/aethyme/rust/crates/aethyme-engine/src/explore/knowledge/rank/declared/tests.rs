@@ -64,3 +64,35 @@ fn search_exposes_a_verbatim_late_passage_and_preserves_the_read() {
     assert!(body.contains(excerpt) && excerpt.contains("warehouse balances"));
     assert_eq!(search(&c, "id", "read", 1)["citations"][0]["excerpt"], body);
 }
+
+#[test]
+fn guides_require_their_own_evidence_and_never_outrank_the_anchor() {
+    let mut c = Catalog::default();
+    for id in ["root", "guide", "unrelated", "indirect"] {
+        let mut f = entry(id, "Queue", "Worker");
+        f.item
+            .references
+            .insert(if id == "indirect" { "guide" } else { "root" }.into());
+        c.facts.push(f);
+    }
+    let mut scores = [30, 25, 0, 8];
+    support::corroborate(&c, &mut scores);
+    assert_eq!(scores, [30, 29, 0, 8]);
+    c.facts[0].item.historical = true;
+    let mut scores = [30, 0, 0, 0];
+    support::corroborate(&c, &mut scores);
+    assert_eq!(scores, [30, 0, 0, 0]);
+}
+
+#[test]
+fn component_matches_are_bounded_and_keep_literals() {
+    let mut m = Matches::default();
+    count(
+        "QueueWorker pairing queued Café",
+        1,
+        &["queue", "queueworker", "pair", "air", "café"],
+        &mut m,
+    );
+    assert_eq!(m.freq[..5], [1, 1, 1, 0, 1]);
+    assert_eq!(m.words, 4);
+}

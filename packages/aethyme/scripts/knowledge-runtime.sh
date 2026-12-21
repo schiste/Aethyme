@@ -2,11 +2,19 @@
 # Repository-local development profile. The native CLI and engine stay paired.
 set -euo pipefail
 unset CDPATH AETHYME_KNOWLEDGE_READ_SCOPE AETHYME_KNOWLEDGE_READ_SNAPSHOT
-bundle=$(cd -P "$(dirname "$0")/.." && pwd)
+dir=${0%/*}
+[[ "$dir" != "$0" ]] || dir=.
+bundle=$(cd -P "$dir/.." && pwd)
 native="$bundle/pair/aethyme"
 export PATH="$bundle/bin:$PATH" AETHYME_BIN="$bundle/bin/aethyme"
 # Protocol negotiation needs no repository data and grants no capability.
 if [[ $# == 2 && "$1" == hook && "$2" == __stream_protocol_v1 ]]; then
+    # Immutable bundles may pin the probe result after verifying the paired
+    # binary at installation. Older or unpinned bundles still negotiate.
+    if [[ -x "$native" && -f "$bundle/stream-v1" && "$(<"$bundle/stream-v1")" == aethyme-hook-stream-v1 ]]; then
+        printf '%s\n' aethyme-hook-stream-v1
+        exit 0
+    fi
     exec "$native" "$@"
 fi
 # Resolve both paths in one Git process. Ambiguous output never gets a grant.
