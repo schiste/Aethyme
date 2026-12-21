@@ -50,6 +50,12 @@ against one-shot requests at the same revision. Report queue delay separately
 from service time and name the worker count. A subsequent read in one process
 tree does not prove that the agent used the cited evidence.
 
+Before setting a precision target, compute the best possible result under
+the frozen labels. With one credit per relevant path, each query can earn
+at most min(k, distinct relevant paths) credits across k visible slots.
+Report unjudged slots and the ceiling. Preserve complementary spans when
+testing duplicate suppression. Keep the original judgments frozen.
+
 ## Setup
 
 ```bash
