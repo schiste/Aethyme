@@ -7,10 +7,14 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
 from broker_latency import (
+    MAX_BROKER_LATENCY_SESSIONS,
+    MAX_RETAINED_CLOSED_SESSIONS,
+    PLAYGROUND_CONFIG,
     assess,
     run_playground,
     parse_doctor_diagnostics,
@@ -650,6 +654,11 @@ class SessionScaleTests(unittest.TestCase):
         for count in (0, 65, True, 1.5, '2'):
             with self.subTest(count=count), self.assertRaises(ValueError):
                 validate_session_count(count)
+        config = tomllib.loads(PLAYGROUND_CONFIG)
+        self.assertGreaterEqual(
+            config['worktrees']['max_checkouts'],
+            MAX_BROKER_LATENCY_SESSIONS + MAX_RETAINED_CLOSED_SESSIONS,
+        )
 
     def test_status_diagnostics_leave_single_session_default_light(self):
         self.assertFalse(status_diagnostics_enabled(1))
