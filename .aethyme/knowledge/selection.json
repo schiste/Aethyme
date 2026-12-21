@@ -176,7 +176,7 @@
         "brief"
       ],
       "slug": "curation",
-      "title": "Preview and refresh reviewed public reading room selections"
+      "title": "Publish and refresh a selection of public source passages"
     },
     {
       "first": 342,
@@ -188,7 +188,7 @@
         "curation"
       ],
       "slug": "brief",
-      "title": "Agent briefs, pinned requests and governed editing"
+      "title": "Read a short task brief and follow its pinned citations"
     },
     {
       "first": 185,
@@ -353,7 +353,7 @@
         "public-read-boundary"
       ],
       "slug": "source-change-review",
-      "title": "Source changes"
+      "title": "When changed files require a knowledge review"
     },
     {
       "first": 16,
@@ -382,7 +382,7 @@
         "public-read-boundary"
       ],
       "slug": "source-ratification",
-      "title": "Authority"
+      "title": "Signed ratification of a product requirement or decision"
     },
     {
       "first": 31,
@@ -427,6 +427,127 @@
       "references": [],
       "slug": "retrieval-monitor",
       "title": "Retrieval monitor"
+    },
+    {
+      "first": 5,
+      "home": "agent-experience",
+      "id": "document_reading-room_2X44NZ1R4T",
+      "language": "en",
+      "last": 10,
+      "path": "packages/aethyme/docs/guides/reading-room.md",
+      "references": [
+        "public-read-boundary",
+        "reader-navigation"
+      ],
+      "slug": "reading-room",
+      "title": "What is the Reading Room and how do I open it in Chau7 Next?"
+    },
+    {
+      "first": 14,
+      "home": "agent-experience",
+      "id": "document_reader-navigation_EQN5QWA6ZJ",
+      "language": "en",
+      "last": 19,
+      "path": "packages/aethyme/docs/guides/reading-room.md",
+      "references": [
+        "brief"
+      ],
+      "slug": "reader-navigation",
+      "title": "Search, open, bookmark and review sources in Chau7"
+    },
+    {
+      "first": 23,
+      "home": "agent-experience",
+      "id": "document_reader-correction_0WXP23Y2AE",
+      "language": "en",
+      "last": 28,
+      "path": "packages/aethyme/docs/guides/reading-room.md",
+      "references": [
+        "editorial-service",
+        "signed-review"
+      ],
+      "slug": "reader-correction",
+      "title": "How to propose a correction in the isolated editor"
+    },
+    {
+      "first": 32,
+      "home": "delivery",
+      "id": "document_signed-review_6DV46B8XSA",
+      "language": "en",
+      "last": 37,
+      "path": "packages/aethyme/docs/guides/reading-room.md",
+      "references": [
+        "review-signature",
+        "source-ratification"
+      ],
+      "slug": "signed-review",
+      "title": "How to submit, ratify or return a rule for human review"
+    },
+    {
+      "first": 41,
+      "home": "quality",
+      "id": "document_reading-metrics_X2FGX0E6NM",
+      "language": "en",
+      "last": 46,
+      "path": "packages/aethyme/docs/guides/reading-room.md",
+      "references": [
+        "retrieval-evidence",
+        "retrieval-monitor"
+      ],
+      "slug": "reading-metrics",
+      "title": "Interpret precision, recall and grounding in Timing and quality"
+    },
+    {
+      "first": 76,
+      "home": "agent-experience",
+      "id": "document_hook-refresh_CHG2Q6A7WY",
+      "language": "en",
+      "last": 89,
+      "path": "packages/aethyme/docs/architecture/knowledge-service.md",
+      "references": [
+        "context"
+      ],
+      "slug": "hook-refresh",
+      "title": "When hook context is replaced, appended or suppressed"
+    },
+    {
+      "first": 91,
+      "home": "quality",
+      "id": "document_context-delivery_54273QWNH2",
+      "language": "en",
+      "last": 105,
+      "path": "packages/aethyme/docs/architecture/knowledge-service.md",
+      "references": [
+        "hook-refresh"
+      ],
+      "slug": "context-delivery",
+      "title": "Measure emitted context and diagnose missing hook deliveries"
+    },
+    {
+      "first": 371,
+      "home": "delivery",
+      "id": "document_review-signature_HTXBKD5V98",
+      "language": "en",
+      "last": 380,
+      "path": "packages/aethyme/docs/architecture/knowledge-service.md",
+      "references": [
+        "editorial-service"
+      ],
+      "slug": "review-signature",
+      "title": "Verify the detached human approval statement and signer"
+    },
+    {
+      "first": 384,
+      "home": "agent-experience",
+      "id": "document_domain-selection_9D160QGEQB",
+      "language": "en",
+      "last": 391,
+      "path": "packages/aethyme/docs/architecture/knowledge-service.md",
+      "references": [
+        "curation"
+      ],
+      "slug": "domain-selection",
+      "title": "Select subdomains and link components to requirements"
     }
   ],
   "domain": "aethyme",
