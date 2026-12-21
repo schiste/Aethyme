@@ -128,6 +128,13 @@ description: Use after repo-onboarding or Explore when moving from orientation i
   and require a telemetry hit in the smoke test. Measure a fresh-state
   control too.
 
+- For stdlib-only Python benchmark tests that execute generated
+  `#!{sys.executable}` helpers, use a compatible interpreter whose path has no
+  spaces when the prepared venv lives under a broker worktree path with spaces.
+  Keep `TMPDIR` in the session scratch; a helper can exit 126 before its code
+  runs even though the suite starts. Re-run the exact helper with both launch
+  paths before attributing that failure to product code.
+
 - For paired gate benchmarks, give every sample a fresh exact tree shared by
   both arms. Keep PATH and the tool environment stable so unrelated discovery
   caches behave normally. Count an avoided execution only when a reused verdict
