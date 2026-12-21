@@ -89,3 +89,19 @@ opens a window until the next delivery in that session. Only the first later
 submission counts, including verification runs. Missing outcomes stay unknown.
 Unmatched windows include sessions still in progress. Counts describe sequence
 only. They cannot establish that an agent used a record or that it helped.
+
+## Independent review
+
+In the same private workspace run
+`python -m aethyme_eval.retrieval.review_packet heldout.json baseline.json candidate.json`.
+Give the independent reviewer the worksheet and access to the pinned source.
+It lists paths in alphabetical order with blank grades and includes no ranks,
+prior grades or retrieved passages. The reviewer can add missing relevant paths.
+For each question, grade relevance from 0 to 3, identify each necessary claim,
+record exact evidence ranges and group claim IDs into acceptable answers as
+described in [retrieval](retrieval.md). Keep source paths and prompts private.
+
+Compare the completed judgments to the original under independent review.
+If labels or claims change, freeze a new task set before collecting new runs.
+A worksheet is neither a result set nor an attestation. Grounded qualification
+requires separately recorded answers, candidate lists and verified review provenance.
