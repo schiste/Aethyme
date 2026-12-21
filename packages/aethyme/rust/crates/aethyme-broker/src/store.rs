@@ -2891,6 +2891,7 @@ mod queue;
 #[path = "store/repository_binding.rs"]
 pub(crate) mod repository_binding;
 pub(crate) mod repository_identity;
+mod resource_owners;
 mod review;
 pub(crate) mod service_jobs;
 mod session_stacks;

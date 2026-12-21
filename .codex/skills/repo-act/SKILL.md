@@ -416,8 +416,11 @@ description: Use after repo-onboarding or Explore when moving from orientation i
   resolutions instead. Check the complete proposed diff and active-session and
   lease blockers before applying its exact digest; do not force past them.
 - Keep matching `.claude/skills` and `.codex/skills` files byte-identical when
-  editing a mirrored skill; compare the files locally and run the skill parity
-  test in GitHub build CI.
+  editing a mirrored skill; compare the files locally and run the focused
+  `skill_surface_parity::claude_and_codex_skill_trees_stay_byte_identical`
+  test on the exact release candidate before tagging. The fast release gates
+  do not execute this workspace test; also verify GitHub build CI on the
+  candidate head.
 - Before adding broker-owned persistent sidecars, verify each generated path
   matches `runtime_paths.rs` and the standard runtime `.gitignore` prefix. Add
   a regression from the path producer to the runtime-path classifier; keep

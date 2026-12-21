@@ -49,6 +49,10 @@ pub enum BlockerKind {
     ActionRequired,
 }
 
+#[cfg(test)]
+#[path = "blockers_perf_tests.rs"]
+mod perf_tests;
+
 impl BlockerKind {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -542,7 +546,7 @@ impl Broker {
                 && lease.repository == repository
                 && !sessions
                     .iter()
-                    .any(|(fp, _)| *fp == lease.worktree_fingerprint)
+                    .any(|(fp, _, _)| *fp == lease.worktree_fingerprint)
             {
                 let _span = crate::phase_telemetry::span("blockers_resource_lease_owners");
                 sessions = self.sessions_by_worktree_fingerprint(true)?;
@@ -551,18 +555,18 @@ impl Broker {
             if lease.repository != repository
                 && !sessions
                     .iter()
-                    .any(|(fp, _)| *fp == lease.worktree_fingerprint)
+                    .any(|(fp, _, _)| *fp == lease.worktree_fingerprint)
             {
                 continue;
             }
             let owner = sessions
                 .iter()
-                .find(|(fp, _)| *fp == lease.worktree_fingerprint)
-                .map(|(_, session)| session);
+                .find(|(fp, _, _)| *fp == lease.worktree_fingerprint)
+                .map(|(_, id, status)| (*id, *status));
             let holder_alive = lease
                 .holder_pid
                 .is_some_and(|pid| process_alive(i64::from(pid)));
-            let owner_closed = owner.is_some_and(|session| session.status.is_closed());
+            let owner_closed = owner.is_some_and(|(_, status)| status.is_closed());
             let safe = !holder_alive && owner_closed;
             let allocations = lease
                 .allocations
@@ -584,15 +588,12 @@ impl Broker {
                         None => String::new(),
                     },
                     match owner {
-                        Some(session) => format!(
-                            ", owned by session {} ({})",
-                            session.id,
-                            session.status.as_str()
-                        ),
+                        Some((id, status)) =>
+                            format!(", owned by session {} ({})", id, status.as_str()),
                         None => String::new(),
                     },
                 ),
-                session_id: owner.map(|session| session.id),
+                session_id: owner.map(|(id, _)| id),
                 clear: if safe {
                     format!(
                         "{UNBLOCK} {}",
@@ -1329,12 +1330,15 @@ impl Broker {
     fn sessions_by_worktree_fingerprint(
         &self,
         include_canonical: bool,
-    ) -> Result<Vec<(String, crate::Session)>, BrokerOpError> {
-        let mut sessions = self.store_ref().live_sessions()?;
-        sessions.extend(self.store_ref().cleaned_sessions()?);
+    ) -> Result<Vec<(String, i64, crate::SessionStatus)>, BrokerOpError> {
+        let sessions = self.store_ref().resource_owner_rows()?;
         let mut mapped = Vec::new();
         for session in sessions {
-            mapped.push((sha256_text(&session.worktree_path), session.clone()));
+            mapped.push((
+                sha256_text(&session.worktree_path),
+                session.id,
+                session.status,
+            ));
             if !include_canonical {
                 continue;
             }
@@ -1350,7 +1354,11 @@ impl Broker {
                 std::time::Duration::ZERO,
             );
             if let Ok(canonical) = std::fs::canonicalize(&session.worktree_path) {
-                mapped.push((sha256_text(&canonical.to_string_lossy()), session));
+                mapped.push((
+                    sha256_text(&canonical.to_string_lossy()),
+                    session.id,
+                    session.status,
+                ));
             }
         }
         Ok(mapped)
@@ -1860,8 +1868,8 @@ mod tests {
         let fingerprints = |id: i64| {
             mapped
                 .iter()
-                .filter(|(_, session)| session.id == id)
-                .map(|(fingerprint, _)| fingerprint.clone())
+                .filter(|(_, session_id, _)| *session_id == id)
+                .map(|(fingerprint, _, _)| fingerprint.clone())
                 .collect::<Vec<_>>()
         };
         assert_eq!(
@@ -1892,11 +1900,11 @@ mod tests {
         assert!(
             plain
                 .iter()
-                .any(|(fingerprint, _)| *fingerprint == sha256_text(&present.worktree_path)),
+                .any(|(fingerprint, _, _)| *fingerprint == sha256_text(&present.worktree_path)),
             "the recorded path digest is always present"
         );
         assert!(
-            !plain.iter().any(|(fingerprint, _)| *fingerprint
+            !plain.iter().any(|(fingerprint, _, _)| *fingerprint
                 == sha256_text(&canonical.to_string_lossy())
                 && *fingerprint != sha256_text(&present.worktree_path)),
             "no canonical-only digest without include_canonical"
@@ -1906,6 +1914,59 @@ mod tests {
             counts.get("blockers_resource_lease_owner_canonicalized"),
             None,
             "{counts:?}"
+        );
+
+        broker
+            .store()
+            .set_session_status(missing.id, crate::SessionStatus::Closed, None)
+            .unwrap();
+        let closed = broker.sessions_by_worktree_fingerprint(false).unwrap();
+        assert_eq!(
+            closed
+                .iter()
+                .find(|(_, id, _)| *id == missing.id)
+                .map(|(_, _, status)| *status),
+            Some(crate::SessionStatus::Closed)
+        );
+        broker
+            .store()
+            .set_session_status(missing.id, crate::SessionStatus::Cleaned, None)
+            .unwrap();
+        let cleaned = broker.sessions_by_worktree_fingerprint(false).unwrap();
+        assert_eq!(
+            cleaned
+                .iter()
+                .find(|(_, id, _)| *id == missing.id)
+                .map(|(_, _, status)| *status),
+            Some(crate::SessionStatus::Cleaned)
+        );
+
+        // A path may be reused after cleanup. The live owner must win over
+        // the older cleaned record when a lease names that path's digest.
+        let reused = broker
+            .store()
+            .register_session(&crate::types::NewSession {
+                worktree_path: missing.worktree_path.clone(),
+                branch: "agent/reused".into(),
+                origin: crate::SessionOrigin::Adopted,
+                task: Some("reused checkout".into()),
+                diff_base: None,
+                adoption_base: None,
+                adopted_head: None,
+                repository_contract: None,
+                pid: None,
+                command: None,
+                log_path: None,
+                agent_identity: None,
+            })
+            .unwrap();
+        let reused_mapping = broker.sessions_by_worktree_fingerprint(false).unwrap();
+        assert_eq!(
+            reused_mapping
+                .iter()
+                .find(|(fingerprint, _, _)| *fingerprint == sha256_text(&missing.worktree_path))
+                .map(|(_, id, status)| (*id, *status)),
+            Some((reused.id, crate::SessionStatus::Active))
         );
     }
 

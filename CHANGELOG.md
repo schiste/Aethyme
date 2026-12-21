@@ -4,6 +4,26 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.281] - 2026-12-20
+
+Broker status uses the narrower lease-owner lookup introduced in the previous tagged candidate.
+
+### Performance
+
+- **Resource lease owner lookup reads only needed session fields** (#2529). In an isolated Playground with 18,000 recorded sessions, median lookup fell from 180.0 ms to 158.5 ms across eight paired rounds. Owner status, live-session priority and canonical-path fallback are preserved.
+
+### Fixed
+
+- **Claude and Codex project skill guidance stays in sync** (#2531). The mirrored broker and repo-act guidance is byte-identical, and release guidance now calls for the focused parity test on the exact candidate before tagging.
+
+## [0.8.280] - 2026-12-20
+
+Broker status identifies quarantined resource lease owners with less work.
+
+### Performance
+
+- **Resource lease owner lookup reads only needed session fields** (#2529). In an isolated Playground with 18,000 recorded sessions, median lookup fell from 180.0 ms to 158.5 ms across eight paired rounds. Owner status, live-session priority and canonical-path fallback are preserved.
+
 ## [0.8.279] - 2026-12-19
 
 Landed sessions with a lost command result close at full speed.
