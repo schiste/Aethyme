@@ -81,11 +81,13 @@ pub(super) fn search(c: &Catalog, request: &str, op: &str, limit: usize) -> Valu
     if seeds.is_empty() && matches!(op, "reading-list" | "impact" | "why" | "neighborhood") {
         ranked.sort_by_key(|&(i, n, _)| (c.facts[i].item.historical, std::cmp::Reverse(n), i));
         seeds.extend(ranked.iter().take(3).map(|r| r.0));
-        // Preserve the best direct answer before adding neighbours to a task brief.
-        if op == "reading-list"
-            && let Some(first) = ranked.first_mut()
-        {
-            first.1 = first.1.max(80);
+        // A task brief has three slots. Preserve the relative relevance of all
+        // text seeds above graph-only neighbours, which score at most 62.
+        // Exact ID and alias searches still expand from their explicit seeds.
+        if op == "reading-list" {
+            for (_, score, _) in ranked.iter_mut().take(3) {
+                *score += 64;
+            }
         }
     }
     let walk = walk::expand(c, &seeds, op);

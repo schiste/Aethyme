@@ -55,3 +55,18 @@ fn bounded_and_historical_walks_do_not_infer_current_dependencies() {
     assert!(walk.truncated);
     assert!(expand(&c, &BTreeSet::from([0]), "read").via.is_empty());
 }
+
+#[test]
+fn task_briefs_keep_direct_matches_ahead_of_related_pages() {
+    let mut c = graph();
+    c.facts[0].item.title = "queue retries and limits".into();
+    c.facts[3].item.title = "queue retries".into();
+    c.facts[5].item.title = "limits".into();
+    let result = rank::search(&c, "queue retries limits", "reading-list", 3);
+    let rows = result["citations"].as_array().unwrap();
+    let ids: Vec<_> = rows.iter().map(|row| row["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["root", "peer", "other"]);
+    let single = rank::search(&c, "root", "reading-list", 3);
+    assert_eq!(single["citations"][0]["id"], "root");
+    assert_eq!(single["citations"][1]["via"]["hops"], 1);
+}
