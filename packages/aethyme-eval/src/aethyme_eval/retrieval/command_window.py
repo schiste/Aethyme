@@ -28,6 +28,7 @@ COMMANDS = (
     "sync",
     "push",
     "commit",
+    "resources.run",
 )
 
 
@@ -41,6 +42,25 @@ def measure(row, counts, samples):
     code = row.get("exit")
     counts["unknown_exit"] += type(code) is not int
     counts["nonzero_exit"] += type(code) is int and code != 0
+    if type(code) is int and code != 0:
+        # Keep identifiers, error text and unrecognized reasons out of shared summaries.
+        reason = row.get("outcome_reason")
+        if reason in (
+            "gate_failed",
+            "session_push_refused",
+            "failed_unclassified",
+            "refused_unclassified",
+        ):
+            counts["reason_" + reason] += 1
+        else:
+            counts["reason_other"] += 1
+    request = row.get("knowledge_request")
+    if isinstance(request, dict):
+        status = request.get("status")
+        if status in ("partial", "stale", "denied", "invalid", "cancelled", "ok"):
+            counts["request_" + status] += 1
+        else:
+            counts["request_other"] += 1
     trace = row.get("knowledge_trace")
     counts["traced"] += isinstance(trace, str) and bool(trace)
     cov = row.get("knowledge_coverage")

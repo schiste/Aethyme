@@ -30,7 +30,7 @@ def test_window_separates_trials_without_exposing_private_content():
         row,
         row | {"ts": 2},
         row | {"session_id": 2},
-        row | {"command": "secret", "knowledge_trace": None, "exit": 4},
+        row | {"command": "secret", "knowledge_trace": None, "exit": 4, "outcome_reason": "secret"},
         None,
     ]
     r = scan(map(json.dumps, lines), 1, 2, "1", [json.dumps(known)])
@@ -38,6 +38,7 @@ def test_window_separates_trials_without_exposing_private_content():
     assert r["repeated_known_ids"] == 1 and r["host_coverage"] is None
     assert r["groups"]["known_trial/" + cmd]["counts"]["balanced_positive"] == 2
     assert r["groups"]["unclassified/other"]["counts"]["nonzero_exit"] == 1
+    assert r["groups"]["unclassified/other"]["counts"]["reason_other"] == 1
     assert "secret" not in json.dumps(r)
     with pytest.raises(ValueError):
         scan([], 2, 1)
