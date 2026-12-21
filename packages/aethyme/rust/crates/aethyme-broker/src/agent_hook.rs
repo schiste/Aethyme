@@ -158,9 +158,16 @@ fn run_with_optional_build_banner(args: &[String], running_build_banner: Option<
     let event_json: serde_json::Value =
         serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null);
 
+    let mut resolved = None;
     let outcome = {
         let _span = crate::phase_telemetry::span("hook_dispatch");
-        decide(event, repo.as_deref(), &event_json, running_build_banner)
+        decide(
+            event,
+            repo.as_deref(),
+            &event_json,
+            running_build_banner,
+            &mut resolved,
+        )
     };
     let (bytes, delivery) = match outcome {
         Some(outcome) => {
@@ -188,7 +195,15 @@ fn run_with_optional_build_banner(args: &[String], running_build_banner: Option<
         None => (0, "unavailable"),
     };
     if let Some((started, spans)) = measurement {
-        crate::cli::record_hook_metric(repo.as_deref(), event, started, bytes, delivery, &spans);
+        crate::cli::record_hook_metric(
+            repo.as_deref(),
+            event,
+            started,
+            bytes,
+            delivery,
+            &spans,
+            resolved,
+        );
     }
     0
 }
@@ -216,6 +231,7 @@ fn decide(
     repo: Option<&str>,
     event_json: &serde_json::Value,
     running_build_banner: Option<&str>,
+    resolved: &mut Option<(std::path::PathBuf, i64)>,
 ) -> Option<HookOutcome> {
     let cwd = match repo {
         Some(path) => std::path::PathBuf::from(path),
@@ -284,6 +300,15 @@ fn decide(
     };
     let canonical = std::fs::canonicalize(&cwd).unwrap_or(cwd);
     let session = current_session(&mut broker, &canonical);
+    // Reuse only the exact live checkout found by this invocation. Nested,
+    // missing and closed sessions retain the normal metric discovery path.
+    if matches!(event, HookEvent::UserPromptSubmit | HookEvent::SessionStart)
+        && let Some(s) = session.as_ref()
+        && !s.status.is_closed()
+        && std::path::Path::new(&s.worktree_path) == canonical
+    {
+        *resolved = Some((broker.main_root().to_path_buf(), s.id));
+    }
 
     let outcome = match event {
         HookEvent::SessionStart => {
@@ -2174,6 +2199,7 @@ mod tests {
                 Some("/checkout-that-does-not-exist"),
                 &serde_json::json!({"tool_name": "Read", "tool_input": {"file_path": "/file"}}),
                 None,
+                &mut None,
             ),
             Some(HookOutcome::Silent)
         );

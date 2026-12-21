@@ -53,9 +53,19 @@ pub(super) fn capture(op: &str, reply: &Value) {
         .or_else(|| result["citations"].as_array());
     let mut sample = json!({"schema_version":1,"operation":op,"status":status});
     if let Some(rows) = hits {
+        sample["projection"] = super::evidence::projection(rows);
         sample["citations"] = json!(rows.len());
         sample["omitted"] = json!(result["omitted"].as_u64().unwrap_or_default());
         sample["citation_bytes"] = json!(rows.iter().map(|r| r.to_string().len()).sum::<usize>());
+    }
+    if let Some(stages) = super::evidence::take() {
+        sample["ranking"] = stages;
+    }
+    if result["trust_policy"]["degraded"] == true {
+        sample["navigation_only"] = json!(true);
+    }
+    if reply["next_cursor"].is_number() {
+        sample["more_pages"] = json!(true);
     }
     SAMPLE.set(Some(sample));
 }

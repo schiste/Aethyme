@@ -44,6 +44,7 @@ pub(super) fn update(
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
     let intent = delivery::intent(broker, session, event);
+    drop(aethyme_engine::knowledge_service::evidence::take());
     let mut view = scope(session, &intent)?;
     let (state, changed) = delta(&previous, &mut view, fresh);
     delivery::measure(&state, &view, changed);
@@ -64,13 +65,18 @@ pub(super) fn update(
 // Only a prefix-preserving extension of the same revision can be appended.
 // A new agent, removed claim, changed applicability or stale branch needs a reset.
 fn delta(previous: &Value, view: &mut Value, fresh: bool) -> (Value, bool) {
-    let rows = view["untrusted_evidence"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+    let rows = match view["untrusted_evidence"].take() {
+        Value::Array(rows) => rows,
+        _ => Vec::new(),
+    };
+    let mut sizes = Vec::with_capacity(rows.len());
     let digests = rows
         .iter()
-        .map(|row| Value::String(format!("{:x}", Sha256::digest(row.to_string().as_bytes()))))
+        .map(|row| {
+            let encoded = row.to_string();
+            sizes.push(encoded.len());
+            Value::String(format!("{:x}", Sha256::digest(encoded.as_bytes())))
+        })
         .collect::<Vec<_>>();
     let state = json!({"revision":view["revision"],"status":view["status"],"rows":digests,"omitted":view["omitted"]});
     let prior = previous["rows"].as_array();
@@ -78,23 +84,24 @@ fn delta(previous: &Value, view: &mut Value, fresh: bool) -> (Value, bool) {
         || previous["revision"] != view["revision"]
         || previous["status"] != view["status"]
         || prior.is_none_or(|old| !digests.starts_with(old));
-    let selected_bytes = rows.iter().map(|row| row.to_string().len()).sum::<usize>();
+    let selected_bytes = sizes.iter().sum::<usize>();
+    let mut included_bytes = 0;
     let selected = rows
         .into_iter()
-        .zip(&digests)
-        .filter_map(|(row, digest)| {
-            (replace || !prior.is_some_and(|seen| seen.contains(digest))).then_some(row)
+        .zip(sizes)
+        .enumerate()
+        .filter_map(|(i, (row, size))| {
+            if !replace && prior.is_some_and(|seen| i < seen.len()) {
+                return None;
+            }
+            included_bytes += size;
+            Some(row)
         })
         .collect::<Vec<_>>();
     let changed = replace || !selected.is_empty() || previous["omitted"] != view["omitted"];
     view["mode"] = json!(if replace { "replace" } else { "append" });
     view["selected_bytes"] = json!(selected_bytes);
-    view["bytes"] = json!(
-        selected
-            .iter()
-            .map(|row| row.to_string().len())
-            .sum::<usize>()
-    );
+    view["bytes"] = json!(included_bytes);
     view["untrusted_evidence"] = Value::Array(selected);
     (state, changed)
 }

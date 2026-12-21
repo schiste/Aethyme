@@ -125,6 +125,7 @@ pub(super) fn search(c: &Catalog, request: &str, op: &str, limit: usize) -> Valu
             }
         }
     }
+    let matched = ranked.len();
     let walk = walk::expand(c, &seeds, op);
     for (&index, &(_, depth, _)) in &walk.via {
         ranked.push((
@@ -167,6 +168,8 @@ pub(super) fn search(c: &Catalog, request: &str, op: &str, limit: usize) -> Valu
     let mut results = Vec::new();
     let mut omitted = 0;
     let mut declared = 0;
+    let mut over_limit = 0;
+    let mut over_bytes = 0;
     for (index, _, basis) in ranked {
         let f = &c.facts[index];
         let key = if f.item.id.is_empty() {
@@ -178,6 +181,7 @@ pub(super) fn search(c: &Catalog, request: &str, op: &str, limit: usize) -> Valu
             continue;
         }
         if results.len() >= limit {
+            over_limit += 1;
             omitted += 1;
             continue;
         }
@@ -222,6 +226,7 @@ pub(super) fn search(c: &Catalog, request: &str, op: &str, limit: usize) -> Valu
         );
         let bytes = row.to_string().len();
         if used + bytes > 8192 {
+            over_bytes += 1;
             omitted += 1;
             continue;
         }
@@ -229,6 +234,15 @@ pub(super) fn search(c: &Catalog, request: &str, op: &str, limit: usize) -> Valu
         declared += usize::from(f.authoritative);
         results.push(row);
     }
+    crate::knowledge_service::evidence::ranked(
+        c.facts.len(),
+        matched,
+        walk.via.len(),
+        walk.truncated,
+        &results,
+        over_bytes,
+        over_limit,
+    );
     let trust = super::super::TrustPolicy {
         safe_to_use_as_answer: false,
         safe_to_use_as_navigation: !results.is_empty(),

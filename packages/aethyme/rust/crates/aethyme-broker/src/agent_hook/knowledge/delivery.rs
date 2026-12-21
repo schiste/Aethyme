@@ -42,7 +42,14 @@ pub(super) fn measure(state: &Value, view: &Value, changed: bool) {
     if std::env::var("AETHYME_KNOWLEDGE_M0").as_deref() != Ok("1") {
         return;
     }
-    crate::phase_telemetry::attach("knowledge_delivery", sample(state, view, changed));
+    let mut event = sample(state, view, changed);
+    if let Some(stages) = aethyme_engine::knowledge_service::evidence::take() {
+        event["ranking"] = stages;
+    }
+    if let Some(rows) = view["untrusted_evidence"].as_array() {
+        event["projection"] = aethyme_engine::knowledge_service::evidence::projection(rows);
+    }
+    crate::phase_telemetry::attach("knowledge_delivery", event);
 }
 
 pub(super) fn sample(state: &Value, view: &Value, changed: bool) -> Value {

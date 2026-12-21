@@ -8,6 +8,7 @@ pub(crate) mod curate;
 mod dispatch;
 mod editorial;
 mod enrollment;
+pub mod evidence;
 mod meter;
 pub use meter::{Observer, observed};
 mod transport;
@@ -78,6 +79,7 @@ fn process(root: &Path, write_authorized: bool, decode: impl FnOnce() -> Option<
     let Some(input) = decode() else {
         return error("invalid");
     };
+    drop(evidence::take());
     let start = std::time::Instant::now();
     let before = crate::phase_spans::completed_count();
     let operation = input

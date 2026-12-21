@@ -1,5 +1,6 @@
 //! Command telemetry: the allowlisted command label and the outcome and timing records.
 
+mod evidence;
 mod knowledge;
 pub use knowledge::run_knowledge;
 use std::cell::RefCell;
@@ -695,6 +696,7 @@ pub(super) fn command_metric_line(
             .or_insert(crate::exit_status::fallback_reason_for_exit(exit).into());
     }
     if aethyme_engine::phase_spans::coverage::enabled() {
+        evidence::attach(&mut details);
         let terminal = match (label, exit) {
             (name, _) if name.starts_with("knowledge.") => match details
                 .get("knowledge_request")
@@ -749,8 +751,31 @@ pub(crate) fn record_hook_metric(
     output_bytes: u64,
     delivery: &'static str,
     spans: &crate::phase_telemetry::Recorder,
+    resolved: Option<(std::path::PathBuf, i64)>,
 ) {
     let args = ["hook".into(), event.as_str().into()];
+    if let Some((main, id)) = resolved
+        && let Some(label) = safe_command_surface(&args)
+    {
+        let ended = std::time::Instant::now();
+        let mut fields = with_spans(Default::default(), spans);
+        fields.insert("hook_delivery".into(), delivery.into());
+        fields.insert("hook_session_reused".into(), true.into());
+        if let Some(cpu) = process_cpu_ms() {
+            fields.insert("cpu_ms".into(), cpu);
+        }
+        append_command_metric(
+            &main,
+            &label,
+            (ended - started).as_millis() as i64,
+            0,
+            output_bytes,
+            Some(id),
+            spans.attribution(started, ended),
+            fields,
+        );
+        return;
+    }
     let cwd = repo.map_or_else(std::env::current_dir, |path| Ok(path.into()));
     if matches!(
         event,
@@ -830,6 +855,18 @@ pub(super) fn with_spans(
     // fields; one the command attached itself under the same name wins.
     for (name, value) in spans.attachments() {
         fields.entry(name).or_insert(value);
+    }
+    if aethyme_engine::phase_spans::coverage::enabled() {
+        let mut micros = spans.totals_micros();
+        micros.retain(|name, _| {
+            name.starts_with("knowledge_")
+                || name.starts_with("store_")
+                || name == "broker_open"
+                || name == "hook_dispatch"
+        });
+        if !micros.is_empty() {
+            fields.insert("knowledge_phase_us".into(), serde_json::json!(micros));
+        }
     }
     let (millis, counts) = spans.totals();
     if millis.is_empty() {

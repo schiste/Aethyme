@@ -11,4 +11,10 @@ bundle=$(cd -P "$(dirname "$entry")" && pwd)
 common=$(git rev-parse --path-format=absolute --git-common-dir)
 [[ "$common" -ef "$(cat "$bundle/common-dir")" ]] || { echo 'Outside the trial repository.' >&2; exit 2; }
 export PATH="$bundle/bin:$PATH" AETHYME_BIN="$bundle/bin/aethyme"
+# One correlation handle per launched agent process tree, never derived from content.
+unset AETHYME_KNOWLEDGE_TRACE
+if command -v uuidgen >/dev/null 2>&1; then
+    trace=$(uuidgen 2>/dev/null || true)
+    if [[ -n "$trace" ]]; then export AETHYME_KNOWLEDGE_TRACE="$trace"; fi
+fi
 exec "$@"
