@@ -279,14 +279,19 @@ description: Use after repo-onboarding or Explore when moving from orientation i
   end-to-end or network time. Use the existing non-gating performance workflow
   before adding builds.
 - For full-status tail comparisons, match active path leases; lease-request
-  counts, requester/holder diversity and active-holder overlap; event payload
-  bytes and database page footprint; retained operation/queue history; live
-  and retained session/worktree state; and JSON output bytes. Verify seeded
+  counts, requester/holder diversity, active-holder overlap, and the number of
+  request holders with recent lease-release events; event-kind distribution,
+  payload bytes and database page footprint; retained operation/queue history;
+  live and retained session/worktree state; and JSON output bytes. Verify seeded
   lease and liveness counts in the CLI result and retain phase telemetry for
-  those same calls. A freshly packed Playground can remain faster even when
-  row counts match. If an unrelated doctor check times out, preserve completed
-  status receipts and report that failure separately. State unmatched workload
-  dimensions when the phases still diverge.
+  those same calls. Read each command-metric row from the fixture's explicit
+  repository root before its temporary checkout is removed; a linked worktree
+  may sit below an extra repository-identity directory. Keep the first call
+  after seeding distinct from warmed calls when comparing phase timings.
+  A freshly packed Playground can remain faster even when row counts match.
+  If an unrelated doctor check times out, preserve completed status receipts
+  and report that failure separately. State unmatched workload dimensions
+  when the phases still diverge.
 - When adding non-Rust controls to a fast lane, verify that mixed and full
   changes also execute them. Test positive fast-lane and negative/full-lane
   classification cases; a green Rust suite does not establish that the

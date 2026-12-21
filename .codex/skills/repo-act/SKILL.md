@@ -279,9 +279,10 @@ description: Use after repo-onboarding or Explore when moving from orientation i
   end-to-end or network time. Use the existing non-gating performance workflow
   before adding builds.
 - For full-status tail comparisons, match active path leases; lease-request
-  counts, requester/holder diversity and active-holder overlap; event payload
-  bytes and database page footprint; retained operation/queue history; live
-  and retained session/worktree state; and JSON output bytes. Verify seeded
+  counts, requester/holder diversity, active-holder overlap, and the number of
+  request holders with recent lease-release events; event-kind distribution,
+  payload bytes and database page footprint; retained operation/queue history;
+  live and retained session/worktree state; and JSON output bytes. Verify seeded
   lease and liveness counts in the CLI result and retain phase telemetry for
   those same calls. Read each command-metric row from the fixture's explicit
   repository root before its temporary checkout is removed; a linked worktree
