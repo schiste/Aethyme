@@ -1,6 +1,6 @@
 # Broker latency budgets
 
-Last Updated: 2026-11-19
+Last Updated: 2026-12-21
 
 The machine-readable source is
 [`broker-budgets.json`](../../../aethyme-eval/benchmarks/performance/broker-budgets.json).
@@ -125,6 +125,27 @@ unbudgeted diagnostic. Released records remain excluded from that command's
 normal output; the history still exercises its database read path. Setup and
 seeding are outside the timing samples.
 
+## Opt-in active path lease scale
+
+Pass `--active-path-leases N` (1 through 12,000) to model a repository whose
+full broker status reports many active path leases. This enables full-status
+diagnostics even with one session. The runner first makes a public explicit
+claim, then inserts the remaining synthetic implicit leases in one checked
+transaction in its disposable Playground database. It verifies the fixture
+sessions, table columns, active row count, foreign keys and SQLite integrity
+before timing. Each full-status sample must report exactly N lease and
+lease-liveness rows; its UTF-8 output byte count is retained in `workload.json`
+and `report.json`. The fixture's selected full-status command metrics
+are projected into `status-metrics.json` with timings, counts, outcome and
+byte size; the runner refuses missing or mismatched telemetry. Zero remains
+the default and does not seed leases.
+
+Use the recorded output bytes and phase timings to check whether the
+Playground resembles the repository being diagnosed. A matching lease count
+alone does not match session ages, historical events, retained worktrees or
+host contention. This is diagnostic only; it does not change the four warning
+budgets or establish a production speedup.
+
 ### Report schema 2
 
 `report.json` now declares `schema_version: 2`. Existing `results` retain the
@@ -142,7 +163,9 @@ the requested session count, successful session/worktree creations and observed
 active, idle and stale session states. It also records requested and actual aged
 released counts, seeding status and, when enabled,
 `aged_host_resource_history` with actual fixture lease counts and the seeding
-method. `commands.json` retains setup and sample receipts, with the release
+method. The opt-in path-lease workload adds its seeded count, kind distribution,
+fixture method and full-status output byte counts. `commands.json` retains
+setup and sample receipts, with the release
 grant token redacted. These fields describe synthetic fixture state, not the
 operator's repository or real production load.
 
