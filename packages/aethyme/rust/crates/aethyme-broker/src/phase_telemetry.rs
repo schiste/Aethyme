@@ -62,37 +62,8 @@ struct Accumulated {
     next_thread_id: u64,
 }
 
+mod intervals;
 impl Accumulated {
-    fn thread_key(&mut self, thread_id: ThreadId) -> u64 {
-        if let Some(id) = self.thread_ids.get(&thread_id) {
-            return *id;
-        }
-        let id = self.next_thread_id;
-        self.next_thread_id = self.next_thread_id.saturating_add(1);
-        self.thread_ids.insert(thread_id, id);
-        id
-    }
-
-    fn parent_for_thread(&self, thread_id: u64) -> Option<u64> {
-        self.open
-            .iter()
-            .filter(|(_, span)| span.thread_id == Some(thread_id))
-            .max_by_key(|(id, span)| (span.started, **id))
-            .map(|(id, _)| *id)
-    }
-
-    fn add_latency_interval(&mut self, interval: RecordedInterval) {
-        if !self.latency_enabled {
-            return;
-        }
-        self.latency_span_count = self.latency_span_count.saturating_add(1);
-        if self.latency_intervals.len() >= crate::latency_attribution::MAX_RECORDED_SPANS {
-            self.latency_dropped_spans = self.latency_dropped_spans.saturating_add(1);
-            return;
-        }
-        self.latency_intervals.push(interval);
-    }
-
     /// See [`add_keyed`]; under the caller's lock, in this recorder.
     fn add_keyed(&mut self, name: &'static str, key: &str, elapsed: Duration) {
         let millis = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
@@ -160,33 +131,7 @@ pub(crate) struct OpenSpan {
 #[derive(Clone)]
 pub(crate) struct Recorder(Arc<Mutex<Accumulated>>, Option<u64>);
 
-impl Default for Recorder {
-    fn default() -> Self {
-        Self::with_latency_attribution(crate::latency_attribution::enabled())
-    }
-}
-
-impl Recorder {
-    fn with_latency_attribution(enabled: bool) -> Self {
-        let accumulated = Accumulated {
-            latency_enabled: enabled,
-            ..Accumulated::default()
-        };
-        Self(Arc::new(Mutex::new(accumulated)), None)
-    }
-
-    fn parent_for_current_thread(&self) -> Option<u64> {
-        let Ok(mut accumulated) = self.0.lock() else {
-            return self.1;
-        };
-        if !accumulated.latency_enabled {
-            return self.1;
-        }
-        let thread_id = accumulated.thread_key(std::thread::current().id());
-        accumulated.parent_for_thread(thread_id).or(self.1)
-    }
-}
-
+mod recorder;
 thread_local! {
     static ACTIVE: std::cell::RefCell<Option<Recorder>> = const { std::cell::RefCell::new(None) };
 }
@@ -736,60 +681,8 @@ impl Recorder {
         }
         attribution
     }
-
-    /// Milliseconds and occurrence counts per span, by name.
-    pub(crate) fn totals(&self) -> (BTreeMap<String, u64>, BTreeMap<String, u64>) {
-        let Ok(accumulated) = self.0.lock() else {
-            return Default::default();
-        };
-        let totals = &accumulated.totals;
-        let millis = totals
-            .iter()
-            .map(|(name, total)| (name.to_string(), total.micros / 1000))
-            .collect();
-        let counts = totals
-            .iter()
-            .map(|(name, total)| (name.to_string(), total.count))
-            .collect();
-        (millis, counts)
-    }
-
-    /// Microseconds per span, by name; for harnesses that need finer than
-    /// [`Recorder::totals`]'s milliseconds.
-    #[cfg(test)]
-    pub(crate) fn totals_micros(&self) -> BTreeMap<String, u64> {
-        let Ok(accumulated) = self.0.lock() else {
-            return Default::default();
-        };
-        accumulated
-            .totals
-            .iter()
-            .map(|(name, total)| (name.to_string(), total.micros))
-            .collect()
-    }
-
-    /// The structured fields attached with [`attach`], by name.
-    pub(crate) fn attachments(&self) -> BTreeMap<String, serde_json::Value> {
-        let Ok(accumulated) = self.0.lock() else {
-            return BTreeMap::new();
-        };
-        let mut attachments: BTreeMap<String, serde_json::Value> = accumulated
-            .attachments
-            .iter()
-            .map(|(name, value)| (name.to_string(), value.clone()))
-            .collect();
-        if !accumulated.distinct.is_empty() {
-            let counts: BTreeMap<&str, usize> = accumulated
-                .distinct
-                .iter()
-                .map(|(name, ids)| (*name, ids.len()))
-                .collect();
-            attachments.insert("phase_distinct_counts".into(), serde_json::json!(counts));
-        }
-        attachments
-    }
 }
-
+mod totals;
 #[cfg(test)]
 mod tests {
     use super::*;

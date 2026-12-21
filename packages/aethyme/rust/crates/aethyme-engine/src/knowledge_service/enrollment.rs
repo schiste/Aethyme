@@ -35,38 +35,8 @@ pub(super) fn isolated(root: &Path) -> bool {
         .is_ok_and(|o| o.status.success() && o.stdout == b"\n")
 }
 
-fn entropy() -> Option<[u8; 10]> {
-    #[cfg(unix)]
-    {
-        use std::io::Read;
-        let mut bytes = [0; 10];
-        std::fs::File::open("/dev/urandom")
-            .ok()?
-            .read_exact(&mut bytes)
-            .ok()?;
-        Some(bytes)
-    }
-    #[cfg(not(unix))]
-    {
-        None
-    }
-}
-
-pub(super) fn allocate(
-    kind: Kind,
-    slug: &str,
-    used: &mut BTreeSet<String>,
-) -> Result<String, &'static str> {
-    domains::allocate(kind, slug, used, entropy)
-        .map(|(id, _)| id)
-        .map_err(|e| {
-            if e == domains::Error::Invalid {
-                "invalid"
-            } else {
-                "unavailable"
-            }
-        })
-}
+mod identity;
+pub(super) use identity::allocate;
 
 fn execute(root: &Path, mode: &str, args: &[String]) -> Result<Value, &'static str> {
     if !isolated(root) {
