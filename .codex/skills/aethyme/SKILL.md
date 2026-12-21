@@ -40,6 +40,11 @@ allowed by the frozen judgments at the chosen cutoff. Flag questions that
 lost relevant results. Time changed and repeated prompts separately on the
 same checkout, checking the recorded delivery mode before counting a pair.
 
+Score the first visible citation slots separately from the first distinct
+source paths. Report repeated slots and unjudged results. Once individual
+failures guide a ranking change, use that set for regression checks only.
+Reserve a fresh, independently judged set for release qualification.
+
 ## Setup
 
 ```bash
