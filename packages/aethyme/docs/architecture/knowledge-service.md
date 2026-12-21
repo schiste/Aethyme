@@ -305,7 +305,7 @@ A mismatched candidate or base refuses the operation. An unchanged selection
 returns `unchanged`. Existing records outside the selection remain in place.
 Omission cannot retract prior publication or remove Git history.
 
-Each request accepts up to 16 records and 64 KiB of input. Each selection
+Each request accepts up to 64 records and 64 KiB of input. Each selection
 covers 1–80 inclusive lines and up to 4 KiB in one regular committed Markdown
 file of at most 256 KiB. Hidden components, symlinks, traversal, missing lines,
 binary control characters and unresolved references are refused. The command
@@ -378,3 +378,19 @@ read-only. Use the manifest revision and record ID from the brief.
 
 Remove the editor root and restart to disable edits. Keep the signature and
 review evidence externally. An approved proposal grants no release authority.
+
+## Typed public selections
+
+Use a root domain and up to 16 subdomains per selection. Each subdomain
+has a unique slug, an optional parent slug (default root) and an ID returned
+by preview. Names are local to the selection. Preserve IDs on refresh.
+A document may set home to a domain slug and kind to document, concept,
+capability, component, requirement or decision. References use record slugs
+across the selection. All remain public advisory drafts. A preview cannot
+move an existing record, reparent a domain, approve a decision or publish
+test results. Every selected passage comes from the same Git commit.
+
+The health inventory counts visible resources once, even with multiple
+editions. It reports kinds, populated domains, drafts, advisory records and
+source pins separately. A pin identifies a citation location. Check the
+excerpt before reuse. Only qualified authority contributes to current.

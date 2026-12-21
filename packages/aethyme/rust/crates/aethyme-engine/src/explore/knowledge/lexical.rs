@@ -15,11 +15,7 @@ pub(super) fn terms(q: &str) -> Vec<&str> {
         if word.len() < 2 || STOP.contains(&word) {
             continue;
         }
-        let word = if word.len() > 4 && !word.ends_with("ss") && !word.ends_with("us") {
-            word.strip_suffix('s').unwrap_or(word)
-        } else {
-            word
-        };
+        let word = stem(word);
         if !result.contains(&word) {
             result.push(word);
         }
@@ -72,5 +68,13 @@ pub(super) fn score(item: &Item, q: &str, words: &[&str], scan: &native_scan::Sc
     } else {
         let length = (body.len() / 1024 + 1).ilog2() as usize;
         (weight * 8 / (8 + length) / words.len().max(3)).clamp(1, 39)
+    }
+}
+
+pub(super) fn stem(word: &str) -> &str {
+    if word.len() > 4 && !word.ends_with("ss") && !word.ends_with("us") {
+        word.strip_suffix('s').unwrap_or(word)
+    } else {
+        word
     }
 }

@@ -8,6 +8,7 @@ use aethyme_graph_schema::knowledge::{
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
+mod hierarchy;
 mod plan;
 mod source;
 #[cfg(test)]
@@ -21,7 +22,19 @@ pub(super) struct Selection {
     domain: String,
     #[serde(default)]
     domain_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    subdomains: Vec<Subdomain>,
     documents: Vec<Document>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Subdomain {
+    slug: String,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -30,6 +43,10 @@ struct Document {
     slug: String,
     #[serde(default)]
     id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kind: Option<Kind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    home: Option<String>,
     title: String,
     path: String,
     first: u32,

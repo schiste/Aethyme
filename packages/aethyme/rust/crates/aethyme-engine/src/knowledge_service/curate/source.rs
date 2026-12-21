@@ -25,7 +25,12 @@ pub(super) fn head(root: &Path) -> Outcome<String> {
     Ok(hash.trim().to_owned())
 }
 
-pub(super) fn excerpt(root: &Path, revision: &str, d: &Document) -> Outcome<String> {
+pub(super) fn excerpt(
+    root: &Path,
+    revision: &str,
+    d: &Document,
+    cache: &mut BTreeMap<String, Vec<u8>>,
+) -> Outcome<String> {
     if d.path.len() > 400
         || !d.path.ends_with(".md")
         || d.path.contains(['\\', ':'])
@@ -39,21 +44,11 @@ pub(super) fn excerpt(root: &Path, revision: &str, d: &Document) -> Outcome<Stri
     {
         return Err("invalid");
     }
-    let record = git(root, &["ls-tree", "-zl", revision, "--", &d.path])?;
-    let record = std::str::from_utf8(&record).map_err(|_| "invalid")?;
-    let (header, path) = record.split_once('\t').ok_or("invalid")?;
-    let fields = header.split_whitespace().collect::<Vec<_>>();
-    let [mode, "blob", oid, len] = fields.as_slice() else {
-        return Err("invalid");
-    };
-    if !matches!(*mode, "100644" | "100755")
-        || path.strip_suffix('\0') != Some(&d.path)
-        || len.parse::<usize>().unwrap_or(usize::MAX) > 262144
-    {
-        return Err("invalid");
+    if !cache.contains_key(&d.path) {
+        cache.insert(d.path.clone(), load(root, revision, &d.path)?);
     }
-    let bytes = git(root, &["cat-file", "blob", oid])?;
-    let text = std::str::from_utf8(&bytes).map_err(|_| "invalid")?;
+    let bytes = &cache[&d.path];
+    let text = std::str::from_utf8(bytes).map_err(|_| "invalid")?;
     let lines = text
         .lines()
         .skip((d.first - 1) as usize)
@@ -70,4 +65,22 @@ pub(super) fn excerpt(root: &Path, revision: &str, d: &Document) -> Outcome<Stri
         return Err("invalid");
     }
     Ok(body)
+}
+
+// Cache lifetime is one bounded selection at one immutable Git commit.
+fn load(root: &Path, revision: &str, path_arg: &str) -> Outcome<Vec<u8>> {
+    let record = git(root, &["ls-tree", "-zl", revision, "--", path_arg])?;
+    let record = std::str::from_utf8(&record).map_err(|_| "invalid")?;
+    let (header, path) = record.split_once('\t').ok_or("invalid")?;
+    let fields = header.split_whitespace().collect::<Vec<_>>();
+    let [mode, "blob", oid, len] = fields.as_slice() else {
+        return Err("invalid");
+    };
+    if !matches!(*mode, "100644" | "100755")
+        || path.strip_suffix('\0') != Some(path_arg)
+        || len.parse::<usize>().unwrap_or(usize::MAX) > 262144
+    {
+        return Err("invalid");
+    }
+    git(root, &["cat-file", "blob", oid])
 }

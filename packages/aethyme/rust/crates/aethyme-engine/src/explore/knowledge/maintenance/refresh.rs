@@ -26,7 +26,9 @@ pub(super) fn selections(snapshot: &Snapshot, c: &Catalog, review: &Value) -> Ve
             .get(id)
             .and_then(|e| e.node.home.as_deref())
         {
-            groups.entry(domain).or_default().insert(id);
+            if let Some(root) = ancestry(snapshot, domain, &mut BTreeMap::new()) {
+                groups.entry(root).or_default().insert(id);
+            }
         }
     }
     let mut budget = 24 * 1024usize;
@@ -46,6 +48,7 @@ fn collect<'a>(
     ids: BTreeSet<&'a str>,
     visible: &BTreeSet<&str>,
 ) -> Option<Value> {
+    let mut children = BTreeMap::new();
     let mut todo = ids;
     let mut records = BTreeMap::new();
     let mut seen = BTreeSet::new();
@@ -53,14 +56,24 @@ fn collect<'a>(
         if !seen.insert(id) {
             continue;
         }
-        if !visible.contains(id) || records.len() >= 16 {
+        if !visible.contains(id) || records.len() >= 64 {
             return None;
         }
         let item = snapshot.entries.get(id)?;
         let r = item.resource.as_ref()?;
         let source = item.node.source.as_ref()?;
-        if item.node.kind != Kind::Document
-            || item.node.home.as_deref() != Some(domain)
+        let home = item.node.home.as_deref()?;
+        if !matches!(
+            item.node.kind,
+            Kind::Document
+                | Kind::Concept
+                | Kind::Requirement
+                | Kind::Decision
+                | Kind::Component
+                | Kind::Capability
+        ) || ancestry(snapshot, home, &mut children)? != domain
+            || item.node.partial
+            || item.terms.is_some()
             || item.links.len() > 12
             || r.provenance.actor != Actor::Automation
             || r.provenance.rationale != "Selected public document excerpt"
@@ -85,13 +98,46 @@ fn collect<'a>(
             refs.insert(edge.to.split('_').nth(1)?);
         }
         let slug = id.split('_').nth(1)?;
-        let row = json!({"id":id,"slug":slug,"path":source.path,"first":source.start_line,"last":source.end_line,"references":refs,
+        let mut row = json!({"id":id,"slug":slug,"path":source.path,"first":source.start_line,"last":source.end_line,"references":refs,
              "title":edition.title,"language":edition.language});
+        if item.node.kind != Kind::Document {
+            row["kind"] = json!(item.node.kind);
+        }
+        if home != domain {
+            row["home"] = json!(home.split('_').nth(1)?);
+        }
         if records.insert(slug, row).is_some() {
             return None;
         }
     }
     Some(
-        json!({"domain_id":domain,"domain":domain.split('_').nth(1)?,"documents":records.into_values().collect::<Vec<_>>()}),
+        json!({"domain_id":domain,"domain":domain.split('_').nth(1)?,"subdomains":children.into_values().collect::<Vec<_>>(),"documents":records.into_values().collect::<Vec<_>>()}),
     )
+}
+
+fn ancestry<'a>(
+    snapshot: &'a Snapshot,
+    mut id: &'a str,
+    children: &mut BTreeMap<&'a str, Value>,
+) -> Option<&'a str> {
+    for _ in 0..=16 {
+        let d = snapshot.entries.get(id)?.governance.as_ref()?;
+        if d.policy.visibility != Visibility::Public || !d.policy.denied.is_empty() {
+            return None;
+        }
+        let Some(parent) = d.parent.as_deref() else {
+            return Some(id);
+        };
+        let slug = id.split('_').nth(1)?;
+        let item = json!({"slug":slug,"id":id,"parent":parent.split('_').nth(1)?});
+        if children
+            .insert(slug, item.clone())
+            .is_some_and(|prev| prev != item)
+            || children.len() > 16
+        {
+            return None;
+        }
+        id = parent;
+    }
+    None
 }

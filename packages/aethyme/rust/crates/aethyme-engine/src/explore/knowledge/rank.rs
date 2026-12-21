@@ -1,6 +1,7 @@
 use super::*;
 #[path = "index/excerpt.rs"]
 mod excerpt;
+mod task;
 
 fn matches(f: &Fact, q: &str, terms: &[&str], op: &str, scan: &native_scan::Scan) -> usize {
     let item = &f.item;
@@ -26,6 +27,9 @@ fn matches(f: &Fact, q: &str, terms: &[&str], op: &str, scan: &native_scan::Scan
         } else {
             score
         };
+    }
+    if op == "reading-list" && !direct && !alias && f.origin == "declared" {
+        return task::score(item, q, terms);
     }
     let text = format!("{} {} {} {}", item.title, item.path, item.id, item.text).to_lowercase();
     let hits = terms.iter().filter(|t| text.contains(**t)).count();

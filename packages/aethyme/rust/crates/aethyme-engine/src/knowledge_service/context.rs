@@ -48,6 +48,8 @@ pub(super) fn bounded(result: &Value) -> Value {
                 "audience",
                 "status",
                 "editorial",
+                "kind",
+                "domain",
             ] {
                 if let Some(value) = row.get(field) {
                     item[field] = value.clone();

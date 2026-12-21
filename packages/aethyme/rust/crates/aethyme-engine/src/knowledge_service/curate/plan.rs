@@ -5,7 +5,7 @@ pub(super) fn build(
     snapshot: &store::Snapshot,
     choice: &mut Selection,
 ) -> Outcome<(Vec<store::Change>, Vec<Value>)> {
-    if !(1..=16).contains(&choice.documents.len()) {
+    if !(1..=64).contains(&choice.documents.len()) {
         return Err("invalid");
     }
     let mut used = snapshot.entries.keys().cloned().collect();
@@ -16,48 +16,23 @@ pub(super) fn build(
         &mut used,
     )?;
     let mut changes = Vec::new();
-    let governance = Domain {
-        parent: None,
-        policy: Policy {
-            visibility: Visibility::Public,
-            denied: BTreeSet::new(),
-        },
-    };
-    if let Some(old) = snapshot.entries.get(&domain) {
-        if old.governance.as_ref() != Some(&governance) {
-            return Err("denied");
-        }
-    } else {
-        changes.push(store::Change::Create {
-            entry: Box::new(store::Entry {
-                node: Node {
-                    id: domain.clone(),
-                    kind: Kind::Domain,
-                    layer: Layer::Intent,
-                    home: None,
-                    source: None,
-                    partial: false,
-                    profile: None,
-                },
-                governance: Some(governance),
-                resource: None,
-                terms: None,
-                links: BTreeSet::new(),
-            }),
-        });
-    }
+    let homes = hierarchy::prepare(snapshot, choice, domain, &mut used, &mut changes)?;
     let mut ids = BTreeMap::new();
     for doc in &mut choice.documents {
-        let id = identity(Kind::Document, &doc.slug, &mut doc.id, &mut used)?;
+        let id = identity(hierarchy::kind(doc)?, &doc.slug, &mut doc.id, &mut used)?;
         if ids.insert(doc.slug.clone(), id).is_some() {
             return Err("invalid");
         }
     }
     let head = source::head(root)?;
     let mut extracts = Vec::new();
+    let mut sources = BTreeMap::new();
     for doc in &choice.documents {
-        let body = source::excerpt(root, &head, doc)?;
-        let new = document(doc, &domain, &ids, body, &head)?;
+        let domain = homes
+            .get(doc.home.as_ref().unwrap_or(&choice.domain))
+            .ok_or("invalid")?;
+        let body = source::excerpt(root, &head, doc, &mut sources)?;
+        let new = document(doc, domain, &ids, body, &head)?;
         extracts.push(json!({"id":new.node.id,"source":new.node.source,"edition":new.resource.as_ref().unwrap().editions[0]}));
         if let Some(old) = snapshot.entries.get(&new.node.id) {
             let mut normalized = old.clone();
@@ -88,7 +63,7 @@ pub(super) fn build(
     Ok((changes, extracts))
 }
 
-fn identity(
+pub(super) fn identity(
     kind: Kind,
     slug: &str,
     id: &mut Option<String>,
@@ -170,7 +145,7 @@ fn document(
     Ok(store::Entry {
         node: Node {
             id: id.clone(),
-            kind: Kind::Document,
+            kind: hierarchy::kind(d)?,
             layer: Layer::Intent,
             home: Some(home.into()),
             source: Some(SourceRange {

@@ -100,8 +100,15 @@ fn refresh(old: &Entry, next: &Entry) -> Result<()> {
         profiles::{Actor, Applicability, Authority, Implementation},
     };
     let curated = |e: &Entry| {
-        e.node.kind == Kind::Document
-            && e.terms.is_none()
+        matches!(
+            e.node.kind,
+            Kind::Document
+                | Kind::Capability
+                | Kind::Requirement
+                | Kind::Component
+                | Kind::Decision
+                | Kind::Concept
+        ) && e.terms.is_none()
             && !e.node.partial
             && e.links
                 .iter()
@@ -125,6 +132,7 @@ fn refresh(old: &Entry, next: &Entry) -> Result<()> {
     };
     if !curated(old)
         || !curated(next)
+        || old.node.kind != next.node.kind
         || old.node.home != next.node.home
         || old.node.profile == next.node.profile
     {

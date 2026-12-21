@@ -161,10 +161,28 @@ pub(crate) fn health(snapshot: &Snapshot) -> Value {
     let mut current = 0usize;
     let mut archived = 0usize;
     let mut disputed = 0usize;
+    let (mut pinned, mut drafts, mut advisory) = (0usize, 0usize, 0usize);
+    let mut by_kind = BTreeMap::<String, usize>::new();
+    let mut homes = BTreeSet::new();
     for fact in &catalog.facts {
         if !ids.insert(&fact.item.id) {
             continue;
         }
+        // Count only projected resources, once across all editions. A source
+        // pin is provenance, never proof that the excerpt is still current.
+        let entry = &snapshot.entries[&fact.item.id];
+        pinned += usize::from(entry.node.source.is_some());
+        if let Some(home) = &entry.node.home {
+            homes.insert(home);
+        }
+        if let Some(resource) = &entry.resource {
+            use aethyme_graph_schema::knowledge::profiles::{Authority, Editorial};
+            drafts += usize::from(resource.lifecycle.editorial == Editorial::Draft);
+            advisory += usize::from(resource.lifecycle.authority == Authority::Advisory);
+        }
+        *by_kind
+            .entry(format!("{:?}", entry.node.kind).to_ascii_lowercase())
+            .or_default() += 1;
         if fact.item.historical {
             archived += 1;
         } else if fact.item.fields.contains_key("gap") {
@@ -186,5 +204,5 @@ pub(crate) fn health(snapshot: &Snapshot) -> Value {
         reasons.push("implementation_or_evidence_gap");
     }
     let coverage = (samples > 0).then(|| (samples - unknown) as f64 / samples as f64);
-    json!({"samples":samples,"current":current,"archived":archived,"unknown":unknown,"disputed":disputed,"coverage":coverage,"reasons":reasons})
+    json!({"inventory":{"source_pinned":pinned,"unlocated":samples-pinned,"draft":drafts,"advisory":advisory,"by_kind":by_kind,"populated_domains":homes.len()},"samples":samples,"current":current,"archived":archived,"unknown":unknown,"disputed":disputed,"coverage":coverage,"reasons":reasons})
 }
