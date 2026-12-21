@@ -100,7 +100,7 @@ impl Observer for Metrics<'_> {
     }
 }
 
-fn peak_rss() -> Option<u64> {
+pub(super) fn peak_rss() -> Option<u64> {
     if !cfg!(any(target_os = "macos", target_os = "linux")) {
         return None;
     }

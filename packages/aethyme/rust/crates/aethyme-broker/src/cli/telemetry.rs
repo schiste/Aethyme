@@ -718,6 +718,14 @@ pub(super) fn command_metric_line(
             duration_ms.max(0) as u64,
             &details,
         );
+        // A hook or maintenance run is a separate process from the request observer.
+        // Report its high-water mark, excluding child processes, only for this opt-in.
+        if (matches!(label, "hook.SessionStart" | "hook.UserPromptSubmit")
+            || details.contains_key("knowledge_maintenance"))
+            && let Some(bytes) = knowledge::peak_rss()
+        {
+            details.insert("peak_rss_bytes".into(), serde_json::json!(bytes));
+        }
         details.insert("knowledge_coverage".into(), report);
     }
     compact_row_fields(&mut details);
@@ -1242,6 +1250,12 @@ mod tests {
         assert_eq!(row["latency_attribution"]["elapsed_ms"], 10);
         assert_eq!(row["attribution"]["schema_version"], 1);
         assert!(row["attribution"].get("latency_attribution").is_none());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn knowledge_peak_memory_uses_byte_units() {
+        assert!(super::knowledge::peak_rss().is_some_and(|bytes| bytes >= 1024 * 1024));
     }
 
     #[cfg(unix)]
