@@ -200,21 +200,37 @@ impl BrokerStore {
     /// repository root: `<repo>/.aethyme/broker.db`, or wherever
     /// [`crate::BROKER_DB_ENV`] points.
     pub fn open_in_repo(repo_root: &Path) -> Result<Self, BrokerError> {
-        let repository_root = canonical_main_root(repo_root)?;
+        let repository_root = {
+            let _span = crate::phase_telemetry::span("store_resolve_root");
+            canonical_main_root(repo_root)?
+        };
         let path = crate::broker_db_path(&repository_root)?;
-        Self::open_repository_path(&repository_root, &path)
+        Self::open_resolved_repository(repository_root, &path)
     }
 
+    #[cfg(test)]
     fn open_repository_path(repo_root: &Path, path: &Path) -> Result<Self, BrokerError> {
-        let repository_root = canonical_main_root(repo_root)?;
+        Self::open_resolved_repository(canonical_main_root(repo_root)?, path)
+    }
+
+    fn open_resolved_repository(repository_root: PathBuf, path: &Path) -> Result<Self, BrokerError> {
         // Complete the strict, read-only marker and repository-scope checks
         // before graph-fence enrollment can write any repository metadata.
         // An ordinary open must refuse an interrupted marker publication
         // without changing the checkout on its way to that refusal.
-        let binding_scope =
-            super::repository_identity::RepositoryBindingScope::capture(&repository_root, path)?;
-        enroll_repository_graph_fence(&repository_root)?;
-        let mut store = super::fresh_database::open_in_repo(&repository_root, path)?;
+        let binding_scope = {
+            let _span = crate::phase_telemetry::span("store_identity_capture");
+            super::repository_identity::RepositoryBindingScope::capture(&repository_root, path)?
+        };
+        {
+            let _span = crate::phase_telemetry::span("store_graph_fence");
+            enroll_repository_graph_fence(&repository_root)?;
+        }
+        let mut store = {
+            let _span = crate::phase_telemetry::span("store_verified_open");
+            super::fresh_database::open_in_repo(&repository_root, path)?
+        };
+        let _span = crate::phase_telemetry::span("store_binding_and_event_flush");
         if store.binding_scope.is_none() {
             store.binding_scope = Some(binding_scope);
         }

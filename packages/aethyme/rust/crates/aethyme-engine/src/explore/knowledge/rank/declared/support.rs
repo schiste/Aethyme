@@ -1,7 +1,11 @@
 use super::*;
 
-/// A leading CamelCase component, never an arbitrary byte slice.
+/// A leading PascalCase component. Preserve product and variable names
+/// beginning with lowercase letters as whole search terms.
 pub(super) fn prefix(token: &str) -> Option<&str> {
+    if !token.as_bytes().first()?.is_ascii_uppercase() {
+        return None;
+    }
     let n = token
         .as_bytes()
         .windows(2)

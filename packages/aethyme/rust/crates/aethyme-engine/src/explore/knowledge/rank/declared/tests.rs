@@ -95,4 +95,6 @@ fn component_matches_are_bounded_and_keep_literals() {
     );
     assert_eq!(m.freq[..5], [1, 1, 1, 0, 1]);
     assert_eq!(m.words, 4);
+    assert_eq!(support::prefix("queueWorker"), None);
+    assert_eq!(support::prefix("QueueWorker"), Some("Queue"));
 }
