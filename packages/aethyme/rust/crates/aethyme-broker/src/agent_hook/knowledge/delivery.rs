@@ -1,20 +1,24 @@
 use super::*;
 
-/// Preserve room for both the latest request and the session objective within
-/// the public reading list's sixteen search terms. Paths never leave the query.
+/// Keep complete questions intact. Only ambiguous prompts need lease context.
 pub(super) fn intent(broker: &Broker, session: &Session, event: &Value) -> String {
-    let paths = broker
-        .store_ref()
-        .knowledge_scope_paths(session.id, crate::clock::epoch_ms())
-        .unwrap_or_default();
     terms(
         event["prompt"].as_str().unwrap_or_default(),
         session.task.as_deref().unwrap_or_default(),
-        &paths,
+        || {
+            broker
+                .store_ref()
+                .knowledge_scope_paths(session.id, crate::clock::epoch_ms())
+                .unwrap_or_default()
+        },
     )
 }
 
-fn terms(prompt: &str, task: &str, paths: &[String]) -> String {
+fn terms(prompt: &str, task: &str, paths: impl FnOnce() -> Vec<String>) -> String {
+    if let Some(request) = aethyme_engine::explore::knowledge::focused_prompt(prompt) {
+        return request;
+    }
+    let paths = paths();
     let mut words = paths
         .iter()
         .filter(|p| p.len() <= 96 && !p.contains(char::is_whitespace))
