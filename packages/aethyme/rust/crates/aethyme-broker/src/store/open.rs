@@ -213,7 +213,10 @@ impl BrokerStore {
         Self::open_resolved_repository(canonical_main_root(repo_root)?, path)
     }
 
-    fn open_resolved_repository(repository_root: PathBuf, path: &Path) -> Result<Self, BrokerError> {
+    fn open_resolved_repository(
+        repository_root: PathBuf,
+        path: &Path,
+    ) -> Result<Self, BrokerError> {
         // Complete the strict, read-only marker and repository-scope checks
         // before graph-fence enrollment can write any repository metadata.
         // An ordinary open must refuse an interrupted marker publication
