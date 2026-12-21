@@ -340,6 +340,93 @@
       ],
       "slug": "public-read-boundary",
       "title": "Separate public citations from private local discovery"
+    },
+    {
+      "first": 8,
+      "home": "agent-experience",
+      "id": "requirement_source-change-review_0WF0B0ZHVY",
+      "kind": "requirement",
+      "language": "en",
+      "last": 12,
+      "path": "packages/aethyme/docs/architecture/knowledge-acceptance.md",
+      "references": [
+        "public-read-boundary"
+      ],
+      "slug": "source-change-review",
+      "title": "Source changes"
+    },
+    {
+      "first": 16,
+      "home": "agent-experience",
+      "id": "component_passage-review_G2HNJVP9XM",
+      "implements": [
+        "source-change-review"
+      ],
+      "kind": "component",
+      "language": "en",
+      "last": 19,
+      "path": "packages/aethyme/docs/architecture/knowledge-acceptance.md",
+      "references": [],
+      "slug": "passage-review",
+      "title": "Passage review"
+    },
+    {
+      "first": 23,
+      "home": "delivery",
+      "id": "requirement_source-ratification_AFNHC8PW5T",
+      "kind": "requirement",
+      "language": "en",
+      "last": 27,
+      "path": "packages/aethyme/docs/architecture/knowledge-acceptance.md",
+      "references": [
+        "public-read-boundary"
+      ],
+      "slug": "source-ratification",
+      "title": "Authority"
+    },
+    {
+      "first": 31,
+      "home": "delivery",
+      "id": "component_editorial-service_4YT5FXRXPY",
+      "implements": [
+        "source-ratification"
+      ],
+      "kind": "component",
+      "language": "en",
+      "last": 34,
+      "path": "packages/aethyme/docs/architecture/knowledge-acceptance.md",
+      "references": [],
+      "slug": "editorial-service",
+      "title": "Editorial service"
+    },
+    {
+      "first": 38,
+      "home": "quality",
+      "id": "requirement_retrieval-evidence_B7B05ZKEM0",
+      "kind": "requirement",
+      "language": "en",
+      "last": 41,
+      "path": "packages/aethyme/docs/architecture/knowledge-acceptance.md",
+      "references": [
+        "readiness-quality-boundary"
+      ],
+      "slug": "retrieval-evidence",
+      "title": "Retrieval evidence"
+    },
+    {
+      "first": 45,
+      "home": "quality",
+      "id": "component_retrieval-monitor_YHZMFSAWEY",
+      "implements": [
+        "retrieval-evidence"
+      ],
+      "kind": "component",
+      "language": "en",
+      "last": 48,
+      "path": "packages/aethyme/docs/architecture/knowledge-acceptance.md",
+      "references": [],
+      "slug": "retrieval-monitor",
+      "title": "Retrieval monitor"
     }
   ],
   "domain": "aethyme",
