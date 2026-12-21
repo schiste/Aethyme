@@ -1,0 +1,196 @@
+{
+  "documents": [
+    {
+      "first": 86,
+      "id": "document_broker-submit_QN8YTAP8RV",
+      "language": "en",
+      "last": 94,
+      "path": "docs/aethyme-local-agent-broker.md",
+      "references": [
+        "broker-flow"
+      ],
+      "slug": "broker-submit",
+      "title": "Broker submit verifies changes and pull requests land them"
+    },
+    {
+      "first": 194,
+      "id": "document_broker-flow_Z7NYS0NN0H",
+      "language": "en",
+      "last": 218,
+      "path": "README.md",
+      "references": [
+        "navigation",
+        "status"
+      ],
+      "slug": "broker-flow",
+      "title": "Coordinate a task and merge a verified broker session"
+    },
+    {
+      "first": 5,
+      "id": "document_status_SYWWSDZCGE",
+      "language": "en",
+      "last": 29,
+      "path": "packages/aethyme/docs/architecture/broker-inspection-json.md",
+      "references": [
+        "deferred-checks"
+      ],
+      "slug": "status",
+      "title": "Broker status and coordination across agents"
+    },
+    {
+      "first": 31,
+      "id": "document_deferred-checks_PK8FAJB372",
+      "language": "en",
+      "last": 48,
+      "path": "packages/aethyme/docs/architecture/broker-inspection-json.md",
+      "references": [],
+      "slug": "deferred-checks",
+      "title": "Interpreting deferred checks and uninspected sessions"
+    },
+    {
+      "first": 220,
+      "id": "document_navigation_2E9ZF340SR",
+      "language": "en",
+      "last": 226,
+      "path": "README.md",
+      "references": [],
+      "slug": "navigation",
+      "title": "Explore and degraded graph results"
+    },
+    {
+      "first": 1,
+      "id": "document_product_VJVPMPHQVC",
+      "language": "en",
+      "last": 23,
+      "path": "README.md",
+      "references": [
+        "architecture",
+        "broker-flow"
+      ],
+      "slug": "product",
+      "title": "Aethyme product goals and local-first coordination"
+    },
+    {
+      "first": 255,
+      "id": "document_architecture_DHQ23ASC32",
+      "language": "en",
+      "last": 272,
+      "path": "README.md",
+      "references": [
+        "testing"
+      ],
+      "slug": "architecture",
+      "title": "Component responsibilities in the native Rust workspace"
+    },
+    {
+      "first": 146,
+      "id": "document_enrollment_H9RZHB4931",
+      "language": "en",
+      "last": 166,
+      "path": "README.md",
+      "references": [
+        "runtime"
+      ],
+      "slug": "enrollment",
+      "title": "Deploy and verify shared repository policy"
+    },
+    {
+      "first": 10,
+      "id": "document_testing_TVJ6T8B020",
+      "language": "en",
+      "last": 36,
+      "path": "packages/aethyme/docs/guides/testing.md",
+      "references": [],
+      "slug": "testing",
+      "title": "Resource limits and focused Rust test commands"
+    },
+    {
+      "first": 20,
+      "id": "document_runtime_PGWDQ8SX1F",
+      "language": "en",
+      "last": 44,
+      "path": "packages/aethyme/docs/guides/local-v3-dogfooding.md",
+      "references": [
+        "broker-submit"
+      ],
+      "slug": "runtime",
+      "title": "Safe deployment of the CLI and engine pair for dogfooding"
+    },
+    {
+      "first": 50,
+      "id": "document_inventory_22GHM3FAWJ",
+      "language": "en",
+      "last": 60,
+      "path": "packages/aethyme/docs/architecture/broker-inspection-json.md",
+      "references": [
+        "deferred-checks"
+      ],
+      "slug": "inventory",
+      "title": "Incomplete worktree inventory and retention evidence"
+    },
+    {
+      "first": 46,
+      "id": "document_dogfood_8ZYKB6ZW6A",
+      "language": "en",
+      "last": 58,
+      "path": "packages/aethyme/docs/guides/local-v3-dogfooding.md",
+      "references": [
+        "runtime",
+        "status"
+      ],
+      "slug": "dogfood",
+      "title": "Advisory capture and verify-only dogfooding"
+    },
+    {
+      "first": 32,
+      "id": "document_lease-policy_D6G0F8WVBF",
+      "language": "en",
+      "last": 39,
+      "path": "README.md",
+      "references": [
+        "broker-flow",
+        "status"
+      ],
+      "slug": "lease-policy",
+      "title": "Path leases and merge coordination for concurrent work"
+    },
+    {
+      "first": 57,
+      "id": "document_context_ZD3T4EMJGS",
+      "language": "en",
+      "last": 74,
+      "path": "packages/aethyme/docs/architecture/knowledge-service.md",
+      "references": [
+        "brief"
+      ],
+      "slug": "context",
+      "title": "Automatic task context and agent hooks"
+    },
+    {
+      "first": 266,
+      "id": "document_curation_KQY1T8P9E4",
+      "language": "en",
+      "last": 306,
+      "path": "packages/aethyme/docs/architecture/knowledge-service.md",
+      "references": [
+        "brief"
+      ],
+      "slug": "curation",
+      "title": "Preview and refresh reviewed public reading room selections"
+    },
+    {
+      "first": 342,
+      "id": "document_brief_ENQ11Y6KJY",
+      "language": "en",
+      "last": 355,
+      "path": "packages/aethyme/docs/architecture/knowledge-service.md",
+      "references": [
+        "curation"
+      ],
+      "slug": "brief",
+      "title": "Agent briefs, pinned requests and governed editing"
+    }
+  ],
+  "domain": "aethyme",
+  "domain_id": "domain_aethyme_466H571BY6"
+}

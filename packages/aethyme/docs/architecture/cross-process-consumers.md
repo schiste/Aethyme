@@ -3,7 +3,7 @@
 The [M0 coverage registry](knowledge-coverage.md) defines the optional local
 `knowledge_coverage` v1 field for command metrics and Explore observability.
 
-Last Updated: 2026-12-20
+Last Updated: 2026-12-21
 
 When code outside the `packages/aethyme/` Rust source tree invokes an
 Aethyme command, it crosses a process boundary. Static
@@ -19,6 +19,17 @@ update each.**
 The 2026-05-08 hard-delete of `python -m src.cli explore` broke the
 deployed `aethyme-explore` wrapper because we hadn't tracked it as a
 consumer. This file exists so that doesn't happen again.
+
+## Scoped trial reader
+
+`scripts/knowledge-reader.sh` is installed as `aethyme-knowledge` in a
+versioned user bundle. The command accepts brief, request, html and paired
+version inspection. It runs only in the enrolled Git repository and forwards
+read operations to the bundled CLI with K4, K6 and M0 scoped to its process.
+JSON carries the existing client delivery coverage fields. Stale source,
+bundle or grant refusals terminate in the launcher with exit 2 before
+dispatch. The [operator guide](../guides/knowledge-operations.md#aethyme-repository-trial)
+describes installation and withdrawal.
 
 ## K5 scope advice
 

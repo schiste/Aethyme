@@ -1,11 +1,50 @@
 # Knowledge operator guide
 
-Last Updated: 2026-12-20
+Last Updated: 2026-12-21
 
 **Qualification draft for #2495.** These examples target the combined release
 candidate. Commands have been checked against source. Shipping-binary replay,
 independent Playground acceptance and unaided recovery are still pending.
 Do not enable a partial release in production.
+
+## Aethyme repository trial
+
+Use the repository-scoped `aethyme-knowledge` reader if present. It is
+a development install. The managed `aethyme` continues to run the broker.
+The reader checks the common Git directory, the selected sources and the
+manifest and shard against the installed checksums. A checkout without a
+catalogue reads the pinned public snapshot for main. A checkout with a
+catalogue must match the installed rollout snapshot. A different repository,
+stale source or unrecognized catalogue stops the read. Inspect current source
+and use Explore until the selection has been reviewed and repackaged.
+
+```sh
+aethyme-knowledge --version
+aethyme-knowledge brief 'What does broker submit verify?' > "$RUN/brief.json"
+jq '.result.untrusted_evidence' "$RUN/brief.json"
+jq -ec '.result.followups[0] // empty' "$RUN/brief.json" | aethyme-knowledge request
+```
+
+A partial result is guidance. Check the cited lines in the current checkout.
+The reader never grants writes. Run `packages/aethyme/scripts/check-knowledge-catalog.sh`
+from a checkout with the tracked selection to spot changed passages.
+For a refresh, commit the source change first. Use an isolated clean copy of
+that commit, keep the IDs from `.aethyme/knowledge/selection.json`, and adjust
+the ranges. Follow the [public curation procedure](../architecture/knowledge-service.md#public-reading-room-selection)
+with the existing manifest revision. Confirm only the exact reviewed preview.
+Return the selection and CLI-generated shard and manifest together through the
+broker branch. Recheck the excerpts, verify the revision, and repeat the brief.
+Keep snapshots advisory and preserve protected approval requirements.
+
+The local bundle holds the exact pair under `bin/`, a `common-dir` file with
+the absolute Git common directory, and the public main snapshot under
+`stable/.aethyme/knowledge/`. Generate `stable.sources` and `rollout.sources`
+with `shasum -a 256` over the unique relative source paths from each reviewed
+selection at its pinned checkout. Do the same for each manifest and its named
+shard in `stable.catalog` and `rollout.catalog`. Install the reviewed
+`scripts/knowledge-reader.sh` as `aethyme-knowledge` beside these files.
+Use an absolute symlink to the immutable reader. To disable it, unlink only
+that reader symlink, leaving the managed CLI and repository state intact.
 
 ## First read in an offline Playground
 
