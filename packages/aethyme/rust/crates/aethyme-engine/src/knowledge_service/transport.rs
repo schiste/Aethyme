@@ -39,6 +39,21 @@ fn framed(root: &Path, frame: &Value, write: bool, bounded: bool) -> Option<Valu
 }
 
 pub fn run(args: &[String]) -> u8 {
+    run_with(args, None)
+}
+
+pub(super) fn run_with(args: &[String], mut observer: Option<&mut dyn Observer>) -> u8 {
+    let output_once = |mode: &str, reply: Value, observer: &mut Option<&mut dyn Observer>| {
+        if matches!(mode, "enroll" | "mint-id" | "curate" | "editorial") {
+            meter::capture(mode, &reply);
+        }
+        let line = reply.to_string();
+        let mut out = std::io::stdout().lock();
+        let delivered = writeln!(out, "{line}").and_then(|_| out.flush()).is_ok();
+        let code = u8::from(!delivered || reply["ok"] != true);
+        meter::emitted(observer, code, if delivered { line.len() + 1 } else { 0 });
+        code
+    };
     let mode = args.first().map(String::as_str);
     if args.len() == 1 && matches!(mode, Some("--help" | "-h")) {
         println!(
@@ -61,20 +76,19 @@ and an isolated Git repository. The HTML view is read-only."
     }
     if matches!(mode, Some("enroll" | "mint-id" | "curate")) {
         let reply = super::enrollment::run(args);
-        println!("{reply}");
-        return u8::from(reply["ok"] != true);
+        return output_once(&args[0], reply, &mut observer);
     }
     if mode == Some("brief") && args.len() > 1 {
         let Ok(root) = std::env::current_dir() else {
             return 1;
         };
         let request = json!({"schema_version":1,"operation":"brief","request":args[1..].join(" ")});
+        let root = companion::select(&root).unwrap_or(root);
         let reply = handle(&root, &request.to_string(), false);
-        println!("{reply}");
-        return u8::from(reply["ok"] != true);
+        return output_once("brief", reply, &mut observer);
     }
     if mode == Some("editorial") && args.len() == 1 {
-        return super::editorial::command();
+        return output_once("editorial", super::editorial::command(), &mut observer);
     }
     if !matches!(mode, Some("request" | "mcp" | "html"))
         || args.len() > 2
@@ -86,8 +100,7 @@ and an isolated Git repository. The HTML view is read-only."
         return 2;
     }
     if std::env::var("AETHYME_KNOWLEDGE_K6").as_deref() != Ok("1") {
-        println!("{}", error("unavailable"));
-        return 1;
+        return output_once("unavailable", error("unavailable"), &mut observer);
     }
     let Ok(root) = std::env::current_dir() else {
         return 1;
@@ -95,6 +108,11 @@ and an isolated Git repository. The HTML view is read-only."
     let mut input = std::io::stdin().lock();
     let mut output = std::io::stdout().lock();
     let write = args.len() == 2 && mode != Some("html");
+    let root = if write {
+        root
+    } else {
+        companion::select(&root).unwrap_or(root)
+    };
     loop {
         let mut line = String::new();
         match input.by_ref().take(65537).read_line(&mut line) {
@@ -103,6 +121,9 @@ and an isolated Git repository. The HTML view is read-only."
             _ => return 2,
         }
         let reply = if mode == Some("mcp") {
+            if let Some(recorder) = observer.as_deref_mut() {
+                recorder.begin();
+            }
             let Ok(frame) = serde_json::from_str(&line) else {
                 return 2;
             };
@@ -110,7 +131,7 @@ and an isolated Git repository. The HTML view is read-only."
         } else {
             Some(handle(&root, &line, write))
         };
-        if mode == Some("mcp") {
+        if mode == Some("mcp") && observer.is_none() {
             drop(crate::phase_spans::take());
         }
         let Some(reply) = reply else { continue };
@@ -128,8 +149,14 @@ and an isolated Git repository. The HTML view is read-only."
         {
             return 1;
         }
+        let code = if mode == Some("mcp") {
+            u8::from(reply.get("error").is_some() || reply["result"]["isError"] == true)
+        } else {
+            u8::from(reply["ok"] != true)
+        };
+        meter::emitted(&mut observer, code, text.len() + 1);
         if mode != Some("mcp") {
-            return u8::from(reply["ok"] != true);
+            return code;
         }
     }
 }

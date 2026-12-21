@@ -1,8 +1,8 @@
 use super::*;
-pub(in super::super) fn command() -> u8 {
+pub(in super::super) fn command() -> Value {
     let mut line = String::new();
     let data = std::io::stdin().take(65537).read_to_string(&mut line);
-    let reply = match (
+    match (
         std::env::current_dir(),
         data,
         serde_json::from_str::<Request>(&line),
@@ -11,9 +11,7 @@ pub(in super::super) fn command() -> u8 {
             handle(&root, &line, true)
         }
         _ => error("invalid"),
-    };
-    println!("{reply}");
-    u8::from(reply["ok"] != true)
+    }
 }
 pub(in super::super) fn schema() -> Value {
     json!({"type":"object","additionalProperties":false,"required":["action"],"properties":{

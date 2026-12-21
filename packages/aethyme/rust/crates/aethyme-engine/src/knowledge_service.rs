@@ -3,10 +3,13 @@ use aethyme_graph_storage::knowledge as store;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
+mod companion;
 mod curate;
 mod dispatch;
 mod editorial;
 mod enrollment;
+mod meter;
+pub use meter::{Observer, observed};
 mod transport;
 pub use transport::{rpc, run};
 #[cfg(test)]
@@ -77,7 +80,13 @@ fn process(root: &Path, write_authorized: bool, decode: impl FnOnce() -> Option<
     };
     let start = std::time::Instant::now();
     let before = crate::phase_spans::completed_count();
+    let operation = input
+        .operation
+        .get(..input.operation.len().min(24))
+        .unwrap_or_default()
+        .to_owned();
     let mut result = dispatch::call(root, input, write_authorized);
+    meter::capture(&operation, &result);
     if std::env::var("AETHYME_KNOWLEDGE_M0").as_deref() == Ok("1") {
         let ms = start.elapsed().as_millis() as u64;
         let terminal = match result["status"].as_str() {

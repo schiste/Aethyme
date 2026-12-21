@@ -345,7 +345,7 @@ fn main_with_args(args: &[String]) -> ExitCode {
             print_version();
             ExitCode::SUCCESS
         }
-        "knowledge" => ExitCode::from(aethyme_engine::knowledge_service::run(&args[1..])),
+        "knowledge" => ExitCode::from(aethyme_broker::cli::run_knowledge(&args[1..])),
         "explore" => measured_engine_command(&args, || run_explore(&args[1..])),
         "verify-targets" => run_verify_targets(&args[1..]),
         // Reader sibling of verify-targets over the SAME saved

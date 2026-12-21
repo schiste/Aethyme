@@ -10,7 +10,7 @@ pub fn surface(command: &str) -> &'static str {
             Some("review" | "reviews") => "reviews",
             Some("facts" | "analyze" | "proof" | "evidence") => "evidence",
             Some("gc" | "cleanup" | "reclaim") => "cleanup",
-            Some("hook" | "delivery" | "send" | "console") => "client_delivery",
+            Some("knowledge" | "hook" | "delivery" | "send" | "console") => "client_delivery",
             Some(
                 "status" | "start" | "sync" | "advance" | "submit" | "push" | "finish" | "leases"
                 | "agents" | "prepare" | "commit" | "exec" | "git" | "gh",

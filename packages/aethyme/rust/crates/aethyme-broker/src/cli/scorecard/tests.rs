@@ -84,3 +84,16 @@ fn dropped_or_unknown_spans_cannot_support_a_comparison() {
         assert!(sample.sums.is_empty());
     }
 }
+
+#[test]
+fn knowledge_scorecard_accepts_real_process_cpu_shape_and_legacy_scalars() {
+    let mut samples = sample::Sample::default();
+    for raw in [
+        json!({"user":3,"system":1,"children_user":2,"children_system":0}),
+        json!(8),
+        json!({"user":3}),
+    ] {
+        samples.observe(json!({"duration_ms":10,"cpu_ms":raw}).as_object().unwrap());
+    }
+    assert_eq!(samples.json()["cpu_ms"], json!({"samples":2,"mean":7.0}));
+}

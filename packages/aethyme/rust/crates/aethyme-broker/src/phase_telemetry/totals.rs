@@ -20,7 +20,6 @@ impl Recorder {
 
     /// Microseconds per span, by name; for harnesses that need finer than
     /// [`Recorder::totals`]'s milliseconds.
-
     #[cfg(test)]
     pub(crate) fn totals_micros(&self) -> BTreeMap<String, u64> {
         let Ok(accumulated) = self.0.lock() else {

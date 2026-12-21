@@ -33,9 +33,13 @@ pub(super) struct Sample {
 
 impl Sample {
     pub fn observe(&mut self, row: &Map<String, Value>) {
-        let ms = row["duration_ms"].as_u64().unwrap_or_default();
+        let Some(ms) = row.get("duration_ms").and_then(Value::as_u64) else {
+            self.incomplete += 1;
+            return;
+        };
         self.durations.push(ms);
-        self.successes += usize::from(row["exit"] == 0);
+        let exit = row.get("exit").and_then(Value::as_u64);
+        self.successes += usize::from(exit == Some(0));
         if let Some(id) = row.get("session_id").and_then(Value::as_i64) {
             self.sessions.insert(id);
         }
@@ -44,7 +48,15 @@ impl Sample {
             ("peak_rss_bytes", &mut self.rss),
             ("output_bytes", &mut self.bytes),
         ] {
-            if let Some(n) = row.get(key).and_then(Value::as_u64) {
+            let raw = row.get(key).unwrap_or(&Value::Null);
+            let value = if key == "cpu_ms" && raw.is_object() {
+                ["user", "system", "children_user", "children_system"]
+                    .into_iter()
+                    .try_fold(0u64, |sum, k| sum.checked_add(raw[k].as_u64()?))
+            } else {
+                raw.as_u64()
+            };
+            if let Some(n) = value {
                 values.push(n);
             }
         }
@@ -59,7 +71,8 @@ impl Sample {
             .iter()
             .filter_map(|&k| parts[k].as_u64().map(u128::from))
             .sum();
-        if coverage["schema_version"] != 1
+        if exit.is_none()
+            || coverage["schema_version"] != 1
             || expected.is_none_or(|n| n == 0)
             || expected != observed
             || coverage["open"] != 0

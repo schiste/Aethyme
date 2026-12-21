@@ -1,5 +1,7 @@
 //! Command telemetry: the allowlisted command label and the outcome and timing records.
 
+mod knowledge;
+pub use knowledge::run_knowledge;
 use std::cell::RefCell;
 
 thread_local! {
@@ -694,6 +696,16 @@ pub(super) fn command_metric_line(
     }
     if aethyme_engine::phase_spans::coverage::enabled() {
         let terminal = match (label, exit) {
+            (name, _) if name.starts_with("knowledge.") => match details
+                .get("knowledge_request")
+                .and_then(|v| v["status"].as_str())
+            {
+                Some("partial") if exit == 0 => "partial",
+                Some("stale" | "denied" | "blocked" | "approval_required") => "refused",
+                Some("cancelled") => "cancelled",
+                Some("ok") if exit == 0 => "succeeded",
+                _ => "failed",
+            },
             ("leases.wait", crate::exit_status::LEASE_WAIT_TIMED_OUT) => "timeout",
             ("leases.wait", crate::exit_status::LEASE_WAIT_CANCELLED) => "cancelled",
             ("leases.wait", crate::exit_status::LEASE_WAIT_GRANTED) => "succeeded",

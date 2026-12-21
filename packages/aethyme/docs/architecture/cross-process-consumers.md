@@ -20,16 +20,20 @@ The 2026-05-08 hard-delete of `python -m src.cli explore` broke the
 deployed `aethyme-explore` wrapper because we hadn't tracked it as a
 consumer. This file exists so that doesn't happen again.
 
-## Scoped trial reader
+## Scoped trial runtime
 
-`scripts/knowledge-reader.sh` is installed as `aethyme-knowledge` in a
-versioned user bundle. The command accepts brief, request, html and paired
-version inspection. It runs only in the enrolled Git repository and forwards
-read operations to the bundled CLI with K4, K6 and M0 scoped to its process.
-JSON carries the existing client delivery coverage fields. Stale source,
-bundle or grant refusals terminate in the launcher with exit 2 before
-dispatch. The [operator guide](../guides/knowledge-operations.md#aethyme-repository-trial)
-describes installation and withdrawal.
+`scripts/knowledge-reader.sh` exposes the repository-scoped bin directory
+and a compatibility reader. `scripts/knowledge-runtime.sh` launches the same
+native pair for broker operations and knowledge delivery. The host may
+bind AETHYME_KNOWLEDGE_READ_SNAPSHOT to AETHYME_KNOWLEDGE_READ_SCOPE for a
+public snapshot on an empty checkout. The transport never takes a root
+from the request. See the [operator guide](../guides/knowledge-operations.md#aethyme-repository-trial).
+
+The Unix router uses the registered main checkout for [knowledge command
+metrics](knowledge-coverage.md#knowledge-requests). The monitor adds
+`knowledge_requests` to the bounded telemetry view. Process CPU fields
+support either the legacy scalar or four validated process and child
+counters. Service coverage and command coverage have separate boundaries.
 
 ## K5 scope advice
 

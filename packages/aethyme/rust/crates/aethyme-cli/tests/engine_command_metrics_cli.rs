@@ -309,3 +309,6 @@ fn graph_related_records_one_row_with_the_reader_spans() {
     let log = std::fs::read_to_string(root.join(".aethyme/logs/command-metrics.jsonl")).unwrap();
     assert!(!log.contains("session_hook"), "{log}");
 }
+
+#[path = "engine_command_metrics_cli/knowledge.rs"]
+mod knowledge;

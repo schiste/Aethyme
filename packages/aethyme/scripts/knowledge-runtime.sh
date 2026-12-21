@@ -1,0 +1,32 @@
+#!/bin/bash
+# Repository-local development profile. The native CLI and engine stay paired.
+set -euo pipefail
+unset CDPATH AETHYME_KNOWLEDGE_READ_SCOPE AETHYME_KNOWLEDGE_READ_SNAPSHOT
+bundle=$(cd -P "$(dirname "$0")/.." && pwd)
+native="$bundle/pair/aethyme"
+export PATH="$bundle/bin:$PATH" AETHYME_BIN="$bundle/bin/aethyme"
+common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+# An isolated gate or clone gets the same executable without the host grant.
+if [[ -z "$common" || ! "$common" -ef "$(cat "$bundle/common-dir")" ]]; then
+    exec "$native" "$@"
+fi
+export AETHYME_KNOWLEDGE_M0=1 AETHYME_KNOWLEDGE_K4=1 AETHYME_KNOWLEDGE_K5=1
+export AETHYME_KNOWLEDGE_K6=1 AETHYME_KNOWLEDGE_K6_AUTO=1
+case "${1:-}" in
+    knowledge|explore|task|hook|broker)
+        root=$(git rev-parse --show-toplevel)
+        if [[ "${1:-}" = knowledge && "${2:-}" =~ ^(brief|request|html|mcp)$ && "${3:-}" != --allow-write ]]; then
+            cd "$root"
+        fi
+        if [[ ! -e "$root/.aethyme/knowledge" && ! -L "$root/.aethyme/knowledge" ]]; then
+            case "$1:${2:-}" in
+                knowledge:*|explore:*|task:*|hook:SessionStart|hook:UserPromptSubmit|broker:start)
+                    if (cd "$root" && shasum -a 256 --check --status "$bundle/stable.sources") &&
+                       (cd "$bundle/stable" && shasum -a 256 --check --status "$bundle/stable.catalog"); then
+                        export AETHYME_KNOWLEDGE_READ_SCOPE="$root"
+                        export AETHYME_KNOWLEDGE_READ_SNAPSHOT="$bundle/stable"
+                    fi ;;
+            esac
+        fi ;;
+esac
+exec "$native" "$@"

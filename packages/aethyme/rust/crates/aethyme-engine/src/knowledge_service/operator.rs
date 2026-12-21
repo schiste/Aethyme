@@ -1,6 +1,7 @@
 mod delivery;
 mod measurements;
 mod quality;
+mod requests;
 use super::*;
 use measurements::aggregate;
 use std::io::{Read, Seek, SeekFrom};
@@ -18,6 +19,8 @@ pub(super) fn monitor(root: &Path, r: &Request) -> Value {
         let partial = result["reasons"].as_array().is_none_or(|a| !a.is_empty());
         (result, partial)
     } else {
+        let registered = meter::main_root(root);
+        let root = registered.as_path();
         let (mut result, partial) = comparison(window(root).as_deref());
         result["offline_quality"] = quality::read(root);
         let invalid = result["offline_quality"]["status"] == "unavailable";
@@ -40,7 +43,7 @@ fn comparison(rows: Option<&[Value]>) -> (Value, bool) {
         .iter()
         .any(|w| w["reasons"].as_array().is_none_or(|v| !v.is_empty()));
     (
-        json!({"baseline":baseline,"candidate":candidate,"delta_ms":delta,
+        json!({"knowledge_requests":requests::summary(rows),"baseline":baseline,"candidate":candidate,"delta_ms":delta,
        "log_status": if absent {"unavailable"} else if rows.is_empty() {"empty"} else {"observed"}}),
         partial,
     )

@@ -9,21 +9,31 @@ Do not enable a partial release in production.
 
 ## Aethyme repository trial
 
-Use the repository-scoped `aethyme-knowledge` reader if present. It is
-a development install. The managed `aethyme` continues to run the broker.
-The reader checks the common Git directory, the selected sources and the
-manifest and shard against the installed checksums. A checkout without a
-catalogue reads the pinned public snapshot for main. A checkout with a
-catalogue must match the installed rollout snapshot. A different repository,
-stale source or unrecognized catalogue stops the read. Inspect current source
-and use Explore until the selection has been reviewed and repackaged.
+For an installed Aethyme trial, resolve the operator-installed runtime once
+per shell before broker work. Run the same pair for the broker, knowledge,
+Explore, hooks and engine. Never mix versions during a session.
 
 ```sh
-aethyme-knowledge --version
-aethyme-knowledge brief 'What does broker submit verify?' > "$RUN/brief.json"
+runtime_bin="$(aethyme-knowledge --runtime-bin)" || exit 1
+export PATH="$runtime_bin:$PATH" AETHYME_BIN="$runtime_bin/aethyme"
+aethyme --version
+aethyme-engine-cli --version
+aethyme broker status --json
+aethyme knowledge brief 'What does broker submit verify?' > "$RUN/brief.json"
 jq '.result.untrusted_evidence' "$RUN/brief.json"
-jq -ec '.result.followups[0] // empty' "$RUN/brief.json" | aethyme-knowledge request
+jq -ec '.result.followups[0] // empty' "$RUN/brief.json" | aethyme knowledge request
 ```
+
+The versioned launcher enables M0, K4, K5, K6 and automatic context for
+the enrolled Git directory. Child processes use the same build. Existing
+shells and already-running processes keep their own environment. The
+managed installation for other repositories is unchanged. For a checkout
+without a local catalogue, the launcher selects the pinned public main
+snapshot only after verifying the source and catalogue checksums.
+A mismatch leaves automatic companion delivery off. The compatibility
+reader refuses stale checksums. CLI read requests stay rooted in the
+registered checkout for telemetry. An explicit writer always uses the
+actual current directory and the ordinary isolated-root checks.
 
 A partial result is guidance. Check the cited lines in the current checkout.
 The reader never grants writes. Run `packages/aethyme/scripts/check-knowledge-catalog.sh`
@@ -36,15 +46,19 @@ Return the selection and CLI-generated shard and manifest together through the
 broker branch. Recheck the excerpts, verify the revision, and repeat the brief.
 Keep snapshots advisory and preserve protected approval requirements.
 
-The local bundle holds the exact pair under `bin/`, a `common-dir` file with
+The local bundle holds the exact pair under `pair/`, a `common-dir` file with
 the absolute Git common directory, and the public main snapshot under
 `stable/.aethyme/knowledge/`. Generate `stable.sources` and `rollout.sources`
 with `shasum -a 256` over the unique relative source paths from each reviewed
 selection at its pinned checkout. Do the same for each manifest and its named
 shard in `stable.catalog` and `rollout.catalog`. Install the reviewed
 `scripts/knowledge-reader.sh` as `aethyme-knowledge` beside these files.
-Use an absolute symlink to the immutable reader. To disable it, unlink only
-that reader symlink, leaving the managed CLI and repository state intact.
+Install `scripts/knowledge-runtime.sh` as `bin/aethyme` with
+`bin/aethyme-engine-cli` linked to the paired engine. Verify both binary
+hashes, the common directory and schema compatibility. Select the complete
+directory atomically through the repository runtime selector. Keep the
+previous selector for recovery. A binary rollback must never downgrade
+the database. Point the absolute reader symlink at the same build.
 
 ## First read in an offline Playground
 

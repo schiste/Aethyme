@@ -13,6 +13,8 @@ pub fn collect(root: &Path, intent: &str) -> Option<Value> {
     }
     let _span = crate::phase_spans::span("knowledge_task_context");
     let request = intent.chars().take(500).collect::<String>();
+    let companion = companion::select(root);
+    let root = companion.as_deref().unwrap_or(root);
     let view = match crate::explore::knowledge::query(root, &request, "reading-list", 3) {
         Ok(result) => bounded(&result),
         Err(_) => {

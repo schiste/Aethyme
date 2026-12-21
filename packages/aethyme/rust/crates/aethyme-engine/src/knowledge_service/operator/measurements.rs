@@ -60,7 +60,7 @@ fn engine_row(metric: &Value) -> bool {
     };
     matches!(
         command.split('.').next(),
-        Some("explore" | "graph" | "task" | "query" | "facts" | "analyze")
+        Some("knowledge" | "explore" | "graph" | "task" | "query" | "facts" | "analyze")
     ) && ["phase_timings_ms", "phase_counts"].iter().any(|field| {
         metric[*field]["engine_metric_enrollment"]
             .as_u64()
