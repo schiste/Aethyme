@@ -1,14 +1,37 @@
 use super::*;
+mod declared;
 #[path = "index/excerpt.rs"]
 mod excerpt;
 mod task;
 
-fn matches(f: &Fact, q: &str, terms: &[&str], op: &str, scan: &native_scan::Scan) -> usize {
+fn matches(
+    f: &Fact,
+    q: &str,
+    terms: &[&str],
+    op: &str,
+    scan: &native_scan::Scan,
+    weight: Option<usize>,
+) -> usize {
     let item = &f.item;
     let direct = (!item.id.is_empty() && item.id.eq_ignore_ascii_case(q))
         || item.path.eq_ignore_ascii_case(q)
         || format!("{}#{}", item.path, item.anchor).eq_ignore_ascii_case(q);
     let alias = f.aliases.iter().any(|a| a.eq_ignore_ascii_case(q));
+    if let Some(weight) = weight
+        && f.origin == "declared"
+    {
+        return if direct {
+            100
+        } else if alias {
+            80
+        } else if item.references.iter().any(|r| r.eq_ignore_ascii_case(q)) {
+            50
+        } else if item.title.eq_ignore_ascii_case(q) {
+            49
+        } else {
+            weight
+        };
+    }
     if op == "read" && !direct && !alias {
         return 0;
     }
@@ -64,6 +87,7 @@ pub(super) fn search(c: &Catalog, request: &str, op: &str, limit: usize) -> Valu
     let q = request.trim().to_lowercase();
     let terms: Vec<_> = q.split_whitespace().take(16).collect();
     let native_terms = lexical::terms(&q);
+    let weights = (op == "search").then(|| declared::scores(c, &native_terms));
     let mut ranked = Vec::new();
     let mut seeds = BTreeSet::new();
     for (index, f) in c.facts.iter().enumerate() {
@@ -74,7 +98,14 @@ pub(super) fn search(c: &Catalog, request: &str, op: &str, limit: usize) -> Valu
         } else {
             &terms
         };
-        let score = matches(f, &q, selected, op, &c.scan);
+        let score = matches(
+            f,
+            &q,
+            selected,
+            op,
+            &c.scan,
+            weights.as_ref().map(|w| w[index]),
+        );
         if score > 0 {
             ranked.push((index, score, "text"));
         }
@@ -176,7 +207,11 @@ pub(super) fn search(c: &Catalog, request: &str, op: &str, limit: usize) -> Valu
         }
         row["basis"] = json!(basis);
         row["excerpt"] = json!(
-            (if c.scan.indexed && f.origin == "native" {
+            (if (c.scan.indexed && f.origin == "native")
+                || (f.origin == "declared"
+                    && matches!(op, "search" | "reading-list")
+                    && basis == "text")
+            {
                 excerpt::extract(&f.item.text, &q, &native_terms)
             } else {
                 &f.item.text

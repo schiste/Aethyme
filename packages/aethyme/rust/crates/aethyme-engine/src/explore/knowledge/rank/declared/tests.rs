@@ -1,0 +1,66 @@
+use super::*;
+
+fn entry(id: &str, title: &str, text: &str) -> Fact {
+    let mut item = aethyme_producers::native::discover("src/reference.rs", "// contract")
+        .pop()
+        .unwrap();
+    item.id = id.into();
+    item.title = title.into();
+    item.text = text.into();
+    Fact {
+        item,
+        revision: "r".into(),
+        language: "en".into(),
+        origin: "declared",
+        state: "current",
+        authoritative: false,
+        aliases: BTreeSet::new(),
+    }
+}
+
+#[test]
+fn rare_whole_terms_outweigh_filler_and_substrings() {
+    let mut c = Catalog::default();
+    c.facts
+        .push(entry("a", "Workspace", "a workspace displays the database"));
+    c.facts
+        .push(entry("b", "Workspace", "a workspace displays the log"));
+    c.facts
+        .push(entry("c", "Index", "rotate the workspace ledger"));
+    let result = search(&c, "how do I rotate the workspace ledger?", "search", 3);
+    assert_eq!(result["citations"][0]["id"], "c");
+    assert!(
+        search(&c, "base", "search", 3)["citations"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(search(&c, "a", "search", 1)["citations"][0]["id"], "a");
+}
+
+#[test]
+fn local_discovery_cannot_reweight_the_public_corpus() {
+    let mut c = Catalog::default();
+    c.facts.push(entry("a", "ledger", "ledger availability"));
+    c.facts.push(entry("b", "fallback", "retry the import"));
+    let terms = ["ledger", "import"];
+    let before = scores(&c, &terms);
+    let mut local = entry("x", "ledger", "ledger ledger ledger");
+    local.origin = "native";
+    c.facts.push(local);
+    assert_eq!(&scores(&c, &terms)[..2], before);
+}
+
+#[test]
+fn search_exposes_a_verbatim_late_passage_and_preserves_the_read() {
+    let mut c = Catalog::default();
+    let body = format!(
+        "{}\n\nReconcile warehouse balances first.",
+        "Unrelated overview. ".repeat(20)
+    );
+    c.facts.push(entry("id", "Inventory", &body));
+    let hit = search(&c, "warehouse balances", "search", 1);
+    let excerpt = hit["citations"][0]["excerpt"].as_str().unwrap();
+    assert!(body.contains(excerpt) && excerpt.contains("warehouse balances"));
+    assert_eq!(search(&c, "id", "read", 1)["citations"][0]["excerpt"], body);
+}

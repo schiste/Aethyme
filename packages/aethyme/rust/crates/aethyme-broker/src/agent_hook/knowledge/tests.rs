@@ -28,6 +28,12 @@ fn append_only_new_rows_and_replay_on_revision_or_withdrawal() {
     assert_eq!(more["mode"], "append");
     assert_eq!(more["untrusted_evidence"], json!([{"title":"new"}]));
     assert_eq!(more["bytes"], json!({"title":"new"}).to_string().len());
+    for mut reordered in [view(&["new", "kept"]), view(&["first", "kept", "new"])] {
+        let expected = reordered["untrusted_evidence"].clone();
+        assert!(delta(&more_state, &mut reordered, false).1);
+        assert_eq!(reordered["mode"], "replace");
+        assert_eq!(reordered["untrusted_evidence"], expected);
+    }
     let mut reduced = view(&["kept"]);
     assert!(delta(&more_state, &mut reduced, false).1);
     assert_eq!(reduced["mode"], "replace");

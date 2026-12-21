@@ -271,6 +271,12 @@ fn decide(
     // and it only reads. A snapshot keeps it off the write lock.
     let broker = match event {
         HookEvent::PreToolUse => Broker::open_snapshot(&cwd).ok(),
+        HookEvent::UserPromptSubmit => {
+            // Keep normal writable recovery, coordination and confirmed GC journals.
+            // SessionStart and regular broker commands still schedule autonomous GC.
+            let _span = crate::phase_telemetry::span("broker_open");
+            Broker::open_for_cleanup_resolve(&cwd).ok()
+        }
         _ => Broker::open(&cwd).ok(),
     };
     let Some(mut broker) = broker else {

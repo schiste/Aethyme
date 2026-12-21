@@ -61,7 +61,7 @@ pub(super) fn update(
     ))
 }
 
-// Only a strict superset on the same revision can safely be appended.
+// Only a prefix-preserving extension of the same revision can be appended.
 // A new agent, removed claim, changed applicability or stale branch needs a reset.
 fn delta(previous: &Value, view: &mut Value, fresh: bool) -> (Value, bool) {
     let rows = view["untrusted_evidence"]
@@ -77,7 +77,7 @@ fn delta(previous: &Value, view: &mut Value, fresh: bool) -> (Value, bool) {
     let replace = fresh
         || previous["revision"] != view["revision"]
         || previous["status"] != view["status"]
-        || prior.is_none_or(|old| old.iter().any(|digest| !digests.contains(digest)));
+        || prior.is_none_or(|old| !digests.starts_with(old));
     let selected_bytes = rows.iter().map(|row| row.to_string().len()).sum::<usize>();
     let selected = rows
         .into_iter()
