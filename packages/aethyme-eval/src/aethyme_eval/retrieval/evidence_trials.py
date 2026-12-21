@@ -15,6 +15,7 @@ from collections import Counter
 from math import isfinite
 
 from . import ratio
+from .evidence_cost import TARIFF, check_usage, check_vector, paired_cost
 from .paired import interval
 
 ARMS = ("off", "links", "brief", "graph", "history")
@@ -47,6 +48,10 @@ def validate(frozen, runs):
             )
         ):
             raise ValueError("invalid or duplicate task")
+        if TARIFF in task:
+            check_vector(task[TARIFF])
+        if task.get(TARIFF) != tasks[0].get(TARIFF):
+            raise ValueError("all tasks must share frozen prices")
         ids.add(task["id"])
     digest = hashlib.sha256(frozen).hexdigest()
     if not isinstance(runs, dict) or set(runs) != set(ARMS):
@@ -78,6 +83,7 @@ def validate(frozen, runs):
                 and (type(latency) not in (int, float) or not isfinite(latency) or latency < 0)
             ):
                 raise ValueError("invalid measurement")
+            check_usage(result)
     return tasks
 
 
@@ -136,6 +142,7 @@ def summarize(tasks, off, candidate):
             "ci95": interval(deltas) if independent else None,
             "declared_distinct_groups": len(set(groups) - {None}),
         },
+        "paired_usage": paired_cost(tasks, token_rows),
         "tokens_per_verified_success": {
             "known_pairs": len(token_rows),
             "off": costs[0],

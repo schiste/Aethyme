@@ -41,3 +41,9 @@ Exercise stale revisions, changed builds, malformed or oversized responses, time
 ```sh
 .venv/bin/python -B -m pytest -q -p no:cacheprovider tests/test_retrieval*.py tests/test_evidence*.py tests/test_persistent_retrieval.py tests/test_telemetry_trials.py tests/test_hook_pairs.py
 ```
+
+### Account for cache reuse
+
+To measure the cost of a verified outcome, report total tokens and three *disjoint* host counters. For example, a result can include `"tokens":100,"usage":{"uncached_input":20,"cached_input":70,"output":10}`. Subtract cache hits from inclusive input counts first. Do not infer missing counters from character counts. Use separate cache namespaces for each arm or record cross-arm cache sharing as a confounder.
+
+Optionally pin the same `nanousd_per_token` object on each frozen task before collecting runs. Use the same three keys and integer billionths of a US dollar per token. This estimates token charges under a common tariff. It excludes tool charges and other fees. The report includes only pairs with known verdicts and reconciled counters on both sides. Failed attempts count toward spend. Missing prices or zero verified successes leave the respective rate unknown. Compare coverage alongside costs.
