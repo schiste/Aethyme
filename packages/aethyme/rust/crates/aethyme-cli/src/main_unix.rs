@@ -422,6 +422,14 @@ fn main_with_args(args: &[String]) -> ExitCode {
         // to. One stable spelling so an installed plugin never has to
         // match an installed CLI version.
         "hook" => {
+            // The prompt hook owns this process. Reuse checkout discovery only
+            // within this invocation, with the broker's Git-entry validation.
+            // Branch, policy, lease and session checks still run on every call.
+            if args.get(1).map(String::as_str) == Some("UserPromptSubmit")
+                && env::var("AETHYME_KNOWLEDGE_WARM_SCOPE").as_deref() == Ok("1")
+            {
+                aethyme_broker::enable_repository_identity_memory();
+            }
             let running_build_banner = build_banner();
             ExitCode::from(aethyme_broker::agent_hook::run_with_build_banner(
                 &args[1..],
