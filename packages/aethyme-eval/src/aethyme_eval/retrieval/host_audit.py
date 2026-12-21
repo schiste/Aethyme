@@ -23,6 +23,7 @@ OUTCOMES = {
     "refused",
     "failed",
     "cancelled",
+    "invalid",
     "timeout",
     "dropped",
     "unavailable",

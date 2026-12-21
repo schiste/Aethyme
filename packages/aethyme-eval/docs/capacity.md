@@ -15,7 +15,7 @@ Each line in the host and normalized observation JSONL contains only five fields
 Allowed surfaces are `hook.UserPromptSubmit`, `hook.SessionStart`, `knowledge`,
 `broker` and `reader`. Stages are dispatch, queue, service, delivery, followup
 and terminal. Outcomes are ok, partial, silent, stale, refused, failed,
-cancelled, timeout, dropped, unavailable and unknown. Timestamps use the
+cancelled, invalid, timeout, dropped, unavailable and unknown. Timestamps use the
 same clock domain in milliseconds. The host timestamps define the earliest
 expected arrival, and the grace interval defines the latest acceptable arrival.
 Legacy runtime terminal logs can be joined using a unique `knowledge_trace` per

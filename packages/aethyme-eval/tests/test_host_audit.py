@@ -50,3 +50,23 @@ def test_legacy_terminal_and_timing():
     assert report["totals"]["coverage"] == 1
     assert report["stage_timings_ms"]["dispatch-terminal"]["mean"] == 10
     assert "secret" not in json.dumps(report)
+
+
+def test_invalid_request_is_a_measured_terminal():
+    expected = {
+        "invocation_id": "trial",
+        "surface": "knowledge",
+        "stage": "terminal",
+        "ts_ms": 101,
+        "outcome": "invalid",
+    }
+    event = {
+        "command": "knowledge.request",
+        "knowledge_trace": "trial",
+        "ts": 102,
+        "exit": 1,
+        "knowledge_request": {"status": "invalid"},
+    }
+    r = reconcile([json.dumps(expected)], [json.dumps(event)])
+    assert r["totals"]["unambiguous"] == 1
+    assert r["totals"]["malformed_observed"] == 0
