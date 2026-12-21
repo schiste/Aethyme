@@ -35,6 +35,11 @@ the hook’s ordered citations with a direct brief for the same full question
 and catalogue revision. Repeat it to check duplicate suppression. Report
 agreement separately from relevance, grounding and human approval.
 
+For ranked retrieval, report first-result relevance and the precision ceiling
+allowed by the frozen judgments at the chosen cutoff. Flag questions that
+lost relevant results. Time changed and repeated prompts separately on the
+same checkout, checking the recorded delivery mode before counting a pair.
+
 ## Setup
 
 ```bash
