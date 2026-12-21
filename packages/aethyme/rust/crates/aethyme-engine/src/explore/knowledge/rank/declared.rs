@@ -84,7 +84,7 @@ pub(super) fn scores(c: &Catalog, terms: &[&str]) -> Vec<usize> {
     let avg = total.max(1) as f64 / n;
     for (i, row) in rows {
         // BM25 saturation and length normalization. Preserve exact identifier
-        // precedence and keep ordinary text below explicit references.
+        // precedence and keep ordinary text below exact titles (49) and references (50).
         let norm = 1.2 * (0.25 + 0.75 * row.words as f64 / avg);
         let mut score = 0.;
         for (&freq, weight) in row.freq.iter().zip(idf) {
@@ -96,7 +96,7 @@ pub(super) fn scores(c: &Catalog, terms: &[&str]) -> Vec<usize> {
             score *= 0.75;
         }
         if score > 0. {
-            out[i] = (score * 5.).round().clamp(1., 49.) as usize;
+            out[i] = (score * 5.).round().clamp(1., 48.) as usize;
         }
     }
     if terms.len() >= 3 {

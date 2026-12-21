@@ -98,3 +98,19 @@ fn component_matches_are_bounded_and_keep_literals() {
     assert_eq!(support::prefix("queueWorker"), None);
     assert_eq!(support::prefix("QueueWorker"), Some("Queue"));
 }
+
+#[test]
+fn exact_title_outranks_a_saturated_text_match() {
+    let q = "atomic exchange queue retry policy cancellation";
+    let mut c = Catalog::default();
+    c.facts
+        .push(entry("other", "Related material", &q.repeat(24)));
+    c.facts.push(entry("wanted", q, "Concise specification"));
+    for i in 0..30 {
+        c.facts
+            .push(entry(&format!("item-{i}"), "General", "Unrelated note"));
+    }
+    let weights = scores(&c, &lexical::terms(q));
+    assert_eq!(weights[0], 48);
+    assert_eq!(search(&c, q, "search", 1)["citations"][0]["id"], "wanted");
+}
