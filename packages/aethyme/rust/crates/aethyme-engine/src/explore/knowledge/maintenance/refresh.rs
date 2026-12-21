@@ -87,19 +87,28 @@ fn collect<'a>(
         }
         let edition = r.editions.first()?;
         let mut refs = BTreeSet::new();
+        let mut implements = BTreeSet::new();
         for edge in &item.links {
-            if edge.relation != Relation::References
+            if !matches!(edge.relation, Relation::References | Relation::Implements)
                 || edge.qualifier.is_some()
                 || !visible.contains(edge.to.as_str())
             {
                 return None;
             }
             todo.insert(edge.to.as_str());
-            refs.insert(edge.to.split('_').nth(1)?);
+            let links = if edge.relation == Relation::Implements {
+                &mut implements
+            } else {
+                &mut refs
+            };
+            links.insert(edge.to.split('_').nth(1)?);
         }
         let slug = id.split('_').nth(1)?;
         let mut row = json!({"id":id,"slug":slug,"path":source.path,"first":source.start_line,"last":source.end_line,"references":refs,
              "title":edition.title,"language":edition.language});
+        if !implements.is_empty() {
+            row["implements"] = json!(implements);
+        }
         if item.node.kind != Kind::Document {
             row["kind"] = json!(item.node.kind);
         }

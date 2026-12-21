@@ -52,7 +52,7 @@ fn proposal_confirmation_and_authority() {
     }
     let root = std::env::current_dir().unwrap();
     let snap = store::load(&root).unwrap();
-    let selection = json!({"domain":"product","documents":[{"slug":"guide","title":"Viewport","language":"en","path":"README.md","first":1,"last":1}]});
+    let selection = json!({"domain":"product","documents":[{"slug":"guide","kind":"requirement","title":"Viewport","language":"en","path":"README.md","first":1,"last":1}]});
     let preview = super::super::curate::run(
         &root,
         &snap,
@@ -135,5 +135,31 @@ fn proposal_confirmation_and_authority() {
             .editions[0]
             .body,
         "Public viewport behavior"
+    );
+
+    let submit = call(req(original, json!({"action":"submit"})));
+    assert_eq!(call(submit["result"]["confirmation"].clone())["ok"], true);
+    assert_eq!(
+        call(req(original, json!({"action":"approve"})))["status"],
+        "denied"
+    );
+    assert_eq!(
+        call(req("", json!({"action":"pending"})))["result"]["pending"][0]["id"],
+        original
+    );
+    let approve = call(req(original, json!({"action":"ratify"})));
+    assert_eq!(approve["result"]["requires_signature"], true, "{approve}");
+    let confirm = approve["result"]["confirmation"].clone();
+    assert_eq!(call(confirm.clone())["status"], "approval_required");
+    std::fs::write(root.join("README.md"), "Change after review\n").unwrap();
+    assert_eq!(call(confirm)["status"], "stale");
+    let back = call(req(original, json!({"action":"return"})));
+    assert_eq!(call(back["result"]["confirmation"].clone())["ok"], true);
+    assert!(
+        !store::load(&root).unwrap().entries[original]
+            .resource
+            .as_ref()
+            .unwrap()
+            .authoritative()
     );
 }

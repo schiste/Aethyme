@@ -10,6 +10,21 @@ pub fn review(
     changed: &[String],
     reason: Option<&str>,
 ) -> Result<Value, &'static str> {
+    run_review(root, changed, reason, false)
+}
+
+/// Only the broker can compare committed passages in a trusted checkout.
+/// The request API remains path-only and never starts Git for this comparison.
+pub fn review_checkout(root: &Path, changed: &[String]) -> Result<Value, &'static str> {
+    run_review(root, changed, None, true)
+}
+
+fn run_review(
+    root: &Path,
+    changed: &[String],
+    reason: Option<&str>,
+    compare: bool,
+) -> Result<Value, &'static str> {
     if std::env::var("AETHYME_KNOWLEDGE_K6").as_deref() != Ok("1")
         || std::env::var("AETHYME_KNOWLEDGE_K4").as_deref() != Ok("1")
     {
@@ -18,17 +33,62 @@ pub fn review(
     let _span = span("knowledge_obligations");
     let snapshot = store::load(root).map_err(|_| "unavailable")?;
     let catalog = project::scoped(&snapshot, Visibility::Public);
-    let mut result = assess(&catalog, changed, reason, &snapshot.revision);
+    let mut unchanged = BTreeSet::new();
+    let mut checked = 0;
+    let mut uncertain = 0;
+    if compare {
+        let paths = changed.iter().collect::<BTreeSet<_>>();
+        let mut reader = crate::knowledge_service::curate::passages::Reader::new(root);
+        for f in &catalog.facts {
+            if f.item.historical || !paths.contains(&f.item.path) {
+                continue;
+            }
+            match snapshot
+                .entries
+                .get(&f.item.id)
+                .filter(|entry| {
+                    entry.resource.as_ref().is_some_and(|r| {
+                        r.lifecycle.editorial
+                            == aethyme_graph_schema::knowledge::profiles::Editorial::Draft
+                    })
+                })
+                .and_then(|entry| reader.matches(entry))
+            {
+                Some(same) => {
+                    checked += 1;
+                    if same {
+                        unchanged.insert(f.item.id.clone());
+                    }
+                }
+                None => uncertain += 1,
+            }
+        }
+    }
+    let mut result = assess(&catalog, changed, reason, &snapshot.revision, &unchanged);
+    if compare {
+        result["passages"] =
+            json!({"checked":checked,"unchanged":unchanged.len(),"unknown":uncertain});
+    }
     result["refresh_previews"] = json!(refresh::selections(&snapshot, &catalog, &result));
     Ok(result)
 }
 
-fn assess(c: &Catalog, changed: &[String], reason: Option<&str>, revision: &str) -> Value {
+fn assess(
+    c: &Catalog,
+    changed: &[String],
+    reason: Option<&str>,
+    revision: &str,
+    unchanged: &BTreeSet<String>,
+) -> Value {
     let paths: BTreeSet<_> = changed.iter().map(String::as_str).collect();
     let direct: BTreeSet<_> = c
         .facts
         .iter()
-        .filter(|f| paths.contains(f.item.path.as_str()))
+        .filter(|f| {
+            !f.item.historical
+                && paths.contains(f.item.path.as_str())
+                && !unchanged.contains(&f.item.id)
+        })
         .map(|f| f.item.id.as_str())
         .collect();
     let mut actions = BTreeMap::new();
@@ -76,42 +136,4 @@ fn assess(c: &Catalog, changed: &[String], reason: Option<&str>, revision: &str)
 }
 
 #[cfg(test)]
-#[test]
-fn no_implicit_clearance() {
-    let mut c = Catalog::default();
-    let path = vec!["src/api.rs".to_string()];
-    assert_eq!(assess(&c, &path, None, "r")["pending"], 1);
-    assert_eq!(
-        assess(&c, &path, Some("mechanical rename only"), "r")["justified_noop"],
-        true
-    );
-    let mut item = aethyme_producers::native::discover("src/api.rs", "// contract")
-        .pop()
-        .unwrap();
-    item.id = "feature".into();
-    c.facts.push(Fact {
-        item,
-        revision: "r".into(),
-        language: "en".into(),
-        origin: "declared",
-        state: "current",
-        authoritative: true,
-        aliases: BTreeSet::new(),
-    });
-    let report = assess(&c, &path, Some("mechanical rename only"), "r");
-    assert_eq!(report["review"]["feature"], "human_review");
-    assert_eq!(report["justified_noop"], false);
-    assert!(report["packet"][0]["draft_update"].is_null());
-    c.facts[0].authoritative = false;
-    let report = assess(
-        &c,
-        &["src/api.rs".to_owned(), "guide.md".to_owned()],
-        None,
-        "new",
-    );
-    assert_eq!(report["unclassified"], true);
-    assert_eq!(report["pending"], 2);
-    assert_eq!(report["packet"][0]["draft_update"]["base_revision"], "new");
-    assert_eq!(report["packet"][0]["impact_request"]["request"], "feature");
-    assert_eq!(report["publication_authorized"], false);
-}
+mod tests;

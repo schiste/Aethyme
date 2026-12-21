@@ -83,6 +83,13 @@ fn execute(root: &Path, snap: &store::Snapshot, subject: &str, mut edit: Edit) -
     {
         let proposal = plan::proposal(prior);
         let mut actions = vec!["propose", "correct"];
+        if reviewable(prior) {
+            match resource.lifecycle.editorial {
+                Editorial::Draft => actions.push("submit"),
+                Editorial::InReview => actions.extend(["ratify", "return"]),
+                _ => {}
+            }
+        }
         if proposal {
             match resource.lifecycle.editorial {
                 Editorial::Draft => actions.extend(["amend", "submit", "withdraw"]),
@@ -93,6 +100,12 @@ fn execute(root: &Path, snap: &store::Snapshot, subject: &str, mut edit: Edit) -
         return Ok(
             json!({"ok":true,"schema_version":1,"status":"ok","revision":snap.revision,"result":{"id":subject,"body":source.body,"rationale":resource.provenance.rationale,"actions":actions,"editorial":resource.lifecycle.editorial,"publication_authorized":false}}),
         );
+    }
+    if reviewable(prior)
+        && matches!(edit.action.as_str(), "submit" | "ratify")
+        && super::curate::passages::Reader::new(root).matches(prior) != Some(true)
+    {
+        return Err("stale");
     }
     let (id, change) = plan::build(snap, prior, &mut edit)?;
     let digest =
@@ -117,7 +130,7 @@ fn execute(root: &Path, snap: &store::Snapshot, subject: &str, mut edit: Edit) -
             .as_millis() as i64,
         ..Default::default()
     };
-    let approval = edit.action == "approve";
+    let approval = matches!(edit.action.as_str(), "approve" | "ratify");
     if approval && commit {
         approval::authorize(root, &statement, &id, &mut context)?;
     }
@@ -152,5 +165,10 @@ fn execute(root: &Path, snap: &store::Snapshot, subject: &str, mut edit: Edit) -
     }
     Ok(json!({"ok":true,"schema_version":1,"status":"ok","revision":revision,"result":result}))
 }
+fn reviewable(e: &store::Entry) -> bool {
+    matches!(e.node.kind, Kind::Requirement | Kind::Decision)
+        && super::curate::passages::eligible(e)
+}
+
 #[cfg(test)]
 mod tests;

@@ -61,6 +61,18 @@ fn preview_commit_refresh_and_public_read() {
     typed["subdomains"] = json!([{"slug":"gate","parent":"broker"},{"slug":"broker"}]);
     typed["documents"][1]["kind"] = json!("requirement");
     typed["documents"][1]["home"] = json!("gate");
+    typed["documents"][0]["implements"] = json!(["rules"]);
+    typed["documents"][0]["references"] = json!([]);
+    assert!(
+        run(
+            &root,
+            &snapshot,
+            serde_json::from_value(typed.clone()).unwrap(),
+            "preview"
+        )
+        .is_err()
+    );
+    typed["documents"][0]["kind"] = json!("component");
     for bad in ["evidence", "test", "domain"] {
         let mut invalid = typed.clone();
         invalid["documents"][1]["kind"] = json!(bad);
@@ -130,6 +142,16 @@ fn preview_commit_refresh_and_public_read() {
     assert_eq!(health["result"]["current"], 0);
     let snapshot = store::load(&root).unwrap();
     assert_eq!(run(&root, &snapshot, choice(), "preview"), Err("unchanged"));
+    let compare = || {
+        crate::explore::knowledge::maintenance::review_checkout(&root, &["README.md".into()])
+            .unwrap()
+    };
+    assert_eq!(compare()["passages"]["unknown"], 2);
+    std::fs::write(&file, "different heading\nRead only\nBounded\n").unwrap();
+    git(&root, &["commit", "-qam", "heading"]);
+    let unchanged = compare();
+    assert_eq!(unchanged["pending"], 0);
+    assert_eq!(unchanged["passages"]["unchanged"], 2);
     std::fs::write(&file, "private\nUpdated\nBounded\n").unwrap();
     git(&root, &["commit", "-qam", "update"]);
     let review =
@@ -138,6 +160,9 @@ fn preview_commit_refresh_and_public_read() {
     assert_eq!(review["publication_authorized"], false);
     assert!(!review.to_string().contains("Updated"));
     assert_eq!(review["refresh_previews"].as_array().unwrap().len(), 1);
+    let narrow = compare();
+    assert_eq!(narrow["pending"], 1);
+    assert_eq!(narrow["passages"]["unchanged"], 1);
     let generated = serde_json::from_value(review["refresh_previews"][0].clone()).unwrap();
     let next = run(&root, &snapshot, generated, "preview").unwrap();
     let token2 = next["result"]["candidate_revision"].as_str().unwrap();

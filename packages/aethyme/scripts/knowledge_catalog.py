@@ -73,7 +73,8 @@ def verify():
                 and resource["lifecycle"]["authority"] == "advisory"
                 and resource["lifecycle"]["editorial"] == "draft"
                 and sorted((link["from"], link["relation"], link["to"]) for link in entry["links"])
-                == sorted((doc["id"], "references", ids[name]) for name in doc.get("references", [])),
+                == sorted((doc["id"], relation, ids[name])
+                          for relation in ("references", "implements") for name in doc.get(relation, [])),
                 f"Unexpected metadata for {doc['slug']}")
         if path not in files:
             text = read(Path(path), 262144).decode().replace("\r\n", "\n")

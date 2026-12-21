@@ -110,9 +110,11 @@ fn refresh(old: &Entry, next: &Entry) -> Result<()> {
                 | Kind::Concept
         ) && e.terms.is_none()
             && !e.node.partial
-            && e.links
-                .iter()
-                .all(|l| l.relation == Relation::References && l.qualifier.is_none())
+            && e.links.iter().all(|l| {
+                (l.relation == Relation::References
+                    || (e.node.kind == Kind::Component && l.relation == Relation::Implements))
+                    && l.qualifier.is_none()
+            })
             && e.resource.as_ref().is_some_and(|r| {
                 let p = &r.provenance;
                 r.profiles.is_empty()

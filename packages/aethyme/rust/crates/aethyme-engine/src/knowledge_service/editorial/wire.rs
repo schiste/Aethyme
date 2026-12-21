@@ -15,7 +15,7 @@ pub(in super::super) fn command() -> Value {
 }
 pub(in super::super) fn schema() -> Value {
     json!({"type":"object","additionalProperties":false,"required":["action"],"properties":{
-        "action":{"enum":["pending","inspect","propose","correct","amend","submit","return","approve","withdraw"]},
+        "action":{"enum":["pending","inspect","propose","correct","amend","submit","return","approve","ratify","withdraw"]},
         "body":{"type":"string","maxLength":4096},"rationale":{"type":"string","maxLength":512},
         "proposal_id":{"type":["string","null"]},"confirm":{"type":["string","null"]}}})
 }
@@ -31,7 +31,12 @@ pub(super) fn pending(
             continue;
         }
         let e = &s.entries[id];
-        if !plan::proposal(e) {
+        if !plan::proposal(e)
+            && !(reviewable(e)
+                && e.resource
+                    .as_ref()
+                    .is_some_and(|r| r.lifecycle.editorial == Editorial::InReview))
+        {
             continue;
         }
         let Some(r) = &e.resource else { continue };

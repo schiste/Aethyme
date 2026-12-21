@@ -22,7 +22,7 @@ pub(super) fn check(context: &SessionOperationContext) {
             }
             crate::phase_telemetry::attach(
                 "knowledge_maintenance",
-                serde_json::json!({"packet_written":saved,"pending":result["pending"],"changed":result["changed"],"unclassified":result["unclassified"],"justified_noop":result["justified_noop"]}),
+                serde_json::json!({"packet_written":saved,"passages":result["passages"],"pending":result["pending"],"changed":result["changed"],"unclassified":result["unclassified"],"justified_noop":result["justified_noop"]}),
             );
         }
         None => {
@@ -46,7 +46,7 @@ fn report(context: &SessionOperationContext) -> Option<serde_json::Value> {
         return None;
     }
     let changed = git.changed_files(session.diff_base.as_deref()?).ok()?;
-    aethyme_engine::explore::knowledge::maintenance::review(root, &changed, None).ok()
+    aethyme_engine::explore::knowledge::maintenance::review_checkout(root, &changed).ok()
 }
 
 fn advice(result: &serde_json::Value) -> String {

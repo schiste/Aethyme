@@ -24,6 +24,25 @@ pub(super) fn build(
             return Err("invalid");
         }
     }
+    let kinds = choice
+        .documents
+        .iter()
+        .map(|d| (d.slug.as_str(), d.kind))
+        .collect::<BTreeMap<_, _>>();
+    for doc in &choice.documents {
+        if !doc.implements.is_empty()
+            && (doc.kind != Some(Kind::Component)
+                || !doc.references.is_disjoint(&doc.implements)
+                || doc.implements.iter().any(|name| {
+                    !matches!(
+                        kinds.get(name.as_str()),
+                        Some(Some(Kind::Requirement | Kind::Capability))
+                    )
+                }))
+        {
+            return Err("invalid");
+        }
+    }
     let head = source::head(root)?;
     let mut extracts = Vec::new();
     let mut sources = BTreeMap::new();
@@ -97,18 +116,22 @@ fn document(
             .language
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        || d.references.len() > 12
+        || d.references.len() + d.implements.len() > 12
         || d.references.contains(&d.slug)
     {
         return Err("invalid");
     }
     let id = ids[&d.slug].clone();
     let mut links = BTreeSet::new();
-    for name in &d.references {
+    for name in d.references.iter().chain(&d.implements) {
         links.insert(Edge {
             from: id.clone(),
             to: ids.get(name).ok_or("invalid")?.clone(),
-            relation: Relation::References,
+            relation: if d.implements.contains(name) {
+                Relation::Implements
+            } else {
+                Relation::References
+            },
             qualifier: None,
         });
     }

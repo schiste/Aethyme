@@ -8,7 +8,9 @@ use aethyme_graph_schema::knowledge::{
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
+mod blob;
 mod hierarchy;
+pub(crate) mod passages;
 mod plan;
 mod source;
 #[cfg(test)]
@@ -54,6 +56,8 @@ struct Document {
     language: String,
     #[serde(default)]
     references: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    implements: BTreeSet<String>,
 }
 
 pub(super) fn invoke(root: &Path, snapshot: &store::Snapshot, args: &[String]) -> Outcome<Value> {

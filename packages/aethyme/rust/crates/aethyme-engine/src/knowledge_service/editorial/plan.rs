@@ -23,13 +23,14 @@ pub(super) fn build(s: &Snapshot, prior: &Entry, edit: &mut Edit) -> Outcome<(St
     if matches!(edit.action.as_str(), "propose" | "correct") {
         return create(s, prior, edit);
     }
-    if edit.proposal_id.is_some() || !proposal(prior) {
+    let curated = reviewable(prior);
+    if edit.proposal_id.is_some() || !(proposal(prior) || curated) {
         return Err("denied");
     }
     let rev = hash(&(id, &s.revision, &edit.action, &edit.body, &edit.rationale))?;
     let mut lifecycle = old.lifecycle.clone();
     lifecycle.editorial = match (&old.lifecycle.editorial, edit.action.as_str()) {
-        (Editorial::Draft, "amend") => {
+        (Editorial::Draft, "amend") if !curated => {
             if old.editions[0].body == edit.body && old.provenance.rationale == edit.rationale {
                 return Err("unchanged");
             }
@@ -47,8 +48,12 @@ pub(super) fn build(s: &Snapshot, prior: &Entry, edit: &mut Edit) -> Outcome<(St
         }
         (Editorial::Draft, "submit") => Editorial::InReview,
         (Editorial::InReview, "return") => Editorial::Draft,
-        (Editorial::InReview, "approve") => Editorial::Approved,
-        (Editorial::Draft | Editorial::InReview, "withdraw") => Editorial::Withdrawn,
+        (Editorial::InReview, "approve") if !curated => Editorial::Approved,
+        (Editorial::InReview, "ratify") if curated => {
+            lifecycle.authority = Authority::Normative;
+            Editorial::Approved
+        }
+        (Editorial::Draft | Editorial::InReview, "withdraw") if !curated => Editorial::Withdrawn,
         _ => return Err("denied"),
     };
     Ok((

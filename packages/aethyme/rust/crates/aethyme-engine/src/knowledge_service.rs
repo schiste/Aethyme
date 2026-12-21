@@ -4,7 +4,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
 mod companion;
-mod curate;
+pub(crate) mod curate;
 mod dispatch;
 mod editorial;
 mod enrollment;
