@@ -45,6 +45,11 @@ source paths. Report repeated slots and unjudged results. Once individual
 failures guide a ranking change, use that set for regression checks only.
 Reserve a fresh, independently judged set for release qualification.
 
+When timing a persistent reader, check exact ordered citations and statuses
+against one-shot requests at the same revision. Report queue delay separately
+from service time and name the worker count. A subsequent read in one process
+tree does not prove that the agent used the cited evidence.
+
 ## Setup
 
 ```bash
