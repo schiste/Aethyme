@@ -126,7 +126,7 @@
         "deferred-checks"
       ],
       "slug": "inventory",
-      "title": "Incomplete worktree inventory and retention evidence"
+      "title": "Check unfinished worktrees for unique work before cleanup"
     },
     {
       "first": 46,
@@ -139,7 +139,7 @@
         "status"
       ],
       "slug": "dogfood",
-      "title": "Advisory capture and verify-only dogfooding"
+      "title": "Verify local trial binaries and retain advisory capture evidence"
     },
     {
       "first": 32,
@@ -152,7 +152,7 @@
         "status"
       ],
       "slug": "lease-policy",
-      "title": "Path leases and merge coordination for concurrent work"
+      "title": "Shared path claims, advisory leases and concurrent edits"
     },
     {
       "first": 57,
@@ -189,8 +189,178 @@
       ],
       "slug": "brief",
       "title": "Agent briefs, pinned requests and governed editing"
+    },
+    {
+      "first": 185,
+      "home": "agent-experience",
+      "id": "capability_minimal-task-context_KA6WKWGTPT",
+      "kind": "capability",
+      "language": "en",
+      "last": 210,
+      "path": "docs/product-surface.md",
+      "references": [
+        "context",
+        "product",
+        "status"
+      ],
+      "slug": "minimal-task-context",
+      "title": "Reduce repeated discovery with session deltas and bounded failure context"
+    },
+    {
+      "first": 30,
+      "home": "broker",
+      "id": "decision_vendor-neutral-session_VXZ2XDQH43",
+      "kind": "decision",
+      "language": "en",
+      "last": 51,
+      "path": "docs/aethyme-local-agent-broker.md",
+      "references": [
+        "architecture",
+        "broker-flow"
+      ],
+      "slug": "vendor-neutral-session",
+      "title": "Worktree and branch identify a session across agent vendors"
+    },
+    {
+      "first": 129,
+      "home": "delivery",
+      "id": "requirement_semantic-gate-boundary_MVS53PG3DW",
+      "kind": "requirement",
+      "language": "en",
+      "last": 145,
+      "path": "docs/aethyme-local-agent-broker.md",
+      "references": [
+        "broker-submit",
+        "navigation"
+      ],
+      "slug": "semantic-gate-boundary",
+      "title": "Path triggers select gates even when the code graph is stale"
+    },
+    {
+      "first": 212,
+      "home": "delivery",
+      "id": "decision_review-routing-policy_BFBE83BPW8",
+      "kind": "decision",
+      "language": "en",
+      "last": 237,
+      "path": "docs/product-surface.md",
+      "references": [
+        "broker-flow",
+        "vendor-neutral-session"
+      ],
+      "slug": "review-routing-policy",
+      "title": "Opt-in review routing leaves transport to the caller"
+    },
+    {
+      "first": 19,
+      "home": "delivery",
+      "id": "requirement_merge-evidence-scope_PTM4TW3VFY",
+      "kind": "requirement",
+      "language": "en",
+      "last": 36,
+      "path": "packages/aethyme/docs/guides/merge-acceptance.md",
+      "references": [
+        "broker-submit",
+        "review-routing-policy"
+      ],
+      "slug": "merge-evidence-scope",
+      "title": "Required reviews bind the live head and configured base"
+    },
+    {
+      "first": 38,
+      "home": "delivery",
+      "id": "requirement_merge-provider-boundary_7PDFK1DEBY",
+      "kind": "requirement",
+      "language": "en",
+      "last": 55,
+      "path": "packages/aethyme/docs/guides/merge-acceptance.md",
+      "references": [
+        "merge-evidence-scope",
+        "semantic-gate-boundary"
+      ],
+      "slug": "merge-provider-boundary",
+      "title": "Merge receipts bind provider commits and the simulated tree"
+    },
+    {
+      "first": 7,
+      "home": "broker",
+      "id": "requirement_json-compatibility_DH3V5VNX2Y",
+      "kind": "requirement",
+      "language": "en",
+      "last": 35,
+      "path": "docs/json-contracts.md",
+      "references": [
+        "broker-submit",
+        "status"
+      ],
+      "slug": "json-compatibility",
+      "title": "Seven stable broker JSON contracts evolve additively"
+    },
+    {
+      "first": 71,
+      "home": "broker",
+      "id": "requirement_explicit-preparation_1AZG3MWQEN",
+      "kind": "requirement",
+      "language": "en",
+      "last": 103,
+      "path": "packages/aethyme/docs/guides/broker-workflows.md",
+      "references": [
+        "broker-flow",
+        "testing"
+      ],
+      "slug": "explicit-preparation",
+      "title": "Install declared dependencies explicitly in each worktree"
+    },
+    {
+      "first": 5,
+      "home": "quality",
+      "id": "decision_readiness-quality-boundary_SW8MRDYAFQ",
+      "kind": "decision",
+      "language": "en",
+      "last": 14,
+      "path": "packages/aethyme/docs/guides/quality-inspection.md",
+      "references": [
+        "product",
+        "status"
+      ],
+      "slug": "readiness-quality-boundary",
+      "title": "Operational readiness and advisory content quality have separate checks"
+    },
+    {
+      "first": 31,
+      "home": "agent-experience",
+      "id": "requirement_public-read-boundary_S4918BJ5M5",
+      "kind": "requirement",
+      "language": "en",
+      "last": 41,
+      "path": "packages/aethyme/docs/architecture/knowledge-discovery.md",
+      "references": [
+        "context",
+        "curation"
+      ],
+      "slug": "public-read-boundary",
+      "title": "Separate public citations from private local discovery"
     }
   ],
   "domain": "aethyme",
-  "domain_id": "domain_aethyme_466H571BY6"
+  "domain_id": "domain_aethyme_466H571BY6",
+  "subdomains": [
+    {
+      "id": "domain_broker_CKKTKC8RPG",
+      "slug": "broker"
+    },
+    {
+      "id": "domain_delivery_QSRFKW2FJ0",
+      "parent": "broker",
+      "slug": "delivery"
+    },
+    {
+      "id": "domain_agent-experience_CCWMB97V41",
+      "slug": "agent-experience"
+    },
+    {
+      "id": "domain_quality_BXP1FKYZ13",
+      "slug": "quality"
+    }
+  ]
 }

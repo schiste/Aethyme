@@ -26,9 +26,11 @@ pub(super) fn load(root: &Path) -> Result<Snapshot> {
         });
     }
     let bytes = read_file(root, &pointer)?;
-    from_blobs(&bytes, |name| read_file(root, &dir.join(name)))
+    reuse::read(root, &dir, bytes)
 }
 
+mod reuse;
+pub use reuse::ReadSession;
 mod rebuild;
 pub use rebuild::from_blobs;
 

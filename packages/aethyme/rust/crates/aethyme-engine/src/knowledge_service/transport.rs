@@ -113,6 +113,7 @@ and an isolated Git repository. The HTML view is read-only."
     } else {
         companion::select(&root).unwrap_or(root)
     };
+    let _session = (mode == Some("mcp") && !write).then(|| store::ReadSession::begin(&root));
     loop {
         let mut line = String::new();
         match input.by_ref().take(65537).read_line(&mut line) {

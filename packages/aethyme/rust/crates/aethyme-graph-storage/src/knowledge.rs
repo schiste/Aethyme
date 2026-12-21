@@ -13,7 +13,7 @@ mod candidate;
 pub use candidate::check_candidate;
 mod codec;
 mod disk;
-pub use disk::from_blobs;
+pub use disk::{ReadSession, from_blobs};
 pub mod policy;
 pub mod reconcile;
 mod records;
