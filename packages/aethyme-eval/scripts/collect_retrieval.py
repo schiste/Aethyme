@@ -12,9 +12,11 @@ from pathlib import Path
 from typing import Any
 
 if __package__:
-    from .reader_transport import PersistentRequest, request
+    from .reader_transport import PersistentRequest
+    from .reader_wire import request
 else:
-    from reader_transport import PersistentRequest, request
+    from reader_transport import PersistentRequest
+    from reader_wire import request
 
 
 def collect(

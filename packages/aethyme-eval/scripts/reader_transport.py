@@ -1,4 +1,4 @@
-"""Isolate CLI invocations and the lifetime of a single read-only MCP child."""
+"""Manage the lifetime of a single read-only MCP child."""
 
 from __future__ import annotations
 
@@ -7,43 +7,11 @@ import os
 import subprocess
 import time
 from pathlib import Path
-from typing import Any
 
 if __package__:
-    from .reader_wire import exchange, send
+    from .reader_wire import exchange, request_env, send
 else:
-    from reader_wire import exchange, send
-
-
-def request_env() -> dict[str, str]:
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.startswith(("AETHYME_KNOWLEDGE_", "CHAU7_EXPERIMENT_"))
-    }
-    env.update({"AETHYME_KNOWLEDGE_K4": "1", "AETHYME_KNOWLEDGE_K6": "1"})
-    return env
-
-
-def request(binary: Path, repo: Path, payload: dict[str, Any]) -> dict[str, Any]:
-    proc = subprocess.run(
-        [str(binary), "knowledge", "request"],
-        cwd=repo,
-        input=json.dumps(payload) + "\n",
-        text=True,
-        capture_output=True,
-        check=True,
-        timeout=20,
-        env=request_env(),
-    )
-    response = json.loads(proc.stdout)
-    if response.get("status") not in {"ok", "partial"} or not isinstance(
-        response.get("result"), dict
-    ):
-        raise ValueError(f"knowledge request failed: {response.get('status')}")
-    if payload.get("revision") and response.get("revision") != payload["revision"]:
-        raise ValueError("knowledge response revision differs from requested pin")
-    return response
+    from reader_wire import exchange, request_env, send
 
 
 class PersistentRequest:
