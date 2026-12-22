@@ -8131,6 +8131,21 @@ got spans:
 
 None of the names carries a path, id or branch.
 
+### Wrapped commands and scheduled cleanup are attributed (2026-12-22)
+
+- `resources.run` counts the wrapped command and its cleanup command as
+  `attribution.child_command_ms`, and the wait for the lease as
+  `queue_wait_ms`. The phases `child_execution`, `cleanup_execution` and
+  `resource_acquisition` were recorded before, but only as named timings, so
+  132,406 of 132,458 s over seven days read as unattributed. Their
+  `phase_counts` are new. Rows of older versions keep the old split: read
+  their `phase_timings_ms` instead.
+- `gc sweep` is labelled `gc.sweep` and the detached worker
+  `gc.__continue-artifacts`. Both were `gc`, which mixed a waiting scheduled
+  sweep with the worker's removals. `gc` now means only the remaining forms
+  (`gc apply` keeps `gc.apply`). A reader that sums cleanup must accept every
+  label starting with `gc`.
+
 ## Storage ledger pruning of gone repositories (2026-12-16)
 
 The storage worker's pass drops the per-repository records of repositories
