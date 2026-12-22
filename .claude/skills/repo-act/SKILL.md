@@ -134,6 +134,10 @@ description: Use after repo-onboarding or Explore when moving from orientation i
   Keep `TMPDIR` in the session scratch; a helper can exit 126 before its code
   runs even though the suite starts. Re-run the exact helper with both launch
   paths before attributing that failure to product code.
+  For a direct benchmark script that imports sibling modules, use that
+  interpreter without `-I`: isolated mode removes the script directory from
+  `sys.path` and can fail with `ModuleNotFoundError` before the workload starts.
+  Set `PYTHONDONTWRITEBYTECODE=1` and keep `TMPDIR` in the session scratch.
 
 - For paired gate benchmarks, give every sample a fresh exact tree shared by
   both arms. Keep PATH and the tool environment stable so unrelated discovery
