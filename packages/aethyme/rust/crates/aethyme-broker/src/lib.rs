@@ -130,6 +130,7 @@ mod gates;
 mod gc;
 mod gh_ref_guard;
 mod git;
+mod git_checkout_identity;
 mod git_maintenance_lock;
 mod git_probe_cache;
 mod git_read;
@@ -464,6 +465,7 @@ pub use git::{
     CherrySide, CommitShape, GitError, GitRepo, GitTimeoutDetail, GitTimeoutSource, LoggedCommit,
     MergeSimulation, RemoteDefaultBranch, UncommittedSummary,
 };
+pub use git_checkout_identity::CHECKOUT_IDENTITY_FROM_FILES;
 pub use github_target::{
     GithubApiTargetEvidence, GithubTargetError, ResolvedGithubTarget, resolve_github_target,
 };

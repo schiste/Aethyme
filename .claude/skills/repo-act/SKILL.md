@@ -134,6 +134,10 @@ description: Use after repo-onboarding or Explore when moving from orientation i
   Keep `TMPDIR` in the session scratch; a helper can exit 126 before its code
   runs even though the suite starts. Re-run the exact helper with both launch
   paths before attributing that failure to product code.
+  For a direct benchmark script that imports sibling modules, use that
+  interpreter without `-I`: isolated mode removes the script directory from
+  `sys.path` and can fail with `ModuleNotFoundError` before the workload starts.
+  Set `PYTHONDONTWRITEBYTECODE=1` and keep `TMPDIR` in the session scratch.
 
 - For paired gate benchmarks, give every sample a fresh exact tree shared by
   both arms. Keep PATH and the tool environment stable so unrelated discovery
@@ -278,12 +282,20 @@ description: Use after repo-onboarding or Explore when moving from orientation i
   Do not equate an internal phase or coordinated-operation interval with
   end-to-end or network time. Use the existing non-gating performance workflow
   before adding builds.
-- For full-status tail comparisons, match active path leases, lease-request
-  history, live and retained session/worktree state, and JSON output bytes to
-  the observed workload. Verify seeded lease and liveness counts in the CLI
-  result and retain phase telemetry for those same calls. Similar output size
-  or session count alone does not qualify a timing comparison: request-history
-  and retention phases may still be absent from the Playground.
+- For full-status tail comparisons, match active path leases; lease-request
+  counts, requester/holder diversity, active-holder overlap, and the number of
+  request holders with recent lease-release events; event-kind distribution,
+  payload bytes and database page footprint; retained operation/queue history;
+  live and retained session/worktree state; and JSON output bytes. Verify seeded
+  lease and liveness counts in the CLI result and retain phase telemetry for
+  those same calls. Read each command-metric row from the fixture's explicit
+  repository root before its temporary checkout is removed; a linked worktree
+  may sit below an extra repository-identity directory. Keep the first call
+  after seeding distinct from warmed calls when comparing phase timings.
+  A freshly packed Playground can remain faster even when row counts match.
+  If an unrelated doctor check times out, preserve completed status receipts
+  and report that failure separately. State unmatched workload dimensions
+  when the phases still diverge.
 - When adding non-Rust controls to a fast lane, verify that mixed and full
   changes also execute them. Test positive fast-lane and negative/full-lane
   classification cases; a green Rust suite does not establish that the

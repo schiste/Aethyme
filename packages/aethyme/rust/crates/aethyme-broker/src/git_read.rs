@@ -308,7 +308,7 @@ fn in_process<T>(
 }
 
 /// Process-wide reasons to leave every query to Git.
-fn preconditions() -> Result<(), Fallback> {
+pub(crate) fn preconditions() -> Result<(), Fallback> {
     if disabled_by_environment(std::env::var(IN_PROCESS_ENV).ok().as_deref()) {
         return Err(Fallback::Disabled);
     }

@@ -16,7 +16,10 @@ else:
 
 def run(args, questions):
     folder = args.output
-    pins = [build(path) for path in (args.old, args.new, args.hook, args.prompts)]
+    inputs = [args.old, args.new, args.hook, args.prompts]
+    if args.old_hook:
+        inputs.append(args.old_hook)
+    pins = [build(path) for path in inputs]
     folder.mkdir(mode=0o700, exist_ok=False)
     collected = []
     mismatches = 0
@@ -50,7 +53,7 @@ def run(args, questions):
                     row["pair"] = 2 * (i // 2) + questions.index(q)
                     collected.append(row)
                     print(json.dumps(row), file=samples, flush=True)
-    if pins != [build(path) for path in (args.old, args.new, args.hook, args.prompts)]:
+    if pins != [build(path) for path in inputs]:
         raise ValueError("hook comparison input changed")
     result = audit(collected, args.pairs)
     with (
@@ -73,6 +76,8 @@ def main():
         parser.add_argument(name, type=Path)
     parser.add_argument("--session", required=True)
     parser.add_argument("--pairs", type=int, default=40)
+    parser.add_argument("--old-hook", type=Path, help="shim for the old arm")
+    parser.add_argument("--old-warm", action="store_true", help="warm scope in the old arm")
     args = parser.parse_args()
     os.umask(0o077)
     prompts = json.loads(args.prompts.read_bytes())

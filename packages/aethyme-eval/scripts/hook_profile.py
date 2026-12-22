@@ -10,6 +10,11 @@ from pathlib import Path
 
 def invoke(args, arm, phase, question, host, metrics):
     binary = (args.old if arm == "old" else args.new).resolve(strict=True)
+    # Each arm may bring its own shim and warm-scope setting, so a comparison
+    # can cover the whole installed path and not only the binary.
+    old = arm == "old"
+    hook = (getattr(args, "old_hook", None) if old else None) or args.hook
+    warm = not old or getattr(args, "old_warm", False)
     trace = str(uuid.uuid4())
     payload = json.dumps(
         {"cwd": os.getcwd(), "hook_event_name": "UserPromptSubmit", "prompt": question}
@@ -20,7 +25,7 @@ def invoke(args, arm, phase, question, host, metrics):
         "AETHYME_BIN": str(binary),
         "AETHYME_MEASURE_OUTPUT": "1",
         "AETHYME_KNOWLEDGE_TRACE": trace,
-        "AETHYME_KNOWLEDGE_WARM_SCOPE": "1" if arm == "new" else "0",
+        "AETHYME_KNOWLEDGE_WARM_SCOPE": "1" if warm else "0",
     }
     for gate in ("M0", "K4", "K5", "K6", "K6_AUTO"):
         env["AETHYME_KNOWLEDGE_" + gate] = "1"
@@ -42,7 +47,7 @@ def invoke(args, arm, phase, question, host, metrics):
         log.seek(0, 2)
         start = time.perf_counter()
         proc = subprocess.run(
-            ["/bin/bash", str(args.hook), "UserPromptSubmit"],
+            ["/bin/bash", str(hook), "UserPromptSubmit"],
             env=env,
             input=payload,
             capture_output=True,
@@ -88,10 +93,11 @@ def invoke(args, arm, phase, question, host, metrics):
         "rss": row["peak_rss_bytes"],
         "broker": p["broker_open"],
         "database": p.get("broker_open_database"),
-        "git_processes": row.get("phase_counts", {}).get("subprocess_git"),
-        "git_ms": p.get("subprocess_git"),
+        "git_processes": git_children(row, "phase_counts"),
+        "git_ms": git_children(row, "phase_timings_ms"),
         "graph": p.get("knowledge_hook_delta", 0),
         "duration": row["duration_ms"],
+        "shim_lead": row.get("hook_shim_lead_ms"),
         "mode": d["mode"],
         "included": d["included"],
         "output": len(proc.stdout),
@@ -100,6 +106,12 @@ def invoke(args, arm, phase, question, host, metrics):
         "branch_checked": "knowledge_branch_identity" in row.get("knowledge_phase_us", {}),
     }
     return observation, evidence(proc.stdout)
+
+
+def git_children(row, field):
+    """A recorded phase set without Git children means none ran, not unknown."""
+    recorded = row.get(field)
+    return recorded.get("subprocess_git", 0) if recorded else None
 
 
 def evidence(raw):

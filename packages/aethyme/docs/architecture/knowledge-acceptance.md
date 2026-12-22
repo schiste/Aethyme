@@ -1,5 +1,7 @@
 # Proposed acceptance criteria for Aethyme knowledge
 
+Last Updated: 2026-12-21
+
 These are public review drafts. Each implementation link identifies where to
 check the behavior. A link does not certify that the check passed.
 

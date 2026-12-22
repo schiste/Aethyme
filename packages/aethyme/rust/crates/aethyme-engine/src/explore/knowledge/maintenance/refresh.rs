@@ -25,10 +25,9 @@ pub(super) fn selections(snapshot: &Snapshot, c: &Catalog, review: &Value) -> Ve
             .entries
             .get(id)
             .and_then(|e| e.node.home.as_deref())
+            && let Some(root) = ancestry(snapshot, domain, &mut BTreeMap::new())
         {
-            if let Some(root) = ancestry(snapshot, domain, &mut BTreeMap::new()) {
-                groups.entry(root).or_default().insert(id);
-            }
+            groups.entry(root).or_default().insert(id);
         }
     }
     let mut budget = 24 * 1024usize;

@@ -2,6 +2,8 @@ exit: 0
 --- stdout
 Usage: aethyme knowledge <operation>
 
+  brief <task>              Compact evidence and pinned next requests
+  editorial                 Host-authorized proposal preview or confirmation
   request [--allow-write]   Read one JSON request from stdin
   mcp [--allow-write]       Serve JSON-RPC requests over stdio
   html                      Render one JSON request as an offline view

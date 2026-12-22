@@ -1,5 +1,7 @@
 # Using the Reading Room in Chau7 Next
 
+Last Updated: 2026-12-21
+
 ## Find an answer
 
 The Reading Room is a search and review panel in the Help window of Chau7 Next.

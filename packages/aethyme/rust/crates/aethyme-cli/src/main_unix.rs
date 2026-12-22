@@ -425,10 +425,12 @@ fn main_with_args(args: &[String]) -> ExitCode {
             // The prompt hook owns this process. Reuse checkout discovery only
             // within this invocation, with the broker's Git-entry validation.
             // Branch, policy, lease and session checks still run on every call.
-            if args.get(1).map(String::as_str) == Some("UserPromptSubmit")
-                && env::var("AETHYME_KNOWLEDGE_WARM_SCOPE").as_deref() == Ok("1")
-            {
-                aethyme_broker::enable_repository_identity_memory();
+            if args.get(1).map(String::as_str) == Some("UserPromptSubmit") {
+                aethyme_broker::CHECKOUT_IDENTITY_FROM_FILES
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                if env::var("AETHYME_KNOWLEDGE_WARM_SCOPE").as_deref() == Ok("1") {
+                    aethyme_broker::enable_repository_identity_memory();
+                }
             }
             let running_build_banner = build_banner();
             ExitCode::from(aethyme_broker::agent_hook::run_with_build_banner(
