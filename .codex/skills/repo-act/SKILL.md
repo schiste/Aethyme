@@ -301,11 +301,14 @@ description: Use after repo-onboarding or Explore when moving from orientation i
   separate from the four warning-budget actions. State unmatched workload
   dimensions when the phases still diverge.
 - Treat a Playground benchmark as complete only after the runner writes its
-  report and removes the disposable fixture root. Successful child commands
-  followed by transient `ENOTEMPTY` during cleanup are diagnostic receipts,
-  not a completed run. Retry cleanup within a bound that still reports a
-  persistent error, then rerun the affected arm. Check report presence, sample
-  counts, command exits and root removal together.
+  report and removes the disposable fixture root. Set the child `TMPDIR` to
+  that root so the synthetic repository sits beneath it; verify containment
+  before running, or detached maintenance may recreate the root after cleanup.
+  Successful child commands followed by transient `ENOTEMPTY` during cleanup
+  are diagnostic receipts, not a completed run. Retry cleanup within a bound,
+  including a quiet-period check for late recreation, and report a persistent
+  error. Rerun the affected arm. Check report presence, sample counts, command
+  exits and continued root absence together.
 - When adding non-Rust controls to a fast lane, verify that mixed and full
   changes also execute them. Test positive fast-lane and negative/full-lane
   classification cases; a green Rust suite does not establish that the
