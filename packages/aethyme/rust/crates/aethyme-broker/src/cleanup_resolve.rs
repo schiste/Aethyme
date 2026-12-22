@@ -8918,6 +8918,20 @@ mod tests {
         assert!(error.contains("does not hold"), "{error}");
     }
 
+    /// JJ keeps every commit it has seen alive through `refs/jj/keep/`. Drop
+    /// those refs, so the prune proves what the archive alone keeps.
+    fn drop_jj_keep_refs(repository: &Path) {
+        let listed = isolated_git_output(
+            repository,
+            &["for-each-ref", "--format=%(refname)", "refs/jj/keep/"],
+        );
+        assert!(listed.status.success(), "{listed:?}");
+        for reference in String::from_utf8(listed.stdout).unwrap().lines() {
+            let deleted = isolated_git_output(repository, &["update-ref", "-d", reference]);
+            assert!(deleted.status.success(), "{deleted:?}");
+        }
+    }
+
     #[test]
     fn retirement_pins_keep_bundle_prerequisites_after_checkout_removal_and_git_prune() {
         let (_owner, repository, _storage, mut broker, session, worktree, base, head, branch_ref) =
@@ -8977,6 +8991,7 @@ mod tests {
             "could not move the delivery ref: {}",
             String::from_utf8_lossy(&moved.stderr)
         );
+        drop_jj_keep_refs(&repository);
         let reflogs =
             isolated_git_output(&repository, &["reflog", "expire", "--expire=now", "--all"]);
         assert!(
@@ -9240,6 +9255,7 @@ mod tests {
         assert!(outcome.worktree_removed, "{outcome:?}");
         assert!(!worktree.exists());
 
+        drop_jj_keep_refs(&repository);
         let expire =
             isolated_git_output(&repository, &["reflog", "expire", "--expire=now", "--all"]);
         assert!(
@@ -10655,14 +10671,20 @@ mod tests {
             plan.ignored_bytes,
             (b"preserve me\n".len() + b"preserve newline name\n".len()) as u64
         );
-        assert_eq!(plan.ignored_paths.len(), 3);
+        // A JJ workspace's generated metadata is listed too, as disposable.
+        let (metadata, ignored) = plan
+            .ignored_paths
+            .iter()
+            .partition::<Vec<_>, _>(|path| crate::vcs::is_workspace_metadata_path(&path.path));
         assert!(
-            plan.ignored_paths
+            metadata
                 .iter()
-                .any(|path| path.path == newline_name)
+                .all(|path| path.classification != IgnoredPathClassification::PreservedFile)
         );
+        assert_eq!(ignored.len(), 3);
+        assert!(ignored.iter().any(|path| path.path == newline_name));
         assert!(
-            plan.ignored_paths
+            ignored
                 .iter()
                 .all(|path| path.classification == IgnoredPathClassification::PreservedFile)
         );

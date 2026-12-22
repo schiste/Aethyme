@@ -556,14 +556,16 @@ impl crate::Broker {
                 path.display()
             ))
         })?;
-        if session.origin == crate::SessionOrigin::Spawned {
-            crate::merge::require_session_checkout_identity(&session, &worktree, None)?;
-        }
         if let Some(operation) = crate::git::worktree_operation_in_progress(path) {
             return Err(sync_refused(format!(
                 "a {operation} is already in progress in {}; finish or abort it first",
                 path.display()
             )));
+        }
+        // After the check above: an operation in progress detaches HEAD, and
+        // naming it says what to do where "identity drifted" does not.
+        if session.origin == crate::SessionOrigin::Spawned {
+            crate::merge::require_session_checkout_identity(&session, &worktree, None)?;
         }
         let repository_default = tracked_default(self.repo_handle()).ok_or_else(|| {
             sync_refused(
@@ -594,14 +596,8 @@ impl crate::Broker {
         };
         let base_before = self.repo_handle().resolve_ref(&default.tracking_ref);
         let fetch_note = if fetch {
-            self.fetch_default_branch_using(
-                session_id,
-                &default,
-                None,
-                &repository_root,
-                crate::vcs::VcsBackend::JjColocated,
-            )
-            .err()
+            self.fetch_default_branch(session_id, &default, None, &repository_root)
+                .err()
         } else {
             None
         };

@@ -7560,19 +7560,21 @@ impl Broker {
         }
         let repo = GitRepo::discover(worktree).ok()?;
         let git_head = repo.head_commit().ok()?;
-        let output = crate::vcs::run_jj(
-            worktree,
-            &[
-                "diff",
-                "--from",
-                git_head.as_str(),
-                "--to",
-                "@",
-                "--summary",
-            ],
-        );
+        let output = crate::vcs::working_copy_changes(worktree, &git_head);
+        // JJ records uncommitted edits in `@` as it runs this diff. Edits Git
+        // reports as uncommitted are no commit: every removal judges them as
+        // such, and closing without removal leaves them in the checkout.
+        // An unreadable status excuses nothing.
+        let uncommitted = repo.uncommitted_summary().unwrap_or_default();
+        let git_sees = |path: &str| {
+            uncommitted
+                .modified
+                .iter()
+                .chain(&uncommitted.untracked)
+                .any(|entry| entry == path || (entry.ends_with('/') && path.starts_with(entry)))
+        };
         match output {
-            Ok(diff) if diff.trim().is_empty() => None,
+            Ok(diff) if diff.lines().all(git_sees) => None,
             Ok(_) | Err(_) => {
                 let jj_head = crate::vcs::run_jj(
                     worktree,
@@ -8353,6 +8355,15 @@ impl Broker {
         // the checkout pool, so it needs no claim.
         let (sparse_paths, sparse_plan_fallback) =
             self.sparse_paths_for_new_session(&start_base.commit, planned_paths, worktrees);
+        // A JJ workspace always holds every file, and JJ's own sparse patterns
+        // would leave Git reporting the rest as deleted. A sparse checkout is
+        // therefore a plain Git worktree; sync, push and cleanup choose by the
+        // checkout's own `.jj`, not by the repository's backend.
+        let vcs_backend = if sparse_paths.is_empty() {
+            vcs_backend
+        } else {
+            crate::vcs::VcsBackend::GitOnly
+        };
         // Refresh may wait on another process or a remote. Acquire the
         // repository lifecycle claim only after that work. Root preparation
         // writes the marker and build defaults, so it belongs under the same
@@ -8512,7 +8523,12 @@ impl Broker {
         let added = timed_start_phase(&mut phase_timings_ms, "git_worktree_add", || {
             if vcs_backend == crate::vcs::VcsBackend::JjColocated {
                 vcs_backend
-                    .add_workspace(&self.main_root, &slug, &worktree_path, &start_base.commit)
+                    .add_workspace(
+                        &self.main_root,
+                        crate::vcs::workspace_name_for(&slug),
+                        &worktree_path,
+                        &start_base.commit,
+                    )
                     .map_err(|stderr| crate::GitError::Git {
                         args: "jj workspace add".into(),
                         stderr,
@@ -11749,7 +11765,10 @@ pub(super) fn rollback_unregistered_start(
         )];
     };
     let expected_branch = format!("refs/heads/{branch}");
-    if entry.branch.as_deref() != Some(expected_branch.as_str())
+    // `jj workspace add` leaves HEAD detached at the base until the session
+    // branch is created, so a failure in between has no branch to name.
+    let jj_before_branch = entry.branch.is_none() && worktree_path.join(".jj").is_dir();
+    if (entry.branch.as_deref() != Some(expected_branch.as_str()) && !jj_before_branch)
         || entry.head.as_deref() != Some(base)
     {
         return vec![format!(

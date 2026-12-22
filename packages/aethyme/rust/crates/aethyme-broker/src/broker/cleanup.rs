@@ -2060,22 +2060,17 @@ impl Broker {
         status_limits: CleanupStatusLimits,
     ) -> Result<(CleanupDisposition, String, Option<CleanupProvenance>), BrokerOpError> {
         let session = self.store.session(session_id)?;
-        self.cleanup_eligibility_with_provenance(
-            worktree_path,
-            status_limits,
-            Some(&session),
-            |session_head| {
-                self.cleanup_provenance_with_cache(
-                    &session,
-                    session_head,
-                    delivery_targets,
-                    landing_cache,
-                )
-                .map(|(provenance, reason)| {
-                    CleanupProvenanceAssessment::Checked(Box::new(provenance), reason)
-                })
-            },
-        )
+        self.cleanup_eligibility_with_provenance(worktree_path, status_limits, |session_head| {
+            self.cleanup_provenance_with_cache(
+                &session,
+                session_head,
+                delivery_targets,
+                landing_cache,
+            )
+            .map(|(provenance, reason)| {
+                CleanupProvenanceAssessment::Checked(Box::new(provenance), reason)
+            })
+        })
     }
 
     /// Run the complete checkout/status preflight before classifying a missing
@@ -2085,7 +2080,6 @@ impl Broker {
         &self,
         worktree_path: &Path,
         status_limits: CleanupStatusLimits,
-        session: Option<&Session>,
         inspect_provenance: F,
     ) -> Result<(CleanupDisposition, String, Option<CleanupProvenance>), BrokerOpError>
     where
@@ -2149,23 +2143,8 @@ impl Broker {
             }
         }
 
-        let shared_jj_metadata = session.is_some_and(|session| {
-            session.origin == SessionOrigin::Spawned
-                && crate::vcs::is_shared_workspace_metadata(self.main_root(), worktree_path)
-                && self
-                    .store
-                    .session_has_jj_workspace(session.id)
-                    .unwrap_or(false)
-                && self.is_broker_owned_worktree(session, worktree_path)
-        });
         let ignored_verdict = crate::auto_cleanup::AutoCleanupPolicy::load(self.main_root())
-            .and_then(|policy| {
-                crate::auto_cleanup::ignored_content_reason_with_workspace_metadata(
-                    worktree_path,
-                    &policy,
-                    shared_jj_metadata,
-                )
-            });
+            .and_then(|policy| crate::auto_cleanup::ignored_content_reason(worktree_path, &policy));
         match ignored_verdict {
             Ok(None) => {}
             Ok(Some(reason)) | Err(reason) => {
@@ -3103,7 +3082,6 @@ impl Broker {
                             } => self.cleanup_eligibility_with_provenance(
                                 &worktree_path,
                                 status_limits,
-                                Some(session),
                                 |head| {
                                     self.archive_preservation_ancestry(
                                         head,
@@ -4774,12 +4752,18 @@ impl Broker {
                     });
                 }
             }
-            crate::auto_cleanup::classify_ignored(&worktree_path, prefix, &policy).map_err(
-                |reason| BrokerOpError::DirtyWorktree {
-                    id: session.id,
-                    reason,
-                },
-            )?;
+            // The checkout's `.git` file may be gone, and the metadata partly
+            // removed: judge what is left against this repository's store.
+            let jj_residue = crate::vcs::is_workspace_metadata_path(prefix)
+                && crate::vcs::is_shared_workspace_residue(self.main_root(), &worktree_path);
+            if !jj_residue {
+                crate::auto_cleanup::classify_ignored(&worktree_path, prefix, &policy).map_err(
+                    |reason| BrokerOpError::DirtyWorktree {
+                        id: session.id,
+                        reason,
+                    },
+                )?;
+            }
             current_proof
                 .disposable_ignored_root_prefixes
                 .push(prefix.clone());
@@ -6774,7 +6758,7 @@ mod registered_removal_failure_tests {
             )
         };
         let (disposition, reason, provenance) = broker
-            .cleanup_eligibility_with_provenance(worktree, limits(), None, |_| {
+            .cleanup_eligibility_with_provenance(worktree, limits(), |_| {
                 Err(crate::BrokerOpError::RepresentationUnavailable {
                     reason: "deterministic exhausted landing budget".into(),
                 })
@@ -6785,7 +6769,7 @@ mod registered_removal_failure_tests {
         assert!(provenance.is_none());
         assert!(worktree.exists());
 
-        let error = broker.cleanup_eligibility_with_provenance(worktree, limits(), None, |_| {
+        let error = broker.cleanup_eligibility_with_provenance(worktree, limits(), |_| {
             Err(crate::BrokerOpError::CleanupResolveRefused {
                 id: session.id,
                 reason: "non-representation failure".into(),
@@ -6798,7 +6782,7 @@ mod registered_removal_failure_tests {
 
         std::fs::write(worktree.join("retained-untracked.txt"), "unique work").unwrap();
         let (disposition, _, _) = broker
-            .cleanup_eligibility_with_provenance(worktree, limits(), None, |_| {
+            .cleanup_eligibility_with_provenance(worktree, limits(), |_| {
                 panic!("dirty preflight must precede landing inspection")
             })
             .unwrap();
@@ -6808,7 +6792,6 @@ mod registered_removal_failure_tests {
             .cleanup_eligibility_with_provenance(
                 worktree,
                 CleanupStatusLimits::new(None, 1, 1),
-                None,
                 |_| panic!("incomplete status must not become unavailable landing proof"),
             )
             .unwrap();
@@ -7977,7 +7960,13 @@ mod registered_removal_failure_tests {
         std::fs::create_dir_all(residue.parent().unwrap()).unwrap();
         std::fs::write(&residue, b"saved session data").unwrap();
         let proof = persist_finish_cleanup_intent_with_schema(&mut broker, &session, &worktree, 2);
-        assert!(proof.disposable_ignored_root_prefixes.is_empty());
+        // Only a JJ workspace's generated metadata, never the dataset.
+        assert!(
+            proof
+                .disposable_ignored_root_prefixes
+                .iter()
+                .all(|prefix| crate::vcs::is_workspace_metadata_path(prefix))
+        );
         assert!(proof.root_generation_sha256.is_none());
         std::fs::remove_file(worktree.join("README.md")).unwrap();
         remove_worktree_admin_directory(&worktree);

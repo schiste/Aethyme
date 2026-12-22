@@ -64,6 +64,10 @@ impl Fixture {
     /// A verify-only repository with the push lane enabled, pushed to a bare
     /// remote, with `origin/HEAD` set so the default branch is tracked.
     fn new() -> Self {
+        Self::with_vcs("auto")
+    }
+
+    fn with_vcs(backend: &str) -> Self {
         let tmp = tempfile::Builder::new()
             .prefix("sync path's ")
             .tempdir()
@@ -91,7 +95,10 @@ impl Fixture {
         std::fs::create_dir_all(repo.join(".aethyme")).unwrap();
         std::fs::write(
             repo.join(".aethyme/config.toml"),
-            "[promote]\nmode = \"verify-only\"\n\n[delivery]\npush_session_branches = true\n",
+            format!(
+                "[promote]\nmode = \"verify-only\"\n\n[delivery]\npush_session_branches = true\n\n\
+                 [vcs]\nbackend = \"{backend}\"\n"
+            ),
         )
         .unwrap();
         git(&repo, &["add", "."]);
@@ -488,7 +495,7 @@ fn sync_of_an_unpublished_branch_says_it_is_not_on_the_remote_yet() {
 
 #[test]
 fn sync_refuses_a_dirty_tree_and_changes_nothing() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::with_vcs("git");
     let (session, worktree) = fixture.session_changing("tracked.txt", "session\n");
     fixture.land_on_remote_only("other.txt", "moved on\n");
     let before = head(&worktree);
@@ -519,7 +526,7 @@ fn sync_ignores_ignored_files_when_judging_the_tree_clean() {
 
 #[test]
 fn sync_on_a_conflict_changes_nothing_and_lists_the_paths() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::with_vcs("git");
     let (session, worktree) = fixture.session_changing("tracked.txt", "session\n");
     fixture.land_on_remote_only("tracked.txt", "upstream\n");
     let before = head(&worktree);
@@ -535,6 +542,74 @@ fn sync_on_a_conflict_changes_nothing_and_lists_the_paths() {
     assert!(
         git_output(&worktree, &["status", "--porcelain"]).is_empty(),
         "no merge or rebase was left behind"
+    );
+}
+
+/// A fixture on the real JJ backend, when `AETHYME_TEST_REAL_JJ` names the
+/// executable (as CI does).
+fn real_jj_fixture() -> Option<Fixture> {
+    let jj = std::env::var_os("AETHYME_TEST_REAL_JJ")?;
+    let fixture = Fixture::with_vcs("jj");
+    std::os::unix::fs::symlink(std::fs::canonicalize(jj).unwrap(), fixture.bin.join("jj")).unwrap();
+    git(&fixture.repo, &["config", "user.name", "Fixture"]);
+    git(
+        &fixture.repo,
+        &["config", "user.email", "fixture@example.invalid"],
+    );
+    Some(fixture)
+}
+
+#[test]
+fn a_jj_sync_rebases_under_pending_edits_and_keeps_them() {
+    let Some(fixture) = real_jj_fixture() else {
+        return;
+    };
+    let (session, worktree) = fixture.session_changing("tracked.txt", "session\n");
+    let landed = fixture.land_on_remote_only("other.txt", "moved on\n");
+    std::fs::write(worktree.join("tracked.txt"), "uncommitted\n").unwrap();
+    std::fs::write(worktree.join("new.txt"), "untracked\n").unwrap();
+
+    let report = json(&fixture.sync(session));
+
+    assert_eq!(report["outcome"], "synced", "{report}");
+    assert_eq!(report["strategy"], "rebase", "{report}");
+    assert_eq!(git_output(&worktree, &["rev-parse", "HEAD^"]), landed);
+    let read = |name: &str| std::fs::read_to_string(worktree.join(name)).unwrap();
+    assert_eq!(read("tracked.txt"), "uncommitted\n");
+    assert_eq!(read("new.txt"), "untracked\n");
+    assert_eq!(read("other.txt"), "moved on\n");
+    assert_eq!(
+        git_output(&worktree, &["show", "HEAD:tracked.txt"]),
+        "session",
+        "the pending edit stays out of the session's commit"
+    );
+}
+
+#[test]
+fn a_conflicted_jj_sync_is_reported_with_its_paths_and_resolution() {
+    let Some(fixture) = real_jj_fixture() else {
+        return;
+    };
+    let (session, worktree) = fixture.session_changing("tracked.txt", "session\n");
+    fixture.land_on_remote_only("tracked.txt", "upstream\n");
+
+    let output = fixture.sync(session);
+
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["outcome"], "conflict", "{report}");
+    assert_eq!(report["conflicts"], serde_json::json!(["tracked.txt"]));
+    assert!(
+        report["manual_commands"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("jj resolve")),
+        "{report}"
+    );
+    assert!(
+        worktree
+            .join(".aethyme/broker-action-required.md")
+            .is_file()
     );
 }
 
