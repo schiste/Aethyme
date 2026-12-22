@@ -1329,6 +1329,8 @@ impl AutoReuse {
     }
 }
 
+const MISSING_TASK: &str = "a session needs a task: pass --task \"<what this session is for>\"";
+
 /// `broker adopt`.
 pub(super) fn run_adopt(parsed: Parsed) -> Result<(), UsageError> {
     run_adopt_with(parsed, None)
@@ -1360,6 +1362,9 @@ pub(super) fn run_adopt_with(
         return Err(UsageError::Message(
             "--sync-integration requires --reuse".into(),
         ));
+    }
+    if mode != crate::AdoptMode::Reuse && parsed.task.is_none() {
+        return Err(UsageError::Message(MISSING_TASK.into()));
     }
     // Open only after the flags are known to be consistent: a writable open
     // runs startup maintenance, which a refused command must not trigger.
@@ -1411,6 +1416,15 @@ pub(super) fn run_adopt_with(
     // describes; it needs `--take-over` like any other command for it.
     if let Some(previous) = previous_session.as_ref() {
         admit_caller(broker.store(), previous.id, parsed.take_over)?;
+    }
+    // Only a reused session that has a task keeps one; every other path
+    // creates a session, and a session without a task is invisible to peers.
+    if parsed.task.is_none()
+        && previous_session
+            .as_ref()
+            .is_none_or(|previous| previous.task.is_none())
+    {
+        return Err(UsageError::Message(MISSING_TASK.into()));
     }
     let agent_identity = session_agent_identity(parsed.agent.as_deref());
     let report = broker.adopt_with_options_and_context(
@@ -2692,6 +2706,63 @@ pub(super) fn run_close(parsed: Parsed) -> Result<(), UsageError> {
 }
 
 /// `broker heartbeat`.
+/// `broker task`: show or update what a session is working on.
+pub(super) fn run_task(parsed: Parsed) -> Result<(), UsageError> {
+    let mut broker = open_broker(parsed.read_only_snapshot)?;
+    let session_id = match parsed.session {
+        Some(id) => id,
+        None => {
+            let cwd = std::env::current_dir().map_err(|e| UsageError::Message(e.to_string()))?;
+            let checkout = crate::GitRepo::discover(&cwd)?;
+            broker
+                .store()
+                .session_for_worktree(checkout.root().to_string_lossy().as_ref())?
+                .ok_or(UsageError::Message(
+                    "this checkout has no broker session; pass --session <id>".into(),
+                ))?
+                .id
+        }
+    };
+    let mut changed = false;
+    if let Some(task) = parsed.task.as_deref() {
+        let previous = broker.store().set_session_task(session_id, task)?;
+        changed = previous.as_deref() != Some(task);
+        let by_agent = matches!(
+            crate::session_holder::caller(),
+            crate::session_holder::Caller::Agent(_)
+        );
+        crate::task_context::record_update(
+            broker.main_root(),
+            session_id,
+            previous.as_deref(),
+            task,
+            by_agent,
+        );
+    }
+    let session = broker.store().session(session_id)?;
+    let original = broker.store().original_session_task(session_id)?;
+    if parsed.json {
+        out!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "session_id": session_id,
+                "task": session.task,
+                "original_task": original,
+                "changed": changed,
+            }))?
+        );
+        return Ok(());
+    }
+    out!(
+        "Session {session_id} task: {}",
+        session.task.as_deref().unwrap_or("(none)")
+    );
+    if let Some(original) = original.filter(|original| session.task.as_ref() != Some(original)) {
+        out!("Original task: {original}");
+    }
+    Ok(())
+}
+
 pub(super) fn run_heartbeat(
     parsed: Parsed,
     heartbeat: crate::session_holder::TaskLeaseHeartbeat,

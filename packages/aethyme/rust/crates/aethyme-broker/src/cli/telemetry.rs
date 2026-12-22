@@ -33,6 +33,7 @@ pub(super) const KNOWN_COMMAND_WORDS: &[&str] = &[
     "PostToolUse",
     "Stop",
     "adopt",
+    "task",
     "commit",
     "start",
     "start-agent",

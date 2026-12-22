@@ -1571,6 +1571,19 @@ fn classify_ignored_entry(
     policy: &AutoCleanupPolicy,
 ) -> Result<(RecoveryIgnoredClassification, IgnoredEntryRule), String> {
     let other = |classification| (classification, IgnoredEntryRule::Other);
+    // The linked JJ workspace's own bookkeeping, part of the checkout as
+    // `.git` is, so not a leftover under strict mode either. Its commits live
+    // in the main checkout's store, and Git status covers the files. Anything
+    // JJ did not generate, or a store of its own, is judged below.
+    if crate::vcs::is_workspace_metadata_path(relative)
+        && crate::vcs::is_generated_workspace_metadata(worktree)
+    {
+        return Ok(other(if relative.ends_with('/') {
+            RecoveryIgnoredClassification::DisposableDirectory
+        } else {
+            RecoveryIgnoredClassification::DisposableOutput
+        }));
+    }
     if policy.strict {
         return Ok(other(RecoveryIgnoredClassification::StrictRefusal));
     }
@@ -3585,7 +3598,9 @@ fn registration_names_checkout(common: &Path, admin: &Path, worktree: &Path) -> 
     if !std::fs::symlink_metadata(&pointer).is_ok_and(|metadata| metadata.is_file()) {
         return false;
     }
-    match (canonical(Path::new(gitdir.trim())), canonical(&pointer)) {
+    // Relative (JJ, and Git with `worktree.useRelativePaths`) from the admin
+    // directory; an absolute path replaces it in the join.
+    match (canonical(&admin.join(gitdir.trim())), canonical(&pointer)) {
         (Some(named), Some(pointer)) => named == pointer,
         _ => false,
     }
@@ -5022,21 +5037,11 @@ pub(crate) fn ignored_content_reason(
     worktree: &Path,
     policy: &AutoCleanupPolicy,
 ) -> Result<Option<String>, String> {
-    ignored_content_reason_with_workspace_metadata(worktree, policy, false)
-}
-
-pub(crate) fn ignored_content_reason_with_workspace_metadata(
-    worktree: &Path,
-    policy: &AutoCleanupPolicy,
-    shared_jj_metadata: bool,
-) -> Result<Option<String>, String> {
     let _span = crate::phase_telemetry::span("proof_ignored_check");
-    Ok(
-        ignored_content_blockers_internal(worktree, policy, 1, shared_jj_metadata)?
-            .into_iter()
-            .next()
-            .map(|(_, reason)| format!("ignored content requires explicit cleanup: {reason}")),
-    )
+    Ok(ignored_content_blockers(worktree, policy, 1)?
+        .into_iter()
+        .next()
+        .map(|(_, reason)| format!("ignored content requires explicit cleanup: {reason}")))
 }
 
 /// Up to `limit` ignored roots that keep the checkout, as
@@ -5046,15 +5051,6 @@ pub(crate) fn ignored_content_blockers(
     worktree: &Path,
     policy: &AutoCleanupPolicy,
     limit: usize,
-) -> Result<Vec<(String, String)>, String> {
-    ignored_content_blockers_internal(worktree, policy, limit, false)
-}
-
-fn ignored_content_blockers_internal(
-    worktree: &Path,
-    policy: &AutoCleanupPolicy,
-    limit: usize,
-    shared_jj_metadata: bool,
 ) -> Result<Vec<(String, String)>, String> {
     let deadline = Instant::now() + IGNORED_PATH_LISTING_BUDGET;
     crate::git::with_git_deadline(IGNORED_PATH_LISTING_BUDGET, || {
@@ -5085,21 +5081,6 @@ fn ignored_content_blockers_internal(
             } else {
                 entry.relative
             };
-            if shared_jj_metadata
-                && !policy.strict
-                && matches!(
-                    relative.as_str(),
-                    ".jj/"
-                        | ".jj/.gitignore"
-                        | ".jj/repo"
-                        | ".jj/working_copy/"
-                        | ".jj/working_copy/checkout"
-                        | ".jj/working_copy/tree_state"
-                        | ".jj/working_copy/type"
-                )
-            {
-                continue;
-            }
             // A classification error keeps the checkout as a blocker, exactly
             // as `classify_ignored` reports it.
             let verdict = classify_ignored_entry(worktree, &relative, policy).and_then(
@@ -15004,6 +14985,31 @@ mod tests {
             ),
             other => panic!("another common directory must be refused: {other:?}"),
         }
+    }
+
+    /// JJ registers a colocated workspace with relative paths.
+    #[test]
+    fn a_relative_registration_names_its_checkout_only() {
+        let owner = tempfile::tempdir().unwrap();
+        let common = owner.path().join("main/.git");
+        let admin = common.join("worktrees/linked");
+        std::fs::create_dir_all(&admin).unwrap();
+        for name in ["linked", "other"] {
+            let checkout = owner.path().join(name);
+            std::fs::create_dir(&checkout).unwrap();
+            std::fs::write(
+                checkout.join(".git"),
+                "gitdir: ../main/.git/worktrees/linked\n",
+            )
+            .unwrap();
+        }
+        std::fs::write(admin.join("gitdir"), "../../../../linked/.git\n").unwrap();
+
+        let names = |name: &str| {
+            super::registration_names_checkout(&common, &admin, &owner.path().join(name))
+        };
+        assert!(names("linked"));
+        assert!(!names("other"));
     }
 
     #[cfg(unix)]

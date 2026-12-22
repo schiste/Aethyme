@@ -214,6 +214,7 @@ pub mod lease_liveness;
 pub mod lease_requests;
 pub mod session_guidance;
 pub mod session_holder;
+mod task_context;
 mod test_storage;
 mod text_redaction;
 /// Archiving of closed agent transcripts, on by default (`aethyme transcripts`).
