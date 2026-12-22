@@ -47,6 +47,7 @@ pub(super) fn bounded(result: &Value) -> Value {
                 "origin",
                 "audience",
                 "status",
+                "source_check",
                 "editorial",
                 "kind",
                 "domain",

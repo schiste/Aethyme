@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 mod drift;
+mod freshness;
 mod index;
 pub(crate) use index::batch::run as search_batch;
 pub(crate) use index::brief::project as brief_search;
@@ -131,6 +132,7 @@ pub(crate) fn run_pinned(
     } else {
         rank::search(&catalog, request, operation, limit)
     };
+    freshness::check(root, &snapshot, &mut output);
     output["schema_version"] = json!(1);
     output["operation"] = json!(operation);
     output["revision"] = json!(snapshot.revision);

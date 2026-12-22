@@ -38,8 +38,8 @@ else
     profile=stable
     root="$bundle/stable"
 fi
-shasum -a 256 --check --status "$bundle/$profile.sources" ||
-    refuse 'Stale or missing sources. Check the current files and refresh the reviewed selection.'
+# The reader compares each cited passage with the current file. A changed source
+# withholds its own passage and leaves the rest of the catalogue usable.
 (cd "$root" && shasum -a 256 --check --status "$bundle/$profile.catalog") ||
     refuse 'Catalogue changed. Verify the new manifest before redeploying.'
 export AETHYME_KNOWLEDGE_K4=1 AETHYME_KNOWLEDGE_K6=1 AETHYME_KNOWLEDGE_M0=1
