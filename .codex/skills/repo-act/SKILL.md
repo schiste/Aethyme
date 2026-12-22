@@ -289,8 +289,11 @@ description: Use after repo-onboarding or Explore when moving from orientation i
   may sit below an extra repository-identity directory. Keep the first call
   after seeding distinct from warmed calls when comparing phase timings.
   A freshly packed Playground can remain faster even when row counts match.
-  If an unrelated doctor check times out, preserve completed status receipts
-  and report that failure separately. State unmatched workload dimensions
+  If an unrelated doctor, guard, sync or push action aborts a scaled fixture,
+  preserve completed status receipts and report that failure separately. Rerun
+  the same workload with `--status-only`, verify complete compact/full samples
+  and matching command telemetry, and keep that diagnostic-only report separate
+  from the four warning-budget actions. State unmatched workload dimensions
   when the phases still diverge.
 - When adding non-Rust controls to a fast lane, verify that mixed and full
   changes also execute them. Test positive fast-lane and negative/full-lane
