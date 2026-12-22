@@ -3360,11 +3360,13 @@ committed into its own subject.
 Written approvals are in `<git common dir>/aethyme/knowledge-approvals.json`:
 `questions` maps a growing number to `record`, `wording` (SHA-256), `status`
 (`waiting`, `approved` or `rejected`) and `changed_ms`. `knowledge ask`, the
-prompt hook, `knowledge apply` and submit read it. An unreadable file stops
+prompt hook, `knowledge approve|reject`, `knowledge apply` and submit read it. An unreadable file stops
 submit. Older binaries ignore it. Spans are `knowledge_written_approval`,
 `knowledge_written_answer`, `knowledge_written_approvals` and
-`knowledge_question_due`. Command labels are `knowledge.ask` and
-`knowledge.apply`. The `knowledge_question` metric field holds
+`knowledge_question_due`. Command labels are `knowledge.ask`,
+`knowledge.approve`, `knowledge.reject` and `knowledge.apply`. The pre-tool hook
+adds `hook_knowledge_answer_refused` when it stops an agent from answering.
+`AETHYME_KNOWLEDGE_COMMAND` sets the program named in the printed answer line. The `knowledge_question` metric field holds
 `schema_version` and `due`, the number of changed rules not yet asked about.
 
 CI can call `Broker::verify_knowledge_ci` with expected head, base and

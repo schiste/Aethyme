@@ -5,9 +5,21 @@ use super::*;
 /// message that is nothing but an answer counts, so quoted text never does.
 pub fn answer(common: &Path, prompt: &str) -> Option<String> {
     let (status, numbers) = parse(prompt)?;
-    if !path(common).is_file() {
-        return None;
-    }
+    path(common)
+        .is_file()
+        .then(|| record(common, status, &numbers).1)
+}
+
+/// The same answer given as a command, which the owner runs with `!`. That
+/// passes no hook, so the pre-tool hook can refuse every call an agent makes.
+pub(super) fn command(common: &Path, args: &[String]) -> Outcome<Value> {
+    let (status, numbers) = parse(&args.join(" ")).ok_or("invalid")?;
+    let (ok, message) = record(common, status, &numbers);
+    let word = if ok { "ok" } else { "invalid" };
+    Ok(json!({"schema_version":1,"ok":ok,"status":word,"result":{"message":message}}))
+}
+
+fn record(common: &Path, status: Status, numbers: &BTreeSet<u64>) -> (bool, String) {
     let _span = crate::phase_spans::span("knowledge_written_answer");
     let listed = numbers
         .iter()
@@ -26,7 +38,7 @@ pub fn answer(common: &Path, prompt: &str) -> Option<String> {
         }
         Ok(())
     });
-    Some(match (recorded, status) {
+    let message = match (recorded, status) {
         (Ok(()), Status::Approved) => format!(
             "The user approved knowledge question(s) {listed} in writing. Run `aethyme knowledge apply` in the worktree that asked, then commit the changed .aethyme/knowledge files."
         ),
@@ -39,7 +51,8 @@ pub fn answer(common: &Path, prompt: &str) -> Option<String> {
         (Err(_), _) => format!(
             "The answer for knowledge question(s) {listed} could not be saved. Ask the user to repeat it."
         ),
-    })
+    };
+    (recorded.is_ok(), message)
 }
 
 pub(super) fn parse(prompt: &str) -> Option<(Status, BTreeSet<u64>)> {

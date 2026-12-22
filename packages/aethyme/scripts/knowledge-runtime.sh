@@ -30,6 +30,8 @@ if [[ -z "$common" || ! "$common" -ef "$(<"$bundle/common-dir")" ]]; then
 fi
 export AETHYME_KNOWLEDGE_M0=1 AETHYME_KNOWLEDGE_K4=1 AETHYME_KNOWLEDGE_K5=1
 export AETHYME_KNOWLEDGE_K6=1 AETHYME_KNOWLEDGE_K6_AUTO=1
+# The owner's own shell may find another aethyme first; this reaches the trial.
+export AETHYME_KNOWLEDGE_COMMAND="aethyme-agent aethyme"
 # The broker records hook delivery separately from knowledge phase coverage.
 # Keep the stream probe and high-frequency pre/post tool hooks out of this opt-in.
 case "${1:-}:${2:-}" in

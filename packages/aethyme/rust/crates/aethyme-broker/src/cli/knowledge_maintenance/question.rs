@@ -10,7 +10,7 @@ pub(super) fn suggest(context: &SessionOperationContext) {
     );
     if !ids.is_empty() {
         eprintln!(
-            "{} changed rule(s) have not been shown to the user. Run `aethyme knowledge ask {}` in the session worktree and show them its message. This does not block the submission.",
+            "{} changed rule(s) have not been shown to the user. Run `aethyme knowledge ask {}` in the session worktree and show them its message with your recommendation. This does not block the submission.",
             ids.len(),
             ids.join(" ")
         );

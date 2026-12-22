@@ -8,11 +8,11 @@ use words::Reader;
 
 /// One word after quotes and variables are resolved; `None` when it depends
 /// on something this reader cannot know (an unset variable, `$(...)`).
-pub(super) type Word = Option<String>;
+pub(crate) type Word = Option<String>;
 
 /// The words of one simple command and how many subshells enclose it.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct Segment {
+pub(crate) struct Segment {
     pub words: Vec<Word>,
     pub depth: usize,
 }
@@ -20,7 +20,7 @@ pub(super) struct Segment {
 /// Split `command` into simple commands. Quoted separators, comments and
 /// here-document bodies are text, never commands. `home` is what `~` and
 /// `$HOME` stand for.
-pub(super) fn segments(command: &str, home: Option<&str>) -> Vec<Segment> {
+pub(crate) fn segments(command: &str, home: Option<&str>) -> Vec<Segment> {
     let mut reader = Reader::default();
     if let Some(home) = home {
         reader

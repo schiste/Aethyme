@@ -36,9 +36,12 @@ approves its wording in writing. This works in a session worktree and needs no
 keys. Set `AETHYME_KNOWLEDGE_K6=1`.
 
 1. The agent runs `aethyme knowledge ask <record-id>`, with three records at
-   most, and shows the returned `message` word for word.
-2. The owner types `approve 12 13` or `reject 12` as a whole message. The
-   prompt hook reads it. Other text around the answer means it does not count.
+   most, and shows the returned `message` word for word. It adds its own
+   recommendation for each number, marked as its view.
+2. The owner enters `! aethyme knowledge approve 12 13` or
+   `! aethyme knowledge reject 12` in the same conversation. Typing
+   `approve 12 13` as a whole message also works when the prompt hook is
+   active. Other text around that answer means it does not count.
 3. The agent runs `aethyme knowledge apply` in the worktree that holds the
    records, then commits the changed `.aethyme/knowledge` files with the work.
 
@@ -55,8 +58,12 @@ The answers are in `aethyme/knowledge-approvals.json` in the shared Git
 directory, without the prompt text. They stay on this machine. A submission
 from another machine asks again if the record is not yet on its base.
 
-This records what was typed on a trusted local account. It does not prove who
-typed it, and a program running as the same user could write the same file.
+A `!` command is not a tool call, so the pre-tool hook does not see it. The
+hook refuses the same command from an agent. Without that hook, or with an
+older version of it, nothing stops an agent from running the command.
+
+This records what was entered on a trusted local account. It does not prove who
+entered it, and a program running as the same user could write the same file.
 Where that matters, use the [signed editorial flow](../architecture/knowledge-service.md#agent-brief-and-governed-proposals)
 instead. A signature is bound to one checkout, base, candidate and record.
 Never copy a signed state across checkouts.
