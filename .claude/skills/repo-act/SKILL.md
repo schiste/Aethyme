@@ -293,9 +293,26 @@ description: Use after repo-onboarding or Explore when moving from orientation i
   may sit below an extra repository-identity directory. Keep the first call
   after seeding distinct from warmed calls when comparing phase timings.
   A freshly packed Playground can remain faster even when row counts match.
-  If an unrelated doctor check times out, preserve completed status receipts
-  and report that failure separately. State unmatched workload dimensions
-  when the phases still diverge.
+  During slow fixture setup, the last child-command receipt does not identify
+  the active seed: history insertion runs in the benchmark process. Confirm
+  the stage with a bounded stack sample or explicit seed progress before
+  attributing the delay to a broker command.
+  If an unrelated doctor, guard, sync or push action aborts a scaled fixture,
+  preserve completed status receipts and report that failure separately. After
+  confirming fixture seeding succeeded and the failure was outside status,
+  rerun the same workload with `--status-only`. Verify complete compact/full
+  samples and matching command telemetry. Keep this diagnostic-only report
+  separate from the four warning-budget actions. State unmatched workload
+  dimensions when the phases still diverge.
+- Treat a Playground benchmark as complete only after the runner writes its
+  report and removes the disposable fixture root. Set the child `TMPDIR` to
+  that root so the synthetic repository sits beneath it; verify containment
+  before running, or detached maintenance may recreate the root after cleanup.
+  Successful child commands followed by transient `ENOTEMPTY` during cleanup
+  are diagnostic receipts, not a completed run. Retry cleanup within a bound,
+  including a quiet-period check for late recreation, and report a persistent
+  error. Rerun the affected arm. Check report presence, sample counts, command
+  exits and continued root absence together.
 - When adding non-Rust controls to a fast lane, verify that mixed and full
   changes also execute them. Test positive fast-lane and negative/full-lane
   classification cases; a green Rust suite does not establish that the
