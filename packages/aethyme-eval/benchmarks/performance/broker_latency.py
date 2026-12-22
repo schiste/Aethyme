@@ -172,6 +172,8 @@ def validate_fixture_environment(env, root):
         if env.get(key) != str(path):
             raise RuntimeError(f'{key} is not bound to the synthetic fixture')
         fixture_path(Path(env[key]), root, key)
+    if any(env.get(key) != str(root) for key in ('TMPDIR', 'TMP', 'TEMP')):
+        raise RuntimeError('fixture temporary directory must contain the repository')
     return {key: str(path) for key, path in expected.items()}
 
 
@@ -451,7 +453,7 @@ def run_playground(binary, samples, output, aged_released_resource_leases=0,
         # provider settings or product/Git storage selectors.
         env = {k: v for k, v in os.environ.items()
                if k in {'PATH', 'LANG', 'LC_ALL', 'TZ', 'TMPDIR', 'SystemRoot', 'WINDIR'}}
-        env.update(TMPDIR=str(root / 'tmp'), TMP=str(root / 'tmp'), TEMP=str(root / 'tmp'),
+        env.update(TMPDIR=str(root), TMP=str(root), TEMP=str(root),
                    HOME=str(home), XDG_CONFIG_HOME=str(home / 'config'),
                    XDG_DATA_HOME=str(home / 'data'), XDG_STATE_HOME=str(home / 'state'),
                    XDG_CACHE_HOME=str(home / 'cache'),

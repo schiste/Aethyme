@@ -77,7 +77,7 @@ class PlaygroundCleanupTests(unittest.TestCase):
                     (root / 'receipt').write_text('complete')
             self.assertEqual(len(calls), 2)
             self.assertFalse(root.exists())
-            pause.assert_called_once()
+            self.assertEqual(pause.call_count, 2)
 
     def test_persistent_nonempty_root_is_reported(self):
         with tempfile.TemporaryDirectory() as parent:
