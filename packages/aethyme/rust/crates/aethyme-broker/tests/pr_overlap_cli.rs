@@ -172,6 +172,7 @@ impl Fixture {
 
     /// Publish `branch` (changing `shared.txt` as given) to origin, fetch it,
     /// and return its head. Plays the part of another agent's open PR.
+    /// Without `fetch`, this repository holds neither the branch nor its commit.
     fn publish_other(&self, branch: &str, edits: &[(usize, &str)], fetch: bool) -> String {
         git(&self.repo, &["switch", "-q", "-c", branch]);
         std::fs::write(self.repo.join("shared.txt"), numbered(edits)).unwrap();
@@ -186,6 +187,9 @@ impl Fixture {
                 &self.repo,
                 &["update-ref", "-d", &format!("refs/remotes/origin/{branch}")],
             );
+            git(&self.repo, &["branch", "-qD", branch]);
+            git(&self.repo, &["reflog", "expire", "--expire=now", "--all"]);
+            git(&self.repo, &["prune", "--expire=now"]);
         }
         head
     }
@@ -933,7 +937,32 @@ fn a_truncated_open_pr_listing_is_reported_as_unavailable() {
     );
 }
 
-/// Without a current local ref, a push reads the PR's diff through `gh`, and
+/// A PR head that is on this machine is compared here, even when no ref names
+/// it: a pruned remote-tracking ref made every push download the same diff.
+#[test]
+fn a_local_commit_without_a_ref_needs_no_provider_diff() {
+    let fixture = Fixture::new();
+    let other = fixture.publish_other("agent/other", &[(10, "theirs")], true);
+    for args in [
+        vec!["update-ref", "-d", "refs/remotes/origin/agent/other"],
+        vec!["branch", "-qD", "agent/other"],
+    ] {
+        git(&fixture.repo, &args);
+    }
+    fixture.open_prs(&[(12, "agent/other", &other, "OPEN")]);
+    let (session, _) = fixture.session_editing(&[(11, "ours")]);
+
+    let report = fixture.push(session);
+    assert_eq!(report["pr_overlaps"][0]["pr"], 12, "{report}");
+    assert_eq!(report["pr_overlaps"][0]["conflicting_hunks"], true);
+    assert!(
+        !fixture.gh_log().contains("pr diff"),
+        "{}",
+        fixture.gh_log()
+    );
+}
+
+/// Without the head commit, a push reads the PR's diff through `gh`, and
 /// `status` afterwards answers from the cache without calling `gh` at all.
 #[test]
 fn gh_diff_is_the_fallback_and_status_stays_offline() {

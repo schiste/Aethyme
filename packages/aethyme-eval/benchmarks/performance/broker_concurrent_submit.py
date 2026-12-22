@@ -573,8 +573,8 @@ def make_env(root, tools, binary, git, remote):
     env = {
         'PATH': os.pathsep.join((str(tools), str(binary.parent), str(Path(git).parent),
                                  '/usr/bin', '/bin', '/usr/sbin', '/sbin')),
-        'HOME': str(home), 'TMPDIR': str(root / 'tmp'), 'TMP': str(root / 'tmp'),
-        'TEMP': str(root / 'tmp'), 'XDG_CONFIG_HOME': str(home / 'config'),
+        'HOME': str(home), 'TMPDIR': str(root), 'TMP': str(root),
+        'TEMP': str(root), 'XDG_CONFIG_HOME': str(home / 'config'),
         'XDG_DATA_HOME': str(home / 'data'), 'XDG_STATE_HOME': str(home / 'state'),
         'XDG_CACHE_HOME': str(home / 'cache'),
         'AETHYME_HOST_STATE_DIR': str(root / 'host-state'),

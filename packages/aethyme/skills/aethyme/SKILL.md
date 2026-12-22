@@ -81,7 +81,7 @@ AETHYME_JSON="$(mktemp -t aethyme-explore.XXXXXX.json)"
 - `references/broker.md`: sessions, leases, gates, Git/GitHub coordination,
   publication, advisories, recovery.
 - `references/policy.md`: commit format, branch and review practice, generated
-  files and overrides, verifying the enhancement.
+  files, reporting knowledge changes and trial telemetry, verifying a deploy.
 
 ## When Not To Use Aethyme
 

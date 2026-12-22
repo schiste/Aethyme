@@ -815,7 +815,10 @@ fn fake_http_server_process() {
 
 fn http_fixture(mode: &str) -> Fixture {
     let fixture = Fixture::new();
-    let exe = std::env::current_exe().unwrap();
+    // A copy: built inside a broker session worktree, this test binary is a
+    // path the services file rightly refuses.
+    let exe = fixture.work.join("fake-http-server");
+    std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
     std::fs::write(
         fixture.work.join("server.env"),
         format!("{}=1\n", aethyme_testkit::mcp_http::FAKE_SERVER_ENV),

@@ -269,7 +269,11 @@ broker sessions' `last_activity_at` must be older than the setting.
 `recent_record` and `recent_session_activity`. Each `runs.jsonl` line also
 carries `scan_entries_listed` and `scan_entries_stated`: the scan screens
 entries by name and directory type before any `lstat`, so the second stays
-near the candidate count however large the archive grows. On a default-on host
+near the candidate count however large the archive grows. Since 2026-12-22
+reports and `runs.jsonl` also carry `kept_by_known_links`, `kept_by_processes` and
+`link_discovery` (`full`, `live_holders_only` or `not_run`), and the spans
+`transcripts_known_links`, `transcripts_process_check` and
+`transcripts_linkage_registry`; see `docs/guides/transcript-archiving.md`. On a default-on host
 `aethyme broker status` shows the advice `transcripts.archiving-default-on`
 (severity notice; in every status form including compact, its summary
 names the start time) and records when in
@@ -4846,7 +4850,11 @@ Successful `broker push` command metrics add `push_preflight`, `push_git`,
 `push_pr_and_watch`, `push_default_branch`, `push_overlap`, and
 `push_finalization` to `phase_timings_ms`. These are wall-clock milliseconds
 inside the existing `push_session` phase and must not be added to that total.
-The JSON push report itself is unchanged. Since 2026-11-12 push metrics may
+The JSON push report itself is unchanged. Inside `push_overlap`, the span
+`push_overlap_local_diff` times comparing an open pull request whose head
+commit is on this machine, and `push_overlap_provider_diff` times downloading
+the diff of one that is not (at most eight per push). Since 2026-12-22 a head
+commit needs no remote-tracking ref to be compared locally. Since 2026-11-12 push metrics may
 also carry the span `default_branch_unmoved_check` (comparing the remote
 default branch the push read with the local tracking ref) and the counters
 `default_branch_fetch_skipped_unmoved` (the fetch was skipped because the
@@ -6666,6 +6674,13 @@ while the session's own view is still fresh and no notes await delivery. Peer
 lease and scope changes remain visible at these boundaries. An ambiguous
 registration, due own-view check or unread note takes the full hook route.
 
+`hook_task_context` measures deciding whether to repeat the session's task;
+`hook_held_sessions` measures finding the sessions the calling agent process
+holds, which runs only at session start and prompts outside a session worktree.
+`hook_task_on_context_start`, `hook_task_on_branch_moved` and
+`hook_task_on_change` count the repeats by reason. Compare the middle one with
+`session.task_updated` events to see whether agents act on the request.
+
 `primary_checkout_edit_warned` and `primary_checkout_commit_warned` count the
 pre-tool warnings that tell an agent it is editing, or running `git commit`,
 `git merge` or `git rebase` on the default branch, in a repository's primary
@@ -7822,9 +7837,10 @@ PR publication in the ledger. Gate bisection checks the base tree before
 attributing any failure to a session. A failing baseline or incomplete gate
 verdict leaves all sessions in place. The Git operation journal
 retains the exact ref plan for reconciliation, with `transport: "jj"` on the
-recorded execution and the train's PR publication events. JJ sync uses the
-same coordinated exact-ref fetch contract with `jj git fetch --branch` as
-its transport. JJ sync merges published or shared ancestry when the working
+recorded execution and the train's PR publication events. JJ sync and
+freshening fetch the default branch with the same coordinated Git fetch as
+every other lane, then run `jj git import`: `jj git fetch` exits 0 for a branch
+the remote no longer has and deletes its tracking ref. JJ sync merges published or shared ancestry when the working
 copy is clean and rebases private ancestry contained in that workspace.
 The `rebase_sync` event carries `metadata_json.strategy` and increments the
 rebase counter only when the Git-visible head changes through a rebase.
@@ -8265,7 +8281,7 @@ The task and behavior intents of `explore` (including `auto`) answer with the ra
 - Scheduled tick priority. The launchd unit sets no `ProcessType`, so launchd starts the `gc sweep` tick in its background throttling. Measured on Mockup (worktrees on an external volume running ~3,500 IOPS of agents' builds), one tick took 2,505 s against a 5 s budget: `open_worktree_root_validation` 1,126 s and about 1,320 s in the start-of-command storage check, blocked in `open` with 0.05 s of CPU; `gc storage` took 125 s under `taskpolicy -b` and 12 s once it left the background band with `IOPOL_IMPORTANT`. The tick (`gc sweep` with the service markers set) now takes the retirement lane's priority as the first thing it does, before the storage check and the broker open: it leaves the macOS background band, sets process-scope `IOPOL_IMPORTANT` and CPU niceness 10. An operator's `gc sweep` and every other command are left as they are, and so are the processes that lower themselves (artifact worker, storage worker, trash deleter). The sweep's budget and host-pressure pacing are unchanged. The unit template is unchanged, so no install forces a service refresh. Attachment `gc_sweep_service_priority` (`io_policy` read back, `requested`, `darwin_bg_cleared`, `cpu_niced`); absent for any other command. Linux and other platforms have no managed tick.
 - Span `command_start_storage_check`: the start-of-command storage check every broker command runs (`storage_ledger::check::command_start`: the ledger summary read, staged-deletion names and the worker start). It had no span, so a stall there showed only as unattributed time before the command's first phase.
 - JJ operation-history trim after a missing workspace. A pass that stops with `skipped` `workspace_missing` (a head view names a workspace whose directory is gone) still changes nothing, but it now asks the orphan workspace rule to run on the next worker run (the `jj-orphan-workspaces.due` marker, as a failed removal forget does) and is due again in 15 minutes instead of 6 hours. The orphan rule runs before the trim in the same worker run, so a run that forgets the orphans lets the trim proceed right after. On Mockup the trim stopped this way on every pass while `op_store` grew from 2,706 operations (4.8 GB) to 4,121 (7.5 GB) in one afternoon. Counter `jj_op_history_orphan_pass_requested`: one event per pass that made the request. `FILES_PER_PASS`, pacing and `MIN_AGE` are unchanged.
-- `jj` resolution. Every broker JJ command (`vcs::run_jj_within`, the capability check and the coordinated JJ fetch or push) starts `jj` from `PATH` as before when one is there, otherwise from `/opt/homebrew/bin/jj`, then `/usr/local/bin/jj`. An agent's shell without Homebrew on `PATH` made `workspace forget` fail with ENOENT (`jj_workspace_forget_failed_not_run`). No new span: the lookup is a few `stat` calls inside the existing `jj_command` span.
+- `jj` resolution. Every broker JJ command (`vcs::run_jj_within`, the capability check and the coordinated JJ push) starts `jj` from `PATH` as before when one is there, otherwise from `/opt/homebrew/bin/jj`, then `/usr/local/bin/jj`. An agent's shell without Homebrew on `PATH` made `workspace forget` fail with ENOENT (`jj_workspace_forget_failed_not_run`). No new span: the lookup is a few `stat` calls inside the existing `jj_command` span.
 - GC service status after an unloaded job. `gc service status --json` reports `next_action` `aethyme broker gc service activate --confirm <installed plan digest>` when launchd reports the label not loaded (`scheduler_observation` `refused`) and the newest acknowledged control receipt, from the current record or the archived records a refresh moves aside, left the job `loaded`. Refused, unknown and attempted controls state no intent and are skipped; an acknowledged deactivation leaves `next_action` empty. A needed `refresh` is still named first. Nothing is activated automatically. After 0.8.253's refused refresh the service sat `not_loaded` with `next_action` null until it was activated by hand.
 
 ## Graph impact: changed symbols (2026-12-15)
@@ -8334,7 +8350,8 @@ read path. A damaged
 object is an error, as before. The cache decides no digest the read path would
 not: a Git object ID names its bytes.
 
-- Span `collaboration_archive_blob_cache_lookup`: one per tree entry not already seen in this capture, including the presence check.
+- Span `collaboration_archive_blob_cache_lookup`: one per capture since 2026-12-22, including the presence check. Before that, one per tree entry not already seen in this capture, so older counts are about 3,800 per submit.
+- Span `collaboration_archive_blob_cache_verify` (since 2026-12-22), inside the lookup: hashing the content objects, shared by at most four workers. The rest of the lookup is the database.
 - Span `collaboration_archive_blob_cache_write`: the batched insert, once per capture that learned blobs.
 - Counters `collaboration_archive_blob_cached` (hits) and `collaboration_archive_blob_cache_stale` (rows dropped).
 - `collaboration_archive_blob` now counts only blobs actually read from Git; `collaboration_archive_blob_reused` only those found already archived after a read.

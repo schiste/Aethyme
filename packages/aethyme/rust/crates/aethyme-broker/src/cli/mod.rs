@@ -134,12 +134,13 @@ Usage:
       Inspect exact-HEAD gate quality without changing enforced selection.
       --probe explicitly runs all or one selected gate in a disposable
       detached worktree with ephemeral cache evidence and mutation capture.
-  aethyme broker adopt [<path>] [--task <text>] [--short-name <name>] [--path <repo-path>]... [--agent <name-and-email>] [--repo-name <name>] [--tab-name <name>] [--ai-provider <provider>] [--reuse [--sync-integration]|--replace-stale] [--take-over] [--allow-main-checkout] [--json]
+  aethyme broker adopt [<path>] --task <text> [--short-name <name>] [--path <repo-path>]... [--agent <name-and-email>] [--repo-name <name>] [--tab-name <name>] [--ai-provider <provider>] [--reuse [--sync-integration]|--replace-stale] [--take-over] [--allow-main-checkout] [--json]
       Register an existing worktree (attach-first). Defaults to the
       current directory. A new session on the repository's main checkout is
       refused unless the operator explicitly passes --allow-main-checkout;
       use `broker start` for an isolated worktree. If the worktree already has a session:
-      --reuse points it at a follow-up task with a fresh baseline and
+      --reuse points it at a follow-up task with a fresh baseline (without
+      --task it keeps its current one) and
       reports its relation to the current integration tip;
       --sync-integration requires --reuse and first fast-forwards a clean
       session worktree to the exact integration tip;
@@ -155,6 +156,14 @@ Usage:
       --abandon --reason records that they are being left behind. Prefer
       finish for normal lifecycle use. Use --duplicate-of to report work
       avoided after identifying an overlapping session, from a clean, unchanged checkout.
+  aethyme broker task [--session <id>] [--json]
+      Show the session's task, and the one it began with when it changed.
+      Without --session, the session of the current worktree.
+  aethyme broker task --set <text> [--session <id>] [--take-over] [--json]
+      Update the task when the goal changes. Peers, duplicate-work checks and
+      the promotion commit read it, and agent hooks repeat it after a
+      compaction. The baseline and owned commits stay as they are; use
+      `start --reuse --task` for a follow-up task.
   aethyme broker heartbeat --session <id> [--json]
       Renew the exact current holder's task lease for long-running work.
       Guarded session commands renew it automatically; send this at least once
@@ -2655,12 +2664,17 @@ fn parse(args: &[String]) -> Result<Parsed, UsageError> {
                         .clone(),
                 ))
             }
-            "--task" => {
-                parsed.task = Some(
-                    iter.next()
-                        .ok_or(UsageError::Message("--task requires a value".into()))?
-                        .clone(),
-                )
+            "--task" | "--set" => {
+                let text = iter
+                    .next()
+                    .ok_or(UsageError::Message(format!("{arg} requires a value")))?
+                    .trim();
+                if text.is_empty() {
+                    return Err(UsageError::Message(format!(
+                        "{arg} cannot be blank: say what the session is for"
+                    )));
+                }
+                parsed.task = Some(text.to_owned());
             }
             "--broker-bin" => {
                 parsed.broker_bin = Some(PathBuf::from(iter.next().ok_or_else(|| {
@@ -3302,6 +3316,7 @@ fn run_inner(args: &[String], mode: &CompatibilityMode) -> Result<(), UsageError
         "init" => run_init(parsed)?,
         "certify" | "scaffold" => run_certify_scaffold(parsed, subcommand)?,
         "handoff" => run_handoff(parsed)?,
+        "task" => run_task(parsed)?,
         "heartbeat" => run_heartbeat(
             parsed,
             heartbeat.ok_or_else(|| {
@@ -3385,6 +3400,7 @@ const HOLDER_GUARDED: &[&str] = &[
     "commit",
     "review-thread",
     "heartbeat",
+    "task",
 ];
 
 struct SessionOperationContext {
@@ -3640,6 +3656,8 @@ fn task_lease_command_class(subcommand: &str, parsed: &Parsed) -> TaskLeaseComma
             TaskLeaseCommandClass::GuardedWork
         }
         "note" if matches!(action, Some("send" | "ack")) => TaskLeaseCommandClass::GuardedWork,
+        "task" if parsed.task.is_some() => TaskLeaseCommandClass::GuardedWork,
+        "task" => TaskLeaseCommandClass::ObservationOnly,
         "ownership" if matches!(action, Some("claim" | "release")) => {
             TaskLeaseCommandClass::GuardedWork
         }

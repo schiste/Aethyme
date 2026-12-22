@@ -187,13 +187,23 @@ impl Index {
         rows.collect::<Result<Vec<_>, _>>().map_err(sql)
     }
 
-    /// Every broker database a link or backfill has named.
+    /// Every broker database a link or backfill has named. Steps from one
+    /// name to the next through the primary key: a plain `DISTINCT` reads
+    /// every link, and there are hundreds of thousands for a few dozen names.
     pub fn known_broker_dbs(&self) -> Result<Vec<PathBuf>, String> {
         let mut statement = self
             .conn
             .prepare(
-                "SELECT broker_db FROM backfill_cursors
-                 UNION SELECT broker_db FROM session_links ORDER BY 1",
+                "WITH RECURSIVE linked(broker_db) AS (
+                     SELECT min(broker_db) FROM session_links
+                     UNION ALL
+                     SELECT (SELECT min(broker_db) FROM session_links
+                             WHERE broker_db > linked.broker_db)
+                     FROM linked WHERE linked.broker_db IS NOT NULL
+                 )
+                 SELECT broker_db FROM backfill_cursors
+                 UNION SELECT broker_db FROM linked WHERE broker_db IS NOT NULL
+                 ORDER BY 1",
             )
             .map_err(sql)?;
         let rows = statement

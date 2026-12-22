@@ -2,7 +2,7 @@
 
 This file has one section for each release that needs more than installing
 the new binary pair: a one-way broker database migration, a removed or changed
-command, flag, or exit code, or a new install requirement. Every other release
+command, flag, exit code, or output contract, or a new install requirement. Every other release
 is a drop-in upgrade with unrestricted rollback, and its
 [CHANGELOG](CHANGELOG.md) entry is all there is to read.
 
@@ -16,12 +16,26 @@ version and the target, oldest first. Each schema migration runs on first open
 and is one-way, so rollback is limited to the oldest binary that still reads
 the newest schema you have opened.
 
-Breaking releases: [v0.8.227](#v08227), [v0.8.215](#v08215), [v0.8.67](#v0867), [v0.8.64](#v0864), [v0.8.63](#v0863), [v0.8.53](#v0853), [v0.8.48](#v0848), [v0.8.47](#v0847), [v0.8.44](#v0844), [v0.8.43](#v0843), [v0.8.42](#v0842), [v0.8.41](#v0841), [v0.8.40](#v0840), [v0.8.38](#v0838), [v0.8.37](#v0837), [v0.8.33](#v0833), [v0.8.31](#v0831), [v0.8.29](#v0829), [v0.8.28](#v0828), [v0.8.27](#v0827), [v0.8.26](#v0826), [v0.8.25](#v0825), [v0.8.23](#v0823), [v0.8.8](#v088), [v0.8.2](#v082), [v0.8.1](#v081), [v0.8.0](#v080),
+Breaking releases: [v0.8.282](#v08282), [v0.8.227](#v08227), [v0.8.215](#v08215), [v0.8.67](#v0867), [v0.8.64](#v0864), [v0.8.63](#v0863), [v0.8.53](#v0853), [v0.8.48](#v0848), [v0.8.47](#v0847), [v0.8.44](#v0844), [v0.8.43](#v0843), [v0.8.42](#v0842), [v0.8.41](#v0841), [v0.8.40](#v0840), [v0.8.38](#v0838), [v0.8.37](#v0837), [v0.8.33](#v0833), [v0.8.31](#v0831), [v0.8.29](#v0829), [v0.8.28](#v0828), [v0.8.27](#v0827), [v0.8.26](#v0826), [v0.8.25](#v0825), [v0.8.23](#v0823), [v0.8.8](#v088), [v0.8.2](#v082), [v0.8.1](#v081), [v0.8.0](#v080),
 [v0.7.25](#v0725), [v0.7.23](#v0723), [v0.7.22](#v0722), [v0.7.19](#v0719),
 [v0.7.18](#v0718), [v0.7.16](#v0716), [v0.7.9](#v079), [v0.7.8](#v078),
 [v0.7.4](#v074), [v0.7.2](#v072),
 [v0.7.1](#v071), [v0.5.0](#v050), [v0.3.0](#v030),
 [v0.2.2](#v022), [v0.2.0](#v020).
+
+## v0.8.282
+
+### Compatibility
+
+Command-metrics rows for cleanup now use `gc.sweep` and `gc.__continue-artifacts` instead of `gc`. The `resources.run` attribution now counts wrapped execution and cleanup as child time and resource acquisition as queue wait. Earlier rows keep their old labels and attribution, so both forms can appear in one log.
+
+### Migrate and verify
+
+Install the matching router and engine pair. Update metric consumers that group cleanup by the exact `gc` label to accept the two new labels as well. Check a new `resources.run` row for child and queue attribution after a wrapped command and a wait.
+
+### Rollback
+
+Restore the matching v0.8.281 router and engine pair if needed. Metric rows written by v0.8.282 remain in the log; consumers must continue to recognize both formats.
 
 ## v0.8.227
 

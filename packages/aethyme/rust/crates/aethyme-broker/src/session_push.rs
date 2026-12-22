@@ -1957,26 +1957,8 @@ impl Broker {
         target: Option<&crate::ResolvedRemoteTarget>,
         main_root: &Path,
     ) -> Result<(), String> {
-        self.fetch_default_branch_using(
-            session_id,
-            default,
-            target,
-            main_root,
-            crate::vcs::VcsBackend::GitOnly,
-        )
-    }
-
-    pub(crate) fn fetch_default_branch_using(
-        &mut self,
-        session_id: i64,
-        default: &TrackedDefault,
-        target: Option<&crate::ResolvedRemoteTarget>,
-        main_root: &Path,
-        backend: crate::vcs::VcsBackend,
-    ) -> Result<(), String> {
         let started_at_ms = crate::clock::epoch_ms();
-        let fetched =
-            self.run_default_branch_fetch(session_id, default, target, main_root, backend);
+        let fetched = self.run_default_branch_fetch(session_id, default, target, main_root);
         let record = match &fetched {
             Ok(()) => started_at_ms.to_string(),
             Err(_) => DEFAULT_BRANCH_FETCH_FAILED.to_string(),
@@ -2035,7 +2017,6 @@ impl Broker {
         default: &TrackedDefault,
         target: Option<&crate::ResolvedRemoteTarget>,
         main_root: &Path,
-        backend: crate::vcs::VcsBackend,
     ) -> Result<(), String> {
         let _span = crate::phase_telemetry::span("default_branch_fetch");
         let target = match target {
@@ -2067,14 +2048,11 @@ impl Broker {
             args,
         };
         let wait = fetch_operation_wait();
-        let fetch = match backend {
-            crate::vcs::VcsBackend::GitOnly => {
-                self.run_coordinated_operation_at_with_wait(request, main_root, wait)
-            }
-            crate::vcs::VcsBackend::JjColocated => {
-                self.run_coordinated_jj_branch_fetch(request, main_root, wait, &default.branch)
-            }
-        };
+        // Git also fetches for a colocated JJ repository, which imports the
+        // moved ref on its next command. `jj git fetch` exits 0 when the
+        // remote no longer has the branch and deletes the tracking ref, the
+        // "last fetched copy" every failure below falls back to.
+        let fetch = self.run_coordinated_operation_at_with_wait(request, main_root, wait);
         match fetch {
             Ok(fetch) if fetch.ok() => {
                 crate::environments::prebuild::nudge_after_fetch(main_root);

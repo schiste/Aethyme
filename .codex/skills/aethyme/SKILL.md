@@ -121,7 +121,7 @@ claim; trace the consumer's check and state its limits.
   `issue create` (or other `gh` args) after `--` without a leading `gh` or
   a second `--repo`.
 - `references/policy.md`: commit format, branch and review practice, generated
-  files and overrides, verifying the enhancement.
+  files, reporting knowledge changes and trial telemetry, verifying a deploy.
 
 ## Generated Guidance Refresh
 

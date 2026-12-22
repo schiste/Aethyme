@@ -31,6 +31,7 @@ pub const PUBLIC_VERBS: &[(&str, &str)] = &[
         "metrics",
         "optimization metrics for session, train, rebase and conflict telemetry",
     ),
+    ("task", "show or update what a session is working on"),
     ("submit", "simulate and gate a session; preparation"),
     (
         "train",

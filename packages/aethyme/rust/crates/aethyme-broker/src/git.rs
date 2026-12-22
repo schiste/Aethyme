@@ -723,6 +723,13 @@ pub(crate) fn git_timeout() -> Duration {
 /// Git emits rename/copy destinations first and their source as the next NUL
 /// field. Preserve the established destination-path contract and consume both
 /// fields. Malformed output and non-UTF-8 paths refuse an ownership decision.
+/// Whether a porcelain status names a file no commit or staged content holds:
+/// untracked, or marked intent-to-add. JJ marks every new file that way in a
+/// colocated checkout's index, so the mark says nothing was staged.
+fn is_untracked_status(status: [u8; 2]) -> bool {
+    matches!(status, [b'?', b'?'] | [b' ', b'A'])
+}
+
 fn parse_porcelain_entries_z(out: &[u8]) -> Result<Vec<([u8; 2], String)>, GitError> {
     parse_porcelain_entries_z_with_path_limit(out, usize::MAX)
 }
@@ -9251,7 +9258,7 @@ impl GitRepo {
         let mut dirty = Vec::with_capacity(entries.len());
         let mut untracked = Vec::new();
         for (status, path) in entries {
-            if status == [b'?', b'?'] {
+            if is_untracked_status(status) {
                 untracked.push(path.clone());
             }
             dirty.push(path);
@@ -9449,7 +9456,7 @@ impl GitRepo {
             ],
         )?)? {
             match xy {
-                [b'?', b'?'] => summary.untracked.push(path),
+                xy if is_untracked_status(xy) => summary.untracked.push(path),
                 [b'!', b'!'] => {}
                 _ => summary.modified.push(path),
             }
@@ -9469,7 +9476,7 @@ impl GitRepo {
             ],
         )?)?
         .into_iter()
-        .filter(|(xy, _path)| *xy == [b'?', b'?'])
+        .filter(|(xy, _path)| is_untracked_status(*xy))
         .map(|(_xy, path)| path)
         .collect())
     }
@@ -9489,7 +9496,7 @@ impl GitRepo {
         let mut dirty = Vec::with_capacity(entries.len());
         let mut untracked = Vec::new();
         for (status, path) in entries {
-            if status == [b'?', b'?'] {
+            if is_untracked_status(status) {
                 untracked.push(path.clone());
             }
             dirty.push(path);
@@ -9603,9 +9610,13 @@ impl GitRepo {
             "--no-renames",
             "--ignore-submodules=none",
         ]);
-        if cached {
-            args.push("--cached");
-        }
+        // Between index and working tree only an intent-to-add entry shows as
+        // added. Those files are archived as untracked (`is_untracked_status`).
+        args.push(if cached {
+            "--cached"
+        } else {
+            "--diff-filter=a"
+        });
         let mut command = git_command();
         command
             .args(&args)
@@ -10921,21 +10932,13 @@ impl GitRepo {
             if !force {
                 let checkout = GitRepo::discover(worktree)?;
                 let git_head = checkout.head_commit()?;
-                let jj_diff = crate::vcs::run_jj(
-                    worktree,
-                    &[
-                        "diff",
-                        "--from",
-                        git_head.as_str(),
-                        "--to",
-                        "@",
-                        "--summary",
-                    ],
-                )
-                .map_err(|stderr| GitError::Git {
-                    args: "check JJ working-copy changes before removal".into(),
-                    stderr,
-                })?;
+                let jj_diff =
+                    crate::vcs::working_copy_changes(worktree, &git_head).map_err(|stderr| {
+                        GitError::Git {
+                            args: "check JJ working-copy changes before removal".into(),
+                            stderr,
+                        }
+                    })?;
                 let dirty = checkout.dirty_paths()?;
                 if !jj_diff.trim().is_empty() || !dirty.is_empty() {
                     return Err(GitError::Git {
@@ -11426,7 +11429,7 @@ fn validate_relative_git_path(path: &str, args: &[&str]) -> Result<(), GitError>
 fn is_broker_protected_ignored_path(relative: &str) -> bool {
     if relative
         .split('/')
-        .any(|component| component == ".git" || component == ".aethyme")
+        .any(|component| matches!(component, ".git" | ".jj" | ".aethyme"))
     {
         return true;
     }
@@ -11606,6 +11609,7 @@ mod ignored_path_listing_tests {
         for path in [
             ".git",
             ".git/worktrees/session",
+            ".jj",
             ".aethyme",
             ".aethyme/run/worker.json",
             ".aethyme/locks/cleanup.lock",
@@ -12364,6 +12368,30 @@ mod gitlink_census_tests {
         git(checkout.root(), &["commit", "-qm", "remove submodule"]);
         assert!(checkout.tracked_submodule_paths().unwrap().is_empty());
         assert!(checkout.has_submodule_git_metadata().unwrap());
+    }
+
+    /// JJ marks every new file intent-to-add in a colocated checkout's index.
+    #[test]
+    fn an_intent_to_add_file_is_untracked_and_stays_out_of_the_recovery_patches() {
+        let (_owner, checkout, _submodule) = submodule_fixture();
+        std::fs::write(checkout.root().join("new.txt"), "unique\n").unwrap();
+        git(checkout.root(), &["add", "--intent-to-add", "new.txt"]);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        assert_eq!(checkout.untracked_paths().unwrap(), ["new.txt"]);
+        assert_eq!(
+            checkout.dirty_and_untracked_paths().unwrap(),
+            (vec!["new.txt".to_string()], vec!["new.txt".to_string()])
+        );
+        assert_eq!(
+            checkout
+                .untracked_paths_until_with_limits(deadline, 4096, 8)
+                .unwrap(),
+            ["new.txt"]
+        );
+        for cached in [true, false] {
+            assert!(checkout.recovery_patch(cached).unwrap().is_empty());
+        }
     }
 
     #[test]

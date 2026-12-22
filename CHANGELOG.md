@@ -4,6 +4,20 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.282] - 2026-12-22
+
+**Breaking:** Cleanup command metric labels changed; see the [upgrade notes](UPGRADING.md#v08282).
+
+The broker clears unused trashed worktrees and reports wrapped-command time more accurately.
+
+### Performance
+
+- **Trash cleanup no longer treats its own open folder as busy** (#2550). In an isolated Playground, the previous build deleted 0 of 8 unused folders; the candidate deleted 4 of 4. Later runs avoided the open-file listing (0 of 8 versus 16 of 16), with median wall time 3.9 s versus 5.4–5.6 s. Checks for other users and replaced entries remain in place.
+
+### Telemetry
+
+- **Wrapped command execution and lease waits have separate attribution** (#2553). The command-metrics record now counts the wrapped command as child time and the lease wait as queue time. Scheduled cleanup uses distinct `gc.sweep` and `gc.__continue-artifacts` labels. This changes attribution, not command speed.
+
 ## [0.8.281] - 2026-12-20
 
 Broker status uses the narrower lease-owner lookup introduced in the previous tagged candidate.

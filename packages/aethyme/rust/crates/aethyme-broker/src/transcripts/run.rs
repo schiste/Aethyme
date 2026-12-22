@@ -272,6 +272,54 @@ pub(crate) fn linkage_degraded_advice() -> Option<crate::StatusAdvice> {
     linkage_advice_from(&index)
 }
 
+/// When a pass last read every source of links, in milliseconds.
+const META_LAST_FULL_DISCOVERY: &str = "last_full_link_discovery_ms";
+/// A pass with nothing left to judge still reads every source of links this
+/// often, so a new repository's database is known before its sessions end.
+pub(crate) const FULL_DISCOVERY_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+fn full_discovery_due(index: &Index, now_ms: i64) -> bool {
+    let interval_ms = i64::try_from(FULL_DISCOVERY_INTERVAL.as_millis()).unwrap_or(i64::MAX);
+    index
+        .meta(META_LAST_FULL_DISCOVERY)
+        .ok()
+        .flatten()
+        .and_then(|value| value.parse::<i64>().ok())
+        .is_none_or(|last| now_ms < last || now_ms.saturating_sub(last) >= interval_ms)
+}
+
+/// The reason the links already in the index keep this transcript, if they
+/// do. More links can only add such a reason, never remove one, so the
+/// verdict needs no link discovery. `None` decides nothing.
+fn kept_by_known_links(
+    index: &Index,
+    databases: &mut BrokerDbs,
+    transcript: &Transcript,
+    now_ms: i64,
+    inactive_days: u32,
+) -> Option<SkipReason> {
+    let links = index
+        .links_for(transcript.agent_session_id.as_deref(), &transcript.path)
+        .ok()?;
+    let linkage = databases.linkage(&links);
+    let facts = Facts {
+        now_ms,
+        modified_ms: transcript.modified_ms,
+        record_ms: None,
+        inactive_days,
+        linkage: &linkage,
+    };
+    eligibility::judge_static(&facts).err().filter(|reason| {
+        matches!(
+            reason,
+            SkipReason::SessionOpen
+                | SkipReason::CheckoutPresent
+                | SkipReason::CheckoutUnknown
+                | SkipReason::RecentSessionActivity
+        )
+    })
+}
+
 /// What one pass found and did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RunReport {
@@ -290,6 +338,15 @@ pub struct RunReport {
     /// Transcript tails read for their last record's timestamp (only for
     /// transcripts whose modification time was old enough).
     pub record_tails_read: u64,
+    /// Old transcripts the links already in the index kept, before any tail
+    /// read or link discovery.
+    pub kept_by_known_links: u64,
+    /// Old transcripts a process kept (it has them open, or its agent may
+    /// still run), before any link discovery.
+    pub kept_by_processes: u64,
+    /// `full` (every source of links was read), `live_holders_only` (nothing
+    /// was left to judge) or `not_run`.
+    pub link_discovery: &'static str,
     /// Directory entries the scan listed and the ones it stated.
     pub scan_entries_listed: u64,
     pub scan_entries_stated: u64,
@@ -358,6 +415,9 @@ impl RunReport {
             lock: "not_taken",
             examined: 0,
             record_tails_read: 0,
+            kept_by_known_links: 0,
+            kept_by_processes: 0,
+            link_discovery: "not_run",
             scan_entries_listed: 0,
             scan_entries_stated: 0,
             eligible: Vec::new(),
@@ -609,6 +669,9 @@ fn append_run_log(host_dir: &Path, report: &RunReport) {
         "first_run_gate": report.first_run_gate,
         "examined": report.examined,
         "record_tails_read": report.record_tails_read,
+        "kept_by_known_links": report.kept_by_known_links,
+        "kept_by_processes": report.kept_by_processes,
+        "link_discovery": report.link_discovery,
         "scan_entries_listed": report.scan_entries_listed,
         "scan_entries_stated": report.scan_entries_stated,
         "eligible": report.eligible.len(),
@@ -683,6 +746,33 @@ fn claude_check(
     }
 }
 
+fn open_state<P: OpenFileProbe>(
+    layout: &providers::Layout,
+    probes: &mut Probes<'_, P>,
+    transcript: &Transcript,
+) -> eligibility::OpenState {
+    match layout.open_root(transcript.provider) {
+        Some(_) => probes.open_files.state_of(&transcript.path),
+        None => eligibility::OpenState::Unknown,
+    }
+}
+
+/// Whether no agent process may be the transcript's live session. Lists
+/// the processes once per `listed`.
+fn agent_check<P>(
+    probes: &mut Probes<'_, P>,
+    listed: &mut Option<Result<Vec<ClaudeProcess>, String>>,
+    transcript: &Transcript,
+) -> Result<(), SkipReason> {
+    if transcript.provider != Provider::Claude {
+        return Ok(());
+    }
+    claude_check(
+        listed.get_or_insert_with(|| probes.agents.claude_processes()),
+        transcript,
+    )
+}
+
 /// Probes one pass reads the host through.
 pub(crate) struct Probes<'a, P> {
     pub open_files: &'a mut OpenFiles<P>,
@@ -749,18 +839,30 @@ pub(crate) fn run_pass<P: OpenFileProbe>(
     }
     report.phase("transcripts_reconcile", phase.elapsed());
 
-    // Inactivity first, cheapest signal first: the last activity is never
-    // older than the modification time, so a recently modified transcript
-    // needs no tail read and no linkage work at all; one whose last record
-    // is recent needs no linkage work either.
+    // Cheapest signal first. A recently modified transcript needs nothing
+    // more; one that known links already keep needs no tail read and no link
+    // discovery; one whose last record is recent needs no link discovery.
     let phase = Instant::now();
-    let mut aged = Vec::new();
+    let mut known_sessions = BrokerDbs::remembering();
+    let mut unblocked = Vec::new();
     for transcript in scan.transcripts {
         let days = config.days_for(transcript.provider);
         if let Err(reason) = eligibility::judge_age(now_ms, transcript.modified_ms, days) {
             report.skip(&transcript, reason, "");
-            continue;
+        } else if let Some(reason) =
+            kept_by_known_links(&index, &mut known_sessions, &transcript, now_ms, days)
+        {
+            report.kept_by_known_links += 1;
+            report.skip(&transcript, reason, "");
+        } else {
+            unblocked.push(transcript);
         }
+    }
+    report.phase("transcripts_known_links", phase.elapsed());
+    let phase = Instant::now();
+    let mut aged = Vec::new();
+    for transcript in unblocked {
+        let days = config.days_for(transcript.provider);
         let record_ms = providers::last_record_ms(&transcript.path);
         report.record_tails_read += 1;
         match eligibility::judge_record(now_ms, record_ms, days) {
@@ -770,6 +872,26 @@ pub(crate) fn run_pass<P: OpenFileProbe>(
     }
     report.phase("transcripts_inactivity", phase.elapsed());
 
+    // Links cannot release a transcript that a process keeps either. What
+    // passes is checked again below, against a new process list.
+    let phase = Instant::now();
+    let mut early_processes = None;
+    aged.retain(|(transcript, _)| {
+        let kept = eligibility::judge_open(open_state(&layout, probes, transcript))
+            .and_then(|()| agent_check(probes, &mut early_processes, transcript));
+        if let Err(reason) = kept {
+            report.kept_by_processes += 1;
+            report.skip(transcript, reason, "");
+        }
+        kept.is_ok()
+    });
+    report.phase("transcripts_process_check", phase.elapsed());
+
+    // With nothing left to judge, only the links that would be lost are
+    // recorded: the files live holders have open now. Holder commands wait
+    // behind their cursor.
+    let full = !options.apply || !aged.is_empty() || full_discovery_due(&index, now_ms);
+    report.link_discovery = if full { "full" } else { "live_holders_only" };
     let phase = Instant::now();
     let step = Instant::now();
     let cwds: BTreeSet<PathBuf> = aged
@@ -782,16 +904,17 @@ pub(crate) fn run_pass<P: OpenFileProbe>(
         &config.repositories,
         &index,
         &cwds,
-        environment.use_registry,
+        full && environment.use_registry,
     );
     report.phase("transcripts_linkage_databases", step.elapsed());
+    report.phase("transcripts_linkage_registry", known.registry_time);
     report.warnings.extend(known.warnings);
     report.linkage_issues.index_unreadable = known.index_unreadable;
     report.linkage_issues.registry_incomplete = known.registry_incomplete;
     report.broker_databases = known.databases.len() as u64;
     let step = Instant::now();
     let mut unreadable_databases = 0;
-    for db in &known.databases {
+    for db in known.databases.iter().filter(|_| full) {
         match linkage::backfill(&index, db, now_ms) {
             Ok(added) => report.links_added += added,
             Err(_) => unreadable_databases += 1,
@@ -835,6 +958,7 @@ pub(crate) fn run_pass<P: OpenFileProbe>(
     report.phase("transcripts_linkage", phase.elapsed());
 
     let phase = Instant::now();
+    // What may be archived is judged on what the databases say now.
     let mut databases = BrokerDbs::default();
     let mut claude_processes: Option<Result<Vec<ClaudeProcess>, String>> = None;
     let mut eligible = Vec::new();
@@ -858,21 +982,12 @@ pub(crate) fn run_pass<P: OpenFileProbe>(
             inactive_days: config.days_for(transcript.provider),
             linkage: &linkage,
         };
-        let open = match layout.open_root(transcript.provider) {
-            Some(_) => probes.open_files.state_of(&transcript.path),
-            None => eligibility::OpenState::Unknown,
-        };
-        if let Err(reason) = eligibility::judge(&facts, open) {
+        let open = open_state(&layout, probes, &transcript);
+        let verdict = eligibility::judge(&facts, open)
+            .and_then(|()| agent_check(probes, &mut claude_processes, &transcript));
+        if let Err(reason) = verdict {
             report.skip(&transcript, reason, "");
             continue;
-        }
-        if transcript.provider == Provider::Claude {
-            let processes =
-                claude_processes.get_or_insert_with(|| probes.agents.claude_processes());
-            if let Err(reason) = claude_check(processes, &transcript) {
-                report.skip(&transcript, reason, "");
-                continue;
-            }
         }
         eligible.push(transcript);
     }
@@ -905,7 +1020,17 @@ pub(crate) fn run_pass<P: OpenFileProbe>(
     report.phase("transcripts_open_check", probes.open_files.probe_time);
     report.phase("transcripts_total", started.elapsed());
     if options.apply {
-        record_pass_health(&index, &report);
+        // A pass that did not read every source says nothing about the ones
+        // it left out, so only bad news from it counts.
+        if full || degraded {
+            record_pass_health(&index, &report);
+        }
+        if full {
+            crate::warn_unrecorded(
+                "record the full transcript link discovery",
+                index.set_meta(META_LAST_FULL_DISCOVERY, &now_ms.to_string()),
+            );
+        }
         append_run_log(&environment.host_dir, &report);
     }
     Ok(report)
