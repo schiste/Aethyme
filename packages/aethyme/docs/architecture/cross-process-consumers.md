@@ -8182,6 +8182,14 @@ command that ended `refused`, `failed`, `environment_failure` or
 - **Submission results** that are not errors set a fixed code:
   `submission_conflict`, `gate_failed`, `gate_environment_failure`,
   `gate_verification_deferred`.
+- **Wrapped commands** (since 2026-12-22): `exec` and `resources run` record
+  `wrapped_command_failed`, or `wrapped_command_signalled` when a signal ended
+  the command. The row's `outcome` is then `failed` whatever the exit code,
+  because the command chose it. When the broker's own part of `resources run`
+  went wrong, the reason is `resource_authority_lost`, `cleanup_command_failed`
+  or `resource_lease_not_released`. The `broker.command.failed` event of
+  `resources run` uses the class `wrapped_command_failed`, as `exec` does.
+  Earlier `resources.run` rows say `failed_unclassified` for all of these.
 - **Fallback** when no typed error classified the exit (an untyped message, a
   `SilentExit`): the exit class, `usage` (2), `refused_unclassified` (3),
   `verification_failed` (4), `outcome_unknown_unclassified` (5),

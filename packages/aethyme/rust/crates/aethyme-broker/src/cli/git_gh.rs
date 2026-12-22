@@ -713,7 +713,7 @@ pub(super) fn run_exec(parsed: Parsed) -> Result<(), UsageError> {
             // exited non-zero on its own: that is the command's result, not
             // an Aethyme error. Say so in one neutral line and exit with the
             // command's own code (1 when a signal ended it).
-            super::telemetry::mark_wrapped_command_failure();
+            super::telemetry::mark_wrapped_command_failure(report.exit_code.is_none());
             match report.exit_code {
                 Some(code) => eprintln!("exec: command exited {code}"),
                 None => eprintln!("exec: command ended by a signal"),

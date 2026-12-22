@@ -167,6 +167,10 @@ pub fn failure_shape(message: &str) -> String {
 /// a broker failure.
 pub const WRAPPED_COMMAND_FAILED: &str = "wrapped_command_failed";
 
+/// The `outcome_reason` of a metrics row whose wrapped command was ended by a
+/// signal rather than by its own exit.
+pub const WRAPPED_COMMAND_SIGNALLED: &str = "wrapped_command_signalled";
+
 /// Why commands failed: for each command, its broker-side failures grouped by
 /// [`failure_shape`], most frequent first, five reasons at most and the rest
 /// counted as `other_failures`. `failures` yields a command surface, its exit
