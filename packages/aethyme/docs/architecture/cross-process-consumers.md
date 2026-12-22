@@ -8298,3 +8298,19 @@ left to Git). Span `jj_workspace_read_ahead`, inside
 (2 to 33 s, six starts) and 4.6 s after (3.7 to 5.5 s, three starts).
 Skipping the index refresh instead only moved 15 to 19 s to the first
 `git status`.
+
+### The trash deleter no longer finds itself using an entry (2026-12-22)
+
+A single-threaded trash drain opened an entry and then listed the host's open
+files, so the listing held its own descriptor and the first entry of every run
+was passed over as in use. All 6,257 such runs recorded up to 2026-12-22
+reported at least one entry in use, and a trash holding one entry was never
+emptied. The listing is now taken before an entry is opened, as the parallel
+drain always did. Expected effect: `passed_over.in_use` counts other processes
+only, and runs with an empty trash list no open files
+(`checkout_trash_process_snapshot` absent). Until then, read `in_use` of a run
+with `threads` 1 as one too high.
+
+New `checkout_trash_drain` attachment field `passed_over.in_use_by_deleter`:
+the entries of `in_use` that the deleter's own process had open. Anything but
+zero is a defect of the deleter.
