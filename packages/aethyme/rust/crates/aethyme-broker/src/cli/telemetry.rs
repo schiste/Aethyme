@@ -214,10 +214,15 @@ fn take_outcome_reason() -> Option<String> {
 }
 
 /// Mark the current invocation's failure as the wrapped command's own exit,
-/// not a broker failure. `exec` calls this only when the command ran, was not
-/// timed out, and the ownership audit passed.
-pub(super) fn mark_wrapped_command_failure() {
+/// not a broker failure. `exec` and `resources run` call this only when the
+/// command ran, was not timed out, and the broker's own part succeeded.
+pub(super) fn mark_wrapped_command_failure(signalled: bool) {
     WRAPPED_COMMAND_FAILURE.with(|flag| flag.set(true));
+    set_outcome_reason(if signalled {
+        crate::scoreboard::WRAPPED_COMMAND_SIGNALLED
+    } else {
+        crate::scoreboard::WRAPPED_COMMAND_FAILED
+    });
 }
 
 pub(super) fn set_metric_session(id: i64) {
@@ -279,10 +284,10 @@ pub(super) fn record_command_outcome(args: &[String], exit: u8, error: Option<&s
     }
     let command_surface = format!("broker.{surface}");
     let failure_class = (exit != 0).then_some(match args.first().map(String::as_str) {
+        _ if wrapped_command_failure => crate::scoreboard::WRAPPED_COMMAND_FAILED,
         Some("submit") => "submission_failed",
         Some("repair") => "recovery_failed",
         Some("git" | "gh") => "coordinated_operation_failed",
-        Some("exec") if wrapped_command_failure => crate::scoreboard::WRAPPED_COMMAND_FAILED,
         _ => "command_failed",
     });
     let message = (exit != 0)
@@ -666,8 +671,21 @@ pub(super) fn command_metric_line(
 ) -> String {
     details.insert("session_id".into(), serde_json::json!(session_id));
     details.insert("attribution".into(), attribution);
+    // A wrapped command chose its own exit code, so 3 is not a refusal here.
+    let wrapped = details
+        .get("outcome_reason")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|reason| {
+            [
+                crate::scoreboard::WRAPPED_COMMAND_FAILED,
+                crate::scoreboard::WRAPPED_COMMAND_SIGNALLED,
+            ]
+            .contains(&reason)
+        });
     let outcome = if details.contains_key("interrupted") {
         "interrupted"
+    } else if wrapped {
+        "failed"
     } else {
         match exit {
             crate::exit_status::SUCCESS => "succeeded",

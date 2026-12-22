@@ -69,3 +69,58 @@ fn a_refusal_records_its_typed_reason_and_a_success_records_none() {
     assert_eq!(status["outcome"], "succeeded");
     assert!(status.get("outcome_reason").is_none());
 }
+
+/// `resources run` passes a wrapped command's exit on. The row says whose
+/// failure it was, and a code that equals an Aethyme class (3 is "refused")
+/// stays the command's own.
+#[test]
+fn a_supervised_run_says_whether_the_command_or_the_broker_failed() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q", "-b", "main"]);
+    std::fs::write(root.join(".gitignore"), "/.aethyme/\n/request.json\n").unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "init"]);
+    assert!(run(root, &["advanced", "scaffold"]).status.success());
+    let request = root.join("request.json");
+    for (index, (command, cleanup, exit, reason)) in [
+        ("exit 3", None, 3, "wrapped_command_failed"),
+        ("kill -TERM $$", None, 143, "wrapped_command_signalled"),
+        ("exit 1", Some("exit 9"), 1, "cleanup_command_failed"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        std::fs::write(
+            &request,
+            serde_json::json!({
+                "schema_version": 1,
+                "request_id": format!("request-{index}"),
+                "repository": "owner/repo",
+                "worktree_fingerprint": "opaque",
+                "run_id": format!("run-{index}"),
+                "ttl_seconds": 15,
+                "resources": [{
+                    "key": "runner",
+                    "kind": "exclusive_key",
+                    "name": format!("runner-{index}")
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut args = vec!["advanced", "resources", "run", request.to_str().unwrap()];
+        if let Some(cleanup) = cleanup {
+            args.extend(["--cleanup-command", cleanup]);
+        }
+        args.extend(["--", "sh", "-c", command]);
+        let output = run(root, &args);
+        assert_eq!(output.status.code(), Some(exit), "{output:?}");
+        let row = rows(root)
+            .into_iter()
+            .rfind(|row| row["command"] == "resources.run")
+            .expect("the run wrote a metrics row");
+        assert_eq!(row["outcome"], "failed", "{row}");
+        assert_eq!(row["outcome_reason"], reason, "{row}");
+    }
+}
