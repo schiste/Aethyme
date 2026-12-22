@@ -781,6 +781,10 @@ blocked.
    the same attempt is still active. If that refusal leaves a coordinated
    operation at `outcome_unknown`, compare the external attempt and job state
    with the pre-call values, reconcile the operation, and only then retry.
+   When a cancelled job has no log, read `gh run view <run-id> --job <job-id>`
+   for its annotations and the job API for runner assignment and steps. A
+   runner-capacity annotation with no assigned runner and no steps means no
+   build ran; do not diagnose source code from an older attempt's log.
 
    Direct Git is limited to read-only inspection and operations confined to
    the isolated session worktree and session branch that cannot affect other
