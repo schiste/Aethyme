@@ -4544,6 +4544,7 @@ impl Broker {
                 "unlinks_per_second_observed": observed_rate,
                 "passed_over": {
                     "in_use": report.entries_in_use,
+                    "in_use_by_deleter": report.in_use_by_deleter,
                     "failed": report.failed.len(),
                     "unrecognized": report.unrecognized,
                 },

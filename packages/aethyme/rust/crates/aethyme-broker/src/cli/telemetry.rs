@@ -136,6 +136,10 @@ pub(super) const KNOWN_COMMAND_WORDS: &[&str] = &[
     "__trash-catchup",
     // `gc __retire-lane` (the worker's checkout retirement lane process).
     "__retire-lane",
+    // The detached worker and the scheduled or operator sweep: until
+    // 2026-12-22 both were labelled `gc`.
+    "__continue-artifacts",
+    "sweep",
     "trash",
     "storage",
     // `gc reclaim` resolves to `reclaim`. A plan attaches its phase timings
@@ -1466,6 +1470,12 @@ mod tests {
         let worker = ["gc", "__continue-artifacts", "/repository"].map(str::to_string);
         assert!(command_records_metric(&worker));
         assert!(!command_records_outcome(&worker));
+        assert_eq!(
+            safe_command_surface(&worker).as_deref(),
+            Some("gc.__continue-artifacts")
+        );
+        let sweep = ["gc", "sweep", "--json"].map(str::to_string);
+        assert_eq!(safe_command_surface(&sweep).as_deref(), Some("gc.sweep"));
     }
 
     /// The trash catch-up lane process writes its own row (labelled, no

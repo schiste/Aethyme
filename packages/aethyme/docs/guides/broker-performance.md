@@ -146,13 +146,79 @@ alone does not match session ages, historical events, retained worktrees or
 host contention. This is diagnostic only; it does not change the four warning
 budgets or establish a production speedup.
 
+Pass `--cleaned-session-history N` (1 through 20,000) to add terminal session
+rows whose worktree paths are absent by default. The runner checks the fixture database
+schema, live-session presence, inserted count, foreign keys and integrity in
+one transaction. It retains the requested and actual counts in `workload.json`.
+This isolates the cost of removed-session history; it does not model retained
+checkout ownership checks, operation or event history, or a live repository's
+filesystem. Combine it with `--retained-closed-sessions` for the separately
+created linked worktrees and compare phase timings before claiming a match.
+
+With `--cleaned-session-history`, pass `--present-cleaned-worktrees N` to keep
+N of those cleaned paths on disk with 99 synthetic top-level entries each.
+The entries contain no copied repository data and are not Git registrations.
+This exercises the extra filesystem work and makes the number of existing
+recorded session paths explicit; it does not reproduce the contents or `.git`
+pointers of a live checkout.
+
+Pass `--retained-closed-sessions N` (1 through 256) to retain adopted linked
+worktrees after state-only close. The requested count is checked against Git's
+registered worktree count before and after timing. These are small Playground
+checkouts; matching their number does not match the operator repository's
+checkout contents or filesystem contention.
+
+Pass `--quarantined-resource-leases N` (1 through 64) to add fixture-owned
+quarantined host-resource leases whose recorded worktree digest matches no
+session path. A public acquire/release initializes the isolated host database;
+the quarantined rows are then inserted in a checked transaction. Full status
+must record an ownership canonicalization for every existing fixture session
+path, or the run fails. The output records those counts for each sample. This
+control exercises the ownership fallback without changing the operator's host
+resource store; it also adds one aged released bootstrap lease when no released
+history was otherwise requested.
+
+Pass `--event-history N` (1 through 5,000,000) and
+`--operation-history N` (1 through 350,000) to append old synthetic events and
+settled coordinated writes to the isolated broker database. The event-kind
+pattern approximates common broker activity; its fixed payload lengths match
+aggregate local measurements without copying any payload.
+The operation pattern contains succeeded and failed terminal writes, with no
+prepared or running rows. Both controls verify the fixture schema, inserted
+counts and database integrity, and record the actual counts in `workload.json`.
+They exercise history size, not the exact distribution, payload size, age,
+pending work or disk layout of a live repository. Use separate arms before a
+combined arm to attribute a full-status difference.
+
+Pass `--release-request-history N` (1 through 15,000) to insert old synthetic
+request and outcome events before the general event history. It models
+requester and holder diversity and one currently held path when the fixture
+has an active lease. The request payloads contain only fixture names and
+reasons. Compare the seeded counts and the number of active overlapping
+requests with the observed repository before treating the status request
+phase as comparable.
+
+For large history diagnostics, `--skip-doctor` omits only the unrelated
+`status doctor` measurement. The four warning-budget actions and full status
+still run. Preserve any completed full-status receipts when doctor times out;
+the failed run has no complete multi-sample report.
+
+Use `--status-only` when diagnosing a full-status workload whose other broker
+actions cannot complete in the synthetic fixture. It measures compact and full
+status, omits doctor, guard, sync, push and resource listing, and writes a
+diagnostic-only report with no warning-budget results. Do not compare this
+profile's empty `results` with the four-action budget profile.
+
 ### Report schema 2
 
 `report.json` now declares `schema_version: 2`. Existing `results` retain the
 four warning-budget measurements. The `diagnostics` object is empty by default.
+With `--status-only`, `results` is empty, `enforcement` is `diagnostic_only`,
+and `diagnostics.routine_status` records the compact-status wall samples.
 With `--status-diagnostics` or `--sessions > 1`, it also contains
-`status_full`, `doctor`, `status_open_phase_summary` and
-`status_open_phase_full`; each entry has `samples_ms`, `median_ms`,
+`status_full`, `status_open_phase_summary` and `status_open_phase_full`;
+`doctor` is present unless omitted by either skip flag. Each entry has
+`samples_ms`, `median_ms`,
 `budget_ms: null` and `verdict: "diagnostic_only"`. With nonzero
 `--aged-released-resource-leases`, `diagnostics.resource_history_list` contains
 the same fields. A schema-1-only consumer must recognize schema 2 before reading
@@ -164,8 +230,12 @@ active, idle and stale session states. It also records requested and actual aged
 released counts, seeding status and, when enabled,
 `aged_host_resource_history` with actual fixture lease counts and the seeding
 method. The opt-in path-lease workload adds its seeded count, kind distribution,
-fixture method and full-status output byte counts. `commands.json` retains
-setup and sample receipts, with the release
+fixture method and full-status output byte counts. The cleaned-path control
+records `present_cleaned_worktrees_requested` and the number of paths created;
+the host-resource control records `quarantined_resource_leases_requested`,
+`quarantined_resource_lease_seed`, and one
+`full_status_ownership_canonicalized` count per full-status sample.
+`commands.json` retains setup and sample receipts, with the release
 grant token redacted. These fields describe synthetic fixture state, not the
 operator's repository or real production load.
 

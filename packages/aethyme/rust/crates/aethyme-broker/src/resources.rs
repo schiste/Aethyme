@@ -15,6 +15,8 @@ use sha2::{Digest, Sha256};
 pub(crate) mod cache_gc_fs;
 pub(crate) mod managed_storage_inventory;
 pub(crate) use managed_storage_inventory::{ManagedStorageOwner, ManagedStorageRootSetBinding};
+#[cfg(all(test, unix))]
+mod attribution_tests;
 mod wait_queue;
 pub(crate) use wait_queue::describe_queue;
 pub use wait_queue::{
@@ -3829,7 +3831,11 @@ impl HostResourceCoordinator {
                 HostResourceError::InvalidRequest("supervised command must not be empty".into()),
             ));
         }
+        // `resource_acquisition`, `child_execution` and `cleanup_execution`
+        // are also spans, so the command's attribution counts them as queue
+        // and child time.
         let acquire_started = std::time::Instant::now();
+        let acquisition = crate::phase_telemetry::span("resource_acquisition");
         let mut last_wait_notice = None;
         let mut last_position = None;
         let grant_result = self.acquire_with_wait_inner(request, wait, true, |message, queue| {
@@ -3843,6 +3849,7 @@ impl HostResourceCoordinator {
                 last_position = Some(queue.position);
             }
         });
+        drop(acquisition);
         let waited_ms = acquire_started.elapsed().as_millis();
         observe_phase("resource_acquisition", waited_ms);
         let mut grant = grant_result?;
@@ -3888,6 +3895,7 @@ impl HostResourceCoordinator {
             }
         };
         let child_execution_started = std::time::Instant::now();
+        let execution = crate::phase_telemetry::span("child_execution");
         let child_completion_result = supervise_process(
             self,
             &mut grant,
@@ -3896,6 +3904,7 @@ impl HostResourceCoordinator {
             &mut event,
             &mut observe_phase,
         );
+        drop(execution);
         observe_phase(
             "child_execution",
             child_execution_started.elapsed().as_millis(),
@@ -3916,6 +3925,7 @@ impl HostResourceCoordinator {
         if let Some(cleanup) = cleanup_command {
             if child_group_absent {
                 let cleanup_started = std::time::Instant::now();
+                let execution = crate::phase_telemetry::span("cleanup_execution");
                 event("running exact cleanup command");
                 let cleanup_argv = vec!["sh".to_string(), "-c".to_string(), cleanup.to_string()];
                 let cleanup_child =
@@ -3944,6 +3954,7 @@ impl HostResourceCoordinator {
                     &mut event,
                     &mut observe_phase,
                 );
+                drop(execution);
                 observe_phase("cleanup_execution", cleanup_started.elapsed().as_millis());
                 let cleanup_completion = cleanup_completion_result?;
                 cleanup_exit_code = Some(portable_exit_code(&cleanup_completion.status));
