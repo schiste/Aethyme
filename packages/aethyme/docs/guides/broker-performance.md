@@ -155,13 +155,53 @@ checkout ownership checks, operation or event history, or a live repository's
 filesystem. Combine it with `--retained-closed-sessions` for the separately
 created linked worktrees and compare phase timings before claiming a match.
 
+Pass `--retained-closed-sessions N` (1 through 256) to retain adopted linked
+worktrees after state-only close. The requested count is checked against Git's
+registered worktree count before and after timing. These are small Playground
+checkouts; matching their number does not match the operator repository's
+checkout contents or filesystem contention.
+
+Pass `--event-history N` (1 through 5,000,000) and
+`--operation-history N` (1 through 350,000) to append old synthetic events and
+settled coordinated writes to the isolated broker database. The event-kind
+pattern approximates common broker activity; its fixed payload lengths match
+aggregate local measurements without copying any payload.
+The operation pattern contains succeeded and failed terminal writes, with no
+prepared or running rows. Both controls verify the fixture schema, inserted
+counts and database integrity, and record the actual counts in `workload.json`.
+They exercise history size, not the exact distribution, payload size, age,
+pending work or disk layout of a live repository. Use separate arms before a
+combined arm to attribute a full-status difference.
+
+Pass `--release-request-history N` (1 through 15,000) to insert old synthetic
+request and outcome events before the general event history. It models
+requester and holder diversity and one currently held path when the fixture
+has an active lease. The request payloads contain only fixture names and
+reasons. Compare the seeded counts and the number of active overlapping
+requests with the observed repository before treating the status request
+phase as comparable.
+
+For large history diagnostics, `--skip-doctor` omits only the unrelated
+`status doctor` measurement. The four warning-budget actions and full status
+still run. Preserve any completed full-status receipts when doctor times out;
+the failed run has no complete multi-sample report.
+
+Use `--status-only` when diagnosing a full-status workload whose other broker
+actions cannot complete in the synthetic fixture. It measures compact and full
+status, omits doctor, guard, sync, push and resource listing, and writes a
+diagnostic-only report with no warning-budget results. Do not compare this
+profile's empty `results` with the four-action budget profile.
+
 ### Report schema 2
 
 `report.json` now declares `schema_version: 2`. Existing `results` retain the
 four warning-budget measurements. The `diagnostics` object is empty by default.
+With `--status-only`, `results` is empty, `enforcement` is `diagnostic_only`,
+and `diagnostics.routine_status` records the compact-status wall samples.
 With `--status-diagnostics` or `--sessions > 1`, it also contains
-`status_full`, `doctor`, `status_open_phase_summary` and
-`status_open_phase_full`; each entry has `samples_ms`, `median_ms`,
+`status_full`, `status_open_phase_summary` and `status_open_phase_full`;
+`doctor` is present unless omitted by either skip flag. Each entry has
+`samples_ms`, `median_ms`,
 `budget_ms: null` and `verdict: "diagnostic_only"`. With nonzero
 `--aged-released-resource-leases`, `diagnostics.resource_history_list` contains
 the same fields. A schema-1-only consumer must recognize schema 2 before reading
