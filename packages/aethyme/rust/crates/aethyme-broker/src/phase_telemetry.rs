@@ -76,22 +76,35 @@ impl Accumulated {
                 | "cleanup_execution"
         ) {
             self.intervals.push((start, end, true));
-        } else if matches!(
-            name,
-            "lifecycle_lock_wait"
-                | "lifecycle_lock_promoted_wait"
-                | "process_spawn_lock_wait"
-                | "repository_write_lock_wait"
-                | "install_slot_wait"
-                | "shared_cache_wait_exhausted"
-                | "shared_cache_waited_for_fill"
-                | "operation_outcome_record_wait"
-                | "gate_verdict_wait"
-                | "broker_db_busy_wait"
-                | "resource_acquisition"
-        ) {
+        } else if is_queue_wait(name) {
             self.intervals.push((start, end, false));
         }
+    }
+}
+
+/// Whether a span is time the whole command stood still for something held
+/// elsewhere. A wait named for what it waits on (`…_lock_wait`, `…_lane_wait`,
+/// `…_slot_wait`, `…_capacity_wait`) counts by its name, so a new one needs
+/// no entry here.
+fn is_queue_wait(name: &str) -> bool {
+    match name {
+        // One gate waits for its owner while others run: that time is theirs.
+        "gate_owner_lock_wait" => false,
+        "shared_cache_wait_exhausted"
+        | "shared_cache_waited_for_fill"
+        | "operation_outcome_record_wait"
+        | "gate_verdict_wait"
+        | "broker_db_busy_wait"
+        | "resource_acquisition" => true,
+        _ => name.strip_suffix("_wait").is_some_and(|held| {
+            let held = held
+                .strip_suffix("_promoted")
+                .or_else(|| held.strip_suffix("_bounded"))
+                .unwrap_or(held);
+            ["_lock", "_lane", "_slot", "_capacity"]
+                .iter()
+                .any(|kind| held.ends_with(kind))
+        }),
     }
 }
 
@@ -541,6 +554,32 @@ mod tests {
         assert_eq!(costs["queue_wait_ms"], 5);
         assert_eq!(costs["broker_and_unattributed_ms"], 0);
         assert_eq!(costs["retries"], 1);
+    }
+
+    #[test]
+    fn a_wait_named_for_what_it_waits_on_is_queue_time() {
+        for (name, queued) in [
+            ("checkout_trash_catchup_lane_wait", true),
+            ("main_graph_build_capacity_wait", true),
+            ("push_git_lock_wait", true),
+            ("jj_workspace_lock_bounded_wait", true),
+            ("lifecycle_lock_promoted_wait", true),
+            ("install_slot_wait", true),
+            ("resource_acquisition", true),
+            ("gate_owner_lock_wait", false),
+            ("lifecycle_lock_held", false),
+            ("artifact_worker_pacer_load_wait", false),
+        ] {
+            let recorder = Recorder::default();
+            let _installed = install(recorder.clone());
+            let start = Instant::now();
+            let end = start + Duration::from_millis(10);
+            record(name, start, end);
+            let costs = recorder.attribution(start, end);
+            let expected = if queued { (10, 0) } else { (0, 10) };
+            assert_eq!(costs["queue_wait_ms"], expected.0, "{name}");
+            assert_eq!(costs["broker_and_unattributed_ms"], expected.1, "{name}");
+        }
     }
 
     #[test]
