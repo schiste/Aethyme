@@ -152,7 +152,10 @@ the requested version change.
    (bump, render, preflight), delete the old tag locally and remotely, and tag
    the new head: provenance forbids anything but release files on the release
    branch. A runner-cancelled build or a failed publishing job can be re-run by job id
-   without retagging.
+   without retagging. Wait until the current workflow attempt reports
+   `status=completed` before `gh run rerun --job <databaseId>`; optional macOS
+   tests can keep it active after the release jobs settle. Confirm that the
+   rerun increments `run_attempt` on the same tag and commit.
 
    The release run restores Rust build caches that
    `.github/workflows/release-cache-warm.yml` saves from `main` (a cache
