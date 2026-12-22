@@ -26,7 +26,7 @@ pub(super) fn command(args: &[String]) -> Value {
 
 fn run(args: &[String]) -> Outcome<Value> {
     let cwd = std::env::current_dir().map_err(|_| "unavailable")?;
-    let line = |flag| {
+    let line = |flag| -> Outcome<std::path::PathBuf> {
         let bytes = curate::source::git(&cwd, &["rev-parse", "--path-format=absolute", flag])?;
         let text = String::from_utf8(bytes).map_err(|_| "unavailable")?;
         Ok(std::path::PathBuf::from(text.trim_end_matches('\n')))
