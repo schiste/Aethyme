@@ -1,6 +1,6 @@
 # Knowledge operator guide
 
-Last Updated: 2026-12-21
+Last Updated: 2026-12-22
 
 **Qualification draft for #2495.** These examples target the combined release
 candidate. Commands have been checked against source. Shipping-binary replay,
@@ -29,15 +29,25 @@ the enrolled Git directory. Child processes use the same build. Existing
 shells and already-running processes keep their own environment. The
 managed installation for other repositories is unchanged. For a checkout
 without a local catalogue, the launcher selects the pinned public main
-snapshot only after verifying the source and catalogue checksums.
-A mismatch leaves automatic companion delivery off. The compatibility
-reader refuses stale checksums. CLI read requests stay rooted in the
+snapshot only after verifying the catalogue checksums. A mismatch leaves
+automatic companion delivery off. Each answer compares its cited passages
+with the current files, so a changed source affects only its own passages.
+CLI read requests stay rooted in the
 registered checkout for telemetry. An explicit writer always uses the
 actual current directory and the ordinary isolated-root checks.
 
 A partial result is guidance. Check the cited lines in the current checkout.
+`source_check` says how each quoted passage compares with the file now:
+
+- `current`: the text is at the cited lines.
+- `moved`: the same text is elsewhere in the file. The lines are updated.
+- `changed`: the text is gone or the file cannot be read. The excerpt and
+  summary are null. Read the file, and refresh the record.
+
 The reader never grants writes. Run `packages/aethyme/scripts/check-knowledge-catalog.sh`
-from a checkout with the tracked selection to spot changed passages.
+from a checkout with the tracked selection to spot changed passages. The
+release fast gates run it too. It fails on an inconsistent catalogue and
+warns about changed passages, because readers already withhold those.
 For a refresh, commit the source change first. Use an isolated clean copy of
 that commit, keep the IDs from `.aethyme/knowledge/selection.json`, and adjust
 the ranges. Follow the [public curation procedure](../architecture/knowledge-service.md#public-reading-room-selection)
@@ -48,10 +58,8 @@ Keep snapshots advisory and preserve protected approval requirements.
 
 The local bundle holds the exact pair under `pair/`, a `common-dir` file with
 the absolute Git common directory, and the public main snapshot under
-`stable/.aethyme/knowledge/`. Generate `stable.sources` and `rollout.sources`
-with `shasum -a 256` over the unique relative source paths from each reviewed
-selection at its pinned checkout. Do the same for each manifest and its named
-shard in `stable.catalog` and `rollout.catalog`. Install the reviewed
+`stable/.aethyme/knowledge/`. Generate `stable.catalog` and `rollout.catalog`
+with `shasum -a 256` over each manifest and its named shards. Install the reviewed
 `scripts/knowledge-reader.sh` as `aethyme-knowledge` beside these files.
 Install `scripts/knowledge-runtime.sh` as `bin/aethyme` with
 `bin/aethyme-engine-cli` linked to the paired engine. Verify both binary

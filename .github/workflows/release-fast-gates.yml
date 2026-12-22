@@ -154,6 +154,7 @@ jobs:
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
           set -eu
+          (cd ../.. && bash packages/aethyme/scripts/check-knowledge-catalog.sh)
           sh scripts/test-knowledge-coverage.sh
           python3 -B -m unittest -v scripts/test_verify_r9_acceptance.py
           python3 -B -m unittest discover -s ../aethyme-eval/benchmarks/performance -p test_knowledge_profiles.py

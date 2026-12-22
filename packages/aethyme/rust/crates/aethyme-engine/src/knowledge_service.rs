@@ -3,7 +3,7 @@ use aethyme_graph_storage::knowledge as store;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
-mod companion;
+pub(crate) mod companion;
 pub(crate) mod curate;
 mod dispatch;
 mod editorial;

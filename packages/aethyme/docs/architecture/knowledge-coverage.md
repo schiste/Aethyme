@@ -63,7 +63,9 @@ capture. A response carrying coverage alone does not demonstrate persistence.
 Each `knowledge.*` row carries a schema 1 `knowledge_request` with fixed
 operation and status labels. For citation arrays it also records count,
 omitted count and serialized citation bytes. Output bytes include the
-newline. A partial brief can exit successfully. Read `knowledge_coverage.terminal`
+newline. The `projection` counters `moved` and `changed` show how many
+returned passages had new lines or were withheld. The span
+`knowledge_source_check` times that comparison. A partial brief can exit successfully. Read `knowledge_coverage.terminal`
 and `knowledge_request.status` for service outcomes. MCP records each reply
 with CPU deltas and excludes idle time between frames. It does not record
 notifications. Peak RSS on macOS and Linux is the process high-water mark

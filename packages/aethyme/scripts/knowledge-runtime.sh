@@ -43,8 +43,7 @@ case "${1:-}" in
         if [[ ! -e "$root/.aethyme/knowledge" && ! -L "$root/.aethyme/knowledge" ]]; then
             case "$1:${2:-}" in
                 knowledge:*|explore:*|task:*|hook:SessionStart|hook:UserPromptSubmit|broker:start)
-                    if (cd "$root" && shasum -a 256 --check --status "$bundle/stable.sources") &&
-                       (cd "$bundle/stable" && shasum -a 256 --check --status "$bundle/stable.catalog"); then
+                    if (cd "$bundle/stable" && shasum -a 256 --check --status "$bundle/stable.catalog"); then
                         export AETHYME_KNOWLEDGE_READ_SCOPE="$root"
                         export AETHYME_KNOWLEDGE_READ_SNAPSHOT="$bundle/stable"
                     fi ;;

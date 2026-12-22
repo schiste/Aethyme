@@ -16,3 +16,15 @@ pub(super) fn select(root: &Path) -> Option<PathBuf> {
     }
     Some(dest)
 }
+
+/// Where the source files are. A companion snapshot holds only the catalogue.
+pub(crate) fn checkout(root: &Path) -> PathBuf {
+    let bound = |name| std::env::var_os(name).map(PathBuf::from);
+    match (
+        bound("AETHYME_KNOWLEDGE_READ_SNAPSHOT"),
+        bound("AETHYME_KNOWLEDGE_READ_SCOPE"),
+    ) {
+        (Some(snapshot), Some(scope)) if snapshot == root && scope.is_absolute() => scope,
+        _ => root.to_path_buf(),
+    }
+}

@@ -58,6 +58,7 @@ def verify():
         require(governance.get("parent") == parent and governance["policy"] ==
                 {"visibility": "public", "denied": []}, "Unexpected public domain policy")
     files = {}
+    moved, changed = [], []
     for doc in docs:
         entry = entries[doc["id"]]
         node, resource = entry["node"], entry["resource"]
@@ -79,10 +80,16 @@ def verify():
         if path not in files:
             text = read(Path(path), 262144).decode().replace("\r\n", "\n")
             files[path] = text.removesuffix("\n").split("\n")
-        require(last <= len(files[path]) and
-                "\n".join(files[path][first - 1:last]) == edition["body"],
-                f"Refresh the public excerpt at {path} lines {first}-{last}.")
-    print(f"Catalogue excerpts match the checkout. Records {len(ids)}, domains {len(domains)}.")
+        if "\n".join(files[path][first - 1:last]) == edition["body"]:
+            continue
+        # Readers follow a passage that moved and withhold one that changed.
+        body = edition["body"].split("\n")
+        found = any(files[path][i:i + len(body)] == body for i in range(len(files[path])))
+        (moved if found else changed).append(f"{path} lines {first}-{last} ({doc['slug']})")
+    for place in changed:
+        print(f"::warning::Changed passage, withheld until the catalogue is refreshed: {place}")
+    print(f"Catalogue is consistent. Records {len(ids)}, domains {len(domains)}, "
+          f"moved {len(moved)}, changed {len(changed)}.")
 
 
 if __name__ == "__main__":

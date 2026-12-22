@@ -42,6 +42,8 @@ pub fn projection(rows: &[Value]) -> Value {
         "distinct_paths":unique,"repeated_path_slots":path_slots.count()-unique,
         "abridged":rows.iter().filter(|row|row["abridged"]==true).count(),
         "located":rows.iter().filter(|row|row["start_line"].as_u64().is_some_and(|s|s>0 && row["end_line"].as_u64().is_some_and(|e|e>=s))).count(),
+        "moved":rows.iter().filter(|row|row["source_check"]=="moved").count(),
+        "changed":rows.iter().filter(|row|row["source_check"]=="changed").count(),
         "excerpt_bytes":rows.iter().filter_map(|row|row["excerpt"].as_str()).map(str::len).sum::<usize>()
     })
 }
@@ -49,12 +51,12 @@ pub fn projection(rows: &[Value]) -> Value {
 #[test]
 fn projection_has_no_content_and_counts_only_known_paths() {
     let rows = [
-        json!({"path":"secret","excerpt":"é","start_line":1,"end_line":2}),
+        json!({"path":"secret","excerpt":"é","source_check":"moved","start_line":1,"end_line":2}),
         json!({"path":"secret","abridged":true}),
         json!({"path":null,"id":"private"}),
     ];
     assert_eq!(
         projection(&rows),
-        json!({"distinct_paths":1,"repeated_path_slots":1,"abridged":1,"located":1,"excerpt_bytes":2})
+        json!({"distinct_paths":1,"repeated_path_slots":1,"abridged":1,"located":1,"moved":1,"changed":0,"excerpt_bytes":2})
     );
 }

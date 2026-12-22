@@ -76,8 +76,11 @@ fn collect<'a>(
             || item.links.len() > 12
             || r.provenance.actor != Actor::Automation
             || r.provenance.rationale != "Selected public document excerpt"
-            || r.lifecycle.authority != Authority::Advisory
-            || r.lifecycle.editorial != Editorial::Draft
+            || !matches!(
+                (r.lifecycle.editorial, r.lifecycle.authority),
+                (Editorial::Draft, Authority::Advisory)
+                    | (Editorial::Approved, Authority::Normative)
+            )
             || !r.profiles.is_empty()
             || !r.evidence.is_empty()
             || r.editions.len() != 1
