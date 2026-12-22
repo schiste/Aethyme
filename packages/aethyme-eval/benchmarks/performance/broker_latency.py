@@ -26,6 +26,9 @@ from broker_latency_history import (seed_event_history, seed_operation_history,
                                     MAX_OPERATION_HISTORY)
 from broker_latency_requests import (seed_release_request_history,
                                      MAX_RELEASE_REQUEST_HISTORY)
+from broker_latency_owners import (seed_quarantined_resource_leases,
+                                   validate_quarantined_resource_lease_count,
+                                   MAX_QUARANTINED_RESOURCE_LEASES)
 
 HERE = Path(__file__).resolve().parent
 MAX_AGED_RELEASED_RESOURCE_LEASES = 50_000
@@ -408,7 +411,8 @@ def run_playground(binary, samples, output, aged_released_resource_leases=0,
                    session_count=1, request_status_diagnostics=False, retained_closed_sessions=0,
                    active_path_leases=0, cleaned_session_history=0,
                    event_history=0, operation_history=0, include_doctor=True,
-                   release_request_history=0, status_only=False):
+                   release_request_history=0, status_only=False,
+                   present_cleaned_worktrees=0, quarantined_resource_leases=0):
     aged_released_resource_leases = validate_aged_released_resource_lease_count(
         aged_released_resource_leases)
     active_path_leases = validate_active_path_lease_count(active_path_leases)
@@ -420,13 +424,21 @@ def run_playground(binary, samples, output, aged_released_resource_leases=0,
     release_request_history = validate_history_count(
         release_request_history, MAX_RELEASE_REQUEST_HISTORY,
         'release request history count')
+    quarantined_resource_leases = validate_quarantined_resource_lease_count(
+        quarantined_resource_leases)
+    if (isinstance(present_cleaned_worktrees, bool)
+            or not isinstance(present_cleaned_worktrees, int)
+            or present_cleaned_worktrees < 0
+            or present_cleaned_worktrees > cleaned_session_history):
+        raise ValueError('present cleaned worktrees must be between 0 and cleaned sessions')
     session_count = validate_session_count(session_count)
     if not 0 <= retained_closed_sessions <= MAX_RETAINED_CLOSED_SESSIONS:
         raise ValueError(f'retained closed-session count must be 0..{MAX_RETAINED_CLOSED_SESSIONS}')
     collect_status_diagnostics = status_diagnostics_enabled(
         session_count, request_status_diagnostics or active_path_leases > 0
         or cleaned_session_history > 0 or event_history > 0
-        or operation_history > 0 or release_request_history > 0 or status_only)
+        or operation_history > 0 or release_request_history > 0
+        or quarantined_resource_leases > 0 or status_only)
     receipts = []
     with tempfile.TemporaryDirectory(prefix='aethyme-broker-latency-') as temporary:
         root = Path(temporary).resolve()
@@ -473,6 +485,7 @@ def run_playground(binary, samples, output, aged_released_resource_leases=0,
             'active_path_leases_requested': active_path_leases,
             'active_path_lease_seed': None,
             'cleaned_session_history_requested': cleaned_session_history,
+            'present_cleaned_worktrees_requested': present_cleaned_worktrees,
             'cleaned_session_history_seed': None,
             'event_history_requested': event_history,
             'event_history_seed': None,
@@ -482,6 +495,8 @@ def run_playground(binary, samples, output, aged_released_resource_leases=0,
             'release_request_history_seed': None,
             'full_status_output_bytes': [],
             'aged_released_host_resource_leases_requested': aged_released_resource_leases,
+            'quarantined_resource_leases_requested': quarantined_resource_leases,
+            'quarantined_resource_lease_seed': None,
             'aged_released_host_resource_leases': 0,
             'host_resource_history_seed_status': 'pending',
             'fixture_environment': fixture_environment,
@@ -628,7 +643,8 @@ def run_playground(binary, samples, output, aged_released_resource_leases=0,
         command([str(binary), 'broker', 'push', '--session', sid], worktree)
         try:
             history = seed_released_resource_history(
-                binary, command, root, worktree, repo, aged_released_resource_leases)
+                binary, command, root, worktree, repo,
+                max(aged_released_resource_leases, int(quarantined_resource_leases > 0)))
         except Exception as error:
             workload['host_resource_history_seed_status'] = 'failed'
             workload['host_resource_history_seed_error'] = str(error)
@@ -644,12 +660,15 @@ def run_playground(binary, samples, output, aged_released_resource_leases=0,
                 history['visible_unreleased_host_resource_leases']),
             'aged_host_resource_history': history,
         })
+        workload['quarantined_resource_lease_seed'] = seed_quarantined_resource_leases(
+            root, repo, quarantined_resource_leases, fixture_path)
         (output / 'workload.json').write_text(json.dumps(workload, indent=2) + '\n')
         workload['active_path_lease_seed'] = seed_active_path_leases(
             binary, command, root, repo, worktree, [item['id'] for item in sessions],
             active_path_leases, fixture_path)
         workload['cleaned_session_history_seed'] = seed_cleaned_session_history(
-            root, repo, cleaned_session_history, fixture_path)
+            root, repo, cleaned_session_history, fixture_path,
+            present_cleaned_worktrees)
         workload['release_request_history_seed'] = seed_release_request_history(
             root, repo, release_request_history, fixture_path)
         workload['event_history_seed'] = seed_event_history(
@@ -761,6 +780,14 @@ def run_playground(binary, samples, output, aged_released_resource_leases=0,
                 or [row['output_bytes'] for row in status_metrics]
                 != workload['full_status_output_bytes']):
             raise RuntimeError('full-status telemetry does not match the Playground receipts')
+        workload['full_status_ownership_canonicalized'] = [
+            row['phase_counts'].get('blockers_resource_lease_owner_canonicalized', 0)
+            for row in status_metrics]
+        if quarantined_resource_leases and any(
+                value < len(worktrees) + retained_closed_sessions + present_cleaned_worktrees
+                for value in workload['full_status_ownership_canonicalized']):
+            raise RuntimeError('full status did not exercise the seeded ownership fallback')
+        (output / 'workload.json').write_text(json.dumps(workload, indent=2) + '\n')
         (output / 'status-metrics.json').write_text(
             json.dumps(status_metrics, indent=2) + '\n')
         return measured, diagnostic_samples, history_samples, workload, binary_version_raw
@@ -798,8 +825,15 @@ def main():
         metavar='N', help=f'retain N terminal rows and adopted linked checkouts (0..{MAX_RETAINED_CLOSED_SESSIONS})')
     parser.add_argument(
         '--cleaned-session-history', type=int, default=0, metavar='N',
-        help=('opt in to seed N cleaned session rows with absent worktrees in the isolated '
+        help=('opt in to seed N cleaned session rows in the isolated '
               f'Playground database (0..{MAX_CLEANED_SESSION_HISTORY}; default: 0)'))
+    parser.add_argument(
+        '--present-cleaned-worktrees', type=int, default=0, metavar='N',
+        help='retain N cleaned-session paths with 99 synthetic top-level entries each')
+    parser.add_argument(
+        '--quarantined-resource-leases', type=int, default=0, metavar='N',
+        help=('seed N quarantined host-resource leases with unmatched owners '
+              f'(0..{MAX_QUARANTINED_RESOURCE_LEASES}; default: 0)'))
     parser.add_argument(
         '--event-history', type=int, default=0, metavar='N',
         help=('opt in to seed old synthetic events in the isolated Playground '
@@ -826,6 +860,11 @@ def main():
         release_request_history = validate_history_count(
             args.release_request_history, MAX_RELEASE_REQUEST_HISTORY,
             'release request history count')
+        quarantined_resource_leases = validate_quarantined_resource_lease_count(
+            args.quarantined_resource_leases)
+        if (args.present_cleaned_worktrees < 0
+                or args.present_cleaned_worktrees > cleaned_session_history):
+            raise ValueError('present cleaned worktrees must be between 0 and cleaned sessions')
         session_count = validate_session_count(args.sessions)
     except ValueError as error:
         parser.error(str(error))
@@ -838,7 +877,8 @@ def main():
         binary, args.samples, args.output, aged_released_resource_leases, session_count,
         args.status_diagnostics, args.retained_closed_sessions, active_path_leases,
         cleaned_session_history, event_history, operation_history,
-        not args.skip_doctor, release_request_history, args.status_only)
+        not args.skip_doctor, release_request_history, args.status_only,
+        args.present_cleaned_worktrees, quarantined_resource_leases)
     results = {} if args.status_only else assess(budgets, measured)
     diagnostics = {name: summarize_diagnostic(values)
                    for name, values in diagnostic_samples.items()}
@@ -900,7 +940,18 @@ def main():
         if workload['cleaned_session_history_seed']['enabled']:
             summary += (
                 f"\nSeeded {workload['cleaned_session_history_seed']['cleaned_sessions']} "
-                'cleaned session rows with absent worktrees in the isolated Playground.\n'
+                'cleaned session rows in the isolated Playground.\n'
+            )
+        if workload['present_cleaned_worktrees_requested']:
+            summary += (
+                f"\nRetained {workload['present_cleaned_worktrees_requested']} synthetic "
+                'cleaned-session paths with 99 top-level entries each.\n'
+            )
+        if workload['quarantined_resource_lease_seed']['enabled']:
+            summary += (
+                f"\nSeeded {workload['quarantined_resource_leases_requested']} "
+                'quarantined fixture host-resource leases; full-status ownership '
+                f"canonicalization counts are {workload['full_status_ownership_canonicalized']}.\n"
             )
         if workload['event_history_seed']['enabled']:
             summary += (

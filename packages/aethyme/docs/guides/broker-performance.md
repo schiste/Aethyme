@@ -147,7 +147,7 @@ host contention. This is diagnostic only; it does not change the four warning
 budgets or establish a production speedup.
 
 Pass `--cleaned-session-history N` (1 through 20,000) to add terminal session
-rows whose worktree paths are absent. The runner checks the fixture database
+rows whose worktree paths are absent by default. The runner checks the fixture database
 schema, live-session presence, inserted count, foreign keys and integrity in
 one transaction. It retains the requested and actual counts in `workload.json`.
 This isolates the cost of removed-session history; it does not model retained
@@ -155,11 +155,28 @@ checkout ownership checks, operation or event history, or a live repository's
 filesystem. Combine it with `--retained-closed-sessions` for the separately
 created linked worktrees and compare phase timings before claiming a match.
 
+With `--cleaned-session-history`, pass `--present-cleaned-worktrees N` to keep
+N of those cleaned paths on disk with 99 synthetic top-level entries each.
+The entries contain no copied repository data and are not Git registrations.
+This exercises the extra filesystem work and makes the number of existing
+recorded session paths explicit; it does not reproduce the contents or `.git`
+pointers of a live checkout.
+
 Pass `--retained-closed-sessions N` (1 through 256) to retain adopted linked
 worktrees after state-only close. The requested count is checked against Git's
 registered worktree count before and after timing. These are small Playground
 checkouts; matching their number does not match the operator repository's
 checkout contents or filesystem contention.
+
+Pass `--quarantined-resource-leases N` (1 through 64) to add fixture-owned
+quarantined host-resource leases whose recorded worktree digest matches no
+session path. A public acquire/release initializes the isolated host database;
+the quarantined rows are then inserted in a checked transaction. Full status
+must record an ownership canonicalization for every existing fixture session
+path, or the run fails. The output records those counts for each sample. This
+control exercises the ownership fallback without changing the operator's host
+resource store; it also adds one aged released bootstrap lease when no released
+history was otherwise requested.
 
 Pass `--event-history N` (1 through 5,000,000) and
 `--operation-history N` (1 through 350,000) to append old synthetic events and
@@ -213,8 +230,12 @@ active, idle and stale session states. It also records requested and actual aged
 released counts, seeding status and, when enabled,
 `aged_host_resource_history` with actual fixture lease counts and the seeding
 method. The opt-in path-lease workload adds its seeded count, kind distribution,
-fixture method and full-status output byte counts. `commands.json` retains
-setup and sample receipts, with the release
+fixture method and full-status output byte counts. The cleaned-path control
+records `present_cleaned_worktrees_requested` and the number of paths created;
+the host-resource control records `quarantined_resource_leases_requested`,
+`quarantined_resource_lease_seed`, and one
+`full_status_ownership_canonicalized` count per full-status sample.
+`commands.json` retains setup and sample receipts, with the release
 grant token redacted. These fields describe synthetic fixture state, not the
 operator's repository or real production load.
 

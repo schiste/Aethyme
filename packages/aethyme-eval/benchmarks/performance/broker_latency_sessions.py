@@ -15,11 +15,15 @@ def validate_cleaned_session_history_count(value):
     return value
 
 
-def seed_cleaned_session_history(root, repo, count, fixture_path):
-    """Add terminal rows with absent worktrees only to this fixture's database."""
+def seed_cleaned_session_history(root, repo, count, fixture_path, present_paths=0):
+    """Add terminal rows; optionally retain synthetic checkout contents."""
     count = validate_cleaned_session_history_count(count)
+    if (isinstance(present_paths, bool) or not isinstance(present_paths, int)
+            or present_paths < 0 or present_paths > count):
+        raise ValueError('present cleaned paths must be between 0 and cleaned sessions')
     if count == 0:
-        return {'enabled': False, 'cleaned_sessions': 0}
+        return {'enabled': False, 'cleaned_sessions': 0,
+                'present_cleaned_paths': 0}
     root = fixture_path(root, root, 'fixture root', must_exist=True)
     repo = fixture_path(repo, root, 'Playground repository', must_exist=True)
     worktrees = fixture_path(root / 'worktrees', root, 'fixture worktrees', must_exist=True)
@@ -73,8 +77,17 @@ def seed_cleaned_session_history(root, repo, count, fixture_path):
         raise
     finally:
         connection.close()
+    for index in range(present_paths):
+        checkout = worktrees / f'synthetic-removed-{index:05d}'
+        checkout.mkdir()
+        for file_index in range(66):
+            (checkout / f'fixture-file-{file_index:03d}').write_text('synthetic\n')
+        for directory_index in range(33):
+            (checkout / f'fixture-dir-{directory_index:03d}').mkdir()
     return {'enabled': True, 'database_relative_path': '.aethyme/broker.db',
             'cleaned_sessions': count, 'sessions_before_seed': before,
             'sessions_after_seed': after,
-            'retained_worktrees_added': 0,
-            'seed_method': 'fixture-only SQLite transaction with absent checkout paths'}
+            'present_cleaned_paths': present_paths,
+            'retained_worktrees_added': present_paths,
+            'top_level_entries_per_retained_path': 99,
+            'seed_method': 'fixture-only SQLite transaction with synthetic checkout contents'}
