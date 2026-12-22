@@ -8292,6 +8292,8 @@ The task and behavior intents of `explore` (including `auto`) answer with the ra
 - **Symlinks are never followed (every writer of the log).** The shared append path skips quietly, and counts `command_metrics_unsafe_path_skipped`, when `.aethyme` or `.aethyme/logs` is not a real directory, and opens the log with `O_NOFOLLOW`, requiring a regular file. A repository that commits `.aethyme/logs` or the log as a symlink cannot make a command append to a file outside it. `command_metrics_path` refuses to create the directory through a symlink.
 - **Spans** (names never carry paths, requests or repository names; counted on the command's own thread):
   - `explore_source_search`: the bounded ranked text search (the dominant cost of a default `explore`);
+  - `explore_list_tracked` and `explore_wait_untracked`: inside the search, listing tracked files, and waiting for the untracked listing once the tracked files are searched;
+  - `explore_scan_order`: inside the search, ordering the listed paths so a search cut short by its budget has read the most promising ones;
   - `explore_staleness_probe`: the check that the checkout is not behind the freshest local ref;
   - `explore_render`: serializing the answer (`answer-json` or `brief`);
   - `explore_graph_query`: the graph-backed answer under `--use-graph`;
