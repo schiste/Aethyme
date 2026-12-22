@@ -6215,8 +6215,12 @@ Command metric JSONL rows may carry a numeric `session_id`, a classified
 `outcome`, and `attribution.schema_version = 1`. The timing fields
 `child_command_ms`, `queue_wait_ms`, and `broker_and_unattributed_ms`
 partition the observed CLI wall clock. Overlapping children count once, and
-instrumented lock waits take precedence over concurrent child spans. The
-residual includes uninstrumented work. `retries` counts observed remote-tip
+instrumented lock waits take precedence over concurrent child spans. Since
+2026-12-22 every span whose name ends in `_lock_wait`, `_lane_wait`,
+`_slot_wait` or `_capacity_wait` counts as `queue_wait_ms`, except
+`gate_owner_lock_wait`, which overlaps other gates that are running. Earlier
+rows count most of these waits, above all `checkout_trash_catchup_lane_wait`,
+as `broker_and_unattributed_ms`. The residual includes uninstrumented work. `retries` counts observed remote-tip
 redecisions. `output_bytes` counts broker-rendered stdout, excluding forwarded
 command output and stderr. Read-only metrics remain opt-in with
 `AETHYME_MEASURE_OUTPUT` to preserve the default read-only contract.
