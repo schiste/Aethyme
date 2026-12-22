@@ -121,10 +121,16 @@ fn preview_commit_refresh_and_public_read() {
             false,
         )
     };
-    assert_eq!(
-        read(token, "read")["result"]["citations"][0]["excerpt"],
-        "Read only"
-    );
+    // The file no longer holds the selected line, so its text is withheld.
+    let withheld = read(token, "read")["result"]["citations"][0].clone();
+    assert_eq!(withheld["source_check"], "changed");
+    assert_eq!(withheld["excerpt"], Value::Null);
+    let edited = std::fs::read(&file).unwrap();
+    std::fs::write(&file, "never select this\nRead only\nBounded\n").unwrap();
+    let served = read(token, "read")["result"]["citations"][0].clone();
+    assert_eq!(served["source_check"], "current");
+    assert_eq!(served["excerpt"], "Read only");
+    std::fs::write(&file, edited).unwrap();
     assert_eq!(read(token, "review")["result"]["actions"], json!([]));
     assert_eq!(read(token, "curate")["status"], "invalid");
     assert_eq!(
