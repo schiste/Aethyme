@@ -16,10 +16,15 @@ def temporary_playground_root():
         for attempt in range(5):
             try:
                 shutil.rmtree(root)
-                break
+            except FileNotFoundError:
+                pass
             except OSError as error:
                 if error.errno != errno.ENOTEMPTY or attempt == 4:
                     raise
-                if not root.exists():
-                    break
-                time.sleep(0.05 * (attempt + 1))
+            # A fixture worker can recreate host-state just after rmtree returns.
+            # Require a quiet interval before accepting a completed report.
+            time.sleep(0.5)
+            if not root.exists():
+                break
+        else:
+            raise OSError(errno.ENOTEMPTY, 'fixture root reappeared after cleanup', root)

@@ -52,6 +52,10 @@ class PlaygroundSetupTests(unittest.TestCase):
             worktree_root = Path(kwargs['env']['AETHYME_WORKTREE_ROOT'])
             self.assertTrue(worktree_root.is_dir(),
                             'worktree root must exist before dispatch')
+            self.assertEqual(Path(kwargs['env']['TMPDIR']), worktree_root.parent)
+            self.assertEqual(kwargs['env']['TMP'], kwargs['env']['TMPDIR'])
+            self.assertEqual(kwargs['env']['TEMP'], kwargs['env']['TMPDIR'])
+            self.assertTrue(Path(kwargs['cwd']).is_relative_to(Path(kwargs['env']['TMPDIR'])))
             raise StopBeforeDispatch()
 
         with tempfile.TemporaryDirectory() as temporary:
