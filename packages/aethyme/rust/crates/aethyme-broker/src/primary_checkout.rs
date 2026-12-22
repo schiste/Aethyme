@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use crate::Session;
 
 mod history_writes;
-mod shell_reading;
+pub(crate) mod shell_reading;
 
 pub(crate) use history_writes::primary_history_writes;
 

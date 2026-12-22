@@ -99,7 +99,10 @@ fn typed_approval_works_in_a_managed_session_worktree() {
     let ids = [queue.clone(), checks.clone()];
     let asked = ask::ask(&work, &common, &ids).unwrap();
     let message = asked["result"]["message"].as_str().unwrap();
-    assert!(message.contains("Always queue builds") && message.contains("`approve 1 2`"));
+    assert!(
+        message.contains("Always queue builds")
+            && message.contains("\n! aethyme knowledge approve 1 2\n")
+    );
     assert_eq!(ask::ask(&work, &common, &ids).unwrap(), asked);
     assert!(due(&work, &common, &changed).unwrap().is_empty());
     assert_eq!(apply::apply(&work, &common), Err("approval_required"));

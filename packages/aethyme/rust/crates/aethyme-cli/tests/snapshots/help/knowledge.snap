@@ -4,6 +4,7 @@ Usage: aethyme knowledge <operation>
 
   brief <task>              Compact evidence and pinned next requests
   ask <record-id> ...       Print the approval question to show the owner
+  approve|reject <number>   Record the owner's answer; the owner runs it, not an agent
   apply                     Apply the owner's typed approvals in this checkout
   editorial                 Host-authorized proposal preview or confirmation
   request [--allow-write]   Read one JSON request from stdin

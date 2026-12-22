@@ -18,7 +18,9 @@ type Outcome<T> = Result<T, &'static str>;
 
 pub(super) fn command(args: &[String]) -> Value {
     let _span = crate::phase_spans::span("knowledge_written_approval");
-    if std::env::var("AETHYME_KNOWLEDGE_K6").as_deref() != Ok("1") {
+    // An answer needs no opt-in: only a question that was asked can take one.
+    let answering = matches!(args.first().map(String::as_str), Some("approve" | "reject"));
+    if !answering && std::env::var("AETHYME_KNOWLEDGE_K6").as_deref() != Ok("1") {
         return error("unavailable");
     }
     run(args).unwrap_or_else(error)
@@ -37,6 +39,7 @@ fn run(args: &[String]) -> Outcome<Value> {
         [mode, ids @ ..] if mode == "ask" && (1..=3).contains(&ids.len()) => {
             ask::ask(&root, &common, ids)
         }
+        [mode, ..] if mode == "approve" || mode == "reject" => answer::command(&common, args),
         [mode] if mode == "apply" => apply::apply(&root, &common),
         _ => Err("invalid"),
     }

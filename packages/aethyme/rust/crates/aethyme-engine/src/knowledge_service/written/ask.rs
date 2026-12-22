@@ -52,7 +52,7 @@ pub(super) fn ask(root: &Path, common: &Path, ids: &[String]) -> Outcome<Value> 
     Ok(
         json!({"schema_version":1,"ok":true,"status":"ok","revision":snapshot.revision,
         "result":{"questions":rows,"message":message(&waiting),
-        "next":"Show message to the user word for word. Only the user may type the answer. Keep working if they do not answer."}}),
+        "next":"Show message to the user word for word. Then, marked as your own view, recommend approve or reject for each number with one short reason. Only the user may run the answer command. Keep working if they do not answer."}}),
     )
 }
 
@@ -72,8 +72,10 @@ fn message(waiting: &[(u64, &store::Entry)]) -> Option<String> {
             edition.title, resource.provenance.source
         ));
     }
+    // A trial that is not the `aethyme` on PATH says how to reach it.
+    let program = std::env::var("AETHYME_KNOWLEDGE_COMMAND").unwrap_or_else(|_| "aethyme".into());
     text.push_str(&format!(
-        "\nReply `approve {}` or `reject {first}`. No answer leaves it as a draft.",
+        "\nTo answer, enter one of these lines here, with the numbers you choose:\n\n```\n! {program} knowledge approve {}\n! {program} knowledge reject {first}\n```\n\nNo answer leaves it as a draft.",
         numbers.join(" ")
     ));
     Some(text)

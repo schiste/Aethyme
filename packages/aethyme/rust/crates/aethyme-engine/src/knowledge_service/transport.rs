@@ -46,11 +46,18 @@ pub(super) fn run_with(args: &[String], mut observer: Option<&mut dyn Observer>)
     let output_once = |mode: &str, reply: Value, observer: &mut Option<&mut dyn Observer>| {
         if matches!(
             mode,
-            "enroll" | "mint-id" | "curate" | "editorial" | "ask" | "apply"
+            "enroll" | "mint-id" | "curate" | "editorial" | "ask" | "apply" | "approve" | "reject"
         ) {
             meter::capture(mode, &reply);
         }
-        let line = reply.to_string();
+        // The owner reads this one in the conversation, so it is a sentence.
+        let line = match mode {
+            "approve" | "reject" => reply["result"]["message"]
+                .as_str()
+                .unwrap_or("Usage: aethyme knowledge approve|reject <number> ...")
+                .to_string(),
+            _ => reply.to_string(),
+        };
         let mut out = std::io::stdout().lock();
         let delivered = writeln!(out, "{line}").and_then(|_| out.flush()).is_ok();
         let code = u8::from(!delivered || reply["ok"] != true);
@@ -64,6 +71,7 @@ pub(super) fn run_with(args: &[String], mut observer: Option<&mut dyn Observer>)
 
   brief <task>              Compact evidence and pinned next requests
   ask <record-id> ...       Print the approval question to show the owner
+  approve|reject <number>   Record the owner's answer; the owner runs it, not an agent
   apply                     Apply the owner's typed approvals in this checkout
   editorial                 Host-authorized proposal preview or confirmation
   request [--allow-write]   Read one JSON request from stdin
@@ -92,7 +100,7 @@ and an isolated Git repository. The HTML view is read-only."
         let reply = handle(&root, &request.to_string(), false);
         return output_once("brief", reply, &mut observer);
     }
-    if let Some(mode @ ("ask" | "apply")) = mode {
+    if let Some(mode @ ("ask" | "apply" | "approve" | "reject")) = mode {
         return output_once(mode, written::command(args), &mut observer);
     }
     if mode == Some("editorial") && args.len() == 1 {
