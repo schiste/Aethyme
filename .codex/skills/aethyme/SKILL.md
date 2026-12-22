@@ -12,6 +12,50 @@ dead-code analysis, graph context, compact task packs, and the repository's
 broker and commit policy. Start with this contract; load a reference only if
 the first result is insufficient.
 
+## Knowledge changes
+
+Whenever you build, curate or change a product knowledge layer, open the
+handoff with a short summary in plain language. Include it even when work is
+partial or the change only affects retrieval or enforcement.
+
+- **Intent** — What outcome should change, for whom, and why?
+- **Rules** — State each material rule once. Say when it applies, what must
+  happen, and any exception. Mark proposals, approved policy and observed
+  behavior separately. Say explicitly when no rule changed.
+- **Evidence and gaps** — Point to the source and a check of the expected
+  behavior. Flag contradictions, missing evidence and decisions still needing
+  approval. Never infer approval from a passing check.
+
+Group rules by intent. Check for duplicates and conflicting scope before
+reporting. Keep the summary short enough to review before implementation
+details. For a larger change, use one row per intent.
+
+For automatic retrieval, report what the agent actually received. Compare
+the hook’s ordered citations with a direct brief for the same full question
+and catalogue revision. Repeat it to check duplicate suppression. Report
+agreement separately from relevance, grounding and human approval.
+
+For ranked retrieval, report first-result relevance and the precision ceiling
+allowed by the frozen judgments at the chosen cutoff. Flag questions that
+lost relevant results. Time changed and repeated prompts separately on the
+same checkout, checking the recorded delivery mode before counting a pair.
+
+Score the first visible citation slots separately from the first distinct
+source paths. Report repeated slots and unjudged results. Once individual
+failures guide a ranking change, use that set for regression checks only.
+Reserve a fresh, independently judged set for release qualification.
+
+When timing a persistent reader, check exact ordered citations and statuses
+against one-shot requests at the same revision. Report queue delay separately
+from service time and name the worker count. A subsequent read in one process
+tree does not prove that the agent used the cited evidence.
+
+Before setting a precision target, compute the best possible result under
+the frozen labels. With one credit per relevant path, each query can earn
+at most min(k, distinct relevant paths) credits across k visible slots.
+Report unjudged slots and the ceiling. Preserve complementary spans when
+testing duplicate suppression. Keep the original judgments frozen.
+
 ## Setup
 
 ```bash
