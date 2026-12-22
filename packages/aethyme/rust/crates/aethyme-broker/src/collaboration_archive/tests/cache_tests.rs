@@ -95,8 +95,14 @@ fn a_reclaimed_content_object_is_a_miss_whose_row_is_removed() {
     let object = object_path(&store, &parse_digest(&hex).unwrap());
     std::fs::remove_file(&object).unwrap();
     assert_eq!(
-        blob_cache::lookup(&mut store, ObjectFormat::Sha1, &readme).unwrap(),
-        None
+        blob_cache::lookup(
+            &mut store,
+            ObjectFormat::Sha1,
+            &[readme.as_str()].into_iter().collect()
+        )
+        .unwrap()
+        .len(),
+        0
     );
     assert_eq!(rows_cached!(store), BLOBS as i64 - 1);
     // The next capture reads that one blob, republishes it and gets the same
