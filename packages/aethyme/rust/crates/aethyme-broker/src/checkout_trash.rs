@@ -2395,6 +2395,9 @@ pub(crate) struct TrashDrainReport {
     /// Names of the entries passed over because a process used them (at
     /// most [`TRASH_IN_USE_NAMES_MAX`]).
     pub(crate) in_use_names: Vec<String>,
+    /// Of `entries_in_use`, those this process itself had open: always zero
+    /// unless the deleter looks after opening an entry.
+    pub(crate) in_use_by_deleter: usize,
     /// The run stopped, resumably, at a reading of critical memory pressure
     /// (only a yielding pacer stops for it).
     pub(crate) yielded_to_pressure: bool,
@@ -2825,6 +2828,38 @@ fn drain_trash_in(
                 let Some(row) = entries.get(&name).copied() else {
                     continue;
                 };
+                // The pinned directory must still be this trash's entry, at
+                // the start and every batch: anything that moved it away
+                // stops its deletion.
+                let trash_fd = trash.trash.as_raw_fd();
+                let still_in_trash = || {
+                    fstatat_nofollow(trash_fd, &name).is_ok_and(|stat| {
+                        #[allow(clippy::unnecessary_cast)]
+                        let identity = (stat.st_dev as u64, stat.st_ino as u64);
+                        identity == (row.device, row.inode)
+                    })
+                };
+                if !still_in_trash() {
+                    report.unrecognized += 1;
+                    crate::phase_telemetry::add("checkout_trash_unrecognized", Duration::ZERO);
+                    continue;
+                }
+                // Taken before the entry is opened below: the observation
+                // lists this process too, and would find the entry in use by
+                // the deleter itself.
+                let observation = process_use.get_or_insert_with(|| {
+                    let budget = deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(DELETER_PROCESS_USE_BUDGET);
+                    let started = Instant::now();
+                    let observed =
+                        crate::session_holder::trash_deleter_process_use_snapshot(budget);
+                    crate::phase_telemetry::add(
+                        "checkout_trash_process_snapshot",
+                        started.elapsed(),
+                    );
+                    observed
+                });
                 let path = trash.path().join(&name);
                 let pinned = match crate::gc::PinnedTreeRemoval::open(&path) {
                     Ok(pinned) => pinned,
@@ -2843,34 +2878,10 @@ fn drain_trash_in(
                     crate::phase_telemetry::add("checkout_trash_unrecognized", Duration::ZERO);
                     continue;
                 }
-                // The pinned directory must still be this trash's entry, at
-                // the start and every batch: anything that moved it away
-                // stops its deletion.
-                let trash_fd = trash.trash.as_raw_fd();
-                let still_in_trash = || {
-                    fstatat_nofollow(trash_fd, &name).is_ok_and(|stat| {
-                        #[allow(clippy::unnecessary_cast)]
-                        let identity = (stat.st_dev as u64, stat.st_ino as u64);
-                        identity == (row.device, row.inode)
-                    })
-                };
                 if !still_in_trash() {
                     report.unrecognized += 1;
                     continue;
                 }
-                let observation = process_use.get_or_insert_with(|| {
-                    let budget = deadline
-                        .saturating_duration_since(Instant::now())
-                        .min(DELETER_PROCESS_USE_BUDGET);
-                    let started = Instant::now();
-                    let observed =
-                        crate::session_holder::trash_deleter_process_use_snapshot(budget);
-                    crate::phase_telemetry::add(
-                        "checkout_trash_process_snapshot",
-                        started.elapsed(),
-                    );
-                    observed
-                });
                 if let crate::reclaim::OpenFileSnapshot::Incomplete { .. } = observation {
                     report.process_use_unknown = true;
                     crate::phase_telemetry::add(
@@ -2887,6 +2898,13 @@ fn drain_trash_in(
                         report.in_use_names.push(name.clone());
                     }
                     crate::phase_telemetry::add("checkout_trash_entry_in_use", Duration::ZERO);
+                    if let crate::reclaim::OpenFileSnapshot::Complete(uses) = observation
+                        && uses.iter().any(|open| {
+                            open.pid == std::process::id() && open.path.starts_with(&path)
+                        })
+                    {
+                        report.in_use_by_deleter += 1;
+                    }
                     continue;
                 }
                 let left_trash = std::cell::Cell::new(false);
@@ -3087,6 +3105,7 @@ fn merge_drain_reports(parts: Vec<TrashDrainReport>, threads: u32) -> TrashDrain
         merged.stale_pending.extend(part.stale_pending);
         merged.invalid_trash_dirs = merged.invalid_trash_dirs.max(part.invalid_trash_dirs);
         merged.entries_in_use += part.entries_in_use;
+        merged.in_use_by_deleter += part.in_use_by_deleter;
         merged.in_use_names.extend(part.in_use_names);
         merged.process_use_unknown |= part.process_use_unknown;
         merged.budget_stopped |= part.budget_stopped;
