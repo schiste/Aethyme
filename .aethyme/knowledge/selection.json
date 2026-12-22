@@ -376,16 +376,16 @@
       "id": "requirement_source-ratification_AFNHC8PW5T",
       "kind": "requirement",
       "language": "en",
-      "last": 29,
+      "last": 30,
       "path": "packages/aethyme/docs/architecture/knowledge-acceptance.md",
       "references": [
         "public-read-boundary"
       ],
       "slug": "source-ratification",
-      "title": "Signed ratification of a product requirement or decision"
+      "title": "Owner approval of a product requirement or decision"
     },
     {
-      "first": 33,
+      "first": 34,
       "home": "delivery",
       "id": "component_editorial-service_4YT5FXRXPY",
       "implements": [
@@ -393,19 +393,19 @@
       ],
       "kind": "component",
       "language": "en",
-      "last": 36,
+      "last": 37,
       "path": "packages/aethyme/docs/architecture/knowledge-acceptance.md",
       "references": [],
       "slug": "editorial-service",
       "title": "Editorial service"
     },
     {
-      "first": 40,
+      "first": 41,
       "home": "quality",
       "id": "requirement_retrieval-evidence_B7B05ZKEM0",
       "kind": "requirement",
       "language": "en",
-      "last": 43,
+      "last": 44,
       "path": "packages/aethyme/docs/architecture/knowledge-acceptance.md",
       "references": [
         "readiness-quality-boundary"
@@ -414,7 +414,7 @@
       "title": "Retrieval evidence"
     },
     {
-      "first": 47,
+      "first": 48,
       "home": "quality",
       "id": "component_retrieval-monitor_YHZMFSAWEY",
       "implements": [
@@ -422,7 +422,7 @@
       ],
       "kind": "component",
       "language": "en",
-      "last": 50,
+      "last": 51,
       "path": "packages/aethyme/docs/architecture/knowledge-acceptance.md",
       "references": [],
       "slug": "retrieval-monitor",

@@ -1,6 +1,6 @@
 # Proposed acceptance criteria for Aethyme knowledge
 
-Last Updated: 2026-12-21
+Last Updated: 2026-12-22
 
 These are public review drafts. Each implementation link identifies where to
 check the behavior. A link does not certify that the check passed.
@@ -22,11 +22,12 @@ request API only uses paths. Check the engine's `curate/tests.rs` fixture
 
 ## Authority
 
-A reviewer needs to know exactly which rule an approval makes binding.
-Given a public source-backed requirement or decision in review, when a reviewer
-ratifies it, then require a detached signature over the repository, base, candidate
-and record. Refuse an unsigned confirmation or a changed source. Returning the record
-to draft must remain possible. Approving a separate suggestion keeps it advisory.
+An owner needs to know exactly which rule an approval makes binding.
+Given a public source-backed requirement or decision, when the owner approves it
+with a typed answer or a detached signature, then only that exact wording becomes
+official. Changed wording needs a new approval. An agent never answers for the
+owner. No answer leaves the record a draft and blocks no other work. Returning
+the record to draft must remain possible. Approving a separate suggestion keeps it advisory.
 
 ## Editorial service
 
