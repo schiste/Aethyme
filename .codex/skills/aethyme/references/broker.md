@@ -775,6 +775,13 @@ blocked.
    and broker operation IDs are separate identifiers; use the broker's reported
    operation ID for inspection and recovery.
 
+   Before a GitHub Actions job rerun, read the run's `status` and `run_attempt`
+   and the target job's `databaseId`. Wait for `status=completed` before
+   `gh run rerun --job`: GitHub can refuse a completed job while another job in
+   the same attempt is still active. If that refusal leaves a coordinated
+   operation at `outcome_unknown`, compare the external attempt and job state
+   with the pre-call values, reconcile the operation, and only then retry.
+
    Direct Git is limited to read-only inspection and operations confined to
    the isolated session worktree and session branch that cannot affect other
    sessions. Direct `gh` is limited to read-only inspection and local
