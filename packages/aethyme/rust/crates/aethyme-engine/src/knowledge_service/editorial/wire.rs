@@ -31,12 +31,11 @@ pub(super) fn pending(
             continue;
         }
         let e = &s.entries[id];
-        if !plan::proposal(e)
-            && !(reviewable(e)
-                && e.resource
-                    .as_ref()
-                    .is_some_and(|r| r.lifecycle.editorial == Editorial::InReview))
-        {
+        let in_review = reviewable(e)
+            && e.resource
+                .as_ref()
+                .is_some_and(|r| r.lifecycle.editorial == Editorial::InReview);
+        if !plan::proposal(e) && !in_review {
             continue;
         }
         let Some(r) = &e.resource else { continue };

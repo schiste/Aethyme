@@ -135,7 +135,8 @@ fn execute(root: &Path, snap: &store::Snapshot, subject: &str, mut edit: Edit) -
         approval::authorize(root, &statement, &id, &mut context)?;
     }
     let report = store::check_candidate(snap, &req, &context).map_err(wire::map)?;
-    if !report.passes() && !(approval && !commit && report.review_required.contains(&id)) {
+    let approval_preview = approval && !commit && report.review_required.contains(&id);
+    if !report.passes() && !approval_preview {
         return Err("blocked");
     }
     let revision = if commit {

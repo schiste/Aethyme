@@ -40,13 +40,25 @@ pub(super) fn capture(op: &str, reply: &Value) {
         | "transition" | "curate" | "enroll" | "mint-id" => op,
         _ => "invalid",
     };
-    let status = match reply["status"].as_str() {
-        Some(
-            s @ ("ok" | "partial" | "invalid" | "unavailable" | "stale" | "denied" | "cancelled"
-            | "approval_required" | "blocked" | "unchanged" | "incompatible"),
-        ) => s,
-        _ => "unknown",
-    };
+    // Only these fixed words may reach the log; anything else is "unknown".
+    let status = reply["status"]
+        .as_str()
+        .filter(|status| {
+            matches!(
+                *status,
+                "ok" | "partial"
+                    | "invalid"
+                    | "unavailable"
+                    | "stale"
+                    | "denied"
+                    | "cancelled"
+                    | "approval_required"
+                    | "blocked"
+                    | "unchanged"
+                    | "incompatible"
+            )
+        })
+        .unwrap_or("unknown");
     let result = &reply["result"];
     let hits = result["untrusted_evidence"]
         .as_array()

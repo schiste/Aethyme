@@ -144,10 +144,12 @@ fn internal_links_valid() {
             if is_external(&link) || is_anchor(&link) {
                 continue;
             }
+            // `file.md#section` points into a file; the file must exist.
+            let path = link.split_once('#').map_or(link.as_str(), |(path, _)| path);
             let target = md_file
                 .parent()
                 .expect("markdown file has a parent")
-                .join(&link);
+                .join(path);
             if !target.exists() {
                 broken.push(format!("  {}:{line} -> {link}", relative(&md_file)));
             }

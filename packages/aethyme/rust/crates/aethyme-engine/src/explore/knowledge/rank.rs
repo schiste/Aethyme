@@ -175,10 +175,10 @@ pub(super) fn observed(
             (f.item.historical, !f.authoritative, backfill.contains(&i))
         });
     }
-    if let Some(p) = probe.as_deref_mut() {
-        if p.diverse {
-            diversity::backfill(c, &mut ranked);
-        }
+    if let Some(p) = probe.as_deref_mut()
+        && p.diverse
+    {
+        diversity::backfill(c, &mut ranked);
     }
     let mut seen = BTreeSet::new();
     let mut used = 0;
