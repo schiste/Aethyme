@@ -191,12 +191,12 @@
       "title": "Read a short task brief and follow its pinned citations"
     },
     {
-      "first": 185,
+      "first": 186,
       "home": "agent-experience",
       "id": "capability_minimal-task-context_KA6WKWGTPT",
       "kind": "capability",
       "language": "en",
-      "last": 210,
+      "last": 211,
       "path": "docs/product-surface.md",
       "references": [
         "context",
@@ -227,7 +227,7 @@
       "id": "requirement_semantic-gate-boundary_MVS53PG3DW",
       "kind": "requirement",
       "language": "en",
-      "last": 145,
+      "last": 149,
       "path": "docs/aethyme-local-agent-broker.md",
       "references": [
         "broker-submit",
@@ -237,12 +237,12 @@
       "title": "Path triggers select gates even when the code graph is stale"
     },
     {
-      "first": 212,
+      "first": 213,
       "home": "delivery",
       "id": "decision_review-routing-policy_BFBE83BPW8",
       "kind": "decision",
       "language": "en",
-      "last": 237,
+      "last": 238,
       "path": "docs/product-surface.md",
       "references": [
         "broker-flow",
@@ -287,7 +287,7 @@
       "id": "requirement_json-compatibility_DH3V5VNX2Y",
       "kind": "requirement",
       "language": "en",
-      "last": 35,
+      "last": 40,
       "path": "docs/json-contracts.md",
       "references": [
         "broker-submit",
@@ -342,12 +342,12 @@
       "title": "Separate public citations from private local discovery"
     },
     {
-      "first": 8,
+      "first": 10,
       "home": "agent-experience",
       "id": "requirement_source-change-review_0WF0B0ZHVY",
       "kind": "requirement",
       "language": "en",
-      "last": 12,
+      "last": 14,
       "path": "packages/aethyme/docs/architecture/knowledge-acceptance.md",
       "references": [
         "public-read-boundary"
@@ -356,7 +356,7 @@
       "title": "When changed files require a knowledge review"
     },
     {
-      "first": 16,
+      "first": 18,
       "home": "agent-experience",
       "id": "component_passage-review_G2HNJVP9XM",
       "implements": [
@@ -364,19 +364,19 @@
       ],
       "kind": "component",
       "language": "en",
-      "last": 19,
+      "last": 21,
       "path": "packages/aethyme/docs/architecture/knowledge-acceptance.md",
       "references": [],
       "slug": "passage-review",
       "title": "Passage review"
     },
     {
-      "first": 23,
+      "first": 25,
       "home": "delivery",
       "id": "requirement_source-ratification_AFNHC8PW5T",
       "kind": "requirement",
       "language": "en",
-      "last": 27,
+      "last": 29,
       "path": "packages/aethyme/docs/architecture/knowledge-acceptance.md",
       "references": [
         "public-read-boundary"
@@ -385,7 +385,7 @@
       "title": "Signed ratification of a product requirement or decision"
     },
     {
-      "first": 31,
+      "first": 33,
       "home": "delivery",
       "id": "component_editorial-service_4YT5FXRXPY",
       "implements": [
@@ -393,19 +393,19 @@
       ],
       "kind": "component",
       "language": "en",
-      "last": 34,
+      "last": 36,
       "path": "packages/aethyme/docs/architecture/knowledge-acceptance.md",
       "references": [],
       "slug": "editorial-service",
       "title": "Editorial service"
     },
     {
-      "first": 38,
+      "first": 40,
       "home": "quality",
       "id": "requirement_retrieval-evidence_B7B05ZKEM0",
       "kind": "requirement",
       "language": "en",
-      "last": 41,
+      "last": 43,
       "path": "packages/aethyme/docs/architecture/knowledge-acceptance.md",
       "references": [
         "readiness-quality-boundary"
@@ -414,7 +414,7 @@
       "title": "Retrieval evidence"
     },
     {
-      "first": 45,
+      "first": 47,
       "home": "quality",
       "id": "component_retrieval-monitor_YHZMFSAWEY",
       "implements": [
@@ -422,18 +422,18 @@
       ],
       "kind": "component",
       "language": "en",
-      "last": 48,
+      "last": 50,
       "path": "packages/aethyme/docs/architecture/knowledge-acceptance.md",
       "references": [],
       "slug": "retrieval-monitor",
       "title": "Retrieval monitor"
     },
     {
-      "first": 5,
+      "first": 7,
       "home": "agent-experience",
       "id": "document_reading-room_2X44NZ1R4T",
       "language": "en",
-      "last": 10,
+      "last": 12,
       "path": "packages/aethyme/docs/guides/reading-room.md",
       "references": [
         "public-read-boundary",
@@ -443,11 +443,11 @@
       "title": "What is the Reading Room and how do I open it in Chau7 Next?"
     },
     {
-      "first": 14,
+      "first": 16,
       "home": "agent-experience",
       "id": "document_reader-navigation_EQN5QWA6ZJ",
       "language": "en",
-      "last": 19,
+      "last": 21,
       "path": "packages/aethyme/docs/guides/reading-room.md",
       "references": [
         "brief"
@@ -456,11 +456,11 @@
       "title": "Search, open, bookmark and review sources in Chau7"
     },
     {
-      "first": 23,
+      "first": 25,
       "home": "agent-experience",
       "id": "document_reader-correction_0WXP23Y2AE",
       "language": "en",
-      "last": 28,
+      "last": 30,
       "path": "packages/aethyme/docs/guides/reading-room.md",
       "references": [
         "editorial-service",
@@ -470,25 +470,25 @@
       "title": "How to propose a correction in the isolated editor"
     },
     {
-      "first": 32,
+      "first": 34,
       "home": "delivery",
       "id": "document_signed-review_6DV46B8XSA",
       "language": "en",
-      "last": 37,
+      "last": 47,
       "path": "packages/aethyme/docs/guides/reading-room.md",
       "references": [
         "review-signature",
         "source-ratification"
       ],
       "slug": "signed-review",
-      "title": "How to submit, ratify or return a rule for human review"
+      "title": "How the owner approves or rejects a rule in writing"
     },
     {
-      "first": 41,
+      "first": 66,
       "home": "quality",
       "id": "document_reading-metrics_X2FGX0E6NM",
       "language": "en",
-      "last": 46,
+      "last": 71,
       "path": "packages/aethyme/docs/guides/reading-room.md",
       "references": [
         "retrieval-evidence",
@@ -524,11 +524,11 @@
       "title": "Measure emitted context and diagnose missing hook deliveries"
     },
     {
-      "first": 371,
+      "first": 372,
       "home": "delivery",
       "id": "document_review-signature_HTXBKD5V98",
       "language": "en",
-      "last": 380,
+      "last": 381,
       "path": "packages/aethyme/docs/architecture/knowledge-service.md",
       "references": [
         "editorial-service"
@@ -537,11 +537,11 @@
       "title": "Verify the detached human approval statement and signer"
     },
     {
-      "first": 384,
+      "first": 385,
       "home": "agent-experience",
       "id": "document_domain-selection_9D160QGEQB",
       "language": "en",
-      "last": 391,
+      "last": 392,
       "path": "packages/aethyme/docs/architecture/knowledge-service.md",
       "references": [
         "curation"
