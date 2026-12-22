@@ -12,9 +12,9 @@ import shutil
 import sqlite3
 import statistics
 import subprocess
-import tempfile
 import time
 
+from broker_latency_cleanup import temporary_playground_root
 from broker_latency_leases import (seed_active_path_leases,
                                    validate_active_path_lease_count,
                                    MAX_ACTIVE_PATH_LEASES)
@@ -440,7 +440,7 @@ def run_playground(binary, samples, output, aged_released_resource_leases=0,
         or operation_history > 0 or release_request_history > 0
         or quarantined_resource_leases > 0 or status_only)
     receipts = []
-    with tempfile.TemporaryDirectory(prefix='aethyme-broker-latency-') as temporary:
+    with temporary_playground_root() as temporary:
         root = Path(temporary).resolve()
         repo, home, tools = (root / name for name in ('repo', 'home', 'bin'))
         for path in (repo, home, tools, root / 'preparation', root / 'tmp',
