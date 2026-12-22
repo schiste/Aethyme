@@ -4655,7 +4655,11 @@ Successful `broker push` command metrics add `push_preflight`, `push_git`,
 `push_pr_and_watch`, `push_default_branch`, `push_overlap`, and
 `push_finalization` to `phase_timings_ms`. These are wall-clock milliseconds
 inside the existing `push_session` phase and must not be added to that total.
-The JSON push report itself is unchanged. Since 2026-11-12 push metrics may
+The JSON push report itself is unchanged. Inside `push_overlap`, the span
+`push_overlap_local_diff` times comparing an open pull request whose head
+commit is on this machine, and `push_overlap_provider_diff` times downloading
+the diff of one that is not (at most eight per push). Since 2026-12-22 a head
+commit needs no remote-tracking ref to be compared locally. Since 2026-11-12 push metrics may
 also carry the span `default_branch_unmoved_check` (comparing the remote
 default branch the push read with the local tracking ref) and the counters
 `default_branch_fetch_skipped_unmoved` (the fetch was skipped because the

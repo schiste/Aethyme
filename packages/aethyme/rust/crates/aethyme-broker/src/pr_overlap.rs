@@ -30,8 +30,8 @@ use crate::{
 /// Open PRs one `gh pr list` asks for. A repository with more open PRs than
 /// this is checked against the most recent ones; the report says so.
 pub(crate) const MAX_OPEN_PRS: usize = 30;
-/// PR diffs one push may fetch through `gh pr diff` when no current local ref
-/// exists. The rest are reported as unknown rather than slowing the push.
+/// PR diffs one push may fetch through `gh pr diff` when the PR's head commit
+/// is not on this machine. The rest are reported as unknown rather than slowing the push.
 const MAX_GH_DIFFS_PER_PUSH: usize = 8;
 /// A diff larger than this is summarized as "unknown" rather than parsed.
 const MAX_DIFF_BYTES: usize = 4 << 20;
@@ -629,15 +629,19 @@ impl Broker {
         Some(check)
     }
 
-    /// A PR's ranges from its local remote-tracking ref, when that ref is at
-    /// the head GitHub reported (or GitHub reported none).
+    /// A PR's ranges from the commit GitHub reported as its head, when that
+    /// commit is on this machine. No ref has to name it: a pruned or moved
+    /// remote-tracking ref says nothing about the commit. Without a reported
+    /// head, the remote-tracking ref is the best answer.
     fn local_pr_ranges(&self, default: &TrackedDefault, pr: &OpenPr) -> Option<FileRanges> {
-        let local = self
-            .repo_handle()
-            .resolve_ref(&format!("refs/remotes/{}/{}", default.remote, pr.head))?;
-        if pr.head_oid.as_deref().is_some_and(|oid| oid != local) {
-            return None;
-        }
+        let reference = match pr.head_oid.as_deref() {
+            Some(oid) if oid.len() >= 40 && oid.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                oid.to_string()
+            }
+            Some(_) => return None,
+            None => format!("refs/remotes/{}/{}", default.remote, pr.head),
+        };
+        let local = self.repo_handle().resolve_ref(&reference)?;
         self.ranges_for_head(default, &local)
     }
 
@@ -769,7 +773,10 @@ impl Broker {
             let ranges = match self.cached_ranges(pr, &default.commit) {
                 Some(ranges) => Some(ranges),
                 None => {
-                    let mut fresh = self.local_pr_ranges(&default, pr);
+                    let mut fresh = {
+                        let _span = crate::phase_telemetry::span("push_overlap_local_diff");
+                        self.local_pr_ranges(&default, pr)
+                    };
                     // Provider diffs do not prove their base matches our local
                     // tracking ref, so only local diffs may populate this cache.
                     let local_base_verified = fresh.is_some();
