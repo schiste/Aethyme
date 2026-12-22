@@ -21,11 +21,16 @@ from broker_latency_leases import (seed_active_path_leases,
 from broker_latency_sessions import (seed_cleaned_session_history,
                                      validate_cleaned_session_history_count,
                                      MAX_CLEANED_SESSION_HISTORY)
+from broker_latency_history import (seed_event_history, seed_operation_history,
+                                    validate_history_count, MAX_EVENT_HISTORY,
+                                    MAX_OPERATION_HISTORY)
+from broker_latency_requests import (seed_release_request_history,
+                                     MAX_RELEASE_REQUEST_HISTORY)
 
 HERE = Path(__file__).resolve().parent
 MAX_AGED_RELEASED_RESOURCE_LEASES = 50_000
 MAX_BROKER_LATENCY_SESSIONS = 64
-MAX_RETAINED_CLOSED_SESSIONS = 16
+MAX_RETAINED_CLOSED_SESSIONS = 256
 PLAYGROUND_CONFIG = (
     '[delivery]\npush_session_branches = true\n'
     '[cleanup]\nauto_remove = false\n'
@@ -401,17 +406,27 @@ def seed_released_resource_history(binary, command, root, cwd, repo, count):
 
 def run_playground(binary, samples, output, aged_released_resource_leases=0,
                    session_count=1, request_status_diagnostics=False, retained_closed_sessions=0,
-                   active_path_leases=0, cleaned_session_history=0):
+                   active_path_leases=0, cleaned_session_history=0,
+                   event_history=0, operation_history=0, include_doctor=True,
+                   release_request_history=0, status_only=False):
     aged_released_resource_leases = validate_aged_released_resource_lease_count(
         aged_released_resource_leases)
     active_path_leases = validate_active_path_lease_count(active_path_leases)
     cleaned_session_history = validate_cleaned_session_history_count(cleaned_session_history)
+    event_history = validate_history_count(
+        event_history, MAX_EVENT_HISTORY, 'event history count')
+    operation_history = validate_history_count(
+        operation_history, MAX_OPERATION_HISTORY, 'operation history count')
+    release_request_history = validate_history_count(
+        release_request_history, MAX_RELEASE_REQUEST_HISTORY,
+        'release request history count')
     session_count = validate_session_count(session_count)
     if not 0 <= retained_closed_sessions <= MAX_RETAINED_CLOSED_SESSIONS:
         raise ValueError(f'retained closed-session count must be 0..{MAX_RETAINED_CLOSED_SESSIONS}')
     collect_status_diagnostics = status_diagnostics_enabled(
         session_count, request_status_diagnostics or active_path_leases > 0
-        or cleaned_session_history > 0)
+        or cleaned_session_history > 0 or event_history > 0
+        or operation_history > 0 or release_request_history > 0 or status_only)
     receipts = []
     with tempfile.TemporaryDirectory(prefix='aethyme-broker-latency-') as temporary:
         root = Path(temporary).resolve()
@@ -441,6 +456,8 @@ def run_playground(binary, samples, output, aged_released_resource_leases=0,
         workload = {
             'session_count_requested': session_count,
             'status_diagnostics_enabled': collect_status_diagnostics,
+            'status_only': status_only,
+            'doctor_diagnostic_enabled': collect_status_diagnostics and include_doctor and not status_only,
             'created_broker_sessions': 0,
             'created_worktrees': 0,
             'created_session_ids': [],
@@ -457,6 +474,12 @@ def run_playground(binary, samples, output, aged_released_resource_leases=0,
             'active_path_lease_seed': None,
             'cleaned_session_history_requested': cleaned_session_history,
             'cleaned_session_history_seed': None,
+            'event_history_requested': event_history,
+            'event_history_seed': None,
+            'operation_history_requested': operation_history,
+            'operation_history_seed': None,
+            'release_request_history_requested': release_request_history,
+            'release_request_history_seed': None,
             'full_status_output_bytes': [],
             'aged_released_host_resource_leases_requested': aged_released_resource_leases,
             'aged_released_host_resource_leases': 0,
@@ -627,20 +650,31 @@ def run_playground(binary, samples, output, aged_released_resource_leases=0,
             active_path_leases, fixture_path)
         workload['cleaned_session_history_seed'] = seed_cleaned_session_history(
             root, repo, cleaned_session_history, fixture_path)
+        workload['release_request_history_seed'] = seed_release_request_history(
+            root, repo, release_request_history, fixture_path)
+        workload['event_history_seed'] = seed_event_history(
+            root, repo, event_history, fixture_path)
+        workload['operation_history_seed'] = seed_operation_history(
+            root, repo, operation_history, fixture_path)
+        database = fixture_path(
+            repo / '.aethyme' / 'broker.db', root, 'fixture broker database',
+            must_exist=True)
+        workload['broker_db_file_bytes_after_seed'] = database.stat().st_size
         (output / 'workload.json').write_text(json.dumps(workload, indent=2) + '\n')
-        commands = {
-            'routine_status': [str(binary), 'broker', 'status', '--summary', '--json'],
-            'guard_overhead': [str(binary), 'broker', 'advanced', 'exec', '--session', sid,
-                               '--json', '--', '/usr/bin/true'],
-            'unchanged_sync': [str(binary), 'broker', 'sync', '--session', sid, '--json'],
-            'push': [str(binary), 'broker', 'push', '--session', sid],
-        }
-        if collect_status_diagnostics:
+        commands = {'routine_status': [str(binary), 'broker', 'status', '--summary', '--json']}
+        if not status_only:
             commands.update({
-                'status_full': [str(binary), 'broker', 'status', '--full', '--json'],
-                'doctor': [str(binary), 'broker', 'status', 'doctor', '--json'],
+                'guard_overhead': [str(binary), 'broker', 'advanced', 'exec', '--session', sid,
+                                   '--json', '--', '/usr/bin/true'],
+                'unchanged_sync': [str(binary), 'broker', 'sync', '--session', sid, '--json'],
+                'push': [str(binary), 'broker', 'push', '--session', sid],
             })
-        if aged_released_resource_leases:
+        if collect_status_diagnostics:
+            commands['status_full'] = [str(binary), 'broker', 'status', '--full', '--json']
+            if include_doctor and not status_only:
+                commands['doctor'] = [
+                    str(binary), 'broker', 'status', 'doctor', '--json']
+        if aged_released_resource_leases and not status_only:
             commands['resource_history_list'] = [
                 str(binary), 'broker', 'advanced', 'resources', 'list', '--json']
         diagnostic_names = {'status_full', 'doctor'}
@@ -648,10 +682,11 @@ def run_playground(binary, samples, output, aged_released_resource_leases=0,
                     if name not in diagnostic_names | {'resource_history_list'}}
         diagnostic_samples = ({
             'status_full': [],
-            'doctor': [],
             'status_open_phase_summary': [],
             'status_open_phase_full': [],
         } if collect_status_diagnostics else {})
+        if collect_status_diagnostics and include_doctor and not status_only:
+            diagnostic_samples['doctor'] = []
         history_samples = []
         for sample_index in range(samples):
             for name, argv in commands.items():
@@ -744,6 +779,12 @@ def main():
         '--status-diagnostics', action='store_true',
         help='also measure full status, doctor and status-open phases (automatically enabled with --sessions > 1)')
     parser.add_argument(
+        '--skip-doctor', action='store_true',
+        help='omit the unrelated doctor diagnostic while keeping full status and all four budgeted actions')
+    parser.add_argument(
+        '--status-only', action='store_true',
+        help='diagnostic profile measuring only compact and full status, without warning budgets')
+    parser.add_argument(
         '--aged-released-resource-leases', type=int, default=0, metavar='N',
         help=('opt in to seed N old released host-resource lease records in the isolated '
               f'Playground fixture (0..{MAX_AGED_RELEASED_RESOURCE_LEASES}; default: 0)'))
@@ -754,11 +795,23 @@ def main():
     parser.add_argument(
         '--retained-closed-sessions', type=int,
         choices=range(MAX_RETAINED_CLOSED_SESSIONS + 1), default=0,
-        metavar='N', help='retain N terminal rows and adopted linked checkouts (0..16)')
+        metavar='N', help=f'retain N terminal rows and adopted linked checkouts (0..{MAX_RETAINED_CLOSED_SESSIONS})')
     parser.add_argument(
         '--cleaned-session-history', type=int, default=0, metavar='N',
         help=('opt in to seed N cleaned session rows with absent worktrees in the isolated '
               f'Playground database (0..{MAX_CLEANED_SESSION_HISTORY}; default: 0)'))
+    parser.add_argument(
+        '--event-history', type=int, default=0, metavar='N',
+        help=('opt in to seed old synthetic events in the isolated Playground '
+              f'database (0..{MAX_EVENT_HISTORY}; default: 0)'))
+    parser.add_argument(
+        '--operation-history', type=int, default=0, metavar='N',
+        help=('opt in to seed settled synthetic operations in the isolated '
+              f'Playground database (0..{MAX_OPERATION_HISTORY}; default: 0)'))
+    parser.add_argument(
+        '--release-request-history', type=int, default=0, metavar='N',
+        help=('opt in to seed old synthetic lease-release requests in the '
+              f'isolated Playground database (0..{MAX_RELEASE_REQUEST_HISTORY}; default: 0)'))
     args = parser.parse_args()
     try:
         aged_released_resource_leases = validate_aged_released_resource_lease_count(
@@ -766,6 +819,13 @@ def main():
         active_path_leases = validate_active_path_lease_count(args.active_path_leases)
         cleaned_session_history = validate_cleaned_session_history_count(
             args.cleaned_session_history)
+        event_history = validate_history_count(
+            args.event_history, MAX_EVENT_HISTORY, 'event history count')
+        operation_history = validate_history_count(
+            args.operation_history, MAX_OPERATION_HISTORY, 'operation history count')
+        release_request_history = validate_history_count(
+            args.release_request_history, MAX_RELEASE_REQUEST_HISTORY,
+            'release request history count')
         session_count = validate_session_count(args.sessions)
     except ValueError as error:
         parser.error(str(error))
@@ -777,16 +837,22 @@ def main():
     measured, diagnostic_samples, history_samples, workload, binary_version_raw = run_playground(
         binary, args.samples, args.output, aged_released_resource_leases, session_count,
         args.status_diagnostics, args.retained_closed_sessions, active_path_leases,
-        cleaned_session_history)
-    results = assess(budgets, measured)
+        cleaned_session_history, event_history, operation_history,
+        not args.skip_doctor, release_request_history, args.status_only)
+    results = {} if args.status_only else assess(budgets, measured)
     diagnostics = {name: summarize_diagnostic(values)
                    for name, values in diagnostic_samples.items()}
+    if args.status_only:
+        diagnostics['routine_status'] = summarize_diagnostic(measured['routine_status'])
     if history_samples:
         diagnostics['resource_history_list'] = summarize_diagnostic(history_samples)
-    profile = ('parcel_playground_one_session_unchanged_push'
+    profile = (f'parcel_playground_{session_count}_sessions_status_only'
+               if args.status_only else
+               'parcel_playground_one_session_unchanged_push'
                if session_count == 1 and not workload['status_diagnostics_enabled']
                else f'parcel_playground_{session_count}_sessions_status_scale')
-    report = {'schema_version': 2, 'enforcement': 'warning',
+    report = {'schema_version': 2,
+              'enforcement': 'diagnostic_only' if args.status_only else 'warning',
               'binary_argument': binary_argument,
               'binary': str(binary), 'binary_sha256': hashlib.sha256(binary.read_bytes()).hexdigest(),
               'binary_version_raw': binary_version_raw,
@@ -796,15 +862,17 @@ def main():
               'network_duration': 'not_instrumented', 'workload': workload,
               'results': results, 'diagnostics': diagnostics}
     (args.output / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
-    lines = ['## Broker latency budgets (warning only)', '',
-             '| Action | Median ms | Budget ms | Result |', '|---|---:|---:|---|']
+    lines = (['## Status-only diagnostics', ''] if args.status_only else
+             ['## Broker latency budgets (warning only)', '',
+              '| Action | Median ms | Budget ms | Result |', '|---|---:|---:|---|'])
     for name, item in results.items():
         lines.append(f"| {name} | {item['median_ms']:.1f} | {item['limit_ms']} | {item['verdict']} |")
         if item['verdict'] == 'warning':
             print(f"::warning title=Broker latency budget::{name}: "
                   f"{item['median_ms']:.1f} ms exceeds {item['limit_ms']} ms")
-    lines += ['', 'Budgeted values are complete CLI wall times, including Git work.',
-              'Supplementary status-open-phase values are internal phase times. No network time is subtracted; the synthetic local transport is not an OS network sandbox.']
+    if not args.status_only:
+        lines += ['', 'Budgeted values are complete CLI wall times, including Git work.']
+    lines += ['Supplementary status-open-phase values are internal phase times. No network time is subtracted; the synthetic local transport is not an OS network sandbox.']
     summary = '\n'.join(lines) + '\n'
     if diagnostics:
         summary += (
@@ -833,6 +901,21 @@ def main():
             summary += (
                 f"\nSeeded {workload['cleaned_session_history_seed']['cleaned_sessions']} "
                 'cleaned session rows with absent worktrees in the isolated Playground.\n'
+            )
+        if workload['event_history_seed']['enabled']:
+            summary += (
+                f"\nSeeded {workload['event_history_seed']['events_added']} old events "
+                'in the isolated Playground.\n'
+            )
+        if workload['operation_history_seed']['enabled']:
+            summary += (
+                f"\nSeeded {workload['operation_history_seed']['operations_added']} "
+                'settled operations in the isolated Playground.\n'
+            )
+        if workload['release_request_history_seed']['enabled']:
+            summary += (
+                f"\nSeeded {workload['release_request_history_seed']['requests_added']} "
+                'old lease-release requests in the isolated Playground.\n'
             )
         if workload['status_diagnostics_enabled']:
             summary += (
