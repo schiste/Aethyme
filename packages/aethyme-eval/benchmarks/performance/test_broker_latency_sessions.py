@@ -17,35 +17,45 @@ class CleanedSessionHistoryTests(unittest.TestCase):
             with self.subTest(count=count), self.assertRaises(ValueError):
                 validate_cleaned_session_history_count(count)
         self.assertFalse(seed_cleaned_session_history(None, None, 0, None)['enabled'])
+        for present in (-1, True, 1, 1.5):
+            with self.subTest(present=present), self.assertRaises(ValueError):
+                seed_cleaned_session_history(None, None, 0, None, present)
 
     def test_seed_adds_only_removed_fixture_sessions(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary).resolve()
-            repo = root / 'repo'
-            (repo / '.aethyme').mkdir(parents=True)
-            (root / 'worktrees').mkdir()
-            database = repo / '.aethyme' / 'broker.db'
-            with sqlite3.connect(database) as connection:
-                connection.executescript(
-                    'CREATE TABLE sessions (id INTEGER PRIMARY KEY, worktree_path TEXT, '
-                    'branch TEXT, origin TEXT, status TEXT, task TEXT, diff_base TEXT, '
-                    'created_at INTEGER, updated_at INTEGER, last_activity_at INTEGER, '
-                    'cleanup_state TEXT, closed_at INTEGER, cleanup_completed_at INTEGER);'
-                    "INSERT INTO sessions (worktree_path,branch,cleanup_state) "
-                    "VALUES ('/fixture/live','agent/live','open');")
-            result = seed_cleaned_session_history(root, repo, 17, fixture_path)
-            self.assertEqual(result['cleaned_sessions'], 17)
-            self.assertEqual(result['sessions_before_seed'], 1)
-            self.assertEqual(result['sessions_after_seed'], 18)
-            with sqlite3.connect(database) as connection:
-                rows = connection.execute(
-                    "SELECT worktree_path,cleanup_state,status FROM sessions "
-                    "WHERE branch LIKE 'agent/synthetic-cleaned-%'").fetchall()
-                self.assertEqual(len(rows), 17)
-                self.assertTrue(all(state == status == 'cleaned' for _, state, status in rows))
-                self.assertTrue(all(Path(path).is_relative_to(root / 'worktrees')
-                                    and not Path(path).exists() for path, _, _ in rows))
-                self.assertEqual(connection.execute('PRAGMA quick_check').fetchone(), ('ok',))
+        for present in (0, 2):
+            with self.subTest(present=present), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary).resolve()
+                repo = root / 'repo'
+                (repo / '.aethyme').mkdir(parents=True)
+                (root / 'worktrees').mkdir()
+                database = repo / '.aethyme' / 'broker.db'
+                with sqlite3.connect(database) as connection:
+                    connection.executescript(
+                        'CREATE TABLE sessions (id INTEGER PRIMARY KEY, worktree_path TEXT, '
+                        'branch TEXT, origin TEXT, status TEXT, task TEXT, diff_base TEXT, '
+                        'created_at INTEGER, updated_at INTEGER, last_activity_at INTEGER, '
+                        'cleanup_state TEXT, closed_at INTEGER, cleanup_completed_at INTEGER);'
+                        "INSERT INTO sessions (worktree_path,branch,cleanup_state) "
+                        "VALUES ('/fixture/live','agent/live','open');")
+                result = seed_cleaned_session_history(
+                    root, repo, 17, fixture_path, present)
+                self.assertEqual(result['cleaned_sessions'], 17)
+                self.assertEqual(result['sessions_before_seed'], 1)
+                self.assertEqual(result['sessions_after_seed'], 18)
+                self.assertEqual(result['present_cleaned_paths'], present)
+                with sqlite3.connect(database) as connection:
+                    rows = connection.execute(
+                        "SELECT worktree_path,cleanup_state,status FROM sessions "
+                        "WHERE branch LIKE 'agent/synthetic-cleaned-%' ORDER BY id").fetchall()
+                    self.assertEqual(len(rows), 17)
+                    self.assertTrue(all(state == status == 'cleaned'
+                                        for _, state, status in rows))
+                    self.assertTrue(all(Path(path).is_relative_to(root / 'worktrees')
+                                        and Path(path).exists() == (index < present)
+                                        for index, (path, _, _) in enumerate(rows)))
+                    for path, _, _ in rows[:present]:
+                        self.assertEqual(len(list(Path(path).iterdir())), 99)
+                    self.assertEqual(connection.execute('PRAGMA quick_check').fetchone(), ('ok',))
 
     def test_schema_refusal_leaves_rows_unchanged(self):
         with tempfile.TemporaryDirectory() as temporary:

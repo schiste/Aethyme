@@ -21,6 +21,8 @@ class StatusOnlyReportTests(unittest.TestCase):
             'observed_status_session_counts': {'active_sessions': 2},
             'active_path_lease_seed': {'enabled': False},
             'cleaned_session_history_seed': {'enabled': False},
+            'present_cleaned_worktrees_requested': 0,
+            'quarantined_resource_lease_seed': {'enabled': False},
             'event_history_seed': {'enabled': False},
             'operation_history_seed': {'enabled': False},
             'release_request_history_seed': {'enabled': False},
