@@ -1,0 +1,11 @@
+exit: 0
+--- stdout
+  aethyme broker task [--session <id>] [--json]
+      Show the session's task, and the one it began with when it changed.
+      Without --session, the session of the current worktree.
+  aethyme broker task --set <text> [--session <id>] [--take-over] [--json]
+      Update the task when the goal changes. Peers, duplicate-work checks and
+      the promotion commit read it, and agent hooks repeat it after a
+      compaction. The baseline and owned commits stay as they are; use
+      `start --reuse --task` for a follow-up task.
+--- stderr

@@ -27,7 +27,7 @@ use std::io::{Read, Write};
 
 thread_local! {
     // A changed view is acknowledged only after its envelope reaches stdout.
-    static PENDING_PEER_VIEWS: std::cell::RefCell<Vec<(std::path::PathBuf, serde_json::Value, crate::file_lock::ExclusiveFileLock)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static PENDING_PEER_VIEWS: std::cell::RefCell<Vec<(std::path::PathBuf, serde_json::Value, Option<crate::file_lock::ExclusiveFileLock>)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn acknowledge_peer_views() {
@@ -38,7 +38,16 @@ fn acknowledge_peer_views() {
     });
 }
 
+/// Record `value` at `path` once this hook's envelope has reached stdout.
+pub(crate) fn save_after_delivery(path: std::path::PathBuf, value: serde_json::Value) {
+    PENDING_PEER_VIEWS.with(|pending| pending.borrow_mut().push((path, value, None)));
+}
+
+use crate::task_context::{Moment, reminder};
 use crate::{Broker, BrokerStore, Session};
+
+/// Most held sessions named to an agent outside their worktrees.
+const MAX_HELD_SESSIONS: usize = 3;
 
 /// Hook events this entry point understands, in turn order.
 ///
@@ -279,9 +288,19 @@ fn decide(
     let canonical = std::fs::canonicalize(&cwd).unwrap_or(cwd);
     let session = current_session(&mut broker, &canonical);
 
+    // An agent often stays in the main checkout while its session lives in a
+    // worktree. Its directory then names no session, but its process does.
+    let held = if session.is_none()
+        && matches!(event, HookEvent::SessionStart | HookEvent::UserPromptSubmit)
+    {
+        crate::session_holder::held_by_caller(broker.store_ref())
+    } else {
+        Vec::new()
+    };
+
     let outcome = match event {
         HookEvent::SessionStart => {
-            let start = on_session_start(&mut broker, &canonical, session.as_ref());
+            let start = on_session_start(&mut broker, &canonical, session.as_ref(), &held);
             let scoped = session.as_ref().filter(|session| {
                 !session.status.is_closed() && !matches!(start, HookOutcome::Deny(_))
             });
@@ -293,13 +312,21 @@ fn decide(
                     )
                 })
             });
+            let task = scoped.and_then(|session| {
+                reminder(
+                    broker.main_root(),
+                    broker.store_ref(),
+                    session,
+                    Moment::ContextStart,
+                )
+            });
             let peers = scoped.and_then(|session| peer_view_update(&broker, session, true));
             with_installation_notice(
-                append_context(append_context(start, own), peers),
+                append_context(append_context(append_context(start, own), task), peers),
                 &installation_notice,
             )
         }
-        HookEvent::UserPromptSubmit => on_user_prompt_submit(&mut broker, session.as_ref()),
+        HookEvent::UserPromptSubmit => on_user_prompt_submit(&mut broker, session.as_ref(), &held),
         HookEvent::PreToolUse => {
             let coordination = if targets.is_empty() {
                 HookOutcome::Silent
@@ -510,8 +537,16 @@ fn on_session_start(
     broker: &mut Broker,
     cwd: &std::path::Path,
     session: Option<&Session>,
+    held: &[Session],
 ) -> HookOutcome {
     let Some(session) = session else {
+        if !held.is_empty() {
+            let information = session_coordination(broker, None).information;
+            return append_context(
+                HookOutcome::Context(render_held_start(broker, held)),
+                render_repository_information(&information),
+            );
+        }
         let tab_session = host_tab_name().and_then(|tab| {
             broker
                 .store()
@@ -579,10 +614,61 @@ fn render_unbound_start(checkout: &std::path::Path, tab_session: Option<(i64, St
     format!("{text}\nNext: {next}")
 }
 
+/// The sessions this agent process holds, when its directory is none of their
+/// worktrees: after a compaction the agent no longer remembers them, and
+/// "no broker session" would send it to start a duplicate.
+fn render_held_start(broker: &Broker, held: &[Session]) -> String {
+    let mut lines = Vec::new();
+    for session in held.iter().take(MAX_HELD_SESSIONS) {
+        lines.push(format!(
+            "Aethyme: this agent holds session {} in another worktree.",
+            session.id
+        ));
+        lines.extend(reminder(
+            broker.main_root(),
+            broker.store_ref(),
+            session,
+            Moment::ContextStart,
+        ));
+        lines.push(format!(
+            "Next: cd '{}'",
+            session.worktree_path.replace('\'', "'\\''")
+        ));
+    }
+    if held.len() > MAX_HELD_SESSIONS {
+        lines.push(format!(
+            "{} more held session(s): aethyme broker advanced agents",
+            held.len() - MAX_HELD_SESSIONS
+        ));
+    }
+    lines.push(
+        "For unrelated work: aethyme broker start --task \"<task>\" --short-name \"<short name>\""
+            .into(),
+    );
+    lines.join("\n")
+}
+
 /// Deliver scoped coordination changes at turn boundaries.
-fn on_user_prompt_submit(broker: &mut Broker, session: Option<&Session>) -> HookOutcome {
+fn on_user_prompt_submit(
+    broker: &mut Broker,
+    session: Option<&Session>,
+    held: &[Session],
+) -> HookOutcome {
     let Some(session) = session else {
-        return HookOutcome::Silent;
+        return held.iter().take(MAX_HELD_SESSIONS).fold(
+            HookOutcome::Silent,
+            |outcome, session| {
+                append_context(
+                    outcome,
+                    reminder(
+                        broker.main_root(),
+                        broker.store_ref(),
+                        session,
+                        Moment::Prompt,
+                    ),
+                )
+            },
+        );
     };
     if touch(broker, Some(session)).is_err() {
         return HookOutcome::Deny(format!(
@@ -591,6 +677,13 @@ fn on_user_prompt_submit(broker: &mut Broker, session: Option<&Session>) -> Hook
         ));
     }
     let notes = deliver_notes(broker, session);
+    let task = reminder(
+        broker.main_root(),
+        broker.store_ref(),
+        session,
+        Moment::Prompt,
+    );
+    let notes = append_context(notes, task);
     let notes = append_context(notes, own_view_update(broker, session, false));
     append_context(notes, peer_view_update(broker, session, false))
 }
@@ -880,7 +973,7 @@ fn own_view_update(broker: &Broker, session: &Session, force: bool) -> Option<St
         save_hook_state(Some(&path), &record);
         return None;
     }
-    PENDING_PEER_VIEWS.with(|pending| pending.borrow_mut().push((path, record, guard)));
+    PENDING_PEER_VIEWS.with(|pending| pending.borrow_mut().push((path, record, Some(guard))));
     Some(messages.join("\n"))
 }
 
@@ -1000,7 +1093,11 @@ fn recorded_peer_view_update(
         save_hook_state(Some(&path), &current);
         return None;
     }
-    PENDING_PEER_VIEWS.with(|pending| pending.borrow_mut().push((path, current.clone(), _guard)));
+    PENDING_PEER_VIEWS.with(|pending| {
+        pending
+            .borrow_mut()
+            .push((path, current.clone(), Some(_guard)))
+    });
     render_peer_information(&current)
 }
 
@@ -1090,7 +1187,11 @@ fn observe_post_tool(
         return None;
     }
     let peers = recorded_peer_view_update(store, main, session.id, false);
-    Some(append_context(HookOutcome::Silent, peers))
+    let task = reminder(main, store, session, Moment::Tool);
+    Some(append_context(
+        append_context(HookOutcome::Silent, task),
+        peers,
+    ))
 }
 
 /// Hand a note from another session to this agent at the first turn
@@ -1110,9 +1211,13 @@ fn on_post_tool_use(cwd: &std::path::Path) -> HookOutcome {
     let Some(session) = current_session(&mut snapshot, &canonical) else {
         return HookOutcome::Silent;
     };
-    let own = own_view_update(&snapshot, &session, false);
-    let peers = peer_view_update(&snapshot, &session, false);
     let store = snapshot.store_ref();
+    let task = reminder(snapshot.main_root(), store, &session, Moment::Tool);
+    let own = [task, own_view_update(&snapshot, &session, false)]
+        .into_iter()
+        .flatten()
+        .reduce(|task, own| format!("{task}\n{own}"));
+    let peers = peer_view_update(&snapshot, &session, false);
     let unread = !store
         .unread_session_notes(session.id)
         .unwrap_or_default()
@@ -1873,7 +1978,7 @@ impl SeenState {
 
 /// `<main checkout>/.git/aethyme/<stem>-<session>.json`, when the main
 /// checkout has a `.git` directory.
-fn hook_state_path(
+pub(crate) fn hook_state_path(
     main_root: &std::path::Path,
     stem: &str,
     session_id: i64,
@@ -1922,7 +2027,7 @@ pub(crate) fn hook_activity_ms(main_root: &std::path::Path, session_id: i64) -> 
         })
 }
 
-fn save_hook_state(path: Option<&std::path::Path>, value: &impl serde::Serialize) {
+pub(crate) fn save_hook_state(path: Option<&std::path::Path>, value: &impl serde::Serialize) {
     let Some(path) = path else {
         return;
     };

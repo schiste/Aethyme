@@ -6483,6 +6483,13 @@ while the session's own view is still fresh and no notes await delivery. Peer
 lease and scope changes remain visible at these boundaries. An ambiguous
 registration, due own-view check or unread note takes the full hook route.
 
+`hook_task_context` measures deciding whether to repeat the session's task;
+`hook_held_sessions` measures finding the sessions the calling agent process
+holds, which runs only at session start and prompts outside a session worktree.
+`hook_task_on_context_start`, `hook_task_on_branch_moved` and
+`hook_task_on_change` count the repeats by reason. Compare the middle one with
+`session.task_updated` events to see whether agents act on the request.
+
 `primary_checkout_edit_warned` and `primary_checkout_commit_warned` count the
 pre-tool warnings that tell an agent it is editing, or running `git commit`,
 `git merge` or `git rebase` on the default branch, in a repository's primary
