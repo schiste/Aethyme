@@ -13,11 +13,15 @@
 //! default branch). It never fetches, so a reference that is itself stale
 //! understates the gap rather than slowing the command down.
 
+mod probe;
+
 use std::path::Path;
 use std::process::Command;
 
 use serde::Serialize;
 use serde_json::{Value, json};
+
+pub use probe::Probe;
 
 /// Local refs that can hold newer source than the checkout. On a tie the
 /// first listed names the gap, so `origin/main` is preferred to the
@@ -97,14 +101,25 @@ pub fn detect(repo: &Path) -> Option<Staleness> {
     let common_dir = lines.next()?.trim().to_string();
     let linked_worktree = canonical(repo, &git_dir) != canonical(repo, &common_dir);
 
-    let mut list_refs = vec!["for-each-ref", "--format=%(refname)"];
+    let mut list_refs = vec!["for-each-ref", "--format=%(refname) %(objectname)"];
     list_refs.extend(REFERENCE_CANDIDATES);
     let present = git(repo, &list_refs)?;
     let mut worst: Option<(String, u64)> = None;
-    for reference in REFERENCE_CANDIDATES
-        .iter()
-        .filter(|candidate| present.lines().any(|line| line.trim() == **candidate))
-    {
+    // Refs often name the same commit (`origin/HEAD` and `origin/main`), or
+    // the checkout's own; counting those again cannot change the answer.
+    let mut counted = vec![head.as_str()];
+    for reference in REFERENCE_CANDIDATES {
+        let Some(commit) = present
+            .lines()
+            .filter_map(|line| line.trim().split_once(' '))
+            .find_map(|(name, commit)| (name == *reference).then_some(commit))
+        else {
+            continue;
+        };
+        if counted.contains(&commit) {
+            continue;
+        }
+        counted.push(commit);
         let range = format!("{head}..{reference}");
         let Some(count) = git(repo, &["rev-list", "--count", &range])
             .and_then(|text| text.trim().parse::<u64>().ok())
