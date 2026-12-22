@@ -114,7 +114,11 @@ broker sessions' `last_activity_at` must be older than the setting.
 `recent_record` and `recent_session_activity`. Each `runs.jsonl` line also
 carries `scan_entries_listed` and `scan_entries_stated`: the scan screens
 entries by name and directory type before any `lstat`, so the second stays
-near the candidate count however large the archive grows. On a default-on host
+near the candidate count however large the archive grows. Since 2026-12-22
+reports and `runs.jsonl` also carry `kept_by_known_links`, `kept_by_processes` and
+`link_discovery` (`full`, `live_holders_only` or `not_run`), and the spans
+`transcripts_known_links`, `transcripts_process_check` and
+`transcripts_linkage_registry`; see `docs/guides/transcript-archiving.md`. On a default-on host
 `aethyme broker status` shows the advice `transcripts.archiving-default-on`
 (severity notice; in every status form including compact, its summary
 names the start time) and records when in

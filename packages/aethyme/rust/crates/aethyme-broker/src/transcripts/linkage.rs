@@ -53,6 +53,8 @@ pub(crate) struct KnownDatabases {
     pub index_unreadable: bool,
     /// The worktree registry could not be read completely.
     pub registry_incomplete: bool,
+    /// Time spent reading the worktree registry (telemetry).
+    pub registry_time: Duration,
 }
 
 /// Every broker database known on this host: configured repositories, the
@@ -83,6 +85,7 @@ pub(crate) fn known_broker_dbs(
             "{missing} configured repository(ies) have no broker database"
         ));
     }
+    let registry_started = std::time::Instant::now();
     if use_registry && let Ok(host_db) = crate::host_operations::default_host_operation_db_path() {
         let inventory = crate::worktree_registry::inventory(
             &host_db,
@@ -101,6 +104,7 @@ pub(crate) fn known_broker_dbs(
             }
         }
     }
+    let registry_time = registry_started.elapsed();
     match index.known_broker_dbs() {
         Ok(known) => {
             for db in known.into_iter().filter(|db| db.is_file()) {
@@ -122,6 +126,7 @@ pub(crate) fn known_broker_dbs(
         warnings,
         index_unreadable,
         registry_incomplete,
+        registry_time,
     }
 }
 
@@ -331,11 +336,22 @@ pub(crate) fn link_live_holders<P: OpenFileProbe>(
 #[derive(Default)]
 pub(crate) struct BrokerDbs {
     open: BTreeMap<PathBuf, Option<Connection>>,
+    /// Sessions already read, when this reader may repeat an answer.
+    remembered: Option<BTreeMap<PathBuf, BTreeMap<i64, LinkedSession>>>,
     #[cfg(test)]
     session_queries: usize,
 }
 
 impl BrokerDbs {
+    /// A reader that reads each session once. Its answers may be as old as
+    /// the reader, so they may keep a transcript but never release one.
+    pub fn remembering() -> Self {
+        Self {
+            remembered: Some(BTreeMap::new()),
+            ..Self::default()
+        }
+    }
+
     fn connection(&mut self, path: &Path) -> Option<&Connection> {
         self.open
             .entry(path.to_path_buf())
@@ -353,7 +369,19 @@ impl BrokerDbs {
             groups.entry(db).or_default().push(*id);
         }
         let mut sessions = BTreeMap::new();
-        for (db, ids) in groups {
+        for (db, mut ids) in groups {
+            if let Some(known) = self.remembered.as_ref().and_then(|all| all.get(db)) {
+                ids.retain(|id| match known.get(id) {
+                    Some(session) => {
+                        sessions.insert((db, *id), session.clone());
+                        false
+                    }
+                    None => true,
+                });
+                if ids.is_empty() {
+                    continue;
+                }
+            }
             let Ok(keys) = serde_json::to_string(&ids) else {
                 return Linkage::Unreadable;
             };
@@ -385,15 +413,19 @@ impl BrokerDbs {
                 return Linkage::Unreadable;
             };
             // Finish reading before probing checkouts on the filesystem.
+            drop(statement);
             for (id, cleanup_state, worktree, last_activity_ms) in rows {
-                sessions.insert(
-                    (db, id),
-                    LinkedSession {
-                        cleanup_state,
-                        checkout: checkout_state(Path::new(&worktree)),
-                        last_activity_ms,
-                    },
-                );
+                let session = LinkedSession {
+                    cleanup_state,
+                    checkout: checkout_state(Path::new(&worktree)),
+                    last_activity_ms,
+                };
+                if let Some(all) = self.remembered.as_mut() {
+                    all.entry(db.to_path_buf())
+                        .or_default()
+                        .insert(id, session.clone());
+                }
+                sessions.insert((db, id), session);
             }
         }
         // Keep input order and multiplicity. A single missing row invalidates the batch.
@@ -451,6 +483,42 @@ fn session_queries_scale_with_databases_and_preserve_links() {
     dbs.open
         .insert(a.clone(), Some(Connection::open_in_memory().unwrap()));
     assert_eq!(dbs.linkage(&[(a, 1)]), Linkage::Unreadable);
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_remembering_reader_repeats_an_answer() {
+    let db = PathBuf::from("a");
+    let state = |dbs: &mut BrokerDbs, ids: &[i64]| {
+        let links: Vec<_> = ids.iter().map(|id| (db.clone(), *id)).collect();
+        match dbs.linkage(&links) {
+            Linkage::Linked(rows) => rows
+                .into_iter()
+                .map(|row| row.cleanup_state.unwrap())
+                .collect::<Vec<_>>(),
+            other => panic!("{other:?}"),
+        }
+    };
+    for (mut dbs, after, queries) in [
+        (BrokerDbs::remembering(), "open", 2),
+        (BrokerDbs::default(), "closed", 3),
+    ] {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (id INTEGER PRIMARY KEY,
+             cleanup_state TEXT, worktree_path TEXT, last_activity_at INTEGER);
+             INSERT INTO sessions VALUES (1, 'open', '.', 1), (2, 'open', '.', 1);",
+        )
+        .unwrap();
+        dbs.open.insert(db.clone(), Some(conn));
+        assert_eq!(state(&mut dbs, &[1]), ["open"]);
+        let conn = dbs.open[&db].as_ref().unwrap();
+        conn.execute("UPDATE sessions SET cleanup_state = 'closed'", [])
+            .unwrap();
+        assert_eq!(state(&mut dbs, &[1]), [after]);
+        assert_eq!(state(&mut dbs, &[1, 2]), [after, "closed"]);
+        assert_eq!(dbs.session_queries, queries);
+    }
 }
 
 /// Whether a checkout directory exists. Never follows a symbolic link: a
