@@ -80,6 +80,7 @@ pub(super) const VALUE_FLAGS: &[&str] = &[
     "--reviewer-model",
     "--reviewer-provider",
     "--scope",
+    "--scorecard",
     "--seconds",
     "--session",
     "--session-limit",
@@ -636,7 +637,7 @@ pub(super) const FLAG_RULES: &[(&str, &[&str])] = &[
     ),
     ("events", &["--since", "--kind", "--follow", "--session"]),
     ("events prune", &["--keep-days"]),
-    ("metrics", &["--window", "--format"]),
+    ("metrics", &["--window", "--format", "--scorecard"]),
     ("proof plan", &["--session", "--base", "--head"]),
     (
         "proof run",

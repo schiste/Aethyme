@@ -1672,6 +1672,31 @@ so the sum is only a floor while that count is non-zero.
 
 `phase_timings_ms` identifies the cost of opening, coordination and retention.
 
+For slow hooks, inspect `open_gc_inline_sweep` in the broker command metrics.
+Check both `phase_timings_ms` and `phase_counts`. A fast operation can appear
+only as a count. Durations overlap and a command may visit a phase more than
+once, so avoid summing parent and child timings.
+
+- `artifact_sweep_namespace_resolve` identifies the storage context.
+  `artifact_sweep_registry_read` includes bounded validation. A registered
+  namespace needs only a read. A miss takes a writer transaction
+  (`artifact_sweep_registry_begin`), reads again and, if still absent and
+  permitted, writes and commits (`artifact_sweep_registry_insert`).
+- `artifact_sweep_meta_read` measures sweep metadata reads, including cadence
+  checks. `open_gc_inline_cadence_skip` means the broker stopped after checking
+  that the next sweep was not due. That check can itself take time.
+  `artifact_sweep_budget_probe` covers headroom and budget selection.
+- For a slow `artifact_sweep_cohort_scan`, inspect `cleanup_cohort_page`
+  and its transaction boundaries `cleanup_cohort_page_begin` and
+  `cleanup_cohort_page_commit`. Changed checkouts have separate
+  `cleanup_cohort_dirty_resolve` and `cleanup_cohort_dirty_persist` timings,
+  with `cleanup_cohort_dirty_begin` and `cleanup_cohort_dirty_commit` inside
+  persistence. `cleanup_cohort_state_read` measures progress reads.
+
+The inline budget is cooperative. It cannot interrupt an in-flight filesystem
+call or database transaction. A long transaction span alone does not establish
+lock contention.
+
 `aethyme broker status --refresh` explicitly runs the expensive lease, Git
 conflict, publication and cleanup eligibility checks. It cannot be combined
 with `--summary` or `--compact`, or used in degraded read-only compatibility

@@ -17,6 +17,8 @@ dev = [
 
 [project.scripts]
 aethyme-eval = "aethyme_eval.cli:main"
+aethyme-experiment = "aethyme_eval.improve.controller:main"
+aethyme-qualify = "aethyme_eval.retrieval.qualify:main"
 
 [build-system]
 requires = ["setuptools>=68.0.0", "wheel"]

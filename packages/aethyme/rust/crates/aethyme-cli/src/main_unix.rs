@@ -345,6 +345,7 @@ fn main_with_args(args: &[String]) -> ExitCode {
             print_version();
             ExitCode::SUCCESS
         }
+        "knowledge" => ExitCode::from(aethyme_broker::cli::run_knowledge(&args[1..])),
         "explore" => measured_engine_command(&args, || run_explore(&args[1..])),
         "verify-targets" => run_verify_targets(&args[1..]),
         // Reader sibling of verify-targets over the SAME saved
@@ -421,6 +422,16 @@ fn main_with_args(args: &[String]) -> ExitCode {
         // to. One stable spelling so an installed plugin never has to
         // match an installed CLI version.
         "hook" => {
+            // The prompt hook owns this process. Reuse checkout discovery only
+            // within this invocation, with the broker's Git-entry validation.
+            // Branch, policy, lease and session checks still run on every call.
+            if args.get(1).map(String::as_str) == Some("UserPromptSubmit") {
+                aethyme_broker::CHECKOUT_IDENTITY_FROM_FILES
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                if env::var("AETHYME_KNOWLEDGE_WARM_SCOPE").as_deref() == Ok("1") {
+                    aethyme_broker::enable_repository_identity_memory();
+                }
+            }
             let running_build_banner = build_banner();
             ExitCode::from(aethyme_broker::agent_hook::run_with_build_banner(
                 &args[1..],
@@ -719,6 +730,8 @@ Usage: aethyme <command> [args...]
        aethyme --version | -V
 
 Hot path:
+  knowledge enroll|mint-id    Isolated operator CLI only, requires --allow-write
+  knowledge request|mcp|html  Local opt-in JSON service, stdio tool or offline view
   explore --repo <path> --request \"<task>\"
                               ranked text search, about 1-2 s; verify the spans
   explore-summary --from explore.json

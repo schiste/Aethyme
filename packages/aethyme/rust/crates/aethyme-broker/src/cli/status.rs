@@ -154,6 +154,7 @@ fn status_flag_error(parsed: &Parsed, conflict: &str) -> UsageError {
 
 /// `broker status`.
 pub(super) fn run_status(parsed: Parsed) -> Result<(), UsageError> {
+    let preflight = crate::phase_telemetry::span("status_preflight_validation");
     // Status reports and never decides, so it may reuse changed-path answers.
     crate::worktree_watch::allow_reuse_for_this_command();
     if parsed.session_view
@@ -217,6 +218,7 @@ pub(super) fn run_status(parsed: Parsed) -> Result<(), UsageError> {
         ));
     }
     let form = StatusForm::of(&parsed);
+    drop(preflight);
     let opened = std::time::Instant::now();
     // Compact is the default for text and JSON alike; only `--full` and
     // `--refresh` build the full `StatusView`.
@@ -232,6 +234,7 @@ pub(super) fn run_status(parsed: Parsed) -> Result<(), UsageError> {
     // newer than this binary) keeps the check strictly read-only: classify,
     // count and advise.
     let gc_service_may_repair = super::gc_service_may_repair(&parsed);
+    let broker_open = crate::phase_telemetry::span("status_broker_open");
     let mut broker = if routine {
         let cwd = std::env::current_dir()
             .map_err(|error| UsageError::Message(format!("cannot resolve cwd: {error}")))?;
@@ -239,6 +242,7 @@ pub(super) fn run_status(parsed: Parsed) -> Result<(), UsageError> {
     } else {
         open_broker(parsed.read_only_snapshot)?
     };
+    drop(broker_open);
     let open_ms = opened.elapsed().as_millis() as u64;
     let session_id = if form == StatusForm::Compact && parsed.session.is_none() {
         let _span = crate::phase_telemetry::span("status_session_lookup");
@@ -400,43 +404,70 @@ pub(super) fn run_status(parsed: Parsed) -> Result<(), UsageError> {
         return Ok(());
     }
     if form == StatusForm::Compact {
-        let mut brief = if parsed.read_only_snapshot {
-            broker.status_brief_snapshot(now_ms())?
-        } else {
-            broker.status_brief(now_ms())?
+        let mut brief = {
+            let _span = crate::phase_telemetry::span("status_brief_build");
+            if parsed.read_only_snapshot {
+                broker.status_brief_snapshot(now_ms())?
+            } else {
+                broker.status_brief(now_ms())?
+            }
         };
         brief
             .advice
             .extend(broker.gc_service_status_advice(true, gc_service_may_repair));
         let context_started = std::time::Instant::now();
-        let context = broker.routine_status_context(now_ms())?;
-        brief.phase_timings_ms.insert(
-            "context_records".into(),
-            context_started.elapsed().as_millis() as u64,
-        );
-        brief.phase_timings_ms.insert("open".into(), open_ms);
-        brief
-            .phase_timings_ms
-            .insert("command_total".into(), opened.elapsed().as_millis() as u64);
-        let phase_timings_ms = brief.phase_timings_ms.clone();
-        let compact = super::status_compact::CompactStatus::from_brief(brief, context);
+        let context = {
+            let _span = crate::phase_telemetry::span("status_routine_context");
+            broker.routine_status_context(now_ms())?
+        };
+        let phase_timings_ms = {
+            let _span = crate::phase_telemetry::span("status_phase_timing_snapshot");
+            brief.phase_timings_ms.insert(
+                "context_records".into(),
+                context_started.elapsed().as_millis() as u64,
+            );
+            brief.phase_timings_ms.insert("open".into(), open_ms);
+            brief
+                .phase_timings_ms
+                .insert("command_total".into(), opened.elapsed().as_millis() as u64);
+            brief.phase_timings_ms.clone()
+        };
+        let compact = {
+            let _span = crate::phase_telemetry::span("status_compact_projection");
+            super::status_compact::CompactStatus::from_brief(brief, context)
+        };
         // Outside the revision: who holds the write lock right now is not a
         // repository change a `--since-revision` reader should see.
-        let write_lock = crate::db_busy::long_held_write_lock(broker.store_ref().db_path());
+        let write_lock = {
+            let _span = crate::phase_telemetry::span("status_write_lock_snapshot");
+            crate::db_busy::long_held_write_lock(broker.store_ref().db_path())
+        };
         if parsed.json {
+            let _render = crate::phase_telemetry::span("status_compact_render");
             let value = serde_json::to_value(&compact)?;
-            let mut value = super::status_revision::render(
-                value,
-                broker.main_root(),
-                None,
-                parsed.status_revision.as_deref(),
-            )?;
+            let mut value = {
+                let _span = crate::phase_telemetry::span("status_revision_render");
+                super::status_revision::render(
+                    value,
+                    broker.main_root(),
+                    None,
+                    parsed.status_revision.as_deref(),
+                )?
+            };
             value["form"] = serde_json::json!(StatusForm::Compact.as_str());
             value["hint"] = serde_json::json!(super::status_extras::COMPACT_HINT);
-            if let Some(stacks) = broker.repository_stack_view() {
+            let stacks = {
+                let _span = crate::phase_telemetry::span("status_repository_stack_view");
+                broker.repository_stack_view()
+            };
+            if let Some(stacks) = stacks {
                 value["session_stacks"] = stacks;
             }
-            if let Some(advice) = broker.remote_branch_cleanup_advice() {
+            let cleanup_advice = {
+                let _span = crate::phase_telemetry::span("status_branch_cleanup_advice");
+                broker.remote_branch_cleanup_advice()
+            };
+            if let Some(advice) = cleanup_advice {
                 value["remote_branch_cleanup"] = advice;
             }
             if let Some(lock) = &write_lock {
@@ -444,18 +475,27 @@ pub(super) fn run_status(parsed: Parsed) -> Result<(), UsageError> {
             }
             out!("{}", serde_json::to_string_pretty(&value)?);
         } else {
+            let _render = crate::phase_telemetry::span("status_compact_render");
             out!("{}", compact.render_text().trim_end());
             if let Some(lock) = &write_lock {
                 out!("{}", lock.message);
             }
-            if let Some(stacks) = broker.repository_stack_view() {
+            let stacks = {
+                let _span = crate::phase_telemetry::span("status_repository_stack_view");
+                broker.repository_stack_view()
+            };
+            if let Some(stacks) = stacks {
                 out!(
                     "Stacks: {} stacked session(s), {} needing attention.",
                     stacks["count"],
                     stacks["needs_attention"]
                 );
             }
-            if let Some(advice) = broker.remote_branch_cleanup_advice() {
+            let cleanup_advice = {
+                let _span = crate::phase_telemetry::span("status_branch_cleanup_advice");
+                broker.remote_branch_cleanup_advice()
+            };
+            if let Some(advice) = cleanup_advice {
                 out!(
                     "Remote branches: {} merged-session branch(es) await cleanup; {}",
                     advice["backlog"],
@@ -463,7 +503,26 @@ pub(super) fn run_status(parsed: Parsed) -> Result<(), UsageError> {
                 );
             }
         }
-        record_status_metric(&parsed, form, &phase_timings_ms, 0);
+        {
+            let _span = crate::phase_telemetry::span("status_compact_projection_release");
+            drop(compact);
+        }
+        {
+            let _span = crate::phase_telemetry::span("status_write_lock_release");
+            drop(write_lock);
+        }
+        {
+            let _span = crate::phase_telemetry::span("status_broker_release");
+            drop(broker);
+        }
+        {
+            let _span = crate::phase_telemetry::span("status_metric_detail_record");
+            record_status_metric(&parsed, form, &phase_timings_ms, 0);
+        }
+        {
+            let _span = crate::phase_telemetry::span("status_phase_timing_release");
+            drop(phase_timings_ms);
+        }
         return Ok(());
     }
     // The mandated first step of every session, so its cost is a tax
@@ -970,36 +1029,49 @@ pub(super) fn run_metrics(parsed: Parsed) -> Result<(), UsageError> {
             "--json cannot be combined with --format table".into(),
         ));
     }
+    if let Some(raw) = &parsed.scorecard {
+        return super::scorecard::run(&parsed, raw, output_format);
+    }
     let window_seconds = parse_metrics_window(parsed.window.as_deref().unwrap_or("24h"))?;
     let now = crate::audit::utc_now_ms();
-    let since_utc = crate::audit::format_utc_ms(
-        now.saturating_sub(i64::try_from(window_seconds.saturating_mul(1_000)).unwrap_or(i64::MAX)),
-    );
+    let from_ms =
+        now.saturating_sub(i64::try_from(window_seconds.saturating_mul(1_000)).unwrap_or(i64::MAX));
+    let since_utc = crate::audit::format_utc_ms(from_ms);
+    let mut report = crate::metric_window::enabled().then(|| crate::metric_window::Report {
+        window: crate::insights::Window {
+            from_ms,
+            until_ms: now,
+        },
+        series: Default::default(),
+    });
     let mut broker = open_broker(parsed.read_only_snapshot)?;
     let repository_root = broker.main_root().to_path_buf();
-    let optimization =
-        broker
-            .store()
-            .broker_optimization_metrics(&repository_root, &since_utc, window_seconds)?;
+    let optimization = broker.store().broker_optimization_metrics(
+        &repository_root,
+        &since_utc,
+        window_seconds,
+        report.as_mut(),
+    )?;
     // Gate executions (pass/fail) vs cache hits with saved time.
-    let executed = broker.store().gate_execution_totals()?;
-    let cached = broker
-        .store()
-        .events_after_filtered(0, i64::MAX, Some("gate.cached"))?;
+    let executed = match report.as_mut() {
+        Some(r) => broker.store().metric_gates(r)?,
+        None => broker.store().gate_execution_totals()?,
+    };
+    let mut events = |kind: &'static str| match report.as_mut() {
+        Some(r) => broker.store().metric_events(kind, r),
+        None => broker
+            .store()
+            .events_after_filtered(0, i64::MAX, Some(kind)),
+    };
+    let cached = events("gate.cached")?;
     let saved_ms: i64 = cached
         .iter()
         .filter_map(|e| e.payload_json.as_deref())
         .filter_map(|p| serde_json::from_str::<serde_json::Value>(p).ok())
         .filter_map(|v| v.get("saved_ms").and_then(|s| s.as_i64()))
         .sum();
-    let conflicts = broker
-        .store()
-        .events_after_filtered(0, i64::MAX, Some("merge.conflict"))?
-        .len();
-    let overlaps = broker
-        .store()
-        .events_after_filtered(0, i64::MAX, Some("lease.overlap"))?
-        .len();
+    let conflicts = events("merge.conflict")?.len();
+    let overlaps = events("lease.overlap")?.len();
 
     // Command latency from the safe telemetry file.
     // (calls, total_ms, total_output_bytes, calls_that_recorded_bytes).
@@ -1011,35 +1083,47 @@ pub(super) fn run_metrics(parsed: Parsed) -> Result<(), UsageError> {
     let metrics_path = broker
         .main_root()
         .join(".aethyme/logs/command-metrics.jsonl");
-    let mut by_release = serde_json::Value::Array(Vec::new());
-    if let Ok(text) = std::fs::read_to_string(&metrics_path) {
+    let observe = |v: &serde_json::Map<String, serde_json::Value>| {
+        let name = v
+            .get("command")
+            .and_then(|c| c.as_str())
+            .unwrap_or("?")
+            .to_string();
+        let ms = v.get("duration_ms").and_then(|d| d.as_i64()).unwrap_or(0);
+        let bytes = v.get("output_bytes").and_then(|b| b.as_i64());
+        let entry = commands.entry(name).or_insert((0, 0, 0, 0));
+        entry.0 += 1;
+        entry.1 += ms;
+        if let Some(bytes) = bytes {
+            entry.2 += bytes;
+            entry.3 += 1;
+        }
+    };
+    let by_release = if let Some(r) = report.as_mut() {
+        crate::metric_window::history::read(
+            &metrics_path,
+            r.window,
+            r.series.entry("commands").or_default(),
+            observe,
+        )
+    } else if let Ok(text) = std::fs::read_to_string(&metrics_path) {
         let _span = crate::phase_telemetry::span("metrics_command_history");
-        by_release = crate::scoreboard::summarize(text.lines(), |v| {
-            let name = v
-                .get("command")
-                .and_then(|c| c.as_str())
-                .unwrap_or("?")
-                .to_string();
-            let ms = v.get("duration_ms").and_then(|d| d.as_i64()).unwrap_or(0);
-            let bytes = v.get("output_bytes").and_then(|b| b.as_i64());
-            let entry = commands.entry(name).or_insert((0, 0, 0, 0));
-            entry.0 += 1;
-            entry.1 += ms;
-            if let Some(bytes) = bytes {
-                entry.2 += bytes;
-                entry.3 += 1;
-            }
-        });
-    }
+        crate::scoreboard::summarize(text.lines(), observe)
+    } else {
+        serde_json::Value::Array(Vec::new())
+    };
 
-    // Why commands failed over the last week, from the failure events the
-    // command runner records with the message each one printed.
     const FAILURE_WINDOW_DAYS: i64 = 7;
-    let failed = broker.store().recent_events_of_kind(
-        crate::events::BROKER_COMMAND_FAILED,
-        now_ms() - FAILURE_WINDOW_DAYS * 24 * 60 * 60 * 1000,
-        50_000,
-    )?;
+    let failed = match report.as_mut() {
+        Some(r) => broker
+            .store()
+            .metric_events(crate::events::BROKER_COMMAND_FAILED, r)?,
+        None => broker.store().recent_events_of_kind(
+            crate::events::BROKER_COMMAND_FAILED,
+            now_ms() - FAILURE_WINDOW_DAYS * 24 * 60 * 60 * 1000,
+            50_000,
+        )?,
+    };
     let failed: Vec<(String, u64, String, Option<String>)> = failed
         .iter()
         .filter_map(|event| {
@@ -1073,7 +1157,7 @@ pub(super) fn run_metrics(parsed: Parsed) -> Result<(), UsageError> {
         }));
 
     if output_format == "json" {
-        let out = serde_json::json!({
+        let mut out = serde_json::json!({
             "optimization": optimization,
             "failure_reasons": {
                 "window_days": FAILURE_WINDOW_DAYS,
@@ -1094,8 +1178,46 @@ pub(super) fn run_metrics(parsed: Parsed) -> Result<(), UsageError> {
             })).collect::<Vec<_>>(),
             "by_release": by_release,
         });
+        if let Some(r) = &report {
+            out["measurement"] = r.json();
+            out["failure_reasons"]["window_days"] =
+                serde_json::json!(window_seconds as f64 / 86_400.0);
+            out["failure_reasons"]["window_seconds"] = window_seconds.into();
+        }
         out!("{}", serde_json::to_string_pretty(&out)?);
     } else {
+        if let Some(r) = &report {
+            out!(
+                "UTC window [{}, {})",
+                since_utc,
+                crate::audit::format_utc_ms(now)
+            );
+            for (name, sample) in &r.series {
+                out!(
+                    "  {name} {} n={} scanned={} excluded={} invalid={} unattributed={} truncated={}",
+                    sample.state(),
+                    sample.included,
+                    sample.scanned,
+                    sample.excluded,
+                    sample.invalid,
+                    sample.unattributed,
+                    sample.truncated
+                );
+            }
+            out!("  starvation is a live snapshot");
+            for release in by_release.as_array().into_iter().flatten() {
+                out!(
+                    "  release {} calls={}",
+                    release["aethyme_version"],
+                    release["calls"]
+                );
+            }
+            out!(
+                "  failures={} wrapped={}",
+                failed.len() - wrapped_command_failures,
+                wrapped_command_failures
+            );
+        }
         let throughput = optimization.get("throughput").expect("metrics throughput");
         let conflicts = optimization.get("conflicts").expect("metrics conflicts");
         out!("Optimization metrics (last {}s):", window_seconds);

@@ -315,3 +315,6 @@ impl From<aethyme_graph_storage::OverlayBuildError> for ProducerError {
         Self::Build(e)
     }
 }
+
+/// K4 read-only native evidence, never persisted as authored records.
+pub mod native;

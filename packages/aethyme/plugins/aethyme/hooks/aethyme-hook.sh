@@ -21,17 +21,48 @@ set -u
 event="${1:-}"
 [[ -n "$event" ]] || exit 0
 
+# The agent waits for this script on every prompt and tool call, so the common
+# path starts one process: the CLI. Everything else here is shell builtins.
+
 # Read the event JSON before any early exit: the caller writes it to our stdin
 # and a closed pipe can surface as a broken-pipe error on their side.
-payload="$(cat 2>/dev/null || true)"
+quiet_exit() {
+    cat >/dev/null 2>&1
+    exit 0
+}
 
-command -v aethyme >/dev/null 2>&1 || exit 0
-command -v git >/dev/null 2>&1 || exit 0
+aethyme_bin="$(command -v aethyme 2>/dev/null)" || quiet_exit
+command -v git >/dev/null 2>&1 || quiet_exit
 
-# Self-gate on the repository, not on the machine. `git rev-parse` resolves the
-# real root when the agent is running from a subdirectory or a broker worktree.
-root="$(git rev-parse --show-toplevel 2>/dev/null || true)"
-[[ -n "$root" && -d "$root/.aethyme" ]] || exit 0
+# Self-gate on the repository, not on the machine: the nearest directory with
+# a usable `.git` is the checkout root, also from a subdirectory or a broker
+# worktree. Git itself is asked when its environment redirects discovery or
+# the entry is unusual. The CLI verifies the root again before using it.
+root=""
+ask_git=1
+if [[ -z "${GIT_DIR+x}${GIT_WORK_TREE+x}${GIT_COMMON_DIR+x}${GIT_CEILING_DIRECTORIES+x}" ]] &&
+    cd -P . 2>/dev/null; then
+    dir="$PWD"
+    case "$dir/" in
+        */.git/*) ;;
+        /*)
+            while [[ -n "$dir" && ! -e "$dir/.git" && ! -L "$dir/.git" && ! -e "$dir/HEAD" ]]; do
+                dir="${dir%/*}"
+            done
+            if [[ -z "$dir" ]]; then
+                [[ -e /.git || -e /HEAD ]] || ask_git=0
+            elif [[ ! -L "$dir/.git" && ( -f "$dir/.git" || -f "$dir/.git/HEAD" ) ]]; then
+                root="$dir"
+                ask_git=0
+            fi
+            ;;
+    esac
+fi
+[[ $ask_git -eq 0 ]] || root="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+[[ -n "$root" && -d "$root/.aethyme" ]] || quiet_exit
+
+# Lets the CLI's telemetry include the time spent before it started.
+export AETHYME_HOOK_SHIM_PID=$$
 
 # One call. If this CLI has no `hook` subcommand (or the event is one it does
 # not handle), it exits nonzero and we stay silent rather than leaking an
@@ -39,13 +70,24 @@ root="$(git rev-parse --show-toplevel 2>/dev/null || true)"
 # A capable CLI promises that only hook envelopes appear on stdout. Stream
 # directly so it can acknowledge only after the host pipe accepts the output.
 # Older CLIs do not know the probe and retain the buffered compatibility path.
-protocol="$(aethyme hook __stream_protocol_v1 </dev/null 2>/dev/null || true)"
+# The answer is remembered for the CLI at this path until that file is newer.
+protocol=""
+seen="${XDG_CACHE_HOME:-${HOME:-}/.cache}/aethyme/hook-stream-v1"
+if [[ "$seen" -nt "$aethyme_bin" ]] && IFS= read -r known <"$seen" &&
+    [[ "$known" == "$aethyme_bin" ]]; then
+    protocol="aethyme-hook-stream-v1"
+else
+    protocol="$(aethyme hook __stream_protocol_v1 </dev/null 2>/dev/null || true)"
+    if [[ "$protocol" == "aethyme-hook-stream-v1" && "$aethyme_bin" == /* ]]; then
+        { mkdir -p "${seen%/*}" && printf '%s\n' "$aethyme_bin" >"$seen"; } 2>/dev/null
+    fi
+fi
 if [[ "$protocol" == "aethyme-hook-stream-v1" ]]; then
-    printf '%s' "$payload" | aethyme hook "$event" --repo "$root" 2>/dev/null
+    aethyme hook "$event" --repo "$root" 2>/dev/null
     status=$?
     [[ $status -eq 0 ]] && exit 0
 else
-    out="$(printf '%s' "$payload" | aethyme hook "$event" --repo "$root" 2>/dev/null)"
+    out="$(aethyme hook "$event" --repo "$root" 2>/dev/null)"
     status=$?
     if [[ $status -eq 0 && -n "$out" ]]; then
         printf '%s' "$out"
