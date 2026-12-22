@@ -22,7 +22,8 @@ pub(super) fn score(item: &Item, q: &str, terms: &[&str]) -> usize {
     let body = hits(&item.text.to_lowercase(), terms);
     let name = hits(&item.id.to_lowercase(), terms);
     let total = (heading | body | name).count_ones() as usize;
-    if total == 0 || (total == 1 && terms.len() >= 4 && heading | name == 0) {
+    // One shared word in running text is a coincidence, not a topic.
+    if total == 0 || (total == 1 && terms.len() >= 2 && heading | name == 0) {
         return 0;
     }
     let exact = if title == q {
@@ -33,6 +34,24 @@ pub(super) fn score(item: &Item, q: &str, terms: &[&str]) -> usize {
         0
     };
     (total * 2 + heading.count_ones() as usize * 2 + name.count_ones() as usize + exact).min(48)
+}
+
+#[test]
+fn one_shared_body_word_is_not_a_topic() {
+    let page = "# Publish a selection\nFix the range, then commit the source.";
+    let mut item = aethyme_producers::native::discover("page.md", page).remove(0);
+    item.title = "Publish a selection".into();
+    item.text = "Fix the range, then commit the source.".into();
+    item.id.clear();
+    assert_eq!(
+        score(&item, "fix typo readme", &["fix", "typo", "readme"]),
+        0
+    );
+    assert_eq!(score(&item, "fix typo", &["fix", "typo"]), 0);
+    // A title word, two body words, or a one-word request still match.
+    assert!(score(&item, "publish readme", &["publish", "readme"]) > 0);
+    assert!(score(&item, "fix range", &["fix", "range"]) > 0);
+    assert!(score(&item, "range", &["range"]) > 0);
 }
 
 #[test]
