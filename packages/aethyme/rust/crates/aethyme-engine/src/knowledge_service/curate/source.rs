@@ -1,7 +1,7 @@
 use super::*;
 use std::process::Command;
 
-pub(super) fn git(root: &Path, args: &[&str]) -> Outcome<Vec<u8>> {
+pub(in crate::knowledge_service) fn git(root: &Path, args: &[&str]) -> Outcome<Vec<u8>> {
     let output = Command::new("git")
         .current_dir(root)
         .env_remove("GIT_DIR")

@@ -166,7 +166,7 @@ fn execute(root: &Path, snap: &store::Snapshot, subject: &str, mut edit: Edit) -
     }
     Ok(json!({"ok":true,"schema_version":1,"status":"ok","revision":revision,"result":result}))
 }
-fn reviewable(e: &store::Entry) -> bool {
+pub(super) fn reviewable(e: &store::Entry) -> bool {
     matches!(e.node.kind, Kind::Requirement | Kind::Decision)
         && super::curate::passages::eligible(e)
 }

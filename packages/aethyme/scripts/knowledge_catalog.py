@@ -70,8 +70,8 @@ def verify():
                 and (source["path"], source["start_line"], source["end_line"]) == (path, first, last)
                 and (edition["title"], edition["language"]) == (doc["title"], doc["language"])
                 and resource["lifecycle"]["visibility"] == "public"
-                and resource["lifecycle"]["authority"] == "advisory"
-                and resource["lifecycle"]["editorial"] == "draft"
+                and (resource["lifecycle"]["editorial"], resource["lifecycle"]["authority"])
+                in {("draft", "advisory"), ("approved", "normative")}
                 and sorted((link["from"], link["relation"], link["to"]) for link in entry["links"])
                 == sorted((doc["id"], relation, ids[name])
                           for relation in ("references", "implements") for name in doc.get(relation, [])),

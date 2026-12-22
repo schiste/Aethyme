@@ -37,7 +37,7 @@ pub(super) fn capture(op: &str, reply: &Value) {
         "brief" | "search" | "read" | "impact" | "context" | "review" | "telemetry" | "health"
         | "verify" | "editorial" | "capabilities" | "reading-list" | "handoff" | "neighborhood"
         | "obligations" | "artifact" | "explain" | "export" | "propose" | "preview" | "link"
-        | "transition" | "curate" | "enroll" | "mint-id" => op,
+        | "transition" | "curate" | "enroll" | "mint-id" | "ask" | "apply" => op,
         _ => "invalid",
     };
     // Only these fixed words may reach the log; anything else is "unknown".

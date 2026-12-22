@@ -34,11 +34,23 @@ pub use reuse::ReadSession;
 mod rebuild;
 pub use rebuild::from_blobs;
 
+type Publish = fn(&Path, &mut Snapshot, &mut Receipt, bool, bool) -> Result<()>;
+
 pub(super) fn transaction(
     root: &Path,
     request: &Request,
     dry: bool,
     interrupt: bool,
+) -> Result<Receipt> {
+    transaction_with(root, request, dry, interrupt, publish)
+}
+
+pub(super) fn transaction_with(
+    root: &Path,
+    request: &Request,
+    dry: bool,
+    interrupt: bool,
+    publish: Publish,
 ) -> Result<Receipt> {
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     let started = Instant::now();
@@ -84,10 +96,22 @@ pub(super) fn publish(
     dry: bool,
     interrupt: bool,
 ) -> Result<()> {
-    let root = root.canonicalize().map_err(|e| e.to_string())?;
     if !dry {
+        let root = root.canonicalize().map_err(|e| e.to_string())?;
         crate::ensure_isolated_graph_write(&root).map_err(|e| e.to_string())?;
     }
+    write(root, snapshot, result, dry, interrupt)
+}
+
+/// Callers must have checked that this checkout may be written.
+pub(super) fn write(
+    root: &Path,
+    snapshot: &mut Snapshot,
+    result: &mut Receipt,
+    dry: bool,
+    interrupt: bool,
+) -> Result<()> {
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
     snapshot
         .manifest
         .shards

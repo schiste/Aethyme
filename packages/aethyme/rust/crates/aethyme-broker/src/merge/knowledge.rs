@@ -125,7 +125,9 @@ pub(super) fn check(
             "profile":profile,"outcome":result,"duration_ms":run.duration_ms,"cached":run.cached}));
     }
     // Never let a candidate delete a protected knowledge manifest or
-    // authorize itself through an unverified reviewer identity.
+    // authorize itself. Written approvals live in this host's Git metadata,
+    // outside the candidate, and only cover the exact wording shown.
+    proof::written(repo, &base, &tree, &mut context)?;
     let report = policy::evaluate(&base, &tree, &context);
     let accepted = valid
         && report.passes()
