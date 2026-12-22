@@ -69,7 +69,11 @@ impl Accumulated {
         entry.count += 1;
         if matches!(
             name,
-            "subprocess_git" | "subprocess_other" | "review_on_push_child_wait"
+            "subprocess_git"
+                | "subprocess_other"
+                | "review_on_push_child_wait"
+                | "child_execution"
+                | "cleanup_execution"
         ) {
             self.intervals.push((start, end, true));
         } else if matches!(
@@ -84,6 +88,7 @@ impl Accumulated {
                 | "operation_outcome_record_wait"
                 | "gate_verdict_wait"
                 | "broker_db_busy_wait"
+                | "resource_acquisition"
         ) {
             self.intervals.push((start, end, false));
         }
