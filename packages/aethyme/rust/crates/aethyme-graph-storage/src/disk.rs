@@ -136,7 +136,21 @@ pub fn read_overlay<P: DeserializeOwned>(
 /// filesystem — `fs::rename` is only atomic across same-filesystem
 /// renames on POSIX.
 pub(crate) fn atomic_write(repo_root: &Path, target: &Path, bytes: &[u8]) -> io::Result<()> {
-    crate::ensure_isolated_graph_write(repo_root)?;
+    atomic_write_if(repo_root, target, bytes, crate::ensure_isolated_graph_write)
+}
+
+/// Decides whether a checkout may be written.
+pub(crate) type WriteGuard = fn(&Path) -> io::Result<()>;
+
+/// `atomic_write` for a caller with its own rule. The rule runs before the
+/// first write and again just before the rename.
+pub(crate) fn atomic_write_if(
+    repo_root: &Path,
+    target: &Path,
+    bytes: &[u8],
+    guard: WriteGuard,
+) -> io::Result<()> {
+    guard(repo_root)?;
     crate::write_guard::ensure_output_path(repo_root, target)?;
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
@@ -158,7 +172,7 @@ pub(crate) fn atomic_write(repo_root: &Path, target: &Path, bytes: &[u8]) -> io:
         f.write_all(bytes)?;
         f.sync_all()?;
     }
-    crate::ensure_isolated_graph_write(repo_root)?;
+    guard(repo_root)?;
     crate::write_guard::ensure_output_path(repo_root, target)?;
     fs::rename(&tmp, target)
 }

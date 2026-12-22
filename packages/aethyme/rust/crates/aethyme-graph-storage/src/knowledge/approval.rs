@@ -54,19 +54,13 @@ pub fn approve(root: &Path, expected_revision: &str, ids: &BTreeSet<String>) -> 
     if !check_candidate(&base, &request, &context)?.passes() {
         return Err("blocked by policy".into());
     }
-    disk::transaction_with(root, &request, false, false, publish)
+    disk::transaction_if(root, &request, false, false, session_worktree)
 }
 
-fn publish(
-    root: &Path,
-    snapshot: &mut Snapshot,
-    result: &mut Receipt,
-    dry: bool,
-    interrupt: bool,
-) -> Result<()> {
-    let linked = std::fs::symlink_metadata(root.join(".git")).is_ok_and(|m| m.is_file());
-    if !linked {
-        crate::ensure_isolated_graph_write(root).map_err(|e| e.to_string())?;
+/// A linked worktree has a `.git` file. Everything else needs the isolated rule.
+fn session_worktree(root: &Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(root.join(".git")).is_ok_and(|m| m.is_file()) {
+        return Ok(());
     }
-    disk::write(root, snapshot, result, dry, interrupt)
+    crate::ensure_isolated_graph_write(root)
 }

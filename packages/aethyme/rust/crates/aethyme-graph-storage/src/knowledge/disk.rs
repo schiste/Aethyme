@@ -1,5 +1,6 @@
 use super::*;
-use crate::{disk::atomic_write, write_guard::ensure_output_path};
+use crate::disk::{WriteGuard, atomic_write_if};
+use crate::{ensure_isolated_graph_write, write_guard::ensure_output_path};
 use std::fs::{self, File};
 use std::time::Instant;
 
@@ -34,23 +35,21 @@ pub use reuse::ReadSession;
 mod rebuild;
 pub use rebuild::from_blobs;
 
-type Publish = fn(&Path, &mut Snapshot, &mut Receipt, bool, bool) -> Result<()>;
-
 pub(super) fn transaction(
     root: &Path,
     request: &Request,
     dry: bool,
     interrupt: bool,
 ) -> Result<Receipt> {
-    transaction_with(root, request, dry, interrupt, publish)
+    transaction_if(root, request, dry, interrupt, ensure_isolated_graph_write)
 }
 
-pub(super) fn transaction_with(
+pub(super) fn transaction_if(
     root: &Path,
     request: &Request,
     dry: bool,
     interrupt: bool,
-    publish: Publish,
+    guard: WriteGuard,
 ) -> Result<Receipt> {
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     let started = Instant::now();
@@ -85,7 +84,7 @@ pub(super) fn transaction_with(
     }
     snapshot.validate()?;
     snapshot.manifest.requests.insert(key, fingerprint);
-    publish(&root, &mut snapshot, &mut result, dry, interrupt)?;
+    write(&root, &mut snapshot, &mut result, dry, interrupt, guard)?;
     Ok(result)
 }
 
@@ -96,22 +95,28 @@ pub(super) fn publish(
     dry: bool,
     interrupt: bool,
 ) -> Result<()> {
-    if !dry {
-        let root = root.canonicalize().map_err(|e| e.to_string())?;
-        crate::ensure_isolated_graph_write(&root).map_err(|e| e.to_string())?;
-    }
-    write(root, snapshot, result, dry, interrupt)
+    write(
+        root,
+        snapshot,
+        result,
+        dry,
+        interrupt,
+        ensure_isolated_graph_write,
+    )
 }
 
-/// Callers must have checked that this checkout may be written.
-pub(super) fn write(
+fn write(
     root: &Path,
     snapshot: &mut Snapshot,
     result: &mut Receipt,
     dry: bool,
     interrupt: bool,
+    guard: WriteGuard,
 ) -> Result<()> {
     let root = root.canonicalize().map_err(|e| e.to_string())?;
+    if !dry {
+        guard(&root).map_err(|e| e.to_string())?;
+    }
     snapshot
         .manifest
         .shards
@@ -127,7 +132,7 @@ pub(super) fn write(
         result.records_rewritten += bytes.iter().filter(|b| **b == b'\n').count();
         result.bytes_written += bytes.len();
         if !dry {
-            atomic_write(&root, &dir.join(format!("{hash}.jsonl")), &bytes)
+            atomic_write_if(&root, &dir.join(format!("{hash}.jsonl")), &bytes, guard)
                 .map_err(|e| e.to_string())?;
         }
     }
@@ -138,8 +143,8 @@ pub(super) fn write(
             return Err("interrupted before manifest publication".into());
         }
         // Only the final compare and rename serialize. Shards are immutable.
-        let guard = File::open(&root).map_err(|e| e.to_string())?;
-        guard
+        let directory_lock = File::open(&root).map_err(|e| e.to_string())?;
+        directory_lock
             .try_lock()
             .map_err(|_| "writer busy or unsupported directory lock")?;
         let held = Instant::now();
@@ -153,7 +158,7 @@ pub(super) fn write(
         if observed != snapshot.revision {
             return Err("publication race: reload and reconcile".into());
         }
-        atomic_write(&root, &pointer, &manifest).map_err(|e| e.to_string())?;
+        atomic_write_if(&root, &pointer, &manifest, guard).map_err(|e| e.to_string())?;
         directory.sync_all().map_err(|e| e.to_string())?;
         result.publication_hold_us = held.elapsed().as_micros();
     }
