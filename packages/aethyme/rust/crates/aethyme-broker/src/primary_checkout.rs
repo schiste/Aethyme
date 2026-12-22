@@ -17,6 +17,11 @@ use std::path::{Path, PathBuf};
 
 use crate::Session;
 
+mod history_writes;
+mod shell_reading;
+
+pub(crate) use history_writes::primary_history_writes;
+
 /// A path the agent is about to write inside a primary checkout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PrimaryEdit {
@@ -214,85 +219,6 @@ pub(crate) fn adopted_on(sessions: &[Session], root: &Path) -> bool {
         let worktree = std::fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf());
         worktree == root
     })
-}
-
-/// `git commit`, `git merge` and `git rebase` in a command line that would run
-/// in a primary checkout currently on its default branch.
-///
-/// The command is read the way a human would: segments split on `;`, `&&`,
-/// `||`, `|` and newlines; `cd <dir>` and `git -C <dir>` move the directory.
-/// It does not try to be a shell parser; it errs towards silence on anything
-/// it cannot read.
-pub(crate) fn primary_history_writes(command: &str, cwd: &Path) -> Vec<PrimaryHistoryWrite> {
-    if !command.contains("git") {
-        return Vec::new();
-    }
-    let mut found: Vec<PrimaryHistoryWrite> = Vec::new();
-    let mut dir = cwd.to_path_buf();
-    for segment in command.split(['\n', ';', '|', '&']) {
-        let mut tokens = segment
-            .split_whitespace()
-            .map(|token| token.trim_matches(|c| c == '"' || c == '\''))
-            .skip_while(|token| token.contains('=') && !token.starts_with('-'));
-        match tokens.next() {
-            Some("cd") => {
-                if let Some(next) = tokens.next() {
-                    dir = resolve_dir(&dir, next);
-                }
-            }
-            Some("git") => {
-                let mut git_dir = dir.clone();
-                let mut subcommand = None;
-                while let Some(token) = tokens.next() {
-                    match token {
-                        "-C" => {
-                            if let Some(next) = tokens.next() {
-                                git_dir = resolve_dir(&git_dir, next);
-                            }
-                        }
-                        "-c" | "--exec-path" | "--namespace" => {
-                            tokens.next();
-                        }
-                        flag if flag.starts_with('-') => {}
-                        verb => {
-                            subcommand = Some(verb);
-                            break;
-                        }
-                    }
-                }
-                let verb = match subcommand {
-                    Some("commit") => "commit",
-                    Some("merge") => "merge",
-                    Some("rebase") => "rebase",
-                    _ => continue,
-                };
-                let Some(root) = primary_root(&git_dir) else {
-                    continue;
-                };
-                let Some(branch) = current_branch(&root) else {
-                    continue;
-                };
-                if branch != default_branch(&root) {
-                    continue;
-                }
-                let write = PrimaryHistoryWrite { root, verb, branch };
-                if !found.contains(&write) {
-                    found.push(write);
-                }
-            }
-            _ => {}
-        }
-    }
-    found
-}
-
-fn resolve_dir(base: &Path, next: &str) -> PathBuf {
-    let next = Path::new(next);
-    if next.is_absolute() {
-        next.to_path_buf()
-    } else {
-        base.join(next)
-    }
 }
 
 /// The branch `HEAD` names, read from `.git/HEAD`. `None` when detached.
@@ -548,6 +474,52 @@ mod tests {
         assert!(primary_history_writes("git commit -m x", &root).is_empty());
         std::fs::write(root.join(".git/HEAD"), "0123abc\n").unwrap();
         assert!(primary_history_writes("git commit -m x", &root).is_empty());
+    }
+
+    /// Commands as agents write them: the directory is a variable or a
+    /// quoted path with a space, and the message is a here-document.
+    #[test]
+    fn the_directory_a_command_moves_to_decides() {
+        let dir = repo(true);
+        let root = root(&dir);
+        let spaced = root.join("my wt");
+        std::fs::create_dir_all(&spaced).unwrap();
+        std::fs::write(spaced.join(".git"), "gitdir: elsewhere\n").unwrap();
+        let at = root.display();
+        for command in [
+            format!("P=\"{at}\"; cd \"$P/my wt\" && git commit -m x"),
+            format!("P='{at}'\ncd \"${{P}}/wt\" || exit 1\ngit add a; git commit -m x"),
+            format!("cd \"{at}/my wt\" && git commit -m x"),
+            format!("cd {at}/my\\ wt && git commit -m x"),
+            "git -C 'my wt' commit -m x".to_string(),
+            // Not known here, so nothing is claimed.
+            "cd ~nobody/x && git commit -m x".to_string(),
+            "cd \"$ELSEWHERE\" && git commit -m x".to_string(),
+            "D=$(pick); cd \"$D\" && git commit -m x".to_string(),
+            "cd ~/other && git commit -m x".to_string(),
+            // Text, not commands.
+            "echo 'a; git commit -m x'".to_string(),
+            "cat > note <<'E'\ngit commit -m x\nE\nls".to_string(),
+            "ls # git; git commit -m x".to_string(),
+        ] {
+            assert_eq!(primary_history_writes(&command, &root), [], "{command}");
+        }
+        for command in [
+            format!("P=\"{at}\"; cd wt; cd \"$P/src\" && git commit -m x"),
+            "(cd wt && ls); git commit -m x".to_string(),
+            "(cd wt && ls) && (git commit -m x)".to_string(),
+            "GIT_AUTHOR_DATE=$(date) git commit -m x".to_string(),
+            "git commit -m \"$(cat <<'E'\nfix: it (really)\nE\n)\"".to_string(),
+            "cat <<E | git commit -F -\nmessage\nE\n".to_string(),
+            "git commit -m \"it's; done\"".to_string(),
+            format!("cd \"$ELSEWHERE\"; cd {at}; git commit -m x"),
+        ] {
+            assert_eq!(
+                primary_history_writes(&command, &root).len(),
+                1,
+                "{command}"
+            );
+        }
     }
 
     #[test]

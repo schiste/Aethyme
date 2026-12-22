@@ -6495,7 +6495,10 @@ pre-tool warnings that tell an agent it is editing, or running `git commit`,
 `git merge` or `git rebase` on the default branch, in a repository's primary
 checkout instead of a session worktree. Each is recorded once per tool call
 that produced the warning (counts only appear in command metrics when hook
-output measurement is on, like every hook phase). `hook_primary_checkout_sessions`
+output measurement is on, like every hook phase).
+`primary_checkout_commit_unplaced` counts such Git commands whose directory the
+hook could not tell (a variable set elsewhere, `$(...)`, `~name`): it says nothing
+for them, so a rising count means missed warnings, not false ones. `hook_primary_checkout_sessions`
 times the one session-table read that tells a session adopted on the primary
 checkout (silent) from a stray edit; it is absent when nothing was found.
 Classification itself is filesystem-only (`.git` directory versus file, the
