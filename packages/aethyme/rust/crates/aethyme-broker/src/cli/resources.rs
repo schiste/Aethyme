@@ -865,6 +865,7 @@ pub(super) fn run_console(parsed: Parsed) -> Result<(), UsageError> {
                 0
             };
             if exit != 0 {
+                note_supervised_failure(&report);
                 return Err(UsageError::SilentExit(exit));
             }
         }
@@ -1434,6 +1435,7 @@ pub(super) fn run_resources(parsed: Parsed) -> Result<(), UsageError> {
                 0
             };
             if exit != 0 {
+                note_supervised_failure(&report);
                 return Err(UsageError::SilentExit(exit));
             }
         }
@@ -1607,6 +1609,21 @@ fn refuse_environment_owned(lease_id: &str, action: &str) -> Result<(), UsageErr
              records that and releases the leases."
         ))),
         None => Ok(()),
+    }
+}
+
+/// Record whether the wrapped command failed or the broker's own part of the
+/// run did. The broker's part comes first: it needs action even when the
+/// command failed too.
+fn note_supervised_failure(report: &crate::HostResourceRunReport) {
+    if report.authority_lost {
+        super::telemetry::set_outcome_reason("resource_authority_lost");
+    } else if report.cleanup_exit_code.is_some_and(|code| code != 0) {
+        super::telemetry::set_outcome_reason("cleanup_command_failed");
+    } else if report.final_lease_state != crate::HostLeaseState::Released {
+        super::telemetry::set_outcome_reason("resource_lease_not_released");
+    } else {
+        super::telemetry::mark_wrapped_command_failure(report.child_signal.is_some());
     }
 }
 
