@@ -8619,3 +8619,27 @@ process for explicitly enabled operator commands. The
 [experiment adapter](../../../aethyme-eval/docs/improve.md) accepts a fixed
 action and state revision over stdin. Configure it independently. With
 either capability absent the reader continues to use public read methods.
+
+### Checkout identity and hook shim lead (2026-12-22)
+
+In the `UserPromptSubmit` hook only, `GitRepo::discover` and `git_common_dir`
+answer from the checkout's own files when `path` is the root of an ordinary
+checkout, and otherwise run the same `git rev-parse` as before. Every other
+command always asks Git. The kill switch, inherited `GIT_*` rules and
+expired deadlines of `git_read` apply. New attachment
+`git_checkout_identity` (`{key: {count, total_ms, max_ms}}`) has the key
+`answered` or the reason Git was asked: `platform`, `path` (missing or not
+ASCII), `not_root`, `git_entry`, `registration`, `ownership`, `git_dir`,
+`config`, or one of the `git_read` reasons `disabled`, `environment` and
+`deadline`. Expected effect: `rev_parse` in `git_child_by_subcommand` falls
+by the number of `answered`.
+
+Plugin 0.1.4 starts no process but the CLI in an ordinary checkout. It finds
+the root with shell builtins, passes stdin through unread, and remembers the
+`__stream_protocol_v1` answer for the CLI at a path in
+`${XDG_CACHE_HOME:-~/.cache}/aethyme/hook-stream-v1` while that file is newer
+than the CLI. Deleting the file only repeats the probe. The shim exports
+`AETHYME_HOOK_SHIM_PID`. On macOS, hook events then carry
+`hook_shim_lead_ms`: the time from the shim's start to the start of the CLI's
+own clock, which `duration_ms` leaves out. It is absent when the named
+process is not the CLI's parent, on other platforms and with older plugins.

@@ -743,6 +743,20 @@ pub(super) fn command_metric_line(
     metric_line(ts, label, duration_ms, exit, output_bytes, &extra_fields)
 }
 
+/// Time between the plugin shim's start and this command's own clock: the
+/// part of a hook the host waits for that no span can see. The shim names
+/// itself; an inherited or mistaken value that is not the parent is ignored.
+fn hook_shim_lead_ms(started: std::time::Instant) -> Option<u64> {
+    let shim: i32 = std::env::var("AETHYME_HOOK_SHIM_PID").ok()?.parse().ok()?;
+    #[cfg(unix)]
+    if shim != std::os::unix::process::parent_id() as i32 {
+        return None;
+    }
+    let began = crate::gates::process_started_at_ms(shim)?;
+    let since_began = u64::try_from(crate::transcripts::now_ms().checked_sub(began)?).ok()?;
+    since_began.checked_sub(started.elapsed().as_millis() as u64)
+}
+
 /// Record the actual hook transport result without changing its exit or stdout.
 pub(crate) fn record_hook_metric(
     repo: Option<&str>,
@@ -761,6 +775,9 @@ pub(crate) fn record_hook_metric(
         let mut fields = with_spans(Default::default(), spans);
         fields.insert("hook_delivery".into(), delivery.into());
         fields.insert("hook_session_reused".into(), true.into());
+        if let Some(lead) = hook_shim_lead_ms(started) {
+            fields.insert("hook_shim_lead_ms".into(), lead.into());
+        }
         if let Some(cpu) = process_cpu_ms() {
             fields.insert("cpu_ms".into(), cpu);
         }
@@ -804,7 +821,11 @@ pub(crate) fn record_hook_metric(
     if let Some(repo) = repo {
         set_metric_repository(std::path::Path::new(repo));
     }
-    set_command_metric_details(serde_json::json!({ "hook_delivery": delivery }));
+    let mut details = serde_json::json!({ "hook_delivery": delivery });
+    if let Some(lead) = hook_shim_lead_ms(started) {
+        details["hook_shim_lead_ms"] = lead.into();
+    }
+    set_command_metric_details(details);
     record_command_metric(&args, 0, started, ended, output_bytes, spans);
 }
 
