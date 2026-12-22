@@ -100,7 +100,11 @@ fn delta(previous: &Value, view: &mut Value, fresh: bool) -> (Value, bool) {
             Some(row)
         })
         .collect::<Vec<_>>();
-    let changed = replace || !selected.is_empty() || previous["omitted"] != view["omitted"];
+    // An empty answer only matters when it withdraws something already sent.
+    let silent =
+        view["status"] == "missing" && digests.is_empty() && prior.is_none_or(|old| old.is_empty());
+    let changed =
+        !silent && (replace || !selected.is_empty() || previous["omitted"] != view["omitted"]);
     view["mode"] = json!(if replace { "replace" } else { "append" });
     view["selected_bytes"] = json!(selected_bytes);
     view["bytes"] = json!(included_bytes);

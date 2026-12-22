@@ -45,6 +45,21 @@ fn append_only_new_rows_and_replay_on_revision_or_withdrawal() {
 }
 
 #[test]
+fn nothing_found_is_silent_unless_it_withdraws_evidence() {
+    let empty = json!({"status":"missing","revision":"a","untrusted_evidence":[],"omitted":2});
+    let (state, changed) = delta(&Value::Null, &mut empty.clone(), true);
+    assert!(!changed);
+    assert!(!delta(&state, &mut empty.clone(), true).1);
+    let mut found = view(&["new"]);
+    assert!(delta(&state, &mut found, false).1);
+    let (shown, _) = delta(&Value::Null, &mut view(&["old"]), true);
+    assert!(delta(&shown, &mut empty.clone(), false).1);
+    // A failure is still reported, because it is not the same as no evidence.
+    let mut failed = json!({"status":"unavailable","untrusted_evidence":[]});
+    assert!(delta(&Value::Null, &mut failed, true).1);
+}
+
+#[test]
 fn stale_branch_withdraws_all_prior_context() {
     let (state, _) = delta(&Value::Null, &mut view(&["old"]), true);
     for status in ["branch_changed", "missing", "unavailable"] {

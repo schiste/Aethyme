@@ -269,7 +269,10 @@ printf '%s\n' '{"prompt":"Check the retry queue limit"}' |
 ```
 
 Look for a replacement at start. The repeated prompt should add no
-knowledge payload if the selection stays the same. Other coordination
+knowledge payload if the selection stays the same. A prompt with no
+matching record adds nothing either, unless it withdraws earlier citations.
+A record must share two topic words with the request, or one with its own
+title or ID. A one-word request needs only that word. Other coordination
 messages may still appear. Discard all earlier citations on replacement,
 even if the new list is empty. Follow the telemetry instructions below
 in the main checkout to compare selected_bytes and emitted_bytes under
