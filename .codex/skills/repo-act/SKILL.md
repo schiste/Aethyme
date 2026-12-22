@@ -293,6 +293,10 @@ description: Use after repo-onboarding or Explore when moving from orientation i
   may sit below an extra repository-identity directory. Keep the first call
   after seeding distinct from warmed calls when comparing phase timings.
   A freshly packed Playground can remain faster even when row counts match.
+  During slow fixture setup, the last child-command receipt does not identify
+  the active seed: history insertion runs in the benchmark process. Confirm
+  the stage with a bounded stack sample or explicit seed progress before
+  attributing the delay to a broker command.
   If an unrelated doctor, guard, sync or push action aborts a scaled fixture,
   preserve completed status receipts and report that failure separately. After
   confirming fixture seeding succeeded and the failure was outside status,
