@@ -135,8 +135,12 @@ the graph is cold or stale.
 
 Semantic gate selection follows that same split. Path triggers in
 `.aethyme/gates.toml` remain the enforced selection surface for session submit
-and `broker advanced gates run`; CI still runs the full gates definition via
-`broker advanced gates run --all`. Caller-edge or impact-frontier data may only appear
+and `broker advanced gates run`. A gate marked `explicit_only = true` is never
+selected by path; it runs only when named or under
+`broker advanced gates run --all`. In this repository that is every gate except
+`local-preflight`. No pull request or merge starts the full suites: the gates
+workflow starts by hand, and OSS CI starts by hand or when a release is cut.
+Caller-edge or impact-frontier data may only appear
 as advisory operator guidance. The `broker advanced gates semantic --session <id>`
 command is the intentionally separate read surface: it walks a deterministic,
 strictly bounded incoming `Calls` frontier and reports explainable
