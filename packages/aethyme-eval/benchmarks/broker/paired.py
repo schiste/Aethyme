@@ -252,10 +252,30 @@ def main():
     parser.add_argument("--seed", type=int, default=19)
     parser.add_argument("--timeout", type=int, default=360)
     parser.add_argument("tasks", nargs="*", default=DEFAULT_TASKS)
+    if os.getenv("AETHYME_KNOWLEDGE_M1") == "1":
+        parser.add_argument("--knowledge-plan", type=Path, help="installed binary for a plan-only comparison")
+        parser.add_argument("--client", action="append")
     args = parser.parse_args()
     tasks = {task["id"]: task for task in load_tasks()["tasks"]}
     if len(set(args.tasks)) != len(args.tasks) or set(args.tasks) - tasks.keys():
         parser.error("task IDs must be unique and present in tasks.yaml")
+    if getattr(args, "knowledge_plan", None):
+        from aethyme_eval.knowledge import plan
+        from harness import refuse_inside_git
+
+        refuse_inside_git(args.output)
+        snapshot = run(HERE, os.environ, "git", "rev-parse", "HEAD:packages/aethyme-eval/benchmarks/broker/fixture").stdout.strip()
+        if snapshot != "16f3ed141728e35911e3a22fee64043b7a52d1fe":
+            parser.error("refresh the Playground pin before planning")
+        digests = {"clean": None}
+        for arm, binary in (("installed", args.knowledge_plan), ("candidate", Path(args.binary))):
+            with binary.open("rb") as stream:
+                digests[arm] = hashlib.file_digest(stream, "sha256").hexdigest()
+        prompts = {key: [tasks[key][k] for k in ("title", "spec", "acceptance")] for key in args.tasks}
+        manifest = plan(prompts, args.client or [], digests, args.model, args.timeout, args.seed)
+        args.output.mkdir(parents=True, exist_ok=False)
+        (args.output / "plan.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        return 0
     args.output.mkdir(parents=True, exist_ok=False)
     rng = random.Random(args.seed)
     orders = [("baseline", "broker"), ("broker", "baseline")] * ((len(args.tasks) + 1) // 2)

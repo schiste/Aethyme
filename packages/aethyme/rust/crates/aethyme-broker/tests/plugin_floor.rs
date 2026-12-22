@@ -266,6 +266,7 @@ exit 0
             .current_dir(&repo)
             .env("PATH", &path)
             .env("TEST_HOOK_MODE", mode)
+            .env("XDG_CACHE_HOME", dir.path().join(mode))
             .stdin(std::process::Stdio::null())
             .output()
             .unwrap();
@@ -276,4 +277,90 @@ exit 0
             assert_eq!(value["hookSpecificOutput"]["additionalContext"], "hello");
         }
     }
+}
+
+/// The agent waits for the shim on every prompt and tool call. In an ordinary
+/// checkout a CLI that already answered the probe is the only process started,
+/// the event reaches it unread, and unusual or foreign directories stay silent.
+#[cfg(unix)]
+#[test]
+fn plugin_hook_starts_only_the_cli_once_its_protocol_is_known() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().canonicalize().unwrap().join("repo");
+    let foreign = dir.path().join("foreign");
+    let bin = dir.path().join("bin");
+    let log = dir.path().join("log");
+    for path in [
+        &repo.join(".aethyme"),
+        &repo.join("sub/dir"),
+        &foreign,
+        &bin,
+    ] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    assert!(git_output(&repo, &["init", "-q"]).status.success());
+    for (name, body) in [
+        (
+            "aethyme",
+            "#!/bin/sh\nprintf 'aethyme %s\\n' \"$*\" >>\"$TEST_LOG\"\n\
+             if [ \"$2\" = __stream_protocol_v1 ]; then echo aethyme-hook-stream-v1; exit 0; fi\n\
+             [ \"$AETHYME_HOOK_SHIM_PID\" = \"$PPID\" ] || exit 3\nexec /bin/cat\n",
+        ),
+        ("git", "#!/bin/sh\necho git >>\"$TEST_LOG\"\nexit 1\n"),
+        (
+            "cat",
+            "#!/bin/sh\necho cat >>\"$TEST_LOG\"\nexec /bin/cat\n",
+        ),
+    ] {
+        std::fs::write(bin.join(name), body).unwrap();
+        std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // The remembered answer counts only while it is newer than the CLI.
+    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let set_modified = |time| {
+        let cli = std::fs::File::options()
+            .append(true)
+            .open(bin.join("aethyme"));
+        cli.unwrap().set_modified(time).unwrap();
+    };
+    set_modified(past);
+    let run = |cwd: &Path| {
+        std::fs::write(&log, "").unwrap();
+        let mut child = Command::new("/bin/bash")
+            .arg(plugin_dir().join("hooks/aethyme-hook.sh"))
+            .arg("UserPromptSubmit")
+            .current_dir(cwd)
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .env("TEST_LOG", &log)
+            .env("XDG_CACHE_HOME", dir.path().join("cache"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"event").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        (
+            String::from_utf8(output.stdout).unwrap(),
+            std::fs::read_to_string(&log).unwrap(),
+        )
+    };
+    let hook = format!("aethyme hook UserPromptSubmit --repo {}\n", repo.display());
+    let probed = format!("aethyme hook __stream_protocol_v1\n{hook}");
+    assert_eq!(run(&repo), ("event".into(), probed.clone()));
+    assert_eq!(run(&repo), ("event".into(), hook.clone()));
+    assert_eq!(run(&repo.join("sub/dir")), ("event".into(), hook));
+    set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(3600));
+    assert_eq!(run(&repo), ("event".into(), probed), "a replaced CLI");
+    assert_eq!(run(&foreign), (String::new(), "cat\n".into()));
+    // Not a shape the shim reads by itself: Git is asked.
+    assert_eq!(
+        run(&repo.join(".git")),
+        (String::new(), "git\ncat\n".into())
+    );
 }

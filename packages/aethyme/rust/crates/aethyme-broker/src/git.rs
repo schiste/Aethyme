@@ -4579,6 +4579,11 @@ impl GitRepo {
         if let Some(root) = repository_identity_cache::root_for(path) {
             return Ok(Self { root });
         }
+        if let Some(found) = crate::git_checkout_identity::from_files(path) {
+            repository_identity_cache::remember_root(path, &found.root);
+            repository_identity_cache::remember_common_dir(&found.root, &found.common_dir);
+            return Ok(Self { root: found.root });
+        }
         let root =
             run_git(path, &["rev-parse", "--show-toplevel"]).map_err(|error| match error {
                 GitError::Git { args, stderr }
@@ -4633,8 +4638,13 @@ impl GitRepo {
         if let Some(common) = repository_identity_cache::common_dir_for(&self.root) {
             return Ok(common);
         }
-        let common = run_git(&self.root, &["rev-parse", "--git-common-dir"])?;
-        let common = Self::absolute_common_dir(&self.root, &common);
+        let common = match crate::git_checkout_identity::from_files(&self.root) {
+            Some(found) => found.common_dir,
+            None => {
+                let common = run_git(&self.root, &["rev-parse", "--git-common-dir"])?;
+                Self::absolute_common_dir(&self.root, &common)
+            }
+        };
         repository_identity_cache::remember_common_dir(&self.root, &common);
         Ok(common)
     }
@@ -4690,6 +4700,12 @@ impl GitRepo {
     /// main checkouts, paths inside a checkout, a `GIT_DIR`-style environment
     /// and every registration that is damaged or half removed.
     pub(crate) fn registered_worktree_common_dir(path: &Path) -> Option<PathBuf> {
+        Self::registered_worktree_dirs(path).map(|(_, common)| common)
+    }
+
+    /// As [`Self::registered_worktree_common_dir`], with the worktree's own
+    /// Git directory first.
+    pub(crate) fn registered_worktree_dirs(path: &Path) -> Option<(PathBuf, PathBuf)> {
         const POINTER_LIMIT: u64 = 4096;
         fn pointer(file: &Path) -> Option<String> {
             let metadata = std::fs::symlink_metadata(file).ok()?;
@@ -4717,7 +4733,8 @@ impl GitRepo {
             .join(pointer(&git_dir.join("commondir"))?)
             .canonicalize()
             .ok()?;
-        (common.join("HEAD").is_file() && common.join("objects").is_dir()).then_some(common)
+        (common.join("HEAD").is_file() && common.join("objects").is_dir())
+            .then_some((git_dir, common))
     }
 
     /// Why `git rev-parse` run in `path` is certain to find no checkout,

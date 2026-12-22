@@ -33,7 +33,7 @@ adds that part:
 | --- | --- | --- | --- |
 | Isolated checkout per task | yes | yes | yes (`broker start`) |
 | Gates run on the *merged* tree before merging | only if CI does it, after push | no | yes: `broker submit` simulates the merge onto the current default branch and runs the repository's affected gates on that result |
-| Path ownership between concurrent agents | no | no | In verify-only mode, overlaps warn. In other modes an active explicit lease can block a claim. Use `broker advanced exec` to enforce write scope. |
+| Path ownership between concurrent agents | no | no | Overlapping leases warn agents and leave edits and submission available. Reconcile shared changes before merging. Use `broker advanced exec` to enforce write scope. |
 | Session branches and draft PRs pushed for you | no | no | `broker push --pr` pushes your own session branch and opens a draft PR; the PR is merged on GitHub |
 | Serialized, journaled Git/GitHub writes | no | no | `broker advanced git` / `broker advanced gh` queue per repository and journal each write; an unknown remote outcome fails closed until `broker advanced operations reconcile` |
 | Recovery after conflicts or crashes | manual | manual | conflict notices with exact rebase steps (`.aethyme/broker-action-required.md`), `broker unblock`, `broker finish cleanup` with provenance checks |
@@ -213,9 +213,9 @@ Run broad commands through `aethyme broker advanced exec --session <id> -- ...`;
 mutations. Only committed work can be submitted.
 
 `broker submit` simulates the merge, selects the affected repository gates,
-and reports whether the work verifies. With the default `[promote] mode =
-"verify-only"` it promotes nothing and publishes nothing; work lands when the
-pull request opened by `broker push --pr` is merged on GitHub.
+and reports whether the work verifies. It never publishes or merges changes.
+Work lands when the pull request opened by `broker push --pr` is merged on
+GitHub. The broker ignores legacy promotion modes.
 
 ## Explore a repository
 

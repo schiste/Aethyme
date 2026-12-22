@@ -1,5 +1,8 @@
 //! Command telemetry: the allowlisted command label and the outcome and timing records.
 
+mod evidence;
+mod knowledge;
+pub use knowledge::run_knowledge;
 use std::cell::RefCell;
 
 thread_local! {
@@ -670,8 +673,18 @@ pub(super) fn command_metric_line(
     attribution: serde_json::Value,
     mut details: serde_json::Map<String, serde_json::Value>,
 ) -> String {
+    let mut attribution = attribution;
+    let latency_attribution = attribution
+        .as_object_mut()
+        .and_then(|fields| fields.remove("latency_attribution"));
+    if let Some(latency_attribution) = latency_attribution {
+        details.insert("latency_attribution".into(), latency_attribution);
+    }
     details.insert("session_id".into(), serde_json::json!(session_id));
     details.insert("attribution".into(), attribution);
+    if let Some(key) = super::scorecard::recording_key() {
+        details.insert("measurement_cohort".into(), key.into());
+    }
     // A wrapped command chose its own exit code, so 3 is not a refusal here.
     let wrapped = details
         .get("outcome_reason")
@@ -705,6 +718,41 @@ pub(super) fn command_metric_line(
             .entry("outcome_reason")
             .or_insert(crate::exit_status::fallback_reason_for_exit(exit).into());
     }
+    if aethyme_engine::phase_spans::coverage::enabled() {
+        evidence::attach(&mut details);
+        let terminal = match (label, exit) {
+            (name, _) if name.starts_with("knowledge.") => match details
+                .get("knowledge_request")
+                .and_then(|v| v["status"].as_str())
+            {
+                Some("partial") if exit == 0 => "partial",
+                Some("stale" | "denied" | "blocked" | "approval_required") => "refused",
+                Some("cancelled") => "cancelled",
+                Some("ok") if exit == 0 => "succeeded",
+                _ => "failed",
+            },
+            ("leases.wait", crate::exit_status::LEASE_WAIT_TIMED_OUT) => "timeout",
+            ("leases.wait", crate::exit_status::LEASE_WAIT_CANCELLED) => "cancelled",
+            ("leases.wait", crate::exit_status::LEASE_WAIT_GRANTED) => "succeeded",
+            ("leases.wait", crate::exit_status::LEASE_WAIT_DECLINED) => "refused",
+            _ => outcome,
+        };
+        let report = aethyme_engine::phase_spans::coverage::command(
+            label,
+            terminal,
+            duration_ms.max(0) as u64,
+            &details,
+        );
+        // A hook or maintenance run is a separate process from the request observer.
+        // Report its high-water mark, excluding child processes, only for this opt-in.
+        if (matches!(label, "hook.SessionStart" | "hook.UserPromptSubmit")
+            || details.contains_key("knowledge_maintenance"))
+            && let Some(bytes) = knowledge::peak_rss()
+        {
+            details.insert("peak_rss_bytes".into(), serde_json::json!(bytes));
+        }
+        details.insert("knowledge_coverage".into(), report);
+    }
     compact_row_fields(&mut details);
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -718,6 +766,20 @@ pub(super) fn command_metric_line(
     metric_line(ts, label, duration_ms, exit, output_bytes, &extra_fields)
 }
 
+/// Time between the plugin shim's start and this command's own clock: the
+/// part of a hook the host waits for that no span can see. The shim names
+/// itself; an inherited or mistaken value that is not the parent is ignored.
+fn hook_shim_lead_ms(started: std::time::Instant) -> Option<u64> {
+    let shim: i32 = std::env::var("AETHYME_HOOK_SHIM_PID").ok()?.parse().ok()?;
+    #[cfg(unix)]
+    if shim != std::os::unix::process::parent_id() as i32 {
+        return None;
+    }
+    let began = crate::gates::process_started_at_ms(shim)?;
+    let since_began = u64::try_from(crate::transcripts::now_ms().checked_sub(began)?).ok()?;
+    since_began.checked_sub(started.elapsed().as_millis() as u64)
+}
+
 /// Record the actual hook transport result without changing its exit or stdout.
 pub(crate) fn record_hook_metric(
     repo: Option<&str>,
@@ -726,8 +788,34 @@ pub(crate) fn record_hook_metric(
     output_bytes: u64,
     delivery: &'static str,
     spans: &crate::phase_telemetry::Recorder,
+    resolved: Option<(std::path::PathBuf, i64)>,
 ) {
     let args = ["hook".into(), event.as_str().into()];
+    if let Some((main, id)) = resolved
+        && let Some(label) = safe_command_surface(&args)
+    {
+        let ended = std::time::Instant::now();
+        let mut fields = with_spans(Default::default(), spans);
+        fields.insert("hook_delivery".into(), delivery.into());
+        fields.insert("hook_session_reused".into(), true.into());
+        if let Some(lead) = hook_shim_lead_ms(started) {
+            fields.insert("hook_shim_lead_ms".into(), lead.into());
+        }
+        if let Some(cpu) = process_cpu_ms() {
+            fields.insert("cpu_ms".into(), cpu);
+        }
+        append_command_metric(
+            &main,
+            &label,
+            (ended - started).as_millis() as i64,
+            0,
+            output_bytes,
+            Some(id),
+            spans.attribution(started, ended),
+            fields,
+        );
+        return;
+    }
     let cwd = repo.map_or_else(std::env::current_dir, |path| Ok(path.into()));
     if matches!(
         event,
@@ -756,7 +844,11 @@ pub(crate) fn record_hook_metric(
     if let Some(repo) = repo {
         set_metric_repository(std::path::Path::new(repo));
     }
-    set_command_metric_details(serde_json::json!({ "hook_delivery": delivery }));
+    let mut details = serde_json::json!({ "hook_delivery": delivery });
+    if let Some(lead) = hook_shim_lead_ms(started) {
+        details["hook_shim_lead_ms"] = lead.into();
+    }
+    set_command_metric_details(details);
     record_command_metric(&args, 0, started, ended, output_bytes, spans);
 }
 
@@ -807,6 +899,18 @@ pub(super) fn with_spans(
     // fields; one the command attached itself under the same name wins.
     for (name, value) in spans.attachments() {
         fields.entry(name).or_insert(value);
+    }
+    if aethyme_engine::phase_spans::coverage::enabled() {
+        let mut micros = spans.totals_micros();
+        micros.retain(|name, _| {
+            name.starts_with("knowledge_")
+                || name.starts_with("store_")
+                || name == "broker_open"
+                || name == "hook_dispatch"
+        });
+        if !micros.is_empty() {
+            fields.insert("knowledge_phase_us".into(), serde_json::json!(micros));
+        }
     }
     let (millis, counts) = spans.totals();
     if millis.is_empty() {
@@ -1194,6 +1298,46 @@ mod tests {
         engine_command_label, engine_command_repository, measure_engine_command, metric_line,
         safe_command_surface, with_spans,
     };
+
+    #[test]
+    fn command_metric_line_promotes_latency_and_preserves_legacy_fields() {
+        let latency = serde_json::json!({
+            "schema_version": 1,
+            "elapsed_ms": 10,
+            "exclusive_wall_ms": {"unknown": 10},
+        });
+        let line = super::command_metric_line(
+            "status",
+            10,
+            crate::exit_status::SUCCESS,
+            0,
+            None,
+            serde_json::json!({
+                "schema_version": 1,
+                "child_command_ms": 0,
+                "queue_wait_ms": 0,
+                "broker_and_unattributed_ms": 10,
+                "retries": 0,
+                "latency_attribution": latency,
+            }),
+            serde_json::Map::new(),
+        );
+        let row: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(row["command"], "status");
+        assert_eq!(row["duration_ms"], 10);
+        assert_eq!(row["exit"], crate::exit_status::SUCCESS);
+        assert!(row["ts"].is_i64());
+        assert!(row["aethyme_version"].is_string());
+        assert_eq!(row["latency_attribution"]["elapsed_ms"], 10);
+        assert_eq!(row["attribution"]["schema_version"], 1);
+        assert!(row["attribution"].get("latency_attribution").is_none());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn knowledge_peak_memory_uses_byte_units() {
+        assert!(super::knowledge::peak_rss().is_some_and(|bytes| bytes >= 1024 * 1024));
+    }
 
     #[cfg(unix)]
     #[test]

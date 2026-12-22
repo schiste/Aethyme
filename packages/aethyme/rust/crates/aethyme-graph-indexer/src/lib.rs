@@ -35,6 +35,7 @@ pub mod python;
 mod relationships;
 mod rust_calls;
 pub mod rust_lang;
+pub mod rust_shape;
 pub mod surface_flow;
 pub mod typescript;
 mod typescript_calls;

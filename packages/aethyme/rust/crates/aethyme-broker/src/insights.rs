@@ -459,6 +459,8 @@ pub struct Window {
     pub until_ms: i64,
 }
 
+pub(crate) mod turn;
+
 impl Window {
     /// The `days` days ending at `now_ms`, floored at one day.
     ///
@@ -469,7 +471,7 @@ impl Window {
     pub fn from_last_days(now_ms: i64, days: i64) -> Option<Self> {
         let days = days.max(1);
         Some(Self {
-            from_ms: now_ms - days * 86_400_000,
+            from_ms: now_ms.saturating_sub(days.saturating_mul(86_400_000)),
             until_ms: now_ms,
         })
     }
@@ -719,6 +721,7 @@ pub fn stage_map(
 
 /// Compute the report.
 pub fn report(query: InsightsQuery, input: &InsightsInput) -> InsightsReport {
+    let measured = turn::enabled();
     let mut accumulator = FunnelAccumulator::default();
     let mut coverage = Coverage::default();
     let mut summaries = Vec::with_capacity(input.sessions.len());
@@ -787,10 +790,14 @@ pub fn report(query: InsightsQuery, input: &InsightsInput) -> InsightsReport {
             }
         }
 
+        // Opening a PR alone does not establish a landing.
+        let open_only = measured
+            && reached == Stage::PullRequestOpened
+            && times.is_none_or(|stages| !stages.contains_key(&Stage::Landed));
         let outcome = resolve_outcome(
-            reached,
+            if open_only { Stage::Submitted } else { reached },
             input.failure_times.get(&row.session_id),
-            row.in_flight,
+            row.in_flight || open_only,
         );
         accumulator.outcomes.record(outcome);
 

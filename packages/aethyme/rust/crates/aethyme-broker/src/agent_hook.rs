@@ -167,9 +167,16 @@ fn run_with_optional_build_banner(args: &[String], running_build_banner: Option<
     let event_json: serde_json::Value =
         serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null);
 
+    let mut resolved = None;
     let outcome = {
         let _span = crate::phase_telemetry::span("hook_dispatch");
-        decide(event, repo.as_deref(), &event_json, running_build_banner)
+        decide(
+            event,
+            repo.as_deref(),
+            &event_json,
+            running_build_banner,
+            &mut resolved,
+        )
     };
     let (bytes, delivery) = match outcome {
         Some(outcome) => {
@@ -197,7 +204,15 @@ fn run_with_optional_build_banner(args: &[String], running_build_banner: Option<
         None => (0, "unavailable"),
     };
     if let Some((started, spans)) = measurement {
-        crate::cli::record_hook_metric(repo.as_deref(), event, started, bytes, delivery, &spans);
+        crate::cli::record_hook_metric(
+            repo.as_deref(),
+            event,
+            started,
+            bytes,
+            delivery,
+            &spans,
+            resolved,
+        );
     }
     0
 }
@@ -225,6 +240,7 @@ fn decide(
     repo: Option<&str>,
     event_json: &serde_json::Value,
     running_build_banner: Option<&str>,
+    resolved: &mut Option<(std::path::PathBuf, i64)>,
 ) -> Option<HookOutcome> {
     let cwd = match repo {
         Some(path) => std::path::PathBuf::from(path),
@@ -280,6 +296,12 @@ fn decide(
     // and it only reads. A snapshot keeps it off the write lock.
     let broker = match event {
         HookEvent::PreToolUse => Broker::open_snapshot(&cwd).ok(),
+        HookEvent::UserPromptSubmit => {
+            // Keep normal writable recovery, coordination and confirmed GC journals.
+            // SessionStart and regular broker commands still schedule autonomous GC.
+            let _span = crate::phase_telemetry::span("broker_open");
+            Broker::open_for_cleanup_resolve(&cwd).ok()
+        }
         _ => Broker::open(&cwd).ok(),
     };
     let Some(mut broker) = broker else {
@@ -287,6 +309,15 @@ fn decide(
     };
     let canonical = std::fs::canonicalize(&cwd).unwrap_or(cwd);
     let session = current_session(&mut broker, &canonical);
+    // Reuse only the exact live checkout found by this invocation. Nested,
+    // missing and closed sessions retain the normal metric discovery path.
+    if matches!(event, HookEvent::UserPromptSubmit | HookEvent::SessionStart)
+        && let Some(s) = session.as_ref()
+        && !s.status.is_closed()
+        && std::path::Path::new(&s.worktree_path) == canonical
+    {
+        *resolved = Some((broker.main_root().to_path_buf(), s.id));
+    }
 
     // An agent often stays in the main checkout while its session lives in a
     // worktree. Its directory then names no session, but its process does.
@@ -321,12 +352,28 @@ fn decide(
                 )
             });
             let peers = scoped.and_then(|session| peer_view_update(&broker, session, true));
+            let context = scoped.and_then(|s| knowledge::update(&broker, s, event_json, true));
             with_installation_notice(
-                append_context(append_context(append_context(start, own), task), peers),
+                append_context(
+                    append_context(append_context(append_context(start, own), task), peers),
+                    context,
+                ),
                 &installation_notice,
             )
         }
-        HookEvent::UserPromptSubmit => on_user_prompt_submit(&mut broker, session.as_ref(), &held),
+        HookEvent::UserPromptSubmit => {
+            let outcome = on_user_prompt_submit(&mut broker, session.as_ref(), &held);
+            if matches!(outcome, HookOutcome::Deny(_)) {
+                outcome
+            } else {
+                append_context(
+                    outcome,
+                    session
+                        .as_ref()
+                        .and_then(|s| knowledge::update(&broker, s, event_json, false)),
+                )
+            }
+        }
         HookEvent::PreToolUse => {
             let coordination = if targets.is_empty() {
                 HookOutcome::Silent
@@ -338,6 +385,10 @@ fn decide(
         HookEvent::Stop => {
             if let Err(error) = touch(&mut broker, session.as_ref()) {
                 crate::warn_unrecorded::<(), _>("record stopped session activity", Err(error));
+            } else if crate::insights::turn::enabled()
+                && let Some(session) = session.as_ref()
+            {
+                crate::insights::turn::record(broker.store(), session, event_json);
             }
             HookOutcome::Silent
         }
@@ -2256,6 +2307,7 @@ mod tests {
                 Some("/checkout-that-does-not-exist"),
                 &serde_json::json!({"tool_name": "Read", "tool_input": {"file_path": "/file"}}),
                 None,
+                &mut None,
             ),
             Some(HookOutcome::Silent)
         );
@@ -2698,3 +2750,4 @@ mod tests {
         assert!(reloaded.first_time("a.rs|209|40–90"));
     }
 }
+pub(crate) mod knowledge;

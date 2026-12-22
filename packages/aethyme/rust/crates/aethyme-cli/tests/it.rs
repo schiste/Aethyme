@@ -57,6 +57,8 @@ mod explore_summary_cli;
 mod graph_refresh_cli;
 #[path = "guided_init_readiness.rs"]
 mod guided_init_readiness;
+#[path = "hook_checkout_identity_cli.rs"]
+mod hook_checkout_identity_cli;
 #[path = "hook_coordination_cli.rs"]
 mod hook_coordination_cli;
 #[path = "hook_install_health_cli.rs"]
@@ -108,3 +110,6 @@ mod update_cli;
 
 #[path = "content_gate_compare_cli.rs"]
 mod content_gate_compare_cli;
+
+#[path = "knowledge_enrollment.rs"]
+mod knowledge_enrollment;

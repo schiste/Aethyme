@@ -47,6 +47,7 @@ mod cleanup_batch;
 mod cleanup_config;
 mod cleanup_resolve;
 mod clock;
+mod latency_attribution;
 mod phase_telemetry;
 pub mod service;
 pub mod vcs;
@@ -129,6 +130,7 @@ mod gates;
 mod gc;
 mod gh_ref_guard;
 mod git;
+mod git_checkout_identity;
 mod git_maintenance_lock;
 mod git_probe_cache;
 mod git_read;
@@ -145,6 +147,7 @@ mod host_state;
 pub mod import_boundaries;
 pub mod import_boundary_coverage;
 pub mod init;
+pub mod initiative;
 pub(crate) mod inline_exec_supervisor;
 pub mod insights;
 pub mod install_health;
@@ -153,6 +156,7 @@ mod issue_form;
 mod issue_set;
 mod issue_set_apply;
 mod issue_set_github;
+pub mod knowledge_upgrade;
 mod lease_export;
 mod lease_wording;
 mod leases;
@@ -201,6 +205,7 @@ mod pr_link;
 mod pr_monitoring;
 mod runtime_paths;
 pub use runtime_paths::broker_runtime_ignore_patterns;
+mod metric_window;
 mod scopes;
 pub mod scoreboard;
 mod submission_ownership;
@@ -461,6 +466,7 @@ pub use git::{
     CherrySide, CommitShape, GitError, GitRepo, GitTimeoutDetail, GitTimeoutSource, LoggedCommit,
     MergeSimulation, RemoteDefaultBranch, UncommittedSummary,
 };
+pub use git_checkout_identity::CHECKOUT_IDENTITY_FROM_FILES;
 pub use github_target::{
     GithubApiTargetEvidence, GithubTargetError, ResolvedGithubTarget, resolve_github_target,
 };

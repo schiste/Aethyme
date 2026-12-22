@@ -1,6 +1,6 @@
 # CLI Reference
 
-Last Updated: 2026-11-16
+Last Updated: 2026-12-20
 
 ## Install
 
@@ -1085,7 +1085,7 @@ stashing multi-worktree changes.
 - `aethyme broker status readiness apply [--repo <path>] [--local-only] [--resolution-file <path>] --confirm <plan-sha256> [--json]`
 - `aethyme broker status readiness recover [--repo <path>] --plan <plan-sha256> [--json]`
 - `aethyme broker status [--json] [--full] [--session <id>] [--session-view] [--since-revision <token>] [--summary] [--refresh]` — default status identifies the current worktree's session and gives one next safe action, relevant recorded overlaps and release requests. `--session <id>` selects the session explicitly. With `--json` these produce `aethyme.broker-session-view/v2`; outside a session the command produces `aethyme.broker-status-compact/v1` with repository counts. `--compact` is an alias for the default. `--session-view` is accepted with an explicit session and JSON. Use `--since-revision` to get changed sections. Deferred checks remain unknown, and revisions from other scopes reset. Use `--full --json` for per-observation and lease-path evidence; set `AETHYME_STATUS_EVIDENCE_CAP=off` for evidence longer than 8 KiB. `--refresh --json` requests a fresh audit.
-- `aethyme broker metrics [--window <duration>] [--format json|table] [--json]` — summarize audited session lead time, gate/rebase/conflict latency, train compression, conflict hotspots and starvation.
+- `aethyme broker metrics [--window <duration> | --scorecard <json>] [--format json|table] [--json]` — summarize audited session lead time, gate/rebase/conflict latency, train compression, conflict hotspots and starvation.
 - `aethyme broker train [--json]` — assemble current Verified JJ sessions into one local gated train and open one draft PR with the versioned audit payload. Requires a colocated JJ backend.
 - `aethyme broker advanced events [--session <id>] [--since <event-id>] [--kind <prefix>] [--follow] [--json]` — replay or follow the durable event log; `--json` emits one JSON object per line. A session filter includes only rows attributed to that session, not global or peer events. The cursor cannot recover pruned events. Use focused status for current coordination and full status for detailed evidence.
 - `aethyme broker advanced worktree-root [--json]`
@@ -4056,6 +4056,15 @@ Current scope limits:
 - Git has no native post-push hook, so "after successful push" automation should
   call this command from a push wrapper, CI job, webhook worker, or Chau7/MCP
   controller rather than from `pre-push`
+
+## Knowledge commands
+
+Use `aethyme knowledge --help` for the opt-in commands. The help text works
+before enrollment. The [operating guide](../guides/knowledge-operations.md)
+covers the local service, private enrollment, revision-pinned queries and
+how to disable each switch. The [metrics contract](../architecture/cross-process-consumers.md)
+describes the pinned scorecard request. Missing periods or coverage prevent
+a comparison.
 
 ## Core Commands
 

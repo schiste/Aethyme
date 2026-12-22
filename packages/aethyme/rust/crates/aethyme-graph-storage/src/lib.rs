@@ -58,6 +58,8 @@ pub mod disk;
 pub mod fragment;
 mod import_map_codec;
 pub mod index_shard;
+pub mod knowledge;
+pub mod knowledge_view;
 pub mod layout;
 pub mod main_graph;
 pub mod manifest;

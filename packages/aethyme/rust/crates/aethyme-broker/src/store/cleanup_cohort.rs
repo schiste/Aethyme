@@ -869,9 +869,11 @@ impl BrokerStore {
         page_size: usize,
         now_ms: i64,
     ) -> Result<CleanupCohortScanPage, BrokerError> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = {
+            let _span = crate::phase_telemetry::span("cleanup_cohort_page_begin");
+            self.conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?
+        };
         let revision: i64 = tx.query_row(
             "SELECT revision FROM session_cleanup_revision WHERE id = 1",
             [],
@@ -1077,7 +1079,10 @@ impl BrokerStore {
             [namespace],
             |row| row.get(0),
         )?;
-        tx.commit()?;
+        {
+            let _span = crate::phase_telemetry::span("cleanup_cohort_page_commit");
+            tx.commit()?;
+        }
 
         let pending_dirty_rows = dirty_count;
         let complete = stored_complete
@@ -1226,9 +1231,11 @@ impl BrokerStore {
         items: &[CleanupCohortDirtyResolvedRow],
         now_ms: i64,
     ) -> Result<CleanupCohortPersistOutcome, BrokerError> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = {
+            let _span = crate::phase_telemetry::span("cleanup_cohort_dirty_begin");
+            self.conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?
+        };
         let scan = tx
             .query_row(
                 "SELECT revision, generation, alias_refresh_generation, high_water_session_id,
@@ -1371,7 +1378,10 @@ impl BrokerStore {
                 applied_items
             ],
         )?;
-        tx.commit()?;
+        {
+            let _span = crate::phase_telemetry::span("cleanup_cohort_dirty_commit");
+            tx.commit()?;
+        }
         crate::phase_telemetry::add(
             "cleanup_cohort_dirty_page_commits",
             std::time::Duration::ZERO,
@@ -1396,6 +1406,7 @@ impl BrokerStore {
         &self,
         namespace: &str,
     ) -> Result<Option<CleanupCohortScanState>, BrokerError> {
+        let _span = crate::phase_telemetry::span("cleanup_cohort_state_read");
         let state = self
             .conn
             .query_row(

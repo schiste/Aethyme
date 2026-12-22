@@ -1319,7 +1319,8 @@ impl Broker {
         // Declared intent, not yet visible in any diff. Read from the same
         // snapshot as the leases above so both halves of "who else is working
         // on this" describe one moment.
-        let scope_overlaps = crate::detect_scope_overlaps(&self.store.active_session_scopes()?);
+        let (scope_overlaps, scope_overlap_summary) =
+            crate::scopes::index::snapshot(&self.store.active_session_scopes()?);
         let queue = self.store.current_merge_queue()?;
         let terminal_counts = self.store.terminal_merge_queue_counts()?;
         // One query for every live session rather than one per session: this
@@ -2137,6 +2138,7 @@ impl Broker {
             overlaps,
             overlap_pairs,
             scope_overlaps,
+            scope_overlap_summary,
             ownership_claims,
             promoted_conflicts,
             coordinated_operations,

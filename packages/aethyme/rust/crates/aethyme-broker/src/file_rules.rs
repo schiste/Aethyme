@@ -25,7 +25,7 @@
 //! count.
 //!
 //! Only the languages that measurement supports are checked (`.ts`, `.tsx`,
-//! `.js`, `.jsx`, `.mjs`, `.cjs`, `.py`); every other file is skipped. Tests,
+//! `.js`, `.jsx`, `.mjs`, `.cjs`, `.py`); Rust is opt-in under K5. Tests,
 //! declaration files, generated and vendored code, fixtures and migrations are
 //! excluded by default (see [`default_excluded`]).
 //!
@@ -41,6 +41,8 @@ use std::process::Stdio;
 use serde::{Deserialize, Serialize};
 
 use crate::review_trigger::path_matches;
+
+mod rust;
 
 /// The default function limit per code file.
 pub const DEFAULT_MAX_FUNCTIONS: u64 = 4;
@@ -202,7 +204,8 @@ impl FileRulesPolicy {
 
     /// Whether `path` is checked: a supported language, not excluded.
     pub fn applies_to(&self, path: &str) -> bool {
-        aethyme_quality::code_shape_scan::is_supported(Path::new(path))
+        (aethyme_quality::code_shape_scan::is_supported(Path::new(path))
+            || (rust::enabled() && rust::supported(path)))
             && !default_excluded(path)
             && !self
                 .exclude_paths
@@ -667,6 +670,9 @@ fn measure_source(path: &str, source: &[u8]) -> FileMeasure {
             partial: true,
         };
     }
+    if rust::supported(path) && rust::enabled() {
+        return rust::measure(source);
+    }
     let text = String::from_utf8_lossy(source);
     match aethyme_quality::code_shape_scan::measure_tolerant(Path::new(path), &text) {
         Ok(measured) => FileMeasure {
@@ -1001,6 +1007,7 @@ mod tests {
     #[test]
     fn tests_declarations_generated_and_unsupported_files_are_excluded() {
         let policy = FileRulesPolicy::default();
+        assert_eq!(policy.applies_to("src/lib.rs"), rust::enabled());
         for path in [
             "src/a.test.ts",
             "src/a.spec.tsx",
@@ -1017,7 +1024,7 @@ mod tests {
             "db/migrations/0001.py",
             "e2e/login.ts",
             "fixtures/sample.js",
-            "src/lib.rs",
+            "src/tests.rs",
             "README.md",
             "web/app.min.js",
             "src/Button.stories.tsx",
