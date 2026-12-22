@@ -51,7 +51,7 @@ pub(super) fn update(
     if !changed {
         return None;
     }
-    PENDING_PEER_VIEWS.with(|pending| pending.borrow_mut().push((path, state, guard)));
+    PENDING_PEER_VIEWS.with(|pending| pending.borrow_mut().push((path, state, Some(guard))));
     let mode = if view["mode"] == "replace" {
         "Replace all earlier public knowledge evidence, including when this list is empty."
     } else {
