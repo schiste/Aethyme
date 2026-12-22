@@ -3,6 +3,8 @@ exit: 0
 Usage: aethyme knowledge <operation>
 
   brief <task>              Compact evidence and pinned next requests
+  ask <record-id> ...       Print the approval question to show the owner
+  apply                     Apply the owner's typed approvals in this checkout
   editorial                 Host-authorized proposal preview or confirmation
   request [--allow-write]   Read one JSON request from stdin
   mcp [--allow-write]       Serve JSON-RPC requests over stdio

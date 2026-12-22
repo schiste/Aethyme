@@ -119,8 +119,11 @@ fn refresh(old: &Entry, next: &Entry) -> Result<()> {
                 let p = &r.provenance;
                 r.profiles.is_empty()
                     && r.evidence.is_empty()
-                    && r.lifecycle.editorial == Editorial::Draft
-                    && r.lifecycle.authority == Authority::Advisory
+                    && matches!(
+                        (r.lifecycle.editorial, r.lifecycle.authority),
+                        (Editorial::Draft, Authority::Advisory)
+                            | (Editorial::Approved, Authority::Normative)
+                    )
                     && r.lifecycle.visibility == Visibility::Public
                     && r.lifecycle.applicability == Applicability::Current
                     && r.lifecycle.implementation == Implementation::NotApplicable
@@ -132,6 +135,11 @@ fn refresh(old: &Entry, next: &Entry) -> Result<()> {
                         .is_some_and(|s| s.path == p.source && s.revision == p.source_revision)
             })
     };
+    // A refresh never approves. It can only carry approval of the same wording.
+    let official = |e: &Entry| e.resource.as_ref().is_some_and(Resource::authoritative);
+    if official(next) && !(official(old) && wording(old)? == wording(next)?) {
+        return Err("changed wording needs approval".into());
+    }
     if !curated(old)
         || !curated(next)
         || old.node.kind != next.node.kind

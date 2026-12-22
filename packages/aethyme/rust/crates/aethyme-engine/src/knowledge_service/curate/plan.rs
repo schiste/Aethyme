@@ -51,9 +51,10 @@ pub(super) fn build(
             .get(doc.home.as_ref().unwrap_or(&choice.domain))
             .ok_or("invalid")?;
         let body = source::excerpt(root, &head, doc, &mut sources)?;
-        let new = document(doc, domain, &ids, body, &head)?;
+        let mut new = document(doc, domain, &ids, body, &head)?;
         extracts.push(json!({"id":new.node.id,"source":new.node.source,"edition":new.resource.as_ref().unwrap().editions[0]}));
         if let Some(old) = snapshot.entries.get(&new.node.id) {
+            keep_approval(old, &mut new);
             let mut normalized = old.clone();
             if let (Some(r), Some(src), Some(profile)) = (
                 &mut normalized.resource,
@@ -80,6 +81,16 @@ pub(super) fn build(
         return Err("unchanged");
     }
     Ok((changes, extracts))
+}
+
+/// Approval covers wording, so it follows a passage that only moved.
+fn keep_approval(old: &store::Entry, new: &mut store::Entry) {
+    if let Some(resource) = old.resource.as_ref().filter(|r| r.authoritative())
+        && store::wording(old).is_ok_and(|before| store::wording(new) == Ok(before))
+        && let Some(next) = &mut new.resource
+    {
+        next.lifecycle = resource.lifecycle.clone();
+    }
 }
 
 pub(super) fn identity(

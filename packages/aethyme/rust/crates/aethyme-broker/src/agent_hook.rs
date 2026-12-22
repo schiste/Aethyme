@@ -367,7 +367,7 @@ fn decide(
                 outcome
             } else {
                 append_context(
-                    outcome,
+                    append_context(outcome, knowledge::answer(&broker, event_json)),
                     session
                         .as_ref()
                         .and_then(|s| knowledge::update(&broker, s, event_json, false)),

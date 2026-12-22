@@ -9,6 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 mod apply;
+mod approval;
+pub use approval::{approve, wording};
 mod candidate;
 pub use candidate::check_candidate;
 mod codec;

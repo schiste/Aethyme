@@ -1,6 +1,6 @@
 # Knowledge service v1 (#2485)
 
-Last Updated: 2026-12-20
+Last Updated: 2026-12-22
 
 This disabled service uses the current checkout as its fixed root. Enable
 AETHYME_KNOWLEDGE_K6=1 and AETHYME_KNOWLEDGE_K4=1 in a dedicated local
@@ -368,7 +368,8 @@ read-only. Use the manifest revision and record ID from the brief.
   confirming. Send the exact returned `result.confirmation` to the same
   endpoint. A changed revision requires a new preview. Successful transitions
   return the new pin. Correction drafts leave the original intact.
-- For approval the human reviews and signs the exact UTF-8 bytes of
+- For a source-backed rule, prefer the [written approval](../guides/reading-room.md#ratify-a-rule).
+- For signed approval the human reviews and signs the exact UTF-8 bytes of
   `result.statement`, including the final newline, with OpenSSH namespace
   `aethyme-review`. The operator sets `AETHYME_KNOWLEDGE_REVIEWER`,
   `AETHYME_KNOWLEDGE_SIGNERS` (allowed signers) and

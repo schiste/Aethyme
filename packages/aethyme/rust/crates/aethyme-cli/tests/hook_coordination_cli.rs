@@ -728,3 +728,41 @@ fn primary_checkout_warnings_are_counted_when_hook_metrics_are_on() {
     assert!(log.contains("primary_checkout_edit_warned"), "{log}");
     assert!(log.contains("primary_checkout_commit_warned"), "{log}");
 }
+
+/// The owner's typed answer reaches the approval ledger from the main checkout,
+/// where the agent has no session. Any other prompt leaves it alone.
+#[test]
+fn a_typed_knowledge_approval_is_recorded_at_the_prompt() {
+    let fixture = Fixture::new();
+    fixture.start("write a rule", "rule");
+    let ledger = fixture.repo.join(".git/aethyme/knowledge-approvals.json");
+    std::fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+    let asked = r#"{"questions":{"7":{"record":"requirement_queue_1","wording":"abc","status":"waiting","changed_ms":1}}}"#;
+    std::fs::write(&ledger, asked).unwrap();
+    let prompt = |text: &str, enabled: &str| {
+        let mut child = fixture
+            .command(&fixture.repo)
+            .env("AETHYME_KNOWLEDGE_K6", enabled)
+            .args(["hook", "UserPromptSubmit", "--repo"])
+            .arg(&fixture.repo)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let payload = serde_json::json!({ "prompt": text }).to_string();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(payload.as_bytes()).unwrap();
+        drop(stdin);
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        context(String::from_utf8_lossy(&output.stdout).trim())
+    };
+    for (text, enabled) in [("approve 7", "0"), ("should I approve 7?", "1")] {
+        assert!(!prompt(text, enabled).contains("knowledge question"));
+        assert_eq!(std::fs::read_to_string(&ledger).unwrap(), asked);
+    }
+    assert!(prompt("approve 7", "1").contains("aethyme knowledge apply"));
+    let saved = std::fs::read(&ledger).unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(saved["questions"]["7"]["status"], "approved");
+}

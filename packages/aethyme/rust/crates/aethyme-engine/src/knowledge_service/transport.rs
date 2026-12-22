@@ -44,7 +44,10 @@ pub fn run(args: &[String]) -> u8 {
 
 pub(super) fn run_with(args: &[String], mut observer: Option<&mut dyn Observer>) -> u8 {
     let output_once = |mode: &str, reply: Value, observer: &mut Option<&mut dyn Observer>| {
-        if matches!(mode, "enroll" | "mint-id" | "curate" | "editorial") {
+        if matches!(
+            mode,
+            "enroll" | "mint-id" | "curate" | "editorial" | "ask" | "apply"
+        ) {
             meter::capture(mode, &reply);
         }
         let line = reply.to_string();
@@ -60,6 +63,8 @@ pub(super) fn run_with(args: &[String], mut observer: Option<&mut dyn Observer>)
             "Usage: aethyme knowledge <operation>
 
   brief <task>              Compact evidence and pinned next requests
+  ask <record-id> ...       Print the approval question to show the owner
+  apply                     Apply the owner's typed approvals in this checkout
   editorial                 Host-authorized proposal preview or confirmation
   request [--allow-write]   Read one JSON request from stdin
   mcp [--allow-write]       Serve JSON-RPC requests over stdio
@@ -86,6 +91,9 @@ and an isolated Git repository. The HTML view is read-only."
         let root = companion::select(&root).unwrap_or(root);
         let reply = handle(&root, &request.to_string(), false);
         return output_once("brief", reply, &mut observer);
+    }
+    if let Some(mode @ ("ask" | "apply")) = mode {
+        return output_once(mode, written::command(args), &mut observer);
     }
     if mode == Some("editorial") && args.len() == 1 {
         return output_once("editorial", super::editorial::command(), &mut observer);

@@ -1,9 +1,11 @@
 //! Informational diagnostics. The K5 candidate gate remains authoritative.
 use super::SessionOperationContext;
 mod packet;
+mod question;
 
 pub(super) fn check(context: &SessionOperationContext) {
     let _span = crate::phase_telemetry::span("knowledge_maintenance");
+    question::suggest(context);
     match report(context) {
         Some(result) => {
             let saved = packet::persist(context, &result);

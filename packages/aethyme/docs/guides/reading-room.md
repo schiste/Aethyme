@@ -1,6 +1,6 @@
 # Using the Reading Room in Chau7 Next
 
-Last Updated: 2026-12-21
+Last Updated: 2026-12-22
 
 ## Find an answer
 
@@ -31,12 +31,35 @@ to the repository still requires its own review and checks.
 
 ## Ratify a rule
 
-Use the Aethyme editorial command for a source-backed public requirement or
-decision. Inspect its allowed actions, submit it for review, then preview
-`ratify`. An authorized human must sign the exact statement for that checkout,
-base, candidate and record. A changed passage, dirty source or stale preview
-requires rechecking. A reviewer can return the record to draft. Approval of a
-separate suggestion leaves it advisory. Never copy a signed state across checkouts.
+A source-backed public requirement or decision becomes official when the owner
+approves its wording in writing. This works in a session worktree and needs no
+keys. Set `AETHYME_KNOWLEDGE_K6=1`.
+
+1. The agent runs `aethyme knowledge ask <record-id>`, with three records at
+   most, and shows the returned `message` word for word.
+2. The owner types `approve 12 13` or `reject 12` as a whole message. The
+   prompt hook reads it. Other text around the answer means it does not count.
+3. The agent runs `aethyme knowledge apply` in the worktree that holds the
+   records, then commits the changed `.aethyme/knowledge` files with the work.
+
+No answer leaves the record a draft and blocks nothing. `advance`, `submit`,
+`commit` and `finish` name changed rules the owner has not been asked about.
+Aethyme does not raise the same wording again after an answer.
+
+An approval covers the exact wording. It survives moved lines, a rebase and a
+merge. An edited title, text, scope or link needs a new approval. Refreshing
+the catalogue returns an edited rule to draft, and the submission check blocks
+that change until the owner approves the new wording.
+
+The answers are in `aethyme/knowledge-approvals.json` in the shared Git
+directory, without the prompt text. They stay on this machine. A submission
+from another machine asks again if the record is not yet on its base.
+
+This records what was typed on a trusted local account. It does not prove who
+typed it, and a program running as the same user could write the same file.
+Where that matters, use the [signed editorial flow](../architecture/knowledge-service.md#agent-brief-and-governed-proposals)
+instead. A signature is bound to one checkout, base, candidate and record.
+Never copy a signed state across checkouts.
 
 ## Interpret search quality
 

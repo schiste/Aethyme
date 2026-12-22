@@ -12,6 +12,7 @@ pub mod evidence;
 mod meter;
 pub use meter::{Observer, observed};
 mod transport;
+pub mod written;
 pub use transport::{rpc, run};
 #[cfg(test)]
 mod tests;
@@ -50,7 +51,7 @@ fn error(status: &str) -> Value {
         "incompatible" => "Upgrade the client and negotiate schema 1.",
         "cancelled" => "Start a fresh request when ready.",
         "approval_required" => {
-            "Have an authorized reviewer sign the exact preview statement. No approval is accepted from request data."
+            "Ask the owner with aethyme knowledge ask <record-id>, or have an authorized reviewer sign the exact preview statement. No approval is accepted from request data."
         }
         "blocked" => "Check repository policy, evidence and source visibility before retrying.",
         "denied" => "Use an explicitly authorized local writer.",

@@ -3351,11 +3351,21 @@ support evidence. Each evidence ID names the gate. Its implementation
 revision must be the exact base or an input commit, distinct from the
 governed record revision. Rubrics require review. The provider ledger
 does not authenticate a human, so this adapter supplies no inferred
-approvals or exceptions. Protected changes stay blocked without a
-trusted human integration. A missing profile, host fault, cache hit,
+approvals or exceptions. The owner's typed approvals on this host count for
+records with exactly that wording. Other protected changes stay blocked. A missing profile, host fault, cache hit,
 duplicate or stale run, policy or candidate mismatch cannot prove success.
 Only the submit process consumes fresh observations. No receipt is
 committed into its own subject.
+
+Written approvals are in `<git common dir>/aethyme/knowledge-approvals.json`:
+`questions` maps a growing number to `record`, `wording` (SHA-256), `status`
+(`waiting`, `approved` or `rejected`) and `changed_ms`. `knowledge ask`, the
+prompt hook, `knowledge apply` and submit read it. An unreadable file stops
+submit. Older binaries ignore it. Spans are `knowledge_written_approval`,
+`knowledge_written_answer`, `knowledge_written_approvals` and
+`knowledge_question_due`. Command labels are `knowledge.ask` and
+`knowledge.apply`. The `knowledge_question` metric field holds
+`schema_version` and `due`, the number of changed rules not yet asked about.
 
 CI can call `Broker::verify_knowledge_ci` with expected head, base and
 merged tree. It submits again with cache bypass and refuses no-op or

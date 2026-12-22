@@ -12,7 +12,7 @@ mod blob;
 mod hierarchy;
 pub(crate) mod passages;
 mod plan;
-mod source;
+pub(super) mod source;
 #[cfg(test)]
 mod tests;
 
