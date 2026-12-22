@@ -474,7 +474,7 @@
       "home": "delivery",
       "id": "document_signed-review_6DV46B8XSA",
       "language": "en",
-      "last": 47,
+      "last": 50,
       "path": "packages/aethyme/docs/guides/reading-room.md",
       "references": [
         "review-signature",
@@ -484,11 +484,11 @@
       "title": "How the owner approves or rejects a rule in writing"
     },
     {
-      "first": 66,
+      "first": 73,
       "home": "quality",
       "id": "document_reading-metrics_X2FGX0E6NM",
       "language": "en",
-      "last": 71,
+      "last": 78,
       "path": "packages/aethyme/docs/guides/reading-room.md",
       "references": [
         "retrieval-evidence",
