@@ -614,6 +614,7 @@ impl Broker {
         options: FinishOptions,
         abandon_reason: Option<&str>,
     ) -> Result<FinishReport, BrokerOpError> {
+        self.require_distillation(session_id, abandon_reason.is_some())?;
         let mut report = self.finish_with_options_inner(session_id, options, abandon_reason)?;
         if report.closed {
             self.note_session_scratch_closed(session_id);

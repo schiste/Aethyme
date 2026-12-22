@@ -12,6 +12,7 @@ name = "aethyme_graph_storage"
 path = "src/lib.rs"
 
 [dependencies]
+aethyme-contracts = { path = "../aethyme-contracts" }
 # Shared .aethyme config loader: <stem>.toml, .yaml or .yml (#1223).
 aethyme-config = { path = "../aethyme-config" }
 # The schema types we serialize/deserialize. This crate owns the

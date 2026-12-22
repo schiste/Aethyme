@@ -188,3 +188,5 @@ Runtime notes:
 - [`rust/README.md`](rust/README.md)
 - [`docs/getting-started/quickstart.md`](docs/getting-started/quickstart.md)
 - [`roadmap.md`](roadmap.md) (historical, March 2026)
+
+See the [opt-in knowledge operator guide](docs/guides/knowledge-operations.md) for controlled Playground rehearsal and recovery.

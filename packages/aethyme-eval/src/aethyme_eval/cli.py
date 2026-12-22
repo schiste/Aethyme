@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -53,7 +54,19 @@ def main(argv: list[str] | None = None) -> int:
     playground.add_argument("--dest", type=Path, required=True)
     playground.add_argument("--force", action="store_true")
 
+    if os.getenv("AETHYME_KNOWLEDGE_M1") == "1":
+        paired = subcommands.add_parser("paired-replay", help="reconcile a local three-arm manifest")
+        paired.add_argument("manifest", type=Path)
     args = parser.parse_args(argv)
+    if args.command == "paired-replay":
+        from .knowledge import replay
+
+        try:
+            result = replay(args.manifest)
+        except (ValueError, KeyError, TypeError, OSError) as exc:
+            parser.error(f"invalid paired manifest ({type(exc).__name__})")
+        print(render_json(result), end="")
+        return {"accept": 0, "reject": 2, "inconclusive": 3}[result["decision"]]
     if args.command == "summarize-history":
         baseline = build_baseline(
             args.runs_jsonl,

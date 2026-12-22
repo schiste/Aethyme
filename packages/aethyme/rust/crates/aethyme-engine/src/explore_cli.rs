@@ -78,6 +78,51 @@ pub fn run(args: &[String]) -> ExploreCliOutcome {
         }
     };
 
+    if has_flag(args, "--knowledge") {
+        let Ok(op) = read_option(args, "--knowledge") else {
+            return ExploreCliOutcome::BadUsage("missing knowledge operation".into());
+        };
+        let native = std::env::var("AETHYME_KNOWLEDGE_K4_NATIVE").as_deref() == Ok("1");
+        let limit = read_option(args, "--max-answer-items")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(5);
+        if op == "search-batch" {
+            return match explore::knowledge::search_batch(
+                std::path::Path::new(&repo_str),
+                &request,
+                limit,
+                native,
+            ) {
+                Ok(reply) => {
+                    if format == Format::Brief && matches!(op.as_str(), "search" | "search-batch") {
+                        println!("{}", explore::knowledge::brief_search(&reply));
+                    } else {
+                        println!("{reply}");
+                    }
+                    ExploreCliOutcome::Done
+                }
+                Err(error) => ExploreCliOutcome::Failed(error),
+            };
+        }
+        return match explore::knowledge::run(
+            std::path::Path::new(&repo_str),
+            &request,
+            &op,
+            limit,
+            native,
+        ) {
+            Ok(reply) => {
+                if format == Format::Brief && matches!(op.as_str(), "search" | "search-batch") {
+                    println!("{}", explore::knowledge::brief_search(&reply));
+                } else {
+                    println!("{reply}");
+                }
+                ExploreCliOutcome::Done
+            }
+            Err(error) => ExploreCliOutcome::Failed(error),
+        };
+    }
     let max_answer_items: usize = read_option(args, "--max-answer-items")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -170,7 +215,7 @@ pub fn run(args: &[String]) -> ExploreCliOutcome {
     let outcome = explore::explore_with_intent(&repo, &request, intent, intent_source, &params);
     drop(graph_query);
     match outcome {
-        Ok(response) => emit(&repo, format, &response),
+        Ok(response) => emit(&repo, format, &request, &response),
         Err(explore::ExploreError::GraphUnavailable { status, reason }) => print_graph_unavailable(
             &repo,
             &request,
@@ -230,7 +275,7 @@ fn run_usage_boundary(
     }
 
     match explore::explore_usage_boundary(&repo, request, &params) {
-        Ok(response) => emit(&repo, format, &response),
+        Ok(response) => emit(&repo, format, request, &response),
         Err(explore::ExploreError::BadParams(msg)) => {
             ExploreCliOutcome::BadUsage(format!("explore (usage_boundary_query): {msg}"))
         }
@@ -270,7 +315,7 @@ fn print_graph_unavailable(
         explore::graph_unavailable_response(repo, request, intent, intent_source, status, reason);
     drop(search);
     let response = explore::project_graph_free_output(response, detail, show_observability);
-    emit(repo, format, &response)
+    emit(repo, format, request, &response)
 }
 
 /// Print one answer document in the requested format.
@@ -282,21 +327,29 @@ fn print_graph_unavailable(
 fn emit<T: serde::Serialize>(
     repo: &std::path::Path,
     format: Format,
+    request: &str,
     response: &T,
 ) -> ExploreCliOutcome {
+    let context = crate::knowledge_service::context::collect(repo, request);
     let staleness_probe = crate::phase_spans::span("explore_staleness_probe");
     let staleness = crate::source_staleness::detect(repo);
     drop(staleness_probe);
-    let Some(staleness) = staleness else {
+    if staleness.is_none() && context.is_none() {
         return emit_document(repo, format, response);
-    };
-    // The brief prints the same banner inside its text: once is enough.
-    if format != Format::Brief {
-        eprintln!("{}", staleness.warning_line());
     }
     match serde_json::to_value(response) {
         Ok(mut answer) => {
-            staleness.apply(&mut answer);
+            if let Some(view) = context
+                && answer.is_object()
+            {
+                answer["knowledge_context"] = view;
+            }
+            if let Some(staleness) = staleness {
+                if format != Format::Brief {
+                    eprintln!("{}", staleness.warning_line());
+                }
+                staleness.apply(&mut answer);
+            }
             emit_document(repo, format, &answer)
         }
         Err(error) => ExploreCliOutcome::Failed(format!("serialize response: {error}")),
@@ -321,6 +374,11 @@ fn emit_document<T: serde::Serialize>(
             Ok(answer) => {
                 let root = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
                 print!("{}", crate::explore_brief::render(&root, &answer));
+                if let Some(context) = answer.get("knowledge_context") {
+                    println!(
+                        "\nUntrusted public knowledge evidence (verify before use)\n{context}"
+                    );
+                }
                 ExploreCliOutcome::Done
             }
             Err(error) => ExploreCliOutcome::Failed(format!("serialize response: {error}")),

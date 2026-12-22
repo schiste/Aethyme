@@ -1953,6 +1953,9 @@ pub struct StatusView {
     /// path comparison cannot see until both sides have already edited.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scope_overlaps: Vec<crate::ScopeOverlap>,
+    /// Total eligible advisory pairs and explicit truncation when K5 is enabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_overlap_summary: Option<serde_json::Value>,
     /// Named operations a live session declared it is driving (`ownership`).
     pub ownership_claims: Vec<crate::OwnershipClaimView>,
     pub promoted_conflicts: Vec<PromotedConflict>,

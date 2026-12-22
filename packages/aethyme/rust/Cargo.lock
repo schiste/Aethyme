@@ -114,11 +114,13 @@ dependencies = [
  "aethyme-producers",
  "aethyme-testkit",
  "bincode",
+ "blake3",
  "dhat",
  "libc",
  "rayon",
  "redb",
  "regex",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",
@@ -179,6 +181,7 @@ name = "aethyme-graph-storage"
 version = "0.8.282"
 dependencies = [
  "aethyme-config",
+ "aethyme-contracts",
  "aethyme-graph-schema",
  "bincode",
  "libc",

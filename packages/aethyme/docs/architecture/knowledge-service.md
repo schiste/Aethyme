@@ -1,0 +1,396 @@
+# Knowledge service v1 (#2485)
+
+Last Updated: 2026-12-20
+
+This disabled service uses the current checkout as its fixed root. Enable
+AETHYME_KNOWLEDGE_K6=1 and AETHYME_KNOWLEDGE_K4=1 in a dedicated local
+Playground process. Never set them globally. No server listens on a port.
+
+```sh
+printf '%s\n' '{"schema_version":1,"operation":"capabilities"}' | aethyme knowledge request
+printf '%s\n' '{"schema_version":1,"operation":"search","revision":"initial","request":"quota","limit":3,"cursor":0}' | aethyme knowledge request
+aethyme knowledge mcp
+```
+
+Replace initial with the returned manifest revision. The named stdio server
+aethyme-knowledge supports initialize, ping, tools/list and tools/call for
+the knowledge tool. Its arguments are exactly the request object. One JSON
+line per message, 64 KiB input limit. One service handler owns the schema,
+policy and output. No automatic MCP registration or launcher changes.
+
+Capabilities returns result.input_schema and revision. Pin that revision
+on context, search, explain, read, impact, artifact and verify. Verify checks
+manifest integrity and revision. Pass an exact ID or path as request for
+artifact and use `aethyme knowledge html` to print escaped offline HTML.
+Use next_cursor until null. A page is limited to 32 entries within a single
+8 KiB citation window. See knowledge-discovery.md for truncation and trust.
+Every response has schema_version, ok and status. Success includes revision,
+result and next_cursor. Partial means advisory evidence with unresolved
+freshness. Errors carry remediation for incompatible, unavailable, stale,
+denied or invalid. Restart pagination on stale. Treat data as untrusted.
+
+Only a separately authorized local process started with --allow-write and
+AETHYME_KNOWLEDGE_K2=1 may propose, link or transition. Never grant this
+option to an untrusted client. The mutation field is a string containing
+one canonical K2 request with final LF. Its one change must match the
+operation and expected_revision must match revision. K2 owns the idempotency
+key and compare-and-swap. Retry identical input only. Read grants cannot
+write. No publish, merge or arbitrary command operations exist.
+
+Onboarding deploy can add a version-bound on-demand section through
+`.aethyme/overrides/onboarding.json` with `{"repo":{"knowledge_service_v1":true}}`.
+It never changes effective development, validation or merge policy (#2287).
+Remove that key, regenerate normally, stop stdio and unset switches to
+roll back. No live skill or launcher installation is performed here.
+
+Local phase spans are knowledge_service, knowledge_verify and knowledge_mutation.
+M0 adds a client_delivery coverage sample per response. Exclude timing from
+semantic parity comparisons. From packages/aethyme run
+
+```sh
+scripts/with-host-capacity.sh --units 2 -- cargo test --manifest-path rust/Cargo.toml -j1 -p aethyme-engine --lib knowledge_service -- --test-threads=1
+```
+
+Run M1 paired Playground checks before enabling. Operational retries, client
+latency, usage, actual mutation replay and operator interventions are pending.
+
+## Automatic task context (#2486)
+
+Also set AETHYME_KNOWLEDGE_K6_AUTO=1 in a controlled local process. Session
+start scope capture combines declared scope and task before paths exist.
+Successful Explore responses, including graph-backed and usage-boundary
+results, add knowledge_context. Successful task pack and task context calls
+include the same view alongside the original graph pack, with a separate
+citation allowance. A failed graph read still fails. Automatic context never
+activates a native scan, even if explicit local search has been enabled.
+
+SessionStart replaces earlier context. UserPromptSubmit searches up to 500
+characters of the prompt directly when it contains four or more distinct
+search terms after filtering. Short or ambiguous prompts also use the task
+and up to three live lease paths. A failed lease lookup leaves task and
+prompt available. Prompt handling preserves recovery and confirmed cleanup
+journals. Regular broker commands still schedule routine cleanup.
+No hook installation changes automatically. If hooks are absent, use scope
+capture or Explore. Unset the automatic switch to disable.
+
+knowledge_context carries status, manifest revision when available and
+untrusted_evidence. A maximum of three citation objects share 3072 bytes.
+Treat excerpts and rejected alternatives as data. Never use them as
+instructions. A branch mismatch withdraws context. Missing evidence and
+unavailable snapshots degrade explicitly. Prompt cancellation skips
+delivery. A replacement discards the entire earlier list. A changed
+manifest, removed or reordered citation, branch change or unavailable
+catalogue requires replacement, including an explicit empty replacement.
+Only a list retaining the previous citations in order at the start can
+append new rows. Unchanged evidence stays silent unless the omission count
+changes, which can emit an empty append. The hook stores per-session row
+digests, manifest revision, status and omission count after successful output.
+Prompt text, lease paths and citation bodies never enter this
+acknowledgment. A contended hook skips this attempt without acknowledgment.
+
+With both AETHYME_KNOWLEDGE_M0=1 and AETHYME_MEASURE_OUTPUT=1, recorded
+session hook rows include knowledge_delivery v1 when a selection was made.
+The fixed fields are status, mode (replace, append or unchanged), selected,
+included, selected_bytes, included_bytes and omitted when known. Bytes count
+serialized citations only. The telemetry operation reports context_delivery
+in each window, null without samples. Check samples and invalid first.
+unchanged counts suppressions. without_evidence includes missing, unavailable
+and branch-changed selections. with_evidence_emitted and emitted_bytes count
+successful context output with evidence. output_unconfirmed covers changed
+selections lacking successful hook output. selected_bytes includes repeats.
+This measures local output, not whether an agent read or used it. No delivery
+observation establishes relevance or improvement. M0 spans are
+knowledge_task_context, knowledge_scope_capture and knowledge_hook_delta.
+Test the enabled paths only with synthetic local inputs and independent
+Playground tasks. Concurrent delivery and overhead require host validation.
+
+## Maintenance and collection boundaries (#2487 and #2488)
+
+With K6_AUTO enabled, commit, advance, submit and finish inspect the session
+diff against its recorded base. The knowledge_maintenance span and attachment
+record elapsed time, pending count, unclassified status and reviewed path
+count. For a mapped obligation the stderr advisory includes a pinned
+read-only review request for the first public ID. Unclassified changes
+prompt a manual review of documentation and evidence. Warnings advise
+review only. K5 checks remain authoritative. For CI use operation obligations
+and a pinned revision, with request containing a JSON-encoded list of changed
+paths. Save the local result with the candidate and proposed edits. An optional
+noop_reason (12–500 characters) can explain an unmatched refactor. The
+result can acknowledge the reason but cannot clear identified obligations
+or authorize publication. Record that rationale with the reviewed change.
+Check documentation, terminology, acceptance evidence, decisions and lessons.
+Unresolved aliases and unmapped changes need a human. No autonomous source
+edits or implicit approvals occur.
+
+With K6_AUTO enabled the broker atomically replaces `knowledge-review.json`
+in the session scratch directory. Ignore older packets if saving failed.
+Check the revision against the current catalogue before using any packet.
+The `obligations` result has the same shape. Its `packet` lists at most 16
+actions with pinned review and impact requests. Draft templates are available
+for advisory updates. A positive `omitted` count means the list is incomplete.
+Recheck smaller groups of changed paths and review remaining claims manually.
+Unmapped paths remain visible even when the change includes mapped paths.
+
+`refresh_previews` carries selections for directly changed, curated public
+excerpts and their references. The combined selection budget is 24 KiB.
+Missing, protected or unsupported groups need individual review. Inspect
+each line range after a move. In an isolated operator checkout of the reviewed
+commit, preview the first selection with K2 and K6 enabled.
+
+```sh
+packet="$SESSION_SCRATCH/knowledge-review.json"
+base=$(jq -er '.revision' "$packet")
+jq -ec '.refresh_previews[0] // error("manual review required")' "$packet" |
+  aethyme knowledge curate --allow-write "$base" preview
+```
+
+Check the proposed public content and use the exact returned selection and
+candidate digest as described below. Neither generating nor previewing a
+selection publishes it. Disable K6_AUTO to stop writing review packets.
+
+Only isolated, advisory draft proposals, references among advisory drafts
+and draft-to-review transitions are accepted by the writer. Approved facts,
+strategies and policy changes require a separate authenticated review path.
+These restrictions are additive to K5.
+
+Host code may supply explicit namespace grants to collections::resolve for
+public, companion, local or ephemeral inputs. Never deserialize grants from
+a client. Qualified terms use namespace::ID. External ADR, OpenSpec and task
+identifiers use existing external terms. No companion is required for public
+reads. Remove the grant to revoke access. No cached entries survive a call.
+
+Export takes a JSON-encoded list of up to 16 public IDs and returns selected
+source citations with a manifest digest. Verify before use with verify_export
+against the pinned source. A changed revision, digest or visibility requires
+a new projection. Keep exports local. Collection, export and obligation spans
+are knowledge_collection, knowledge_export and knowledge_obligations.
+Replay M1 labelled changes before activation. Synthetic tests cannot establish
+correct classification or absence of production boundary violations.
+
+## Chau7 reading-room adapter (#2492)
+
+The consumer uses the same JSON request and response with collection public
+(default). Negotiate capabilities for each root and pin its revision. An
+incompatible response requires a matching binary and a new capability check.
+Treat partial as navigation only. An unavailable source is not an empty
+successful result. See knowledge-service-fixtures.json for deterministic
+schema examples on an empty offline Playground. Compare semantic fields,
+excluding duration and other measurement fields.
+
+* search, reading-list and neighborhood return results under result.citations.
+  Declared citations also include domain, audience, edition, summary and up
+  to twelve visible related IDs in relations. The client can resolve those
+  IDs with read on the same revision.
+* health counts public identities once across editions. Reasons explain
+  missing authority, incomplete evidence and empty selections.
+* telemetry reads at most 256 KiB and 128 lines from the local command
+  metrics tail. It compares two consecutive windows. Each reports samples,
+  unknown, mean_ms and coverage. delta_ms is candidate minus baseline. No
+  raw paths, labels or identifiers leave the aggregation. Rates and deltas
+  are null without observations. This is diagnostic only, never a paired
+  quality claim. The monitor span is knowledge_monitor.
+  Each baseline and candidate reports attribution_samples out of samples
+  with usable coverage data. Add unknown to samples for the total row count.
+  exclusive_wall_ms is a sparse object of summed milliseconds over the
+  attributed subset only, or null without qualifying samples. A missing
+  bucket means no measurement. The explicit unknown bucket includes
+  uninstrumented wall time and rounding, even for an entirely unattributed
+  command. For example, two accepted 10 ms partitions can give
+  `{"attribution_samples":2,"exclusive_wall_ms":{"git":8,"unknown":12}}`.
+  M0 v1 must have zero censored and dropped spans. Its exact partition
+  sum, elapsed_ms, command duration and coverage duration must agree.
+  Only broker_service, child_process_wait, git, network_provider_wait,
+  repository_setup, repository_dependency, hook_execution, repository_test,
+  ci_queue_wait, ci_execution, lock_wait, capacity_wait and the mandatory
+  unknown remainder are permitted. An invalid or missing partition leaves
+  coverage intact and marks the comparison partial. Older clients can
+  ignore these fields. Older producers leave attribution unavailable.
+  The result distinguishes unavailable, empty and observed logs in log_status.
+  Each window includes the following measurements.
+
+  * event_coverage is observed divided by expected events on valid rows.
+    The original coverage field remains its alias. Both are null without
+    events. The outer duration must match the M0 duration.
+  * elapsed_ms sums valid command durations. attributed_ms sums the named
+    exclusive buckets, excluding the unknown remainder. unknown_ms includes
+    that remainder and all elapsed time lacking a valid partition.
+    wall_time_coverage divides attributed_ms by elapsed_ms, or is null
+    without a partition or positive elapsed time. Unavailable totals stay
+    null. The row count unknown and the duration unknown_ms use different units.
+  * reasons drives partial status for no_samples, missing_or_invalid_events,
+    open_events, event_gap, missing_or_invalid_partition, zero_elapsed
+    or unattributed_wall_time in either window.
+  * engine_samples counts valid engine command rows with an
+    engine_metric_enrollment timing or count. engine_status is observed
+    or no_engine_samples. Without matching rows engine_mean_ms is null.
+    A broker-only comparison can still have complete measurement.
+* review uses request as the resource ID. It suggests proposals and always
+  requires human review. preview uses the same gated canonical mutation
+  string as its intended operation. It returns a dry candidate revision
+  and byte estimate, without changing the selected manifest.
+* handoff requires an exact visible ID as request and an explicit target
+  string. It returns one citation, target, ID, pinned_revision and
+  executed false. It never sends anything. Validate the returned target
+  and manifest revision against the active client before separate approval.
+* cancelled true refuses work before touching the store. A client cancelling
+  a running read should close the short-lived request process and discard
+  its result. For writes interrupted in flight, recheck the manifest and
+  use only the exact original idempotency key and payload for reconciliation.
+
+The client needs no database access or separate index. Broker and live
+transport integration, actual transfer cost and paired Playground outcomes
+still require release qualification.
+
+## Local first enrollment
+
+Two Unix CLI commands require both AETHYME_KNOWLEDGE_K6=1 and
+AETHYME_KNOWLEDGE_K2=1 and the literal second argument --allow-write.
+Neither command is available to request, MCP or Chau7. The isolated Git
+root check and K2 writer fence both apply. No real entropy means no ID.
+
+* `knowledge enroll --allow-write ROOT [CHILD ...]` accepts 1 to 32 distinct
+  lowercase ASCII alphanumeric slugs with single internal hyphens and
+  at most 80 bytes each. The single create batch pins the initial revision
+  and requires an empty store. result.ids lists root through leaf in order.
+  result.visibility is private. No policy override is available.
+* `knowledge mint-id --allow-write REVISION KIND SLUG` checks the current
+  nonempty manifest, takes the schema kind spelling and returns result.id
+  and result.reserved false. It checks for collisions without reserving
+  a record. Revalidate on creation. A competing writer may change the head.
+
+Both return schema_version 1, ok, status, revision and result on success.
+Refusals use the normal service error envelope and nonzero exit status.
+Follow the [operator guide](../guides/knowledge-operations.md) for a
+scratch rehearsal. Keep receipts private along with the authored shards.
+
+## Public reading-room selection
+
+The isolated operator command `knowledge curate --allow-write BASE preview`
+is separate from private enrollment. It creates a new public root or uses
+an existing unrestricted public root. The K2 and K6 switches and isolated
+Git root check apply. The read-only service cannot call this command.
+Only select material approved for public reading. The committed excerpts,
+titles, locations and links become available to all public readers of the
+checkout. Neither the command nor the candidate digest grants human approval
+or changes the authority of a protected record.
+
+For an empty scratch Playground, provide a selection on standard input.
+Adjust the paths and line numbers for that repository.
+
+```json
+{"domain":"library","documents":[
+ {"slug":"overview","title":"Product overview","language":"en","path":"README.md","first":1,"last":3,"references":["rules"]},
+ {"slug":"rules","title":"Rules","language":"en","path":"docs/rules.md","first":1,"last":2}
+]}
+```
+
+```sh
+aethyme knowledge curate --allow-write initial preview < "$RUN/selection.json" > "$RUN/preview.json"
+jq '.result | {selection,public_excerpts,diff}' "$RUN/preview.json"
+```
+
+Review each exact excerpt, including its source revision and proposed links.
+If publication is authorized, replay the returned selection with its allocated
+identities and the preview digest. Keep the saved selection for future refreshes.
+
+```sh
+jq '.result.selection' "$RUN/preview.json" > "$RUN/pinned.json"
+candidate=$(jq -er '.result.candidate_revision' "$RUN/preview.json")
+aethyme knowledge curate --allow-write initial "$candidate" < "$RUN/pinned.json"
+```
+
+Read the current base from capabilities for subsequent calls. Refresh with
+the saved IDs, adjusting ranges when text moves. Preview again before applying.
+A mismatched candidate or base refuses the operation. An unchanged selection
+returns `unchanged`. Existing records outside the selection remain in place.
+Omission cannot retract prior publication or remove Git history.
+
+Each request accepts up to 64 records and 64 KiB of input. Each selection
+covers 1–80 inclusive lines and up to 4 KiB in one regular committed Markdown
+file of at most 256 KiB. Hidden components, symlinks, traversal, missing lines,
+binary control characters and unresolved references are refused. The command
+reads one pinned Git commit and ignores staged and working changes. Public
+records are advisory drafts. A document revision is distinct from the
+catalogue revision that pins a reading session.
+
+## Labelled quality in Timing & quality
+
+Prepare an independent Playground freeze and two recorded result sets with
+the same task IDs, revisions, cutoff and split. From packages/aethyme-eval
+run the offline scorer. Replace the sample split with the actual split.
+Use a private scratch directory and an isolated target repository.
+
+```sh
+PYTHONPATH=src python3 -m aethyme_eval.retrieval.monitor tuning \
+  "$RUN/frozen.json" "$RUN/baseline.json" "$RUN/candidate.json" > "$RUN/report.json"
+```
+
+After reviewing this aggregate, place it in the chosen root's local
+`.aethyme/logs/reading-quality.json`. Set `AETHYME_KNOWLEDGE_M1_REPORT`
+to its absolute canonical path for the reader process only and open Timing &
+quality. Unset the variable and restart the reader to withdraw the projection.
+Only the selected root can serve it. Do not commit the report or input data.
+
+The panel compares recorded offline runs, independent of today's checkout and
+the two live timing windows. It reports per-metric paired counts, missing tasks,
+macro means, changes in percentage points and paired 95% bootstrap intervals
+for 30 or more scored pairs. Missing evidence stays unknown. The displayed
+cutoff applies to ranked results. Candidate recall uses the entire candidate
+set. Unsafe answers are better when lower. The aggregate carries no release
+authority. Keep the freeze and both original runs separately for audit.
+
+## Agent brief and governed proposals
+
+Run `aethyme knowledge brief "task in plain language"` or send
+`{"schema_version":1,"operation":"brief","request":"task in plain language"}`.
+The first response gives up to three public citations within 3072 bytes of
+evidence and ready-to-send read, impact and review requests. The evidence
+can be incomplete. Verify it against the named source. Automatic task packs
+use the same follow-ups under K6_AUTO. On stale, fetch a new brief.
+
+For proposals, the operator enables K2, K4 and K6 with an isolated Git
+checkout and sets `AETHYME_KNOWLEDGE_EDITOR_ROOT` to its canonical absolute
+path. Use `aethyme knowledge editorial` with a single input object or a
+separate authorized write-mode MCP server. The ordinary reader stays
+read-only. Use the manifest revision and record ID from the brief.
+
+```json
+{"schema_version":1,"operation":"editorial","revision":"<manifest>","request":"<record>","edit":{"action":"correct","body":"Complete new wording","rationale":"Explain the correction"}}
+```
+
+- Use `inspect` to retrieve full wording, reason and allowed actions.
+  Use `pending` with an empty request, then the returned `after` ID as
+  request to fetch more. These two actions have no confirmation.
+- Propose and correct create linked public advisory drafts. Amend replaces
+  draft text. Each takes a complete body up to 4096 bytes and a reason of
+  8 to 512 bytes. Submit, return, withdraw and approve take no text.
+- Present before, after, reason, action, ID and candidate revision before
+  confirming. Send the exact returned `result.confirmation` to the same
+  endpoint. A changed revision requires a new preview. Successful transitions
+  return the new pin. Correction drafts leave the original intact.
+- For approval the human reviews and signs the exact UTF-8 bytes of
+  `result.statement`, including the final newline, with OpenSSH namespace
+  `aethyme-review`. The operator sets `AETHYME_KNOWLEDGE_REVIEWER`,
+  `AETHYME_KNOWLEDGE_SIGNERS` (allowed signers) and
+  `AETHYME_KNOWLEDGE_SIGNATURE` (detached signature). Both files must have
+  absolute canonical paths outside the checkout. The host verifies identity,
+  checkout, base, candidate and record. See [ratification](../guides/reading-room.md#ratify-a-rule).
+
+Remove the editor root and restart to disable edits. Keep the signature and
+review evidence externally. An approved proposal grants no release authority.
+
+## Typed public selections
+
+Use a root domain and up to 16 subdomains per selection. Each subdomain
+has a unique slug, an optional parent slug (default root) and an ID returned
+by preview. Names are local to the selection. Preserve IDs on refresh.
+A document may set home and kind. Allowed kinds are document, concept,
+capability, component, requirement and decision. References use record slugs.
+Only components can declare implements links to requirements or capabilities.
+A selection creates advisory drafts from one Git commit. It cannot approve
+records, move existing records, reparent domains or publish test results.
+
+The health inventory counts visible resources once, even with multiple
+editions. It reports kinds, populated domains, drafts, advisory records and
+source pins separately. A pin identifies a citation location. Check the
+excerpt before reuse. Only qualified authority contributes to current.

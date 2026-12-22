@@ -1,0 +1,101 @@
+{
+  "schema": "aethyme.knowledge.r9-acceptance-evidence/v1",
+  "schema_version": 1,
+  "matrix_sha256": null,
+  "gate_evidence": {
+    "M0": { "status": "unverified", "evidence": null },
+    "M1": { "status": "unverified", "evidence": null },
+    "K2": { "status": "unverified", "evidence": null },
+    "K3": { "status": "unverified", "evidence": null },
+    "K4": { "status": "unverified", "evidence": null },
+    "K5": { "status": "unverified", "evidence": null },
+    "K6": { "status": "unverified", "evidence": null },
+    "K7": { "status": "unverified", "evidence": null },
+    "C8": { "status": "unverified", "evidence": null },
+    "R9.1": { "status": "unverified", "evidence": null },
+    "R9.2": { "status": "unverified", "evidence": null },
+    "R9.3": { "status": "unverified", "evidence": null },
+    "R9.4": { "status": "unverified", "evidence": null }
+  },
+  "scenario_evidence": {
+    "offline_operation": { "status": "unmeasured", "load_class": "fixture", "population": 1, "samples": 0, "unknown_count": null, "coverage_ppm": null, "evidence": null },
+    "public_private_separation": { "status": "unmeasured", "load_class": "fixture", "population": 1, "samples": 0, "unknown_count": null, "coverage_ppm": null, "evidence": null },
+    "realistic_agent_tasks": { "status": "unmeasured", "load_class": "fixture", "population": 1, "samples": 0, "unknown_count": null, "coverage_ppm": null, "evidence": null },
+    "documentation_impact": { "status": "unmeasured", "load_class": "fixture", "population": 1, "samples": 0, "unknown_count": null, "coverage_ppm": null, "evidence": null },
+    "ci_selection_fallback": { "status": "unmeasured", "load_class": "fixture", "population": 1, "samples": 0, "unknown_count": null, "coverage_ppm": null, "evidence": null },
+    "interrupted_distillation": { "status": "unmeasured", "load_class": "fixture", "population": 1, "samples": 0, "unknown_count": null, "coverage_ppm": null, "evidence": null },
+    "stale_authority": { "status": "unmeasured", "load_class": "fixture", "population": 1, "samples": 0, "unknown_count": null, "coverage_ppm": null, "evidence": null },
+    "cross_worktree_isolation": { "status": "unmeasured", "load_class": "fixture", "population": 1, "samples": 0, "unknown_count": null, "coverage_ppm": null, "evidence": null },
+    "hot_domains": { "status": "unmeasured", "load_class": "fixture", "population": 1, "samples": 0, "unknown_count": null, "coverage_ppm": null, "evidence": null },
+    "active_agents_100": { "status": "unmeasured", "load_class": "simulated", "population": 100, "samples": 0, "unknown_count": null, "coverage_ppm": null, "evidence": null },
+    "active_agents_250": { "status": "unmeasured", "load_class": "simulated", "population": 250, "samples": 0, "unknown_count": null, "coverage_ppm": null, "evidence": null },
+    "active_agents_500": { "status": "unmeasured", "load_class": "simulated", "population": 500, "samples": 0, "unknown_count": null, "coverage_ppm": null, "evidence": null },
+    "participants_1000": { "status": "unmeasured", "load_class": "simulated", "population": 1000, "samples": 0, "unknown_count": null, "coverage_ppm": null, "evidence": null },
+    "constrained_cpu_memory_disk": { "status": "unmeasured", "load_class": "fixture", "population": 1, "samples": 0, "unknown_count": null, "coverage_ppm": null, "evidence": null },
+    "quality_regression_rejected": { "status": "unmeasured", "load_class": "fixture", "population": 1, "samples": 0, "unknown_count": null, "coverage_ppm": null, "evidence": null },
+    "inconclusive_comparison_blocked": { "status": "unmeasured", "load_class": "fixture", "population": 1, "samples": 0, "unknown_count": null, "coverage_ppm": null, "evidence": null },
+    "partial_failure_stops": { "status": "unmeasured", "load_class": "fixture", "population": 1, "samples": 0, "unknown_count": null, "coverage_ppm": null, "evidence": null },
+    "independent_actual_sessions": { "status": "unmeasured", "load_class": "actual", "population": 1, "samples": 0, "unknown_count": null, "coverage_ppm": null, "evidence": null }
+  },
+  "release_identities": {
+    "aethyme": { "cli_version": null, "engine_version": null, "artifact_sha256": null, "schema_version": null, "evidence": null },
+    "chau7": { "version": null, "artifact_sha256": null, "consumer_contract_version": null, "evidence": null }
+  },
+  "cohort_evidence": [
+    {
+      "package": "aethyme",
+      "cohort": "discovery_only",
+      "artifact_sha256": null,
+      "observation": { "window_id": null, "started_at": null, "ended_at": null, "full_windows": 0, "actual_sessions": 0, "paired_samples": 0, "uncertainty_method": null, "confidence_level": null, "task_success_lower_delta_pp": null, "required_evidence_recall_lower_delta_pp": null, "p95_latency_ratio_upper": null, "p99_latency_ratio_upper": null, "token_ratio": null, "cost_ratio": null, "duration_ratio": null, "quality_gain_pp": null, "resource_profile_id": null, "resource_profile_evidence": null, "cpu_peak_ratio": null, "memory_peak_ratio": null, "disk_peak_ratio": null, "io_peak_ratio": null, "required_case_coverage_ppm": null, "required_case_unknown_count": null, "stop_conditions_triggered": null, "evidence": null },
+      "promotion": { "status": "unmeasured", "target": "advisory", "evidence": null },
+      "rollback": { "status": "unmeasured", "operator": null, "evidence": null },
+      "stop_conditions_review": { "status": "unmeasured", "evidence": null }
+    },
+    {
+      "package": "aethyme",
+      "cohort": "advisory",
+      "artifact_sha256": null,
+      "observation": { "window_id": null, "started_at": null, "ended_at": null, "full_windows": 0, "actual_sessions": 0, "paired_samples": 0, "uncertainty_method": null, "confidence_level": null, "task_success_lower_delta_pp": null, "required_evidence_recall_lower_delta_pp": null, "p95_latency_ratio_upper": null, "p99_latency_ratio_upper": null, "token_ratio": null, "cost_ratio": null, "duration_ratio": null, "quality_gain_pp": null, "resource_profile_id": null, "resource_profile_evidence": null, "cpu_peak_ratio": null, "memory_peak_ratio": null, "disk_peak_ratio": null, "io_peak_ratio": null, "required_case_coverage_ppm": null, "required_case_unknown_count": null, "stop_conditions_triggered": null, "evidence": null },
+      "promotion": { "status": "unmeasured", "target": "governed", "evidence": null },
+      "rollback": { "status": "unmeasured", "operator": null, "evidence": null },
+      "stop_conditions_review": { "status": "unmeasured", "evidence": null }
+    },
+    {
+      "package": "aethyme",
+      "cohort": "governed",
+      "artifact_sha256": null,
+      "observation": { "window_id": null, "started_at": null, "ended_at": null, "full_windows": 0, "actual_sessions": 0, "paired_samples": 0, "uncertainty_method": null, "confidence_level": null, "task_success_lower_delta_pp": null, "required_evidence_recall_lower_delta_pp": null, "p95_latency_ratio_upper": null, "p99_latency_ratio_upper": null, "token_ratio": null, "cost_ratio": null, "duration_ratio": null, "quality_gain_pp": null, "resource_profile_id": null, "resource_profile_evidence": null, "cpu_peak_ratio": null, "memory_peak_ratio": null, "disk_peak_ratio": null, "io_peak_ratio": null, "required_case_coverage_ppm": null, "required_case_unknown_count": null, "stop_conditions_triggered": null, "evidence": null },
+      "promotion": { "status": "unmeasured", "target": "default_enablement", "evidence": null },
+      "rollback": { "status": "unmeasured", "operator": null, "evidence": null },
+      "stop_conditions_review": { "status": "unmeasured", "evidence": null }
+    },
+    {
+      "package": "chau7",
+      "cohort": "discovery_only",
+      "artifact_sha256": null,
+      "observation": { "window_id": null, "started_at": null, "ended_at": null, "full_windows": 0, "actual_sessions": 0, "paired_samples": 0, "uncertainty_method": null, "confidence_level": null, "task_success_lower_delta_pp": null, "required_evidence_recall_lower_delta_pp": null, "p95_latency_ratio_upper": null, "p99_latency_ratio_upper": null, "token_ratio": null, "cost_ratio": null, "duration_ratio": null, "quality_gain_pp": null, "resource_profile_id": null, "resource_profile_evidence": null, "cpu_peak_ratio": null, "memory_peak_ratio": null, "disk_peak_ratio": null, "io_peak_ratio": null, "required_case_coverage_ppm": null, "required_case_unknown_count": null, "stop_conditions_triggered": null, "evidence": null },
+      "promotion": { "status": "unmeasured", "target": "advisory", "evidence": null },
+      "rollback": { "status": "unmeasured", "operator": null, "evidence": null },
+      "stop_conditions_review": { "status": "unmeasured", "evidence": null }
+    },
+    {
+      "package": "chau7",
+      "cohort": "advisory",
+      "artifact_sha256": null,
+      "observation": { "window_id": null, "started_at": null, "ended_at": null, "full_windows": 0, "actual_sessions": 0, "paired_samples": 0, "uncertainty_method": null, "confidence_level": null, "task_success_lower_delta_pp": null, "required_evidence_recall_lower_delta_pp": null, "p95_latency_ratio_upper": null, "p99_latency_ratio_upper": null, "token_ratio": null, "cost_ratio": null, "duration_ratio": null, "quality_gain_pp": null, "resource_profile_id": null, "resource_profile_evidence": null, "cpu_peak_ratio": null, "memory_peak_ratio": null, "disk_peak_ratio": null, "io_peak_ratio": null, "required_case_coverage_ppm": null, "required_case_unknown_count": null, "stop_conditions_triggered": null, "evidence": null },
+      "promotion": { "status": "unmeasured", "target": "governed", "evidence": null },
+      "rollback": { "status": "unmeasured", "operator": null, "evidence": null },
+      "stop_conditions_review": { "status": "unmeasured", "evidence": null }
+    },
+    {
+      "package": "chau7",
+      "cohort": "governed",
+      "artifact_sha256": null,
+      "observation": { "window_id": null, "started_at": null, "ended_at": null, "full_windows": 0, "actual_sessions": 0, "paired_samples": 0, "uncertainty_method": null, "confidence_level": null, "task_success_lower_delta_pp": null, "required_evidence_recall_lower_delta_pp": null, "p95_latency_ratio_upper": null, "p99_latency_ratio_upper": null, "token_ratio": null, "cost_ratio": null, "duration_ratio": null, "quality_gain_pp": null, "resource_profile_id": null, "resource_profile_evidence": null, "cpu_peak_ratio": null, "memory_peak_ratio": null, "disk_peak_ratio": null, "io_peak_ratio": null, "required_case_coverage_ppm": null, "required_case_unknown_count": null, "stop_conditions_triggered": null, "evidence": null },
+      "promotion": { "status": "unmeasured", "target": "default_enablement", "evidence": null },
+      "rollback": { "status": "unmeasured", "operator": null, "evidence": null },
+      "stop_conditions_review": { "status": "unmeasured", "evidence": null }
+    }
+  ],
+  "policy_signoff": { "status": "pending", "reviewer": null, "role": null, "signed_at": null, "matrix_sha256": null, "evidence": null }
+}

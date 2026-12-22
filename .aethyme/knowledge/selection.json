@@ -1,0 +1,574 @@
+{
+  "documents": [
+    {
+      "first": 86,
+      "id": "document_broker-submit_QN8YTAP8RV",
+      "language": "en",
+      "last": 94,
+      "path": "docs/aethyme-local-agent-broker.md",
+      "references": [
+        "broker-flow"
+      ],
+      "slug": "broker-submit",
+      "title": "Broker submit verifies changes and pull requests land them"
+    },
+    {
+      "first": 194,
+      "id": "document_broker-flow_Z7NYS0NN0H",
+      "language": "en",
+      "last": 218,
+      "path": "README.md",
+      "references": [
+        "navigation",
+        "status"
+      ],
+      "slug": "broker-flow",
+      "title": "Coordinate a task and merge a verified broker session"
+    },
+    {
+      "first": 5,
+      "id": "document_status_SYWWSDZCGE",
+      "language": "en",
+      "last": 29,
+      "path": "packages/aethyme/docs/architecture/broker-inspection-json.md",
+      "references": [
+        "deferred-checks"
+      ],
+      "slug": "status",
+      "title": "Broker status and coordination across agents"
+    },
+    {
+      "first": 31,
+      "id": "document_deferred-checks_PK8FAJB372",
+      "language": "en",
+      "last": 48,
+      "path": "packages/aethyme/docs/architecture/broker-inspection-json.md",
+      "references": [],
+      "slug": "deferred-checks",
+      "title": "Interpreting deferred checks and uninspected sessions"
+    },
+    {
+      "first": 220,
+      "id": "document_navigation_2E9ZF340SR",
+      "language": "en",
+      "last": 226,
+      "path": "README.md",
+      "references": [],
+      "slug": "navigation",
+      "title": "Explore and degraded graph results"
+    },
+    {
+      "first": 1,
+      "id": "document_product_VJVPMPHQVC",
+      "language": "en",
+      "last": 23,
+      "path": "README.md",
+      "references": [
+        "architecture",
+        "broker-flow"
+      ],
+      "slug": "product",
+      "title": "Aethyme product goals and local-first coordination"
+    },
+    {
+      "first": 255,
+      "id": "document_architecture_DHQ23ASC32",
+      "language": "en",
+      "last": 272,
+      "path": "README.md",
+      "references": [
+        "testing"
+      ],
+      "slug": "architecture",
+      "title": "Component responsibilities in the native Rust workspace"
+    },
+    {
+      "first": 146,
+      "id": "document_enrollment_H9RZHB4931",
+      "language": "en",
+      "last": 166,
+      "path": "README.md",
+      "references": [
+        "runtime"
+      ],
+      "slug": "enrollment",
+      "title": "Deploy and verify shared repository policy"
+    },
+    {
+      "first": 10,
+      "id": "document_testing_TVJ6T8B020",
+      "language": "en",
+      "last": 36,
+      "path": "packages/aethyme/docs/guides/testing.md",
+      "references": [],
+      "slug": "testing",
+      "title": "Resource limits and focused Rust test commands"
+    },
+    {
+      "first": 20,
+      "id": "document_runtime_PGWDQ8SX1F",
+      "language": "en",
+      "last": 44,
+      "path": "packages/aethyme/docs/guides/local-v3-dogfooding.md",
+      "references": [
+        "broker-submit"
+      ],
+      "slug": "runtime",
+      "title": "Safe deployment of the CLI and engine pair for dogfooding"
+    },
+    {
+      "first": 50,
+      "id": "document_inventory_22GHM3FAWJ",
+      "language": "en",
+      "last": 60,
+      "path": "packages/aethyme/docs/architecture/broker-inspection-json.md",
+      "references": [
+        "deferred-checks"
+      ],
+      "slug": "inventory",
+      "title": "Check unfinished worktrees for unique work before cleanup"
+    },
+    {
+      "first": 46,
+      "id": "document_dogfood_8ZYKB6ZW6A",
+      "language": "en",
+      "last": 58,
+      "path": "packages/aethyme/docs/guides/local-v3-dogfooding.md",
+      "references": [
+        "runtime",
+        "status"
+      ],
+      "slug": "dogfood",
+      "title": "Verify local trial binaries and retain advisory capture evidence"
+    },
+    {
+      "first": 32,
+      "id": "document_lease-policy_D6G0F8WVBF",
+      "language": "en",
+      "last": 39,
+      "path": "README.md",
+      "references": [
+        "broker-flow",
+        "status"
+      ],
+      "slug": "lease-policy",
+      "title": "Shared path claims, advisory leases and concurrent edits"
+    },
+    {
+      "first": 57,
+      "id": "document_context_ZD3T4EMJGS",
+      "language": "en",
+      "last": 74,
+      "path": "packages/aethyme/docs/architecture/knowledge-service.md",
+      "references": [
+        "brief"
+      ],
+      "slug": "context",
+      "title": "Automatic task context and agent hooks"
+    },
+    {
+      "first": 266,
+      "id": "document_curation_KQY1T8P9E4",
+      "language": "en",
+      "last": 306,
+      "path": "packages/aethyme/docs/architecture/knowledge-service.md",
+      "references": [
+        "brief"
+      ],
+      "slug": "curation",
+      "title": "Publish and refresh a selection of public source passages"
+    },
+    {
+      "first": 342,
+      "id": "document_brief_ENQ11Y6KJY",
+      "language": "en",
+      "last": 355,
+      "path": "packages/aethyme/docs/architecture/knowledge-service.md",
+      "references": [
+        "curation"
+      ],
+      "slug": "brief",
+      "title": "Read a short task brief and follow its pinned citations"
+    },
+    {
+      "first": 185,
+      "home": "agent-experience",
+      "id": "capability_minimal-task-context_KA6WKWGTPT",
+      "kind": "capability",
+      "language": "en",
+      "last": 210,
+      "path": "docs/product-surface.md",
+      "references": [
+        "context",
+        "product",
+        "status"
+      ],
+      "slug": "minimal-task-context",
+      "title": "Reduce repeated discovery with session deltas and bounded failure context"
+    },
+    {
+      "first": 30,
+      "home": "broker",
+      "id": "decision_vendor-neutral-session_VXZ2XDQH43",
+      "kind": "decision",
+      "language": "en",
+      "last": 51,
+      "path": "docs/aethyme-local-agent-broker.md",
+      "references": [
+        "architecture",
+        "broker-flow"
+      ],
+      "slug": "vendor-neutral-session",
+      "title": "Worktree and branch identify a session across agent vendors"
+    },
+    {
+      "first": 129,
+      "home": "delivery",
+      "id": "requirement_semantic-gate-boundary_MVS53PG3DW",
+      "kind": "requirement",
+      "language": "en",
+      "last": 145,
+      "path": "docs/aethyme-local-agent-broker.md",
+      "references": [
+        "broker-submit",
+        "navigation"
+      ],
+      "slug": "semantic-gate-boundary",
+      "title": "Path triggers select gates even when the code graph is stale"
+    },
+    {
+      "first": 212,
+      "home": "delivery",
+      "id": "decision_review-routing-policy_BFBE83BPW8",
+      "kind": "decision",
+      "language": "en",
+      "last": 237,
+      "path": "docs/product-surface.md",
+      "references": [
+        "broker-flow",
+        "vendor-neutral-session"
+      ],
+      "slug": "review-routing-policy",
+      "title": "Opt-in review routing leaves transport to the caller"
+    },
+    {
+      "first": 19,
+      "home": "delivery",
+      "id": "requirement_merge-evidence-scope_PTM4TW3VFY",
+      "kind": "requirement",
+      "language": "en",
+      "last": 36,
+      "path": "packages/aethyme/docs/guides/merge-acceptance.md",
+      "references": [
+        "broker-submit",
+        "review-routing-policy"
+      ],
+      "slug": "merge-evidence-scope",
+      "title": "Required reviews bind the live head and configured base"
+    },
+    {
+      "first": 38,
+      "home": "delivery",
+      "id": "requirement_merge-provider-boundary_7PDFK1DEBY",
+      "kind": "requirement",
+      "language": "en",
+      "last": 55,
+      "path": "packages/aethyme/docs/guides/merge-acceptance.md",
+      "references": [
+        "merge-evidence-scope",
+        "semantic-gate-boundary"
+      ],
+      "slug": "merge-provider-boundary",
+      "title": "Merge receipts bind provider commits and the simulated tree"
+    },
+    {
+      "first": 7,
+      "home": "broker",
+      "id": "requirement_json-compatibility_DH3V5VNX2Y",
+      "kind": "requirement",
+      "language": "en",
+      "last": 35,
+      "path": "docs/json-contracts.md",
+      "references": [
+        "broker-submit",
+        "status"
+      ],
+      "slug": "json-compatibility",
+      "title": "Seven stable broker JSON contracts evolve additively"
+    },
+    {
+      "first": 71,
+      "home": "broker",
+      "id": "requirement_explicit-preparation_1AZG3MWQEN",
+      "kind": "requirement",
+      "language": "en",
+      "last": 103,
+      "path": "packages/aethyme/docs/guides/broker-workflows.md",
+      "references": [
+        "broker-flow",
+        "testing"
+      ],
+      "slug": "explicit-preparation",
+      "title": "Install declared dependencies explicitly in each worktree"
+    },
+    {
+      "first": 5,
+      "home": "quality",
+      "id": "decision_readiness-quality-boundary_SW8MRDYAFQ",
+      "kind": "decision",
+      "language": "en",
+      "last": 14,
+      "path": "packages/aethyme/docs/guides/quality-inspection.md",
+      "references": [
+        "product",
+        "status"
+      ],
+      "slug": "readiness-quality-boundary",
+      "title": "Operational readiness and advisory content quality have separate checks"
+    },
+    {
+      "first": 31,
+      "home": "agent-experience",
+      "id": "requirement_public-read-boundary_S4918BJ5M5",
+      "kind": "requirement",
+      "language": "en",
+      "last": 41,
+      "path": "packages/aethyme/docs/architecture/knowledge-discovery.md",
+      "references": [
+        "context",
+        "curation"
+      ],
+      "slug": "public-read-boundary",
+      "title": "Separate public citations from private local discovery"
+    },
+    {
+      "first": 8,
+      "home": "agent-experience",
+      "id": "requirement_source-change-review_0WF0B0ZHVY",
+      "kind": "requirement",
+      "language": "en",
+      "last": 12,
+      "path": "packages/aethyme/docs/architecture/knowledge-acceptance.md",
+      "references": [
+        "public-read-boundary"
+      ],
+      "slug": "source-change-review",
+      "title": "When changed files require a knowledge review"
+    },
+    {
+      "first": 16,
+      "home": "agent-experience",
+      "id": "component_passage-review_G2HNJVP9XM",
+      "implements": [
+        "source-change-review"
+      ],
+      "kind": "component",
+      "language": "en",
+      "last": 19,
+      "path": "packages/aethyme/docs/architecture/knowledge-acceptance.md",
+      "references": [],
+      "slug": "passage-review",
+      "title": "Passage review"
+    },
+    {
+      "first": 23,
+      "home": "delivery",
+      "id": "requirement_source-ratification_AFNHC8PW5T",
+      "kind": "requirement",
+      "language": "en",
+      "last": 27,
+      "path": "packages/aethyme/docs/architecture/knowledge-acceptance.md",
+      "references": [
+        "public-read-boundary"
+      ],
+      "slug": "source-ratification",
+      "title": "Signed ratification of a product requirement or decision"
+    },
+    {
+      "first": 31,
+      "home": "delivery",
+      "id": "component_editorial-service_4YT5FXRXPY",
+      "implements": [
+        "source-ratification"
+      ],
+      "kind": "component",
+      "language": "en",
+      "last": 34,
+      "path": "packages/aethyme/docs/architecture/knowledge-acceptance.md",
+      "references": [],
+      "slug": "editorial-service",
+      "title": "Editorial service"
+    },
+    {
+      "first": 38,
+      "home": "quality",
+      "id": "requirement_retrieval-evidence_B7B05ZKEM0",
+      "kind": "requirement",
+      "language": "en",
+      "last": 41,
+      "path": "packages/aethyme/docs/architecture/knowledge-acceptance.md",
+      "references": [
+        "readiness-quality-boundary"
+      ],
+      "slug": "retrieval-evidence",
+      "title": "Retrieval evidence"
+    },
+    {
+      "first": 45,
+      "home": "quality",
+      "id": "component_retrieval-monitor_YHZMFSAWEY",
+      "implements": [
+        "retrieval-evidence"
+      ],
+      "kind": "component",
+      "language": "en",
+      "last": 48,
+      "path": "packages/aethyme/docs/architecture/knowledge-acceptance.md",
+      "references": [],
+      "slug": "retrieval-monitor",
+      "title": "Retrieval monitor"
+    },
+    {
+      "first": 5,
+      "home": "agent-experience",
+      "id": "document_reading-room_2X44NZ1R4T",
+      "language": "en",
+      "last": 10,
+      "path": "packages/aethyme/docs/guides/reading-room.md",
+      "references": [
+        "public-read-boundary",
+        "reader-navigation"
+      ],
+      "slug": "reading-room",
+      "title": "What is the Reading Room and how do I open it in Chau7 Next?"
+    },
+    {
+      "first": 14,
+      "home": "agent-experience",
+      "id": "document_reader-navigation_EQN5QWA6ZJ",
+      "language": "en",
+      "last": 19,
+      "path": "packages/aethyme/docs/guides/reading-room.md",
+      "references": [
+        "brief"
+      ],
+      "slug": "reader-navigation",
+      "title": "Search, open, bookmark and review sources in Chau7"
+    },
+    {
+      "first": 23,
+      "home": "agent-experience",
+      "id": "document_reader-correction_0WXP23Y2AE",
+      "language": "en",
+      "last": 28,
+      "path": "packages/aethyme/docs/guides/reading-room.md",
+      "references": [
+        "editorial-service",
+        "signed-review"
+      ],
+      "slug": "reader-correction",
+      "title": "How to propose a correction in the isolated editor"
+    },
+    {
+      "first": 32,
+      "home": "delivery",
+      "id": "document_signed-review_6DV46B8XSA",
+      "language": "en",
+      "last": 37,
+      "path": "packages/aethyme/docs/guides/reading-room.md",
+      "references": [
+        "review-signature",
+        "source-ratification"
+      ],
+      "slug": "signed-review",
+      "title": "How to submit, ratify or return a rule for human review"
+    },
+    {
+      "first": 41,
+      "home": "quality",
+      "id": "document_reading-metrics_X2FGX0E6NM",
+      "language": "en",
+      "last": 46,
+      "path": "packages/aethyme/docs/guides/reading-room.md",
+      "references": [
+        "retrieval-evidence",
+        "retrieval-monitor"
+      ],
+      "slug": "reading-metrics",
+      "title": "Interpret precision, recall and grounding in Timing and quality"
+    },
+    {
+      "first": 76,
+      "home": "agent-experience",
+      "id": "document_hook-refresh_CHG2Q6A7WY",
+      "language": "en",
+      "last": 89,
+      "path": "packages/aethyme/docs/architecture/knowledge-service.md",
+      "references": [
+        "context"
+      ],
+      "slug": "hook-refresh",
+      "title": "When hook context is replaced, appended or suppressed"
+    },
+    {
+      "first": 91,
+      "home": "quality",
+      "id": "document_context-delivery_54273QWNH2",
+      "language": "en",
+      "last": 105,
+      "path": "packages/aethyme/docs/architecture/knowledge-service.md",
+      "references": [
+        "hook-refresh"
+      ],
+      "slug": "context-delivery",
+      "title": "Measure emitted context and diagnose missing hook deliveries"
+    },
+    {
+      "first": 371,
+      "home": "delivery",
+      "id": "document_review-signature_HTXBKD5V98",
+      "language": "en",
+      "last": 380,
+      "path": "packages/aethyme/docs/architecture/knowledge-service.md",
+      "references": [
+        "editorial-service"
+      ],
+      "slug": "review-signature",
+      "title": "Verify the detached human approval statement and signer"
+    },
+    {
+      "first": 384,
+      "home": "agent-experience",
+      "id": "document_domain-selection_9D160QGEQB",
+      "language": "en",
+      "last": 391,
+      "path": "packages/aethyme/docs/architecture/knowledge-service.md",
+      "references": [
+        "curation"
+      ],
+      "slug": "domain-selection",
+      "title": "Select subdomains and link components to requirements"
+    }
+  ],
+  "domain": "aethyme",
+  "domain_id": "domain_aethyme_466H571BY6",
+  "subdomains": [
+    {
+      "id": "domain_broker_CKKTKC8RPG",
+      "slug": "broker"
+    },
+    {
+      "id": "domain_delivery_QSRFKW2FJ0",
+      "parent": "broker",
+      "slug": "delivery"
+    },
+    {
+      "id": "domain_agent-experience_CCWMB97V41",
+      "slug": "agent-experience"
+    },
+    {
+      "id": "domain_quality_BXP1FKYZ13",
+      "slug": "quality"
+    }
+  ]
+}
