@@ -1479,16 +1479,14 @@ fn retain_snapshot_inner(
     let mut content_bytes: u64 = 0;
     // Blobs verified and published by this capture, remembered below.
     let mut learned = Vec::new();
+    let unseen = tree
+        .iter()
+        .map(|entry| entry.oid.as_str())
+        .filter(|oid| !published.contains_key(*oid))
+        .collect();
+    published.extend(blob_cache::lookup(store, format, &unseen)?);
     for (index, entry) in tree.iter().enumerate() {
         before_blob(index)?;
-        let cached = if published.contains_key(&entry.oid) {
-            None
-        } else {
-            blob_cache::lookup(store, format, &entry.oid)?
-        };
-        if let Some(blob) = cached {
-            published.insert(entry.oid.clone(), blob);
-        }
         let (content, size) = if let Some(published_blob) = published.get(&entry.oid) {
             *published_blob
         } else {
@@ -2660,6 +2658,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     mod cache_tests;
+    mod verify_tests;
 
     fn git_in(repo: &Path, args: &[&str]) -> String {
         let output = Command::new("git")

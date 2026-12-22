@@ -8107,7 +8107,8 @@ read path. A damaged
 object is an error, as before. The cache decides no digest the read path would
 not: a Git object ID names its bytes.
 
-- Span `collaboration_archive_blob_cache_lookup`: one per tree entry not already seen in this capture, including the presence check.
+- Span `collaboration_archive_blob_cache_lookup`: one per capture since 2026-12-22, including the presence check. Before that, one per tree entry not already seen in this capture, so older counts are about 3,800 per submit.
+- Span `collaboration_archive_blob_cache_verify` (since 2026-12-22), inside the lookup: hashing the content objects, shared by at most four workers. The rest of the lookup is the database.
 - Span `collaboration_archive_blob_cache_write`: the batched insert, once per capture that learned blobs.
 - Counters `collaboration_archive_blob_cached` (hits) and `collaboration_archive_blob_cache_stale` (rows dropped).
 - `collaboration_archive_blob` now counts only blobs actually read from Git; `collaboration_archive_blob_reused` only those found already archived after a read.
