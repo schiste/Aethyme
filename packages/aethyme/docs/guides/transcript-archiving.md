@@ -240,18 +240,33 @@ When an archive is moved away by something else (for example
 `codex unarchive`), its index row stops counting at once and is dropped by
 the next pass.
 
+## What a pass reads
+
+More links can only add a reason to keep a transcript. A pass therefore first
+judges old transcripts by the links already in the index, then by their last
+record, then by the processes running now. Only if one is left over is every
+source of links searched (`link_discovery: full`). When none is left, the pass only records which files
+live session holders have open (`live_holders_only`), because that is lost when
+they end. A full search still runs at least once an hour. A transcript with
+both a recent last record and an open session is counted as `session_open`.
+
 ## Telemetry
 
 Each pass records phase timings (`transcripts_scan`,
-`transcripts_inactivity` (the modification-time and tail-record tests),
+`transcripts_known_links` (old transcripts judged by the links already in
+the index),
+`transcripts_inactivity` (the last-record test),
+`transcripts_process_check` (open files and running agents),
 `transcripts_linkage` with its parts `transcripts_linkage_cwds`,
-`transcripts_linkage_databases`, `transcripts_linkage_backfill` and
+`transcripts_linkage_databases` (of which `transcripts_linkage_registry`
+reads the worktree registry), `transcripts_linkage_backfill` and
 `transcripts_linkage_live_holders`, `transcripts_judge`,
 `transcripts_open_check`, `transcripts_compress`, `transcripts_verify`,
 `transcripts_archive`, `transcripts_total`) into the background worker's
 command-metrics row, appends one line to
 `<host state>/transcripts/runs.jsonl` (with `enabled_source`,
-`first_run_gate`, `record_tails_read`, `scan_entries_listed`,
+`first_run_gate`, `record_tails_read`, `kept_by_known_links`,
+`kept_by_processes`, `link_discovery`, `scan_entries_listed`,
 `scan_entries_stated`, eligible count and bytes, archived
 count, bytes in and out, skips by reason, and the open-file counters
 `open_listings` (observations taken), `open_observation_refreshes`,

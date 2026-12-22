@@ -861,6 +861,141 @@ fn linked_open_sessions_and_present_checkouts_never_archive() {
     assert!(!source.exists());
 }
 
+/// A transcript that known links keep costs no tail read and no search for
+/// more links, and the verdict is the one a full pass gives.
+#[test]
+fn known_links_decide_before_tails_and_link_discovery() {
+    let host = Host::new();
+    let repository = Repository::new(&host, UUID, "open");
+    let source = host.codex_transcript(UUID, &repository.root);
+    let config = enabled(vec![Provider::Codex]);
+    let mut open = probe(Vec::new());
+    let mut run_at = |now_ms: i64| {
+        pass_at(
+            &host,
+            &config,
+            apply(),
+            &mut open,
+            &mut FakeAgents::none(),
+            &mut NoHooks,
+            now_ms,
+        )
+    };
+    let summary = |report: &run::RunReport| {
+        (
+            report.link_discovery,
+            report.kept_by_known_links,
+            report.record_tails_read,
+        )
+    };
+    let hour = i64::try_from(run::FULL_DISCOVERY_INTERVAL.as_millis()).unwrap();
+
+    // Nothing is known yet: the pass finds the link itself.
+    let first = run_at(later());
+    assert_eq!(summary(&first), ("full", 0, 1), "{first:?}");
+    let second = run_at(later() + 1);
+    assert_eq!(summary(&second), ("live_holders_only", 1, 0), "{second:?}");
+    assert_eq!(first.skipped, second.skipped);
+    let hourly = run_at(later() + hour);
+    assert_eq!(summary(&hourly), ("full", 1, 0), "{hourly:?}");
+
+    // Once the link stops keeping it, everything is read again.
+    repository.set_cleanup_state("closed");
+    fs::remove_dir_all(&repository.checkout).unwrap();
+    let last = run_at(later() + hour + 1);
+    assert_eq!(summary(&last), ("full", 0, 1), "{last:?}");
+    assert_eq!(last.archived.len(), 1, "{last:?}");
+    assert!(!source.exists());
+}
+
+/// A transcript that a process keeps needs no search for links either, and
+/// one it lets go of is archived by the next pass.
+#[test]
+fn a_transcript_kept_by_a_process_starts_no_link_discovery() {
+    let host = Host::new();
+    let source = host.codex_transcript(UUID, &host.root);
+    let config = enabled(vec![Provider::Codex]);
+    let run_with = |open: Vec<PathBuf>, now_ms: i64| {
+        pass_at(
+            &host,
+            &config,
+            apply(),
+            &mut probe(open),
+            &mut FakeAgents::none(),
+            &mut NoHooks,
+            now_ms,
+        )
+    };
+    let first = run_with(vec![source.clone()], later());
+    assert_eq!(first.link_discovery, "full", "{first:?}");
+    let second = run_with(vec![source.clone()], later() + 1);
+    assert_eq!(second.link_discovery, "live_holders_only", "{second:?}");
+    assert_eq!(second.kept_by_processes, 1, "{second:?}");
+    assert_eq!(second.skipped.get("open_by_process"), Some(&1));
+    let released = run_with(Vec::new(), later() + 2);
+    assert_eq!(released.link_discovery, "full", "{released:?}");
+    assert_eq!(released.archived.len(), 1, "{released:?}");
+}
+
+/// Links to files a live holder has open exist only while it runs, so the
+/// short pass still records them.
+#[test]
+fn a_pass_with_nothing_to_judge_still_links_live_holders() {
+    let host = Host::new();
+    let repository = Repository::new(&host, UUID, "open");
+    host.codex_transcript(UUID, &repository.root);
+    let config = enabled(vec![Provider::Codex]);
+    let mut open = probe(Vec::new());
+    pass(&host, &config, apply(), &mut open, &mut NoHooks);
+
+    let conn = rusqlite::Connection::open(&repository.db).unwrap();
+    conn.execute(
+        "INSERT INTO events (schema_version, ts, kind, session_id, payload_json)
+         VALUES (1, 0, ?1, 7, ?2)",
+        rusqlite::params![
+            crate::events::SESSION_HOLDER_BOUND,
+            serde_json::json!({"pid": 4242, "command": "codex app-server"}).to_string()
+        ],
+    )
+    .unwrap();
+    let other = host.codex_transcript(OTHER_UUID, &repository.root);
+    set_modified_ms(&other, later());
+    let mut open = probe(vec![other.clone()]);
+    let report = pass(&host, &config, apply(), &mut open, &mut NoHooks);
+    assert_eq!(report.link_discovery, "live_holders_only", "{report:?}");
+    let index = Index::open(&host.environment.host_dir).unwrap();
+    assert_eq!(
+        index.links_for(Some(OTHER_UUID), &other).unwrap(),
+        vec![(repository.db.clone(), 7)]
+    );
+}
+
+#[test]
+fn known_databases_are_listed_once_each_in_order() {
+    let host = Host::new();
+    let index = Index::open(&host.environment.host_dir).unwrap();
+    assert!(index.known_broker_dbs().unwrap().is_empty());
+    for name in ["/c", "/a", "/b", "/a"] {
+        for session_id in 1..4 {
+            let link = super::index::Link {
+                broker_db: PathBuf::from(name),
+                session_id,
+                agent_session_id: Some(UUID.into()),
+                transcript_path: None,
+                source: "holder_command",
+            };
+            index.add_link(&link, 0).unwrap();
+        }
+    }
+    // One name has a cursor and links, one only a cursor.
+    index.set_backfill_cursor(Path::new("/b"), 1).unwrap();
+    index.set_backfill_cursor(Path::new("/d"), 1).unwrap();
+    assert_eq!(
+        index.known_broker_dbs().unwrap(),
+        ["/a", "/b", "/c", "/d"].map(PathBuf::from)
+    );
+}
+
 #[test]
 fn backfill_reads_holder_commands_once() {
     let host = Host::new();
@@ -1787,10 +1922,11 @@ fn one_observation_serves_every_transcript_while_it_is_young() {
     );
     assert_eq!(report.open_observation_refreshes, 0);
     assert_eq!(report.removal_batches, 1);
-    // Judged once when eligibility is decided and once when archiving
-    // starts against the shared observation, then once each at removal.
-    assert_eq!(report.open_files_judged, 15, "{report:?}");
-    assert_eq!(report.open_files_judged_max_per_observation, 10);
+    // Judged before link discovery, when eligibility is decided and when
+    // archiving starts against the shared observation, then once each at
+    // removal.
+    assert_eq!(report.open_files_judged, 20, "{report:?}");
+    assert_eq!(report.open_files_judged_max_per_observation, 15);
     assert_eq!(report.removals_refused_changed, 0);
     for source in &sources {
         assert!(!source.exists());
