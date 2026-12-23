@@ -545,7 +545,7 @@ jobs:
   # only so that it never takes a macOS runner from either. It starts only when
   # both succeeded: GitHub cancels a build no macOS runner picked up in 15
   # minutes, and a job can be rerun only once its run is over, so tests started
-  # after a cancelled build held up its rerun (52 minutes and more on v0.8.285).
+  # after a cancelled build held up its rerun (by 66 minutes on v0.8.285).
   # Rerunning the build starts them. Publication does not wait for it; it is no
   # release gate.
   macos-tests:
