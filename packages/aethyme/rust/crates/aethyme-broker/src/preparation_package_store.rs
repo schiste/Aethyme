@@ -134,7 +134,17 @@ impl RuntimeIdentity {
 }
 
 /// How long one runtime probe may run before its process group is killed.
-pub(crate) const RUNTIME_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+///
+/// A probe cut off here makes the preparation skip the shared snapshot and
+/// the next one start over, so the limit must be far above what a healthy
+/// probe takes on a busy host. At 5 s, `pnpm --version` on an overloaded Mac
+/// was cut off often enough that 44 of 362 dependency installs in one day
+/// ran without the snapshot (median 313 s instead of 79 s) and 19 checkouts
+/// were prepared again, which kept the host overloaded.
+pub(crate) const RUNTIME_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// A probe slower than this is counted, to show how often the host is that
+/// busy. It was the limit until 2026-12-23.
+pub(crate) const RUNTIME_PROBE_SLOW: std::time::Duration = std::time::Duration::from_secs(5);
 /// The most standard output read from one probe; more is a failure.
 const RUNTIME_PROBE_MAX_OUTPUT: usize = 64 * 1024;
 /// After the probe exits, how long its output pipe may stay open (held by a
@@ -1009,6 +1019,8 @@ mod tests {
         assert_eq!(first.summary.as_deref(), Some("v1.2.3"));
         assert_eq!(probe("echo v1.2.3", 5_000).unwrap().sha256, first.sha256);
         assert_ne!(probe("echo v1.2.4", 5_000).unwrap().sha256, first.sha256);
+        // A healthy probe on an overloaded host can take longer than 5 s.
+        assert!(RUNTIME_PROBE_TIMEOUT >= RUNTIME_PROBE_SLOW * 4);
         // Failures never produce an output digest.
         assert!(
             probe("echo v1.2.3; exit 3", 5_000)
