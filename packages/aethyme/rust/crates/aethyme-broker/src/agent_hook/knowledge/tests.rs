@@ -97,6 +97,11 @@ fn changed_source_is_withheld_and_record_text_stays_on_its_line() {
     hostile["excerpt"] = Value::Null;
     let text = call(&Value::Null, one(&hostile), &[]).1.unwrap();
     assert!(text.contains("withheld"), "{text}");
+    // A refusal gives only what is still current.
+    let mut both = view(&[hostile, row("b", "draft")]);
+    delivery::drop_changed(&mut both);
+    assert_eq!(both["untrusted_evidence"][0]["id"], "b");
+    assert_eq!(both["untrusted_evidence"].as_array().unwrap().len(), 1);
 }
 
 #[test]

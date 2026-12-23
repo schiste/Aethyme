@@ -29,7 +29,7 @@ wins either way: `1` is on, any other value is off.
 | --- | --- |
 | `AETHYME_KNOWLEDGE_K4` | Declared-knowledge queries (`explore --knowledge`), exports and the obligations report |
 | `AETHYME_KNOWLEDGE_K6` | `knowledge brief`, `request`, `mcp` and `html`, read only |
-| `AETHYME_KNOWLEDGE_K6_AUTO` | Automatic delivery at session start, first touch of a governed path, scope declaration and Explore |
+| `AETHYME_KNOWLEDGE_K6_AUTO` | Automatic delivery at session start, first touch of a governed path, a refusal, scope declaration and Explore |
 
 It never turns on curation or writes (K2), candidate gates (K5), `knowledge
 ask`, `apply`, `approve` or `reject`, the hook that records the owner's typed
@@ -451,8 +451,8 @@ tail -n 500 .aethyme/logs/command-metrics.jsonl |
 
 A slow knowledge_snapshot points to graph storage. knowledge_visibility
 and knowledge_rank belong to Explore. knowledge_native and knowledge_history
-point to source collection. knowledge_start and knowledge_touch
-belong to the broker.
+point to source collection. knowledge_start, knowledge_touch and
+knowledge_refusal belong to the broker.
 Check queue and child time separately. Nested phases overlap, so adding
 them double-counts time. Missing counts, invalid rows, truncated windows
 and unknown releases limit comparisons. A low row count cannot prove low

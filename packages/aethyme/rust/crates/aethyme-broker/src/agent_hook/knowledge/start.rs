@@ -27,6 +27,7 @@ pub(crate) fn command(
         main,
         session: &session,
         agent: &agent,
+        current_only: false,
     };
     let text = tell(&moment, Ask::Words(&words))?;
     Some(json!({"untrusted":true,"text":text}))
@@ -67,6 +68,7 @@ pub(crate) fn hook(broker: &Broker, session: &Session, event: &Value) -> Option<
         main,
         session,
         agent: &agent,
+        current_only: false,
     };
     tell(&moment, ask)
 }

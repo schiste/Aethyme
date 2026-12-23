@@ -27,6 +27,7 @@ pub(crate) fn prompt(broker: &Broker, sessions: &[&Session], event: &Value) -> O
             main,
             session,
             agent: &agent,
+            current_only: false,
         };
         tell(&moment, Ask::Records(&[]))
     });

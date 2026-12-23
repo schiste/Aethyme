@@ -874,6 +874,8 @@ pub(super) fn run_gates(parsed: Parsed) -> Result<(), UsageError> {
             } else {
                 broker.run_gates_with_policy(session, policy)?
             };
+            crate::agent_hook::knowledge::refusal::checking(session);
+            crate::agent_hook::knowledge::refusal::failed(&outcomes);
             if parsed.json {
                 out!("{}", serde_json::to_string_pretty(&outcomes)?);
             } else if outcomes.is_empty() {

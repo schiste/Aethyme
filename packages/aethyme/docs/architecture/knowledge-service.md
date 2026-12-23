@@ -68,16 +68,19 @@ include the same view alongside the original graph pack, with a separate
 citation allowance. A failed graph read still fails. Automatic context never
 activates a native scan, even if explicit local search has been enabled.
 
-An agent is given records at two moments, each record once.
+An agent is given records at three moments, each record once.
 
 | Moment | What selects records | Where the text arrives |
 | --- | --- | --- |
 | Start | The task and declared scope, or the task and up to three leased paths, through the match gate below | `broker start` output, or the SessionStart hook for an agent that did not read that output |
 | First touch | A declared rule that a record governs the edited or claimed path | PreToolUse, before the edit, or `leases claim` output |
+| Refusal | A declared rule for a path the session changed or for the failed gate | stderr of `submit` and `gates run`, after the verdict |
 
 A prompt brings no record. It only withdraws what the agent was shown and
 what no longer holds. The session of an edit comes from the edited path, not
-from the working directory, so an agent in the main checkout is covered.
+from the working directory, so an agent in the main checkout is covered. A
+refusal's output, verdict and exit code are settled before its records are
+looked up, and only records whose source is still current are given.
 
 Records are remembered per agent. Claude Code and Codex send `session_id`
 with each hook event, and `agent_id` too when it comes from a subagent. A
@@ -171,14 +174,14 @@ small index, and the catalogue only when a record governs the path. The
 budget is a hook p95 under 100 ms, from `duration_ms` of the `hook.*` rows in
 `.aethyme/logs/command-metrics.jsonl`. It has not been measured on a host yet.
 
-The spans are knowledge_start, knowledge_touch,
+The spans are knowledge_start, knowledge_touch, knowledge_refusal,
 knowledge_recheck and knowledge_paths_index, with knowledge_task_context for
 the catalogue query. The counters are listed in the
 [consumer inventory](cross-process-consumers.md#automatic-knowledge-delivery-counts).
 
 With both AETHYME_KNOWLEDGE_M0=1 and AETHYME_MEASURE_OUTPUT=1, recorded rows
 include knowledge_delivery v1 when a selection was made. The fixed fields are
-moment (start, touch or recheck), status, mode (append, unchanged, or
+moment (start, touch, refusal or recheck), status, mode (append, unchanged, or
 replace when everything is withdrawn), selected, included, selected_bytes,
 included_bytes, omitted when known, delivered_chars, dropped_weak when known
 and dropped_sent. Commands add written. Bytes count serialized citations
