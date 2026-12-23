@@ -11,6 +11,8 @@ from .baseline import build_baseline, default_baseline_path, load_baseline, writ
 from .compare import compare_path
 from .playground import PlaygroundSetup
 from .report import render_json, render_markdown
+from .runner.cli import dispatch
+from .runner.options import register
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -54,10 +56,13 @@ def main(argv: list[str] | None = None) -> int:
     playground.add_argument("--dest", type=Path, required=True)
     playground.add_argument("--force", action="store_true")
 
+    register(subcommands)
     if os.getenv("AETHYME_KNOWLEDGE_M1") == "1":
         paired = subcommands.add_parser("paired-replay", help="reconcile a local three-arm manifest")
         paired.add_argument("manifest", type=Path)
     args = parser.parse_args(argv)
+    if args.command in ("run", "run-clean"):
+        return dispatch(args)
     if args.command == "paired-replay":
         from .knowledge import replay
 
