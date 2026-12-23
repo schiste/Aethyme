@@ -2009,7 +2009,11 @@ fn a_real_jj_repository_and_its_second_workspace_survive_a_trim() {
     std::fs::write(second.join("file.txt"), "second\n").unwrap();
     jj(&second, &config, &["st"]);
     std::fs::write(main.join(".gitignore"), "/.aethyme/\n").unwrap();
+    // Under the workspace lock, as a start makes it.
+    let wait = crate::jj_workspace_lock::Patience::Total(Duration::from_secs(10));
+    let lock = crate::jj_workspace_lock::acquire(&main, "a test", wait).unwrap();
     let registrar = crate::jj_registrar::ensure(&main).unwrap();
+    drop(lock);
     jj(&main, &config, &["new", "-m", "last"]);
     let repo = main.join(".jj/repo");
     age_store(&repo);
