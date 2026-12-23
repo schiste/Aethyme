@@ -78,6 +78,11 @@ fn add(snapshot: &mut Snapshot, id: &str, title: &str, body: &str, approved: boo
     snapshot.entries.insert(id.into(), entry);
 }
 
+fn words(root: &Path, snapshot: &Snapshot, request: &str, held: &[String]) -> Value {
+    let rules = rules::Rules::default();
+    select(root, snapshot, &rules, Ask::Words(request), held)
+}
+
 fn ids(output: &Value) -> Vec<&str> {
     let rows = output["citations"].as_array().unwrap();
     rows.iter().map(|r| r["id"].as_str().unwrap()).collect()
@@ -87,7 +92,7 @@ fn ids(output: &Value) -> Vec<&str> {
 fn ordinary_words_are_not_a_match_but_particular_ones_are() {
     let dir = tempfile::tempdir().unwrap();
     let catalogue = snapshot();
-    let ask = |request: &str| select(dir.path(), &catalogue, request, &[]);
+    let ask = |request: &str| words(dir.path(), &catalogue, request, &[]);
     let unrelated = ask("make the session button report a blue change");
     assert!(ids(&unrelated).is_empty(), "{unrelated}");
     // The broad ranking would have accepted the filler records.
@@ -103,7 +108,7 @@ fn held_records_report_removal_and_changed_source() {
     std::fs::create_dir(dir.path().join("docs")).unwrap();
     std::fs::write(dir.path().join("docs/leases.md"), "Rewritten.\n").unwrap();
     let held = ["leases".to_string(), "removed".to_string()];
-    let output = select(dir.path(), &snapshot(), "unrelated words", &held);
+    let output = words(dir.path(), &snapshot(), "unrelated words", &held);
     assert!(ids(&output).is_empty());
     assert_eq!(output["held"]["leases"]["source_check"], "changed");
     assert!(output["held"].get("removed").is_none());
@@ -116,7 +121,7 @@ fn approval_breaks_a_tie_and_never_beats_a_better_match() {
     let weak = "A lease is mentioned here.";
     add(&mut catalogue, "a-weak", "Conflict habit", weak, true);
     let ask = "a lease conflict informs the peer";
-    let output = select(dir.path(), &catalogue, ask, &[]);
+    let output = words(dir.path(), &catalogue, ask, &[]);
     assert_eq!(ids(&output), ["leases", "a-weak"]);
     for (id, approved) in [("m-draft", false), ("n-approved", true)] {
         add(
@@ -127,7 +132,7 @@ fn approval_breaks_a_tie_and_never_beats_a_better_match() {
             approved,
         );
     }
-    let output = select(dir.path(), &catalogue, "frozen mirror", &[]);
+    let output = words(dir.path(), &catalogue, "frozen mirror", &[]);
     assert_eq!(ids(&output)[..2], ["n-approved", "m-draft"]);
 }
 
@@ -145,6 +150,44 @@ fn two_words_of_a_subject_match_even_when_many_records_use_them() {
             false,
         );
     }
-    let output = select(dir.path(), &catalogue, "how do path leases behave", &[]);
+    let output = words(dir.path(), &catalogue, "how do path leases behave", &[]);
+    assert_eq!(ids(&output), ["leases"]);
+}
+
+#[test]
+fn a_record_for_people_is_never_given_unasked_but_stays_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = rules::file(dir.path());
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let text = r#"{"schema_version":1,"people_only":["docs/quota.md"]}"#;
+    std::fs::write(&file, text).unwrap();
+    let rules = rules::load(&file).unwrap();
+    let (catalogue, quota) = (snapshot(), ["quota".to_string()]);
+    let words = "the mirror quota refuses uploads";
+    let open = rules::Rules::default();
+    let given = select(dir.path(), &catalogue, &open, Ask::Words(words), &[]);
+    assert_eq!(ids(&given), ["quota"]);
+    for ask in [Ask::Words(words), Ask::Records(&quota)] {
+        let output = select(dir.path(), &catalogue, &rules, ask, &[]);
+        assert!(ids(&output).is_empty(), "{output}");
+    }
+    // Shown before the rule existed: still true, so not withdrawn.
+    let output = select(dir.path(), &catalogue, &rules, Ask::Words(words), &quota);
+    assert_eq!(output["held"]["quota"]["id"], "quota");
+}
+
+#[test]
+fn governing_records_need_no_matching_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut catalogue = snapshot();
+    add(&mut catalogue, "z-rule", "Frozen", "Stays frozen.", true);
+    let asked = ["leases", "gone", "z-rule"].map(str::to_string);
+    let rules = rules::Rules::default();
+    let output = select(dir.path(), &catalogue, &rules, Ask::Records(&asked), &[]);
+    assert_eq!(ids(&output), ["z-rule", "leases"]);
+    assert_eq!(output["citations"][0]["audience"], "public");
+    // One already shown leaves its place to the next.
+    let held = &asked[2..];
+    let output = select(dir.path(), &catalogue, &rules, Ask::Records(&asked), held);
     assert_eq!(ids(&output), ["leases"]);
 }

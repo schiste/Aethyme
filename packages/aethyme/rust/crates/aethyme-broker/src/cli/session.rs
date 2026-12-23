@@ -941,16 +941,17 @@ fn capture_declared_scopes(
             out!("Suggested gates: {gates:?}");
         }
     }
-    let knowledge_context = if aethyme_engine::knowledge_service::context::enabled() {
-        let intent = format!("{} {}", declared.join(" "), task.unwrap_or_default());
-        broker
-            .store_ref()
-            .session(session_id)
-            .ok()
-            .and_then(|session| crate::agent_hook::knowledge::scope(&session, &intent))
-    } else {
-        None
-    };
+    let knowledge_context =
+        if aethyme_engine::knowledge_service::context::enabled(broker.main_root()) {
+            let intent = format!("{} {}", declared.join(" "), task.unwrap_or_default());
+            broker
+                .store_ref()
+                .session(session_id)
+                .ok()
+                .and_then(|session| crate::agent_hook::knowledge::scope(&session, &intent))
+        } else {
+            None
+        };
     if !quiet && let Some(view) = &knowledge_context {
         out!("Untrusted public evidence (verify sources) {view}");
     }

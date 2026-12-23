@@ -1,35 +1,47 @@
-//! What may be added to a prompt unasked. An explicit request keeps the broad
-//! ranking; automatic delivery also needs words that few records use.
+//! What may be given to an agent unasked. An explicit request keeps the broad
+//! ranking; automatic delivery also needs words that few records use, or a
+//! declared rule that a record governs what the agent touched.
 use super::super::*;
 use super::{citation, search, task};
+use crate::knowledge_service::context::{held::Ask, rules};
+mod governing;
 
-/// Citations for `request`, and the present form of each record in `held`.
-pub(crate) fn run(root: &Path, request: &str, held: &[String]) -> Result<Value, String> {
-    if std::env::var("AETHYME_KNOWLEDGE_K4").as_deref() != Ok("1") {
+/// Citations for `ask`, and the present form of each record in `held`.
+pub(crate) fn run(root: &Path, ask: Ask<'_>, held: &[String]) -> Result<Value, String> {
+    if !crate::knowledge_service::switch::on("AETHYME_KNOWLEDGE_K4", root) {
         return Err("knowledge unavailable".into());
     }
     let snapshot = {
         let _span = span("knowledge_snapshot");
         store::load(root).map_err(|_| "invalid snapshot, verify or rebuild".to_string())?
     };
-    Ok(select(root, &snapshot, request, held))
+    let rules = rules::load(&rules::file(root))?;
+    Ok(select(root, &snapshot, &rules, ask, held))
 }
 
-fn select(root: &Path, snapshot: &Snapshot, request: &str, held: &[String]) -> Value {
+fn select(
+    root: &Path,
+    snapshot: &Snapshot,
+    rules: &rules::Rules,
+    ask: Ask<'_>,
+    held: &[String],
+) -> Value {
     let mut catalog = project::visible(snapshot);
     // A held record that is no longer public is simply absent here.
-    let rows = held.iter().filter_map(|id| present(&catalog, id));
+    let rows = held
+        .iter()
+        .filter_map(|id| governing::present(&catalog, id));
     let mut known = json!({"citations": rows.collect::<Vec<_>>()});
     freshness::check(root, snapshot, &mut known);
-    let (ids, weak) = qualified(&catalog, request);
-    catalog.facts.retain(|f| ids.contains(&f.item.id));
-    // Relevance decides here. Approval only breaks a tie, through the final
-    // index order, because the shared ranking puts approval before any score.
-    catalog.facts.sort_by_key(|f| !f.authoritative);
-    for f in &mut catalog.facts {
-        f.authoritative = false;
-    }
-    let mut output = search(&catalog, request, "reading-list", 3);
+    catalog.facts.retain(|f| !rules.for_people(&f.item.path));
+    let (mut output, weak) = match ask {
+        Ask::Words(words) => matching(catalog, &words.chars().take(500).collect::<String>()),
+        Ask::Records(ids) => {
+            // A record shown earlier must not hide the next one behind the limit.
+            let new = ids.iter().filter(|id| !held.contains(id));
+            (governing::citations(&catalog, new), 0)
+        }
+    };
     freshness::check(root, snapshot, &mut output);
     output["revision"] = json!(snapshot.revision);
     output["weak_dropped"] = json!(weak);
@@ -43,24 +55,17 @@ fn select(root: &Path, snapshot: &Snapshot, request: &str, held: &[String]) -> V
     output
 }
 
-/// The fields that decide whether something shown earlier still holds.
-fn present(catalog: &Catalog, id: &str) -> Option<Value> {
-    let mut editions = catalog.facts.iter().filter(|f| f.item.id == id);
-    let first = editions.clone().next()?;
-    let f = editions
-        .find(|f| f.item.anchor == "source")
-        .unwrap_or(first);
-    let mut row = citation(f);
-    row["editorial"] = json!(f.item.fields.get("editorial"));
-    row["edition"] = json!(f.item.anchor);
-    if f.item.fields.contains_key("unlocated") {
-        row["start_line"] = Value::Null;
-        row["end_line"] = Value::Null;
+/// The best qualified records, and how many matched too weakly.
+fn matching(mut catalog: Catalog, request: &str) -> (Value, usize) {
+    let (ids, weak) = qualified(&catalog, request);
+    catalog.facts.retain(|f| ids.contains(&f.item.id));
+    // Relevance decides here. Approval only breaks a tie, through the final
+    // index order, because the shared ranking puts approval before any score.
+    catalog.facts.sort_by_key(|f| !f.authoritative);
+    for f in &mut catalog.facts {
+        f.authoritative = false;
     }
-    if f.item.fields.contains_key("gap") {
-        row["status"] = json!("disputed");
-    }
-    Some(row)
+    (search(&catalog, request, "reading-list", 3), weak)
 }
 
 /// A record qualifies when the request names its identifier or path, shares two

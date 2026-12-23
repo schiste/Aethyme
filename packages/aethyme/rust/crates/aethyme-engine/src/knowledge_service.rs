@@ -74,9 +74,11 @@ pub fn handle(root: &Path, request: &str, write_authorized: bool) -> Value {
 
 fn process(root: &Path, write_authorized: bool, decode: impl FnOnce() -> Option<Request>) -> Value {
     let _span = crate::phase_spans::span("knowledge_service");
-    if std::env::var("AETHYME_KNOWLEDGE_K6").as_deref() != Ok("1") {
+    if !switch::on("AETHYME_KNOWLEDGE_K6", root) {
         return error("unavailable");
     }
+    // The repository setting never grants writes: they still need the variable.
+    let write_authorized = write_authorized && switch::explicitly_on(&["AETHYME_KNOWLEDGE_K6"]);
     let Some(input) = decode() else {
         return error("invalid");
     };
@@ -108,3 +110,4 @@ fn process(root: &Path, write_authorized: bool, decode: impl FnOnce() -> Option<
 pub mod context;
 mod operator;
 mod protected;
+pub mod switch;

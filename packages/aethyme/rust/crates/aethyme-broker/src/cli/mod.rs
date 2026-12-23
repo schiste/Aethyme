@@ -3197,8 +3197,11 @@ fn run_inner(args: &[String], mode: &CompatibilityMode) -> Result<(), UsageError
     if matches!(
         subcommand.as_str(),
         "advance" | "submit" | "commit" | "finish"
-    ) && aethyme_engine::knowledge_service::context::enabled()
-        && let Some(context) = session_operation.as_ref().filter(|c| c.session_open)
+    ) && aethyme_engine::knowledge_service::switch::explicitly_on(&[
+        // Upkeep and approval questions: the repository setting does not ask.
+        "AETHYME_KNOWLEDGE_K6",
+        "AETHYME_KNOWLEDGE_K6_AUTO",
+    ]) && let Some(context) = session_operation.as_ref().filter(|c| c.session_open)
     {
         knowledge_maintenance::check(context);
     }

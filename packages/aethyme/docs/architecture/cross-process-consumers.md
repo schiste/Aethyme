@@ -3,7 +3,7 @@
 The [M0 coverage registry](knowledge-coverage.md) defines the optional local
 `knowledge_coverage` v1 field for command metrics and Explore observability.
 
-Last Updated: 2026-12-21
+Last Updated: 2026-12-23
 
 When code outside the `packages/aethyme/` Rust source tree invokes an
 Aethyme command, it crosses a process boundary. Static
@@ -34,6 +34,21 @@ metrics](knowledge-coverage.md#knowledge-requests). The monitor adds
 `knowledge_requests` to the bounded telemetry view. Process CPU fields
 support either the legacy scalar or four validated process and child
 counters. Service coverage and command coverage have separate boundaries.
+
+`scripts/knowledge-bundles.sh` retires old trial bundles. It reads selector
+symlinks and runs `ps`, `du` and `git hash-object`; it calls no `aethyme`
+command and deletes only through its `remove` mode.
+
+## `[knowledge]` repository setting
+
+`[knowledge] enabled` in `.aethyme/config.toml` turns knowledge reading on for
+`aethyme knowledge`, `explore`, `broker declare` and the SessionStart and
+UserPromptSubmit hooks ([what it covers](../guides/knowledge-operations.md#turn-reading-on-for-a-repository)).
+PreToolUse and PostToolUse never read it. It is read once per process and main
+checkout, only where `AETHYME_KNOWLEDGE_K4`, `K6` or `K6_AUTO` is unset. The
+span `knowledge_switch` covers that read, which is in-process Git unless
+`[git] in_process` is off. The counter `knowledge_switch_invalid` records a
+value that is not a boolean.
 
 ## K5 scope advice
 
@@ -562,8 +577,9 @@ map, not the symbol graph.
 - **Lane.** One lane per repository (`build.lock`, a second returns
   `busy`). It takes one unit of the `aethyme-host-build` pool (memory
   pressure aware, limit 6), waits at most 5 s and otherwise skips,
-  leaving the request for the next tick. It runs at background priority
-  (`gc/background_priority.rs`), re-plans under its lock, and serves the last
+  leaving the request for the next tick. It runs at reduced CPU priority
+  (`gc/background_priority.rs`; ordinary disk priority on macOS, where the
+  background band starves it on a busy disk, and idle on Linux), re-plans under its lock, and serves the last
   good build when it fails (`state.json` `failures`, `last_error`,
   `next_attempt_ms`; backoff 60 s doubling to 1 h). An incremental build
   re-reads only blobs whose object id changed and re-resolves every stored
