@@ -10392,6 +10392,8 @@ impl Broker {
         // Old observational events, finished operations and receipts, and the
         // caches of closed sessions: short batches, once an hour when done.
         self.run_record_retention_lane();
+        // Lock files of cleaned sessions and old review logs: once an hour.
+        self.run_session_run_files_lane();
         // Artifact-use locks and markers left behind by retired or removed
         // checkouts and killed producers: once an hour, capped per run.
         self.run_artifact_use_reconcile_lane();

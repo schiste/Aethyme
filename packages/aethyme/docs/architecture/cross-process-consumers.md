@@ -8881,3 +8881,24 @@ Spans `record_retention`, `record_retention_select`, `record_retention_delete`
 `record_retention`: `rules.<rule>` (`deleted`, `batches`, `max_hold_ms`,
 `finished`, `failed`), `space` (`incremental`, `page_bytes`, `pages`,
 `free_pages`, `returned_pages`) and `capped`.
+
+### Lock files of cleaned sessions and old review logs are removed (2026-12-23)
+
+Every session leaves up to four lock files in `.aethyme/run`
+(`session-operation-<id>.lock`, `session-commit-<id>.lock`,
+`session-freshen-<id>.lock`, `checkout-retirement-<id>.lock`), and every
+background review leaves `.aethyme/logs/review-on-push-pr<number>.log`. Nothing
+removed them: Mockup held 34,700 and 3,400 on 2026-12-23. The detached worker
+now runs `Broker::run_session_run_files_lane`, hourly once done, at every run
+while files remain. It removes at most 2,000 files of each kind per pass, for
+at most 20 s, through the unattended deletion pacer.
+
+- A lock file goes when its session is cleaned and was closed for 24 h, the
+  file is 24 h old, and nobody holds it. It is unlinked under its own lock. A
+  file whose id has no session row stays.
+- A review log goes 7 days after its last write.
+
+Spans `session_run_files`, `session_run_files_locks` and
+`session_run_files_review_logs`; counter `session_run_files_skipped_not_due`;
+attachment `session_run_files` with `locks` and `review_logs`, each `removed`,
+`kept` (not due), `in_use`, `failed` and `stopped` (more is left).

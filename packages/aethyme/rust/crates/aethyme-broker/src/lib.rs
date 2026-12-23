@@ -326,6 +326,7 @@ mod session_churn;
 mod session_freshen;
 mod session_push;
 mod session_rescue;
+mod session_run_files;
 mod session_scratch;
 mod session_stack;
 mod session_sync;
