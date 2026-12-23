@@ -25,6 +25,8 @@ mod composition_fixtures;
 mod gate_validation;
 #[path = "pr_monitor_script.rs"]
 mod pr_monitor_script;
+#[path = "skill_index_size.rs"]
+mod skill_index_size;
 #[path = "skill_surface_parity.rs"]
 mod skill_surface_parity;
 #[path = "test_targets.rs"]
