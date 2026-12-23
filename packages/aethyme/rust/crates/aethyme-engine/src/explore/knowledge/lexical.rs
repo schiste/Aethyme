@@ -78,10 +78,3 @@ pub(super) fn stem(word: &str) -> &str {
         word
     }
 }
-
-/// Use the same query as a direct brief when the prompt stands on its own.
-/// Count distinct searchable terms after removing filler and splitting paths.
-pub fn focused_prompt(prompt: &str) -> Option<String> {
-    let request = prompt.chars().take(500).collect::<String>();
-    (terms(&request.to_lowercase()).len() >= 4).then_some(request)
-}

@@ -1,5 +1,6 @@
 //! Automatic delivery projects public evidence only. No native-file fallback.
 use super::*;
+pub mod held;
 
 pub fn enabled(root: &Path) -> bool {
     ["AETHYME_KNOWLEDGE_K6", "AETHYME_KNOWLEDGE_K6_AUTO"]
@@ -8,20 +9,7 @@ pub fn enabled(root: &Path) -> bool {
 }
 
 pub fn collect(root: &Path, intent: &str) -> Option<Value> {
-    if !enabled(root) {
-        return None;
-    }
-    let _span = crate::phase_spans::span("knowledge_task_context");
-    let request = intent.chars().take(500).collect::<String>();
-    let companion = companion::select(root);
-    let root = companion.as_deref().unwrap_or(root);
-    let view = match crate::explore::knowledge::query(root, &request, "reading-list", 3) {
-        Ok(result) => bounded(&result),
-        Err(_) => {
-            json!({"status":"unavailable","untrusted_evidence":[],"bytes":0,"safe_to_use_as_answer":false})
-        }
-    };
-    Some(view)
+    enabled(root).then(|| held::collect(root, intent, &[]).0)
 }
 
 pub(super) fn bounded(result: &Value) -> Value {

@@ -12,13 +12,13 @@ mod index;
 pub(crate) use index::batch::run as search_batch;
 pub(crate) use index::brief::project as brief_search;
 mod lexical;
-pub use lexical::focused_prompt;
 mod local;
 mod native_scan;
 #[cfg(test)]
 mod performance_tests;
 mod project;
 mod rank;
+pub(crate) use rank::automatic::run as automatic;
 pub mod replay;
 #[cfg(test)]
 mod scan_tests;
