@@ -102,6 +102,51 @@ pub(crate) fn raise_for_trash_deleter() -> DeleterPriority {
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) const TRASH_DELETER_IOPOL_THROTTLE: libc::c_int = 3;
 
+/// Counts deliberate changes of this process's disk policy, so that a raise
+/// for a database lock never undoes one made while it lasted.
+static IO_POLICY_CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn note_io_policy_change(accepted: bool) -> bool {
+    if accepted {
+        IO_POLICY_CHANGES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+    accepted
+}
+
+/// The lowered priority [`raise_for_database_lock`] replaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LoweredPriority {
+    darwin_bg: bool,
+    changes: u64,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl LoweredPriority {
+    /// What restoring sets on Linux: the calling thread's idle class.
+    pub(crate) const IDLE_THREAD: Self = Self {
+        darwin_bg: false,
+        changes: 0,
+    };
+}
+
+/// Raise a throttled process (Linux: the calling thread) to an ordinary disk
+/// priority while it holds the broker database's write lock. `None`, with
+/// nothing changed, when it is not throttled or the platform refused.
+pub(crate) fn raise_for_database_lock() -> Option<LoweredPriority> {
+    if !matches!(current_io_policy(), "throttle" | "idle") {
+        return None;
+    }
+    let changes = IO_POLICY_CHANGES.load(std::sync::atomic::Ordering::Acquire);
+    platform::raise_for_database_lock().map(|darwin_bg| LoweredPriority { darwin_bg, changes })
+}
+
+/// Undo [`raise_for_database_lock`].
+pub(crate) fn restore_after_database_lock(lowered: LoweredPriority) {
+    if IO_POLICY_CHANGES.load(std::sync::atomic::Ordering::Acquire) == lowered.changes {
+        platform::restore_after_database_lock(lowered.darwin_bg);
+    }
+}
+
 /// Which disk policy the trash deleter should switch to, if any.
 ///
 /// The deleter raises itself to `IOPOL_IMPORTANT` so it is not starved by a
@@ -127,11 +172,11 @@ pub(crate) fn trash_deleter_io_switch(
 /// `important` otherwise. Whether the platform accepted it; always `false`
 /// off macOS, where the deleter keeps its inherited idle class.
 pub(crate) fn set_trash_deleter_io_yield(yielding: bool) -> bool {
-    platform::set_process_io_policy(if yielding {
+    note_io_policy_change(platform::set_process_io_policy(if yielding {
         TRASH_DELETER_IOPOL_THROTTLE
     } else {
         TRASH_DELETER_IOPOL_IMPORTANT
-    })
+    }))
 }
 
 /// Set the storage worker's recovery archive migration to an ordinary
@@ -144,11 +189,11 @@ pub(crate) fn set_storage_migration_io(ordinary: bool) -> bool {
     if ordinary {
         platform::leave_darwin_background();
     }
-    platform::set_process_io_policy(if ordinary {
+    note_io_policy_change(platform::set_process_io_policy(if ordinary {
         TRASH_DELETER_IOPOL_IMPORTANT
     } else {
         TRASH_DELETER_IOPOL_THROTTLE
-    })
+    }))
 }
 
 /// Apply the retirement lane's priority through the three setters (the
@@ -342,6 +387,28 @@ mod platform {
         unsafe { setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, policy) == 0 }
     }
 
+    /// Whether the process was in the background band, once it is raised.
+    pub(super) fn raise_for_database_lock() -> Option<bool> {
+        // SAFETY: integer-only syscall wrapper; `who = 0` is this process.
+        let darwin_bg = unsafe { libc::getpriority(libc::PRIO_DARWIN_PROCESS, 0) } > 0;
+        if darwin_bg {
+            leave_darwin_background();
+        }
+        if set_process_io_policy(super::TRASH_DELETER_IOPOL_IMPORTANT) {
+            return Some(darwin_bg);
+        }
+        restore_after_database_lock(darwin_bg);
+        None
+    }
+
+    pub(super) fn restore_after_database_lock(darwin_bg: bool) {
+        if darwin_bg {
+            // SAFETY: integer-only syscall wrapper; `who = 0` is this process.
+            unsafe { libc::setpriority(libc::PRIO_DARWIN_PROCESS, 0, libc::PRIO_DARWIN_BG) };
+        }
+        set_process_io_policy(IOPOL_THROTTLE);
+    }
+
     pub(super) fn leave_darwin_background() -> bool {
         // SAFETY: integer-only syscall wrapper; `who = 0` is this process.
         let result = unsafe {
@@ -425,6 +492,30 @@ mod platform {
     const IOPRIO_WHO_PROCESS: libc::c_long = 1;
     const IOPRIO_CLASS_IDLE: libc::c_long = 3;
     const IOPRIO_CLASS_SHIFT: libc::c_long = 13;
+    /// The middle of the best-effort class: an ordinary process's default.
+    const IOPRIO_BEST_EFFORT_NORMAL: libc::c_long = (IOPRIO_CLASS_BE << IOPRIO_CLASS_SHIFT) | 4;
+
+    fn set_io_priority(value: libc::c_long) -> bool {
+        // SAFETY: `ioprio_set` takes three integers and touches no memory;
+        // `who = 0` is the calling thread.
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_ioprio_set,
+                IOPRIO_WHO_PROCESS,
+                0 as libc::c_long,
+                value,
+            )
+        };
+        result == 0
+    }
+
+    pub(super) fn raise_for_database_lock() -> Option<bool> {
+        set_io_priority(IOPRIO_BEST_EFFORT_NORMAL).then_some(false)
+    }
+
+    pub(super) fn restore_after_database_lock(_darwin_bg: bool) {
+        set_io_priority(IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT);
+    }
 
     pub(super) fn lower_current_process() -> BackgroundPriority {
         // SAFETY: integer-only syscall wrapper; `who = 0` is the caller.
@@ -481,6 +572,12 @@ mod platform {
     pub(super) fn set_process_io_policy(_policy: libc::c_int) -> bool {
         false
     }
+
+    pub(super) fn raise_for_database_lock() -> Option<bool> {
+        None
+    }
+
+    pub(super) fn restore_after_database_lock(_darwin_bg: bool) {}
 
     pub(super) fn leave_darwin_background() -> bool {
         false
