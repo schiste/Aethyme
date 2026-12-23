@@ -410,6 +410,7 @@ request), `front-door.json` (pid, port, start time; created 0600 by the front do
 `front-door/serve.log`, `front-door/upstream-<key>.log` and `front-door/process-<key>.log` (the per-session `front_door_upstream = "process"` servers' stderr; each capped at 8 MiB,
 reopened fresh at the next start). The authenticated `GET /front-door/status`
 answers `aethyme.mcp-front-door-status/v1` (pid, port, uptime, sessions,
+`open_files` (`open` descriptors now and the soft `limit`, which `serve` raises to at most 8192; the hub's status has the same field),
 `warnings` (one line per HTTP upstream without its own bearer), counters `requests`, `auth_refused`, `refused`, `sessions_opened`,
 `sessions_closed`, `proxied`, `upstream_errors`, and per server `kind`,
 `upstream_running`, `upstream_authenticated`). Spans, recorded where a phase
@@ -423,8 +424,9 @@ long-running process has no recorder, so it also writes `events.jsonl` lines
 with `command = "front-door"` and `name` the server (or `-`): outcomes
 `session_opened` (phase `session_open`), `session_refused`, `upstream_started`
 (phase `upstream_start`), `upstream_failed`, `upstream_stopped` (phase `stop`),
-`auth_refused` and `request_refused` (the last two at most one per reason per
-10 s). `repair --front-door` writes one `command = "repair-front-door"` line
+`auth_refused`, `request_refused` and `accept_failed` (the last three at most
+one per reason per 10 s). `session_refused` with reason `out_of_open_files`
+means the hub had no descriptor left to serve the client. `repair --front-door` writes one `command = "repair-front-door"` line
 (phase `total`). No path, token, header value or request body is recorded, and
 no span name carries a server name.
 
