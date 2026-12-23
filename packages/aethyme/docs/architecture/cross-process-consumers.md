@@ -8825,3 +8825,16 @@ with `threads` 1 as one too high.
 New `checkout_trash_drain` attachment field `passed_over.in_use_by_deleter`:
 the entries of `in_use` that the deleter's own process had open. Anything but
 zero is a defect of the deleter.
+
+### Checkouts retired per day include the lane process (2026-12-23)
+
+`aethyme storage status` read "0 retired" on a day the retirement lane process
+(`gc.__retire-lane`) had retired 120 checkouts: the daily counters
+(`strip.days` of `checkout_retirement.progress`) are written only by the
+worker's own run. The lane now keeps its counts per UTC day in broker meta
+`checkout_retirement.lane_days` (`{<day number>: {retired, leftovers}}`, 14
+days, written after each slice under the lane lock). Readers add the two and
+never store the sum: `checkouts_retired_today` in the storage ledger, and
+`checkouts_retired` in `broker status`. The ledger's per-repository record
+gains `today`, the UTC day number its daily counts belong to; a record of an
+earlier day adds 0 to today's totals.

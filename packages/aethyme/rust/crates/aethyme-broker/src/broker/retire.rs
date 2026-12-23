@@ -4088,7 +4088,9 @@ impl Broker {
             && let Some(host_state) = self.storage_context().host_state_dir.as_deref()
         {
             let backlog = &progress.strip.backlog;
-            let today = progress.strip.days.last_key_value().map(|(_, day)| day);
+            // The lane process retires most checkouts and counts its own.
+            let days = self.days_with_lane_retirements(progress.strip.days.clone());
+            let today = days.last_key_value();
             let byte_estimate: super::strip_idle::CheckoutByteEstimate =
                 self.meta_json(super::strip_idle::IDLE_STRIP_ESTIMATE_KEY);
             crate::warn_unrecorded(
@@ -4109,8 +4111,9 @@ impl Broker {
                         sampled_checkouts: byte_estimate.sampled,
                         measured_checkout_bytes: byte_estimate.measured_bytes,
                         estimated_checkout_bytes: byte_estimate.estimated_bytes,
-                        sessions_created_today: today.map_or(0, |day| day.sessions_created),
-                        checkouts_retired_today: today.map_or(0, |day| day.checkouts_retired),
+                        sessions_created_today: today.map_or(0, |(_, day)| day.sessions_created),
+                        checkouts_retired_today: today.map_or(0, |(_, day)| day.checkouts_retired),
+                        today: today.map(|(number, _)| *number),
                     },
                 ),
             );
@@ -5600,6 +5603,7 @@ impl Broker {
 
 mod archive_lookup;
 mod lane;
+mod lane_days;
 use archive_lookup::ArchiveLookup;
 pub(crate) use lane::{
     RETIRE_LANE_IDLE_ADVICE_AT, RetirementLaneRecord, retirement_lane_lock_path,
@@ -9235,6 +9239,17 @@ mod tests {
             !broker.checkout_retirement_lane_present(host.path()),
             "the lane lock is let go"
         );
+        // The daily count includes what the lane process retired, and the
+        // worker's next run, which rewrites its own record, keeps it.
+        let retired_today = |broker: &crate::Broker| {
+            let days = broker.reported_checkout_retirement_progress().strip.days;
+            days.values()
+                .map(|day| day.checkouts_retired)
+                .sum::<usize>()
+        };
+        assert_eq!(retired_today(&broker), 2);
+        run(&mut broker);
+        assert_eq!(retired_today(&broker), 2, "counted once");
     }
 
     /// A second lane process of the same repository ends at once, and one

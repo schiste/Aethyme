@@ -3226,3 +3226,40 @@ fn release_verification_directories_expire_after_seven_days() {
     let planned: Vec<&str> = plan.iter().map(|c| c.relative.as_str()).collect();
     assert_eq!(planned, ["release-verification/v0.8.29-20261022"]);
 }
+
+#[test]
+fn checkout_counts_of_an_earlier_day_are_not_reported_as_today() {
+    let host = tempfile::tempdir().unwrap();
+    let now = crate::clock::epoch_ms();
+    let day = |ms: i64| ms.div_euclid(86_400_000);
+    let counts = |observed_at_ms, today| super::CheckoutCounts {
+        folders: 3,
+        sessions_created_today: 5,
+        checkouts_retired_today: 7,
+        observed_at_ms,
+        today,
+        ..Default::default()
+    };
+    let yesterday = now - 86_400_000;
+    for (repository, recorded) in [
+        ("current", counts(now, Some(day(now)))),
+        ("stale", counts(yesterday, Some(day(yesterday)))),
+        ("stale-old-release", counts(yesterday, None)),
+    ] {
+        super::record_checkout_counts(host.path(), repository, recorded).unwrap();
+    }
+
+    let read = super::checkout_counts(host.path());
+
+    let today = |repository: &str| {
+        let counts = &read[repository];
+        (
+            counts.sessions_created_today,
+            counts.checkouts_retired_today,
+        )
+    };
+    assert_eq!(today("current"), (5, 7));
+    assert_eq!(today("stale"), (0, 0));
+    assert_eq!(today("stale-old-release"), (0, 0));
+    assert_eq!(read["stale"].folders, 3, "the inventory still counts");
+}
