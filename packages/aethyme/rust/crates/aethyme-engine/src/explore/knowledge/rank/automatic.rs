@@ -73,6 +73,8 @@ fn qualified(catalog: &Catalog, request: &str) -> (BTreeSet<String>, usize) {
     let named = q
         .split(|c: char| c.is_whitespace() || c == ':')
         .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
+        // A plain word is not a name, even when a record happens to have it.
+        .filter(|w| w.contains(['_', '/', '.']))
         .collect::<BTreeSet<_>>();
     // Per record: words anywhere, words in its subject, named, broad match.
     let mut records = BTreeMap::<&str, (u16, u16, bool, bool)>::new();
