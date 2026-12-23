@@ -7867,8 +7867,11 @@ rebase counter only when the Git-visible head changes through a rebase.
 The `jj_init_lock_wait` and `jj_workspace_lock_wait` command phases measure
 time acquiring the two colocation locks. The colocation status probe reads the
 repository layout without snapshotting the canonical checkout. The
-`jj_workspace_materialize`
-phase measures the workspace command after acquiring its lock. On colocated
+`jj_workspace_register` phase measures adding the workspace without its files,
+under the workspace lock; `jj_workspace_materialize` measures writing the
+files, after that lock is released (until 2026-12-23 it covered both, under
+the lock). A sparse canonical checkout still registers and writes in one
+command, all of it in `jj_workspace_register`. On colocated
 starts, `jj_workspace_branch_setup` measures subsequent branch creation
 and attachment, including failed attempts. Its Git child also appears under
 `git_child_by_subcommand.switch`. Count that time only once. These phases
