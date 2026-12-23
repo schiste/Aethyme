@@ -268,17 +268,16 @@ printf '%s\n' '{"prompt":"Check the retry queue limit"}' |
   aethyme hook UserPromptSubmit --repo "$WORKTREE"
 ```
 
-Look for a replacement at start. The repeated prompt should add no
-knowledge payload if the selection stays the same. A prompt with no
-matching record adds nothing either, unless it withdraws earlier citations.
-A record must share two topic words with the request, or one with its own
-title or ID. A one-word request needs only that word. Other coordination
-messages may still appear. Discard all earlier citations on replacement,
-even if the new list is empty. Follow the telemetry instructions below
-in the main checkout to compare selected_bytes and emitted_bytes under
-context_delivery. A null result means the window contains no recorded
-delivery samples. Restore the original measurement environment by exiting
-the disposable shell.
+Look for a short record list at start. The repeated prompt should add no
+knowledge text. A prompt with no matching record adds nothing either, unless
+an earlier record has changed or been withdrawn. A record must share two
+words with the request in its title or ID name, two particular words with one
+there, or three particular words anywhere, or the request must name its ID or
+path. Other coordination messages may still
+appear. Follow the telemetry instructions below in the main checkout to
+compare selected_bytes and emitted_bytes under context_delivery. A null result
+means the window contains no recorded delivery samples. Restore the original
+measurement environment by exiting the disposable shell.
 
 For the first mapped maintenance warning, pass the one JSON line printed
 by the broker to `aethyme knowledge request` on stdin in the same worktree.

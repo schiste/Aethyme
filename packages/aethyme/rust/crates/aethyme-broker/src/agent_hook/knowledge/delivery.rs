@@ -1,48 +1,31 @@
+use super::delta::Delta;
 use super::*;
 
-/// Keep complete questions intact. Only ambiguous prompts need lease context.
+/// The prompt alone decides what a prompt receives, so task words cannot pull
+/// in records it does not mention. A start has no prompt and asks with the
+/// task and up to three leased paths.
 pub(super) fn intent(broker: &Broker, session: &Session, event: &Value) -> String {
-    terms(
-        event["prompt"].as_str().unwrap_or_default(),
-        session.task.as_deref().unwrap_or_default(),
-        || {
-            broker
-                .store_ref()
-                .knowledge_scope_paths(session.id, crate::clock::epoch_ms())
-                .unwrap_or_default()
-        },
-    )
-}
-
-fn terms(prompt: &str, task: &str, paths: impl FnOnce() -> Vec<String>) -> String {
-    if let Some(request) = aethyme_engine::explore::knowledge::focused_prompt(prompt) {
-        return request;
+    let prompt = event["prompt"].as_str().unwrap_or_default();
+    if !prompt.trim().is_empty() {
+        return prompt.to_owned();
     }
-    let paths = paths();
-    let mut words = paths
-        .iter()
-        .filter(|p| p.len() <= 96 && !p.contains(char::is_whitespace))
-        .take(3)
-        .cloned()
-        .collect::<Vec<_>>();
-    let max = 16 - words.len();
-    let prompt_budget = if task.trim().is_empty() { max } else { max - 5 };
-    // Retain full paths while bounding even unusually long pasted words.
-    let budget = (500 - 15 - words.iter().map(String::len).sum::<usize>()) / max;
-    let short = |word: &str| word.chars().take(budget).collect::<String>();
-    words.extend(prompt.split_whitespace().take(prompt_budget).map(short));
-    let remaining = 16 - words.len();
-    words.extend(task.split_whitespace().take(remaining).map(short));
+    let mut words = broker
+        .store_ref()
+        .knowledge_scope_paths(session.id, crate::clock::epoch_ms())
+        .unwrap_or_default();
+    words.retain(|path| path.len() <= 96 && !path.contains(char::is_whitespace));
+    words.truncate(3);
+    words.extend(session.task.clone());
     words.join(" ")
 }
 
 /// A selected view is not proof of receipt. Join with hook_delivery for
 /// actual stdout success. No content, hashes, labels, paths or prompts.
-pub(super) fn measure(state: &Value, view: &Value, changed: bool) {
+pub(super) fn measure(delta: &Delta, view: &Value, known: &Value, text: Option<&str>) {
     if std::env::var("AETHYME_KNOWLEDGE_M0").as_deref() != Ok("1") {
         return;
     }
-    let mut event = sample(state, view, changed);
+    let mut event = sample(delta, view, known, text);
     if let Some(stages) = aethyme_engine::knowledge_service::evidence::take() {
         event["ranking"] = stages;
     }
@@ -52,21 +35,26 @@ pub(super) fn measure(state: &Value, view: &Value, changed: bool) {
     crate::phase_telemetry::attach("knowledge_delivery", event);
 }
 
-pub(super) fn sample(state: &Value, view: &Value, changed: bool) -> Value {
+pub(super) fn sample(delta: &Delta, view: &Value, known: &Value, text: Option<&str>) -> Value {
     let status = match view["status"].as_str() {
         Some("verify_revision") => "verify_revision",
         Some("missing") => "missing",
         Some("branch_changed") => "branch_changed",
         _ => "unavailable",
     };
-    json!({"schema_version":1,"status":status,
-        "mode":if !changed{"unchanged"}else if view["mode"]=="replace"{"replace"}else{"append"},
-        "selected":state["rows"].as_array().map(Vec::len),
-        "selected_bytes":view["selected_bytes"].as_u64(),
-        "included":view["untrusted_evidence"].as_array().map(Vec::len),
-        "included_bytes":view["bytes"].as_u64(),
-        "omitted":view["omitted"].as_u64()})
+    let replaced = delta.fresh || delta.replace || delta.failure.is_some();
+    let mode = match text {
+        None => "unchanged",
+        Some(_) if replaced && delta.rows.len() == delta.selected => "replace",
+        Some(_) => "append",
+    };
+    json!({"schema_version":1,"status":status,"mode":mode,
+        "selected":delta.selected,
+        "selected_bytes":view["bytes"].as_u64(),
+        "included":delta.rows.len(),
+        "included_bytes":delta.rows.iter().map(|row| row.to_string().len()).sum::<usize>(),
+        "omitted":view["omitted"].as_u64(),
+        "delivered_chars":text.map_or(0, |text| text.chars().count()),
+        "dropped_weak":known["weak_dropped"].as_u64(),
+        "dropped_sent":delta.dropped_sent})
 }
-
-#[cfg(test)]
-mod tests;

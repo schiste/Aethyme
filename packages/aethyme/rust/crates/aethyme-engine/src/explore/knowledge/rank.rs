@@ -1,4 +1,5 @@
 use super::*;
+pub(super) mod automatic;
 mod declared;
 #[path = "index/excerpt.rs"]
 mod excerpt;

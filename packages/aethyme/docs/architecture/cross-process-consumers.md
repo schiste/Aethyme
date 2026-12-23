@@ -221,6 +221,16 @@ timed_out and spans ordered as path, start_line, end_line, title and
 status. Null ranges or timings indicate unavailable information.
 The default response and public reader are unchanged.
 
+## Automatic knowledge delivery counts
+
+Hook command rows carry `knowledge_delivery` when `AETHYME_KNOWLEDGE_M0=1` and
+output measurement is on. Besides the fields in
+[the service contract](knowledge-service.md#automatic-task-context-2486), it
+records `delivered_chars` (characters added to the prompt, 0 when nothing was),
+`dropped_weak` (records rejected by the match gate) and `dropped_sent` (selected
+records already sent to this session). All three are counts: no text, paths or
+IDs. The match gate runs inside `knowledge_task_context`.
+
 ## Code-shape diagnostics
 
 `aethyme quality code-shape` is an opt-in CLI for source-shape diagnostics.
