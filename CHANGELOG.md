@@ -4,6 +4,24 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.284] - 2026-12-23
+
+Many agents can start and prepare at the same time in one repository, and shared MCP servers stay up.
+
+### Performance
+
+- **JJ session starts write their files in parallel** (#2577). A start held a repository-wide lock for its whole checkout, so starts ran one at a time and other agents' `jj` commands froze. The lock now covers only the workspace registration. In one run on a 6,000-file repository the lock was held 0.74 s instead of 9.97 s, and the slowest concurrent `jj log` took 0.36 s instead of 9.32 s. A sparse main checkout keeps the previous single step. Gains on larger repositories have not yet been measured.
+- **Explore searches tracked files without waiting for untracked ones** (#2573). With the untracked listing slowed to 3 s, 18 of 18 searches found files where none did before.
+
+### Fixed
+
+- **The shared MCP front door closes its connections** (#2576). Each finished session left one open connection in the front door and four in the hub, so the hub stopped answering after about 60 sessions. Both services also raise their open-file limit and report it in their status.
+- **A long wait for the shared dependency cache no longer uses up the wait for an install slot** (#2578). Such a preparation failed at once when the slots were busy and had to queue again. One `submit prepare` can now wait longer in total; `--wait 0s` still never waits.
+
+### Telemetry
+
+- **The new `jj_workspace_register` phase times the step under the lock** (#2577). `jj_workspace_materialize` now times only the file writes after it, so do not compare it with earlier versions.
+
 ## [0.8.283] - 2026-12-23
 
 **Breaking:** Command metric failure and wait classifications changed; see the [upgrade notes](UPGRADING.md#v08283).
