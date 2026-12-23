@@ -3658,6 +3658,12 @@ are running ...", with exit 6 (environment); a refusal waiting cannot resolve
 exits as refused. Renaming the pool, the file or the key breaks hosts that set
 or read them.
 
+Changed 2026-12-23 (install-slot wait). The slot wait lasts up to the whole
+`--wait`, counted from when the shared cache was granted; it used to get only
+what the cache wait had left. One prepare can therefore wait `--wait` for the
+cache (longer while it follows a working holder) and `--wait` again for a
+slot. `--wait 0s` still never waits. No field or exit code changes.
+
 Changed 2026-12-08 (install-slot lifetime and recovery). The install slot's
 lease lifetime is 300 seconds, not 30: under load the ten-second heartbeat
 slipped past 30 seconds, the lease was quarantined, and every later renewal

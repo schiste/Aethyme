@@ -1521,6 +1521,125 @@ max_concurrent = 2
     assert!(downgraded, "{metrics}");
 }
 
+/// A preparation that waited for the shared cache longer than its `--wait`
+/// still waits for a busy install slot, instead of failing at once with the
+/// cache it queued for.
+#[test]
+fn a_long_cache_wait_leaves_a_full_wait_for_an_install_slot() {
+    let temp = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    let state = temp.path().join("host-state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(
+        state.join("preparation.toml"),
+        "[installs]\nmax_concurrent = 1\n",
+    )
+    .unwrap();
+    // Each repository's step runs until the test releases that repository.
+    let repository = |name: &str| {
+        let repo = temp.path().join(name);
+        std::fs::create_dir_all(repo.join(".aethyme")).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(
+            repo.join(".gitignore"),
+            "/.aethyme/broker.db*\n/.aethyme/run/\n/.aethyme/logs/\n/node_modules/\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("pnpm-lock.yaml"), "v1\n").unwrap();
+        let mark = temp.path().join(name).with_extension("started");
+        let release = temp.path().join(name).with_extension("release");
+        std::fs::write(
+            repo.join(".aethyme/prepare.toml"),
+            format!(
+                r#"schema_version = 1
+
+[[steps]]
+name = "deps"
+command = ["sh", "-c", "touch '{}'; while [ ! -e '{}' ]; do sleep 0.05; done; mkdir -p node_modules"]
+inputs = ["pnpm-lock.yaml"]
+outputs = ["node_modules/"]
+cache = "repository_shared"
+"#,
+                mark.display(),
+                release.display()
+            ),
+        )
+        .unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "fixture"]);
+        repo
+    };
+    let start = |repo: &Path, task: &str| {
+        let args = ["start", "--task", task, "--short-name", task, "--json"];
+        let started = success_json(run(repo, &state, &args));
+        started["id"].as_i64().unwrap().to_string()
+    };
+    let prepare = |repo: &Path, session: &str, wait: &str, log: &str| {
+        common::broker_cli(
+            CLI,
+            &[
+                "submit",
+                "prepare",
+                "--session",
+                session,
+                "--wait",
+                wait,
+                "--json",
+            ],
+        )
+        .current_dir(repo)
+        .env("AETHYME_HOST_STATE_DIR", &state)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::fs::File::create(temp.path().join(log)).unwrap())
+        .spawn()
+        .unwrap()
+    };
+    let until = |what: &str, ready: &mut dyn FnMut() -> bool| {
+        let started = std::time::Instant::now();
+        while !ready() {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(90),
+                "{what}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+    let says = |log: &str, text: &str| {
+        std::fs::read_to_string(temp.path().join(log)).is_ok_and(|said| said.contains(text))
+    };
+    let slot_wait = "waiting for one of 1 host install slot(s)";
+
+    let (one, two) = (repository("one"), repository("two"));
+    let (holder, late, other) = (
+        start(&one, "holder"),
+        start(&one, "late"),
+        start(&two, "other"),
+    );
+    let holding = prepare(&one, &holder, "60s", "holder.log");
+    until("the holder never started its step", &mut || {
+        temp.path().join("one.started").exists()
+    });
+    // Another repository is next in line for the only slot.
+    let queued = prepare(&two, &other, "120s", "other.log");
+    until("the other repository never queued", &mut || {
+        says("other.log", slot_wait)
+    });
+    // Following the holder starts only once the whole `--wait` is spent.
+    let mut waiting = prepare(&one, &late, "6s", "late.log");
+    until(
+        "the late preparation never followed the holder",
+        &mut || says("late.log", "waiting for session"),
+    );
+    std::fs::write(temp.path().join("one.release"), "").unwrap();
+    success_json(holding.wait_with_output().unwrap());
+    until("the late preparation never reached the slot", &mut || {
+        says("late.log", slot_wait) || waiting.try_wait().unwrap().is_some()
+    });
+    std::fs::write(temp.path().join("two.release"), "").unwrap();
+    success_json(queued.wait_with_output().unwrap());
+    let prepared = success_json(waiting.wait_with_output().unwrap());
+    assert_eq!(prepared["state"], "current", "{prepared}");
+}
+
 /// A repository whose one installing step opts in to `restore`. The step
 /// appends a line to `counter` each time its command runs and writes a tree.
 fn restore_fixture(mode: &str, counter: &Path) -> tempfile::TempDir {
