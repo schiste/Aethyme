@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 
+from ..shared.leaks import artifacts_present
 from .model import SuiteError
 from .prepare import make_repository, pinned_aethyme, run_commands
 
@@ -40,4 +41,7 @@ def fill(suite, trial: dict, slot: Path, attempt_dir: Path) -> tuple:
         provider = suite.providers[task.slots[seat["slot"]]]
         if (seat.get("harness"), seat.get("model")) != (provider.cli, provider.model):
             raise SuiteError(f"task {task.name}: slot {seat['slot']} expects another model")
+    present = artifacts_present(plan["repo"])
+    if arm.control and present:
+        raise SuiteError(f"control arm {arm.name} carries Aethyme or agent files: {present}")
     return Path(plan["repo"]), plan, pinned

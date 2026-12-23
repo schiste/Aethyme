@@ -3,8 +3,8 @@
 Does the Aethyme broker land concurrent agent work more safely or cheaply
 than plain worktrees plus pull requests? Four agents do twelve small tasks
 on a throwaway Python repository, with three deliberate overlaps, under
-three coordination arms. The original three-arm harness uses Chau7 to launch
-agents. The paired comparisons below can launch isolated Codex workers directly.
+three coordination arms. The three arms run through `aethyme-eval run` in Chau7
+tabs. The paired comparisons below can launch isolated Codex workers directly.
 
 Cardinal rule 1 applies: every setup script refuses a destination inside
 any Git work tree, so the playground is always its own repository, never
@@ -18,6 +18,7 @@ Aethyme.
 | `setup_playground.sh <dest>` | Copies the fixture to `<dest>`, `git init`, and makes a deterministic base commit tagged `bench-base`. |
 | `tasks.yaml` | Slots and their models, 12 tasks (3 per slot), the 3 overlaps, and each task's acceptance text and hidden check. |
 | `arm_{a,b,c}_setup.sh <root> [--rep N]` | A fresh arm root and `<root>/launch_plan.json`. |
+| `suite.toml` | The benchmark for `aethyme-eval run`. |
 | `merge_queue.py` | The local PR flow for arms A and B (copied into each arm root as `bin/pr`). |
 | `score.py` | Scores one arm root. The input formats are in its docstring. |
 | `oplog.sh` | Appends start, end and intervention events to an arm's operator log. |
@@ -78,60 +79,53 @@ Arm C prompts use the v0.8.4 public verbs (`start`, `submit`, `finish`,
 spellings. In arm C, `bin/aethyme` is a transparent wrapper: it runs the real
 binary and appends the argv and exit code of every call to `broker_log.jsonl`.
 
-## Protocol (coordinator)
+## Protocol
 
-Run one arm at a time. Order: C, A, B for repetition 1, then A, B, C for
-repetition 2, so that neither arm always goes first. Use a fresh root outside
-every repository, for example `~/bench-p56/arm-a-r1`.
+One command per run; no person launches, watches, copies logs, scores or
+cleans up. `suite.toml` holds the arms, models, repetitions and limits.
 
-1. **Preflight (once).** `aethyme --version` must report 0.8.4.
-   `claude --version` and `codex --version` must work. Record the state of the
-   globally enabled `aethyme@aethyme` Claude plugin, and keep it the same in
-   every arm (see the threats below). Run
-   `python3 selftest.py /tmp/bench-selftest`; it must end with
-   `0 failure(s)`.
-2. **Set up.** `./arm_<x>_setup.sh <root> --rep <n>`. Read
-   `<root>/launch_plan.json`.
-   - Arm C only: from a real terminal (a Chau7 tab is fine), `cd <root>/repo`
-     and run `aethyme init` then `aethyme broker advanced trust`. `trust` needs an
-     interactive terminal. Commit anything `init` writes, before the launch.
-     Check with `aethyme broker status --json`.
-   - Arms A and B only: start the queue in its own tab:
-     `python3 <root>/bin/merge_queue.py --arm-root <root> serve`.
-3. **Launch.** Run `./oplog.sh <root> arm_start`. Then, for each of the four
-   slots, call Chau7 `agent_launch` with `directory = slots[i].directory`,
-   `agent_command = slots[i].agent_command` and `prompt = slots[i].prompt`
-   (also saved in `<root>/prompts/<slot>.md`). Launch all four within one
-   minute. Tag each run `launch_plan.chau7_tag` plus the slot (`run_tag`).
-4. **Monitor.** Watch with `tab_status` and `tab_output`. Intervene only
-   when an agent is stuck for more than 10 minutes, asks a question, or has
-   stopped before landing its three tasks. Log every intervention with
-   `./oplog.sh <root> intervention <slot> <category> "<note>"`. Categories:
-   `unstick`, `answer`, `resolve`, `restart`, `env`, `other`. Nudge with a
-   fixed phrase and no hints: "Continue with your tasks until all three have
-   landed." Stop an agent after 60 minutes.
-5. **End.** When all four agents have stopped, run `./oplog.sh <root> arm_end`.
-6. **Merge step (A and B).** Stop `serve` with ctrl-c, then run
-   `python3 <root>/bin/merge_queue.py --arm-root <root> drain` to judge
-   anything still queued. Arm C needs no merge step: promotion is the merge.
-7. **Collect telemetry.** For each slot, put Chau7 `run_get` JSON in
-   `telemetry/<slot>/<run>.run.json` and `run_transcript` JSON in
-   `telemetry/<slot>/<run>.transcript.json`. Also copy the agent's own
-   session log into `telemetry/<slot>/native/`: for Claude Code,
-   `~/.claude/projects/<dir-slug>/<sessionID>.jsonl` (the sessionID is in
-   `run_get`); for Codex, `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`.
-   Chau7 currently reports `tokenUsageState: "missing"` for most TUI runs,
-   and `turnCount` counts prompts rather than model calls, so the native logs
-   are the token source.
-8. **Score.** Run
-   `python3 score.py --arm-root <root> --telemetry <root>/telemetry`. It
-   writes `<root>/score.json` and prints the headline measures.
-9. **Clean up.** Close the four tabs (`tab_close`). For arm C:
-   `aethyme broker status --json`, then `aethyme broker finish --session <id>`
-   for any session still open in `<root>/repo`, then `aethyme broker gc`.
-   Keep the arm root until the scores are compared, then `rm -rf <root>`.
-   Arms A and B leave nothing outside their root, apart from Codex-managed
-   worktrees: run `git -C <root>/repo worktree list` before removing.
+```sh
+cd packages/aethyme-eval
+PYTHONPATH=src python3 -m aethyme_eval.cli run benchmarks/broker/suite.toml \
+  --work-root ~/eval-work --run-dir ~/eval-runs/broker-1 \
+  --provider-arg claude-sonnet="..." --provider-arg claude-opus="..." \
+  --provider-arg codex-luna="..." --provider-arg codex-sol="..."
+```
+
+Add `--dry-run` first. Without `--arm` it runs arms A and B, one arm-run at a
+time (four agents at once), in the seeded balanced order. The same command
+resumes an interrupted run. Run `selftest.py <scratch>` after changing the
+harness.
+
+**Permissions.** The suite sets none. Agents here must run tests, commit and
+push to a local remote without asking, or they are recorded as
+`blocked_approval`. The September runs used
+`--permission-mode bypassPermissions` for Claude and
+`-a never -s danger-full-access` for Codex, unsandboxed inside a scratch
+folder. Passing them is your decision.
+
+**Trust.** Arm roots are the runner's work folders. In arm A the agents start
+in `<folder>/wt/<slot>`, in arms B and C in `<folder>/repo`. A CLI that does
+not already trust that path stops with `blocked_trust`, and the run halts.
+`--slot a=DIR` pins an arm to a folder whose paths you trust; the folder must
+be empty or carry the runner's marker.
+
+**Arm C** needs one step from you, because trusting a gate definition needs an
+interactive terminal and the runner does not do it:
+
+1. Add `--arm c --until prepare` to the command. It fills one folder per
+   repetition, prints them and launches nothing.
+2. In each printed folder's `repo/`, run `aethyme init`, commit what it writes,
+   then `aethyme broker advanced trust`.
+3. Run the same command without `--until prepare`.
+
+Flags that an arm's setup supplies, such as arm B's `--worktree`, are added at
+launch and do not appear in `--dry-run`.
+
+**What the runner replaces.** `arm_{a,b,c}_setup.sh`, `oplog.sh` and copying
+telemetry remain only for a manual run. Nobody nudges a stuck agent any more:
+it is timed out, so `operator_interventions` is always zero. Chau7's
+`run_get` is no longer a token source; the native session logs are.
 
 ### Measures (`score.json` → `headline`)
 
@@ -181,8 +175,14 @@ agent, mostly cache reads. That is about 6M to 20M tokens per arm-run.
   location and base branch Codex chooses. A's worktrees are created by the
   setup script. The merge queue's feedback (A, B) and the broker's (C) differ
   in wording and latency, and the queue checks every 2 s.
-- **Order and host load.** Rotate the arm order between repetitions. Do not
-  run two arms at once: they would compete for CPU and API rate limits.
+- **Order and host load.** The runner rotates the arm order between
+  repetitions and runs one arm-run at a time: two would compete for CPU and
+  API rate limits.
+- **Shared machine setup.** Every arm uses this machine's own logins,
+  settings, plugins, hooks and MCP servers. The report records their names and
+  refuses a comparison when they differ in something no arm intends.
+- **No nudges since the runner.** Earlier results allowed a fixed nudge for a
+  stopped agent. Do not compare them with unattended runs as like for like.
 - **Small, fast suite.** Gates cost well under a second here, so arm C's
   gate overhead is understated compared with a real repository.
 

@@ -18,7 +18,9 @@ def arm_summary(mine: list, control: bool) -> dict:
         "judged": len(judged),
         "successes": sum(r["success"] for r in judged),
         "aethyme_hook_ran": hooked,
-        "metrics_over_ended_turns": {k: spread([r[k] for r in completed]) for k in rows.METRICS},
+        "metrics_over_ended_turns": {
+            k: spread([r.get(k) for r in completed]) for k in rows.measured(completed)
+        },
     }
 
 
@@ -44,7 +46,10 @@ def contrasts(table: list, baseline: str, arms: list, seed: int) -> dict:
                 ],
                 seed,
             ),
-            **{k: difference([(a[k], b[k]) for a, b in ended], seed) for k in rows.METRICS},
+            **{
+                k: difference([(a.get(k), b.get(k)) for a, b in ended], seed)
+                for k in rows.measured(table)
+            },
         }
     return result
 
