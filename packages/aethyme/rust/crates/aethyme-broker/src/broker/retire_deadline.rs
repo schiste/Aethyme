@@ -74,6 +74,13 @@ pub(crate) fn classify(code: &str) -> CodeClass {
         | "snapshot_failed" => CodeClass::HardStop,
         "not_closed"
         | "adopted"
+        // The closed adopted checkouts the lane does not retire (yet).
+        | "adopted_recent"
+        | "adopted_foreign_tool"
+        | "adopted_outside_pool"
+        | "adopted_unregistered"
+        | "adopted_nested_worktree"
+        | "adopted_pinned"
         | "not_owned"
         | "ownership_unknown"
         | "open_session"
@@ -95,6 +102,7 @@ pub(crate) fn classify(code: &str) -> CodeClass {
         | "changed_head"
         | "changed_tree"
         | "trash_refused"
+        | "workspace_lock_busy"
         | "environments_unavailable"
         | "artifact_use_unknown"
         | "artifact_use_unproven"
@@ -148,6 +156,7 @@ macro_rules! per_code {
             "changed_head" => concat!($prefix, "changed_head"),
             "changed_tree" => concat!($prefix, "changed_tree"),
             "trash_refused" => concat!($prefix, "trash_refused"),
+            "workspace_lock_busy" => concat!($prefix, "workspace_lock_busy"),
             "environments_unavailable" => concat!($prefix, "environments_unavailable"),
             "artifact_use_unknown" => concat!($prefix, "artifact_use_unknown"),
             "artifact_use_unproven" => concat!($prefix, "artifact_use_unproven"),
@@ -284,6 +293,8 @@ pub(super) fn trash_refusal_code(reason: &str) -> &'static str {
         "worktree_locked"
     } else if reason.contains("environments bound to the checkout could not be destroyed") {
         "environments_unavailable"
+    } else if reason.contains("JJ workspace lock stayed busy") {
+        "workspace_lock_busy"
     } else {
         "trash_refused"
     }

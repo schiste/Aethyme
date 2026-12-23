@@ -538,6 +538,11 @@ fn next_trash_growing_runs(previous_runs: u32, previous_pending: usize, pending:
 /// A remembered keep is judged again after this long, by attempt: 1 h, then
 /// 6 h, then every 24 h. A changed HEAD or index is judged at once.
 const RETIRE_KEEP_BACKOFF_MS: [i64; 3] = [3_600_000, 6 * 3_600_000, 24 * 3_600_000];
+/// A checkout refused only because another process held the JJ workspace lock
+/// is judged again after this long, however often it happened: the lock is
+/// held for seconds, and the escalating back-off above left such a checkout
+/// waiting up to a day.
+const WORKSPACE_LOCK_BUSY_BACKOFF_MS: i64 = 5 * 60 * 1_000;
 /// Remembered keeps at most; the oldest go first.
 const RETIRE_KEEPS_MAX: usize = 4_096;
 /// The longest one process-use observation may take: the run's single one,
@@ -999,6 +1004,12 @@ fn kept_counter(code: &'static str) -> &'static str {
     match code {
         "not_closed" => "checkout_retirement_kept_not_closed",
         "adopted" => "checkout_retirement_kept_adopted",
+        "adopted_recent" => "checkout_retirement_kept_adopted_recent",
+        "adopted_foreign_tool" => "checkout_retirement_kept_adopted_foreign_tool",
+        "adopted_outside_pool" => "checkout_retirement_kept_adopted_outside_pool",
+        "adopted_unregistered" => "checkout_retirement_kept_adopted_unregistered",
+        "adopted_nested_worktree" => "checkout_retirement_kept_adopted_nested_worktree",
+        "adopted_pinned" => "checkout_retirement_kept_adopted_pinned",
         "checkout_missing" => "checkout_retirement_kept_checkout_missing",
         "not_owned" => "checkout_retirement_kept_not_owned",
         "ownership_unknown" => "checkout_retirement_kept_ownership_unknown",
@@ -1018,6 +1029,7 @@ fn kept_counter(code: &'static str) -> &'static str {
         "changed_session" => "checkout_retirement_kept_changed_session",
         "changed_head" => "checkout_retirement_kept_changed_head",
         "trash_refused" => "checkout_retirement_kept_trash_refused",
+        "workspace_lock_busy" => "checkout_retirement_kept_workspace_lock_busy",
         "deadline" => "checkout_retirement_kept_deadline",
         "volume_turn_error" => "checkout_retirement_kept_volume_turn_error",
         "volume_turn_unavailable" => "checkout_retirement_kept_volume_turn_unavailable",
@@ -1064,7 +1076,16 @@ fn remembered_keep(code: &str) -> bool {
             | "operation_in_progress"
             | "not_owned"
             | "adopted"
+            | "adopted_recent"
+            | "adopted_foreign_tool"
+            | "adopted_outside_pool"
+            | "adopted_unregistered"
+            | "adopted_nested_worktree"
+            | "adopted_pinned"
             | "trash_refused"
+            // Contention, not a verdict: remembered only for
+            // [`WORKSPACE_LOCK_BUSY_BACKOFF_MS`].
+            | "workspace_lock_busy"
             // A report-only deadline verdict and a snapshot that cannot be
             // taken cost a whole judgement each; they back off like the rest.
             | "would_force"
@@ -1590,6 +1611,8 @@ pub(crate) struct CheckoutRetirementReport {
     /// Of the retired checkouts, leftover folders of sessions already
     /// recorded as cleaned.
     pub retired_cleaned_leftovers: usize,
+    /// Of all of the above, the closed adopted checkouts.
+    pub adopted: AdoptedRetirementReport,
     pub trash: crate::checkout_trash::TrashDrainReport,
     /// How many times the open sessions' paths were resolved (once per run).
     pub open_path_resolutions: usize,
@@ -2445,9 +2468,13 @@ impl Broker {
         let Some(keep) = self.checkout_retirement_keeps().remove(&session.id) else {
             return false;
         };
-        let backoff = RETIRE_KEEP_BACKOFF_MS[usize::try_from(keep.attempts.saturating_sub(1))
-            .unwrap_or(2)
-            .min(2)];
+        let backoff = if keep.reason == "workspace_lock_busy" {
+            WORKSPACE_LOCK_BUSY_BACKOFF_MS
+        } else {
+            RETIRE_KEEP_BACKOFF_MS[usize::try_from(keep.attempts.saturating_sub(1))
+                .unwrap_or(2)
+                .min(2)]
+        };
         let holds = checkout_keep_key(Path::new(&session.worktree_path)).as_deref()
             == Some(keep.key.as_str())
             && now_ms.saturating_sub(keep.at_ms) < backoff;
@@ -3292,7 +3319,17 @@ impl Broker {
         {
             return Ok(Kept("not_closed"));
         }
-        if session.origin != crate::SessionOrigin::Spawned {
+        // An adopted checkout is retired only by the lane, only while its
+        // session is closed, and only when `[cleanup]
+        // retire_adopted_checkouts_after_days` is on.
+        let adopted = session.origin == crate::SessionOrigin::Adopted;
+        if adopted
+            && (leftover
+                || run.inline
+                || crate::cleanup_whole_setting::RETIRE_ADOPTED_AFTER_DAYS
+                    .configured(self.main_root())
+                    == 0)
+        {
             return Ok(Kept("adopted"));
         }
         let worktree = PathBuf::from(&session.worktree_path);
@@ -3318,6 +3355,10 @@ impl Broker {
             return Ok(Kept("sandboxed_context"));
         }
         let mut deadline = super::retire_deadline::Deadline::of(&session, crate::clock::epoch_ms());
+        if adopted {
+            // Nothing that keeps an adopted checkout is ever overridden by age.
+            deadline.past = false;
+        }
         let _decision = crate::phase_telemetry::span("checkout_retirement_decision");
         if leftover {
             // A folder left behind by a session already recorded as
@@ -3331,14 +3372,23 @@ impl Broker {
                 return Ok(keep);
             }
         }
-        {
+        let adopted_identity = {
             let _phase = crate::phase_telemetry::span("checkout_retirement_phase_ownership");
-            match self.is_broker_owned_worktree_checked(&session, &worktree) {
-                Ok(true) => {}
-                Ok(false) => return Ok(Kept("not_owned")),
-                Err(_) => return Ok(Kept("ownership_unknown")),
+            if adopted {
+                match self.judge_adopted_checkout(&session, &worktree, run.deadline) {
+                    Ok(identity) => Some(identity),
+                    // Cut short by the lap's deadline: no verdict.
+                    Err(_) if Instant::now() >= run.deadline => return Ok(Kept("deadline")),
+                    Err(code) => return Ok(Kept(code)),
+                }
+            } else {
+                match self.is_broker_owned_worktree_checked(&session, &worktree) {
+                    Ok(true) => None,
+                    Ok(false) => return Ok(Kept("not_owned")),
+                    Err(_) => return Ok(Kept("ownership_unknown")),
+                }
             }
-        }
+        };
         let sessions_phase = crate::phase_telemetry::span("checkout_retirement_phase_sessions");
         if let Some(code) = run.open_session_keep(session_id, &worktree) {
             if code == "open_session" {
@@ -3502,6 +3552,7 @@ impl Broker {
                 // state went with the registration.
                 Err(_)
                     if !run.inline
+                        && !adopted
                         && self
                             .is_orphaned_worktree_of_this_repository_checked(&worktree)
                             .unwrap_or(false) =>
@@ -3663,8 +3714,11 @@ impl Broker {
             None
         };
         let _fresh_use_scope = fresh_use.map(RunProcessUseScope::enter);
+        let adopted_jj_workspace = adopted && worktree.join(".jj").exists();
         let moved = {
             let _phase = crate::phase_telemetry::span("checkout_retirement_phase_move");
+            let _adopted_move = adopted_identity
+                .map(|identity| adopted_scope::AdoptedMoveScope::enter(session_id, identity));
             // The snapshot holds the work, the operation state and the
             // commits only this checkout reaches.
             let _covered = SnapshotCoversScope::enter(
@@ -3699,6 +3753,11 @@ impl Broker {
         // The checkout is in the trash either way; a failed record is
         // reconciled by the next run from the tombstone.
         self.record_trashed_session_cleaned(session_id);
+        if adopted_jj_workspace {
+            // Its workspace name is not the broker's to derive: the orphan
+            // lane forgets the workspace, whose working copy is now gone.
+            crate::jj_orphan_workspaces::request_pass_soon(self.main_root());
+        }
         // The checkout is gone: release the producers' lock first, then
         // remove its artifact-use layout if no marker is left in it.
         drop(_artifact_use);
@@ -4043,6 +4102,7 @@ impl Broker {
                 "retired_forced": report.retired_forced,
                 "retired_cleaned_leftovers": report.retired_cleaned_leftovers,
                 "kept": report.kept,
+                "adopted": report.adopted,
                 "trash_entries_removed": report.trash.entries_removed,
                 "closed_backlog": closed_backlog,
                 "closed_lap_floor_ms": u64::try_from(closed_lap_floor(closed_backlog).as_millis())
@@ -4193,6 +4253,8 @@ impl Broker {
             self.meta_json(CHECKOUT_RETIREMENT_SUPERSEDED_KEY);
         let mut newly_superseded = std::collections::BTreeMap::new();
         let mut listing = super::strip::PoolListing::default();
+        let adopted_days =
+            crate::cleanup_whole_setting::RETIRE_ADOPTED_AFTER_DAYS.configured(self.main_root());
         let mut cursor = self
             .store_ref()
             .meta_get(cursor_key)
@@ -4208,8 +4270,7 @@ impl Broker {
                 self.store_ref()
                     .cleaned_spawned_sessions_after(cursor, RETIRE_PAGE)?
             } else {
-                self.store_ref()
-                    .closed_spawned_sessions_after(cursor, RETIRE_PAGE)?
+                self.closed_sessions_page(cursor, adopted_days)?
             };
             if page.is_empty() {
                 cursor = 0;
@@ -4294,7 +4355,15 @@ impl Broker {
                     }
                     continue;
                 }
+                let adopted = session.origin == crate::SessionOrigin::Adopted;
+                if adopted
+                    && !Self::adopted_close_is_old(&session, adopted_days, crate::clock::epoch_ms())
+                {
+                    report.adopted.waiting += 1;
+                    continue;
+                }
                 if self.remembered_keep_holds(&session, crate::clock::epoch_ms()) {
+                    report.adopted.remembered += usize::from(adopted);
                     report.keep_memo_skips += 1;
                     crate::phase_telemetry::add(
                         "checkout_retirement_keep_memo_skips",
@@ -4307,6 +4376,18 @@ impl Broker {
                     report.closed_examined += 1;
                 }
                 let outcome = self.retire_closed_checkout(session.id, run)?;
+                if adopted {
+                    report.adopted.examined += 1;
+                    if let RetireOutcome::Kept(code) = outcome {
+                        *report.adopted.kept_by_reason.entry(code).or_default() += 1;
+                    } else {
+                        report.adopted.retired += 1;
+                        crate::phase_telemetry::add(
+                            "checkout_retirement_adopted_retired",
+                            std::time::Duration::ZERO,
+                        );
+                    }
+                }
                 if cleaned && outcome.retired() {
                     report.retired_cleaned_leftovers += 1;
                     crate::phase_telemetry::add(
@@ -5234,8 +5315,15 @@ impl Broker {
         if crate::cleanup_resolve::restore_incomplete(path) {
             return Err(refuse(restore_incomplete_reason(path)));
         }
+        // An adopted checkout comes back only when the retirement lane took
+        // it: its snapshot says so. Any other missing adopted checkout was
+        // removed by somebody else.
         if session.cleanup_state != crate::SessionCleanupState::Cleaned
-            || session.origin != crate::SessionOrigin::Spawned
+            || (session.origin != crate::SessionOrigin::Spawned
+                && self
+                    .repo_handle()
+                    .resolve_ref(&super::snapshot::snapshot_ref(session.id))
+                    .is_none())
         {
             return Ok(false);
         }
@@ -5450,17 +5538,21 @@ impl Broker {
                         .is_ancestor_checked(head, &branch_ref)
                         .unwrap_or(false)
             });
-        let branch_recreated = !branch_exists;
+        // `HEAD` is what an adopted session on a detached checkout recorded.
+        let detached = session.branch == "HEAD";
+        let branch_recreated = !branch_exists && !detached;
         let created_branch = branch_recreated.then(|| session.branch.clone());
         // The new branch (or detached HEAD) the saved commits sit on when the
         // session branch does not contain them.
         let mut restored_branch = None;
-        if branch_recreated || off_branch {
+        if branch_recreated || off_branch || detached {
             let (head, _) = recorded
                 .clone()
                 .ok_or("the snapshot names no HEAD to recreate the checkout at")?;
             let mut args = vec!["worktree".to_string(), "add".to_string()];
-            if branch_recreated {
+            if detached {
+                args.push("--detach".into());
+            } else if branch_recreated {
                 args.extend(["-b".into(), session.branch.clone()]);
             } else {
                 let name = format!("{}-restored", session.branch);
@@ -5598,8 +5690,12 @@ impl Broker {
     }
 }
 
+mod adopted;
+mod adopted_scope;
 mod archive_lookup;
 mod lane;
+pub(crate) use adopted::AdoptedRetirementReport;
+pub(super) use adopted_scope::adopted_move_admitted;
 use archive_lookup::ArchiveLookup;
 pub(crate) use lane::{
     RETIRE_LANE_IDLE_ADVICE_AT, RetirementLaneRecord, retirement_lane_lock_path,
