@@ -74,14 +74,13 @@ impl Broker {
                      AND cleanup_state = 'closed' AND id > ?1 ORDER BY id LIMIT ?2",
                 )
                 .map_err(BrokerError::from)?;
-            let ids = statement
+            statement
                 .query_map(
                     rusqlite::params![cursor, i64::try_from(RETIRE_PAGE).unwrap_or(i64::MAX)],
                     |row| row.get::<_, i64>(0),
                 )
                 .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
-                .map_err(BrokerError::from)?;
-            ids
+                .map_err(BrokerError::from)?
         };
         for id in adopted {
             page.push(self.store_ref().session(id)?);
