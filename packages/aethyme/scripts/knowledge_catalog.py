@@ -86,6 +86,25 @@ def verify():
         body = edition["body"].split("\n")
         found = any(files[path][i:i + len(body)] == body for i in range(len(files[path])))
         (moved if found else changed).append(f"{path} lines {first}-{last} ({doc['slug']})")
+    if (CATALOG / "delivery.json").exists():
+        # Readers ignore an unknown record. Here it is a mistake to report.
+        rules = json.loads(read(CATALOG / "delivery.json", 65536))
+        governs = rules.get("governs", {})
+        require(rules["schema_version"] == 1
+                and set(rules) <= {"schema_version", "people_only", "governs"}
+                and set(governs) <= set(ids.values())
+                and all(set(scope) <= {"paths", "gates"} for scope in governs.values()),
+                "Unknown delivery rule or record")
+        declared = [*rules.get("people_only", []),
+                    *(path for scope in governs.values() for path in scope.get("paths", []))]
+        for path in declared:
+            here = Path(path)
+            require(not here.is_absolute() and ".." not in here.parts and
+                    (here.is_dir() if path.endswith("/") else here.is_file()),
+                    f"Delivery rule names a missing path {path}")
+        gates = set(re.findall(r'(?m)^name = "([^"]+)"', read(Path(".aethyme/gates.toml"), 1 << 20).decode()))
+        require(all(set(scope.get("gates", [])) <= gates for scope in governs.values()),
+                "Delivery rule names a missing gate")
     for place in changed:
         print(f"::warning::Changed passage, withheld until the catalogue is refreshed: {place}")
     print(f"Catalogue is consistent. Records {len(ids)}, domains {len(domains)}, "

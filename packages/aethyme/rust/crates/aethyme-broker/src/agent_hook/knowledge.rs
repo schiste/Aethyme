@@ -30,7 +30,8 @@ fn gather(session: &Session, intent: &str, held: &[String]) -> (Value, Value) {
             json!({}),
         );
     }
-    aethyme_engine::knowledge_service::context::held::collect(root, intent, held)
+    let ask = aethyme_engine::knowledge_service::context::held::Ask::Words(intent);
+    aethyme_engine::knowledge_service::context::held::collect(root, ask, held)
 }
 
 pub(super) fn update(
