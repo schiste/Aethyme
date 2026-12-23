@@ -4,6 +4,33 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.285] - 2026-12-23
+
+Session starts in repositories with many worktrees no longer block each other, and repository knowledge arrives when it is useful instead of on every prompt.
+
+### Performance
+
+- **A JJ session start no longer opens every registered worktree while it holds the repository lock** (#2587). New workspaces are registered from an internal workspace without a Git folder. In a prototype on a test repository with 400 worktrees, the lock was held 1.3 s instead of 32 s (median of 3) and one start took 23 s instead of 35 s. With 0 to 100 worktrees the prototype was slower: 4.3 s instead of 3.5 s, and 12 s instead of 8 s. Gains in real repositories have not yet been measured.
+
+### Added
+
+- **Knowledge arrives at a session's start, when an agent first touches a governed file, and with a gate refusal** (#2586, #2588, #2589). It also reaches subagents. The optional `.aethyme/knowledge/delivery.json` says which files a record governs and which records are for people only.
+- **`[knowledge] enabled` in `.aethyme/config.toml` switches automatic knowledge on for a repository** (#2580). It is off by default.
+
+### Changed
+
+- **`knowledge_context` in `broker start --json` has a new layout** (#2588): an object with `untrusted` and `text`, instead of the full view object. It still appears only when knowledge is on.
+
+### Fixed
+
+- **One slow start of a shared MCP server blocks it for 30 seconds instead of 10 minutes** (#2592). Other failures keep the 10-minute pause.
+- **`main-graph build` no longer stalls on a busy macOS disk** (#2591). It ran at background disk priority and could wait for as long as the disk stayed busy, while holding shared build capacity.
+- **Automatic knowledge sends only records that match, once per session, as short text** (#2581).
+
+### Release process
+
+- **The release script looks for a passed full suite on identical files before starting one.** It matched only the exact commit before, so a merge commit ran the same suite again. This release did not benefit: GitHub's list of passed runs was out of date and the suite ran again (702 s). The lookup no longer uses that list.
+
 ## [0.8.284] - 2026-12-23
 
 Many agents can start and prepare at the same time in one repository, and shared MCP servers stay up.
