@@ -8,8 +8,8 @@
 //! and generated code). The reported span is the densest window of distinct
 //! matched terms or the best-matching definition. A file whose terms occur
 //! together in such a window scores higher than one that mentions them apart.
-//! The search is bounded by wall time, not by a file count, and reports
-//! whether it finished. Results are lexical navigation hints, never evidence
+//! The search is bounded by wall time, not by a file count, reads the most
+//! promising paths first (see [`scan_order`]) and reports whether it finished. Results are lexical navigation hints, never evidence
 //! of callers or impact closure.
 use std::collections::HashSet;
 use std::io::Read;
@@ -27,6 +27,8 @@ use super::quoted_phrase;
 use super::symbol_index::{self, Definition, IndexStats, Stamp, SymbolIndex};
 use super::{AnswerItem, ExploreSubsystem, ExploreSubsystemTarget};
 use bm25f::{Corpus, Document, Field};
+use listing::Population;
+use role_wants::RoleWants;
 
 /// Files larger than this are treated as data, not source, and skipped.
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
@@ -262,12 +264,11 @@ pub(super) fn inspect_with(
     let query = QueryTerms::parse(request);
     result.terms = query.terms.iter().map(|term| term.text.clone()).collect();
 
-    let listing = list_files(&root, deadline);
-    result.listing = listing.source;
-    result.listed_files = listing.paths.len();
-    let mut incomplete_reason = listing.incomplete_reason;
-
     if query.is_empty() {
+        let listing = listing::search(&root, deadline, |_| Vec::<Scan>::new());
+        result.listing = listing.source;
+        result.listed_files = listing.listed;
+        let incomplete_reason = listing.incomplete_reason;
         result.complete = incomplete_reason.is_none();
         result.truncated = !result.complete;
         result.incomplete_reason = incomplete_reason;
@@ -283,15 +284,19 @@ pub(super) fn inspect_with(
             SymbolCache::Disabled => None,
         },
     );
-    let scans = listing
-        .paths
-        .par_iter()
-        .map(|path| scan_file(&root, path, &query, &index, deadline))
-        .collect::<Vec<_>>();
+    let wants = RoleWants::of(&query);
+    let searched = listing::search(&root, deadline, |paths| {
+        scan_order::scan_all(paths, &query, wants, |path| {
+            scan_file(&root, path, &query, &index, deadline)
+        })
+    });
+    result.listing = searched.source;
+    result.listed_files = searched.listed;
+    let mut incomplete_reason = searched.incomplete_reason;
 
     let mut files = Vec::new();
     let mut budget_skipped = false;
-    for scan in scans {
+    for scan in searched.scans {
         match scan {
             Scan::Searched(file) => files.push(*file),
             Scan::Skipped => result.skipped_files += 1,
@@ -356,64 +361,29 @@ pub(super) fn inspect_with(
 
 // ── listing ─────────────────────────────────────────────────────────────
 
-struct Listing {
-    paths: Vec<String>,
-    source: &'static str,
-    incomplete_reason: Option<&'static str>,
-}
-
-fn list_files(root: &Path, deadline: Instant) -> Listing {
-    match git_listing(root, deadline, None, None) {
-        GitListing::Listed(paths, incomplete_reason) => Listing {
-            paths,
-            source: "git",
-            incomplete_reason,
-        },
-        GitListing::TimedOut => Listing {
-            paths: Vec::new(),
-            source: "git",
-            incomplete_reason: Some("time_budget_exhausted"),
-        },
-        GitListing::NotARepository => {
-            let mut paths = Vec::new();
-            let complete = walk(root, root, deadline, &mut paths);
-            paths.sort();
-            Listing {
-                paths,
-                source: "filesystem",
-                incomplete_reason: (!complete).then_some("time_budget_exhausted"),
-            }
-        }
-    }
-}
-
 enum GitListing {
     Listed(Vec<String>, Option<&'static str>),
     TimedOut,
     NotARepository,
 }
 
-/// Tracked files plus untracked files Git does not ignore: the files a
-/// developer would search, without secrets or build output named in
+/// The files a developer would search, limited to `population`, without secrets or build output named in
 /// `.gitignore`. Hidden paths (`.env`, `.git/`) are always excluded.
 fn git_listing(
     root: &Path,
     deadline: Instant,
     literal: Option<&str>,
-    documents_tracked_only: Option<bool>,
+    population: Population,
 ) -> GitListing {
     let Ok(mut child) = Command::new("git")
-        .args(["ls-files", "-t", "--cached"])
-        .args(if documents_tracked_only == Some(true) {
-            &[][..]
-        } else {
-            &["--others", "--exclude-standard"][..]
-        })
+        .args(["ls-files", "-t"])
+        .args(population.arguments())
         .args(["-z", "--"])
-        .args(if documents_tracked_only.is_some() {
-            &["*.md", "*.mdx", "*.rst", "*.txt"][..]
-        } else {
-            &[]
+        .args(match population {
+            Population::Documents | Population::TrackedDocuments => {
+                &["*.md", "*.mdx", "*.rst", "*.txt"][..]
+            }
+            _ => &[],
         })
         .args(literal.map(|path| format!(":(literal,icase){path}")))
         .current_dir(root)
@@ -1154,16 +1124,7 @@ fn rank(
         .iter()
         .fold(0u32, |all, doc| all | term_mask(doc, &ALL_FIELDS));
     let present_total = mask_weight(present, idf);
-    let wants_tests = query.mentions(&["test", "tests", "testing", "spec", "specs"]);
-    let wants_docs = query.mentions(&["doc", "docs", "documentation", "readme", "guide"]);
-    let wants_config = query.mentions(&[
-        "config",
-        "configuration",
-        "configured",
-        "configure",
-        "setting",
-        "settings",
-    ]);
+    let wants = RoleWants::of(query);
 
     let mut scored = Vec::new();
     for (file, doc) in candidates.into_iter().zip(&documents) {
@@ -1180,8 +1141,7 @@ fn rank(
         } else {
             0.0
         };
-        let role_weight = file.role.weight(wants_tests, wants_docs, wants_config)
-            * if file.retired { 0.6 } else { 1.0 };
+        let role_weight = wants.weight(file.role, file.retired);
         // BM25 saturates each term's frequency, so a large file that
         // mentions every term somewhere scores nearly as high per term as
         // the small file about them, and wins on breadth alone. The idf
@@ -1313,6 +1273,9 @@ fn rank(
 }
 
 mod bm25f;
+mod listing;
+mod role_wants;
+mod scan_order;
 #[cfg(test)]
 mod tests;
 
