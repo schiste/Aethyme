@@ -254,6 +254,7 @@ These need no variable:
 | --- | --- | --- |
 | `knowledge_start`, `knowledge_touch`, `knowledge_refusal` | span | One moment, with everything it reads |
 | `knowledge_recheck` | span | A prompt checking what the agent was shown |
+| `knowledge_catalogue` | span | Reading the catalogue and selecting records, inside a moment |
 | `knowledge_paths_index` | span | Reading or rebuilding the governed-path index |
 | `knowledge_start_delivered`, `knowledge_touch_delivered`, `knowledge_refusal_delivered`, `knowledge_recheck_delivered` | counter | Text was added at that moment |
 | `knowledge_touch_ungoverned` | counter | An edit or claim that no record governs |
