@@ -16,7 +16,12 @@ intentionally conservative about claims.
   `aethyme-eval` CLI.
 - `scripts/run_codex_eval.py` — the headless Codex playground eval
   runner. Reads `AETHYME_EVAL_*` env vars, runs one arm, emits runner
-  JSON on stdout.
+  JSON on stdout. A `codex exec` that runs longer than
+  `AETHYME_EVAL_TIMEOUT_SECONDS` (default 3600) is stopped, exit 124.
+- `src/aethyme_eval/shared/` — Git, bounded processes, JSONL, native
+  usage and leak-marker helpers used by the scripts and benchmarks.
+- `src/aethyme_eval/runner/` — the unattended agent runner; `suites/` holds
+  its suites.
 - `scripts/check_regression_gate.py` — compares a Control/Aethyme result
   pair against the stable regression metrics.
 
@@ -50,6 +55,57 @@ That violates cardinal rule 2.
 - `aethyme-testkit/tests/no_eval_tuning.rs` now fails the build if a
   playground identifier appears in engine source. Add new playground
   identifiers to its list when a playground is enrolled.
+
+## Unattended agent runs
+
+`aethyme-eval run <suite.toml>` runs real agents against throwaway task
+repositories and reports paired differences between arms. It prepares,
+launches, watches, collects, scores, reports and cleans, and saves its state
+after each step, so the same command resumes an interrupted run.
+
+```sh
+cd packages/aethyme-eval
+PYTHONPATH=src python3 -m aethyme_eval.cli run suites/smoke/suite.toml \
+  --work-root ~/eval-work --run-dir ~/eval-runs/smoke-1 --dry-run
+```
+
+`--dry-run` prints trials, limits and exact commands and starts nothing.
+`--backend` is `chau7` (a TUI in a Chau7 tab, the default), `headless`
+(`claude -p`, `codex exec`) or `fake` (scripted, no model call).
+`aethyme-eval run-clean <run-dir>` closes a run's tabs and removes its folders.
+
+**Permissions and trust.** The runner never types into a terminal, never
+grants trust and writes no agent configuration. No suite here sets a
+permission flag; add the ones you accept yourself, for example
+`--provider-arg claude="--permission-mode acceptEdits"` and
+`--provider-arg codex="-a never -s workspace-write"`. An agent that stops at
+a question is recorded as `blocked_trust` or `blocked_approval` and closed.
+
+**Work folders.** Agents work in `slot-N` folders under `--work-root`, or in
+the folders given with `--slot [arm=]DIR`. A CLI remembers trust by path, so
+open it once in a folder it refuses and answer yourself; the runner reuses the
+path. A folder is emptied only if the runner's marker file is in it, and a
+non-empty folder without one is refused. By default (`start = "parent"`) the
+agent starts in the slot and the repository is `slot/repo`; project
+instructions and hooks inside `repo/` may then not load at start. With
+`--start repo` it starts inside the repository.
+
+**Outcomes** are `completed`, `failed_task`, `timed_out`, `blocked_trust`,
+`blocked_approval`, `launch_failed`, `rate_limited` and
+`infrastructure_error`. Only the last and `launch_failed` are retried, once.
+Completion comes from the CLI's own session log (Claude: a final `end_turn`
+with no pending tool call; Codex: `task_complete`), then the hidden check.
+
+**Limits.** A suite without `[limits]` (`max_trials`, `max_wall_seconds`,
+`max_tokens`) starts no agent. If an agent that reached the model leaves no
+readable token count, no further trial is launched.
+
+**Shared setup.** Every arm uses this machine's own logins, settings, plugins,
+hooks and MCP servers. Their names and digests are recorded, never values.
+Arms are not compared when this record differs in something neither arm lists
+in `intends`. Aethyme's global hook also runs in control repositories; the
+report says so. Transcripts stay in the run directory; `report.json` holds
+aggregates only.
 
 ## Commands
 

@@ -1204,7 +1204,7 @@ It reads Git objects only, never a working tree, and stores the result once per
 repository under `<host cache>/main-graphs/<repository uuid>/`, two generations,
 swapped atomically. The per-repository PR-watch tick starts it detached when the
 default branch moved: one unit of the host build pool with a 5 s wait (it skips
-rather than queues), background priority, at most every ten minutes, and a failed
+rather than queues), reduced CPU priority, at most every ten minutes, and a failed
 build keeps the last good map serving. `--force` ignores the throttle and
 `--full` re-reads every file instead of only the files whose blobs changed.
 `main-graph status` shows the generation, how many commits behind the fetched

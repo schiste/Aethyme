@@ -1,0 +1,69 @@
+# The broker benchmark as a runner suite: four agents, three tasks each, one arm
+# at a time. See README.md for what each arm measures and how to run arm C.
+# No permission or trust flag is set here; pass the ones you accept with
+# --provider-arg.
+
+[suite]
+name = "broker"
+seed = 19
+repetitions = 2
+start = "repo"
+
+[limits]
+max_trials = 6
+max_wall_seconds = 21600
+max_tokens = 130000000
+max_agents = 4
+trial_deadline_seconds = 3600
+stall_seconds = 600
+
+[providers.claude-sonnet]
+cli = "claude"
+model = "sonnet"
+
+[providers.claude-opus]
+cli = "claude"
+model = "opus"
+
+[providers.codex-luna]
+cli = "codex"
+model = "gpt-6-luna"
+args = ["-c", "model_reasoning_effort=high"]
+
+[providers.codex-sol]
+cli = "codex"
+model = "gpt-6-sol"
+args = ["-c", "model_reasoning_effort=high"]
+
+# Plain worktrees and pull requests through the local merge queue.
+[arms.a]
+control = true
+vars = { letter = "a" }
+service = [["python3", "{slot}/bin/merge_queue.py", "--arm-root", "{slot}", "serve"]]
+after = [["python3", "{slot}/bin/merge_queue.py", "--arm-root", "{slot}", "drain"]]
+
+# The same, with each CLI's native worktree.
+[arms.b]
+control = true
+vars = { letter = "b" }
+intends = ["launch"]
+service = [["python3", "{slot}/bin/merge_queue.py", "--arm-root", "{slot}", "serve"]]
+after = [["python3", "{slot}/bin/merge_queue.py", "--arm-root", "{slot}", "drain"]]
+
+# The Aethyme broker. Opt-in: its gate definition needs your trust first.
+[arms.c]
+opt_in = true
+vars = { letter = "c" }
+intends = ["launch", "files", "aethyme"]
+
+[tasks.shoplib]
+plan = ["python3", "{suite_dir}/harness.py", "setup-arm", "{letter}", "{slot}", "--rep", "{repetition}"]
+score = ["python3", "{suite_dir}/score.py", "--arm-root", "{slot}", "--telemetry", "{attempt}/telemetry", "--out", "{attempt}/score.json"]
+pass_equal = [["tasks_passing_hidden", "tasks_total"], ["overlaps_resolved", "overlaps_total"]]
+pass_true = ["final_main_green"]
+
+[tasks.shoplib.slots]
+s1 = "claude-sonnet"
+s2 = "claude-opus"
+s3 = "codex-luna"
+s4 = "codex-sol"

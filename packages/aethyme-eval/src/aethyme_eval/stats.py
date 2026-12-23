@@ -62,5 +62,10 @@ def aggregate_samples(samples: Iterable[MetricSample]) -> list[Aggregate]:
     return aggregates
 
 
+def nearest_rank(values: list, percent: int = 90):
+    """The nearest-rank percentile of sorted `values`, in integer arithmetic."""
+    return values[(percent * len(values) + 99) // 100 - 1]
+
+
 def _sortable_key(key: ConditionKey) -> tuple[str, str, str, str, str]:
     return (key.model, key.target, key.eval_type, key.scenario or "", key.condition)

@@ -1,0 +1,35 @@
+# Two trials, one per CLI, with one trivial task: does the whole path work?
+# No permission or trust flag is set here. Add the ones you accept with
+# --provider-arg NAME="..." (see README.md, "Unattended agent runs").
+
+[suite]
+name = "smoke"
+seed = 19
+start = "parent"
+
+[limits]
+max_trials = 2
+max_wall_seconds = 900
+max_tokens = 1500000
+max_agents = 2
+trial_deadline_seconds = 420
+stall_seconds = 150
+
+[providers.claude]
+cli = "claude"
+model = "haiku"
+
+[providers.codex]
+cli = "codex"
+args = ["-c", "model_reasoning_effort=low"]
+
+[arms.control]
+control = true
+
+[tasks.answer-file]
+prompt = "Create a file named result.txt at the root of the repository containing only 42, then reply with the single word DONE."
+providers = ["claude", "codex"]
+check = "check_answer_file.py"
+
+[fake.default]
+files = { "result.txt" = "42\n" }

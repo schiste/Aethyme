@@ -6,8 +6,9 @@
 //! (`aethyme broker advanced main-graph build`) that the per-repository
 //! PR-watch tick requests when the tracking ref moved. The lane takes one
 //! unit of the host-wide `aethyme-host-build` pool, waits at most five
-//! seconds for it and otherwise skips, runs at background priority, rebuilds
-//! at most every ten minutes, and never touches `CURRENT` unless the new
+//! seconds for it and otherwise skips, runs at reduced CPU priority (idle disk
+//! priority too on Linux), rebuilds at most every ten minutes, and never
+//! touches `CURRENT` unless the new
 //! generation is complete: readers always get the last good build.
 //!
 //! The format and the atomic generation swap live in
@@ -555,7 +556,15 @@ fn build_with(
     };
 
     if background {
-        crate::gc::background_priority::lower_current_process();
+        // The macOS background band throttles every disk read, page-ins of
+        // this program included: on a busy disk a two-file build did not
+        // finish in 30 minutes, with one build unit held throughout. Keep
+        // ordinary disk priority there and yield CPU only.
+        if cfg!(target_os = "macos") {
+            crate::gc::background_priority::raise_for_retirement_lane();
+        } else {
+            crate::gc::background_priority::lower_current_process();
+        }
     }
     state.last_attempt_ms = crate::clock::epoch_ms();
     record_attempt(&locator.root, &state);
