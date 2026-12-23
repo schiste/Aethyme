@@ -125,7 +125,7 @@ impl Broker {
         // verified commit that the train will assemble, not that stale ID.
         for candidate in &mut candidates {
             let worktree = Path::new(&candidate.worktree_path);
-            let change_id = crate::vcs::run_jj(
+            let change_id = crate::vcs::run_jj_as_recorded(
                 worktree,
                 &[
                     "log",

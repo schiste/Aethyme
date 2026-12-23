@@ -1642,7 +1642,12 @@ fn an_abandon_that_could_not_be_recorded_is_due_again_soon() {
 /// running after it would refuse.
 fn disturbing_process_check() -> Result<bool, String> {
     let root = ORDER_ROOT.with(|root| root.borrow().clone()).unwrap();
-    let held = crate::vcs::jj_workspace_lock_within(&root, Duration::ZERO).is_err();
+    let held = crate::jj_workspace_lock::acquire(
+        &root,
+        "a test",
+        crate::jj_workspace_lock::Patience::Total(Duration::ZERO),
+    )
+    .is_err();
     LOCK_HELD_AT_PS.with(|seen| *seen.borrow_mut() = Some(held));
     let repo = root.join(".jj/repo");
     let late = id("c8");
@@ -1676,8 +1681,14 @@ fn the_process_check_is_last_and_every_check_runs_under_the_broker_lock() {
         },
         &mut held,
         || {
-            lock_held_at_run =
-                Some(crate::vcs::jj_workspace_lock_within(&fixture.main, Duration::ZERO).is_err());
+            lock_held_at_run = Some(
+                crate::jj_workspace_lock::acquire(
+                    &fixture.main,
+                    "a test",
+                    crate::jj_workspace_lock::Patience::Total(Duration::ZERO),
+                )
+                .is_err(),
+            );
             Ok(())
         },
     );
@@ -1687,7 +1698,14 @@ fn the_process_check_is_last_and_every_check_runs_under_the_broker_lock() {
     assert_eq!(LOCK_HELD_AT_PS.with(|seen| *seen.borrow()), Some(true));
     assert_eq!(lock_held_at_run, Some(true));
     // Released afterwards.
-    assert!(crate::vcs::jj_workspace_lock_within(&fixture.main, Duration::ZERO).is_ok());
+    assert!(
+        crate::jj_workspace_lock::acquire(
+            &fixture.main,
+            "a test",
+            crate::jj_workspace_lock::Patience::Total(Duration::ZERO)
+        )
+        .is_ok()
+    );
 }
 
 /// A file JJ rewrites under the same name between the identity check and

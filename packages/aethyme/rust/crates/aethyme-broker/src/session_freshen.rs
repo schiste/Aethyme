@@ -236,7 +236,7 @@ fn jj_new_conflicts(
     }
     let mut paths = Vec::new();
     for id in fresh {
-        if let Ok(listed) = crate::vcs::run_jj(
+        if let Ok(listed) = crate::vcs::run_jj_as_recorded(
             path,
             &[
                 "log",
@@ -784,7 +784,7 @@ pub(crate) fn undo_jj_operation(
     crate::session_sync::verify_marked_jj_op(path, &op.id, &op.marker)?;
     crate::vcs::run_jj(path, &["op", "revert", &op.id])
         .map_err(|error| format!("could not revert jj operation {}: {error}", op.id))?;
-    let divergent = crate::vcs::run_jj(
+    let divergent = crate::vcs::run_jj_as_recorded(
         path,
         &[
             "log",

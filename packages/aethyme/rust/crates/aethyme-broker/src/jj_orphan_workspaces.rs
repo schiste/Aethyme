@@ -378,8 +378,8 @@ pub(crate) trait Forgetter {
 
 /// The real forgetter: under the workspace lock, list the head view and
 /// read the sessions again, then `jj --ignore-working-copy workspace forget
-/// -- <names>...` in the canonical checkout, bounded in time. Forgetting
-/// edits only the view: no working copy is snapshotted and Git's HEAD and
+/// -- <names>...` in the registrar workspace (the canonical checkout when
+/// there is none), bounded in time. Forgetting edits only the view: no working copy is snapshotted and Git's HEAD and
 /// refs are not imported.
 pub(crate) struct JjForgetter<'a> {
     pub(crate) main_root: &'a Path,
@@ -402,8 +402,12 @@ impl Forgetter for JjForgetter<'_> {
             let _span = crate::phase_telemetry::span("jj_orphan_workspace_forget_batch");
             let mut args = vec!["--ignore-working-copy", "workspace", "forget", "--"];
             args.extend(names.iter().map(String::as_str));
-            crate::vcs::run_jj_in_canonical_checkout_within(main_root, &args, FORGET_BATCH_LIMIT)
-                .map(|_| names)
+            crate::vcs::run_jj_in_canonical_checkout_within(
+                &crate::jj_registrar::directory(main_root),
+                &args,
+                FORGET_BATCH_LIMIT,
+            )
+            .map(|_| names)
         })?
     }
 }

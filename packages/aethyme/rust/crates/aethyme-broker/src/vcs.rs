@@ -3,7 +3,10 @@
 use std::fs::{self, OpenOptions};
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+use crate::jj_workspace_lock::{Patience, WorkspaceLock, acquire};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VcsBackend {
@@ -104,8 +107,8 @@ impl VcsBackend {
         )
     }
 
-    /// [`Self::add_workspace`] giving up after `wait` for the workspace lock
-    /// with an error naming it, instead of queueing without end.
+    /// [`Self::add_workspace`] giving up after `wait` behind one holder of the
+    /// workspace lock with an error naming it, instead of queueing without end.
     pub(crate) fn add_workspace_within(
         self,
         repository_root: &Path,
@@ -120,20 +123,7 @@ impl VcsBackend {
         let path = destination
             .to_str()
             .ok_or_else(|| "JJ workspace destination is not valid UTF-8".to_string())?;
-        let files = crate::jj_workspace_add::plan(repository_root);
-        let lock = {
-            let _span = crate::phase_telemetry::span("jj_workspace_lock_wait");
-            jj_workspace_lock_within(repository_root, wait)?
-        };
-        crate::jj_workspace_add::register(repository_root, name, path, revision, files)?;
-        // Other starts go on while this one writes its files.
-        drop(lock);
-        match files {
-            crate::jj_workspace_add::Files::Later => {
-                crate::jj_workspace_add::write_files(destination)
-            }
-            crate::jj_workspace_add::Files::Inherited => Ok(()),
-        }
+        crate::jj_workspace_add::add(repository_root, name, path, revision, wait)
     }
 
     pub(crate) fn forget_workspace(self, repository_root: &Path, name: &str) -> Result<(), String> {
@@ -214,12 +204,12 @@ fn session_workspace_name(branch: &str) -> Result<&str, String> {
 pub(crate) struct WorkspaceForget<'a> {
     root: &'a Path,
     name: &'a str,
-    _lock: fs::File,
+    _lock: WorkspaceLock,
 }
 
 impl<'a> WorkspaceForget<'a> {
     fn acquire(root: &'a Path, name: &'a str, wait: Duration) -> Result<Self, String> {
-        let lock = jj_workspace_lock_within(root, wait)?;
+        let lock = acquire(root, "workspace forget", Patience::Total(wait))?;
         Ok(Self {
             root,
             name,
@@ -227,8 +217,21 @@ impl<'a> WorkspaceForget<'a> {
         })
     }
 
+    /// Waits a moment, no more: the caller holds the lifecycle lock. After
+    /// one such wait in vain this process no longer waits, so a stuck holder
+    /// costs a cleanup pass that moment once.
     pub(crate) fn try_retirement(root: &'a Path, branch: &'a str) -> Result<Self, String> {
-        Self::acquire(root, session_workspace_name(branch)?, Duration::ZERO)
+        static WAITED_IN_VAIN: AtomicBool = AtomicBool::new(false);
+        let wait = if WAITED_IN_VAIN.load(Ordering::Relaxed) {
+            Duration::ZERO
+        } else {
+            JJ_RETIREMENT_LOCK_WAIT
+        };
+        let admitted = Self::acquire(root, session_workspace_name(branch)?, wait);
+        if admitted.is_err() {
+            WAITED_IN_VAIN.store(true, Ordering::Relaxed);
+        }
+        admitted
     }
 
     /// `--ignore-working-copy`: forgetting another workspace never needs a
@@ -236,9 +239,12 @@ impl<'a> WorkspaceForget<'a> {
     /// the retirement lane and cleanup made on the busiest repository failed
     /// (20 of 20 in one morning), while the orphan lane's
     /// `--ignore-working-copy` forgets in the same worker all succeeded.
+    ///
+    /// Run from the registrar workspace when there is one: in the canonical
+    /// checkout the forget exports refs, which opens every linked worktree.
     pub(crate) fn forget(self) -> Result<(), String> {
         run_jj_in_canonical_checkout(
-            self.root,
+            &crate::jj_registrar::directory(self.root),
             &[
                 "--ignore-working-copy",
                 "workspace",
@@ -274,7 +280,11 @@ pub(crate) fn with_workspace_lock_within<T>(
     wait: Duration,
     f: impl FnOnce() -> T,
 ) -> Result<T, String> {
-    let _lock = jj_workspace_lock_within(repository_root, wait)?;
+    let _lock = acquire(
+        repository_root,
+        "orphan workspace forget",
+        Patience::Total(wait),
+    )?;
     Ok(f())
 }
 
@@ -337,47 +347,19 @@ fn record_last_forget_failure(repository_root: &Path, what: &str, error: &str) {
 /// How long a forget waits for the workspace lock before reporting it busy.
 const JJ_FORGET_LOCK_WAIT: Duration = Duration::from_secs(10);
 
-/// How long a workspace add waits for the workspace lock. Longer than any
-/// holder runs: another add or a forget (a JJ command, killed after 10
-/// minutes) or the operation-history trim (only its abandon, killed after
-/// [`crate::jj_op_history::ABANDON_LIMIT`]), so an add queued behind one of
-/// them still runs, and a lock that never frees fails with a clear error.
-const JJ_ADD_LOCK_WAIT: Duration = Duration::from_secs(11 * 60);
+/// How long the retirement lane waits for the workspace lock before it leaves
+/// a checkout for its next pass. A registration holds the lock for a second
+/// or two; an immediate give-up kept 174 closed checkouts in two days, each of
+/// which every JJ export then had to open.
+const JJ_RETIREMENT_LOCK_WAIT: Duration = Duration::from_secs(3);
 
-/// The workspace lock, waiting at most `wait`: `Err` naming the busy lock
-/// after that, so a holder of the lifecycle lock never queues behind a slow
-/// workspace add.
-pub(crate) fn jj_workspace_lock_within(
-    repository_root: &Path,
-    wait: Duration,
-) -> Result<std::fs::File, String> {
-    let lock_dir = repository_root.join(".aethyme/run");
-    fs::create_dir_all(&lock_dir).map_err(|error| error.to_string())?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(lock_dir.join("jj-workspace.lock"))
-        .map_err(|error| error.to_string())?;
-    let _span = crate::phase_telemetry::span("jj_workspace_lock_bounded_wait");
-    let deadline = std::time::Instant::now() + wait;
-    loop {
-        match lock.try_lock() {
-            Ok(()) => return Ok(lock),
-            Err(std::fs::TryLockError::WouldBlock) => {}
-            Err(std::fs::TryLockError::Error(error)) => return Err(error.to_string()),
-        }
-        if std::time::Instant::now() >= deadline {
-            crate::phase_telemetry::add("jj_workspace_lock_busy_gave_up", Duration::ZERO);
-            return Err(format!(
-                "the JJ workspace lock stayed busy for {} s (a workspace add or forget, or the \
-                 operation-history trim, holds .aethyme/run/jj-workspace.lock); try again later",
-                wait.as_secs()
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
+/// How long a workspace add waits behind any one holder of the workspace
+/// lock. Longer than any holder runs: another add or a forget (a JJ command,
+/// killed after 10 minutes) or the operation-history trim (only its abandon,
+/// killed after [`crate::jj_op_history::ABANDON_LIMIT`]), so an add in a queue
+/// that moves still runs, and a lock that never frees fails with a clear
+/// error.
+const JJ_ADD_LOCK_WAIT: Duration = Duration::from_secs(11 * 60);
 
 /// Administrative commands in the canonical checkout must not turn its
 /// untracked files into JJ working-copy changes or Git intent-to-add entries.
@@ -456,6 +438,16 @@ pub(crate) fn resolve_jj_program(
         .unwrap_or_else(|| "jj".into())
 }
 
+/// A read of what JJ last recorded, for use right after a JJ command that
+/// took this checkout's snapshot. Without the flag each read in a colocated
+/// workspace snapshots, imports and exports again, and the export opens every
+/// linked worktree of the repository under JJ's own lock.
+pub(crate) fn run_jj_as_recorded(workspace: &Path, args: &[&str]) -> Result<String, String> {
+    let mut recorded = vec!["--ignore-working-copy"];
+    recorded.extend(args);
+    run_jj(workspace, &recorded)
+}
+
 /// [`run_jj`] killed after `limit`.
 pub(crate) fn run_jj_within(
     repository_root: &Path,
@@ -465,6 +457,10 @@ pub(crate) fn run_jj_within(
     let _span = crate::phase_telemetry::span("jj_command");
     let mut command = jj_command();
     command.args(args).current_dir(repository_root);
+    let timed = std::env::var_os("JJ_LOG").is_none();
+    if timed {
+        command.env("JJ_LOG", crate::jj_lock_phases::LOG_FILTER);
+    }
     let output = crate::bounded_output::output_within(&mut command, limit)
         .map_err(|error| format!("could not run jj {}: {error}", args.join(" ")))?
         .ok_or_else(|| {
@@ -474,12 +470,18 @@ pub(crate) fn run_jj_within(
                 limit.as_secs()
             )
         })?;
+    let mut stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if timed {
+        let day_micros = 24 * 3_600 * 1_000_000;
+        let now = u64::try_from(crate::clock::epoch_ms()).unwrap_or(0) * 1_000 % day_micros;
+        stderr = crate::jj_lock_phases::record_and_strip(&stderr, now);
+    }
     if !output.status.success() {
         return Err(format!(
             "jj {} failed ({}): {}",
             args.join(" "),
             output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
+            stderr.trim()
         ));
     }
     Ok(String::from_utf8_lossy(&output.stdout)
@@ -660,8 +662,9 @@ mod tests {
     #[test]
     fn a_forget_failure_is_classified_and_its_message_kept() {
         let root = tempfile::tempdir().unwrap();
-        let busy = jj_workspace_lock_within(root.path(), Duration::ZERO).unwrap();
-        let lock_error = jj_workspace_lock_within(root.path(), Duration::ZERO).unwrap_err();
+        let busy = acquire(root.path(), "a test", Patience::Total(Duration::ZERO)).unwrap();
+        let lock_error =
+            acquire(root.path(), "a test", Patience::Total(Duration::ZERO)).unwrap_err();
         drop(busy);
         assert_eq!(
             forget_failure_counter(&lock_error),
@@ -703,7 +706,7 @@ mod tests {
     #[test]
     fn a_forget_gives_up_while_a_workspace_add_holds_the_lock() {
         let root = tempfile::tempdir().unwrap();
-        let _held = jj_workspace_lock_within(root.path(), Duration::ZERO).unwrap();
+        let _held = acquire(root.path(), "a test", Patience::Total(Duration::ZERO)).unwrap();
         let started = std::time::Instant::now();
         let error = VcsBackend::JjColocated
             .forget_workspace_within(root.path(), "gone", Duration::from_millis(200))
@@ -717,7 +720,7 @@ mod tests {
     #[test]
     fn a_workspace_add_gives_up_after_its_bound_while_the_lock_is_held() {
         let root = tempfile::tempdir().unwrap();
-        let _held = jj_workspace_lock_within(root.path(), Duration::ZERO).unwrap();
+        let _held = acquire(root.path(), "a test", Patience::Total(Duration::ZERO)).unwrap();
         let started = std::time::Instant::now();
         let error = VcsBackend::JjColocated
             .add_workspace_within(

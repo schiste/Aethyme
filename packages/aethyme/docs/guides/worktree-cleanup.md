@@ -803,8 +803,9 @@ default branch, so start a new session instead.
 
 In a colocated JJ repository, every spawned session checkout is also a JJ
 workspace. When the broker removes or retires the checkout, it runs
-`jj workspace forget` from the primary checkout. It takes the JJ workspace
-lock first, and the command has a time limit. A forget that fails is
+`jj workspace forget` from the broker's own JJ workspace
+(`.aethyme/run/jj-registrar`; the primary checkout until the first start has
+made it). It takes the JJ workspace lock first, and the command has a time limit. A forget that fails is
 recorded (`jj_workspace_forget_failed` and a warning) and never keeps the
 checkout. It also makes the background pass below run on the next worker
 run. The forget runs with `--ignore-working-copy`, so it never snapshots the
