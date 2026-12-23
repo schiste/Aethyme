@@ -4,6 +4,32 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.286] - 2026-12-23
+
+Aethyme now cleans up after itself: old adopted checkouts, dead Git worktree registrations, old database records and leftover small files go without a reviewed plan.
+
+### Added
+
+- **Closed adopted checkouts are retired after 3 days** (#2599). A snapshot of commits, staged and unstaged changes and untracked files is taken first and kept 30 days; `aethyme broker start --adopt <path>` restores it. **Files Git ignores, such as a local `.env`, are not saved.** Only checkouts in a worktree pool the broker owns are touched; pinned ones, those under `.codex` or `.claude`, and those with recent file changes stay. `[cleanup] retire_adopted_checkouts_after_days` sets the days; `0` turns it off.
+- **Git worktree registrations whose folder is gone are removed** (#2599), one by one, never while their volume is unmounted, an operation is unfinished, content is staged, or a commit would be on no ref. `[cleanup] prune_dead_worktree_registrations` caps a pass (default 200); `0` turns it off.
+- **Old broker records expire** (#2600). For sessions that are not open: routine events, finished read operations and guarded-execution receipts after 14 days; failed-command events and finished write operations after 30 days; caches of closed sessions. Unresolved operations stay. A shorter `terminal_events_days` shortens these periods. `broker insights` covers correspondingly less history for closed sessions.
+- **Lock files of cleaned sessions go after 24 hours, background review logs after 7 days** (#2600).
+
+### Fixed
+
+- **Background cleanup no longer holds the broker database lock at the lowest disk priority** (#2598), a cause of "database is locked" on a busy disk: one sampled process held the lock for minutes while macOS starved it of disk reads. The process holding the lock is now named until its commit is done. The effect on real waits has not yet been measured.
+- **`storage status` and `broker status` count the checkouts the background process retires** (#2598). They could say "0 retired" on a day with 120.
+- **A checkout refused only because another process held the JJ workspace lock is tried again after 5 minutes** (#2599), not after 1 to 24 hours.
+
+### Upgrade notes
+
+- Update every Aethyme binary before adding either new `[cleanup]` key: an older binary refuses a `[cleanup]` table that names a key it does not know, and its automatic cleanup then stays off. The defaults need no configuration.
+- An existing broker database reuses the freed space but does not shrink. `docs/guides/worktree-cleanup.md` gives the manual `VACUUM`, which blocks every broker command while it runs. New databases shrink by themselves.
+
+### Release process
+
+- **A release run ends at once when GitHub had no Mac machine for a build** (#2603), so the build can be rerun immediately. On v0.8.285 the macOS tests kept the run open and delayed the first rerun by 66 minutes.
+
 ## [0.8.285] - 2026-12-23
 
 Session starts in repositories with many worktrees no longer block each other, and repository knowledge arrives when it is useful instead of on every prompt.
