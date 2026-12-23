@@ -2,14 +2,22 @@
 //! Callers check `enabled` first.
 use super::*;
 
-/// The public view for `intent`, then the present form of each record in
-/// `held` and the count of records dropped as too weak a match.
-pub fn collect(root: &Path, intent: &str, held: &[String]) -> (Value, Value) {
+/// What a moment asks for.
+#[derive(Clone, Copy)]
+pub enum Ask<'a> {
+    /// Records matching these words, through the match gate.
+    Words(&'a str),
+    /// These records, already chosen because they govern something.
+    Records(&'a [String]),
+}
+
+/// The public view for `ask`, then the present form of each record in `held`
+/// and the count of records dropped as too weak a match.
+pub fn collect(root: &Path, ask: Ask<'_>, held: &[String]) -> (Value, Value) {
     let _span = crate::phase_spans::span("knowledge_task_context");
-    let request = intent.chars().take(500).collect::<String>();
     let companion = companion::select(root);
     let root = companion.as_deref().unwrap_or(root);
-    match crate::explore::knowledge::automatic(root, &request, held) {
+    match crate::explore::knowledge::automatic(root, ask, held) {
         Ok(mut result) => {
             let known =
                 json!({"held":result["held"].take(),"weak_dropped":result["weak_dropped"].take()});

@@ -1,15 +1,16 @@
 //! Automatic delivery projects public evidence only. No native-file fallback.
 use super::*;
 pub mod held;
+pub mod rules;
 
-pub fn enabled() -> bool {
+pub fn enabled(root: &Path) -> bool {
     ["AETHYME_KNOWLEDGE_K6", "AETHYME_KNOWLEDGE_K6_AUTO"]
         .into_iter()
-        .all(|name| std::env::var(name).as_deref() == Ok("1"))
+        .all(|name| switch::on(name, root))
 }
 
 pub fn collect(root: &Path, intent: &str) -> Option<Value> {
-    enabled().then(|| held::collect(root, intent, &[]).0)
+    enabled(root).then(|| held::collect(root, held::Ask::Words(intent), &[]).0)
 }
 
 pub(super) fn bounded(result: &Value) -> Value {

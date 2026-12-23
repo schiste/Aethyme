@@ -14,7 +14,8 @@ pub(super) use written::answer;
 mod tests;
 
 pub(crate) fn scope(session: &Session, intent: &str) -> Option<Value> {
-    if !aethyme_engine::knowledge_service::context::enabled() {
+    let root = Path::new(&session.worktree_path);
+    if !aethyme_engine::knowledge_service::context::enabled(root) {
         return None;
     }
     let _span = crate::phase_telemetry::span("knowledge_scope_capture");
@@ -29,7 +30,8 @@ fn gather(session: &Session, intent: &str, held: &[String]) -> (Value, Value) {
             json!({}),
         );
     }
-    aethyme_engine::knowledge_service::context::held::collect(root, intent, held)
+    let ask = aethyme_engine::knowledge_service::context::held::Ask::Words(intent);
+    aethyme_engine::knowledge_service::context::held::collect(root, ask, held)
 }
 
 pub(super) fn update(
@@ -38,7 +40,7 @@ pub(super) fn update(
     event: &Value,
     fresh: bool,
 ) -> Option<String> {
-    if !aethyme_engine::knowledge_service::context::enabled()
+    if !aethyme_engine::knowledge_service::context::enabled(broker.main_root())
         || session.status.is_closed()
         || event["cancelled"] == true
     {

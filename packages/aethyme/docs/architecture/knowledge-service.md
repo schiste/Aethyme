@@ -1,10 +1,13 @@
 # Knowledge service v1 (#2485)
 
-Last Updated: 2026-12-22
+Last Updated: 2026-12-23
 
-This disabled service uses the current checkout as its fixed root. Enable
-AETHYME_KNOWLEDGE_K6=1 and AETHYME_KNOWLEDGE_K4=1 in a dedicated local
-Playground process. Never set them globally. No server listens on a port.
+The service is off by default and uses the current checkout as its fixed
+root. A repository turns reading on with `[knowledge] enabled = true`
+([operator guide](../guides/knowledge-operations.md#turn-reading-on-for-a-repository)).
+For a trial elsewhere, set AETHYME_KNOWLEDGE_K6=1 and AETHYME_KNOWLEDGE_K4=1
+in a dedicated local Playground process. Never set them globally. No server
+listens on a port. Writes never follow the repository setting.
 
 ```sh
 printf '%s\n' '{"schema_version":1,"operation":"capabilities"}' | aethyme knowledge request
@@ -56,7 +59,8 @@ latency, usage, actual mutation replay and operator interventions are pending.
 
 ## Automatic task context (#2486)
 
-Also set AETHYME_KNOWLEDGE_K6_AUTO=1 in a controlled local process. Session
+The repository setting includes it. Without the setting, also set
+AETHYME_KNOWLEDGE_K6_AUTO=1 in a controlled local process. Session
 start scope capture combines declared scope and task before paths exist.
 Successful Explore responses, including graph-backed and usage-boundary
 results, add knowledge_context. Successful task pack and task context calls
@@ -124,6 +128,40 @@ observation establishes relevance or improvement. M0 spans are
 knowledge_task_context, knowledge_scope_capture and knowledge_hook_delta.
 Test the enabled paths only with synthetic local inputs and independent
 Playground tasks. Concurrent delivery and overhead require host validation.
+
+### Delivery rules
+
+The optional tracked file `.aethyme/knowledge/delivery.json` sits beside the
+manifest. It is not part of any record, so changing it alters no record,
+revision or approval, and releases that do not know it ignore it.
+
+```json
+{
+  "schema_version": 1,
+  "people_only": ["docs/handbook.md", "docs/internal/"],
+  "governs": {
+    "requirement_example_0123456789": {
+      "paths": ["src/queue/", "src/limits.rs"],
+      "gates": ["unit"]
+    }
+  }
+}
+```
+
+`people_only` lists source documents, or directories ending in `/`. Records
+quoting them stay available to `brief`, `request` and the reading room and are
+never given to an agent unasked, by hooks, `broker start`, Explore or task
+packs.
+`governs` lists, by record ID, the files, directories ending in `/`, and gate
+names a record governs. A source document or a relation is not read as a
+governed path: citing a file does not mean ruling over it. Without a
+`governs` entry a record is only found by matching words.
+
+Paths are repository-relative and literal. Patterns, `..`, absolute paths,
+unknown fields and more than 32 entries for one record are refused. With an
+invalid file no record is given automatically and the view is `unavailable`.
+An unknown record ID or gate name matches nothing; the repository's catalogue
+check reports both, and paths that do not exist.
 
 ## Maintenance and collection boundaries (#2487 and #2488)
 
