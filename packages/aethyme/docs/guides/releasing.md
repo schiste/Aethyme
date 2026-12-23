@@ -108,7 +108,7 @@ the requested version change.
    | `Publish the macOS release` | **Phase one.** Needs the gates, the suite, provenance and the aarch64 darwin build only (not the Intel build, which would need a second macOS runner). Re-verifies provenance, signs the aarch64 archive (per-asset cosign bundle), and creates the GitHub release as a draft and not as the latest release (`install.sh` and self-update read `releases/latest`, which needs the manifest and installer that only phase two attaches), uploads the aarch64 archive, its `.sigstore.json` bundle and `SHA256SUMS.macos`, checks the exact asset set, and only then publishes, as its last step. A run cancelled earlier leaves a draft that a rerun finishes. Target: a signed macOS binary in under 10 minutes. |
    | `Attach the remaining targets and the manifest` | **Phase two.** Needs every job above. Checks the published aarch64 bytes against the run artifacts, signs and verifies the x86_64 darwin archive with the same cosign steps (attached with its bundle), builds and signs the all-targets manifest (five tarballs, unchanged: self-update reads it), attaches everything not already on the release, and makes the release the latest one. |
    | `Homebrew tap` | After every target is attached. |
-   | `macOS tests` | After the gates, the suite and both darwin builds (so it never takes a runner from either); not a gate. |
+   | `macOS tests` | After the gates, the suite and both darwin builds succeeded (so it never takes a runner from either, and never keeps the run open while a cancelled build waits for its rerun); not a gate. |
 
    Everything runs on free GitHub-hosted runners; never switch a job to a
    paid or larger runner. A failure after phase one leaves a published but not

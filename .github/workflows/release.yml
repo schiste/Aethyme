@@ -542,12 +542,16 @@ jobs:
   # beside them: started by its own tag push, its eight macOS jobs held the
   # runners and the x86_64-apple-darwin build queued 27 minutes behind them
   # (v0.8.185). It uses no release archive; it waits for both darwin builds
-  # only so that it never takes a macOS runner from either. Publication does
-  # not wait for it; it is no release gate.
+  # only so that it never takes a macOS runner from either. It starts only when
+  # both succeeded: GitHub cancels a build no macOS runner picked up in 15
+  # minutes, and a job can be rerun only once its run is over, so tests started
+  # after a cancelled build held up its rerun (by 66 minutes on v0.8.285).
+  # Rerunning the build starts them. Publication does not wait for it; it is no
+  # release gate.
   macos-tests:
     name: macOS tests
     needs: [verify-release-source, fast-gates, suite, build-macos-aarch64, build-macos-x86_64]
-    if: ${{ !cancelled() && needs.verify-release-source.result == 'success' && needs.fast-gates.result == 'success' && needs.suite.result == 'success' && github.ref_type == 'tag' }}
+    if: ${{ success() && github.ref_type == 'tag' }}
     permissions:
       contents: read
     uses: ./.github/workflows/macos-tests.yml
