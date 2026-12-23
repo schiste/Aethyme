@@ -1203,7 +1203,8 @@ fn macos_tests_run_the_workspace_suite_per_release() {
         block(&macos, "on:"),
         ["  workflow_call:", "  workflow_dispatch:"]
     );
-    // The release calls it once the builds are done, never beside them, and
+    // The release calls it once both builds succeeded, never beside them nor
+    // after one GitHub cancelled (its rerun waits for the run to end), and
     // publication does not wait for its verdict.
     let release = workflow("release.yml");
     let call = block(&release, "  macos-tests:");
@@ -1212,7 +1213,7 @@ fn macos_tests_run_the_workspace_suite_per_release() {
         [
             "    name: macOS tests",
             "    needs: [verify-release-source, fast-gates, suite, build-macos-aarch64, build-macos-x86_64]",
-            "    if: ${{ !cancelled() && needs.verify-release-source.result == 'success' && needs.fast-gates.result == 'success' && needs.suite.result == 'success' && github.ref_type == 'tag' }}",
+            "    if: ${{ success() && github.ref_type == 'tag' }}",
             "    permissions:",
             "      contents: read",
             "    uses: ./.github/workflows/macos-tests.yml",
