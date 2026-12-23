@@ -343,13 +343,7 @@ impl HubConnector {
         stream
             .set_read_timeout(None)
             .map_err(|_| HubFailure::Refused("hub_socket_unusable".into()))?;
-        Ok((
-            StdioChannel {
-                writer: Box::new(stream),
-                reader: Box::new(reader),
-            },
-            reply,
-        ))
+        Ok((StdioChannel::over_socket(stream, Box::new(reader)), reply))
     }
 }
 
@@ -959,6 +953,7 @@ fn write_state(directory: &Path, port: u16) -> io::Result<StateGuard> {
 }
 
 fn run_serve(directory: &Path, port: Option<u16>) -> u8 {
+    super::open_files::raise_limit();
     let store = TokenStore::new(directory);
     if let Err(error) = store.load_or_create() {
         return report_error(

@@ -68,6 +68,7 @@ use sha2::{Digest, Sha256};
 
 use super::http::{self, DEFAULT_PATH, Target};
 use super::jsonrpc::{self, Kind, MAX_MESSAGE_BYTES, read_message};
+use super::open_files;
 use super::telemetry::{self, Event};
 
 /// The port the front door listens on unless told otherwise.
@@ -611,7 +612,12 @@ impl FrontDoor {
             if self.shared.stop.load(Ordering::Acquire) {
                 break;
             }
-            let Ok(stream) = stream else { continue };
+            let Ok(stream) = stream else {
+                self.shared
+                    .event("-", "accept_failed", None, BTreeMap::new(), true);
+                thread::sleep(open_files::ACCEPT_RETRY);
+                continue;
+            };
             if self.shared.connections.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
                 self.shared.connections.fetch_sub(1, Ordering::AcqRel);
                 self.shared.counters.refused.fetch_add(1, Ordering::Relaxed);
@@ -1103,6 +1109,7 @@ fn status_json(shared: &Arc<Shared>) -> Value {
         "uptime_ms": elapsed_ms(shared.started),
         "sessions": lock(&shared.sessions).len(),
         "connections": shared.connections.load(Ordering::Relaxed),
+        "open_files": open_files::usage(),
         "counters": {
             "requests": counters.requests.load(Ordering::Relaxed),
             "auth_refused": counters.auth_refused.load(Ordering::Relaxed),

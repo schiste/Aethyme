@@ -1232,6 +1232,7 @@ pub fn serve(config: HubConfig) -> io::Result<()> {
             }
         }
         let Ok((stream, _)) = listener.accept() else {
+            thread::sleep(super::open_files::ACCEPT_RETRY);
             continue;
         };
         // Accepted sockets may inherit the listener's non-blocking mode.
@@ -1448,6 +1449,10 @@ fn handle_connection(hub: &Arc<Hub>, mut stream: UnixStream) {
         None => Ok(()),
     };
     let Ok(read_half) = stream.try_clone() else {
+        crate::warn_unrecorded(
+            "refuse an MCP hub connection without a free descriptor",
+            stream.write_all(&hello_reply(false, Some(super::open_files::EXHAUSTED))),
+        );
         return;
     };
     let mut reader = BufReader::new(read_half);
@@ -1565,6 +1570,7 @@ fn status(hub: &Arc<Hub>) -> Value {
         "pid": std::process::id(),
         "build": build_identity(),
         "connections": hub.connections.load(Ordering::Acquire),
+        "open_files": super::open_files::usage(),
         "upstreams": upstreams,
         "http_unverifiable": state.http_unverifiable,
         "trusted_attach": hub.config.trusted.is_some(),

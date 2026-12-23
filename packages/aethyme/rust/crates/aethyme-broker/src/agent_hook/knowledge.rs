@@ -5,7 +5,9 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 mod branch;
 mod delivery;
+mod guard;
 mod written;
+pub(super) use guard::answers_for_owner;
 pub(super) use written::answer;
 #[cfg(test)]
 mod tests;

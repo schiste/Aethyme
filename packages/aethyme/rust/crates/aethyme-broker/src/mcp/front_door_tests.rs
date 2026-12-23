@@ -32,6 +32,8 @@ use super::listen::Listeners;
 /// process, numbered so tests can tell sessions apart.
 struct FakeConnector {
     attaches: AtomicUsize,
+    /// Attachments the upstream has seen end.
+    ended: Arc<AtomicUsize>,
     refuse: Mutex<Option<String>>,
     /// Close the upstream after answering this many requests (0: never).
     crash_after: AtomicUsize,
@@ -41,6 +43,7 @@ impl FakeConnector {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             attaches: AtomicUsize::new(0),
+            ended: Arc::new(AtomicUsize::new(0)),
             refuse: Mutex::new(None),
             crash_after: AtomicUsize::new(0),
         })
@@ -58,6 +61,7 @@ impl StdioConnector for FakeConnector {
         let init: Value = serde_json::from_slice(initialize).unwrap();
         let reply = json!({"jsonrpc": "2.0", "id": init["id"], "result": {"upstream": number}});
         let mut served = theirs.try_clone().unwrap();
+        let ended = Arc::clone(&self.ended);
         thread::spawn(move || {
             let mut reader = BufReader::new(theirs);
             let mut answered = 0;
@@ -76,12 +80,11 @@ impl StdioConnector for FakeConnector {
                     return;
                 }
             }
+            ended.fetch_add(1, Ordering::SeqCst);
         });
+        let reader = BufReader::new(ours.try_clone().unwrap());
         Ok((
-            StdioChannel {
-                writer: Box::new(ours.try_clone().unwrap()),
-                reader: Box::new(BufReader::new(ours)),
-            },
+            StdioChannel::over_socket(ours, Box::new(reader)),
             format!("{reply}").into_bytes(),
         ))
     }
@@ -746,6 +749,26 @@ fn delete_ends_a_session_and_later_requests_get_404() {
     let request = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
     assert_eq!(door.post(path, Some(&session), &request).status, 404);
     assert_eq!(door.status()["sessions"], 0);
+}
+
+/// The reader thread holds its own handle to the socket: closing a session
+/// has to end the connection, or the hub keeps the client and its
+/// descriptors until neither process can serve anyone.
+#[test]
+fn a_closed_session_lets_go_of_its_upstream_connection() {
+    let connector = FakeConnector::new();
+    let door = stdio_door(&connector);
+    let path = "/mcp/mordor-staging";
+    for _ in 0..3 {
+        let (session, _) = door.initialize(path);
+        door.auth("DELETE", path, &[("Mcp-Session-Id", &session)], "");
+    }
+    wait_until("the upstream to see every client leave", || {
+        connector.ended.load(Ordering::SeqCst) == 3
+    });
+    let open_files = &door.status()["open_files"];
+    assert!(open_files["open"].as_u64() > Some(0), "{open_files}");
+    assert!(open_files["limit"].as_u64() > Some(0), "{open_files}");
 }
 
 #[test]

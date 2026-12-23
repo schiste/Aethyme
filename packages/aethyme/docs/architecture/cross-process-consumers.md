@@ -410,6 +410,7 @@ request), `front-door.json` (pid, port, start time; created 0600 by the front do
 `front-door/serve.log`, `front-door/upstream-<key>.log` and `front-door/process-<key>.log` (the per-session `front_door_upstream = "process"` servers' stderr; each capped at 8 MiB,
 reopened fresh at the next start). The authenticated `GET /front-door/status`
 answers `aethyme.mcp-front-door-status/v1` (pid, port, uptime, sessions,
+`open_files` (`open` descriptors now and the soft `limit`, which `serve` raises to at most 8192; the hub's status has the same field),
 `warnings` (one line per HTTP upstream without its own bearer), counters `requests`, `auth_refused`, `refused`, `sessions_opened`,
 `sessions_closed`, `proxied`, `upstream_errors`, and per server `kind`,
 `upstream_running`, `upstream_authenticated`). Spans, recorded where a phase
@@ -423,8 +424,9 @@ long-running process has no recorder, so it also writes `events.jsonl` lines
 with `command = "front-door"` and `name` the server (or `-`): outcomes
 `session_opened` (phase `session_open`), `session_refused`, `upstream_started`
 (phase `upstream_start`), `upstream_failed`, `upstream_stopped` (phase `stop`),
-`auth_refused` and `request_refused` (the last two at most one per reason per
-10 s). `repair --front-door` writes one `command = "repair-front-door"` line
+`auth_refused`, `request_refused` and `accept_failed` (the last three at most
+one per reason per 10 s). `session_refused` with reason `out_of_open_files`
+means the hub had no descriptor left to serve the client. `repair --front-door` writes one `command = "repair-front-door"` line
 (phase `total`). No path, token, header value or request body is recorded, and
 no span name carries a server name.
 
@@ -3360,11 +3362,13 @@ committed into its own subject.
 Written approvals are in `<git common dir>/aethyme/knowledge-approvals.json`:
 `questions` maps a growing number to `record`, `wording` (SHA-256), `status`
 (`waiting`, `approved` or `rejected`) and `changed_ms`. `knowledge ask`, the
-prompt hook, `knowledge apply` and submit read it. An unreadable file stops
+prompt hook, `knowledge approve|reject`, `knowledge apply` and submit read it. An unreadable file stops
 submit. Older binaries ignore it. Spans are `knowledge_written_approval`,
 `knowledge_written_answer`, `knowledge_written_approvals` and
-`knowledge_question_due`. Command labels are `knowledge.ask` and
-`knowledge.apply`. The `knowledge_question` metric field holds
+`knowledge_question_due`. Command labels are `knowledge.ask`,
+`knowledge.approve`, `knowledge.reject` and `knowledge.apply`. The pre-tool hook
+adds `hook_knowledge_answer_refused` when it stops an agent from answering.
+`AETHYME_KNOWLEDGE_COMMAND` sets the program named in the printed answer line. The `knowledge_question` metric field holds
 `schema_version` and `due`, the number of changed rules not yet asked about.
 
 CI can call `Broker::verify_knowledge_ci` with expected head, base and
@@ -7865,8 +7869,11 @@ rebase counter only when the Git-visible head changes through a rebase.
 The `jj_init_lock_wait` and `jj_workspace_lock_wait` command phases measure
 time acquiring the two colocation locks. The colocation status probe reads the
 repository layout without snapshotting the canonical checkout. The
-`jj_workspace_materialize`
-phase measures the workspace command after acquiring its lock. On colocated
+`jj_workspace_register` phase measures adding the workspace without its files,
+under the workspace lock; `jj_workspace_materialize` measures writing the
+files, after that lock is released (until 2026-12-23 it covered both, under
+the lock). A sparse canonical checkout still registers and writes in one
+command, all of it in `jj_workspace_register`. On colocated
 starts, `jj_workspace_branch_setup` measures subsequent branch creation
 and attachment, including failed attempts. Its Git child also appears under
 `git_child_by_subcommand.switch`. Count that time only once. These phases

@@ -16,12 +16,26 @@ version and the target, oldest first. Each schema migration runs on first open
 and is one-way, so rollback is limited to the oldest binary that still reads
 the newest schema you have opened.
 
-Breaking releases: [v0.8.282](#v08282), [v0.8.227](#v08227), [v0.8.215](#v08215), [v0.8.67](#v0867), [v0.8.64](#v0864), [v0.8.63](#v0863), [v0.8.53](#v0853), [v0.8.48](#v0848), [v0.8.47](#v0847), [v0.8.44](#v0844), [v0.8.43](#v0843), [v0.8.42](#v0842), [v0.8.41](#v0841), [v0.8.40](#v0840), [v0.8.38](#v0838), [v0.8.37](#v0837), [v0.8.33](#v0833), [v0.8.31](#v0831), [v0.8.29](#v0829), [v0.8.28](#v0828), [v0.8.27](#v0827), [v0.8.26](#v0826), [v0.8.25](#v0825), [v0.8.23](#v0823), [v0.8.8](#v088), [v0.8.2](#v082), [v0.8.1](#v081), [v0.8.0](#v080),
+Breaking releases: [v0.8.283](#v08283), [v0.8.282](#v08282), [v0.8.227](#v08227), [v0.8.215](#v08215), [v0.8.67](#v0867), [v0.8.64](#v0864), [v0.8.63](#v0863), [v0.8.53](#v0853), [v0.8.48](#v0848), [v0.8.47](#v0847), [v0.8.44](#v0844), [v0.8.43](#v0843), [v0.8.42](#v0842), [v0.8.41](#v0841), [v0.8.40](#v0840), [v0.8.38](#v0838), [v0.8.37](#v0837), [v0.8.33](#v0833), [v0.8.31](#v0831), [v0.8.29](#v0829), [v0.8.28](#v0828), [v0.8.27](#v0827), [v0.8.26](#v0826), [v0.8.25](#v0825), [v0.8.23](#v0823), [v0.8.8](#v088), [v0.8.2](#v082), [v0.8.1](#v081), [v0.8.0](#v080),
 [v0.7.25](#v0725), [v0.7.23](#v0723), [v0.7.22](#v0722), [v0.7.19](#v0719),
 [v0.7.18](#v0718), [v0.7.16](#v0716), [v0.7.9](#v079), [v0.7.8](#v078),
 [v0.7.4](#v074), [v0.7.2](#v072),
 [v0.7.1](#v071), [v0.5.0](#v050), [v0.3.0](#v030),
 [v0.2.2](#v022), [v0.2.0](#v020).
+
+## v0.8.283
+
+### Compatibility
+
+Command-metrics rows for `resources.run` now identify a failing wrapped command as `wrapped_command_failed` or `wrapped_command_signalled`; resource authority, cleanup and lease-release failures have their own labels. Wrapped commands exiting with 2 or 3 are classified as `failed` instead of `usage_error` or `refused`. `queue_wait_ms` also includes spans ending in `_lock_wait`, `_lane_wait`, `_slot_wait` or `_capacity_wait`, except `gate_owner_lock_wait`. Earlier rows keep their original labels and attribution.
+
+### Migrate and verify
+
+Install the matching router and engine pair. Update metric consumers that group failure outcomes or calculate broker time from `queue_wait_ms` to handle both versions. Check a new wrapped-command failure row and a wait row before comparing them with older data.
+
+### Rollback
+
+Restore the matching v0.8.282 router and engine pair if needed. Rows written by v0.8.283 remain in the log, so consumers must continue to recognize both formats.
 
 ## v0.8.282
 

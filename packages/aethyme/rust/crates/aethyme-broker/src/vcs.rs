@@ -117,28 +117,23 @@ impl VcsBackend {
         if self == Self::GitOnly {
             return Err("JJ workspace requested while the Git-only backend is active".into());
         }
-        let _lock = {
+        let path = destination
+            .to_str()
+            .ok_or_else(|| "JJ workspace destination is not valid UTF-8".to_string())?;
+        let files = crate::jj_workspace_add::plan(repository_root);
+        let lock = {
             let _span = crate::phase_telemetry::span("jj_workspace_lock_wait");
             jj_workspace_lock_within(repository_root, wait)?
         };
-        let destination = destination
-            .to_str()
-            .ok_or_else(|| "JJ workspace destination is not valid UTF-8".to_string())?;
-        let _span = crate::phase_telemetry::span("jj_workspace_materialize");
-        run_jj_in_canonical_checkout(
-            repository_root,
-            &[
-                "workspace",
-                "add",
-                "--name",
-                name,
-                "--colocate",
-                destination,
-                "--revision",
-                revision,
-            ],
-        )?;
-        Ok(())
+        crate::jj_workspace_add::register(repository_root, name, path, revision, files)?;
+        // Other starts go on while this one writes its files.
+        drop(lock);
+        match files {
+            crate::jj_workspace_add::Files::Later => {
+                crate::jj_workspace_add::write_files(destination)
+            }
+            crate::jj_workspace_add::Files::Inherited => Ok(()),
+        }
     }
 
     pub(crate) fn forget_workspace(self, repository_root: &Path, name: &str) -> Result<(), String> {

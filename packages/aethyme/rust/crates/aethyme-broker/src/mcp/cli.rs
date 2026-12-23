@@ -1027,6 +1027,7 @@ fn run_hub(args: &[String]) -> u8 {
     if launchd {
         crate::git::harden_git_for_this_process();
     }
+    super::open_files::raise_limit();
     match super::hub::serve(config) {
         Ok(()) => exit_status::SUCCESS,
         Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {

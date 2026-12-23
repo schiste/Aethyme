@@ -4,6 +4,26 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.283] - 2026-12-23
+
+**Breaking:** Command metric failure and wait classifications changed; see the [upgrade notes](UPGRADING.md#v08283).
+
+The broker checks archived files faster during submit and avoids repeated pull request diff downloads when their commits are already local. The opt-in knowledge preview can ask the owner to approve exact rules and checks cited text against the current source.
+
+### Performance
+
+- **Submit verifies archived files with up to four workers** (#2560). In 12 paired rounds over 3,826 files, median verification fell from 1,002 ms to 471 ms. The full submit has not yet been measured.
+- **Push compares open pull requests from local commits** (#2559). The previous path downloaded the same available diffs repeatedly; the new path retains the remote fallback for missing commits. The whole-push gain has not yet been measured.
+
+### Fixed
+
+- **The commit hook locates the actual command directory** (#2562). A replay of 643 recorded commands removed 96 false warnings while still warning on a direct commit to `main`.
+- **Knowledge citations follow moved text and withhold changed text** (#2568); empty knowledge context stays silent (#2569). The knowledge integration remains opt-in (#2526), with owner-typed rule approval (#2567, #2574).
+
+### Telemetry
+
+- **Wrapped command failures are attributed to the command or the broker** (#2564), and lock, lane, slot and capacity waits count as queue time (#2565). These change metric interpretation, not command speed.
+
 ## [0.8.282] - 2026-12-22
 
 **Breaking:** Cleanup command metric labels changed; see the [upgrade notes](UPGRADING.md#v08282).

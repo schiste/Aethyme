@@ -765,4 +765,32 @@ fn a_typed_knowledge_approval_is_recorded_at_the_prompt() {
     let saved = std::fs::read(&ledger).unwrap();
     let saved: serde_json::Value = serde_json::from_slice(&saved).unwrap();
     assert_eq!(saved["questions"]["7"]["status"], "approved");
+
+    // The same answer as a `!` command: no hook and no opt-in, from any checkout.
+    let answer = |args: &[&str]| {
+        let output = fixture
+            .command(&fixture.repo)
+            .env_remove("AETHYME_KNOWLEDGE_K6")
+            .arg("knowledge")
+            .args(args)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stdout).into_owned();
+        (output.status.success(), said)
+    };
+    let before = std::fs::read(&ledger).unwrap();
+    for bad in [&["reject", "7", "9"][..], &["reject"], &["reject", "all"]] {
+        assert!(!answer(bad).0, "{bad:?}");
+        assert_eq!(std::fs::read(&ledger).unwrap(), before);
+    }
+    let (ok, said) = answer(&["reject", "7"]);
+    assert!(ok && said.starts_with("The user rejected"), "{said}");
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&ledger).unwrap()).unwrap();
+    assert_eq!(saved["questions"]["7"]["status"], "rejected");
+
+    // An agent that runs it is refused before the command starts.
+    let call = bash("aethyme knowledge approve 7", &fixture.repo);
+    let said = fixture.hook(&fixture.repo, "PreToolUse", &call);
+    assert!(said.contains(r#""permissionDecision":"deny""#), "{said}");
 }

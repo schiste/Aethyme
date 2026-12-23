@@ -145,6 +145,13 @@ an overlap warning does not waive gates.
 
 Follow this protocol:
 
+Broker writes use host coordination state outside a session worktree. If a
+sandbox refuses a broker command with `host operation state ... Operation not
+permitted`, rerun that exact authorized command with approved access to the
+reported host-state path. Keep `AETHYME_HOST_STATE_DIR` unchanged: pointing it
+at a private writable directory hides other sessions, leases and resources.
+If access is unavailable or refused, stop the write and report the refusal.
+
 When `aethyme broker advanced hooks install` is active (or its pre-commit command is
 wired into an existing hook manager), Git enforces the session boundary on
 protected branches: local broker state requires the exact worktree to belong

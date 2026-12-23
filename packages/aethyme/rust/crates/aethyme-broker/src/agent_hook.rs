@@ -256,6 +256,12 @@ fn decide(
         return Some(on_post_tool_use(&cwd));
     }
 
+    if event == HookEvent::PreToolUse
+        && let Some(reason) = knowledge::answers_for_owner(event_json)
+    {
+        return Some(HookOutcome::Deny(reason));
+    }
+
     // A pre-tool event without a known write target has no coordination
     // decision to make. Classify it before opening any repository state.
     let (targets, primary) = if event == HookEvent::PreToolUse {
