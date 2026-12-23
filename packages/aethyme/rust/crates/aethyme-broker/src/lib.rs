@@ -156,6 +156,7 @@ mod issue_form;
 mod issue_set;
 mod issue_set_apply;
 mod issue_set_github;
+pub mod knowledge_switch;
 pub mod knowledge_upgrade;
 mod lease_export;
 mod lease_wording;

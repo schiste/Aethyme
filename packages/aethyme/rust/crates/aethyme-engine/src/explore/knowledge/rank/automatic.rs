@@ -5,7 +5,7 @@ use super::{citation, search, task};
 
 /// Citations for `request`, and the present form of each record in `held`.
 pub(crate) fn run(root: &Path, request: &str, held: &[String]) -> Result<Value, String> {
-    if std::env::var("AETHYME_KNOWLEDGE_K4").as_deref() != Ok("1") {
+    if !crate::knowledge_service::switch::on("AETHYME_KNOWLEDGE_K4", root) {
         return Err("knowledge unavailable".into());
     }
     let snapshot = {

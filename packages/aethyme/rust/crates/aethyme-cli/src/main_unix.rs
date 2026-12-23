@@ -228,6 +228,8 @@ fn main() -> ExitCode {
         return ExitCode::from(code);
     }
     let args: Vec<String> = env::args().skip(1).collect();
+    // Registers a function only: nothing is read until a knowledge gate asks.
+    aethyme_broker::knowledge_switch::install();
     // The MCP hub masks its termination signals before any thread exists,
     // so only its signal thread ever receives them.
     if args.len() >= 3

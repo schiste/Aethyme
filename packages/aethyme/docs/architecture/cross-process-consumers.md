@@ -3,7 +3,7 @@
 The [M0 coverage registry](knowledge-coverage.md) defines the optional local
 `knowledge_coverage` v1 field for command metrics and Explore observability.
 
-Last Updated: 2026-12-21
+Last Updated: 2026-12-23
 
 When code outside the `packages/aethyme/` Rust source tree invokes an
 Aethyme command, it crosses a process boundary. Static
@@ -34,6 +34,21 @@ metrics](knowledge-coverage.md#knowledge-requests). The monitor adds
 `knowledge_requests` to the bounded telemetry view. Process CPU fields
 support either the legacy scalar or four validated process and child
 counters. Service coverage and command coverage have separate boundaries.
+
+`scripts/knowledge-bundles.sh` retires old trial bundles. It reads selector
+symlinks and runs `ps`, `du` and `git hash-object`; it calls no `aethyme`
+command and deletes only through its `remove` mode.
+
+## `[knowledge]` repository setting
+
+`[knowledge] enabled` in `.aethyme/config.toml` turns knowledge reading on for
+`aethyme knowledge`, `explore`, `broker declare` and the SessionStart and
+UserPromptSubmit hooks ([what it covers](../guides/knowledge-operations.md#turn-reading-on-for-a-repository)).
+PreToolUse and PostToolUse never read it. It is read once per process and main
+checkout, only where `AETHYME_KNOWLEDGE_K4`, `K6` or `K6_AUTO` is unset. The
+span `knowledge_switch` covers that read, which is in-process Git unless
+`[git] in_process` is off. The counter `knowledge_switch_invalid` records a
+value that is not a boolean.
 
 ## K5 scope advice
 

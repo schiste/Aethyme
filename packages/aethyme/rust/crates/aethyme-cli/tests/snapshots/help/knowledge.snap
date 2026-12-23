@@ -14,7 +14,8 @@ Usage: aethyme knowledge <operation>
   curate --allow-write <revision> <preview|candidate-revision>
   mint-id --allow-write <revision> <kind> <slug>
 
-Set AETHYME_KNOWLEDGE_K6=1 to opt in. Writes require explicit permission.
+Reading is on with [knowledge] enabled = true in .aethyme/config.toml, or
+AETHYME_KNOWLEDGE_K6=1. Writes and approvals need the variable and permission.
 Enrollment and ID generation also require AETHYME_KNOWLEDGE_K2=1
 and an isolated Git repository. The HTML view is read-only.
 --- stderr

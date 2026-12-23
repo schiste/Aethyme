@@ -1,10 +1,13 @@
 # Knowledge service v1 (#2485)
 
-Last Updated: 2026-12-22
+Last Updated: 2026-12-23
 
-This disabled service uses the current checkout as its fixed root. Enable
-AETHYME_KNOWLEDGE_K6=1 and AETHYME_KNOWLEDGE_K4=1 in a dedicated local
-Playground process. Never set them globally. No server listens on a port.
+The service is off by default and uses the current checkout as its fixed
+root. A repository turns reading on with `[knowledge] enabled = true`
+([operator guide](../guides/knowledge-operations.md#turn-reading-on-for-a-repository)).
+For a trial elsewhere, set AETHYME_KNOWLEDGE_K6=1 and AETHYME_KNOWLEDGE_K4=1
+in a dedicated local Playground process. Never set them globally. No server
+listens on a port. Writes never follow the repository setting.
 
 ```sh
 printf '%s\n' '{"schema_version":1,"operation":"capabilities"}' | aethyme knowledge request
@@ -56,7 +59,8 @@ latency, usage, actual mutation replay and operator interventions are pending.
 
 ## Automatic task context (#2486)
 
-Also set AETHYME_KNOWLEDGE_K6_AUTO=1 in a controlled local process. Session
+The repository setting includes it. Without the setting, also set
+AETHYME_KNOWLEDGE_K6_AUTO=1 in a controlled local process. Session
 start scope capture combines declared scope and task before paths exist.
 Successful Explore responses, including graph-backed and usage-boundary
 results, add knowledge_context. Successful task pack and task context calls

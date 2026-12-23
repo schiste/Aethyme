@@ -647,6 +647,7 @@ const CONFIG_KNOWN_KEYS: &[(&str, &[&str])] = &[
     ),
     ("worktree_freshness", &["max_age_seconds"]),
     ("command_temp", &["enabled"]),
+    ("knowledge", &["enabled"]),
     ("node", &["compile_cache"]),
     ("session", &["guidance"]),
     (
