@@ -455,6 +455,7 @@ impl Broker {
                 };
             lane.examined += report.examined;
             lane.retired += report.retired_clean;
+            self.count_lane_retirements(&report);
             lane.adopted.absorb(&report.adopted);
             for (code, count) in &report.kept {
                 *lane.kept.entry(code.clone()).or_default() += count;

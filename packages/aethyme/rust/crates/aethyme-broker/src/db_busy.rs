@@ -17,12 +17,16 @@
 //! - a holder record (`<database>.writer`: pid, process start, command,
 //!   since) written as soon as a connection holds the write lock (after
 //!   `BEGIN IMMEDIATE`, or at the first changed row of an implicit write) and
-//!   removed when the transaction commits or rolls back or the connection
-//!   closes, so a timed-out waiter and `broker status` can name the writer;
+//!   removed once the lock is released (the commit itself is disk work done
+//!   under the lock) or the connection closes, so a timed-out waiter and
+//!   `broker status` can name the writer;
+//! - a throttled background process holds the lock at an ordinary disk
+//!   priority ([`lock_priority`]);
 //! - telemetry: `broker_db_busy_wait` (time slept waiting, one occurrence per
 //!   retry), `broker_db_busy_retry` and `broker_db_busy_failure` counters, and
 //!   the `broker_db_busy_wait_by_holder` attachment keyed by the holder's
-//!   command name (never a path or an id).
+//!   command name (never a path or an id), and `broker_db_write_hold`, how
+//!   long this command held the write lock.
 
 use std::cell::{Cell, RefCell};
 use std::os::raw::{c_int, c_uint, c_void};
@@ -32,6 +36,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, TransactionBehavior, ffi};
+
+mod lock_priority;
 
 /// Longest a statement waits for another connection's lock before failing.
 /// Long enough to absorb ordinary contention between many agents, short
@@ -75,6 +81,7 @@ struct BusyTarget {
 }
 
 /// SQLite constants used here (stable since 3.14 and 3.34).
+const TRACE_STMT: c_uint = 0x01;
 const TRACE_PROFILE: c_uint = 0x02;
 const TXN_WRITE: c_int = 2;
 
@@ -238,17 +245,35 @@ fn own_start() -> Option<u64> {
 /// mid-way would otherwise leave behind.
 struct HolderState {
     path: PathBuf,
-    armed: AtomicBool,
+    /// The record written while this connection holds the write lock, and
+    /// when it was taken.
+    held: Mutex<Option<(WriterHolder, Instant)>>,
+    /// A statement is running: its commit is still ahead when the commit
+    /// hook fires, and the trace callback that follows it releases.
+    statement_running: AtomicBool,
+    priority: lock_priority::LockPriority,
     /// The connection's `sqlite3*`, for the trace; 0 when none is registered.
     db: usize,
 }
 
 impl HolderState {
+    /// Before a statement runs: one that may take the write lock does so at
+    /// an ordinary disk priority. Waiting for the lock sleeps, so a raise
+    /// during the wait costs nobody anything.
+    fn before_statement(&self, may_write: bool) {
+        self.statement_running.store(true, Ordering::Relaxed);
+        if may_write {
+            self.priority.raise();
+        }
+    }
+
     /// After each statement: a connection that now holds the write lock
     /// (`BEGIN IMMEDIATE` returned, or an implicit write is under way) records
-    /// itself before it does anything else.
+    /// itself before it does anything else; one that no longer holds it has
+    /// finished its commit and lets go of the record.
     fn after_statement(&self) {
-        if self.db == 0 || self.armed.load(Ordering::Relaxed) {
+        self.statement_running.store(false, Ordering::Relaxed);
+        if self.db == 0 {
             return;
         }
         // SAFETY: `db` is the open connection whose statement just finished;
@@ -257,13 +282,29 @@ impl HolderState {
             unsafe { ffi::sqlite3_txn_state(self.db as *mut ffi::sqlite3, c"main".as_ptr()) };
         if state == TXN_WRITE {
             self.arm();
+        } else {
+            self.release(true);
+        }
+    }
+
+    /// The commit hook runs before the commit writes and syncs anything. The
+    /// statement that commits is still running, and [`Self::after_statement`]
+    /// releases when it is done; only a commit made by resetting a statement
+    /// (one whose rows were not read to the end) has no callback after it.
+    fn committing(&self) {
+        if !self.statement_running.load(Ordering::Relaxed) {
+            self.release(true);
         }
     }
 
     fn arm(&self) {
-        if self.armed.load(Ordering::Relaxed) || self.armed.swap(true, Ordering::AcqRel) {
+        let Ok(mut held) = self.held.lock() else {
+            return;
+        };
+        if held.is_some() {
             return;
         }
+        self.priority.raise();
         let holder = WriterHolder {
             pid: std::process::id(),
             start: own_start(),
@@ -274,11 +315,26 @@ impl HolderState {
         if write_holder(&self.path, &holder).is_err() {
             crate::phase_telemetry::add("broker_db_holder_record_failed", Duration::ZERO);
         }
+        *held = Some((holder, Instant::now()));
     }
 
-    fn disarm(&self) {
-        if self.armed.swap(false, Ordering::AcqRel) {
-            remove_record_file(&self.path);
+    /// Let go of the record and the raised priority. `measure` is off while
+    /// the connection closes, which may be during thread teardown.
+    fn release(&self, measure: bool) {
+        let held = self.held.lock().ok().and_then(|mut slot| slot.take());
+        if let Some((holder, _)) = &held {
+            remove_own_record(&self.path, holder);
+        }
+        let raised = self.priority.restore();
+        if let Some((_, since)) = held
+            && measure
+        {
+            crate::phase_telemetry::add_keyed(
+                "broker_db_write_hold",
+                if raised { "background" } else { "ordinary" },
+                since.elapsed(),
+            );
+            sweep_temporary_records(&self.path);
         }
     }
 }
@@ -293,23 +349,31 @@ impl Drop for HolderState {
                 ffi::sqlite3_trace_v2(self.db as *mut ffi::sqlite3, 0, None, std::ptr::null_mut());
             }
         }
-        self.disarm();
+        self.release(false);
     }
 }
 
 unsafe extern "C" fn trace_callback(
     mask: c_uint,
     context: *mut c_void,
-    _statement: *mut c_void,
+    statement: *mut c_void,
     _detail: *mut c_void,
 ) -> c_int {
-    if mask & TRACE_PROFILE != 0 {
-        // SAFETY: the context is the HolderState that registered this trace
-        // and unregisters it in its Drop, so it is alive here.
-        let state = unsafe { &*(context as *const HolderState) };
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| state.after_statement()))
-            .unwrap_or(());
-    }
+    // SAFETY: the context is the HolderState that registered this trace
+    // and unregisters it in its Drop, so it is alive here.
+    let state = unsafe { &*(context as *const HolderState) };
+    let observed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if mask & TRACE_STMT != 0 {
+            // SAFETY: for this event SQLite passes the prepared statement
+            // that is about to run. `BEGIN IMMEDIATE` is not read-only.
+            let read_only =
+                unsafe { ffi::sqlite3_stmt_readonly(statement as *mut ffi::sqlite3_stmt) } != 0;
+            state.before_statement(!read_only);
+        } else if mask & TRACE_PROFILE != 0 {
+            state.after_statement();
+        }
+    }));
+    observed.unwrap_or(());
     0
 }
 
@@ -319,7 +383,9 @@ fn install_holder_hooks(conn: &Connection, path: PathBuf) {
     let db = unsafe { conn.handle() } as usize;
     let state = Arc::new(HolderState {
         path,
-        armed: AtomicBool::new(false),
+        held: Mutex::new(None),
+        statement_running: AtomicBool::new(false),
+        priority: lock_priority::LockPriority::default(),
         db,
     });
     let context = Arc::as_ptr(&state) as *mut c_void;
@@ -328,7 +394,7 @@ fn install_holder_hooks(conn: &Connection, path: PathBuf) {
     unsafe {
         ffi::sqlite3_trace_v2(
             db as *mut ffi::sqlite3,
-            TRACE_PROFILE,
+            TRACE_STMT | TRACE_PROFILE,
             Some(trace_callback),
             context,
         );
@@ -345,10 +411,10 @@ fn install_holder_hooks(conn: &Connection, path: PathBuf) {
     ));
     let on_commit = Arc::clone(&state);
     conn.commit_hook(Some(move || {
-        on_commit.disarm();
+        on_commit.committing();
         false
     }));
-    conn.rollback_hook(Some(move || state.disarm()));
+    conn.rollback_hook(Some(move || state.release(true)));
 }
 
 /// Largest holder record read back; a real one is under 200 bytes.
@@ -365,8 +431,11 @@ static LAST_TEMP_SWEEP_MS: AtomicI64 = AtomicI64::new(0);
 const TEMP_LEFTOVER_AGE: Duration = Duration::from_secs(60);
 
 /// Remove `<record>.*.tmp` files older than [`TEMP_LEFTOVER_AGE`], at most
-/// once a minute per process.
-fn sweep_temporary_records(path: &Path, name: &str) {
+/// once a minute per process. Lists a directory, so never under the lock.
+fn sweep_temporary_records(path: &Path) {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
     let now_ms = crate::clock::epoch_ms();
     let last = LAST_TEMP_SWEEP_MS.load(Ordering::Relaxed);
     let interval = i64::try_from(TEMP_LEFTOVER_AGE.as_millis()).unwrap_or(i64::MAX);
@@ -417,7 +486,6 @@ fn write_holder(path: &Path, holder: &WriterHolder) -> std::io::Result<()> {
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| std::io::Error::other("holder record path has no name"))?;
-    sweep_temporary_records(path, name);
     let sequence = HOLDER_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let temporary = path.with_file_name(format!("{name}.{}.{sequence}.tmp", std::process::id()));
     let mut options = std::fs::OpenOptions::new();
@@ -437,6 +505,15 @@ fn write_holder(path: &Path, holder: &WriterHolder) -> std::io::Result<()> {
         remove_record_file(&temporary);
     }
     written
+}
+
+/// Remove the record of a released lock, unless the next writer already
+/// replaced it with its own.
+fn remove_own_record(path: &Path, own: &WriterHolder) {
+    let recorded = read_holder_bytes(path).and_then(|bytes| parse_holder(&bytes));
+    if recorded.is_none_or(|holder| holder == *own) {
+        remove_record_file(path);
+    }
 }
 
 /// Remove a holder record (or its temporary file); an absent file is fine,

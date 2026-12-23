@@ -111,11 +111,11 @@ const STRIP_PROBE_OUTPUT_MAX: usize = 64 * 1024;
 /// The longest one probe may take, under the caller's deadline.
 const STRIP_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Days of daily counters kept.
-const STRIP_DAYS_KEPT: usize = 14;
+pub(super) const STRIP_DAYS_KEPT: usize = 14;
 /// `broker status` advises once this many closed-session checkout folders
 /// are still on disk.
 pub(crate) const CLOSED_CHECKOUT_BACKLOG_ADVICE_AT: usize = 50;
-const DAY_MS: i64 = 86_400_000;
+pub(super) const DAY_MS: i64 = 86_400_000;
 /// Directory levels below the checkout whose catalogued children discovery
 /// looks for: the top level (`node_modules`), a sub-project
 /// (`backend/.venv`) and a workspace member (`apps/web/node_modules`). The

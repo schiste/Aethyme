@@ -52,7 +52,7 @@ impl Broker {
         self.push_stale_session_advice(&mut view, now_ms);
         push_checkout_retirement_advice(
             &mut view,
-            &self.checkout_retirement_progress(),
+            &self.reported_checkout_retirement_progress(),
             &self.checkout_retirement_too_large(),
             &self.checkout_retirement_in_progress(),
         );
@@ -1163,7 +1163,7 @@ impl Broker {
         }
         push_checkout_retirement_advice(
             &mut view,
-            &self.checkout_retirement_progress(),
+            &self.reported_checkout_retirement_progress(),
             &self.checkout_retirement_too_large(),
             &self.checkout_retirement_in_progress(),
         );

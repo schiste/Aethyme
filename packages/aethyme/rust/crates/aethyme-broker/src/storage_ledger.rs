@@ -949,6 +949,10 @@ pub struct CheckoutCounts {
     pub sessions_created_today: usize,
     #[serde(default)]
     pub checkouts_retired_today: usize,
+    /// The UTC day number those two counts belong to; `None` from a release
+    /// that did not record it (then the day of `observed_at_ms`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub today: Option<i64>,
     /// The repository's worktree root (the directory holding its checkouts).
     #[serde(default)]
     pub worktree_root: String,
@@ -1009,7 +1013,18 @@ pub fn checkout_counts(host_state: &Path) -> BTreeMap<String, CheckoutCounts> {
     let _span = crate::phase_telemetry::span("storage_ledger_checkout_counts");
     repository_records::<CheckoutCountsRecord>(host_state.join(CHECKOUTS_DIRECTORY))
         .into_iter()
-        .map(|record| (record.repository, record.counts))
+        .map(|record| {
+            let mut counts = record.counts;
+            // A repository idle since yesterday still says yesterday's
+            // "today": its counts are not part of this day.
+            let day = |ms: i64| ms.div_euclid(86_400_000);
+            let recorded = counts.today.unwrap_or(day(counts.observed_at_ms));
+            if recorded != day(crate::clock::epoch_ms()) {
+                counts.sessions_created_today = 0;
+                counts.checkouts_retired_today = 0;
+            }
+            (record.repository, counts)
+        })
         .collect()
 }
 

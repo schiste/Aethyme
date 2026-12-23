@@ -7669,6 +7669,25 @@ across a child process, a sleep or a network call.
 - Attachment `broker_db_busy_wait_by_holder`: `{<holder command>: {count,
   total_ms, max_ms}}` of time waited, keyed by the recorded holder's command
   surface read when the wait began (`unrecorded` when there was none).
+- **Priority under the lock** (2026-12-23). A process at the lowest disk
+  priority (the detached cleanup workers: macOS `IOPOL_THROTTLE` and the
+  background band, Linux idle class) is raised to an ordinary one just before
+  a statement that may take the write lock, and lowered again once the lock is
+  released. Reads and all other work of the worker stay throttled. Before, one
+  throttled `gc.__continue-artifacts` held the lock for more than 63 s of
+  starved page reads while a push ran out of its 30 s wait twice.
+- The holder record is removed after the commit has finished, not before it
+  starts writing, so a wait behind a slow commit names its holder (39.7 of
+  43.6 s of one push's wait were `unrecorded`). A record the next writer has
+  already replaced is left alone, and the once-a-minute sweep of leftover
+  temporary records no longer runs under the lock.
+- Attachment `broker_db_write_hold`: `{"background"|"ordinary": {count,
+  total_ms, max_ms}}`, how long this command held the write lock, from the
+  statement that took it to the end of the commit or rollback. `background`
+  means the process was throttled and was raised for the hold. A connection
+  closed inside a transaction is not counted.
+- Counter `broker_db_lock_io_raised`: raises made (none when the platform
+  refused, then the hold is counted as `ordinary`).
 
 Gate admission phase telemetry records `gate_load_admission`, `gate_owner_lock_wait`,
 and `gate_resource_admission` separately on the admission loop. An immediate
@@ -8806,6 +8825,19 @@ with `threads` 1 as one too high.
 New `checkout_trash_drain` attachment field `passed_over.in_use_by_deleter`:
 the entries of `in_use` that the deleter's own process had open. Anything but
 zero is a defect of the deleter.
+
+### Checkouts retired per day include the lane process (2026-12-23)
+
+`aethyme storage status` read "0 retired" on a day the retirement lane process
+(`gc.__retire-lane`) had retired 120 checkouts: the daily counters
+(`strip.days` of `checkout_retirement.progress`) are written only by the
+worker's own run. The lane now keeps its counts per UTC day in broker meta
+`checkout_retirement.lane_days` (`{<day number>: {retired, leftovers}}`, 14
+days, written after each slice under the lane lock). Readers add the two and
+never store the sum: `checkouts_retired_today` in the storage ledger, and
+`checkouts_retired` in `broker status`. The ledger's per-repository record
+gains `today`, the UTC day number its daily counts belong to; a record of an
+earlier day adds 0 to today's totals.
 
 ### Closed adopted checkouts and dead worktree registrations (2026-12-23)
 
