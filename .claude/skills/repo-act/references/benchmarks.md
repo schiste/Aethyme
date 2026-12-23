@@ -14,7 +14,11 @@
   scratch. Run a normal `broker start` in the fixture to establish its
   repository UUID marker before timing. `broker status`, `start --adopt`
   and `AETHYME_MAIN_GRAPH_DIR` alone do not create that marker, so a build
-  refuses even with a fetched tracking ref. Give each arm a separate
+  refuses even with a fetched tracking ref. A fetched `origin/main` alone
+  does not make the graph's tracking ref discoverable: set `origin/HEAD`
+  (`git remote set-head origin -a`) or the current branch's upstream, then
+  require `aethyme broker advanced main-graph status --json` to report
+  `decision: build` before timing. Give each arm a separate
   `AETHYME_MAIN_GRAPH_DIR`, verify the same tracked commit, and close the
   fixture sessions before the parent scratch is reclaimed.
 - For short CLI benchmarks, wait on OS process-exit notifications rather than
