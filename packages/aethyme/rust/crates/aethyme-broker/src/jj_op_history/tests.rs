@@ -1975,8 +1975,8 @@ fn age_store(repo: &Path) {
 }
 
 /// A real colocated repository with a second workspace: the trim abandons,
-/// remaps both workspaces, prunes once the abandon is old enough, and JJ
-/// still works in both afterwards.
+/// remaps every workspace, the broker's registrar included, prunes once the
+/// abandon is old enough, and JJ still works in all of them afterwards.
 #[cfg(unix)]
 #[test]
 fn a_real_jj_repository_and_its_second_workspace_survive_a_trim() {
@@ -2008,6 +2008,8 @@ fn a_real_jj_repository_and_its_second_workspace_survive_a_trim() {
     // The second workspace records a recent operation.
     std::fs::write(second.join("file.txt"), "second\n").unwrap();
     jj(&second, &config, &["st"]);
+    std::fs::write(main.join(".gitignore"), "/.aethyme/\n").unwrap();
+    let registrar = crate::jj_registrar::ensure(&main).unwrap();
     jj(&main, &config, &["new", "-m", "last"]);
     let repo = main.join(".jj/repo");
     age_store(&repo);
@@ -2027,7 +2029,7 @@ fn a_real_jj_repository_and_its_second_workspace_survive_a_trim() {
             first.workspaces_remapped,
             first.workspaces_unmapped
         ),
-        (2, 2, 0),
+        (3, 3, 0),
         "{first:?}"
     );
     assert_eq!(first.rule.removed, 0, "the abandoning pass deletes nothing");
@@ -2064,6 +2066,28 @@ fn a_real_jj_repository_and_its_second_workspace_survive_a_trim() {
     let remaining = count_operation_files(&repo).unwrap();
     assert!(listed.lines().count() as u64 >= remaining, "{listed}");
     assert!(Protected::from_heads(&repo).is_ok());
+
+    // The trimmed registrar still registers and forgets workspaces: it is
+    // the same one, not a replacement made after JJ refused it.
+    let checkout = registrar.join(".jj/working_copy/checkout");
+    let made = std::fs::metadata(registrar.join(".jj/repo")).unwrap();
+    assert!(checkout.is_file());
+    let head = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&main)
+        .output()
+        .unwrap();
+    let head = String::from_utf8(head.stdout).unwrap();
+    let later = base.join("later");
+    let backend = crate::vcs::VcsBackend::JjColocated;
+    backend
+        .add_workspace(&main, "later", &later, head.trim())
+        .unwrap();
+    assert!(later.join(".git").exists());
+    backend.forget_workspace(&main, "later").unwrap();
+    let kept = std::fs::metadata(registrar.join(".jj/repo")).unwrap();
+    assert_eq!(kept.modified().unwrap(), made.modified().unwrap());
+    jj(&second, &config, &["st"]);
 }
 
 /// Measurement only: a dry run against an existing repository, changing
