@@ -1,6 +1,6 @@
-//! Repository knowledge given to an agent unasked: when it starts a session and
-//! when it first touches a governed path. A prompt only withdraws what no
-//! longer holds.
+//! Repository knowledge given to an agent unasked, at three moments: when it
+//! starts a session, when it first touches a governed path, and when a check
+//! refuses its work. A prompt only withdraws what no longer holds.
 //! Reuse hook delivery acknowledgement. Store digests, never prompt text.
 use super::{Broker, PENDING_PEER_VIEWS, Session, save_hook_state};
 use aethyme_engine::knowledge_service::context::{self, held::Ask};
@@ -13,6 +13,7 @@ mod delta;
 mod guard;
 mod paths;
 pub(crate) mod recheck;
+pub(crate) mod refusal;
 mod render;
 mod shown;
 pub(crate) mod start;
@@ -29,6 +30,8 @@ struct Moment<'a> {
     main: &'a Path,
     session: &'a Session,
     agent: &'a str,
+    /// Leave out records whose quoted source has changed.
+    current_only: bool,
 }
 
 /// Select, compare with what this agent was shown, and render. What was shown
@@ -39,13 +42,17 @@ fn tell(moment: &Moment<'_>, ask: Ask<'_>) -> Option<String> {
     let held = previous["held"].as_object();
     let held = held.map(|held| held.keys().cloned().collect::<Vec<_>>());
     drop(aethyme_engine::knowledge_service::evidence::take());
-    let (view, known) = gather(moment.session, ask, &held.unwrap_or_default());
+    let (mut view, known) = gather(moment.session, ask, &held.unwrap_or_default());
+    if moment.current_only {
+        delivery::drop_changed(&mut view);
+    }
     let delta = delta::delta(&previous, &view, &known);
     let text = render::render(&delta);
     if text.is_some() {
         let count = match moment.name {
             "start" => "knowledge_start_delivered",
             "touch" => "knowledge_touch_delivered",
+            "refusal" => "knowledge_refusal_delivered",
             _ => "knowledge_recheck_delivered",
         };
         crate::phase_telemetry::add(count, std::time::Duration::ZERO);

@@ -13,6 +13,19 @@ pub(super) fn start_words(broker: &Broker, session: &Session) -> String {
     words.join(" ")
 }
 
+/// Leave out records whose quoted source changed since they were written.
+pub(super) fn drop_changed(view: &mut Value) {
+    let Some(rows) = view["untrusted_evidence"].as_array_mut() else {
+        return;
+    };
+    rows.retain(|row| row["source_check"] != "changed");
+    let bytes = rows.iter().map(|row| row.to_string().len()).sum::<usize>();
+    if rows.is_empty() && view["status"] == "verify_revision" {
+        view["status"] = json!("missing");
+    }
+    view["bytes"] = json!(bytes);
+}
+
 /// A selected view is not proof of receipt. Join with hook_delivery for
 /// actual stdout success. No content, hashes, labels, paths or prompts.
 pub(super) fn measure(

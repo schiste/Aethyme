@@ -75,6 +75,7 @@ fn touched(broker: &Broker, id: i64, agent: &str, paths: &[String]) -> Option<St
         main,
         session: &session,
         agent,
+        current_only: false,
     };
     tell(&moment, Ask::Records(&records))
 }
