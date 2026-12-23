@@ -49,9 +49,12 @@ struct Limits {
     batch: usize,
 }
 
+/// Only a backlog uses these up: at the 34 worker runs a day of the busiest
+/// repository, its 3.3 million expired events take about a day. In a steady
+/// state an hour's rows take seconds.
 const DEFAULT_LIMITS: Limits = Limits {
-    budget: Duration::from_secs(30),
-    rows_per_rule: 20_000,
+    budget: Duration::from_secs(120),
+    rows_per_rule: 100_000,
     window: 5_000,
     batch: 500,
 };
