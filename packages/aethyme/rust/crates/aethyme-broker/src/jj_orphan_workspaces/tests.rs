@@ -815,3 +815,64 @@ fn a_failed_removal_forget_makes_the_lane_due_at_once() {
     // The request is consumed by that pass.
     assert!(broker.run_jj_orphan_workspace_lane().is_none());
 }
+
+/// A workspace is registered without its files, which are written once the
+/// workspace lock is free; a sparse canonical checkout keeps its patterns.
+/// Here for this module's real-JJ helpers.
+#[test]
+fn a_new_workspace_gets_its_files_after_it_is_registered() {
+    use crate::jj_workspace_add::{Files, plan, register, write_files};
+    let bin = tempfile::tempdir().unwrap();
+    if std::env::var_os("AETHYME_TEST_TWO_STEP_ADD_CHILD").is_none() {
+        let Some(jj) = real_jj_or_skip() else { return };
+        std::os::unix::fs::symlink(jj.canonicalize().unwrap(), bin.path().join("jj")).unwrap();
+    }
+    if !in_child_with_path(
+        "a_new_workspace_gets_its_files_after_it_is_registered",
+        bin.path(),
+        "AETHYME_TEST_TWO_STEP_ADD_CHILD",
+    ) {
+        return;
+    }
+    let owner = tempfile::tempdir().unwrap();
+    let base = owner.path().canonicalize().unwrap();
+    let root = base.join("repository");
+    std::fs::create_dir_all(root.join("dir")).unwrap();
+    run(&root, "git", &["init", "-q", "-b", "main"]);
+    std::fs::write(root.join(".gitignore"), "/.aethyme/\n").unwrap();
+    std::fs::write(root.join("base.txt"), "base\n").unwrap();
+    std::fs::write(root.join("dir/deep.txt"), "deep\n").unwrap();
+    run(&root, "git", &["add", ".gitignore", "base.txt", "dir"]);
+    run(&root, "git", &["commit", "-qm", "fixture"]);
+    run(&root, "jj", &["git", "init", "--colocate"]);
+    let head = run(&root, "git", &["rev-parse", "HEAD"]).trim().to_string();
+
+    let new = base.join("new");
+    assert_eq!(plan(&root), Files::Later);
+    register(&root, "new", new.to_str().unwrap(), &head, Files::Later).unwrap();
+    assert!(new.join(".jj").exists() && !new.join("base.txt").exists());
+    write_files(&new).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(new.join("dir/deep.txt")).unwrap(),
+        "deep\n"
+    );
+    assert_eq!(run(&new, "git", &["status", "--porcelain"]), "");
+    assert_eq!(run(&new, "git", &["rev-parse", "HEAD"]).trim(), head);
+    assert_eq!(run(&new, "jj", &["sparse", "list"]).trim(), ".");
+
+    // Through the backend, as a start does it.
+    let whole = base.join("whole");
+    let backend = crate::vcs::VcsBackend::JjColocated;
+    backend
+        .add_workspace(&root, "whole", &whole, &head)
+        .unwrap();
+    assert!(whole.join("base.txt").exists() && whole.join("dir/deep.txt").exists());
+
+    run(&root, "jj", &["sparse", "set", "--clear", "--add", "dir"]);
+    assert_eq!(plan(&root), Files::Inherited);
+    let sparse = base.join("sparse");
+    backend
+        .add_workspace(&root, "sparse", &sparse, &head)
+        .unwrap();
+    assert!(sparse.join("dir/deep.txt").exists() && !sparse.join("base.txt").exists());
+}
