@@ -55,6 +55,8 @@ pub(crate) struct RetirementLaneReport {
     pub examined: usize,
     pub retired: usize,
     pub kept: std::collections::BTreeMap<String, usize>,
+    /// Of all of the above, the closed adopted checkouts.
+    pub adopted: AdoptedRetirementReport,
     pub slices: usize,
     pub paced_slices: usize,
     /// `backlog_done`, `cap`, `pressure`, `process_use_unknown`,
@@ -453,6 +455,7 @@ impl Broker {
                 };
             lane.examined += report.examined;
             lane.retired += report.retired_clean;
+            lane.adopted.absorb(&report.adopted);
             for (code, count) in &report.kept {
                 *lane.kept.entry(code.clone()).or_default() += count;
             }

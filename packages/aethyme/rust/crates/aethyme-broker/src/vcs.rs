@@ -3,10 +3,13 @@
 use std::fs::{self, OpenOptions};
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::jj_workspace_lock::{Patience, WorkspaceLock, acquire};
+
+mod retirement_wait;
+use retirement_wait::retirement_lock_wait;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VcsBackend {
@@ -218,18 +221,20 @@ impl<'a> WorkspaceForget<'a> {
     }
 
     /// Waits a moment, no more: the caller holds the lifecycle lock. After
-    /// one such wait in vain this process no longer waits, so a stuck holder
-    /// costs a cleanup pass that moment once.
+    /// one such wait in vain this process does not wait again for
+    /// [`retirement_wait::JJ_RETIREMENT_WAIT_PAUSE`], so a stuck holder costs a cleanup pass
+    /// that moment once a minute, and a lane process that runs for an hour
+    /// does not refuse every later checkout for one busy moment.
     pub(crate) fn try_retirement(root: &'a Path, branch: &'a str) -> Result<Self, String> {
-        static WAITED_IN_VAIN: AtomicBool = AtomicBool::new(false);
-        let wait = if WAITED_IN_VAIN.load(Ordering::Relaxed) {
-            Duration::ZERO
-        } else {
-            JJ_RETIREMENT_LOCK_WAIT
-        };
+        static WAITED_IN_VAIN: Mutex<Option<Instant>> = Mutex::new(None);
+        let last = WAITED_IN_VAIN.lock().ok().and_then(|at| *at);
+        let wait = retirement_lock_wait(last.map(|at| at.elapsed()));
         let admitted = Self::acquire(root, session_workspace_name(branch)?, wait);
-        if admitted.is_err() {
-            WAITED_IN_VAIN.store(true, Ordering::Relaxed);
+        if admitted.is_err()
+            && !wait.is_zero()
+            && let Ok(mut at) = WAITED_IN_VAIN.lock()
+        {
+            *at = Some(Instant::now());
         }
         admitted
     }
@@ -346,12 +351,6 @@ fn record_last_forget_failure(repository_root: &Path, what: &str, error: &str) {
 
 /// How long a forget waits for the workspace lock before reporting it busy.
 const JJ_FORGET_LOCK_WAIT: Duration = Duration::from_secs(10);
-
-/// How long the retirement lane waits for the workspace lock before it leaves
-/// a checkout for its next pass. A registration holds the lock for a second
-/// or two; an immediate give-up kept 174 closed checkouts in two days, each of
-/// which every JJ export then had to open.
-const JJ_RETIREMENT_LOCK_WAIT: Duration = Duration::from_secs(3);
 
 /// How long a workspace add waits behind any one holder of the workspace
 /// lock. Longer than any holder runs: another add or a forget (a JJ command,
