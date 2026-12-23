@@ -577,8 +577,9 @@ map, not the symbol graph.
 - **Lane.** One lane per repository (`build.lock`, a second returns
   `busy`). It takes one unit of the `aethyme-host-build` pool (memory
   pressure aware, limit 6), waits at most 5 s and otherwise skips,
-  leaving the request for the next tick. It runs at background priority
-  (`gc/background_priority.rs`), re-plans under its lock, and serves the last
+  leaving the request for the next tick. It runs at reduced CPU priority
+  (`gc/background_priority.rs`; ordinary disk priority on macOS, where the
+  background band starves it on a busy disk, and idle on Linux), re-plans under its lock, and serves the last
   good build when it fails (`state.json` `failures`, `last_error`,
   `next_attempt_ms`; backoff 60 s doubling to 1 h). An incremental build
   re-reads only blobs whose object id changed and re-resolves every stored
