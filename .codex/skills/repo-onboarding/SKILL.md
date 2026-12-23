@@ -91,6 +91,7 @@ description: Use when starting work in an unfamiliar repository, when the task a
 ## Generated and Dangerous Paths
 
 - Generated/vendor `.aethyme/generated`: tracked generated or vendored surface; verify ownership before editing
+- Generated/vendor `packages/aethyme/rust/crates/aethyme-engine/src/phase_spans/coverage`: tracked generated or vendored surface; verify ownership before editing
 - Generated/vendor `packages/aethyme/rust/crates/aethyme-quality/tests/fixtures/quality_surface/src/generated`: tracked generated or vendored surface; verify ownership before editing
 - Generated/vendor `packages/aethyme/rust/vendor`: tracked generated or vendored surface; verify ownership before editing
 - Generated/vendor `target`: tracked generated or vendored surface; verify ownership before editing
@@ -110,7 +111,7 @@ description: Use when starting work in an unfamiliar repository, when the task a
 
 ## Freshness
 
-- Source digest: `8abd2d1e0eeec8f917be1a4d7e698ef7d47d5584c80151e1e4f1754677d52de0`
-- Tracked source files: `4378`
+- Source digest: `a747c7c233c14616b3a0da0606725b561e8f337e01f310c81afa7e6c1f29b279`
+- Tracked source files: `4776`
 - Overrides applied: `True`
 - Sections generated: `repo, workspaces, primary_workspace, commands, areas, entrypoints, caution_zones, generated_paths, dangerous_paths, navigation_recipes, summon, freshness`
