@@ -108,6 +108,6 @@ fn process(root: &Path, write_authorized: bool, decode: impl FnOnce() -> Option<
     result
 }
 pub mod context;
-pub mod switch;
 mod operator;
 mod protected;
+pub mod switch;
