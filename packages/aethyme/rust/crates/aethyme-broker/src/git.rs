@@ -10004,8 +10004,18 @@ impl GitRepo {
     /// Attach the conventional broker branch to a JJ-created colocated Git
     /// worktree. This remains a local write in the fresh, reserved checkout.
     pub(crate) fn create_branch_at(&self, branch: &str, revision: &str) -> Result<(), GitError> {
-        // Only speed depends on the list: without it Git reads the files itself.
-        if let Ok(listed) = run_git(&self.root, &["ls-files", "-z"]) {
+        // Only speed depends on this: Git reads whatever has no true record.
+        let filled = crate::jj_index_stats::fill(&self.root);
+        if let Ok(left) = &filled {
+            crate::phase_telemetry::attach(
+                "jj_workspace_index_left_to_git",
+                serde_json::json!(left),
+            );
+        }
+        if filled.is_err()
+            && let Ok(listed) = run_git(&self.root, &["ls-files", "-z"])
+        {
+            crate::phase_telemetry::add("jj_workspace_index_fill_failed", Duration::ZERO);
             let files = listed
                 .split('\0')
                 .filter(|path| !path.is_empty())

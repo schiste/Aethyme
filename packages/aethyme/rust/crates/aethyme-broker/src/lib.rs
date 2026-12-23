@@ -238,6 +238,7 @@ mod dead_worktree_registrations;
 #[cfg(any(target_os = "macos", all(test, unix)))]
 mod gc_sweep_service;
 mod index_temp_files;
+mod jj_index_stats;
 mod jj_lock_phases;
 mod jj_op_history;
 mod jj_orphan_workspaces;
