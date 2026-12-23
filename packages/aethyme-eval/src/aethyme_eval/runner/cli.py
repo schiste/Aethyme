@@ -13,6 +13,7 @@ from .backends import make_backend
 from .clean import clean
 from .context import Run
 from .engine import drive
+from .interrupt import end_running, treat_termination_as_interrupt
 from .model import SuiteError
 from .options import slot_list
 from .report import build
@@ -40,8 +41,14 @@ def run_suite(args) -> int:
         run = Run(suite, directory, backend, saved, slots)
         write_json(directory / "options.json", {"suite": str(suite.path), "backend": args.backend})
         with state.lock(Path(slots[0][1]).parent):
+            treat_termination_as_interrupt()
             try:
                 drive(run, launch=args.until != "prepare")
+            except KeyboardInterrupt:
+                end_running(run)
+                state.save(directory, saved)
+                print("stopped; run the same command again to resume", file=sys.stderr)
+                return 130
             finally:  # an interrupted runner must not leave a merge queue behind
                 for key in list(run.services):
                     services.stop(run.services, key)

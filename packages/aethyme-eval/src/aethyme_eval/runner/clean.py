@@ -18,7 +18,8 @@ def clean(run) -> list[str]:
             for agent in attempt["agents"]:
                 close(agent, run.backend)
                 if agent.get("handle") and not agent.get("closed"):
-                    left.append(f"tab of {agent['key']}")
+                    reason = agent.get("close_error", "unknown reason")
+                    left.append(f"tab of {agent['key']}: {reason}")
     for name in run.state["claimed"]:
         slot = Path(name)
         if not slot.is_dir():

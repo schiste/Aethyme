@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from .command import agent_argv, shell_line
+from .fixture import values_for
 
 
 def command_line(provider, arm, backend: str) -> str:
@@ -29,8 +32,14 @@ def describe(suite, trials: list, slots: list, backend: str) -> str:
     for trial in trials:
         arm, task = suite.arms[trial["arm"]], suite.tasks[trial["task"]]
         lines.append(f"  {trial['id']} (starts in {arm.start or suite.start})")
-        for command in (*arm.setup, *arm.service, *([task.plan] if task.plan else [])):
-            lines.append(f"      setup: {' '.join(command)}")
+        slot = next((path for name, path in slots if name in (None, trial["arm"])), "<slot>")
+        values = values_for(suite, arm, trial, Path(slot), Path("<attempt>")) | {"repo": "<repo>"}
+        for label, command in [
+            *[("setup", c) for c in (*arm.setup, task.plan) if c],
+            *[("service", c) for c in arm.service],
+            *[("score", c) for c in (*arm.after, task.score) if c],
+        ]:
+            lines.append(f"      {label}: " + " ".join(p.format(**values) for p in command))
         for name in task.slots.values() if task.slots else [trial["provider"]]:
             lines.append(f"      {command_line(suite.providers[name], arm, backend)}")
     return "\n".join(lines)

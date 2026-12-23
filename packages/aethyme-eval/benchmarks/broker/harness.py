@@ -272,7 +272,8 @@ def shq(value):
 def setup_arm(arm, root, rep):
     root = Path(root).resolve()
     refuse_inside_git(root)
-    if root.exists() and any(root.iterdir()):
+    # The runner's slot marker is the one file a fresh arm root may already hold.
+    if root.exists() and any(p.name != ".work-slot.json" for p in root.iterdir()):
         raise SystemExit(f"refusing: {root} exists and is not empty (use a fresh arm root per run)")
     root.mkdir(parents=True, exist_ok=True)
     spec = load_tasks()
@@ -291,6 +292,7 @@ def setup_arm(arm, root, rep):
     bin_dir.mkdir()
 
     env_prefix = ""
+    launch_env, path_prepend = {}, []
     landing = {"repo": str(remote), "ref": "refs/heads/main"}
     if arm in ("a", "b"):
         shutil.copy(HERE / "merge_queue.py", bin_dir / "merge_queue.py")
@@ -314,6 +316,8 @@ def setup_arm(arm, root, rep):
         (root / "broker-worktrees").mkdir()
         env_prefix = (f"env AETHYME_WORKTREE_ROOT={shq(root / 'broker-worktrees')} "
                       f"PATH={shq(bin_dir)}:\"$PATH\" ")
+        launch_env = {"AETHYME_WORKTREE_ROOT": str(root / "broker-worktrees")}
+        path_prepend = [str(bin_dir)]
         landing = {"repo": str(repo), "ref": "refs/heads/aethyme/integration"}
 
     (root / "operator_log.jsonl").touch()
@@ -329,8 +333,10 @@ def setup_arm(arm, root, rep):
             git("worktree", "add", "-q", "-b", f"work/{slot}", str(directory), "origin/main", cwd=repo)
         else:
             directory = repo
+        extra = []
         if arm == "b":
-            command += f" --worktree bench-{slot}" if cfg["harness"] == "claude" else " --worktree"
+            extra = ["--worktree", f"bench-{slot}"] if cfg["harness"] == "claude" else ["--worktree"]
+            command += " " + " ".join(extra)
         ctx = {"directory": str(directory), "repo": str(repo), "pr": str(bin_dir / "pr")}
         prompt = render_prompt(arm, slot, cfg, tasks, ctx)
         (prompts_dir / f"{slot}.md").write_text(prompt)
@@ -339,6 +345,9 @@ def setup_arm(arm, root, rep):
             "directory": str(directory), "agent_command": env_prefix + command,
             "prompt_file": str(prompts_dir / f"{slot}.md"), "prompt": prompt,
             "tasks": [t["id"] for t in tasks],
+            # What the runner needs; it builds its own command from its suite.
+            "env": launch_env, "path_prepend": path_prepend, "args": extra,
+            "moves": arm == "b" and cfg["harness"] == "codex",
         })
 
     plan = {
