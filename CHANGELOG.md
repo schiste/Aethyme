@@ -29,7 +29,7 @@ Session starts in repositories with many worktrees no longer block each other, a
 
 ### Release process
 
-- **The release reuses a passed full suite when its files are identical to the release base.** It matched only the exact commit before, so a merge commit ran the same suite again (632 s in 0.8.284).
+- **The release script looks for a passed full suite on identical files before starting one.** It matched only the exact commit before, so a merge commit ran the same suite again. This release did not benefit: GitHub's list of passed runs was out of date and the suite ran again (702 s). The lookup no longer uses that list.
 
 ## [0.8.284] - 2026-12-23
 
