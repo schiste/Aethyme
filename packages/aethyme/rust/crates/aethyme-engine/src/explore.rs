@@ -87,6 +87,8 @@ pub use source_fallback::{
 };
 pub use usage_boundary::{UsageBoundaryParams, explore_usage_boundary};
 
+pub(crate) use source_fallback::DOCUMENT_LANE;
+
 use callsite::compute_callsite_files;
 use filename_match::filename_token_matches;
 use graph_free::*;

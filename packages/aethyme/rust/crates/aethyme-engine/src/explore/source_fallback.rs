@@ -321,7 +321,8 @@ pub(super) fn inspect_with(
     result.complete = incomplete_reason.is_none();
     result.incomplete_reason = incomplete_reason;
 
-    let (ranked, signals) = rank(&query, &files, options.max_hits);
+    let (mut ranked, signals) = rank(&query, &files, options.max_hits);
+    let documents = ranked.split_off(ranked.len().min(options.max_hits));
     result.answer_safety = answer_safety(&signals, result.complete);
     result.truncated = !result.complete || signals.len() > options.max_hits;
     result.hints = ranked;
@@ -355,6 +356,7 @@ pub(super) fn inspect_with(
             ],
         });
     }
+    result.subsystems.extend(document_lane::lane(documents));
     result.elapsed_ms = started.elapsed().as_millis() as u64;
     result
 }
@@ -1172,10 +1174,12 @@ fn rank(
                 .map(|symbol| split_identifier(&symbol.definition.name).concat()),
         })
         .collect();
+    let mut selected = document_lane::selector(max_hits);
     let items = scored
         .into_iter()
-        .take(max_hits)
-        .map(|(score, file, matched, coverage, symbol)| {
+        .enumerate()
+        .filter(|(position, hit)| selected(*position, hit.1.role))
+        .map(|(_, (score, file, matched, coverage, symbol))| {
             let window = best_window(&file.lines, idf);
             let mut line_refs = Vec::new();
             let covered = |refs: &[LineRef<'_>], line: u32| refs.iter().any(|r| r.covers(line));
@@ -1273,6 +1277,7 @@ fn rank(
 }
 
 mod bm25f;
+mod document_lane;
 mod listing;
 mod role_wants;
 mod scan_order;
@@ -1280,4 +1285,5 @@ mod scan_order;
 mod tests;
 
 mod knowledge;
+pub(crate) use document_lane::DOCUMENT_LANE;
 pub(super) use knowledge::{document_paths, knowledge_paths};

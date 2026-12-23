@@ -267,6 +267,8 @@ fn candidate_usefulness_score(candidate: &CandidateTarget, request: &str) -> i32
         "credential_flow" => 220,
         "surface_path" => 160,
         "behavior_test" => 70,
+        // Listed beside the source hints; never takes a source span's place.
+        "document" => -100,
         _ => 100,
     };
     if candidate.source.starts_with("answer[") {

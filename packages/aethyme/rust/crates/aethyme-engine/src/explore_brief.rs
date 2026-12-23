@@ -71,6 +71,18 @@ pub fn render(repo: &Path, answer: &Value) -> String {
         out.push("Subsystems:".to_string());
         for lane in lanes {
             out.push(format!("  {}", lane_line(lane)));
+            if lane["id"] == crate::explore::DOCUMENT_LANE {
+                for target in lane["top_verification_targets"]
+                    .as_array()
+                    .unwrap_or(&vec![])
+                {
+                    out.push(format!(
+                        "     {}: {}",
+                        target["path"].as_str().unwrap_or_default(),
+                        preview(target["reason"].as_str().unwrap_or_default())
+                    ));
+                }
+            }
         }
     }
 

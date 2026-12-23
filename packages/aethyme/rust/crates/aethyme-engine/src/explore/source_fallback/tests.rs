@@ -911,3 +911,36 @@ fn a_quoted_phrase_finds_the_file_that_holds_that_exact_text() {
             .collect::<Vec<_>>()
     );
 }
+
+/// Documents that rank below the source hints are listed in their own lane;
+/// the source hints stay as they were.
+#[test]
+fn documents_below_the_source_hints_get_their_own_lane() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    for n in 0..4 {
+        let body = format!("def retention_window_{n}():\n    return {n}\n");
+        write(root, &format!("src/part{n}.py"), &body);
+        let body = format!("# Notes {n}\n\nThe retention window is {n} days.\n");
+        write(root, &format!("docs/notes{n}.md"), &body);
+    }
+    let limited = SourceSearchOptions {
+        max_hits: 2,
+        ..options()
+    };
+    let result = inspect_with(root, "retention window", &limited);
+    let hints = targets(&result);
+    assert_eq!(hints.len(), 2);
+    assert!(hints.iter().all(|path| path.ends_with(".py")), "{hints:?}");
+    assert_eq!(result.subsystems.len(), 2);
+    let lane = &result.subsystems[1];
+    assert_eq!((lane.id.as_str(), lane.paths.len()), (DOCUMENT_LANE, 3));
+    assert!(lane.paths.iter().all(|path| path.ends_with(".md")));
+    let reason = &lane.top_verification_targets[0].reason;
+    assert!(reason.starts_with("Lines 3-3: "), "{reason}");
+
+    // With room for everything, no document is listed twice.
+    let all = inspect_with(root, "retention window", &options());
+    assert_eq!((all.hints.len(), all.subsystems.len()), (8, 1));
+}
