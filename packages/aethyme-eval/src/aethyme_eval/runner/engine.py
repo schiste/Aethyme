@@ -1,0 +1,103 @@
+"""Keep seats filled, watch the agents, and save the state after every step."""
+
+from __future__ import annotations
+
+import time
+
+from . import attempt, state
+from .finish import abort_siblings, finish
+from .limits import exceeded, live_usage
+from .plan import agents_needed
+from .slots import free_slot
+from .watch import watch
+
+
+def fill_seats(run, *, launch: bool) -> None:
+    """Start pending trials in plan order while there are free agents and slots."""
+    active = [t for t in run.state["trials"] if t["status"] == "running"]
+    seats = sum(agents_needed(run.suite, t) for t in active)
+    for trial in run.state["trials"]:
+        if run.state["halted"] or trial["status"] not in ("pending", "prepared"):
+            continue
+        if trial["status"] == "prepared":
+            current = trial["attempts"][-1]
+        else:
+            busy = {
+                t["attempts"][-1]["slot"]
+                for t in run.state["trials"]
+                if t["status"] in ("running", "prepared")
+            }
+            slot = free_slot(run.slots, trial["arm"], busy)
+            if slot is None:
+                continue
+        if launch and seats + agents_needed(run.suite, trial) > run.suite.limits.max_agents:
+            return
+        if trial["status"] == "pending":
+            current = attempt.prepare(run, trial, slot)
+        if launch and current["outcome"] is None:
+            attempt.launch(run, trial, current)
+            seats += agents_needed(run.suite, trial)
+        elif current["outcome"]:
+            finish(run, trial)
+        state.save(run.directory, run.state)
+
+
+def tick(run) -> None:
+    """One look at every running agent; finish the attempts that are decided."""
+    for trial in [t for t in run.state["trials"] if t["status"] == "running"]:
+        current = trial["attempts"][-1]
+        for agent in current["agents"]:
+            if agent["outcome"]:
+                continue
+            if agent["handle"] is None:
+                agent.update(
+                    outcome="infrastructure_error",
+                    detail="interrupted during launch",
+                    ended=time.time(),
+                )
+                continue
+            watch(agent, run.backend, run.suite.limits)
+            live_usage(agent)
+        abort_siblings(current)
+        if all(agent["outcome"] for agent in current["agents"]):
+            finish(run, trial)
+        state.save(run.directory, run.state)
+
+
+def stop(run, reason: str) -> None:
+    """A limit was reached: launch nothing more; over a measured limit, close what runs."""
+    run.state["halted"] = reason
+    if reason == "token_usage_unknown":
+        return
+    for trial in [t for t in run.state["trials"] if t["status"] == "running"]:
+        for agent in trial["attempts"][-1]["agents"]:
+            if not agent["outcome"]:
+                agent.update(outcome="timed_out", detail=reason, ended=time.time())
+        finish(run, trial)
+
+
+def drive(run, *, launch: bool = True) -> None:
+    """Run until nothing is left to do. `launch=False` only prepares what fits the slots."""
+    run.state["halted"] = None
+    last, stuck = time.monotonic(), 0
+    while True:
+        reason = exceeded(run)
+        if reason:
+            stop(run, reason)
+        fill_seats(run, launch=launch)
+        statuses = [t["status"] for t in run.state["trials"]]
+        if not launch or "running" not in statuses:
+            if not launch or run.state["halted"] or set(statuses) <= {"done"}:
+                break
+            stuck += 1
+            if stuck > 2:
+                run.state["halted"] = "no usable slot for a pending trial"
+                break
+        else:
+            stuck = 0
+        time.sleep(run.suite.limits.poll_seconds)
+        tick(run)
+        now = time.monotonic()
+        run.state["active_seconds"] += now - last
+        last = now
+    state.save(run.directory, run.state)
