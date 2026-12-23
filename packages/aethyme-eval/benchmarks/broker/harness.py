@@ -24,26 +24,20 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parents[1] / "src"))
+from aethyme_eval.shared.gitcmd import GIT, git_env, refuse_inside_git  # noqa: E402
+
 FIXTURE = HERE / "fixture"
 HARNESS_VERSION = "1"
-GIT = os.environ.get("BENCH_GIT") or ("/usr/bin/git" if Path("/usr/bin/git").exists() else "git")
 TEST_COMMAND = "python3 -m unittest discover -s tests -t . -q"
 BASE_DATE = "2026-01-01T00:00:00+00:00"
-
-# Chau7's CTO git wrapper rewrites git output in agent tabs; our own git
-# calls parse output, so opt out (same reason as the repo's gates.toml).
-os.environ["CHAU7_CTO_OPTIM_ACTIVE"] = "1"
-
 
 # --------------------------------------------------------------------------
 # helpers
 
 
 def git(*args, cwd=None, check=True, env=None, capture=True):
-    full_env = dict(os.environ)
-    if env:
-        full_env.update(env)
-    proc = subprocess.run([GIT, *args], cwd=cwd, env=full_env, text=True,
+    proc = subprocess.run([GIT, *args], cwd=cwd, env=git_env(env), text=True,
                           stdout=subprocess.PIPE if capture else None,
                           stderr=subprocess.PIPE if capture else None)
     if check and proc.returncode != 0:
@@ -62,18 +56,6 @@ def load_tasks():
                               "puts JSON.generate(YAML.load_file(ARGV[0]))", str(path)],
                              check=True, text=True, stdout=subprocess.PIPE).stdout
         return json.loads(out)
-
-
-def refuse_inside_git(dest):
-    """Cardinal rule 1 and broker hygiene: the playground is its own repo."""
-    probe = dest
-    while not probe.exists():
-        probe = probe.parent
-    proc = subprocess.run([GIT, "-C", str(probe), "rev-parse", "--show-toplevel"],
-                          text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    if proc.returncode == 0:
-        raise SystemExit(f"refusing: {dest} is inside the Git work tree {proc.stdout.strip()}; "
-                         "the playground must be a standalone repository (never Aethyme itself)")
 
 
 def write_exec(path, text):
@@ -105,6 +87,9 @@ def make_playground(dest):
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     git("init", "-q", "-b", "main", cwd=dest)
     git("config", "user.name", "Bench Operator", cwd=dest)
+    # The machine's signing settings would make the "deterministic" base commit differ.
+    git("config", "commit.gpgsign", "false", cwd=dest)
+    git("config", "tag.gpgsign", "false", cwd=dest)
     git("config", "user.email", "operator@bench.invalid", cwd=dest)
     git("add", "-A", cwd=dest)
     git("commit", "-q", "-m", "shoplib 0.4.0 (benchmark base)", cwd=dest, env=BASE_ENV)

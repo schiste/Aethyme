@@ -3,7 +3,6 @@
 import argparse
 import hashlib
 import json
-import math
 import os
 import random
 import shlex
@@ -19,6 +18,9 @@ from harness import HERE, load_tasks
 
 sys.path.insert(0, str(HERE.parents[1] / "scripts"))
 from run_codex_eval import _parse_usage
+
+from aethyme_eval.shared.proc import run_bounded
+from aethyme_eval.stats import nearest_rank
 
 DEFAULT_TASKS = ("t01", "t02", "t04", "t06", "t07", "t09")
 PEERS = {"t01": "t04", "t04": "t01"}
@@ -105,13 +107,9 @@ def codex_attempt(args, result_path, root, checkout, env, prompt, *, config=None
         for key, value in config.items():
             argv.extend(("-c", f"{key}={json.dumps(value)}"))
     argv.append(prompt)
-    try:
-        with result_path.open("w") as stdout, result_path.with_suffix(".stderr").open("w") as stderr:
-            process = subprocess.run(argv, env=env, cwd=checkout, stdout=stdout, stderr=stderr,
-                                     stdin=subprocess.DEVNULL, text=True, timeout=args.timeout)
-        code = process.returncode
-    except subprocess.TimeoutExpired:
-        code = 124
+    with result_path.open("w") as stdout, result_path.with_suffix(".stderr").open("w") as stderr:
+        code = run_bounded(argv, env=env, cwd=checkout, stdout=stdout, stderr=stderr,
+                           text=True, timeout=args.timeout).returncode
     return {"exit": code, "usage": _parse_usage(result_path)}
 
 
@@ -238,7 +236,7 @@ def summarize(rows):
         for key in MEASURES:
             values = sorted(row[key] for row in completed if row[key] is not None)
             summary[key] = {"n": len(values), "median": statistics.median(values),
-                            "p90": values[math.ceil(len(values) * .9) - 1]} if values else {"n": 0}
+                            "p90": nearest_rank(values)} if values else {"n": 0}
         result[arm] = summary
     return result
 
