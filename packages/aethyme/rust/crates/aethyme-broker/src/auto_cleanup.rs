@@ -889,6 +889,8 @@ pub(crate) const CLEANUP_CONFIG_KEYS: &[&str] = &[
     PRUNE_STALE_GIT_LITTER_KEY,
     crate::jj_op_history::KEEP_CONFIG_KEY,
     crate::jj_orphan_workspaces::CONFIG_KEY,
+    crate::cleanup_whole_setting::RETIRE_ADOPTED_AFTER_DAYS.key,
+    crate::cleanup_whole_setting::PRUNE_DEAD_REGISTRATIONS.key,
     crate::stale_session_policy::LANDED_KEY,
     crate::stale_session_policy::PUSHED_KEY,
     crate::stale_session_policy::UNPUSHED_KEY,
@@ -1027,6 +1029,14 @@ impl AutoCleanupPolicy {
                 crate::jj_orphan_workspaces::CONFIG_KEY => {
                     // Read by the JJ orphan workspace lane; validated here.
                     crate::jj_orphan_workspaces::parse_per_pass(Some(value))?;
+                }
+                key if key == crate::cleanup_whole_setting::RETIRE_ADOPTED_AFTER_DAYS.key => {
+                    // Read by the checkout retirement lane; validated here.
+                    crate::cleanup_whole_setting::RETIRE_ADOPTED_AFTER_DAYS.parse(Some(value))?;
+                }
+                key if key == crate::cleanup_whole_setting::PRUNE_DEAD_REGISTRATIONS.key => {
+                    // Read by the dead registration lane; validated here.
+                    crate::cleanup_whole_setting::PRUNE_DEAD_REGISTRATIONS.parse(Some(value))?;
                 }
                 ABANDONED_OPERATION_CONFIG_KEY => {
                     // Read by the checkout retirement lane; validated here.
@@ -21291,6 +21301,8 @@ delete_merged_session_branches = true
 prune_stale_git_litter = true
 jj_operation_history_keep = 1000
 forget_orphan_jj_workspaces = 200
+retire_adopted_checkouts_after_days = 3
+prune_dead_worktree_registrations = 200
 stale_landed_close_after_hours = 4
 stale_pushed_close_after_hours = 24
 stale_unpushed_close_after_hours = 24

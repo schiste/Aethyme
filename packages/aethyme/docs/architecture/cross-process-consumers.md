@@ -8902,3 +8902,41 @@ Spans `session_run_files`, `session_run_files_locks` and
 `session_run_files_review_logs`; counter `session_run_files_skipped_not_due`;
 attachment `session_run_files` with `locks` and `review_logs`, each `removed`,
 `kept` (not due), `in_use`, `failed` and `stopped` (more is left).
+
+### Closed adopted checkouts and dead worktree registrations (2026-12-23)
+
+Two `[cleanup]` settings, both a whole number with an off switch (`true` or
+absent is the default, `false` and `0` are off, an unreadable configuration
+is off): `retire_adopted_checkouts_after_days` (default 3) and
+`prune_dead_worktree_registrations` (the cap per pass, default 200). A binary
+older than this refuses a `[cleanup]` table that names either key, and its
+automatic removal then stays off: upgrade every binary before setting them.
+
+The `checkout_retirement` attachment and `checkout_retirement_lane` have a new
+object `adopted`: `examined`, `waiting` (closed for less than the configured
+days), `remembered` (an earlier keep still holds), `retired`, and
+`kept_by_reason`. These checkouts are also in the fields that count every
+checkout. New keep codes: `adopted_recent`, `adopted_foreign_tool`,
+`adopted_outside_pool`, `adopted_unregistered`, `adopted_nested_worktree` and
+`adopted_pinned`, each with a counter `checkout_retirement_kept_<code>`. New
+span `checkout_retirement_adopted_proof`; new counters
+`checkout_retirement_adopted_retired` and
+`checkout_retirement_adopted_identity_changed` (the folder or its registration
+was replaced between the judgement and the move, so it was not moved).
+
+`trash_refused` no longer includes a checkout refused only because another
+process held the JJ workspace lock: that is `workspace_lock_busy`, asked again
+after 5 minutes instead of 1, 6 and 24 hours. A process that waited for the
+lock in vain waits again after a minute; before, it never waited again. Expect
+`trash_refused` to fall and `workspace_lock_busy` to stay near zero.
+
+New attachment `dead_worktree_registrations`, present only when the lane ran:
+`examined`, `removed`, `kept_by_reason` and `skipped` (why the pass decided
+nothing, e.g. `lifecycle_busy`). The keep reasons are listed in
+[worktree cleanup](../guides/worktree-cleanup.md#removing-git-registrations-whose-folder-is-gone);
+the pass adds `pass_cap`, `deadline`, `changed_since_judged`,
+`registration_not_found`, `remove_failed` and the reasons for evidence it
+could not read. Spans: `dead_worktree_registrations_pass`, `_read`, `_judge`,
+`_containment` and `_remove`; counter `dead_worktree_registration_removed`.
+Broker meta keys: `dead_worktree_registrations.next_due_ms` and
+`dead_worktree_registrations.summary`.

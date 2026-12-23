@@ -233,6 +233,8 @@ pub use pr_monitoring::{
     activate as activate_pr_monitoring, active_sessions as pr_monitoring_sessions,
     deactivate as deactivate_pr_monitoring, is_active as pr_monitoring_is_active,
 };
+mod cleanup_whole_setting;
+mod dead_worktree_registrations;
 #[cfg(any(target_os = "macos", all(test, unix)))]
 mod gc_sweep_service;
 mod index_temp_files;

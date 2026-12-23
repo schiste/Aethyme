@@ -92,7 +92,9 @@ The background lane only considers a closed, broker-spawned checkout with a
 current ownership witness and a complete, unchanged checkout cohort. Live
 session records, explicit keep markers, active use, or incomplete inventory
 defer the attempt. Adopted and legacy rows without an original ownership
-witness require an explicit reviewed retirement plan; the broker does not
+witness are not compacted (a closed adopted checkout is retired whole instead,
+see [closed adopted checkouts](#closed-adopted-checkouts)); compacting them
+requires an explicit reviewed retirement plan; the broker does not
 invent a witness for an existing directory.
 
 On macOS, new spawn witnesses record stable volume UUIDs alongside paths,
@@ -249,6 +251,44 @@ malformed one); a gate in another session's checkout does not keep it.
 `capacity_removal` in `aethyme broker status --json` and
 `auto_cleanup.capacity_removal` in `aethyme broker gc plan --json`; see
 "Automatic removal" in [worktree cleanup](worktree-cleanup.md).
+
+## Closed adopted checkouts
+
+A session can be adopted onto a worktree the broker did not make. When that
+session closes, the background worker retires the checkout once it has been
+closed for three days and nothing in it was changed in those days. No command
+is needed.
+
+```toml
+[cleanup]
+retire_adopted_checkouts_after_days = 3   # whole days, up to 3650; 0 or false turns it off
+```
+
+A snapshot is always saved first, under `refs/aethyme/snapshots/<session>`:
+the commits, the staged and unstaged changes, and the untracked files, also
+when every commit landed. Without a snapshot nothing is removed. Until
+the snapshot expires, 30 days later, `aethyme broker start --adopt` with the
+checkout's path brings it back. **Ignored files are not saved**, as for every other checkout.
+
+A checkout is kept, and counted under the code, when:
+
+| Code | Why it stays |
+| --- | --- |
+| `adopted` | The setting is off, or `[cleanup] auto_remove = false`. |
+| `adopted_recent` | It was changed within the configured days. |
+| `adopted_foreign_tool` | It is under a `.codex` or `.claude` folder: that tool's own. |
+| `adopted_outside_pool` | It is not directly inside a worktree pool the broker owns for this repository. This includes the main checkout. |
+| `adopted_unregistered` | Git does not list it, or the folder and its registration do not name each other. |
+| `adopted_nested_worktree` | Another worktree of the repository is inside it. |
+| `adopted_pinned` | A `[cleanup] keep` pattern names it. |
+
+Everything that keeps a spawned checkout keeps an adopted one too: an open
+session or a newer session at the path, a process using it, a lease, a gate,
+an unresolved operation, a lock, a merge or rebase in progress, or untracked
+content above the snapshot's 2 GiB limit. Unlike for a spawned checkout, the
+three-day deadline overrides none of them: they hold for as long as they last.
+Remove a kept checkout yourself with `aethyme broker finish cleanup resolve
+<session> --archive --allow-adopted`.
 
 ## Background deletion pace
 

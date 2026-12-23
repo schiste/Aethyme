@@ -5037,15 +5037,28 @@ impl Broker {
 
     /// The broker-owned pool holding `worktree`, proved by the broker's own
     /// records (the legacy root or a root whose marker names this
-    /// repository), when `session` was spawned by the broker. `None` for an
-    /// adopted checkout or anything outside a pool: those are never renamed
-    /// into a trash.
+    /// repository), when `session` was spawned by the broker, or when the
+    /// retirement judgement on this thread admitted exactly this adopted
+    /// checkout ([`super::retire::adopted_move_admitted`]). `None` for any
+    /// other adopted checkout or anything outside a pool: those are never
+    /// renamed into a trash.
     pub(crate) fn trash_pool_for(&self, session: &Session, worktree: &Path) -> Option<PathBuf> {
-        if session.origin != SessionOrigin::Spawned
-            || !self
-                .is_broker_owned_worktree_root_checked(session, worktree)
-                .unwrap_or(false)
-        {
+        let owned = match session.origin {
+            SessionOrigin::Spawned => self.is_broker_owned_worktree_root_checked(session, worktree),
+            SessionOrigin::Adopted => {
+                let common_dir = self.main_git_common_dir().ok()?;
+                if !super::retire::adopted_move_admitted(
+                    &self.repo,
+                    &common_dir,
+                    session.id,
+                    worktree,
+                ) {
+                    return None;
+                }
+                self.is_broker_pool_child_checked(worktree)
+            }
+        };
+        if !owned.unwrap_or(false) {
             return None;
         }
         worktree.parent().map(Path::to_path_buf)
