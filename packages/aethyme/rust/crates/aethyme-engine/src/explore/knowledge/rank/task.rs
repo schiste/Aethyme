@@ -2,7 +2,7 @@ use super::*;
 
 // Score whole words, not substrings of unrelated identifiers or filenames.
 // Normalize plural forms the same way as the query tokenizer.
-fn hits(text: &str, terms: &[&str]) -> u16 {
+pub(super) fn hits(text: &str, terms: &[&str]) -> u16 {
     let mut mask = 0;
     for word in text
         .split(|c: char| !c.is_alphanumeric())
