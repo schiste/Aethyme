@@ -7919,24 +7919,54 @@ rebase counter only when the Git-visible head changes through a rebase.
 
 The `jj_init_lock_wait` and `jj_workspace_lock_wait` command phases measure
 time acquiring the two colocation locks. The colocation status probe reads the
-repository layout without snapshotting the canonical checkout. The
-`jj_workspace_register` phase measures adding the workspace without its files,
-under the workspace lock; `jj_workspace_materialize` measures writing the
-files, after that lock is released (until 2026-12-23 it covered both, under
-the lock). A sparse canonical checkout still registers and writes in one
-command, all of it in `jj_workspace_register`. On colocated
-starts, `jj_workspace_branch_setup` measures subsequent branch creation
+repository layout without snapshotting the canonical checkout. A start
+adds its JJ workspace in steps (since 2026-12-23), of which only the first
+holds the workspace lock:
+
+| Phase | Work |
+| --- | --- |
+| `jj_workspace_register` | Under the lock: add a workspace without files, apart from Git, from the registrar workspace. `jj_registrar_create` inside it is the first use in a repository. |
+| `jj_workspace_git_link` | Add the Git worktree at the base and point it at the workspace. |
+| `jj_workspace_materialize` | `jj sparse reset`: import that worktree's HEAD and write the files. |
+
+The registrar is a JJ workspace named `aethyme.registrar` in
+`.aethyme/run/jj-registrar`, without files and without `.git`. In a workspace
+that has a `.git`, every JJ command that snapshots or records an operation
+exports refs, and JJ 0.47 then opens every linked worktree of the repository
+under its own `.jj/repo/git_import_export.lock`. Commands run from the
+registrar do neither. `jj workspace list` shows it; it holds no work.
+Forgetting a workspace also runs there once it exists. A registration that
+fails that way counts `jj_workspace_register_fallback`, drops the registrar
+and uses `jj workspace add --colocate`, which is also how a sparse canonical
+checkout registers and writes in one command. A start that fails after
+registering removes its own worktree and workspace unless a file changed.
+
+`jj_registered_worktrees` (attached) is the number of linked worktrees when
+the start began: the length of each such scan. Two phases read JJ's own lock
+trace (`JJ_LOG=jj_local_util::lock=info`, not set when the caller has its own
+`JJ_LOG`): `jj_git_lock_wait` is the wait for that JJ lock, and `jj_git_sync`
+the snapshot, import and export after it. The rest of `jj_command` is the
+command's own work. A JJ that words its trace differently records neither.
+
+The holder of the workspace lock writes
+`.aethyme/run/jj-workspace.lock.holder` (`{"pid", "purpose", "since_ms"}`) and
+removes it when it releases. It is information for waiters, never evidence
+that the lock is held; older versions write none. A waiter prints the holder
+every 30 s. A workspace add gives up after 11 minutes behind one holder, or an
+hour in all, so a queue that moves is not a failure;
+`jj_workspace_lock_holder_changed` counts the changes it saw.
+
+On colocated starts, `jj_workspace_branch_setup` measures subsequent branch creation
 and attachment, including failed attempts. Its Git child also appears under
 `git_child_by_subcommand.switch`. Count that time only once. These phases
 are nested within the existing start and train timings. `broker push --train`
 is an alias for the explicit `broker train` command.
 
-The retirement lane tries the JJ workspace lock once before moving a
-registered checkout to trash and holds it through `jj workspace forget`.
+The retirement lane waits up to 3 s for the JJ workspace lock (once per
+process, then not at all) before moving a registered checkout to trash and holds it through `jj workspace forget`.
 `checkout_retirement_jj_deferred` counts admission failures, including a busy
 lock, that leave the checkout in place for another pass. The
-`jj_workspace_lock_bounded_wait` span includes these immediate attempts and
-the bounded wait of other forget callers. `jj_workspace_lock_busy_gave_up`
+`jj_workspace_lock_bounded_wait` span covers every wait for that lock. `jj_workspace_lock_busy_gave_up`
 counts attempts that exhausted their wait while the lock was held.
 
 **Forgetting JJ workspaces whose checkout is gone** (added 2026-12-13).

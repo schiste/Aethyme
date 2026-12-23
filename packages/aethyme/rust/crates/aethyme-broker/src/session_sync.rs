@@ -607,11 +607,15 @@ impl crate::Broker {
             .resolve_ref(&default.tracking_ref)
             .ok_or_else(|| sync_refused(format!("{} is not fetched", default.tracking_ref)))?;
         let base_target = format!("{}@{}", default.branch, default.remote);
-        let change_id =
-            crate::vcs::run_jj(path, &["log", "-r", "@", "--no-graph", "-T", "change_id"])
-                .map_err(sync_refused)?
-                .trim()
-                .to_string();
+        // The import above took this checkout's snapshot; a second one would
+        // open every linked worktree of the repository again.
+        let change_id = crate::vcs::run_jj_as_recorded(
+            path,
+            &["log", "-r", "@", "--no-graph", "-T", "change_id"],
+        )
+        .map_err(sync_refused)?
+        .trim()
+        .to_string();
         if change_id.is_empty() {
             return Err(sync_refused(format!(
                 "JJ returned an empty change id for session {session_id}"
@@ -737,7 +741,14 @@ impl crate::Broker {
                 .merge_tree_simulate(&default_commit, &before)?
                 .conflicts
         } else {
-            let current_conflicts = crate::vcs::run_jj(
+            // Git made a merge, so JJ has to import it first. Otherwise JJ's
+            // own last command here left its view current.
+            let read = if strategy == SyncStrategy::Merge {
+                crate::vcs::run_jj
+            } else {
+                crate::vcs::run_jj_as_recorded
+            };
+            let current_conflicts = read(
                 path,
                 &[
                     "log",
@@ -755,7 +766,7 @@ impl crate::Broker {
         let mut conflict_ids = if conflict_files.is_empty() || merge_conflicts {
             Vec::new()
         } else {
-            let conflicted_revisions = crate::vcs::run_jj(
+            let conflicted_revisions = crate::vcs::run_jj_as_recorded(
                 path,
                 &[
                     "log",
@@ -778,7 +789,7 @@ impl crate::Broker {
         conflict_ids.dedup();
         let mut conflicts_by_change = Vec::new();
         for conflict_id in &conflict_ids {
-            let listed = crate::vcs::run_jj(
+            let listed = crate::vcs::run_jj_as_recorded(
                 path,
                 &[
                     "log",
@@ -800,9 +811,11 @@ impl crate::Broker {
             .map(|(change_id, _)| change_id.clone())
             .collect();
         if !conflict_files.is_empty() && conflict_ids.is_empty() {
-            let current_change_id =
-                crate::vcs::run_jj(path, &["log", "-r", "@", "--no-graph", "-T", "change_id"])
-                    .map_err(sync_refused)?;
+            let current_change_id = crate::vcs::run_jj_as_recorded(
+                path,
+                &["log", "-r", "@", "--no-graph", "-T", "change_id"],
+            )
+            .map_err(sync_refused)?;
             let current_change_id = current_change_id.trim().to_owned();
             if !current_change_id.is_empty() {
                 conflict_ids.push(current_change_id.clone());

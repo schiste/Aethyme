@@ -236,9 +236,13 @@ pub use pr_monitoring::{
 #[cfg(any(target_os = "macos", all(test, unix)))]
 mod gc_sweep_service;
 mod index_temp_files;
+mod jj_lock_phases;
 mod jj_op_history;
 mod jj_orphan_workspaces;
+mod jj_registrar;
 mod jj_workspace_add;
+mod jj_workspace_link;
+mod jj_workspace_lock;
 mod outcome_issues;
 mod outcome_report;
 mod pack_temp_files;

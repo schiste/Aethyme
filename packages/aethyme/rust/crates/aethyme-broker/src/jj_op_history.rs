@@ -1848,7 +1848,11 @@ pub(crate) fn locked_abandon(
 ) -> Result<Abandon, String> {
     let lock = {
         let _span = crate::phase_telemetry::span("jj_op_history_lock_wait");
-        crate::vcs::jj_workspace_lock_within(main_root, WORKSPACE_LOCK_WAIT)
+        crate::jj_workspace_lock::acquire(
+            main_root,
+            "operation-history trim",
+            crate::jj_workspace_lock::Patience::Total(WORKSPACE_LOCK_WAIT),
+        )
     };
     let Ok(lock) = lock else {
         return Ok(Abandon::Refused("workspace_lock_busy"));

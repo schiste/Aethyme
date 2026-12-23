@@ -5156,8 +5156,9 @@ impl Broker {
         // commits that cannot be pinned keep it: never a Git fallback.
         self.prepare_checkout_for_trash(session, worktree)
             .map_err(preserved)?;
-        // Retirement already holds the repository lifecycle claim. Never
-        // queue behind a workspace add or move a checkout before admission.
+        // Retirement already holds the repository lifecycle claim. Wait only
+        // a moment behind a workspace add, and never move a checkout before
+        // admission.
         let retirement_forget = if jj_workspace && super::retire::in_retirement_lane() {
             Some(
                 crate::vcs::WorkspaceForget::try_retirement(self.main_root(), &session.branch)

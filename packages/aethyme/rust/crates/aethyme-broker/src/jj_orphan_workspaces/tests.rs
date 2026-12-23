@@ -821,7 +821,6 @@ fn a_failed_removal_forget_makes_the_lane_due_at_once() {
 /// Here for this module's real-JJ helpers.
 #[test]
 fn a_new_workspace_gets_its_files_after_it_is_registered() {
-    use crate::jj_workspace_add::{Files, plan, register, write_files};
     let bin = tempfile::tempdir().unwrap();
     if std::env::var_os("AETHYME_TEST_TWO_STEP_ADD_CHILD").is_none() {
         let Some(jj) = real_jj_or_skip() else { return };
@@ -847,29 +846,101 @@ fn a_new_workspace_gets_its_files_after_it_is_registered() {
     run(&root, "jj", &["git", "init", "--colocate"]);
     let head = run(&root, "git", &["rev-parse", "HEAD"]).trim().to_string();
 
-    let new = base.join("new");
-    assert_eq!(plan(&root), Files::Later);
-    register(&root, "new", new.to_str().unwrap(), &head, Files::Later).unwrap();
-    assert!(new.join(".jj").exists() && !new.join("base.txt").exists());
-    write_files(&new).unwrap();
-    assert_eq!(
-        std::fs::read_to_string(new.join("dir/deep.txt")).unwrap(),
-        "deep\n"
-    );
-    assert_eq!(run(&new, "git", &["status", "--porcelain"]), "");
-    assert_eq!(run(&new, "git", &["rev-parse", "HEAD"]).trim(), head);
-    assert_eq!(run(&new, "jj", &["sparse", "list"]).trim(), ".");
-
+    let id = "commit_id ++ ' ' ++ change_id";
+    let of = |dir: &Path, revision: &str| {
+        run(
+            dir,
+            "jj",
+            &[
+                "--ignore-working-copy",
+                "log",
+                "-r",
+                revision,
+                "--no-graph",
+                "-T",
+                id,
+            ],
+        )
+    };
     // Through the backend, as a start does it.
     let whole = base.join("whole");
     let backend = crate::vcs::VcsBackend::JjColocated;
     backend
         .add_workspace(&root, "whole", &whole, &head)
         .unwrap();
-    assert!(whole.join("base.txt").exists() && whole.join("dir/deep.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(whole.join("dir/deep.txt")).unwrap(),
+        "deep\n"
+    );
+    assert_eq!(run(&whole, "git", &["status", "--porcelain"]), "");
+    assert_eq!(run(&whole, "git", &["rev-parse", "HEAD"]).trim(), head);
+    assert_eq!(run(&whole, "jj", &["sparse", "list"]).trim(), ".");
+    assert!(of(&whole, "@-").starts_with(&head));
+    // Colocated, registered once under its own path, and stable: a later
+    // snapshotting command keeps the change id a start records.
+    let colocated = run(&whole, "jj", &["git", "colocation", "status"]);
+    assert!(colocated.contains("currently colocated"), "{colocated}");
+    let change = of(&whole, "@");
+    run(&whole, "jj", &["status"]);
+    assert_eq!(of(&whole, "@"), change);
+    let listed = run(&root, "git", &["worktree", "list", "--porcelain"]);
+    assert!(listed.contains(&format!("worktree {}\n", whole.display())));
+    assert_eq!(listed.matches("worktree ").count(), 2, "{listed}");
+    assert!(!whole.join(".jj/aethyme-link").exists());
+    assert_eq!(run(&root, "git", &["worktree", "prune", "-v", "-n"]), "");
+    let names = workspace_names(&root);
+    assert!(names.contains(&"whole".to_string()), "{names:?}");
+
+    // Relative worktree links, on a base JJ has never imported.
+    run(
+        &root,
+        "git",
+        &["config", "worktree.useRelativePaths", "true"],
+    );
+    let tree = format!("{head}^{{tree}}");
+    let unseen = run(
+        &root,
+        "git",
+        &["commit-tree", &tree, "-p", &head, "-m", "unseen"],
+    );
+    let relative = base.join("relative");
+    backend
+        .add_workspace(&root, "relative", &relative, unseen.trim())
+        .unwrap();
+    assert!(of(&relative, "@-").starts_with(unseen.trim()));
+    assert_eq!(run(&relative, "git", &["status", "--porcelain"]), "");
+    assert_eq!(run(&root, "git", &["worktree", "prune", "-v", "-n"]), "");
+
+    // A base that does not exist: nothing stays registered.
+    let failed = base.join("failed");
+    std::fs::create_dir(&failed).unwrap();
+    backend
+        .add_workspace(&root, "failed", &failed, &"1".repeat(40))
+        .unwrap_err();
+    assert!(!failed.join(".jj").exists() && !failed.join(".git").exists());
+    assert!(!workspace_names(&root).contains(&"failed".to_string()));
+
+    // A registrar JJ no longer works in is replaced, and the add goes on.
+    let registrar = crate::jj_registrar::directory(&root);
+    assert_ne!(registrar, root);
+    std::fs::write(registrar.join(".jj/repo"), "/nowhere").unwrap();
+    let after = base.join("after");
+    backend
+        .add_workspace(&root, "after", &after, &head)
+        .unwrap();
+    assert!(after.join("base.txt").exists() && !registrar.join(".jj").exists());
+
+    // Forgetting works from a new registrar and leaves the others.
+    let again = base.join("again");
+    backend
+        .add_workspace(&root, "again", &again, &head)
+        .unwrap();
+    assert!(registrar.join(".jj").exists());
+    backend.forget_workspace(&root, "again").unwrap();
+    let names = workspace_names(&root);
+    assert!(!names.contains(&"again".to_string()) && names.contains(&"after".to_string()));
 
     run(&root, "jj", &["sparse", "set", "--clear", "--add", "dir"]);
-    assert_eq!(plan(&root), Files::Inherited);
     let sparse = base.join("sparse");
     backend
         .add_workspace(&root, "sparse", &sparse, &head)
