@@ -47,9 +47,10 @@
 //! requests with a retryable error, restarts with exponential backoff (1 s
 //! to 60 s), is initialized again and announces `tools/list_changed`; client
 //! requests arriving meanwhile are held until it is ready. Five crashes
-//! within five minutes, an initialize that never answers, or an upstream
-//! that cannot be registered as a host lease mark the key unhealthy for ten
-//! minutes, during which clients start private servers. On SIGTERM, SIGINT
+//! within five minutes, or an upstream that cannot be registered as a host
+//! lease, mark the key unhealthy for ten minutes, during which clients start
+//! private servers and front-door clients are refused. An initialize that did
+//! not answer in time does so for thirty seconds only. On SIGTERM, SIGINT
 //! or SIGHUP the hub stops every upstream process group before exiting; each
 //! upstream's pid, process group and start time are recorded, and a new hub
 //! stops the groups an earlier one left behind (only when pid and start time
@@ -90,6 +91,9 @@ use crate::service::transport;
 const CRASH_WINDOW: Duration = Duration::from_secs(300);
 const CRASHES_UNHEALTHY: usize = 5;
 pub(crate) const UNHEALTHY_FOR: Duration = Duration::from_secs(600);
+/// A first initialize that ran out of time usually means a busy machine, and
+/// front-door clients have no private server to fall back to: retry soon.
+const SLOW_START_FOR: Duration = Duration::from_secs(30);
 /// The whole hello (not each read) must arrive within this long.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_HELLO_BYTES: usize = 8 * 1024 * 1024;
@@ -866,6 +870,14 @@ fn read_unhealthy(directory: &Path) -> BTreeMap<String, UnhealthyMark> {
 /// Serializes read-modify-write of the unhealthy marks across hubs.
 const UNHEALTHY_LOCK: &str = "unhealthy.lock";
 
+/// How long clients are turned away for `reason`.
+pub(crate) fn unhealthy_for(reason: &str) -> Duration {
+    match reason {
+        "initialize_timeout" => SLOW_START_FOR,
+        _ => UNHEALTHY_FOR,
+    }
+}
+
 /// Time left on a mark, never more than [`UNHEALTHY_FOR`] (a clock that went
 /// backwards must not extend it).
 pub(crate) fn unhealthy_left(until_ms: u64, now_ms: u64) -> Option<Duration> {
@@ -1002,12 +1014,12 @@ impl Hub {
 
     /// Mark `key` unhealthy and forget its upstream (if it is this one).
     fn mark_unhealthy(&self, upstream: &Arc<Upstream>, reason: &str) {
+        let pause = unhealthy_for(reason);
         let now = Instant::now();
         let mut state = lock(&self.state);
-        state.unhealthy.insert(
-            upstream.key.clone(),
-            (now + UNHEALTHY_FOR, reason.to_string()),
-        );
+        state
+            .unhealthy
+            .insert(upstream.key.clone(), (now + pause, reason.to_string()));
         state.crashes.remove(&upstream.key);
         if state
             .upstreams
@@ -1019,7 +1031,7 @@ impl Hub {
         state.last_activity = now;
         drop(state);
         self.wake.notify_all();
-        let until_ms = telemetry::now_ms() + u64::try_from(UNHEALTHY_FOR.as_millis()).unwrap_or(0);
+        let until_ms = telemetry::now_ms() + u64::try_from(pause.as_millis()).unwrap_or(0);
         crate::warn_unrecorded(
             "persist an unhealthy MCP key",
             persist_unhealthy(
