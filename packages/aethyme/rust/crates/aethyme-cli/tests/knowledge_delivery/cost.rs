@@ -35,7 +35,7 @@ fn only_an_edit_of_a_governed_path_opens_the_catalogue() {
     let counter = "knowledge_touch_ungoverned";
     assert!(ungoverned.contains(counter), "{ungoverned}");
     for absent in [
-        "knowledge_task_context",
+        "knowledge_catalogue",
         "knowledge_switch",
         "knowledge_paths_rebuilt",
     ] {
@@ -43,14 +43,14 @@ fn only_an_edit_of_a_governed_path_opens_the_catalogue() {
     }
     let governed = call("Edit", "src/lease.rs");
     assert!(governed.contains("knowledge_touch_delivered"), "{governed}");
-    assert!(governed.contains("knowledge_task_context"), "{governed}");
+    assert!(governed.contains("knowledge_catalogue"), "{governed}");
     for private in ["src/lease.rs", "conversation-two", "Path leases"] {
         assert!(!governed.contains(private), "{governed}");
     }
     // Nor does a prompt of an agent that was shown nothing.
     let prompt = json!({"session_id":"conversation-three","prompt":"mirror quota"});
     let prompt = row(&f, "UserPromptSubmit", &prompt);
-    assert!(!prompt.contains("knowledge_task_context"), "{prompt}");
+    assert!(!prompt.contains("knowledge_catalogue"), "{prompt}");
 
     let off = Fixture::new(false);
     let event = json!({"session_id":"conversation-two","prompt":"mirror quota",
