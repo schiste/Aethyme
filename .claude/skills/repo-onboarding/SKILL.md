@@ -111,7 +111,7 @@ description: Use when starting work in an unfamiliar repository, when the task a
 
 ## Freshness
 
-- Source digest: `e759d2d00ddd073dfa5f4f5b49d3d0dbf805686c573b268d9ba6a8e4de381884`
-- Tracked source files: `4878`
+- Source digest: `e754a58c1f08251256d4d91f1285b8df66e4500bdc78e8aca915cfc26c4e0fc8`
+- Tracked source files: `4899`
 - Overrides applied: `True`
 - Sections generated: `repo, workspaces, primary_workspace, commands, areas, entrypoints, caution_zones, generated_paths, dangerous_paths, navigation_recipes, summon, freshness`
