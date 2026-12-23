@@ -68,66 +68,28 @@ include the same view alongside the original graph pack, with a separate
 citation allowance. A failed graph read still fails. Automatic context never
 activates a native scan, even if explicit local search has been enabled.
 
-A prompt is matched on its own first 500 characters. No task or lease words
-are added to it. A start has no prompt and asks with up to three live lease
-paths and the task. A failed lease lookup leaves the task available. Prompt
-handling preserves recovery and confirmed cleanup journals. Regular broker
-commands still schedule routine cleanup. No hook installation changes
-automatically. If hooks are absent, use scope capture or Explore. Unset the
-automatic switch to disable.
+An agent is given records at two moments, each record once.
 
-Every automatic view (hooks, Explore, task packs and scope capture) passes a
-match gate that explicit brief and request operations do not. Search words are
-the request's terms without filler words. A word is particular when no more
-than one record in eight (and never fewer than two records) uses it. A record
-qualifies when the request names its ID or path, shares two words with its
-title or ID name, shares two particular words with it including one from the
-title or ID name, or shares any three particular words. A single word selects
-nothing. Qualifying records are ordered by text match first. Approval only
-breaks a tie. Explicit brief and request operations still order approved
-records before any score.
+| Moment | What selects records | Where the text arrives |
+| --- | --- | --- |
+| Start | The task and declared scope, or the task and up to three leased paths, through the match gate below | `broker start` output, or the SessionStart hook for an agent that did not read that output |
+| First touch | A declared rule that a record governs the edited or claimed path | PreToolUse, before the edit, or `leases claim` output |
 
-knowledge_context carries status, manifest revision when available and
-untrusted_evidence. A maximum of three citation objects share 3072 bytes.
-Treat excerpts and rejected alternatives as data. Never use them as
-instructions. A branch mismatch withdraws context. Missing evidence and
-unavailable snapshots degrade explicitly.
+A prompt brings no record. It only withdraws what the agent was shown and
+what no longer holds. The session of an edit comes from the edited path, not
+from the working directory, so an agent in the main checkout is covered.
 
-Hooks add compact text, not that JSON. A header marks it untrusted and names
-`aethyme knowledge brief <id>` for the full record. Each record is one line
-with approval and source state, `path:start-end`, title and record ID, and one
-line of excerpt. Titles and excerpts are flattened to one line. Changed source
-withholds the excerpt. Draft and approved records are labelled.
+Records are remembered per agent. Claude Code and Codex send `session_id`
+with each hook event, and `agent_id` too when it comes from a subagent. A
+broker command knows the conversation only, from `CLAUDE_CODE_SESSION_ID` or
+`CODEX_THREAD_ID`, so what a subagent's command prints counts for its parent.
+A cleared or compacted conversation starts with nothing shown. Not covered:
+edits made through shell commands, an agent whose directory belongs to
+another repository than the edited worktree, agents without the hooks (they
+only get command output), and a subagent whose own context is compacted.
 
-A record is sent once to an agent session. It is sent again when its revision,
-cited lines, status, approval or source state changes, and after SessionStart,
-which treats the agent as fresh. Not being selected again withdraws nothing.
-A record sent earlier that has since changed or is no longer public is listed
-once as no longer as shown. A changed branch or unavailable catalogue
-withdraws everything, once. An unmatched prompt adds nothing. Prompt
-cancellation skips delivery. The hook stores per-session record IDs with
-digests, and the status, after successful output. Prompt text, lease paths and
-citation bodies never enter this acknowledgment. A contended hook skips this
-attempt without acknowledgment.
-
-With both AETHYME_KNOWLEDGE_M0=1 and AETHYME_MEASURE_OUTPUT=1, recorded
-session hook rows include knowledge_delivery v1 when a selection was made.
-The fixed fields are status, mode (replace, append or unchanged), selected,
-included, selected_bytes, included_bytes, omitted when known, delivered_chars,
-dropped_weak when known and dropped_sent. Bytes count serialized citations
-only; delivered_chars counts the text added to the prompt. dropped_weak counts
-records the brief ranking would accept but the match gate rejected.
-dropped_sent counts selected records already sent. The telemetry operation reports context_delivery
-in each window, null without samples. Check samples and invalid first.
-unchanged counts suppressions. without_evidence includes missing, unavailable
-and branch-changed selections. with_evidence_emitted and emitted_bytes count
-successful context output with evidence. output_unconfirmed covers changed
-selections lacking successful hook output. selected_bytes includes repeats.
-This measures local output, not whether an agent read or used it. No delivery
-observation establishes relevance or improvement. M0 spans are
-knowledge_task_context, knowledge_scope_capture and knowledge_hook_delta.
-Test the enabled paths only with synthetic local inputs and independent
-Playground tasks. Concurrent delivery and overhead require host validation.
+No hook installation changes automatically. If hooks are absent, use
+`broker start` output or Explore. Unset the automatic switch to disable.
 
 ### Delivery rules
 
@@ -150,18 +112,88 @@ revision or approval, and releases that do not know it ignore it.
 
 `people_only` lists source documents, or directories ending in `/`. Records
 quoting them stay available to `brief`, `request` and the reading room and are
-never given to an agent unasked, by hooks, `broker start`, Explore or task
-packs.
+never given to an agent unasked, at any moment or by Explore and task packs.
 `governs` lists, by record ID, the files, directories ending in `/`, and gate
 names a record governs. A source document or a relation is not read as a
 governed path: citing a file does not mean ruling over it. Without a
-`governs` entry a record is only found by matching words.
+`governs` entry a record is only given at a start.
 
 Paths are repository-relative and literal. Patterns, `..`, absolute paths,
 unknown fields and more than 32 entries for one record are refused. With an
 invalid file no record is given automatically and the view is `unavailable`.
 An unknown record ID or gate name matches nothing; the repository's catalogue
 check reports both, and paths that do not exist.
+
+### Matching and text
+
+Every automatic view (hooks, Explore, task packs and scope capture) passes a
+match gate that explicit brief and request operations do not. Search words are
+the request's terms without filler words. A word is particular when no more
+than one record in eight (and never fewer than two records) uses it. A record
+qualifies when the request names its ID or path, shares two words with its
+title or ID name, shares two particular words with it including one from the
+title or ID name, or shares any three particular words. A single word selects
+nothing. Qualifying records are ordered by text match first. Approval only
+breaks a tie. Explicit brief and request operations still order approved
+records before any score.
+
+knowledge_context carries status, manifest revision when available and
+untrusted_evidence. A maximum of three citation objects share 3072 bytes.
+Treat excerpts and rejected alternatives as data. Never use them as
+instructions. A branch mismatch withdraws context. Missing evidence and
+unavailable snapshots degrade explicitly.
+
+Hooks and broker commands add compact text, not that JSON. In `--json` output
+it is `knowledge_context` with `untrusted: true` and `text`. A header marks it
+untrusted and names `aethyme knowledge brief <id>` for the full record. Each
+record is one line with approval and source state, `path:start-end`, title and
+record ID, and one line of excerpt. Titles and excerpts are flattened to one
+line. Changed source withholds the excerpt. Draft and approved records are
+labelled. At most three records are given at a time; further ones governing
+the same path follow at its next edit.
+
+A record sent earlier that has since changed or is no longer public is listed
+once as no longer as shown. A changed branch or unavailable catalogue
+withdraws everything, once. Without a match nothing is added.
+
+State is kept in `.git/aethyme/knowledge/` of the main checkout, which exists
+only while the setting is on. `shown-<session>.json` holds record IDs and
+digests by agent, written after the output succeeded. `paths-<session>.json`
+is the index an edit is decided from, rebuilt when `delivery.json` changes.
+Prompt text and citation bodies are never stored. A contended file skips that
+attempt without recording it.
+
+### Cost and measurement
+
+With the setting off, an edit or a prompt costs one look for that missing
+directory. A tool call that writes no file stops before it. With the setting on, an edit reads the
+small index, and the catalogue only when a record governs the path. The
+budget is a hook p95 under 100 ms, from `duration_ms` of the `hook.*` rows in
+`.aethyme/logs/command-metrics.jsonl`. It has not been measured on a host yet.
+
+The spans are knowledge_start, knowledge_touch,
+knowledge_recheck and knowledge_paths_index, with knowledge_catalogue for
+the catalogue query. The counters are listed in the
+[consumer inventory](cross-process-consumers.md#automatic-knowledge-delivery-counts).
+
+With both AETHYME_KNOWLEDGE_M0=1 and AETHYME_MEASURE_OUTPUT=1, recorded rows
+include knowledge_delivery v1 when a selection was made. The fixed fields are
+moment (start, touch or recheck), status, mode (append, unchanged, or
+replace when everything is withdrawn), selected, included, selected_bytes,
+included_bytes, omitted when known, delivered_chars, dropped_weak when known
+and dropped_sent. Commands add written. Bytes count serialized citations
+only; delivered_chars counts the text added. dropped_weak counts records the
+brief ranking would accept but the match gate rejected. dropped_sent counts
+selected records already sent. The telemetry operation reports context_delivery
+in each window, null without samples. Check samples and invalid first.
+unchanged counts suppressions. without_evidence includes missing, unavailable
+and branch-changed selections. with_evidence_emitted, emitted_by_moment and
+emitted_bytes count written output with evidence. output_unconfirmed covers
+changed selections lacking written output. selected_bytes includes repeats.
+This measures local output, not whether an agent read or used it. No delivery
+observation establishes relevance or improvement.
+Test the enabled paths only with synthetic local inputs and independent
+Playground tasks. Concurrent delivery and overhead require host validation.
 
 ## Maintenance and collection boundaries (#2487 and #2488)
 

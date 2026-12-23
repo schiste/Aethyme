@@ -512,12 +512,22 @@ pub(super) fn run_leases(parsed: Parsed) -> Result<(), UsageError> {
                         }
                     }
                 }
-                let result = serde_json::json!({
+                let claimed = results
+                    .iter()
+                    .filter_map(|claim| Some(claim["report"]["path"].as_str()?.to_owned()))
+                    .collect::<Vec<_>>();
+                let mut result = serde_json::json!({
                     "session_id": session,
                     "atomic": false,
                     "failures": failures,
                     "claims": results,
                 });
+                if let Some(text) =
+                    crate::agent_hook::knowledge::touch::claim(&broker, session, &claimed)
+                {
+                    result["knowledge_context"] =
+                        serde_json::json!({"untrusted": true, "text": text});
+                }
                 out!("{}", serde_json::to_string_pretty(&result)?);
                 if failures > 0 {
                     return Err(UsageError::Message(format!(
@@ -532,6 +542,11 @@ pub(super) fn run_leases(parsed: Parsed) -> Result<(), UsageError> {
                 .is_dir();
             let scope_warning = crate::leases::exact_directory_claim_warning(path, is_directory);
             let report = broker.claim_lease(session, path, parsed.ttl_seconds.map(|s| s * 1000))?;
+            let knowledge = crate::agent_hook::knowledge::touch::claim(
+                &broker,
+                session,
+                std::slice::from_ref(&report.path),
+            );
             if parsed.json {
                 let mut value = serde_json::to_value(&report)?;
                 let object = value
@@ -547,6 +562,12 @@ pub(super) fn run_leases(parsed: Parsed) -> Result<(), UsageError> {
                 );
                 if let Some(warning) = scope_warning {
                     object.insert("warning".into(), serde_json::Value::String(warning));
+                }
+                if let Some(text) = knowledge {
+                    object.insert(
+                        "knowledge_context".into(),
+                        serde_json::json!({"untrusted": true, "text": text}),
+                    );
                 }
                 out!("{}", serde_json::to_string_pretty(&value)?);
             } else {
@@ -582,6 +603,9 @@ pub(super) fn run_leases(parsed: Parsed) -> Result<(), UsageError> {
                     if let Some(changes) = &warning.other_changes {
                         out!("{}", crate::overlap_diff::render(changes, "    "));
                     }
+                }
+                if let Some(text) = knowledge {
+                    out!("{text}");
                 }
             }
         }

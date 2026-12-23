@@ -29,7 +29,7 @@ wins either way: `1` is on, any other value is off.
 | --- | --- |
 | `AETHYME_KNOWLEDGE_K4` | Declared-knowledge queries (`explore --knowledge`), exports and the obligations report |
 | `AETHYME_KNOWLEDGE_K6` | `knowledge brief`, `request`, `mcp` and `html`, read only |
-| `AETHYME_KNOWLEDGE_K6_AUTO` | Automatic delivery at session start, prompt, scope declaration and Explore |
+| `AETHYME_KNOWLEDGE_K6_AUTO` | Automatic delivery at session start, first touch of a governed path, scope declaration and Explore |
 
 It never turns on curation or writes (K2), candidate gates (K5), `knowledge
 ask`, `apply`, `approve` or `reject`, the hook that records the owner's typed
@@ -296,7 +296,7 @@ Follow preparation's next action. Claim the real shared path in advance,
 for example `aethyme broker advanced leases claim docs/queue.md --session "$SESSION"`.
 A lease coordinates edits. It conveys no approval authority. Reconcile
 overlaps before merging. Work only in this checkout. Look for
-knowledge_context on start and changed evidence in trusted prompt hooks.
+knowledge_context on start and on the first edit of a governed path.
 A branch change withdraws context. If hooks are missing or silent, inspect
 the session and run Explore explicitly. Repeated idle status is not a
 retrieval trigger.
@@ -305,24 +305,25 @@ retrieval trigger.
 
 Use a disposable session with a reviewed public record matching its task.
 Set WORKTREE to its absolute checkout path. The following simulates a
-trusted session start and two prompts. These hooks update session activity,
+trusted session start and two edits. The edits need a record whose
+[delivery rule](../architecture/knowledge-service.md#delivery-rules) names
+`src/queue.rs`. These hooks update session activity,
 may deliver pending coordination notes and acknowledge successful output.
 Use only your own test session. Leave native search off.
 
 ```sh
 export AETHYME_KNOWLEDGE_K4=1 AETHYME_KNOWLEDGE_K6=1 AETHYME_KNOWLEDGE_K6_AUTO=1
 export AETHYME_KNOWLEDGE_M0=1 AETHYME_MEASURE_OUTPUT=1
-printf '{}\n' | aethyme hook SessionStart --repo "$WORKTREE"
-printf '%s\n' '{"prompt":"Check the retry queue limit"}' |
-  aethyme hook UserPromptSubmit --repo "$WORKTREE"
-printf '%s\n' '{"prompt":"Check the retry queue limit"}' |
-  aethyme hook UserPromptSubmit --repo "$WORKTREE"
+printf '%s\n' '{"session_id":"trial"}' | aethyme hook SessionStart --repo "$WORKTREE"
+EDIT='{"session_id":"trial","tool_name":"Edit","tool_input":{"file_path":"'"$WORKTREE"'/src/queue.rs"}}'
+printf '%s\n' "$EDIT" | aethyme hook PreToolUse --repo "$WORKTREE"
+printf '%s\n' "$EDIT" | aethyme hook PreToolUse --repo "$WORKTREE"
 ```
 
-Look for a short record list at start. The repeated prompt should add no
-knowledge text. A prompt with no matching record adds nothing either, unless
-an earlier record has changed or been withdrawn. A record must share two
-words with the request in its title or ID name, two particular words with one
+Look for a short record list at start. The first edit adds the governing
+record unless the start already did, and the repeated edit adds none. A
+prompt adds nothing, unless an earlier record has changed or been withdrawn.
+At a start a record must share two words with the task in its title or ID name, two particular words with one
 there, or three particular words anywhere, or the request must name its ID or
 path. Other coordination messages may still
 appear. Follow the telemetry instructions below in the main checkout to
@@ -450,7 +451,8 @@ tail -n 500 .aethyme/logs/command-metrics.jsonl |
 
 A slow knowledge_snapshot points to graph storage. knowledge_visibility
 and knowledge_rank belong to Explore. knowledge_native and knowledge_history
-point to source collection. knowledge_hook_delta belongs to the broker.
+point to source collection. knowledge_start and knowledge_touch
+belong to the broker.
 Check queue and child time separately. Nested phases overlap, so adding
 them double-counts time. Missing counts, invalid rows, truncated windows
 and unknown releases limit comparisons. A low row count cannot prove low

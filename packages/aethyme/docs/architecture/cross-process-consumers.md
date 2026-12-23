@@ -42,9 +42,10 @@ command and deletes only through its `remove` mode.
 ## `[knowledge]` repository setting
 
 `[knowledge] enabled` in `.aethyme/config.toml` turns knowledge reading on for
-`aethyme knowledge`, `explore`, `broker declare` and the SessionStart and
-UserPromptSubmit hooks ([what it covers](../guides/knowledge-operations.md#turn-reading-on-for-a-repository)).
-PreToolUse and PostToolUse never read it. It is read once per process and main
+`aethyme knowledge`, `explore`, `broker start`, `broker declare`, `leases claim`
+and the SessionStart, UserPromptSubmit and PreToolUse hooks ([what it covers](../guides/knowledge-operations.md#turn-reading-on-for-a-repository)).
+PostToolUse never reads it. UserPromptSubmit and PreToolUse read it only when
+this agent was shown a record or a record governs the edited path. It is read once per process and main
 checkout, only where `AETHYME_KNOWLEDGE_K4`, `K6` or `K6_AUTO` is unset. The
 span `knowledge_switch` covers that read, which is in-process Git unless
 `[git] in_process` is off. The counter `knowledge_switch_invalid` records a
@@ -238,13 +239,31 @@ The default response and public reader are unchanged.
 
 ## Automatic knowledge delivery counts
 
-Hook command rows carry `knowledge_delivery` when `AETHYME_KNOWLEDGE_M0=1` and
+Command rows carry `knowledge_delivery` when `AETHYME_KNOWLEDGE_M0=1` and
 output measurement is on. Besides the fields in
 [the service contract](knowledge-service.md#automatic-task-context-2486), it
-records `delivered_chars` (characters added to the prompt, 0 when nothing was),
-`dropped_weak` (records rejected by the match gate) and `dropped_sent` (selected
-records already sent to this session). All three are counts: no text, paths or
-IDs. The match gate runs inside `knowledge_task_context`.
+records `moment` (`start`, `touch` or `recheck`), `delivered_chars`
+(characters added, 0 when nothing was), `dropped_weak` (records rejected by the
+match gate) and `dropped_sent` (selected records already sent to this agent).
+Broker commands add `written`, true once their output succeeded. No field
+holds text, paths or IDs. The match gate runs inside `knowledge_task_context`.
+
+These need no variable:
+
+| Name | Kind | Meaning |
+| --- | --- | --- |
+| `knowledge_start`, `knowledge_touch` | span | One moment, with everything it reads |
+| `knowledge_recheck` | span | A prompt checking what the agent was shown |
+| `knowledge_catalogue` | span | Reading the catalogue and selecting records, inside a moment |
+| `knowledge_paths_index` | span | Reading or rebuilding the governed-path index |
+| `knowledge_start_delivered`, `knowledge_touch_delivered`, `knowledge_recheck_delivered` | counter | Text was added at that moment |
+| `knowledge_touch_ungoverned` | counter | An edit or claim that no record governs |
+| `knowledge_paths_rebuilt` | counter | The index was rebuilt |
+| `knowledge_paths_invalid` | counter | `delivery.json` was refused |
+
+`leases claim --json` adds `knowledge_context` (`untrusted`, `text`) when a
+record governs the claimed path. In `broker start --json` that field now has
+the same two members.
 
 ## Code-shape diagnostics
 

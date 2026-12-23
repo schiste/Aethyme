@@ -942,18 +942,9 @@ fn capture_declared_scopes(
         }
     }
     let knowledge_context =
-        if aethyme_engine::knowledge_service::context::enabled(broker.main_root()) {
-            let intent = format!("{} {}", declared.join(" "), task.unwrap_or_default());
-            broker
-                .store_ref()
-                .session(session_id)
-                .ok()
-                .and_then(|session| crate::agent_hook::knowledge::scope(&session, &intent))
-        } else {
-            None
-        };
-    if !quiet && let Some(view) = &knowledge_context {
-        out!("Untrusted public evidence (verify sources) {view}");
+        crate::agent_hook::knowledge::start::command(broker, session_id, declared, task);
+    if !quiet && let Some(text) = knowledge_context.as_ref().and_then(|k| k["text"].as_str()) {
+        out!("{text}");
     }
     Ok(SessionScopeOutput {
         knowledge_context,

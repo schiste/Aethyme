@@ -1,28 +1,71 @@
+//! Repository knowledge given to an agent unasked: when it starts a session and
+//! when it first touches a governed path. A prompt only withdraws what no
+//! longer holds.
 //! Reuse hook delivery acknowledgement. Store digests, never prompt text.
-use super::{Broker, PENDING_PEER_VIEWS, Session, hook_state_path, save_hook_state};
+use super::{Broker, PENDING_PEER_VIEWS, Session, save_hook_state};
+use aethyme_engine::knowledge_service::context::{self, held::Ask};
 use serde_json::{Value, json};
 use std::path::Path;
+mod agent;
 mod branch;
 mod delivery;
 mod delta;
 mod guard;
+mod paths;
+pub(crate) mod recheck;
 mod render;
+mod shown;
+pub(crate) mod start;
+#[cfg(test)]
+mod tests;
+pub(crate) mod touch;
 mod written;
 pub(super) use guard::answers_for_owner;
 pub(super) use written::answer;
-#[cfg(test)]
-mod tests;
 
-pub(crate) fn scope(session: &Session, intent: &str) -> Option<Value> {
-    let root = Path::new(&session.worktree_path);
-    if !aethyme_engine::knowledge_service::context::enabled(root) {
-        return None;
-    }
-    let _span = crate::phase_telemetry::span("knowledge_scope_capture");
-    Some(gather(session, intent, &[]).0)
+/// One delivery to one agent about one session.
+struct Moment<'a> {
+    name: &'static str,
+    main: &'a Path,
+    session: &'a Session,
+    agent: &'a str,
 }
 
-fn gather(session: &Session, intent: &str, held: &[String]) -> (Value, Value) {
+/// Select, compare with what this agent was shown, and render. What was shown
+/// is recorded by [`settle`] or the hook, once the text has been written.
+fn tell(moment: &Moment<'_>, ask: Ask<'_>) -> Option<String> {
+    let mut shown = shown::open(moment.main, moment.session.id)?;
+    let previous = shown.value["agents"][moment.agent].clone();
+    let held = previous["held"].as_object();
+    let held = held.map(|held| held.keys().cloned().collect::<Vec<_>>());
+    drop(aethyme_engine::knowledge_service::evidence::take());
+    let (view, known) = gather(moment.session, ask, &held.unwrap_or_default());
+    let delta = delta::delta(&previous, &view, &known);
+    let text = render::render(&delta);
+    if text.is_some() {
+        let count = match moment.name {
+            "start" => "knowledge_start_delivered",
+            "touch" => "knowledge_touch_delivered",
+            _ => "knowledge_recheck_delivered",
+        };
+        crate::phase_telemetry::add(count, std::time::Duration::ZERO);
+    }
+    delivery::measure(moment.name, &delta, &view, &known, text.as_deref());
+    let changed = ["status", "held"].map(|field| delta.state[field] != previous[field]);
+    if changed.contains(&true) {
+        shown.put(moment.agent, delta.state);
+        if text.is_none() {
+            shown.save();
+        }
+    }
+    if text.is_some() {
+        let saved = (shown.path, shown.value, Some(shown.lock));
+        PENDING_PEER_VIEWS.with(|pending| pending.borrow_mut().push(saved));
+    }
+    text
+}
+
+fn gather(session: &Session, ask: Ask<'_>, held: &[String]) -> (Value, Value) {
     let root = Path::new(&session.worktree_path);
     if !branch::matches(root, &session.branch) {
         return (
@@ -30,46 +73,23 @@ fn gather(session: &Session, intent: &str, held: &[String]) -> (Value, Value) {
             json!({}),
         );
     }
-    let ask = aethyme_engine::knowledge_service::context::held::Ask::Words(intent);
-    aethyme_engine::knowledge_service::context::held::collect(root, ask, held)
+    // The engine's own spans stay in its recorder, out of a hook's row.
+    let _span = crate::phase_telemetry::span("knowledge_catalogue");
+    context::held::collect(root, ask, held)
 }
 
-pub(super) fn update(
-    broker: &Broker,
-    session: &Session,
-    event: &Value,
-    fresh: bool,
-) -> Option<String> {
-    if !aethyme_engine::knowledge_service::context::enabled(broker.main_root())
-        || session.status.is_closed()
-        || event["cancelled"] == true
-    {
-        return None;
+/// End a broker command that may have shown knowledge: record it as shown only
+/// when the output was written.
+pub(crate) fn settle(written: bool) {
+    if PENDING_PEER_VIEWS.with(|pending| pending.borrow().is_empty()) {
+        return;
     }
-    let _span = crate::phase_telemetry::span("knowledge_hook_delta");
-    let path = hook_state_path(broker.main_root(), "hook-knowledge", session.id)?;
-    std::fs::create_dir_all(path.parent()?).ok()?;
-    let file = crate::file_lock::open_lock_file(&path.with_extension("lock")).ok()?;
-    let guard = crate::file_lock::ExclusiveFileLock::try_acquire(file).ok()??;
-    let previous: Value = std::fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
-    let intent = delivery::intent(broker, session, event);
-    let held = previous["held"].as_object();
-    let held = held.map(|held| held.keys().cloned().collect::<Vec<_>>());
-    drop(aethyme_engine::knowledge_service::evidence::take());
-    let (view, known) = gather(session, &intent, &held.unwrap_or_default());
-    let delta = delta::delta(&previous, &view, &known, fresh);
-    let text = render::render(&delta);
-    delivery::measure(&delta, &view, &known, text.as_deref());
-    if text.is_none() {
-        // Nothing to acknowledge, but a fresh agent has been shown nothing.
-        if delta.state != previous {
-            save_hook_state(Some(&path), &delta.state);
-        }
-        return None;
+    if std::env::var("AETHYME_KNOWLEDGE_M0").as_deref() == Ok("1") {
+        crate::phase_telemetry::attach("knowledge_delivery", json!({"written":written}));
     }
-    PENDING_PEER_VIEWS.with(|pending| pending.borrow_mut().push((path, delta.state, Some(guard))));
-    text
+    if written {
+        super::acknowledge_peer_views();
+    } else {
+        PENDING_PEER_VIEWS.with(|pending| pending.borrow_mut().clear());
+    }
 }
