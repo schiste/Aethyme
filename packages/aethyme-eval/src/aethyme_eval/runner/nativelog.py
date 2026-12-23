@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import os
+from itertools import islice
 from pathlib import Path
-
-from ..shared.jsonl import read_jsonl
 
 
 def log_home(cli: str, env: dict) -> Path:
@@ -16,19 +16,27 @@ def log_home(cli: str, env: dict) -> Path:
     return Path(env.get(variable) or os.environ.get(variable) or default).expanduser()
 
 
+def opening(path: Path, limit: int = 60):
+    """The first records of a log, read lazily: other sessions' logs run to gigabytes."""
+    with path.open(encoding="utf-8", errors="replace") as lines:
+        for line in islice(lines, limit):
+            try:
+                yield json.loads(line)
+            except ValueError:
+                continue
+
+
 def codex_rollouts(home: Path, cwd: str | None, prompt: str, since: float) -> list[Path]:
     """The rollout that received this prompt in this directory, then its subagents."""
     primary, others = None, []
     for path in sorted((home / "sessions").rglob("rollout-*.jsonl")):
         if path.stat().st_mtime < since - 5:
             continue
-        records = read_jsonl(path)
-        meta = next(
-            (r.get("payload") or {} for r in records if r.get("type") == "session_meta"), None
-        )
-        moved = cwd is None
-        if not meta or not (
-            moved or os.path.realpath(meta.get("cwd", "")) == os.path.realpath(cwd)
+        records = opening(path)
+        first = next(records, {})
+        meta = (first.get("payload") or {}) if first.get("type") == "session_meta" else {}
+        if not meta or (
+            cwd is not None and os.path.realpath(meta.get("cwd", "")) != os.path.realpath(cwd)
         ):
             continue
         if meta.get("parent_thread_id"):
