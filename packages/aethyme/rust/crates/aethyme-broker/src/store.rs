@@ -2240,6 +2240,57 @@ mod operation_history_tests {
         assert_eq!(ids(combined), vec![4]);
     }
 
+    /// Counts the virtual-machine steps SQLite takes, so the test sees the
+    /// plan the bundled library really runs rather than one it describes.
+    #[test]
+    fn operation_history_reads_one_session_without_walking_its_provider() {
+        let mut store = store();
+        operation(
+            &mut store,
+            1,
+            OperationProvider::Git,
+            "github.com/owner/a",
+            OperationStatus::Succeeded,
+        );
+        store
+            .conn
+            .execute_batch(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000)
+                 INSERT INTO coordinated_operations
+                     (session_id, provider, repository, scope, effect, status, command_json,
+                      pid, created_at, updated_at)
+                 SELECT 2, provider, repository, scope, effect, status, command_json,
+                        pid, created_at, updated_at
+                 FROM coordinated_operations, n WHERE id = 1;",
+            )
+            .unwrap();
+        let steps = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counter = steps.clone();
+        store.conn.progress_handler(
+            100,
+            Some(move || {
+                counter.fetch_add(100, std::sync::atomic::Ordering::Relaxed);
+                false
+            }),
+        );
+        let page = store
+            .operation_history(&OperationHistoryQuery {
+                session_id: Some(1),
+                provider: Some(OperationProvider::Git),
+                status: Some(OperationStatus::Succeeded),
+                repository: Some("github.com/owner/a".into()),
+                ..OperationHistoryQuery::default()
+            })
+            .unwrap();
+        store.conn.progress_handler(0, None::<fn() -> bool>);
+        assert_eq!(ids(page), vec![1]);
+        let steps = steps.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            steps < 2_000,
+            "read far more than one session: {steps} steps"
+        );
+    }
+
     #[test]
     fn operation_history_refuses_unbounded_limits() {
         let store = store();

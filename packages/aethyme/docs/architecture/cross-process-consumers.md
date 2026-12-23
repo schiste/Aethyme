@@ -6288,7 +6288,9 @@ rows count most of these waits, above all `checkout_trash_catchup_lane_wait`,
 as `broker_and_unattributed_ms`. The residual includes uninstrumented work. `retries` counts observed remote-tip
 redecisions. `output_bytes` counts broker-rendered stdout, excluding forwarded
 command output and stderr. Read-only metrics remain opt-in with
-`AETHYME_MEASURE_OUTPUT` to preserve the default read-only contract.
+`AETHYME_MEASURE_OUTPUT` to preserve the default read-only contract, with one
+exception since 2026-12-23: an `operations list`, `show` or `stats` call that
+takes a second or more appends its row, unless `--read-only-snapshot` is given.
 
 `aethyme broker advanced insights --json` adds `task_attribution` with totals
 for observed closed or landed tasks and a bounded newest-first breakdown.
