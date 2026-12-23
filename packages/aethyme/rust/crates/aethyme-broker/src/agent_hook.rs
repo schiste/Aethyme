@@ -358,7 +358,14 @@ fn decide(
                 )
             });
             let peers = scoped.and_then(|session| peer_view_update(&broker, session, true));
-            let context = scoped.and_then(|s| knowledge::update(&broker, s, event_json, true));
+            knowledge::start::reset(&broker, event_json);
+            let context = if matches!(start, HookOutcome::Deny(_)) {
+                None
+            } else {
+                scoped
+                    .or_else(|| held.first().filter(|_| session.is_none()))
+                    .and_then(|s| knowledge::start::hook(&broker, s, event_json))
+            };
             with_installation_notice(
                 append_context(
                     append_context(append_context(append_context(start, own), task), peers),
@@ -374,9 +381,11 @@ fn decide(
             } else {
                 append_context(
                     append_context(outcome, knowledge::answer(&broker, event_json)),
-                    session
-                        .as_ref()
-                        .and_then(|s| knowledge::update(&broker, s, event_json, false)),
+                    knowledge::recheck::prompt(
+                        &broker,
+                        &session.iter().chain(&held).collect::<Vec<_>>(),
+                        event_json,
+                    ),
                 )
             }
         }
@@ -386,7 +395,13 @@ fn decide(
             } else {
                 on_pre_tool_use(&mut broker, session.as_ref(), &targets)
             };
-            append_context(coordination, primary_checkout_warning(&broker, &primary))
+            let outcome = append_context(coordination, primary_checkout_warning(&broker, &primary));
+            if matches!(outcome, HookOutcome::Deny(_)) {
+                outcome
+            } else {
+                let governing = knowledge::touch::edit(&broker, event_json, &targets);
+                append_context(outcome, governing)
+            }
         }
         HookEvent::Stop => {
             if let Err(error) = touch(&mut broker, session.as_ref()) {

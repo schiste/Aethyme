@@ -469,6 +469,7 @@ pub(super) fn run_submit_batch(
             "run it from a live coordinator session",
         ));
     }
+    crate::agent_hook::knowledge::refusal::checking(id);
     let result = open_broker(false)?.verify_batch(
         id,
         request,
@@ -501,6 +502,7 @@ pub(super) fn run_submit(parsed: Parsed, coordinator: Option<i64>) -> Result<(),
     let session = parsed
         .session
         .ok_or(UsageError::Message("submit requires --session <id>".into()))?;
+    crate::agent_hook::knowledge::refusal::checking(session);
     let open_started = std::time::Instant::now();
     let mut broker = open_broker(parsed.read_only_snapshot)?;
     let open_ms = open_started.elapsed().as_millis() as u64;
@@ -647,6 +649,7 @@ pub(super) fn run_submit(parsed: Parsed, coordinator: Option<i64>) -> Result<(),
             });
         }
     };
+    crate::agent_hook::knowledge::refusal::failed(&outcome.gate_outcomes);
     if let Some(batch) = &outcome.queued_batch {
         if parsed.json {
             out!(

@@ -1467,6 +1467,9 @@ fn run_resolved_with_mode_inner(args: &[String], mode: CompatibilityMode) -> u8 
         let _span = crate::phase_telemetry::span("command_output_exit_code");
         crate::cli_output::exit_code_after_output(command_output, code)
     };
+    // The verdict is out. Repository knowledge may add context, never change it.
+    crate::agent_hook::knowledge::settle(!crate::cli_output::failed_since(command_output));
+    crate::agent_hook::knowledge::refusal::explain(code);
     // The command returned: from here a signal kills as it always did, so
     // the row is written once, below.
     {

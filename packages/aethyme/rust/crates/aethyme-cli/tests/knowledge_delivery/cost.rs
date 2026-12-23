@@ -1,0 +1,94 @@
+#![cfg(unix)]
+//! What an event reads, from the spans of its own metric row, and what
+//! happens to a verdict when the delivery rules cannot be read.
+use crate::knowledge_delivery_fixture::{Fixture, HEADER};
+use serde_json::{Value, json};
+
+/// The metric row of one event from the session's worktree, as text.
+fn row(f: &Fixture, name: &str, event: &Value) -> String {
+    let worktree = f.worktree.to_str().unwrap();
+    let output = f.run(
+        &f.worktree,
+        &["hook", name, "--repo", worktree],
+        &[("AETHYME_MEASURE_OUTPUT", "1")],
+        &event.to_string(),
+    );
+    assert!(output.status.success(), "{output:?}");
+    let log = f.repo.join(".aethyme/logs/command-metrics.jsonl");
+    let rows = std::fs::read_to_string(log).unwrap();
+    let last = rows.lines().last().unwrap();
+    assert!(last.contains(&format!("hook.{name}")), "{last}");
+    last.to_owned()
+}
+
+#[test]
+fn only_an_edit_of_a_governed_path_opens_the_catalogue() {
+    let f = Fixture::new(true);
+    let call = |tool: &str, path: &str| {
+        let event = json!({"session_id":"conversation-two","tool_name":tool,
+            "tool_input":{"file_path":f.worktree.join(path)}});
+        row(&f, "PreToolUse", &event)
+    };
+    let read = call("Read", "src/lease.rs");
+    assert!(!read.contains("knowledge_"), "{read}");
+    let ungoverned = call("Edit", "src/other.rs");
+    let counter = "knowledge_touch_ungoverned";
+    assert!(ungoverned.contains(counter), "{ungoverned}");
+    for absent in [
+        "knowledge_catalogue",
+        "knowledge_switch",
+        "knowledge_paths_rebuilt",
+    ] {
+        assert!(!ungoverned.contains(absent), "{ungoverned}");
+    }
+    let governed = call("Edit", "src/lease.rs");
+    assert!(governed.contains("knowledge_touch_delivered"), "{governed}");
+    assert!(governed.contains("knowledge_catalogue"), "{governed}");
+    for private in ["src/lease.rs", "conversation-two", "Path leases"] {
+        assert!(!governed.contains(private), "{governed}");
+    }
+    // Nor does a prompt of an agent that was shown nothing.
+    let prompt = json!({"session_id":"conversation-three","prompt":"mirror quota"});
+    let prompt = row(&f, "UserPromptSubmit", &prompt);
+    assert!(!prompt.contains("knowledge_catalogue"), "{prompt}");
+
+    let off = Fixture::new(false);
+    let event = json!({"session_id":"conversation-two","prompt":"mirror quota",
+        "tool_name":"Edit","tool_input":{"file_path":off.worktree.join("src/lease.rs")}});
+    for name in ["UserPromptSubmit", "PreToolUse"] {
+        let row = row(&off, name, &event);
+        assert!(!row.contains("knowledge_"), "{row}");
+    }
+}
+
+#[test]
+fn unreadable_rules_change_no_verdict_and_give_nothing() {
+    let f = Fixture::new(true);
+    let run = || {
+        let args = [
+            "broker",
+            "advanced",
+            "gates",
+            "run",
+            "--session",
+            &f.session,
+        ];
+        let output = f.run(&f.worktree, &args, &[("CODEX_THREAD_ID", "codex-one")], "");
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains("one or more gates did not pass"),
+            "{stderr}"
+        );
+        stderr
+    };
+    std::fs::write(f.worktree.join("src/other.rs"), "// changed\n").unwrap();
+    let rules = f.worktree.join(".aethyme/knowledge/delivery.json");
+    let valid = std::fs::read(&rules).unwrap();
+    std::fs::write(&rules, "{").unwrap();
+    let refused = run();
+    assert!(!refused.contains(HEADER), "{refused}");
+    std::fs::write(&rules, valid).unwrap();
+    let refused = run();
+    assert!(refused.contains("Path leases"), "{refused}");
+}

@@ -1,0 +1,80 @@
+"""The hidden check, run only after the agents are gone and away from their folders."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+from ..shared.proc import run_bounded
+from .fixture import values_for
+
+
+def score_hidden(check: Path, result: Path) -> bool:
+    with tempfile.TemporaryDirectory(prefix="eval-check-") as scratch:
+        shutil.copyfile(check, Path(scratch) / "hidden.py")
+        env = {
+            **os.environ,
+            "PYTHONPATH": str(result),
+            "EVAL_WORKSPACE": str(result),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        run = run_bounded(
+            [sys.executable, "-m", "unittest", "-q", "hidden"],
+            cwd=scratch,
+            env=env,
+            timeout=300,
+            capture_output=True,
+            text=True,
+        )
+    return run.returncode == 0
+
+
+def operator_log(attempt: dict) -> str:
+    stamp = dt.datetime.fromtimestamp
+    return "".join(
+        json.dumps({"ts": stamp(attempt[key], dt.UTC).isoformat(), "kind": kind}) + "\n"
+        for key, kind in (("started", "arm_start"), ("ended", "arm_end"))
+        if key in attempt
+    )
+
+
+def score_plan(run, trial: dict, attempt: dict) -> None:
+    """A plan task brings its own scorer, which writes `score.json` in the attempt directory."""
+    suite, directory = run.suite, Path(attempt["directory"])
+    task, arm = suite.tasks[trial["task"]], suite.arms[trial["arm"]]
+    values = values_for(suite, arm, trial, Path(attempt["slot"]), directory)
+    (Path(attempt["slot"]) / "operator_log.jsonl").write_text(operator_log(attempt))
+    for command in (*arm.after, task.score):
+        argv = [part.format(**values) for part in command]
+        run_bounded(argv, cwd=suite.path.parent, timeout=600, capture_output=True, text=True)
+    try:
+        head = json.loads((directory / "score.json").read_text(encoding="utf-8"))["headline"]
+    except (OSError, ValueError, KeyError):
+        attempt["score_error"] = "the scorer wrote no score.json"
+        return
+    attempt["headline"] = head
+    attempt["check_passed"] = all(head[a] == head[b] for a, b in task.pass_equal) and all(
+        head[k] is True for k in task.pass_true
+    )
+
+
+def score_all(run) -> None:
+    """Turn every `done` attempt into `completed` or `failed_task`; record partial work too."""
+    for trial in run.state["trials"]:
+        task = run.suite.tasks[trial["task"]]
+        for attempt in trial["attempts"]:
+            result = Path(attempt["directory"]) / "result"
+            if attempt["check_passed"] is None and task.check and result.is_dir():
+                attempt["check_passed"] = score_hidden(task.check, result)
+            if attempt["outcome"] == "done":
+                passed = attempt["check_passed"]
+                attempt["outcome"] = {True: "completed", False: "failed_task"}.get(
+                    passed, "infrastructure_error" if task.check or task.plan else "completed"
+                )
+                if trial["attempts"][-1] is attempt:
+                    trial["outcome"] = attempt["outcome"]

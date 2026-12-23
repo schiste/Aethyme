@@ -1,6 +1,7 @@
 //! Automatic delivery projects public evidence only. No native-file fallback.
 use super::*;
 pub mod held;
+pub mod rules;
 
 pub fn enabled(root: &Path) -> bool {
     ["AETHYME_KNOWLEDGE_K6", "AETHYME_KNOWLEDGE_K6_AUTO"]
@@ -9,7 +10,7 @@ pub fn enabled(root: &Path) -> bool {
 }
 
 pub fn collect(root: &Path, intent: &str) -> Option<Value> {
-    enabled(root).then(|| held::collect(root, intent, &[]).0)
+    enabled(root).then(|| held::collect(root, held::Ask::Words(intent), &[]).0)
 }
 
 pub(super) fn bounded(result: &Value) -> Value {

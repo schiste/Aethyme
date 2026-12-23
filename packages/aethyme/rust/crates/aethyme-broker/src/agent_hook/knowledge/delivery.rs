@@ -1,14 +1,8 @@
 use super::delta::Delta;
 use super::*;
 
-/// The prompt alone decides what a prompt receives, so task words cannot pull
-/// in records it does not mention. A start has no prompt and asks with the
-/// task and up to three leased paths.
-pub(super) fn intent(broker: &Broker, session: &Session, event: &Value) -> String {
-    let prompt = event["prompt"].as_str().unwrap_or_default();
-    if !prompt.trim().is_empty() {
-        return prompt.to_owned();
-    }
+/// A start hook asks with the task and up to three leased paths.
+pub(super) fn start_words(broker: &Broker, session: &Session) -> String {
     let mut words = broker
         .store_ref()
         .knowledge_scope_paths(session.id, crate::clock::epoch_ms())
@@ -19,13 +13,33 @@ pub(super) fn intent(broker: &Broker, session: &Session, event: &Value) -> Strin
     words.join(" ")
 }
 
+/// Leave out records whose quoted source changed since they were written.
+pub(super) fn drop_changed(view: &mut Value) {
+    let Some(rows) = view["untrusted_evidence"].as_array_mut() else {
+        return;
+    };
+    rows.retain(|row| row["source_check"] != "changed");
+    let bytes = rows.iter().map(|row| row.to_string().len()).sum::<usize>();
+    if rows.is_empty() && view["status"] == "verify_revision" {
+        view["status"] = json!("missing");
+    }
+    view["bytes"] = json!(bytes);
+}
+
 /// A selected view is not proof of receipt. Join with hook_delivery for
 /// actual stdout success. No content, hashes, labels, paths or prompts.
-pub(super) fn measure(delta: &Delta, view: &Value, known: &Value, text: Option<&str>) {
+pub(super) fn measure(
+    moment: &'static str,
+    delta: &Delta,
+    view: &Value,
+    known: &Value,
+    text: Option<&str>,
+) {
     if std::env::var("AETHYME_KNOWLEDGE_M0").as_deref() != Ok("1") {
         return;
     }
     let mut event = sample(delta, view, known, text);
+    event["moment"] = json!(moment);
     if let Some(stages) = aethyme_engine::knowledge_service::evidence::take() {
         event["ranking"] = stages;
     }
@@ -42,10 +56,9 @@ pub(super) fn sample(delta: &Delta, view: &Value, known: &Value, text: Option<&s
         Some("branch_changed") => "branch_changed",
         _ => "unavailable",
     };
-    let replaced = delta.fresh || delta.replace || delta.failure.is_some();
     let mode = match text {
         None => "unchanged",
-        Some(_) if replaced && delta.rows.len() == delta.selected => "replace",
+        Some(_) if delta.failure.is_some() => "replace",
         Some(_) => "append",
     };
     json!({"schema_version":1,"status":status,"mode":mode,

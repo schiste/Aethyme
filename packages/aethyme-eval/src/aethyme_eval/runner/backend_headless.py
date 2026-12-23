@@ -1,0 +1,57 @@
+"""`claude -p` / `codex exec` as a child process, for bulk runs or when Chau7 is down."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+
+from ..shared.proc import kill_group
+
+
+class HeadlessBackend:
+    name = "headless"
+    headless = True
+
+    def __init__(self):
+        self.processes = {}
+
+    def launch(self, spec: dict, record) -> None:
+        prompt = Path(spec["prompt_file"]).read_text(encoding="utf-8")
+        env = {**os.environ, **spec["env"]}
+        if spec["path"]:
+            env["PATH"] = spec["path"] + os.pathsep + env.get("PATH", "")
+        out = Path(spec["attempt_dir"]) / f"{spec['slot']}.output"
+        with out.open("wb") as stream:
+            process = subprocess.Popen(
+                [*spec["argv"], prompt],
+                cwd=spec["cwd"],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=stream,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        self.processes[process.pid] = process
+        record({"pid": process.pid, "output": str(out)})
+
+    def observe(self, spec: dict, handle: dict) -> dict:
+        process = self.processes.get(handle["pid"])
+        if process is not None:
+            exited = process.poll() is not None
+        else:  # started by an interrupted runner: look, never signal
+            try:
+                os.kill(handle["pid"], 0)
+                exited = False
+            except OSError:
+                exited = True
+        output = Path(handle["output"])
+        screen = output.read_text(errors="replace")[-4000:] if output.is_file() else ""
+        return {"screen": screen, "exited": exited}
+
+    def close(self, spec: dict, handle: dict) -> None:
+        """Only a process this runner started is killed; a recorded pid may have been reused."""
+        process = self.processes.pop(handle.get("pid"), None)
+        if process is not None:
+            kill_group(process)
+            process.wait()
