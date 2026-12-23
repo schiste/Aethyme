@@ -22,6 +22,11 @@
 mode = "verify-only"
 # branch = "aethyme/integration"   # the default; local-only, never pushed
 
+[knowledge]
+# Built-in product knowledge is off in releases. The owner turned it on for
+# this repository only (decided 2026-12-23), where its records are reviewed.
+enabled = true
+
 # [leases]
 # Extra ignore rules beyond the built-ins (lockfiles, node_modules/, ...).
 # Entries ending in "/" are directory prefixes. Gitignored paths never
