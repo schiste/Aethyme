@@ -113,3 +113,5 @@ mod content_gate_compare_cli;
 
 #[path = "knowledge_enrollment.rs"]
 mod knowledge_enrollment;
+#[path = "knowledge_switch_cli.rs"]
+mod knowledge_switch_cli;

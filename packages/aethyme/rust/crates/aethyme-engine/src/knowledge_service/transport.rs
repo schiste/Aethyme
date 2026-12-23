@@ -81,7 +81,8 @@ pub(super) fn run_with(args: &[String], mut observer: Option<&mut dyn Observer>)
   curate --allow-write <revision> <preview|candidate-revision>
   mint-id --allow-write <revision> <kind> <slug>
 
-Set AETHYME_KNOWLEDGE_K6=1 to opt in. Writes require explicit permission.
+Reading is on with [knowledge] enabled = true in .aethyme/config.toml, or
+AETHYME_KNOWLEDGE_K6=1. Writes and approvals need the variable and permission.
 Enrollment and ID generation also require AETHYME_KNOWLEDGE_K2=1
 and an isolated Git repository. The HTML view is read-only."
         );
@@ -115,12 +116,12 @@ and an isolated Git repository. The HTML view is read-only."
         );
         return 2;
     }
-    if std::env::var("AETHYME_KNOWLEDGE_K6").as_deref() != Ok("1") {
-        return output_once("unavailable", error("unavailable"), &mut observer);
-    }
     let Ok(root) = std::env::current_dir() else {
         return 1;
     };
+    if !switch::on("AETHYME_KNOWLEDGE_K6", &root) {
+        return output_once("unavailable", error("unavailable"), &mut observer);
+    }
     let mut input = std::io::stdin().lock();
     let mut output = std::io::stdout().lock();
     let write = args.len() == 2 && mode != Some("html");

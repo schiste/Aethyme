@@ -312,3 +312,9 @@ max_size = 8
 [metrics]
 starvation_rebase_count = 5
 starvation_age_hours = 24
+
+# Knowledge reading, search and automatic delivery from the reviewed public
+# catalogue. Off by default everywhere; this repository turns it on. Curation,
+# gates, approvals and writes keep their own environment variables.
+[knowledge]
+enabled = true

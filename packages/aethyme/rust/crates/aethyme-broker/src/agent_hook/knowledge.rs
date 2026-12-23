@@ -13,11 +13,11 @@ pub(super) use written::answer;
 mod tests;
 
 pub(crate) fn scope(session: &Session, intent: &str) -> Option<Value> {
-    if !aethyme_engine::knowledge_service::context::enabled() {
+    let root = Path::new(&session.worktree_path);
+    if !aethyme_engine::knowledge_service::context::enabled(root) {
         return None;
     }
     let _span = crate::phase_telemetry::span("knowledge_scope_capture");
-    let root = Path::new(&session.worktree_path);
     if !branch::matches(root, &session.branch) {
         return Some(
             json!({"status":"branch_changed","untrusted_evidence":[],"safe_to_use_as_answer":false,"bytes":0}),
@@ -32,7 +32,7 @@ pub(super) fn update(
     event: &Value,
     fresh: bool,
 ) -> Option<String> {
-    if !aethyme_engine::knowledge_service::context::enabled()
+    if !aethyme_engine::knowledge_service::context::enabled(broker.main_root())
         || session.status.is_closed()
         || event["cancelled"] == true
     {

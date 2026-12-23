@@ -1,11 +1,62 @@
 # Knowledge operator guide
 
-Last Updated: 2026-12-22
+Last Updated: 2026-12-23
 
 **Qualification draft for #2495.** These examples target the combined release
 candidate. Commands have been checked against source. Shipping-binary replay,
 independent Playground acceptance and unaided recovery are still pending.
 Do not enable a partial release in production.
+
+## Turn reading on for a repository
+
+Knowledge is off unless a repository turns it on:
+
+```toml
+# .aethyme/config.toml
+[knowledge]
+enabled = true
+```
+
+The broker reads it as committed on the fetched default branch, else from the
+main checkout's file, so a session branch cannot turn it on. A value that is
+not a boolean `true` leaves it off. A long-running `knowledge mcp` process
+keeps the value it first read; restart it after a change.
+
+It stands in for these variables when they are unset. A variable that is set
+wins either way: `1` is on, any other value is off.
+
+| Variable | What the setting turns on |
+| --- | --- |
+| `AETHYME_KNOWLEDGE_K4` | Declared-knowledge queries (`explore --knowledge`), exports and the obligations report |
+| `AETHYME_KNOWLEDGE_K6` | `knowledge brief`, `request`, `mcp` and `html`, read only |
+| `AETHYME_KNOWLEDGE_K6_AUTO` | Automatic delivery at session start, prompt, scope declaration and Explore |
+
+It never turns on curation or writes (K2), candidate gates (K5), `knowledge
+ask`, `apply`, `approve` or `reject`, the hook that records the owner's typed
+answer, the end-of-session review packet, local source search
+(`K4_NATIVE`, `K4_INDEX`) or M0 diagnostics. Those keep their variables. A
+write through `request --allow-write` still needs `AETHYME_KNOWLEDGE_K6=1` as
+well as K2. M0 is left out because it is measurement, not reading, and it grows
+the command log on every row.
+
+The setting applies to the `aethyme` command on Unix. `aethyme-engine-cli` and
+Windows follow the variables only. Releases up to 0.8.283 ignore the table;
+their `certify` warns that the key is unknown.
+
+## Retire old trial bundles
+
+Each installed trial bundle takes a few hundred MB. Keep the active one and
+one to go back to:
+
+```sh
+scripts/knowledge-bundles.sh plan "$RUNTIMES/knowledge"
+```
+
+`plan` deletes nothing. It lists what stays (selected by a `--link`, the most
+recently installed other bundle, or named by a running process), what would go
+with its size, and a plan id. Run `remove <knowledge-dir> <plan-id>` to delete
+exactly that list. A shell that only has an old bundle on its `PATH` is not
+detected; close it first.
 
 ## Aethyme repository trial
 

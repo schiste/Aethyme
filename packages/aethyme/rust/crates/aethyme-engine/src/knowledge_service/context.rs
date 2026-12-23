@@ -1,14 +1,14 @@
 //! Automatic delivery projects public evidence only. No native-file fallback.
 use super::*;
 
-pub fn enabled() -> bool {
+pub fn enabled(root: &Path) -> bool {
     ["AETHYME_KNOWLEDGE_K6", "AETHYME_KNOWLEDGE_K6_AUTO"]
         .into_iter()
-        .all(|name| std::env::var(name).as_deref() == Ok("1"))
+        .all(|name| switch::on(name, root))
 }
 
 pub fn collect(root: &Path, intent: &str) -> Option<Value> {
-    if !enabled() {
+    if !enabled(root) {
         return None;
     }
     let _span = crate::phase_spans::span("knowledge_task_context");

@@ -75,7 +75,7 @@ pub(crate) fn run_pinned(
     native: bool,
     expected: Option<&str>,
 ) -> Result<Option<Value>, String> {
-    if std::env::var("AETHYME_KNOWLEDGE_K4").as_deref() != Ok("1") {
+    if !crate::knowledge_service::switch::on("AETHYME_KNOWLEDGE_K4", root) {
         return Err("knowledge unavailable".into());
     }
     if request.trim().is_empty()

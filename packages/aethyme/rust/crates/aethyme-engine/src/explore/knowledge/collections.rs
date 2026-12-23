@@ -68,8 +68,8 @@ pub fn export(root: &Path, revision: &str, ids: &BTreeSet<String>) -> Result<Val
         return Err("invalid");
     }
     let _span = span("knowledge_export");
-    if std::env::var("AETHYME_KNOWLEDGE_K6").as_deref() != Ok("1")
-        || std::env::var("AETHYME_KNOWLEDGE_K4").as_deref() != Ok("1")
+    if !crate::knowledge_service::switch::on("AETHYME_KNOWLEDGE_K6", root)
+        || !crate::knowledge_service::switch::on("AETHYME_KNOWLEDGE_K4", root)
     {
         return Err("unavailable");
     }
