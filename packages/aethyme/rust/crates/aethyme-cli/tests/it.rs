@@ -113,6 +113,8 @@ mod content_gate_compare_cli;
 
 #[path = "knowledge_delivery_cli.rs"]
 mod knowledge_delivery_cli;
+#[path = "knowledge_delivery/cost.rs"]
+mod knowledge_delivery_cost;
 #[cfg(unix)]
 #[path = "knowledge_delivery/fixture.rs"]
 mod knowledge_delivery_fixture;
