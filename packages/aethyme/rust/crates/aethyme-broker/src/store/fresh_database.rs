@@ -1282,6 +1282,9 @@ mod unix {
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         connection.busy_timeout(FRESH_DATABASE_BUSY_TIMEOUT)?;
+        // Only settable while the file is empty: lets the retention lane
+        // return deleted pages in small steps instead of a full VACUUM.
+        connection.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
         connection.pragma_update(None, "journal_mode", "DELETE")?;
         connection.pragma_update(None, "synchronous", "FULL")?;
         connection.pragma_update(None, "foreign_keys", "ON")?;

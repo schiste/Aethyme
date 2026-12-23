@@ -900,6 +900,36 @@ follows the default branch while foreground commands and previews (cleanup
 plans, `finish`, `status`) still show the primary checkout's older settings
 until it is brought up to date.
 
+## Old records in the broker database
+
+The background worker keeps the broker database bounded without a plan to
+review. For sessions that are no longer open it removes lease, command,
+operation and polling events and finished read operations after 14 days, and
+failed-command events and finished write operations after 30 days. It never
+removes unresolved operations, the record that work landed or a session was
+finished, or anything of an open session. The exact list is in
+[`cross-process-consumers.md`](../architecture/cross-process-consumers.md)
+("Old broker records expire without a reviewed plan").
+
+There is no switch for it. A `[retention] terminal_events_days` below these
+periods shortens them; a higher value applies to the other events only, which
+still need `gc plan` and `gc apply`.
+
+The database file of an existing repository does not get smaller by itself:
+SQLite reuses the freed pages. Aethyme never runs a full `VACUUM` for you,
+because it locks out every broker command while it rewrites the file and needs
+about as much free disk space as the remaining data. To shrink the file once,
+wait until the worker has caught up (`record_retention` with `capped: false` in
+`.aethyme/logs/command-metrics.jsonl`), stop all agents of the repository and
+run:
+
+```bash
+sqlite3 .aethyme/broker.db "PRAGMA auto_vacuum = INCREMENTAL; VACUUM;"
+```
+
+From then on the worker returns free pages in small steps, as it does for
+databases created by a current version.
+
 ## Maintenance during broker open
 
 Opening a broker handle may resume an already-authorized durable GC journal
