@@ -1224,27 +1224,38 @@ impl BrokerStore {
                     host_operation_id, identity_provenance, agent_provenance_json
              FROM coordinated_operations",
         );
-        let mut clauses = Vec::new();
+        // Only the first selector given may choose the index; a leading `+`
+        // hides the others from the planner. Without it the bundled SQLite
+        // (no `ANALYZE` data) chose the provider index for "this session's Git
+        // operations" and read every Git row the repository ever recorded:
+        // 1,033 MB and 8.4 s instead of 0.1 s on a 312,687-row history.
+        let mut clauses = Vec::<String>::new();
         let mut values = Vec::<rusqlite::types::Value>::new();
         if let Some(before_id) = query.before_id {
-            clauses.push("id < ?");
+            clauses.push("id < ?".into());
             values.push(before_id.into());
         }
-        if let Some(session_id) = query.session_id {
-            clauses.push("session_id = ?");
-            values.push(session_id.into());
-        }
-        if let Some(status) = query.status {
-            clauses.push("status = ?");
-            values.push(status.as_str().to_owned().into());
-        }
-        if let Some(repository) = &query.repository {
-            clauses.push("repository = ?");
-            values.push(repository.clone().into());
-        }
-        if let Some(provider) = query.provider {
-            clauses.push("provider = ?");
-            values.push(provider.as_str().to_owned().into());
+        let selectors: [(&str, Option<rusqlite::types::Value>); 4] = [
+            ("session_id", query.session_id.map(Into::into)),
+            (
+                "status",
+                query.status.map(|status| status.as_str().to_owned().into()),
+            ),
+            ("repository", query.repository.clone().map(Into::into)),
+            (
+                "provider",
+                query
+                    .provider
+                    .map(|provider| provider.as_str().to_owned().into()),
+            ),
+        ];
+        let mut index_chosen = false;
+        for (column, value) in selectors {
+            let Some(value) = value else { continue };
+            let hide = if index_chosen { "+" } else { "" };
+            clauses.push(format!("{hide}{column} = ?"));
+            values.push(value);
+            index_chosen = true;
         }
         if !clauses.is_empty() {
             sql.push_str(" WHERE ");

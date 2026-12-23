@@ -417,7 +417,9 @@ pub(super) fn record_command_metric(
     // the frequent, expensive ones. Measuring them is therefore opt-in: unset,
     // nothing changes; set, the operator has accepted that inspection now
     // writes one telemetry line.
-    if !command_metric_enabled(args, output_measurement_opted_in(), details.is_some()) {
+    if !command_metric_enabled(args, output_measurement_opted_in(), details.is_some())
+        && !slow_read_records_metric(args, ended - started)
+    {
         return;
     }
     let Some(label) = safe_command_surface(args) else {
@@ -1154,6 +1156,21 @@ pub(super) fn command_metric_enabled(args: &[String], opted_in: bool, has_detail
         || args.first().map(String::as_str) == Some("status")
 }
 
+/// From this long, an `operations` read view writes its timing line.
+const SLOW_READ_METRIC_FLOOR: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// A slow `operations` read records its row although a fast one stays quiet.
+///
+/// `operations list --session N --provider git` read 1 GB of history per call
+/// on the busiest repository and left no trace, so its cost was found only by
+/// sampling live processes. The row is a log append: no broker state, no
+/// outcome event. `--read-only-snapshot` still writes nothing at all.
+fn slow_read_records_metric(args: &[String], elapsed: std::time::Duration) -> bool {
+    elapsed >= SLOW_READ_METRIC_FLOOR
+        && args.first().map(String::as_str) == Some("operations")
+        && !args.iter().any(|arg| arg == "--read-only-snapshot")
+}
+
 /// `gates affected` opts into a timing line while preserving its read-only
 /// event-store contract. Other outcome events follow the command metric policy.
 fn command_records_outcome(args: &[String]) -> bool {
@@ -1294,9 +1311,10 @@ mod tests {
     }
 
     use super::{
-        command_metric_enabled, command_records_metric, command_records_outcome,
-        engine_command_label, engine_command_repository, measure_engine_command, metric_line,
-        safe_command_surface, with_spans,
+        SLOW_READ_METRIC_FLOOR, command_metric_enabled, command_records_metric,
+        command_records_outcome, engine_command_label, engine_command_repository,
+        measure_engine_command, metric_line, safe_command_surface, slow_read_records_metric,
+        with_spans,
     };
 
     #[test]
@@ -1451,6 +1469,25 @@ mod tests {
             assert!(command_metric_enabled(&args, true, false), "{invocation:?}");
             assert!(!command_records_outcome(&args), "{invocation:?}");
         }
+    }
+
+    #[test]
+    fn only_a_slow_operations_read_records_its_row() {
+        let args = |words: &[&str]| -> Vec<String> {
+            words.iter().map(|word| (*word).to_owned()).collect()
+        };
+        let list = args(&["operations", "list", "--provider", "git"]);
+        let slow = SLOW_READ_METRIC_FLOOR;
+        assert!(slow_read_records_metric(&list, slow));
+        assert!(!command_records_outcome(&list));
+        assert_eq!(
+            safe_command_surface(&list).as_deref(),
+            Some("operations.list")
+        );
+        assert!(!slow_read_records_metric(&list, slow / 2));
+        let snapshot = args(&["operations", "list", "--read-only-snapshot"]);
+        assert!(!slow_read_records_metric(&snapshot, slow));
+        assert!(!slow_read_records_metric(&args(&["insights"]), slow));
     }
 
     #[test]
