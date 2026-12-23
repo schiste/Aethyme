@@ -8,7 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from ..shared.jsonl import write_json
-from . import dryrun, plan, state
+from . import dryrun, plan, services, state
 from .backends import make_backend
 from .clean import clean
 from .context import Run
@@ -40,7 +40,11 @@ def run_suite(args) -> int:
         run = Run(suite, directory, backend, saved, slots)
         write_json(directory / "options.json", {"suite": str(suite.path), "backend": args.backend})
         with state.lock(Path(slots[0][1]).parent):
-            drive(run, launch=args.until != "prepare")
+            try:
+                drive(run, launch=args.until != "prepare")
+            finally:  # an interrupted runner must not leave a merge queue behind
+                for key in list(run.services):
+                    services.stop(run.services, key)
             if args.until == "prepare":
                 print("prepared:\n" + "\n".join(f"  {s}" for s in saved["claimed"]))
                 return 0

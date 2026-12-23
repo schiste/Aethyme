@@ -56,6 +56,7 @@ class Arm:
     aethyme_sha256: str | None = None
     intends: tuple = ()
     start: str | None = None
+    opt_in: bool = False  # runs only when named with --arm: it needs an operator step
     service: tuple = ()
     after: tuple = ()
     vars: dict = field(default_factory=dict)

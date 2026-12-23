@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 
-from . import attempt, state
+from . import attempt, services, state
 from .finish import abort_siblings, finish
+from .fixture import values_for
 from .limits import exceeded, live_usage
 from .plan import agents_needed
 from .slots import free_slot
@@ -46,6 +48,11 @@ def tick(run) -> None:
     """One look at every running agent; finish the attempts that are decided."""
     for trial in [t for t in run.state["trials"] if t["status"] == "running"]:
         current = trial["attempts"][-1]
+        arm = run.suite.arms[trial["arm"]]
+        if arm.service and trial["id"] not in run.services:  # a resumed run restarts them
+            directory = Path(current["directory"])
+            values = values_for(run.suite, arm, trial, Path(current["slot"]), directory)
+            services.start(run.services, trial["id"], arm.service, values, directory)
         for agent in current["agents"]:
             if agent["outcome"]:
                 continue

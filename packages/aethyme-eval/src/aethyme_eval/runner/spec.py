@@ -42,7 +42,7 @@ def seats(task, provider: str, plan: dict | None, repo: Path, slot: Path, start:
             "env": s.get("env", {}),
             "path": s.get("path_prepend", []),
             "args": s.get("args", []),
-            "expect": (s.get("harness"), s.get("model")),
+            "moves": s.get("moves", False),
         }
         for s in plan["slots"]
     ]
@@ -76,6 +76,7 @@ def agent_record(seat: dict, provider, arm, backend, attempt_dir: Path, pinned: 
         "env_digest": digest(sorted(env.items())),
         "launch_env": env,
         "log_home": str(home),
+        "moves": seat.get("moves", False),
         "handle": None,
         "outcome": None,
         "detail": None,

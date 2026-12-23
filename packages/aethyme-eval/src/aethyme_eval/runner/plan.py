@@ -11,7 +11,9 @@ def select_arms(suite: Suite, wanted) -> list[str]:
     unknown = set(wanted or ()) - set(suite.arms)
     if unknown:
         raise SuiteError(f"unknown arm: {sorted(unknown)}")
-    return [name for name in suite.arms if not wanted or name in wanted]
+    return [
+        name for name, arm in suite.arms.items() if (name in wanted if wanted else not arm.opt_in)
+    ]
 
 
 def expand(suite: Suite, arms: list[str]) -> list[dict]:

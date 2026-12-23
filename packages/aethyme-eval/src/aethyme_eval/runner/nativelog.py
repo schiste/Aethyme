@@ -16,7 +16,7 @@ def log_home(cli: str, env: dict) -> Path:
     return Path(env.get(variable) or os.environ.get(variable) or default).expanduser()
 
 
-def codex_rollouts(home: Path, cwd: str, prompt: str, since: float) -> list[Path]:
+def codex_rollouts(home: Path, cwd: str | None, prompt: str, since: float) -> list[Path]:
     """The rollout that received this prompt in this directory, then its subagents."""
     primary, others = None, []
     for path in sorted((home / "sessions").rglob("rollout-*.jsonl")):
@@ -26,7 +26,10 @@ def codex_rollouts(home: Path, cwd: str, prompt: str, since: float) -> list[Path
         meta = next(
             (r.get("payload") or {} for r in records if r.get("type") == "session_meta"), None
         )
-        if not meta or os.path.realpath(meta.get("cwd", "")) != os.path.realpath(cwd):
+        moved = cwd is None
+        if not meta or not (
+            moved or os.path.realpath(meta.get("cwd", "")) == os.path.realpath(cwd)
+        ):
             continue
         if meta.get("parent_thread_id"):
             others.append((meta["parent_thread_id"], path))
@@ -46,7 +49,8 @@ def find_logs(spec: dict) -> list[Path]:
     """Primary log first. Claude is found by the chosen session id."""
     home = Path(spec["log_home"])
     if spec["cli"] == "codex":
-        return codex_rollouts(home, spec["cwd"], spec["prompt"], spec["started"])
+        cwd = None if spec.get("moves") else spec["cwd"]
+        return codex_rollouts(home, cwd, spec["prompt"], spec["started"])
     primary = sorted((home / "projects").glob(f"*/{spec['session_id']}.jsonl"))[:1]
     if not primary:
         return []
