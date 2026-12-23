@@ -3011,8 +3011,9 @@ cleanup does not wait: `finish cleanup <id>` and `finish cleanup --all-cleaned`
 both skip the grace period, so for up to 1 day after a close `gc plan` can
 list fewer worktree candidates than `finish cleanup --all-cleaned` does. A closed session's checkout that a live session
 now uses is never proposed (`live_worktree`), and a closed adopted checkout is
-only reported (`adopted_worktree`): the broker did not create it and GC never
-removes it. `gc apply` rechecks the live-session guard per worktree before it
+only reported (`adopted_worktree`): the broker did not create it and `gc apply`
+never removes it (the background retirement lane does, after `[cleanup]
+retire_adopted_checkouts_after_days`, 3 by default). `gc apply` rechecks the live-session guard per worktree before it
 removes anything, and a plan whose checkouts changed after review no longer
 matches its digest.
 

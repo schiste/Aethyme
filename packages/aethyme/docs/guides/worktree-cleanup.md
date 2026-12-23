@@ -27,8 +27,11 @@ session without a live agent (`session_abandoned_after_hours`, 24 hours). See
 closes and then, for a broker-spawned worktree whose cleanup
 is already proven safe, removes the checkout and its local session branch in the
 same step, unless `--keep-worktree` is given or the repository's retention policy
-sets `auto_cleanup_worktrees_on_finish = false`; an adopted worktree is always
-retained. Delivery changes the target refs, while cleanup
+sets `auto_cleanup_worktrees_on_finish = false`; an adopted worktree is
+retained by `finish`, and retired by the background lane once it has been
+closed and unused for three days (see
+[closed adopted checkouts](automatic-checkout-maintenance.md#closed-adopted-checkouts)).
+Delivery changes the target refs, while cleanup
 proves the session's tracked content against the fetched delivery targets. The
 proof accepts ancestry for merge and fast-forward delivery and content or patch
 identity for squash and rebase delivery. If it cannot decide, it retains the
@@ -112,9 +115,9 @@ delivery never pays a candidate walk. Only squash and rebase deliveries, which
 ancestry cannot see, reach that search, and its patch comparison is verbatim
 (#586). Measured on a branch merged by a merge commit, with a diverged target
 of 2,000 commits listed first: 381 ms before, 10 ms after.
-Registrations whose directory is gone are administrative metadata: `git
-worktree prune --dry-run --verbose` handles them, separately from removing a
-checkout or a branch.
+Registrations whose directory is gone are administrative metadata, removed in
+the background, separately from removing a checkout or a branch: see
+[removing Git registrations whose folder is gone](#removing-git-registrations-whose-folder-is-gone).
 
 ## Automatic removal (#588)
 
@@ -859,6 +862,37 @@ JJ 0.47 also keeps an index of workspace paths
 No JJ command removes an entry whose directory is gone, so these entries
 stay. JJ reads them only to resolve a named workspace's root.
 
+## Removing Git registrations whose folder is gone
+
+A script that deletes its temporary worktree folder without `git worktree
+remove` leaves `.git/worktrees/<name>` behind. The background worker removes
+such a registration when Git calls it prunable and all of these hold. Each
+other case is kept and counted under the reason in brackets:
+
+- it is not locked (`locked`);
+- nothing is at the path (`folder_present`), and the volume that would hold it
+  is mounted (`volume_unmounted`): an ejected drive never reads as "gone";
+- no open session records the path (`open_session`) and no start reserved it
+  (`start_reserved`);
+- nothing in the registration changed for 6 hours (`young`);
+- no merge, rebase, cherry-pick, revert or bisect is unfinished in it
+  (`operation_in_progress`) and nothing is staged in it (`staged_changes`);
+- every commit named by its `HEAD`, `ORIG_HEAD`, reflog and per-worktree refs
+  is on a ref of the repository (`commits_on_no_ref`). Put a branch or tag on
+  the commit, and the next pass removes the registration.
+
+The broker removes the one registration directory it proved, and never runs a
+blanket `git worktree prune`. Git's own `git gc` still prunes registrations
+after `gc.worktreePruneExpire` (3 months by default), so a kept registration,
+and the commits only it holds, are not kept for ever. A pass takes at most 60
+seconds, and the lane runs every hour while it removes something and every 6
+hours otherwise.
+
+```toml
+[cleanup]
+prune_dead_worktree_registrations = false   # or 0; a whole number sets the cap per pass (default 200)
+```
+
 ## Which copy of `[cleanup]` the background worker reads
 
 The detached background worker resolves once per run where every
@@ -942,7 +976,10 @@ representation proof. The work may have landed under a different SHA, or a
 bounded history inspection may have been unavailable. This is not evidence that
 the work was lost or that deletion is safe.
 
-Adopted worktrees are never in the bulk sweep. Neither are live sessions.
+Adopted worktrees are never in this bulk sweep; the background lane retires
+those in the broker's own pool (see
+[closed adopted checkouts](automatic-checkout-maintenance.md#closed-adopted-checkouts)).
+Live sessions are never in it either.
 
 For large inventories, select a bounded batch using a fixed UTC cutoff in
 milliseconds and a session cursor:
