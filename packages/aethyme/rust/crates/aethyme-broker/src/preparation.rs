@@ -4112,9 +4112,13 @@ fn run_runtime_probes(
             ),
             None => Err("the runtime executable could not be resolved".into()),
         };
-        crate::phase_telemetry::add("runtime_probe", started.elapsed());
+        let elapsed = started.elapsed();
+        crate::phase_telemetry::add("runtime_probe", elapsed);
         match result {
             Ok(output) => {
+                if elapsed >= package_store::RUNTIME_PROBE_SLOW {
+                    crate::phase_telemetry::add("runtime_probe_slow", elapsed);
+                }
                 identity.runtime_identity = Some(package_store::RuntimeIdentityState::Verified);
                 identity.probe_sha256 = Some(output.sha256);
                 identity.probe_summary = output.summary;

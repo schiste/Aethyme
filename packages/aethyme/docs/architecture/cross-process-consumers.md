@@ -3781,8 +3781,8 @@ it, and a retired store containing it keeps a managed layout.
 Runtime keys: the preparation digest keys each `[[runtimes]]` entry on the
 SHA-256 of its probe's standard output, no longer on the executable's size
 and modification time (a one-time rekey: every checkout is stale once after
-upgrading). `submit prepare` runs each probe on exactly the resolved file (5 s
-limit, own process group, trusted policy, storage not under pressure) and
+upgrading). `submit prepare` runs each probe on exactly the resolved file (30 s
+limit, 5 s before 2026-12-23, own process group, trusted policy, storage not under pressure) and
 caches verified outputs per executable and command in the checkout's Git
 directory (`aethyme-runtime-probes.json`), from which status reads and
 storage sweeps compute the same key without running anything. A failed,
@@ -3806,7 +3806,8 @@ zero), rename it to `packages-retired-*`, and remove
 retired stores without a lease. A preparation refused for storage tries the
 same rotation first. Telemetry phases: `package_store_rotated_pressure`,
 `package_store_rotated_over_cap`, `package_store_rotation_busy`,
-`package_store_retired_removal`, `runtime_probe`, `runtime_probe_unverified`.
+`package_store_retired_removal`, `runtime_probe`, `runtime_probe_unverified`,
+and `runtime_probe_slow` for a probe that succeeded after 5 s or more.
 Since 2026-11-23 a preparation never removes the retired store itself: it
 renames it, persists a storage-recovery request and starts the storage worker,
 whose sweep removes it (span `package_store_retired_handoff`, counters
