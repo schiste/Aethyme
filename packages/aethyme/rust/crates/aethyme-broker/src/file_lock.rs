@@ -738,8 +738,8 @@ pub(crate) struct SharedSessionOperationLock {
 }
 
 /// Try to serialize one session's admitted work against abandoned retirement.
-/// The lock file is persistent and remains outside any worktree the operation
-/// may remove. A busy lock is an ordinary retryable refusal; path or lock
+/// The lock file outlives the operation, outside any worktree it may remove;
+/// `session_run_files` unlinks it, under this lock, a day after cleanup. A busy lock is an ordinary retryable refusal; path or lock
 /// protocol errors remain errors and must not be interpreted as an idle
 /// session.
 pub(crate) fn try_acquire_session_operation_guard(
@@ -908,8 +908,9 @@ pub(crate) fn try_acquire_environment_operation_lock(
 
 /// Claim the cooperative commit lane for one session without serializing
 /// commits from other worktrees through the repository-wide Git write lock.
-/// The persistent lock file is never removed, so contenders always lock the
-/// same inode. A busy lane refuses immediately; it never queues behind a
+/// The lock file is unlinked only under its own lock, a day after the session
+/// was cleaned (`session_run_files`), and a contender checks after locking
+/// that the path still names its file, so two never hold it at once. A busy lane refuses immediately; it never queues behind a
 /// commit hook that may be waiting for another repository operation.
 pub(crate) fn try_acquire_session_commit_lock(
     main_root: &Path,

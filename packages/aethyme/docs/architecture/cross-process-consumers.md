@@ -8839,6 +8839,70 @@ never store the sum: `checkouts_retired_today` in the storage ledger, and
 gains `today`, the UTC day number its daily counts belong to; a record of an
 earlier day adds 0 to today's totals.
 
+### Old broker records expire without a reviewed plan (2026-12-23)
+
+The detached worker runs `Broker::run_record_retention_lane` after the gate row
+lane: hourly once a pass has looked at everything, at every run while a backlog
+remains. Event age limits used to apply only through a confirmed
+`gc apply`, and finished operations, guarded execution receipts and per-session
+caches had none. Measured on Mockup on 2026-12-23: 2.9 GB after 120 days, with
+4.6 million events (1,295 MB plus 430 MB of indexes) and 311,572 coordinated
+operations (695 MB).
+
+| Rule | Removed | After | Kept whatever the age |
+|---|---|---|---|
+| `observation_events` | `lease.released`, `lease.overlap`, `operation.prepared`, `operation.running`, `operation.succeeded`, `operation.failed`, `broker.command.succeeded`, `broker.gc.artifacts-swept`, `pr_watch.polled`, `session.holder_bound`, `graph.integrity_checked` | 14 days | the newest `session.holder_bound` and `graph.integrity_checked` of each session, the newest sweep, operation events of a session with an unresolved operation |
+| `failed_command_events` | `broker.command.failed` | 30 days | |
+| `read_operations` | finished `coordinated_operations` with effect `read` | 14 days | unresolved ones, the newest of each repository, `report:` scopes, published trains, rows a review lifecycle names |
+| `write_operations` | the same with any other effect | 30 days | the same |
+| `guarded_executions` | `completed` and `not_started` receipts and their helper observations | 14 days | outcome `unknown`, every other phase |
+| `session_caches` | meta `pr_overlap.checked.<id>` and `main_drift.<id>` | session not open | |
+
+No rule touches a row of an open session, and every other event kind keeps
+`terminal_events_days`. A shorter `terminal_events_days` shortens every rule.
+A consumer that counts these kinds over all time (`broker insights`) sees at
+most the periods above for sessions that are no longer open.
+
+Rows are looked for outside a write transaction and deleted in batches of at
+most 500. A batch that held the write lock for more than 250 ms halves the next
+one, and the lane pauses after each batch for as long as it held the lock.
+Broker meta `record_retention.state` holds each rule's position. A finished
+rule starts over after 7 days (caches: 1 day), for rows that were kept because
+their session was open.
+
+Deleted pages are reused. A database created from this version on has
+`auto_vacuum = INCREMENTAL`, and the lane returns its free pages 256 at a time,
+leaving 2,048. An older file keeps its size.
+
+Spans `record_retention`, `record_retention_select`, `record_retention_delete`
+(one per transaction), `record_retention_pause` and
+`record_retention_return_pages`. Counters `record_retention_skipped_not_due`,
+`record_retention_policy_unreadable` and `record_retention_failed`. Attachment
+`record_retention`: `rules.<rule>` (`deleted`, `batches`, `max_hold_ms`,
+`finished`, `failed`), `space` (`incremental`, `page_bytes`, `pages`,
+`free_pages`, `returned_pages`) and `capped`.
+
+### Lock files of cleaned sessions and old review logs are removed (2026-12-23)
+
+Every session leaves up to four lock files in `.aethyme/run`
+(`session-operation-<id>.lock`, `session-commit-<id>.lock`,
+`session-freshen-<id>.lock`, `checkout-retirement-<id>.lock`), and every
+background review leaves `.aethyme/logs/review-on-push-pr<number>.log`. Nothing
+removed them: Mockup held 34,700 and 3,400 on 2026-12-23. The detached worker
+now runs `Broker::run_session_run_files_lane`, hourly once done, at every run
+while files remain. It removes at most 2,000 files of each kind per pass, for
+at most 20 s, through the unattended deletion pacer.
+
+- A lock file goes when its session is cleaned and was closed for 24 h, the
+  file is 24 h old, and nobody holds it. It is unlinked under its own lock. A
+  file whose id has no session row stays.
+- A review log goes 7 days after its last write.
+
+Spans `session_run_files`, `session_run_files_locks` and
+`session_run_files_review_logs`; counter `session_run_files_skipped_not_due`;
+attachment `session_run_files` with `locks` and `review_logs`, each `removed`,
+`kept` (not due), `in_use`, `failed` and `stopped` (more is left).
+
 ### Closed adopted checkouts and dead worktree registrations (2026-12-23)
 
 Two `[cleanup]` settings, both a whole number with an off switch (`true` or
