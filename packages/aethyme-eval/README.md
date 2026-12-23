@@ -16,7 +16,10 @@ intentionally conservative about claims.
   `aethyme-eval` CLI.
 - `scripts/run_codex_eval.py` — the headless Codex playground eval
   runner. Reads `AETHYME_EVAL_*` env vars, runs one arm, emits runner
-  JSON on stdout.
+  JSON on stdout. A `codex exec` that runs longer than
+  `AETHYME_EVAL_TIMEOUT_SECONDS` (default 3600) is stopped, exit 124.
+- `src/aethyme_eval/shared/` — Git, bounded processes, JSONL, native
+  usage and leak-marker helpers used by the scripts and benchmarks.
 - `scripts/check_regression_gate.py` — compares a Control/Aethyme result
   pair against the stable regression metrics.
 
