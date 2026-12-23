@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "people_only": [
+    "packages/aethyme/docs/architecture/knowledge-acceptance.md",
+    "packages/aethyme/docs/architecture/knowledge-discovery.md",
+    "packages/aethyme/docs/architecture/knowledge-service.md",
+    "packages/aethyme/docs/guides/local-v3-dogfooding.md",
+    "packages/aethyme/docs/guides/reading-room.md"
+  ],
+  "governs": {
+    "requirement_semantic-gate-boundary_MVS53PG3DW": {
+      "paths": [
+        ".aethyme/gates.toml",
+        "packages/aethyme/rust/crates/aethyme-broker/src/gates.rs"
+      ],
+      "gates": [
+        "gate-policy"
+      ]
+    },
+    "decision_vendor-neutral-session_VXZ2XDQH43": {
+      "paths": [
+        "packages/aethyme/rust/crates/aethyme-broker/src/session_holder.rs"
+      ]
+    },
+    "requirement_json-compatibility_DH3V5VNX2Y": {
+      "paths": [
+        "docs/json-contracts.md",
+        "packages/aethyme/rust/crates/aethyme-cli/tests/snapshots/json-shapes/"
+      ]
+    },
+    "requirement_explicit-preparation_1AZG3MWQEN": {
+      "paths": [
+        "packages/aethyme/rust/crates/aethyme-broker/src/preparation.rs"
+      ]
+    },
+    "requirement_merge-evidence-scope_PTM4TW3VFY": {
+      "paths": [
+        "packages/aethyme/rust/crates/aethyme-broker/src/merge_acceptance.rs"
+      ]
+    },
+    "requirement_merge-provider-boundary_7PDFK1DEBY": {
+      "paths": [
+        "packages/aethyme/rust/crates/aethyme-broker/src/merge_acceptance.rs"
+      ]
+    },
+    "decision_review-routing-policy_BFBE83BPW8": {
+      "paths": [
+        "packages/aethyme/rust/crates/aethyme-broker/src/review_trigger.rs",
+        "packages/aethyme/rust/crates/aethyme-broker/src/review_backend.rs"
+      ]
+    },
+    "decision_readiness-quality-boundary_SW8MRDYAFQ": {
+      "paths": [
+        "packages/aethyme/rust/crates/aethyme-broker/src/readiness.rs"
+      ]
+    },
+    "document_lease-policy_D6G0F8WVBF": {
+      "paths": [
+        "packages/aethyme/rust/crates/aethyme-broker/src/leases.rs"
+      ]
+    }
+  }
+}
