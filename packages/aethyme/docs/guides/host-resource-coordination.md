@@ -565,8 +565,10 @@ parent's lease id) and, while that lease is active, runs under the parent's
 slot (`limit_source: parent_slot`) instead of waiting for one, which at limit
 1 would wait on itself.
 
-The wait shares `submit prepare --wait` with the shared-cache wait: what the
-cache wait left. A wait that ends with every slot busy fails with exit 6 and
+The wait lasts up to `submit prepare --wait`, counted from when the
+shared cache was granted. Before 2026-12-23 it got only what the cache wait
+had left, so a preparation that queued for the cache longer than `--wait`
+failed at once when the slots were busy. A wait that ends with every slot busy fails with exit 6 and
 says how many installs are running, the limit, and the next action (retry with
 a longer `--wait`, or raise `max_concurrent`); `aethyme broker advanced
 resources list` shows the holders. After the slot is granted the broker

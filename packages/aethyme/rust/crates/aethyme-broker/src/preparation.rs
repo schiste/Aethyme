@@ -2945,7 +2945,10 @@ impl Broker {
             .map(|report| report.path.clone());
 
         // One of the host's install slots, in arrival order with every other
-        // repository's preparations, within what is left of the wait budget.
+        // repository's preparations, for up to the whole `--wait`: with only
+        // what the cache wait had left, a preparation that queued for the
+        // cache longer than `--wait` failed at once on a busy pool and lost
+        // its place in both queues.
         // Taken after the shared-cache lease: a slot holder never waits for a
         // cache lease, so the two cannot deadlock.
         let parent_slot = std::env::var(install_cap::PARENT_SLOT_ENV)
@@ -2965,7 +2968,7 @@ impl Broker {
                     &repository_identity(self),
                     session_id,
                     &root,
-                    wait.saturating_sub(Duration::from_millis(shared_cache_wait_ms)),
+                    wait,
                     // Set when this preparation runs inside another's step.
                     parent_slot.as_deref(),
                     || renew_cache_for_install_slot(coordinator.as_mut(), grant.as_mut(), now_ms()),
