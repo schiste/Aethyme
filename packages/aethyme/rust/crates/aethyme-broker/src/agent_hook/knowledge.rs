@@ -73,6 +73,8 @@ fn gather(session: &Session, ask: Ask<'_>, held: &[String]) -> (Value, Value) {
             json!({}),
         );
     }
+    // The engine's own spans stay in its recorder, out of a hook's row.
+    let _span = crate::phase_telemetry::span("knowledge_catalogue");
     context::held::collect(root, ask, held)
 }
 

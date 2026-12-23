@@ -172,7 +172,7 @@ budget is a hook p95 under 100 ms, from `duration_ms` of the `hook.*` rows in
 `.aethyme/logs/command-metrics.jsonl`. It has not been measured on a host yet.
 
 The spans are knowledge_start, knowledge_touch,
-knowledge_recheck and knowledge_paths_index, with knowledge_task_context for
+knowledge_recheck and knowledge_paths_index, with knowledge_catalogue for
 the catalogue query. The counters are listed in the
 [consumer inventory](cross-process-consumers.md#automatic-knowledge-delivery-counts).
 
