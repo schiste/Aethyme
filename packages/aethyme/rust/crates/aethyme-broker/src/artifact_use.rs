@@ -2395,7 +2395,6 @@ fn invalid_marker(message: impl std::fmt::Display) -> io::Error {
 /// marker, malformed entry, cap overflow, or I/O error must retain the
 /// checkout; this function never deletes or repairs markers. Non-Unix
 /// targets return `ProtocolUnavailable` permanently, regardless of inventory.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn try_artifact_use_reclaimer(
     primary_root: &Path,
     checkout_root: &Path,

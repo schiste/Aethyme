@@ -7,7 +7,8 @@
 //! after each step (`git status` of the checkout), the free-space checks and
 //! the record writes. On a saturated worktree volume those took minutes (on
 //! the busiest repository on 2026-12-12, a precheck census of up to 205 s
-//! and a postcheck census of up to 84 s, against a 30 s lifetime). The host
+//! and a postcheck census of up to 84 s, against the lifetime of 30 s it
+//! had then). The host
 //! then quarantined the lease, every later renewal failed, and the output
 //! pass stopped at its first renewal with "the shared-cache lease could not
 //! be renewed": 193 of 193 preparations whose lease was quarantined shared
