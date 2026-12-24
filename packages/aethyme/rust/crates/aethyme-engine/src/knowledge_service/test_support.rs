@@ -43,7 +43,7 @@ pub(crate) fn spawn_in(dir: &Path, test: &str, env: &[(&str, &str)], stdin: &[u8
         .current_dir(dir)
         .env_remove("XDG_CACHE_HOME")
         .env("HOME", &base)
-        .env("TMPDIR", &base)
+        .env("TMPDIR", base)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env(CHILD, "1")

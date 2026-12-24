@@ -340,7 +340,7 @@ fn checkout_review_separates_unchanged_changed_and_unknown_passages() {
         return;
     }
     let (_dir, root, ids) = catalogue();
-    let changed = vec!["NOTES.md".to_owned()];
+    let changed = ["NOTES.md".to_owned()];
     let review = || maintenance::review_checkout(&root, &changed).unwrap();
     let clean = review();
     assert_eq!(

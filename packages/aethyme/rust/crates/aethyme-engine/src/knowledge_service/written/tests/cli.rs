@@ -186,7 +186,7 @@ fn only_unasked_current_rules_of_the_changed_files_are_due() {
         .collect();
     let ids = curate(&root, &json!({"domain":"product","documents":documents}));
     let common = root.join(".git");
-    let changed = vec!["R.md".to_owned()];
+    let changed = ["R.md".to_owned()];
     assert_eq!(due(&root, &common, &changed).unwrap().len(), 3);
     assert_eq!(due(&root, &common, &[]), Some(Vec::new()));
     let asked = ask::ask(&root, &common, &ids[..2]).unwrap();
