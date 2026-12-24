@@ -1,7 +1,5 @@
 //! Refusing commit arguments that bypass the session commit checks.
 
-use super::*;
-
 /// Validate arguments after the literal `git commit` command prefix. Global
 /// routing switches are refused explicitly, and no option that skips a Git
 /// commit hook may pass through this broker lane.

@@ -74,9 +74,6 @@ use head_reads::{index_identity, read_head_commit, read_ref_commit};
 use lease_index::{
     holder_has_overlapping_active_lease, implicit_lease_paths, index_active_lease_paths_by_holder,
 };
-#[cfg(not(test))]
-use proof_budget::landed_proof_base_budget;
-#[cfg(test)]
 use proof_budget::landed_proof_base_budget;
 #[cfg(test)]
 pub(crate) use proof_budget::landed_proof_session_budget_for_test;

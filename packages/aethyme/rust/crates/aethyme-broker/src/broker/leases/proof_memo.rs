@@ -1,7 +1,5 @@
 //! Memo keys and counters of the landed search and proof.
 
-use super::*;
-
 /// The checkout's HEAD commit, or `None` when it cannot be read.
 pub(super) fn current_checkout_head(worktree: &std::path::Path) -> Option<String> {
     crate::git::GitRepo::discover(worktree)
