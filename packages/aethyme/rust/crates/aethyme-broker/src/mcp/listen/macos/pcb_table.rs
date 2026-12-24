@@ -1,5 +1,3 @@
-use super::*;
-
 /// The `net.inet.tcp.pcblist_n` table, grown until it fits.
 pub(super) fn read_pcblist() -> Result<Vec<u8>, String> {
     let name = c"net.inet.tcp.pcblist_n";
