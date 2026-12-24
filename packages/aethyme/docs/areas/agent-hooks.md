@@ -22,6 +22,8 @@ Area: `agent_hook.rs`, `agent_hook/`,
   SessionStart and regular broker commands do.
 - Pre-tool, prompt and stop hooks read checkout identity from files
   (`git_checkout_identity.rs`); add no `rev-parse` child to them.
+  A session start does so only for its own and the main checkout
+  (`agent_hook/identity.rs`): its sweep still asks Git about the others.
 - Read open sessions through `store/live_session_sql.rs`: a plain
   `status <> 'cleaned' ORDER BY id` scans every session ever cleaned.
 - A denial is for a few cases only, such as an agent trying to answer a
