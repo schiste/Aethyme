@@ -31,14 +31,23 @@ pub(super) fn resolve_repo_path(repo: &Path, rel: &str) -> Option<PathBuf> {
     }) {
         return None;
     }
-    if rel_path.components().any(|component| {
+    if enters_private_directory(rel_path) {
+        return None;
+    }
+    let full = repo.join(rel_path).canonicalize().ok()?;
+    // Checked again on the resolved path: a link can lead into a directory
+    // the requested path does not name.
+    if enters_private_directory(full.strip_prefix(repo).ok()?) {
+        return None;
+    }
+    Some(full)
+}
+
+fn enters_private_directory(relative: &Path) -> bool {
+    relative.components().any(|component| {
         component
             .as_os_str()
             .to_str()
             .is_some_and(|part| matches!(part, ".aethyme" | ".chau7"))
-    }) {
-        return None;
-    }
-    let full = repo.join(rel_path).canonicalize().ok()?;
-    full.starts_with(repo).then_some(full)
+    })
 }
