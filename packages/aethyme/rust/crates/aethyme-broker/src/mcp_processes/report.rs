@@ -85,3 +85,16 @@ pub(crate) struct BrokerEvidence {
     /// Smallest idle time over the holder's owners.
     pub min_idle_ms: Option<i64>,
 }
+
+impl ServerKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::MordorMcp => "mcp-mordor",
+            Self::GoogleMcpServer => "google-mcp-server",
+            Self::PlaywrightMcp => "playwright-mcp",
+            Self::ChromeDevtoolsMcp => "chrome-devtools-mcp",
+            Self::Chau7 => "chau7",
+            Self::OtherMcp => "other-mcp",
+        }
+    }
+}

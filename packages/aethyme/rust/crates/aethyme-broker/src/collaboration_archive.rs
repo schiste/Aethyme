@@ -274,12 +274,6 @@ impl ValidatedSnapshot {
     }
 }
 
-// ---------------------------------------------------------------- objects
-
-// -------------------------------------------------------------------- git
-
-// ---------------------------------------------------------------- capture
-
 /// Retain the tree of `commit` from `repo`: every blob, the #652 manifest,
 /// and a retained-snapshot record. Idempotent: retaining the same commit
 /// again copies nothing new and returns the same snapshot.
@@ -330,8 +324,6 @@ pub(crate) fn retain_contribution_observed(
         on_copy_error,
     )
 }
-
-// ----------------------------------------------------------- reconstruct
 
 #[cfg(test)]
 mod tests {

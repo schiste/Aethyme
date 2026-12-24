@@ -86,19 +86,6 @@ pub(crate) enum ServerKind {
     OtherMcp,
 }
 
-impl ServerKind {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::MordorMcp => "mcp-mordor",
-            Self::GoogleMcpServer => "google-mcp-server",
-            Self::PlaywrightMcp => "playwright-mcp",
-            Self::ChromeDevtoolsMcp => "chrome-devtools-mcp",
-            Self::Chau7 => "chau7",
-            Self::OtherMcp => "other-mcp",
-        }
-    }
-}
-
 /// One row of a process table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProcRow {
@@ -109,14 +96,6 @@ pub(crate) struct ProcRow {
     pub started: String,
     pub command: String,
 }
-
-// ---------------------------------------------------------------- tables
-
-// ---------------------------------------------------------------- report
-
-// ---------------------------------------------------------------- reclaim
-
-// ---------------------------------------------------------------- system
 
 impl Host for SystemHost {
     fn activity(&mut self, pids: &[i64]) -> BTreeMap<i64, Activity> {

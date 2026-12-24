@@ -131,8 +131,6 @@ const MAX_IDENTITY_SINGLE_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
 
 const NATIVE_LIVE_ROOTS_SQL: &str = "SELECT roots.kind,roots.reference FROM local_native_gate_roots AS roots JOIN local_native_gate_jobs AS jobs ON jobs.id=roots.job WHERE jobs.roots_released_ms IS NULL UNION ALL SELECT kind,reference FROM local_controller_completion_roots";
 
-// ------------------------------------------------------------ archive lock
-
 /// The archive held shared: reclamation cannot apply until it drops.
 #[derive(Debug)]
 pub struct ArchiveUse {
@@ -202,8 +200,6 @@ fn report_archive_use_acquired() {
 pub(crate) fn exclusive_available_for_test(store: &CollaborationStore) -> Result<bool, GcError> {
     Ok(try_exclusive(store)?.is_some())
 }
-
-// ------------------------------------------------------------------ types
 
 /// Why an object is kept, or what it was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -336,12 +332,6 @@ pub enum PinClass {
     AnalysisView,
     CitedEvidence,
 }
-
-// ------------------------------------------------------- leases and pins
-
-// ----------------------------------------------------------------- survey
-
-// ------------------------------------------------------------------ apply
 
 #[cfg(test)]
 mod tests {
