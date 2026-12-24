@@ -198,7 +198,7 @@ mod tests {
     fn the_library_front_end_answers_help_and_names_a_missing_subcommand() {
         let run = |args: &[&str]| {
             let owned: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
-            super::run(&owned)
+            super::run_facts(&owned)
         };
         for flag in ["--help", "-h"] {
             assert!(run(&[flag]).is_ok(), "{flag}");
