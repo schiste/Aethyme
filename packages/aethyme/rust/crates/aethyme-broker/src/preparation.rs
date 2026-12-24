@@ -56,7 +56,9 @@ pub(crate) mod step_snapshot;
 pub const PREPARATION_CONFIG_RELPATH: &str = ".aethyme/prepare.toml";
 pub const PREPARATION_SCHEMA_VERSION: u32 = 1;
 pub const PREPARATION_REPORT_SCHEMA_VERSION: u32 = 2;
-const PREPARATION_LEASE_TTL_SECONDS: u64 = 30;
+/// Long enough that two renewals may be lost to a locked host database. A
+/// holder that died is reclaimed by its process id, not by this expiry.
+const PREPARATION_LEASE_TTL_SECONDS: u64 = 120;
 const PREPARATION_STORAGE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const PREPARATION_CACHE_CONFIG_MAX_BYTES: u64 = 1024 * 1024;
 /// How often a `prepare` waiting on the shared cache repeats its notice.
@@ -97,12 +99,19 @@ fn renew_cache_for_install_slot(
             "cache coordinator unavailable during install slot admission".into(),
         )
     })?;
-    grant.lease = coordinator.renew(
+    match coordinator.renew(
         &grant.lease.lease_id,
         grant.lease.generation,
         &grant.ownership_token,
         PREPARATION_LEASE_TTL_SECONDS,
-    )?;
+    ) {
+        Ok(lease) => grant.lease = lease,
+        // The lease is still ours; the next check renews it.
+        Err(error) if error.is_busy() && remaining_ms > 0 => {
+            crate::phase_telemetry::add("install_slot_cache_renewal_busy", Duration::ZERO);
+        }
+        Err(error) => return Err(error),
+    }
     Ok(())
 }
 
@@ -2444,7 +2453,7 @@ impl Broker {
         let mut next_supervisor = Some(self.start_preparation_exec_supervisor()?);
         let mut coordinator = resource_db_path
             .as_deref()
-            .map(HostResourceCoordinator::open)
+            .map(|path| HostResourceCoordinator::open_waiting(path, wait, || Ok(())))
             .transpose()
             .map_err(PreparationError::from)?;
         let cache_wait_started = std::time::Instant::now();
