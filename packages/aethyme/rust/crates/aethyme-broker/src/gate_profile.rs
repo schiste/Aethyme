@@ -5,20 +5,30 @@
 //! persisting their values, and refuses cache reuse when bounded tool probes
 //! cannot complete.
 
+use crate::GateCacheProvenance;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use serde::Serialize;
-use sha2::{Digest, Sha256};
+mod capture;
+mod probe;
+mod profile;
+mod profile_reads;
 
-use crate::GateCacheProvenance;
+use probe::ProbeObservation;
+use probe::ProfileFingerprint;
+use probe::ToolVersionFingerprint;
+use probe::digest;
+use probe::probe_version;
 
 pub(crate) const EXECUTION_PROFILE_SCOPE: &str = "v1 hashes OS/architecture, effective PATH, selected Cargo/Rust/compiler/Python/locale environment variables, and version output for sh, git, rustc, cargo, cargo-nextest, python, pytest, node and go. Probes run from the gate checkout so repository-local tool selectors affect their output; the worktree path itself is not hashed. Each version probe has a 2 second observation budget and 16 KiB limit on each output stream, followed by bounded cooperative process-group cleanup; incomplete or uncertain probes disable cache reuse. Cleanup covers only descendants that remain in the owned process group. It excludes arbitrary environment variables, ignored or generated inputs (including virtualenv contents), managed-cache contents, per-run gate variables and allocated host resources, executable bytes beyond reported versions, and OS library state.";
 
 const PROBE_BUDGET: Duration = Duration::from_secs(2);
+
 const PROBE_MAX_STREAM_BYTES: usize = 16 * 1024;
 
 const ENVIRONMENT_KEYS: &[&str] = &[
@@ -121,224 +131,6 @@ pub(crate) struct ExecutionProfile {
     writers_quiescent: bool,
     /// Why each incomplete probe has no result, as `tool: reason`.
     incomplete: Vec<String>,
-}
-
-impl ExecutionProfile {
-    pub(crate) fn capture(gate_cwd: &Path, subprocess_path: Option<&OsStr>) -> Self {
-        let mut environment = BTreeMap::new();
-        for key in ENVIRONMENT_KEYS {
-            let value = if *key == "PATH" {
-                subprocess_path
-                    .map(|path| path.as_encoded_bytes().to_vec())
-                    .or_else(|| {
-                        std::env::var_os("PATH")
-                            .map(|path| path.as_os_str().as_encoded_bytes().to_vec())
-                    })
-            } else {
-                std::env::var_os(key).map(|value| value.as_os_str().as_encoded_bytes().to_vec())
-            };
-            environment.insert((*key).to_string(), value);
-        }
-
-        // Probes are independent and bounded. Running them together limits
-        // the added wall time to one probe budget. A missing optional tool is
-        // a stable part of the profile; a timeout, output overflow, or other
-        // spawn failure makes this run ineligible for cache reuse.
-        let recorder = crate::phase_telemetry::active();
-        let tool_results = std::thread::scope(|scope| {
-            let handles = TOOL_PROBES
-                .iter()
-                .map(|probe| {
-                    let recorder = recorder.clone();
-                    scope.spawn(move || {
-                        let _record = recorder.map(crate::phase_telemetry::install);
-                        (
-                            probe.name.to_string(),
-                            probe_version(probe, gate_cwd, subprocess_path),
-                        )
-                    })
-                })
-                .collect::<Vec<_>>();
-            handles
-                .into_iter()
-                .map(|handle| {
-                    handle.join().unwrap_or_else(|_| {
-                        (
-                            "probe-panic".to_string(),
-                            ProbeObservation {
-                                result: Err("version probe panicked".to_string()),
-                                writers_quiescent: false,
-                            },
-                        )
-                    })
-                })
-                .collect::<Vec<_>>()
-        });
-
-        let mut tools = BTreeMap::new();
-        let mut complete = true;
-        let mut incomplete = Vec::new();
-        let mut writers_quiescent = true;
-        for (name, observation) in tool_results {
-            writers_quiescent &= observation.writers_quiescent;
-            match observation.result {
-                Ok(version) => {
-                    tools.insert(name, version);
-                }
-                Err(reason) => {
-                    complete = false;
-                    incomplete.push(format!("{name}: {reason}"));
-                    tools.insert(name, ToolVersionFingerprint::Unavailable { reason });
-                }
-            }
-        }
-
-        let input = ProfileFingerprint {
-            schema_version: 1,
-            os: std::env::consts::OS,
-            architecture: std::env::consts::ARCH,
-            environment,
-            tools,
-        };
-        Self {
-            digest: complete.then(|| digest(&input)),
-            writers_quiescent,
-            incomplete,
-        }
-    }
-
-    /// Fixed complete evidence for tests of consumers, not tool observation.
-    #[cfg(test)]
-    pub(crate) fn fixture_complete() -> Self {
-        Self {
-            digest: Some(digest(&ProfileFingerprint {
-                schema_version: 1,
-                os: "fixture",
-                architecture: "fixture",
-                environment: BTreeMap::new(),
-                tools: BTreeMap::new(),
-            })),
-            writers_quiescent: true,
-            incomplete: Vec::new(),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn fixture_incomplete_quiescent() -> Self {
-        Self {
-            digest: None,
-            writers_quiescent: true,
-            incomplete: vec!["fixture: incomplete".to_string()],
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn fixture_uncertain() -> Self {
-        Self {
-            digest: None,
-            writers_quiescent: false,
-            incomplete: vec!["fixture: uncertain".to_string()],
-        }
-    }
-
-    /// Why the profile is incomplete, naming each probe. Empty when complete.
-    pub(crate) fn incomplete(&self) -> String {
-        self.incomplete.join("; ")
-    }
-
-    pub(crate) fn digest(&self) -> Option<&str> {
-        self.digest.as_deref()
-    }
-
-    /// Whether every profile subprocess either completed its owned-group
-    /// cleanup or was confirmed not to have spawned. An unavailable profile
-    /// may still be quiescent; an uncertain probe retains the checkout marker
-    /// and prevents gate dispatch.
-    pub(crate) fn writers_quiescent(&self) -> bool {
-        self.writers_quiescent
-    }
-
-    pub(crate) fn provenance(&self) -> GateCacheProvenance {
-        GateCacheProvenance {
-            execution_profile_digest: self.digest.clone(),
-            profile_scope: EXECUTION_PROFILE_SCOPE.to_string(),
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct ProfileFingerprint {
-    schema_version: u32,
-    os: &'static str,
-    architecture: &'static str,
-    environment: BTreeMap<String, Option<Vec<u8>>>,
-    tools: BTreeMap<String, ToolVersionFingerprint>,
-}
-
-#[derive(Serialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-enum ToolVersionFingerprint {
-    Present {
-        exit_code: i32,
-        stdout: Vec<u8>,
-        stderr: Vec<u8>,
-    },
-    Missing,
-    Unavailable {
-        reason: String,
-    },
-}
-
-struct ProbeObservation {
-    result: Result<ToolVersionFingerprint, String>,
-    writers_quiescent: bool,
-}
-
-fn probe_version(
-    probe: &ToolProbe,
-    gate_cwd: &Path,
-    subprocess_path: Option<&OsStr>,
-) -> ProbeObservation {
-    let mut command = Command::new(probe.program);
-    command.current_dir(gate_cwd).args(probe.args);
-    if let Some(path) = subprocess_path {
-        command.env("PATH", path);
-    }
-    let (result, writers_quiescent) = match crate::bounded_output::output_limited_in_owned_group(
-        &mut command,
-        PROBE_BUDGET,
-        PROBE_MAX_STREAM_BYTES,
-    ) {
-        Ok(crate::bounded_output::LimitedOutput::Deadline) => (Err("timed out".into()), true),
-        Ok(crate::bounded_output::LimitedOutput::OutputLimit) => {
-            (Err("output exceeded 16 KiB per stream".into()), true)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            (Ok(ToolVersionFingerprint::Missing), true)
-        }
-        #[cfg(not(unix))]
-        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
-            (Err(format!("spawn {}: {}", error.kind(), error)), true)
-        }
-        Err(error) => (Err(format!("spawn {}: {}", error.kind(), error)), false),
-        Ok(crate::bounded_output::LimitedOutput::Completed(output)) => (
-            Ok(ToolVersionFingerprint::Present {
-                exit_code: output.status.code().unwrap_or(-1),
-                stdout: output.stdout,
-                stderr: output.stderr,
-            }),
-            true,
-        ),
-    };
-    ProbeObservation {
-        result,
-        writers_quiescent,
-    }
-}
-
-fn digest(input: &ProfileFingerprint) -> String {
-    let encoded = serde_json::to_vec(input).expect("profile fingerprint is serializable");
-    format!("sha256:{:x}", Sha256::digest(encoded))
 }
 
 #[cfg(test)]
