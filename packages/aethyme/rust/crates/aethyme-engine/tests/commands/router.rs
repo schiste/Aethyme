@@ -36,7 +36,10 @@ fn graph_commands_render_text_and_ordered_json() {
         callers.starts_with("Target: load_token\nRelation: callers\n"),
         "{callers}"
     );
-    assert!(callers.contains("handle_request"), "{callers}");
+    assert!(
+        callers.contains("- src/web/handler.py (function, calls, conf="),
+        "{callers}"
+    );
     for relation in ["children", "parents", "callees", "docs", "configs"] {
         let view = json(&router(&[
             "graph",

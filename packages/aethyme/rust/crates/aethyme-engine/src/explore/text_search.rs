@@ -240,6 +240,89 @@ mod tests {
         );
     }
 
+    /// A stand-in for `rg` that prints `output` and exits with `code`.
+    fn fake_ripgrep(dir: &std::path::Path, output: &str, code: i32) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let answer = dir.join("answer");
+        fs::write(&answer, output).unwrap();
+        let script = dir.join("rg");
+        fs::write(
+            &script,
+            format!("#!/bin/sh\ncat '{}'\nexit {code}\n", answer.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    fn terms(words: &[&str]) -> Vec<String> {
+        words.iter().map(|word| word.to_string()).collect()
+    }
+
+    #[test]
+    fn ripgrep_matches_are_ranked_by_file_class_terms_and_hits() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let at = |rest: &str| format!("{}/{rest}\n", repo.display());
+        let long = "token ".repeat(60);
+        let output = [
+            at("locales/en.json"),
+            at("src/one.rs:1:only token here"),
+            at("src/all.rs:2:  token request "),
+            at("src/all.rs:9:token request login"),
+            at(&format!("src/two.rs:4:{long}request")),
+            at("src/unmatched.rs:5:nothing"),
+            at("src/bad.rs:x:token"),
+            "elsewhere/outside.rs:7:token\n".to_string(),
+        ]
+        .concat();
+        let rg = fake_ripgrep(dir.path(), &output, 0);
+        let words = terms(&["token", "request", "login"]);
+        let items = source_text_files_with_ripgrep(&repo, &words, 9, 1, rg.as_os_str());
+
+        let found: Vec<(&str, f64)> = items
+            .iter()
+            .map(|item| (item.target.as_str(), item.confidence))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("src/all.rs", 0.84),
+                ("src/two.rs", 0.78),
+                ("elsewhere/outside.rs", 0.70),
+                ("src/one.rs", 0.70),
+            ]
+        );
+        // The line with the most terms is kept, and long lines are cut.
+        assert_eq!(items[0].evidence["hit_count"], 2);
+        assert_eq!(items[0].evidence["line_refs"][0]["line"], 9);
+        let cut = items[1].evidence["line_refs"][0]["text"].as_str().unwrap();
+        assert_eq!(cut.chars().count(), 220);
+        let first = source_text_files_with_ripgrep(&repo, &words, 1, 1, rg.as_os_str());
+        assert_eq!(first.len(), 1);
+    }
+
+    #[test]
+    fn ripgrep_finding_nothing_is_not_a_reason_to_search_again() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.rs"), "fn token() {}\n").unwrap();
+        let words = terms(&["token"]);
+        let none = fake_ripgrep(dir.path(), "", 1);
+        assert!(
+            source_text_files_with_ripgrep(dir.path(), &words, 5, 5, none.as_os_str()).is_empty()
+        );
+        // Any other failure falls back to reading the files.
+        let broken = fake_ripgrep(dir.path(), "", 2);
+        let items = source_text_files_with_ripgrep(dir.path(), &words, 5, 5, broken.as_os_str());
+        assert_eq!(items[0].path.as_deref(), Some("a.rs"));
+        assert!(
+            source_text_files_with_ripgrep(dir.path(), &[], 5, 5, broken.as_os_str()).is_empty()
+        );
+        assert!(
+            source_text_files_with_ripgrep(dir.path(), &words, 0, 5, broken.as_os_str()).is_empty()
+        );
+    }
+
     fn temp_repo(prefix: &str) -> PathBuf {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

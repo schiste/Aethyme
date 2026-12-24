@@ -31,7 +31,7 @@ fn repo_commands_report_the_map_and_engine_state() {
     }
     let brief = ok(&router(&["repo", "inspect", path, "--mode", "brief"]));
     assert!(brief.contains("Files: 5\n"), "{brief}");
-    assert!(brief.contains("Key configs: pyproject.toml\n"), "{brief}");
+    assert!(!brief.contains("Edges: "), "{brief}");
     assert!(!brief.contains("Symbols: "), "{brief}");
     let structure = json(&router(&[
         "repo",

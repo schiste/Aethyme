@@ -249,5 +249,16 @@ fn task_and_context_commands_answer_from_the_store() {
         "--max-evidence-per-symbol",
         "1",
     ]));
-    assert!(boundary.to_string().contains("orphan_helper"), "{boundary}");
+    assert_eq!(boundary["query"]["scope"], "src/auth", "{boundary}");
+    // The blank root is dropped.
+    assert_eq!(
+        boundary["query"]["searched_roots"],
+        serde_json::json!(["src", "docs"])
+    );
+    assert!(
+        boundary["observability"]["degraded_reasons"]
+            .to_string()
+            .contains("language_support_limited_to_php"),
+        "{boundary}"
+    );
 }

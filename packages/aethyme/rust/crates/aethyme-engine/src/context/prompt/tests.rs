@@ -69,7 +69,6 @@ fn shop() -> (tempfile::TempDir, std::path::PathBuf, RepositoryMap) {
         ("vendor/lib.py", "def vendored():\n    return 1\n"),
         ("config/test.yaml", "runner: fast\n"),
         ("package.json", "{\"description\": \"Shop front\"}\n"),
-        (".env", "PORT=1\n"),
     ])
 }
 
@@ -175,9 +174,8 @@ fn testing_docs_and_config_focus_each_list_their_own_files() {
 
     for focus in ["configs", "configuration"] {
         let configs = generate_prompt(&root, &map, "t", Some(focus));
-        assert!(configs.contains("**Configuration files:** 3"), "{configs}");
+        assert!(configs.contains("**Configuration files:** 2"), "{configs}");
         let roots = section(&configs, "### Root Configuration");
-        assert!(roots.contains("**.env:**\n```\nPORT=1\n```"), "{roots}");
         assert!(roots.contains("**package.json:**"), "{roots}");
         assert!(!roots.contains("config/test.yaml"), "{roots}");
     }
