@@ -36,18 +36,9 @@ mod python_str;
 
 pub use dump::dumps_compact;
 pub use dump::dumps_indent2;
-use dump::push_item_separator;
-use dump::push_newline_indent;
-use dump::write_json_string;
 pub use float_repr::py_float_repr;
 use float_repr::py_json_float;
 pub use parse::loads;
-use parse::parse_array;
-use parse::parse_number;
-use parse::parse_object;
-use parse::parse_string;
-use parse::parse_value;
-use parse::skip_ws;
 pub use python_str::py_bool;
 
 /// An order-preserving JSON value.

@@ -1,7 +1,5 @@
 //! Writing the bridge block into an instructions file.
 
-use super::*;
-
 pub(crate) fn upsert_block(
     existing: &str,
     begin: &str,

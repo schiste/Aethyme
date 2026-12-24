@@ -1,7 +1,5 @@
 //! Glob matching of referenced paths.
 
-use super::*;
-
 pub(in crate::path_references) fn is_glob(path: &str) -> bool {
     path.contains(['*', '?', '['])
 }

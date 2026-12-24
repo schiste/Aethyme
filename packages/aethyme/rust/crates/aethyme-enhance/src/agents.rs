@@ -34,7 +34,6 @@ pub use overrides::load_agents_overrides;
 pub use overrides::validate_agents_overrides;
 pub use receipt::generated_policy_receipt;
 pub use receipt::is_unedited_generated_policy;
-use receipt::normalized_policy_body;
 pub use receipt::policy_sha256;
 pub use receipt::stamp_generated_policy;
 pub(crate) use reference::render_broker_reference;

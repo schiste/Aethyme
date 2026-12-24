@@ -53,6 +53,7 @@ pub use verdict::is_ok;
 pub use verdict::summarize;
 use verify::policy_receipt_body_is_intact;
 pub use verify::verify;
+#[cfg(test)]
 use verify::verify_policy_content;
 
 /// Settings file that gets MERGED rather than templated.

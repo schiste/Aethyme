@@ -1,7 +1,5 @@
 //! Which workspace root contains a path.
 
-use super::*;
-
 pub(in crate::onboarding) fn path_depth(path: &str) -> usize {
     if path == "." {
         0

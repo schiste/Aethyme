@@ -1,7 +1,5 @@
 //! Sort priorities of commands and entrypoints.
 
-use super::*;
-
 pub(in crate::onboarding) fn kind_priority(kind: &str) -> i32 {
     match kind {
         "install" => 0,

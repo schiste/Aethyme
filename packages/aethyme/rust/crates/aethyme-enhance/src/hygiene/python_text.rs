@@ -1,7 +1,5 @@
 //! Python's notions of whitespace and stripping.
 
-use super::*;
-
 /// Python `str.isspace()`-compatible whitespace test. `char::is_whitespace`
 /// covers the Unicode White_Space property (incl. U+0085); Python's
 /// `isspace` additionally treats the ASCII separator controls as space.

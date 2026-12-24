@@ -1,7 +1,5 @@
 //! Python's `repr` of a float.
 
-use super::*;
-
 /// Float rendering inside JSON: Python emits `NaN`/`Infinity` tokens.
 pub(in crate::pyjson) fn py_json_float(f: f64) -> String {
     if f.is_nan() {
