@@ -23,6 +23,14 @@ SWITCH = re.compile(
 )
 
 
+def full_rows(path):
+    """Allowed projections of the module that holds path, or was split into it."""
+    for module, allowed in FULL_ROWS.items():
+        if path == module or path.startswith(module.removesuffix(".rs") + "/"):
+            return allowed
+    return ()
+
+
 def layers(files):
     manifests = {
         p: tomllib.loads(b.decode())
@@ -81,7 +89,7 @@ def audit(files):
         for match in STAR.finditer(source):
             if any(
                 source.startswith(sql.encode(), match.start())
-                for sql in FULL_ROWS.get(path, ())
+                for sql in full_rows(path)
             ):
                 continue
             line = source.count(b"\n", 0, match.start()) + 1
@@ -97,6 +105,11 @@ def self_test():
     ]:
         if not list(audit({path: bad})):
             raise SystemExit(f"Unexpected workspace check pass for {bad!r}")
+    child = "aethyme-broker/src/store/pull_requests/gc_deletion.rs"
+    if list(audit({child: b"SELECT q.* FROM merge_queue q"})):
+        raise SystemExit("Allowed projection in a child module rejected")
+    if not list(audit({child: b"SELECT * FROM sessions"})):
+        raise SystemExit("Unprojected read in a child module accepted")
     if list(audit({path: b'SELECT count(*) FROM t; env::var_os("HOME").is_some()'})):
         raise SystemExit("Count or path presence rejected")
     pair = {

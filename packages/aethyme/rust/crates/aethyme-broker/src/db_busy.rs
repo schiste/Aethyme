@@ -28,6 +28,7 @@
 //!   command name (never a path or an id), and `broker_db_write_hold`, how
 //!   long this command held the write lock.
 
+use rusqlite::{Connection, TransactionBehavior, ffi};
 use std::cell::{Cell, RefCell};
 use std::os::raw::{c_int, c_uint, c_void};
 use std::path::{Path, PathBuf};
@@ -35,9 +36,48 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, TransactionBehavior, ffi};
-
+mod backoff;
+mod busy_errors;
+mod handler_install;
+mod holder_files;
+mod holder_hooks;
+mod holder_identity;
+mod holder_liveness;
+mod holder_parsing;
+mod holder_reports;
+mod holder_state;
 mod lock_priority;
+mod process_command;
+mod writer_holder;
+
+#[cfg(test)]
+use backoff::backoff;
+use backoff::busy_wait;
+#[cfg(test)]
+use busy_errors::is_busy;
+pub(crate) use busy_errors::with_busy_context;
+pub(crate) use handler_install::configure_writer;
+pub(crate) use handler_install::install_handler;
+use holder_files::MAX_HOLDER_RECORD_BYTES;
+use holder_files::remove_own_record;
+#[cfg(test)]
+use holder_files::remove_temporary_leftovers;
+use holder_files::sweep_temporary_records;
+use holder_files::write_holder;
+use holder_hooks::install_holder_hooks;
+pub(crate) use holder_identity::holder_path;
+use holder_identity::own_start;
+use holder_liveness::holder_process_matches;
+use holder_parsing::parse_holder;
+use holder_parsing::read_holder_bytes;
+pub(crate) use holder_reports::long_held_write_lock;
+use holder_reports::read_live_holder;
+pub(crate) use holder_reports::recorded_holder;
+use holder_reports::remove_record_file;
+use holder_state::HolderState;
+use process_command::process_command;
+use process_command::sanitize_label;
+pub(crate) use process_command::set_process_command;
 
 /// Longest a statement waits for another connection's lock before failing.
 /// Long enough to absorb ordinary contention between many agents, short
@@ -46,6 +86,7 @@ pub(crate) const BUSY_WAIT_BUDGET: Duration = Duration::from_secs(30);
 
 /// First retry delay; doubles per retry up to [`MAX_BACKOFF`].
 const FIRST_BACKOFF: Duration = Duration::from_millis(2);
+
 const MAX_BACKOFF: Duration = Duration::from_millis(250);
 
 /// Suffix of the holder record beside the database (`broker.db.writer`).
@@ -82,7 +123,9 @@ struct BusyTarget {
 
 /// SQLite constants used here (stable since 3.14 and 3.34).
 const TRACE_STMT: c_uint = 0x01;
+
 const TRACE_PROFILE: c_uint = 0x02;
+
 const TXN_WRITE: c_int = 2;
 
 /// A failure older than this is not attached to an error: it belongs to an
@@ -111,539 +154,6 @@ pub(crate) struct WriterHolder {
     pub(crate) since_ms: i64,
 }
 
-impl WriterHolder {
-    /// How the holder's command reads on a command line.
-    pub(crate) fn command_line(&self) -> String {
-        if self.command == "unknown" {
-            return "unknown command".to_owned();
-        }
-        format!("aethyme broker {}", self.command.replace('.', " "))
-    }
-
-    pub(crate) fn held_for(&self, now_ms: i64) -> Duration {
-        Duration::from_millis(u64::try_from(now_ms.saturating_sub(self.since_ms)).unwrap_or(0))
-    }
-
-    /// "pid 123 (`aethyme broker gc __trash-catchup`) for 42 s"
-    pub(crate) fn describe(&self, now_ms: i64) -> String {
-        format!(
-            "pid {} (`{}`) for {} s",
-            self.pid,
-            self.command_line(),
-            self.held_for(now_ms).as_secs()
-        )
-    }
-}
-
-/// Name the command this process runs, for holder records. `surface` is the
-/// command's metric surface, which carries no paths, ids or task text.
-pub(crate) fn set_process_command(surface: Option<String>) {
-    let slot = PROCESS_COMMAND.get_or_init(|| Mutex::new(None));
-    if let Ok(mut command) = slot.lock() {
-        *command = surface.map(|label| sanitize_label(&label));
-    }
-}
-
-fn process_command() -> String {
-    PROCESS_COMMAND
-        .get()
-        .and_then(|slot| slot.lock().ok().and_then(|command| command.clone()))
-        .unwrap_or_else(|| "unknown".to_owned())
-}
-
-fn sanitize_label(label: &str) -> String {
-    let cleaned: String = label
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-        .take(MAX_COMMAND_LABEL)
-        .collect();
-    if cleaned.is_empty() {
-        "unknown".to_owned()
-    } else {
-        cleaned
-    }
-}
-
-/// Install the bounded busy handler for the database at `db_path`. Every
-/// broker-database connection gets it, read-only ones included, and code
-/// that temporarily disables waiting (`busy_timeout(ZERO)` for a try-lock)
-/// restores it with this.
-pub(crate) fn install_handler(conn: &Connection, db_path: &Path) -> rusqlite::Result<()> {
-    let target: *const BusyTarget = busy_target(db_path);
-    // SAFETY: `handle` is this open connection's database handle, used only
-    // for this call. The context is a `'static` BusyTarget that is never
-    // freed, so SQLite may keep the pointer for the connection's life.
-    let rc = unsafe {
-        ffi::sqlite3_busy_handler(conn.handle(), Some(busy_callback), target as *mut c_void)
-    };
-    if rc == ffi::SQLITE_OK {
-        Ok(())
-    } else {
-        Err(rusqlite::Error::SqliteFailure(ffi::Error::new(rc), None))
-    }
-}
-
-fn busy_target(db_path: &Path) -> &'static BusyTarget {
-    let targets = BUSY_TARGETS.get_or_init(|| Mutex::new(Vec::new()));
-    let mut targets = match targets.lock() {
-        Ok(targets) => targets,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    if let Some(known) = targets.iter().find(|target| target.db_path == db_path) {
-        return known;
-    }
-    let target: &'static BusyTarget = Box::leak(Box::new(BusyTarget {
-        db_path: db_path.to_path_buf(),
-        holder_path: holder_path(db_path),
-    }));
-    targets.push(target);
-    target
-}
-
-unsafe extern "C" fn busy_callback(context: *mut c_void, count: c_int) -> c_int {
-    // SAFETY: the context was registered by `install_handler` and points to a
-    // leaked, never-freed BusyTarget.
-    let target = unsafe { &*(context as *const BusyTarget) };
-    let retry = std::panic::catch_unwind(|| busy_wait(count, target.holder_path.as_deref()))
-        .unwrap_or(false);
-    c_int::from(retry)
-}
-
-/// Configure a writable broker-database connection: the busy handler,
-/// `BEGIN IMMEDIATE` for every `transaction()`, and the holder record.
-pub(crate) fn configure_writer(conn: &mut Connection, db_path: &Path) -> rusqlite::Result<()> {
-    install_handler(conn, db_path)?;
-    conn.set_transaction_behavior(TransactionBehavior::Immediate);
-    if let Some(holder_path) = holder_path(db_path) {
-        install_holder_hooks(conn, holder_path);
-    }
-    Ok(())
-}
-
-/// Where the holder record of `db_path` lives, `None` for in-memory databases.
-pub(crate) fn holder_path(db_path: &Path) -> Option<PathBuf> {
-    let name = db_path.file_name()?.to_str()?;
-    if name.is_empty() || name == ":memory:" {
-        return None;
-    }
-    Some(db_path.with_file_name(format!("{name}{HOLDER_SUFFIX}")))
-}
-
-/// This process's start token, read once.
-fn own_start() -> Option<u64> {
-    static START: OnceLock<Option<u64>> = OnceLock::new();
-    *START.get_or_init(|| {
-        i32::try_from(std::process::id())
-            .ok()
-            .and_then(crate::gates::process_start_time)
-    })
-}
-
-/// Per-connection holder state shared by the hooks and the statement trace.
-/// Dropped when the connection closes (rusqlite drops its hooks first), which
-/// unregisters the trace and removes a record a transaction abandoned
-/// mid-way would otherwise leave behind.
-struct HolderState {
-    path: PathBuf,
-    /// The record written while this connection holds the write lock, and
-    /// when it was taken.
-    held: Mutex<Option<(WriterHolder, Instant)>>,
-    /// A statement is running: its commit is still ahead when the commit
-    /// hook fires, and the trace callback that follows it releases.
-    statement_running: AtomicBool,
-    priority: lock_priority::LockPriority,
-    /// The connection's `sqlite3*`, for the trace; 0 when none is registered.
-    db: usize,
-}
-
-impl HolderState {
-    /// Before a statement runs: one that may take the write lock does so at
-    /// an ordinary disk priority. Waiting for the lock sleeps, so a raise
-    /// during the wait costs nobody anything.
-    fn before_statement(&self, may_write: bool) {
-        self.statement_running.store(true, Ordering::Relaxed);
-        if may_write {
-            self.priority.raise();
-        }
-    }
-
-    /// After each statement: a connection that now holds the write lock
-    /// (`BEGIN IMMEDIATE` returned, or an implicit write is under way) records
-    /// itself before it does anything else; one that no longer holds it has
-    /// finished its commit and lets go of the record.
-    fn after_statement(&self) {
-        self.statement_running.store(false, Ordering::Relaxed);
-        if self.db == 0 {
-            return;
-        }
-        // SAFETY: `db` is the open connection whose statement just finished;
-        // the trace is unregistered before the connection closes.
-        let state =
-            unsafe { ffi::sqlite3_txn_state(self.db as *mut ffi::sqlite3, c"main".as_ptr()) };
-        if state == TXN_WRITE {
-            self.arm();
-        } else {
-            self.release(true);
-        }
-    }
-
-    /// The commit hook runs before the commit writes and syncs anything. The
-    /// statement that commits is still running, and [`Self::after_statement`]
-    /// releases when it is done; only a commit made by resetting a statement
-    /// (one whose rows were not read to the end) has no callback after it.
-    fn committing(&self) {
-        if !self.statement_running.load(Ordering::Relaxed) {
-            self.release(true);
-        }
-    }
-
-    fn arm(&self) {
-        let Ok(mut held) = self.held.lock() else {
-            return;
-        };
-        if held.is_some() {
-            return;
-        }
-        self.priority.raise();
-        let holder = WriterHolder {
-            pid: std::process::id(),
-            start: own_start(),
-            command: process_command(),
-            since_ms: crate::clock::epoch_ms(),
-        };
-        // Best effort: a failed record write must never fail the transaction.
-        if write_holder(&self.path, &holder).is_err() {
-            crate::phase_telemetry::add("broker_db_holder_record_failed", Duration::ZERO);
-        }
-        *held = Some((holder, Instant::now()));
-    }
-
-    /// Let go of the record and the raised priority. `measure` is off while
-    /// the connection closes, which may be during thread teardown.
-    fn release(&self, measure: bool) {
-        let held = self.held.lock().ok().and_then(|mut slot| slot.take());
-        if let Some((holder, _)) = &held {
-            remove_own_record(&self.path, holder);
-        }
-        let raised = self.priority.restore();
-        if let Some((_, since)) = held
-            && measure
-        {
-            crate::phase_telemetry::add_keyed(
-                "broker_db_write_hold",
-                if raised { "background" } else { "ordinary" },
-                since.elapsed(),
-            );
-            sweep_temporary_records(&self.path);
-        }
-    }
-}
-
-impl Drop for HolderState {
-    fn drop(&mut self) {
-        if self.db != 0 {
-            // SAFETY: rusqlite drops the hooks holding this state before it
-            // closes the connection, so `db` is still open here; clearing the
-            // trace keeps SQLite from calling into freed state.
-            unsafe {
-                ffi::sqlite3_trace_v2(self.db as *mut ffi::sqlite3, 0, None, std::ptr::null_mut());
-            }
-        }
-        self.release(false);
-    }
-}
-
-unsafe extern "C" fn trace_callback(
-    mask: c_uint,
-    context: *mut c_void,
-    statement: *mut c_void,
-    _detail: *mut c_void,
-) -> c_int {
-    // SAFETY: the context is the HolderState that registered this trace
-    // and unregisters it in its Drop, so it is alive here.
-    let state = unsafe { &*(context as *const HolderState) };
-    let observed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if mask & TRACE_STMT != 0 {
-            // SAFETY: for this event SQLite passes the prepared statement
-            // that is about to run. `BEGIN IMMEDIATE` is not read-only.
-            let read_only =
-                unsafe { ffi::sqlite3_stmt_readonly(statement as *mut ffi::sqlite3_stmt) } != 0;
-            state.before_statement(!read_only);
-        } else if mask & TRACE_PROFILE != 0 {
-            state.after_statement();
-        }
-    }));
-    observed.unwrap_or(());
-    0
-}
-
-fn install_holder_hooks(conn: &Connection, path: PathBuf) {
-    // SAFETY: only the handle's address is kept; it is used while the
-    // connection is open (see HolderState::drop).
-    let db = unsafe { conn.handle() } as usize;
-    let state = Arc::new(HolderState {
-        path,
-        held: Mutex::new(None),
-        statement_running: AtomicBool::new(false),
-        priority: lock_priority::LockPriority::default(),
-        db,
-    });
-    let context = Arc::as_ptr(&state) as *mut c_void;
-    // SAFETY: `context` stays valid until HolderState::drop, which clears
-    // this trace first.
-    unsafe {
-        ffi::sqlite3_trace_v2(
-            db as *mut ffi::sqlite3,
-            TRACE_STMT | TRACE_PROFILE,
-            Some(trace_callback),
-            context,
-        );
-    }
-    // A changed row means this connection holds the write lock until the
-    // transaction ends. Only the main database takes that lock.
-    let on_update = Arc::clone(&state);
-    conn.update_hook(Some(
-        move |_action: rusqlite::hooks::Action, database: &str, _table: &str, _row: i64| {
-            if database == "main" {
-                on_update.arm();
-            }
-        },
-    ));
-    let on_commit = Arc::clone(&state);
-    conn.commit_hook(Some(move || {
-        on_commit.committing();
-        false
-    }));
-    conn.rollback_hook(Some(move || state.release(true)));
-}
-
-/// Largest holder record read back; a real one is under 200 bytes.
-const MAX_HOLDER_RECORD_BYTES: u64 = 4096;
-
-/// Distinguishes this process's temporary record files.
-static HOLDER_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
-/// When this process last swept leftover temporary record files.
-static LAST_TEMP_SWEEP_MS: AtomicI64 = AtomicI64::new(0);
-
-/// A temporary record file older than this was left by a writer that died
-/// between creating and renaming it.
-const TEMP_LEFTOVER_AGE: Duration = Duration::from_secs(60);
-
-/// Remove `<record>.*.tmp` files older than [`TEMP_LEFTOVER_AGE`], at most
-/// once a minute per process. Lists a directory, so never under the lock.
-fn sweep_temporary_records(path: &Path) {
-    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-        return;
-    };
-    let now_ms = crate::clock::epoch_ms();
-    let last = LAST_TEMP_SWEEP_MS.load(Ordering::Relaxed);
-    let interval = i64::try_from(TEMP_LEFTOVER_AGE.as_millis()).unwrap_or(i64::MAX);
-    if now_ms.saturating_sub(last) < interval
-        || LAST_TEMP_SWEEP_MS
-            .compare_exchange(last, now_ms, Ordering::AcqRel, Ordering::Relaxed)
-            .is_err()
-    {
-        return;
-    }
-    remove_temporary_leftovers(path, name);
-}
-
-fn remove_temporary_leftovers(path: &Path, name: &str) {
-    let Some(directory) = path.parent() else {
-        return;
-    };
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return;
-    };
-    let prefix = format!("{name}.");
-    for entry in entries.flatten() {
-        let file_name = entry.file_name();
-        let Some(file_name) = file_name.to_str() else {
-            continue;
-        };
-        if !file_name.starts_with(&prefix) || !file_name.ends_with(".tmp") {
-            continue;
-        }
-        let old = entry
-            .metadata()
-            .and_then(|metadata| metadata.modified())
-            .ok()
-            .and_then(|modified| modified.elapsed().ok())
-            .is_some_and(|age| age >= TEMP_LEFTOVER_AGE);
-        if old && entry.file_type().is_ok_and(|kind| kind.is_file()) {
-            remove_record_file(&entry.path());
-        }
-    }
-}
-
-/// Write the record to a fresh private file beside it and rename that into
-/// place. Nothing at the record's name is ever opened for writing, so a
-/// symlink planted there is replaced, not followed.
-fn write_holder(path: &Path, holder: &WriterHolder) -> std::io::Result<()> {
-    use std::io::Write as _;
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| std::io::Error::other("holder record path has no name"))?;
-    let sequence = HOLDER_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let temporary = path.with_file_name(format!("{name}.{}.{sequence}.tmp", std::process::id()));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-    }
-    let written = options.open(&temporary).and_then(|mut file| {
-        file.write_all(serde_json::to_string(holder)?.as_bytes())?;
-        std::fs::rename(&temporary, path)
-    });
-    if written.is_err() {
-        remove_record_file(&temporary);
-    }
-    written
-}
-
-/// Remove the record of a released lock, unless the next writer already
-/// replaced it with its own.
-fn remove_own_record(path: &Path, own: &WriterHolder) {
-    let recorded = read_holder_bytes(path).and_then(|bytes| parse_holder(&bytes));
-    if recorded.is_none_or(|holder| holder == *own) {
-        remove_record_file(path);
-    }
-}
-
-/// Remove a holder record (or its temporary file); an absent file is fine,
-/// any other failure is counted, never fatal to the transaction.
-fn remove_record_file(path: &Path) {
-    if let Err(error) = std::fs::remove_file(path)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        crate::phase_telemetry::add("broker_db_holder_record_failed", Duration::ZERO);
-    }
-}
-
-/// The recorded write-lock holder of `db_path`, if its record names a live
-/// process. A record left by a process that died is ignored.
-pub(crate) fn recorded_holder(db_path: &Path) -> Option<WriterHolder> {
-    read_live_holder(&holder_path(db_path)?)
-}
-
-/// How long a write lock must be held before `broker status` reports it:
-/// shorter holds are ordinary traffic, not something to act on.
-const STATUS_REPORT_AFTER: Duration = Duration::from_secs(5);
-
-/// A write lock held long enough for `broker status` to report.
-#[derive(Clone, Debug, serde::Serialize)]
-pub(crate) struct LongHeldWriteLock {
-    pub(crate) pid: u32,
-    pub(crate) command: String,
-    pub(crate) held_ms: u64,
-    pub(crate) message: String,
-}
-
-/// The recorded write-lock holder of `db_path` when it has held the lock for
-/// at least [`STATUS_REPORT_AFTER`]. Reads one small file; takes no lock.
-pub(crate) fn long_held_write_lock(db_path: &Path) -> Option<LongHeldWriteLock> {
-    let holder = recorded_holder(db_path)?;
-    let now_ms = crate::clock::epoch_ms();
-    let held = holder.held_for(now_ms);
-    (held >= STATUS_REPORT_AFTER).then(|| LongHeldWriteLock {
-        pid: holder.pid,
-        message: format!("Database write lock held by {}.", holder.describe(now_ms)),
-        command: holder.command,
-        held_ms: u64::try_from(held.as_millis()).unwrap_or(u64::MAX),
-    })
-}
-
-fn read_live_holder(path: &Path) -> Option<WriterHolder> {
-    let holder = parse_holder(&read_holder_bytes(path)?)?;
-    holder_process_matches(&holder).then_some(holder)
-}
-
-/// The record's process is the one running now: alive, and, when the record
-/// carries a start token, started at that same time (not a reused pid).
-fn holder_process_matches(holder: &WriterHolder) -> bool {
-    if !process_alive(holder.pid) {
-        return false;
-    }
-    match holder.start {
-        Some(recorded) => {
-            i32::try_from(holder.pid)
-                .ok()
-                .and_then(crate::gates::process_start_time)
-                == Some(recorded)
-        }
-        None => true,
-    }
-}
-
-/// The record's bytes, only from a private regular file this user owns, not
-/// through a symlink, and at most [`MAX_HOLDER_RECORD_BYTES`].
-fn read_holder_bytes(path: &Path) -> Option<Vec<u8>> {
-    use std::io::Read as _;
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
-    }
-    let file = options.open(path).ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        // SAFETY: geteuid takes no arguments and cannot fail.
-        let euid = unsafe { libc::geteuid() };
-        if metadata.uid() != euid || metadata.mode() & 0o022 != 0 || metadata.nlink() != 1 {
-            return None;
-        }
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_HOLDER_RECORD_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    (bytes.len() as u64 <= MAX_HOLDER_RECORD_BYTES).then_some(bytes)
-}
-
-/// A record is accepted only when every field is one this module writes:
-/// its command must already be a clean label, so nothing read from the file
-/// (escape sequences, control characters, paths) reaches an error or status.
-fn parse_holder(bytes: &[u8]) -> Option<WriterHolder> {
-    let holder: WriterHolder = serde_json::from_slice(bytes).ok()?;
-    let valid = holder.pid > 0
-        && holder.since_ms > 0
-        && !holder.command.is_empty()
-        && holder.command.len() <= MAX_COMMAND_LABEL
-        && sanitize_label(&holder.command) == holder.command;
-    valid.then_some(holder)
-}
-
-#[cfg(unix)]
-fn process_alive(pid: u32) -> bool {
-    crate::blockers::process_alive(i64::from(pid))
-}
-
-#[cfg(not(unix))]
-fn process_alive(_pid: u32) -> bool {
-    true
-}
-
-fn budget() -> Duration {
-    #[cfg(test)]
-    if let Some(budget) = TEST_BUDGET.with(Cell::get) {
-        return budget;
-    }
-    BUSY_WAIT_BUDGET
-}
-
 /// Run `f` with a shorter wait budget on this thread (tests only).
 #[cfg(test)]
 pub(crate) fn with_test_budget<T>(budget: Duration, f: impl FnOnce() -> T) -> T {
@@ -651,133 +161,6 @@ pub(crate) fn with_test_budget<T>(budget: Duration, f: impl FnOnce() -> T) -> T 
     let result = f();
     TEST_BUDGET.with(|slot| slot.set(previous));
     result
-}
-
-/// A pseudo-random factor in [0.5, 1.5), so waiters that collided once do
-/// not retry in lockstep.
-fn jitter(delay: Duration) -> Duration {
-    let next = JITTER_STATE.with(|state| {
-        let mut x = state.get();
-        if x == 0 {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.subsec_nanos() as u64)
-                .unwrap_or(0);
-            x = nanos ^ (u64::from(std::process::id()) << 32) ^ 0x9E37_79B9_7F4A_7C15;
-        }
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        state.set(x);
-        x
-    });
-    let factor_permille = 500 + next % 1000;
-    delay * u32::try_from(factor_permille).unwrap_or(1000) / 1000
-}
-
-fn backoff(count: i32) -> Duration {
-    let shift = u32::try_from(count.clamp(0, 16)).unwrap_or(0);
-    let base = FIRST_BACKOFF
-        .checked_mul(1u32 << shift)
-        .unwrap_or(MAX_BACKOFF)
-        .min(MAX_BACKOFF);
-    jitter(base).max(Duration::from_millis(1))
-}
-
-/// SQLite calls this while another connection holds a lock this statement
-/// needs; `count` is how often it already did for the same locking event.
-/// Returning `true` retries, `false` fails the statement with SQLITE_BUSY.
-/// `holder_path` is the record of this connection's own database.
-fn busy_wait(count: i32, holder_path: Option<&Path>) -> bool {
-    let now = Instant::now();
-    let holder_of_this_database = || holder_path.and_then(read_live_holder);
-    let started = WAIT_STARTED.with(|slot| match slot.get() {
-        Some(started) if count > 0 => started,
-        _ => {
-            slot.set(Some(now));
-            now
-        }
-    });
-    if count == 0 {
-        // A new wait: an earlier failure no error claimed is stale now.
-        LAST_FAILURE.with(|slot| slot.borrow_mut().take());
-        let holder = holder_of_this_database().map(|holder| holder.command);
-        WAIT_HOLDER.with(|slot| *slot.borrow_mut() = holder);
-    }
-    let waited = now.saturating_duration_since(started);
-    let budget = budget();
-    if waited >= budget {
-        WAIT_STARTED.with(|slot| slot.set(None));
-        let holder = holder_of_this_database();
-        crate::phase_telemetry::add("broker_db_busy_failure", Duration::ZERO);
-        LAST_FAILURE.with(|slot| {
-            *slot.borrow_mut() = Some(BusyFailure {
-                waited,
-                holder,
-                at: Instant::now(),
-            });
-        });
-        return false;
-    }
-    let delay = backoff(count).min(budget.saturating_sub(waited));
-    std::thread::sleep(delay);
-    crate::phase_telemetry::add("broker_db_busy_wait", delay);
-    crate::phase_telemetry::add("broker_db_busy_retry", Duration::ZERO);
-    let holder = WAIT_HOLDER.with(|slot| slot.borrow().clone());
-    crate::phase_telemetry::add_keyed(
-        "broker_db_busy_wait_by_holder",
-        holder.as_deref().unwrap_or("unrecorded"),
-        delay,
-    );
-    true
-}
-
-fn is_busy(error: &rusqlite::Error) -> bool {
-    matches!(
-        error.sqlite_error_code(),
-        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
-    )
-}
-
-/// Attach the wait that just failed to a busy error, when the error is
-/// created: how long this thread waited and who held the write lock of that
-/// connection's database. The failure is consumed, so a later busy error on
-/// this thread never reports it again. Other errors pass through unchanged.
-pub(crate) fn with_busy_context(error: rusqlite::Error) -> rusqlite::Error {
-    if !is_busy(&error) {
-        return error;
-    }
-    let Some(failure) = LAST_FAILURE.with(|slot| slot.borrow_mut().take()) else {
-        return error;
-    };
-    if failure.at.elapsed() > FAILURE_FRESHNESS {
-        return error;
-    }
-    match error {
-        rusqlite::Error::SqliteFailure(code, message) => {
-            let base = message.unwrap_or_else(|| code.to_string());
-            rusqlite::Error::SqliteFailure(
-                code,
-                Some(format!("{base}{}", describe_failure(&failure))),
-            )
-        }
-        other => other,
-    }
-}
-
-fn describe_failure(failure: &BusyFailure) -> String {
-    let mut context = format!(" after waiting {} s", failure.waited.as_secs());
-    match &failure.holder {
-        Some(holder) => {
-            context.push_str("; database write lock held by ");
-            context.push_str(&holder.describe(crate::clock::epoch_ms()));
-        }
-        None => context.push_str(
-            "; the write-lock holder was not recorded (an older aethyme, or a connection \
-             outside the broker)",
-        ),
-    }
-    context
 }
 
 #[cfg(test)]

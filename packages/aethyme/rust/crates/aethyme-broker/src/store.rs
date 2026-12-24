@@ -2939,7 +2939,6 @@ mod open;
 pub(crate) use open::SessionCheckoutRow;
 mod pull_requests;
 mod queue;
-#[path = "store/repository_binding.rs"]
 pub(crate) mod repository_binding;
 pub(crate) mod repository_identity;
 mod resource_owners;

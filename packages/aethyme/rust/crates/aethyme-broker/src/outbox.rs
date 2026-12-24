@@ -6,6 +6,11 @@
 
 use crate::{DeliveryCompletion, DeliveryStatus};
 
+mod claim_state;
+
+pub(crate) use claim_state::claim_is_current;
+pub(crate) use claim_state::completion_state;
+
 /// How many times one delivery may be attempted before a retry dead-letters it.
 ///
 /// A claim counts as an attempt. Retry delay grows 15s, 30s, 60s, 120s, 240s,
@@ -51,39 +56,6 @@ pub(crate) fn completion_update_statement(table: OutboxTable) -> String {
         "UPDATE {}\n         SET status = ?2, claimed_by = NULL, claim_expires_at = NULL,\n             last_error_code = ?3, delivered_at = ?4, updated_at = ?5\n         WHERE id = ?1 AND status = 'claimed' AND generation = ?6 AND claimed_by = ?7",
         table.sql_name()
     )
-}
-
-/// Whether a worker still owns the exact, unexpired generation it claimed.
-pub(crate) fn claim_is_current(
-    status: DeliveryStatus,
-    claimed_by: Option<&str>,
-    current_generation: i64,
-    claim_expires_at: Option<i64>,
-    worker: &str,
-    generation: i64,
-    now_ms: i64,
-) -> bool {
-    status == DeliveryStatus::Claimed
-        && claimed_by == Some(worker)
-        && current_generation == generation
-        && claim_expires_at.is_some_and(|expires_at| expires_at > now_ms)
-}
-
-/// The terminal/pending state after one fenced completion, including the
-/// attempt cap that dead-letters a delivery after its final retry.
-pub(crate) fn completion_state(
-    completion: DeliveryCompletion,
-    attempt_count: i64,
-    now_ms: i64,
-) -> (DeliveryStatus, Option<i64>) {
-    match completion {
-        DeliveryCompletion::Delivered => (DeliveryStatus::Delivered, Some(now_ms)),
-        DeliveryCompletion::Retry if attempt_count >= MAX_DELIVERY_ATTEMPTS => {
-            (DeliveryStatus::Failed, None)
-        }
-        DeliveryCompletion::Retry => (DeliveryStatus::Pending, None),
-        DeliveryCompletion::Failed => (DeliveryStatus::Failed, None),
-    }
 }
 
 #[cfg(test)]
