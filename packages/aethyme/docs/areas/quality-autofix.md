@@ -16,11 +16,15 @@ Area: `aethyme-quality/src/fix/` (`patch`, `safety`) and `autofix_cli`.
   gate refuses, and leaves that branch checked out.
 - Files judged generated are dropped. That rule and the risk patterns match the
   absolute path, so a parent directory named `build` or `api` affects all files.
-- The fixers walk the whole directory, tracked or not, `vendor/` included;
-  only the safety rules drop files.
-- A patch is written only while the file still holds what it was computed from.
+- The link, selector, i18n and format fixers walk the whole directory, tracked
+  or not, `vendor/` included, and leave exclusion to the safety rules; the docs
+  fixer also skips `vendor`, `target` and similar. Symlinked files are skipped.
+- A patch is written only while the file still holds what it was computed from,
+  and not through a symlink or outside the repository.
+- Today a file with `\r\n` endings fails to apply: the fixer reads it with line
+  endings translated and apply compares the raw text. No test covers this.
 
-Proof: tests in `fix/patch.rs`, for example
-`one_risky_patch_blocks_the_whole_batch`; in `fix/github.rs`,
-`pr_mode_refuses_risky_patches_and_writes_nothing`.
+Proof: `saying_yes_without_skip_approval_still_writes_nothing` in
+`autofix_cli.rs`; `one_risky_patch_blocks_the_whole_batch` in `fix/patch.rs`;
+`pr_mode_refuses_risky_patches_and_writes_nothing` in `fix/github.rs`.
 Detail: module comment of `fix/github.rs`.

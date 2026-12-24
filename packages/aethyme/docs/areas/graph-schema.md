@@ -4,27 +4,35 @@ Last Updated: 2026-12-24
 
 ## Variant order is the wire format
 
-Fragments are bincode, so `NodeKind` and `EdgeKind` are stored by position: a
-variant added anywhere but the end of the enum shifts every later tag.
+Fragments are bincode, so `Node` and `EdgeAttributes` variants are stored by
+position: one added anywhere but the end of its enum shifts every later tag.
 
-Area: `aethyme-graph-schema/src/kinds.rs` and `edges.rs`.
+Area: `aethyme-graph-schema/src/node.rs`, `edge_struct/attributes.rs`,
+`kinds.rs` and `edges.rs`.
 
 - The same positional encoding covers the other enums and struct fields that a
   fragment holds. A shape change is a format change for stored fragments.
+- The comments in `kinds.rs` say to append at the end of a category group. For a
+  group that is not last, that is mid-enum.
 - A fragment carries `Fragment::SCHEMA_VERSION`; a reader refuses any other.
-- The discriminant tests compare tags with `ALL_NODE_KINDS` and
-  `ALL_EDGE_KINDS`, so they pass if the list is reordered with the enum.
+- No test pins the order of `Node` or `EdgeAttributes`, though a comment on
+  `Node` says `tests/node_enum.rs` does. The discriminant tests only compare
+  `NodeKind` and `EdgeKind` with their `ALL_*` lists.
 
-Proof: `aethyme-graph-schema/tests/determinism.rs`,
-`node_kind_discriminants_match_all_node_kinds_index`.
-Detail: `docs/architecture/graph-schema.md`.
+Proof: none for the variant order; `tests/determinism.rs` covers the `NodeKind`
+and `EdgeKind` encodings only.
+Detail: comments on `Node` in `node.rs`.
 
 ## Node identity
 
-A `NodeId` hashes repo, file path, symbol name and kind name, not the body: a
-rename or move makes a new ID, and renaming a kind's name re-keys its nodes.
+A `NodeId` hashes repo, path, kind name and symbol name, so renames re-key it.
+Some names embed a line (`DocSection`, `Comment`), so edits above them re-key
+those too.
 
-Area: `aethyme-graph-schema/src/identity.rs` and `identity/`.
+Area: `aethyme-graph-schema/src/identity.rs`, `identity/` and the node types
+that build symbol names.
+
+- A `Comment` name also holds a hash of its text.
 
 - Inputs are length-prefixed BLAKE3, truncated to 128 bits.
 - Definitions that share all four inputs get one ID; `Fragment::new` keeps one.
@@ -34,4 +42,5 @@ Area: `aethyme-graph-schema/src/identity.rs` and `identity/`.
 Proof: `aethyme-graph-schema/tests/identity.rs`, for example
 `same_inputs_produce_same_node_id` and
 `concatenation_attacks_are_distinguished_by_length_prefix`.
+No cited test shows what an edit to a body or to the lines above does.
 Detail: module comment of `identity.rs`.

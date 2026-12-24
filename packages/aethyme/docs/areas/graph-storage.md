@@ -4,11 +4,13 @@ Last Updated: 2026-12-24
 
 ## Who may write the graph
 
-Graph writes are refused in a linked worktree, a broker-managed checkout or one
-holding `.aethyme/broker.db`; generate in an isolated clone. An environment
-variable cannot lift the refusal.
+Direct graph writers refuse a linked worktree, a broker-managed checkout or one
+with `.aethyme/broker.db`; only the reviewed `aethyme graph refresh` writes
+there. Otherwise use an isolated clone.
 
-Area: `aethyme-graph-storage/src/write_guard.rs` and `disk.rs`.
+Area: `aethyme-graph-storage/src/write_guard*` and `disk*`.
+
+- No environment variable lifts the refusal. No cited test asserts that.
 
 - Fragment, index shard, manifest and bootstrap writes all check first.
 - Output paths may not leave the repository or pass through a symlink.

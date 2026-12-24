@@ -4,10 +4,15 @@ Last Updated: 2026-12-24
 
 ## Reading a published quote
 
-A published quote is checked against its file on each read: moved text gets
-new lines, and changed or unreadable text is withheld, never served as current.
+`search`, `read`, `brief` and automatic delivery check a quote against its file
+and withhold changed text. Today `export` and editorial `inspect` return the
+stored text unchecked.
 
-Area: `aethyme-engine/src/explore/knowledge/freshness.rs` and its callers.
+Area: `aethyme-engine/src/explore/knowledge/freshness.rs`, its callers, and
+`explore/knowledge/collections.rs` for `export`.
+
+- Where the check runs, moved text gets new lines, and unreadable text is
+  withheld like changed text.
 
 - Only cited rows that quote a source file are checked. A link in the path, a
   missing file or one over 1 MiB reads as `changed`.
@@ -19,6 +24,7 @@ Area: `aethyme-engine/src/explore/knowledge/freshness.rs` and its callers.
 Proof: `explore/knowledge/freshness/tests.rs`,
 `moved_text_is_followed_and_changed_text_is_withheld`;
 `knowledge_service/switch/tests.rs`.
+No cited test covers "never grants writes" or the unchecked `export`.
 Detail: `knowledge_service/switch.rs`.
 
 ## Publishing quotes the commit
@@ -31,8 +37,9 @@ catalogue store in `aethyme-graph-storage/src/knowledge*`.
 
 - It runs curation in a throwaway clone and copies the result back, manifest
   last, under a writer lock that does not wait: a second writer must retry.
-- A passage that only moved, once and whole, follows its text. A changed or
-  repeated one is listed under `needs_decision`.
+- A passage that only moved, once and whole, follows its text. One that
+  changed, or moved and now appears more than once, is listed under
+  `needs_decision`.
 - A selection that would reword an approved record is refused.
 - It refuses the broker-managed main checkout. Use a session worktree.
 - `knowledge coverage` writes nothing and needs no switch. A file counts only
