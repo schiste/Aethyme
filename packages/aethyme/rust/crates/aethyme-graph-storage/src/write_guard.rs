@@ -1,9 +1,14 @@
 //! Canonical graph publication belongs to the reviewed CLI refresh transaction.
 //! Standalone producers may write only in isolated repositories. This is a
 //! coordination fence, not protection against hostile same-user filesystem races.
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::path::{Component, Path};
+use std::fs;
+use std::io;
+use std::path::Path;
+
+mod marker;
+mod output;
+pub use marker::mark_broker_managed_graph;
+pub(crate) use output::ensure_output_path;
 
 /// A deny-only marker in Git's common metadata survives broker DB overrides.
 pub const BROKER_MANAGED_GRAPH_MARKER: &str = "aethyme-broker-managed-graph-v1";
@@ -15,39 +20,6 @@ fn refused(reason: &str) -> io::Error {
             "canonical graph write refused: {reason}; use the reviewed `aethyme graph refresh` workflow"
         ),
     )
-}
-
-/// Record that this Git common directory belongs to a mutable broker. This
-/// operation only adds a restriction; it never grants a producer write access.
-/// Snapshot opens must not call it. Marker contents are diagnostic, not authority.
-pub fn mark_broker_managed_graph(git_common_dir: &Path) -> io::Result<()> {
-    let common = git_common_dir.canonicalize()?;
-    let marker = common.join(BROKER_MANAGED_GRAPH_MARKER);
-    match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&marker)
-    {
-        Ok(mut file) => {
-            file.write_all(b"aethyme-broker-managed-graph/v1\n")?;
-            file.sync_all()?;
-            // Opening/syncing a directory through std is not portable to
-            // Windows. The marker file itself is flushed on every platform;
-            // directory-entry durability is additionally requested on Unix.
-            #[cfg(unix)]
-            fs::File::open(&common)?.sync_all()?;
-            Ok(())
-        }
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            let metadata = fs::symlink_metadata(marker)?;
-            if metadata.is_file() && !metadata.file_type().is_symlink() {
-                Ok(())
-            } else {
-                Err(refused("managed-graph marker is not a regular file"))
-            }
-        }
-        Err(error) => Err(error),
-    }
 }
 
 fn exists_without_following(path: &Path) -> io::Result<bool> {
@@ -105,39 +77,6 @@ pub fn ensure_isolated_graph_write(repo_root: &Path) -> io::Result<()> {
 pub fn ensure_graph_write_target(repo_root: &Path, target: &Path) -> io::Result<()> {
     ensure_isolated_graph_write(repo_root)?;
     ensure_output_path(repo_root, target)
-}
-
-/// Check each existing output component without following symbolic links.
-/// Recheck immediately before each filesystem mutation. This does not promise
-/// atomic exclusion against an uncooperative process replacing a parent path.
-pub(crate) fn ensure_output_path(repo_root: &Path, target: &Path) -> io::Result<()> {
-    let relative = target
-        .strip_prefix(repo_root)
-        .map_err(|_| refused("output escapes repository"))?;
-    let mut path = repo_root.canonicalize()?;
-    let components = relative.components().collect::<Vec<_>>();
-    if components.len() > 1024 {
-        return Err(refused("output path exceeds component budget"));
-    }
-    for (index, component) in components.iter().enumerate() {
-        let Component::Normal(name) = component else {
-            return Err(refused("output path contains a non-normal component"));
-        };
-        path.push(name);
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) => {
-                if metadata.file_type().is_symlink()
-                    || (index + 1 < components.len() && !metadata.is_dir())
-                    || (index + 1 == components.len() && !metadata.is_file() && !metadata.is_dir())
-                {
-                    return Err(refused("output path contains a link or unsupported file"));
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
