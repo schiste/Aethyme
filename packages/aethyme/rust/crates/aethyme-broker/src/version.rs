@@ -77,13 +77,13 @@ impl VersionDriftStatus {
 }
 
 pub fn current_binary_build() -> BinaryBuild {
+    let identity = aethyme_engine::build_identity::current();
+    let revision = non_empty(Some(identity.revision.as_str()));
     BinaryBuild {
         version: env!("CARGO_PKG_VERSION").to_string(),
-        revision: non_empty(option_env!("AETHYME_BROKER_GIT_REVISION"))
-            .or_else(|| non_empty(option_env!("AETHYME_BROKER_GIT_DESCRIBE"))),
-        describe: non_empty(option_env!("AETHYME_BROKER_GIT_REVISION"))
-            .or_else(|| non_empty(option_env!("AETHYME_BROKER_GIT_DESCRIBE"))),
-        commit: non_empty(option_env!("AETHYME_BROKER_GIT_COMMIT")),
+        describe: revision.clone(),
+        revision,
+        commit: non_empty(Some(identity.commit.as_str())),
         path: std::env::current_exe()
             .ok()
             .map(|path| path.to_string_lossy().into_owned()),

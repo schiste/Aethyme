@@ -83,7 +83,7 @@ From packages/aethyme, run the synthetic controls before tests.
 
 ```sh
 sh scripts/test-knowledge-coverage.sh
-scripts/with-host-capacity.sh --units 2 -- cargo test --manifest-path rust/Cargo.toml -j1 -p aethyme-engine --lib phase_spans -- --test-threads=1
+scripts/with-host-capacity.sh --units 2 -- cargo test --manifest-path rust/Cargo.toml -j1 -p aethyme-engine-core --lib phase_spans -- --test-threads=1
 /usr/bin/time -l jq -Rn -f scripts/knowledge-coverage.jq < "$PLAYGROUND/.aethyme/logs/command-metrics.jsonl"
 ```
 

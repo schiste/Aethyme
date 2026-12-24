@@ -1,5 +1,6 @@
-//! Build script captures source identity so engine diagnostics can identify
-//! the exact checkout used to build the library.
+//! Build script captures source identity so `aethyme-engine-cli` can identify
+//! the exact checkout it was built from. The library is a separate package
+//! (src/Cargo.toml) because this script reruns at every commit.
 
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};

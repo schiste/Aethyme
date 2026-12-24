@@ -29,6 +29,8 @@
 # source module selects the library (or the main binary for a bin-only
 # package), an explicit binary/test root selects that target, and shared
 # integration modules select the package's declared it suite if present.
+# A library package may keep its manifest beside its sources (the engine's
+# src/Cargo.toml); its modules are then relative to the package itself.
 # Crate roots and shared test support are handled by the push and release
 # tiers and the always-run tests.
 #
@@ -93,8 +95,10 @@ jq -r --arg root "$root/" --arg changed "$changed" --slurpfile data "$data" '
       | $p.tests as $tests
       | [$tests[] | select(.src == $path)] as $exact
       | if ($exact | length) > 0 then
-          $exact[] | select(.src != ($dir + "src/lib.rs") and .src != ($dir + "src/main.rs"))
+          $exact[] | select(.src != ($dir + "src/lib.rs") and .src != ($dir + "src/main.rs") and .src != ($dir + "lib.rs"))
           | {b, m: "*"}
+        elif any($tests[]; .kind == "lib" and .src == ($dir + "lib.rs")) then
+          $tests[] | select(.kind == "lib") | {b, m: ($rel | source_module)} | select(.m != "bin")
         elif $rel | startswith("src/bin/") then
           ($dir + "src/bin/" + ($rel | ltrimstr("src/bin/") | split("/")[0]) + "/main.rs") as $entry
           | $tests[] | select(.kind == "bin" and .src == $entry) | {b, m: "*"}

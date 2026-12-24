@@ -160,7 +160,7 @@ Run serial tests from packages/aethyme
 
 ```sh
 scripts/with-host-capacity.sh --units 2 -- cargo test --manifest-path rust/Cargo.toml -j1 -p aethyme-producers --lib native -- --test-threads=1
-scripts/with-host-capacity.sh --units 2 -- cargo test --manifest-path rust/Cargo.toml -j1 -p aethyme-engine --lib explore::knowledge -- --test-threads=1
+scripts/with-host-capacity.sh --units 2 -- cargo test --manifest-path rust/Cargo.toml -j1 -p aethyme-engine-core --lib explore::knowledge -- --test-threads=1
 ```
 
 M0 command span names are knowledge_snapshot, knowledge_visibility,

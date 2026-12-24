@@ -56,6 +56,21 @@ That violates cardinal rule 2.
   playground identifier appears in engine source. Add new playground
   identifiers to its list when a playground is enrolled.
 
+## Test environment
+
+The gate, the release fast gate and session preparation build `.venv` with one
+command, which installs only the hash-locked `requirements-dev.txt`:
+
+```sh
+cd packages/aethyme-eval
+sh scripts/ensure-venv.sh
+PYTHONPATH=src .venv/bin/python -m pytest -q tests
+```
+
+To change a dependency, edit `pyproject.toml`, then regenerate the lock with the
+command in the first lines of `requirements-dev.txt`. Only regeneration needs
+`uv`. The next run rebuilds `.venv`.
+
 ## Unattended agent runs
 
 `aethyme-eval run <suite.toml>` runs real agents against throwaway task
