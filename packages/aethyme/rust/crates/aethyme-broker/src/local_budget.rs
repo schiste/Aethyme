@@ -37,6 +37,7 @@ use accounting::guard;
 use accounting::rows;
 use accounting::sum;
 use authorization::ObjectiveRecord;
+#[cfg(test)]
 use authorization::ProjectRecord;
 pub use authorization::authorize_objective;
 pub use authorization::configure_project;

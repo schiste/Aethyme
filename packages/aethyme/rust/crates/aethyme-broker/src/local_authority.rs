@@ -37,8 +37,6 @@ pub use late_outcomes::record_late_outcome;
 use late_outcomes::record_late_outcome_with;
 pub use transitions::complete_interrupted_freeze;
 pub use transitions::freeze;
-#[cfg(test)]
-use transitions::quarantine;
 pub use transitions::resume;
 use witness_checks::bound;
 use witness_checks::fresh_epoch;

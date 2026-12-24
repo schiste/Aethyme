@@ -13,8 +13,10 @@ pub use binding::bind_receiver;
 pub(super) use binding::digest;
 use binding::native_spec;
 pub use importing::import;
+#[cfg(test)]
 pub(super) use importing::import_with;
 pub use rehearsal::rehearse;
+#[cfg(test)]
 pub(super) use rehearsal::rehearse_with;
 use showing::load;
 pub use showing::show;
