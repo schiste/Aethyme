@@ -2,7 +2,7 @@
 
 use super::*;
 
-struct FileMeta {
+pub(in crate::filesystem) struct FileMeta {
     pub(in crate::filesystem) byte_size: u64,
     pub(in crate::filesystem) content_hash: String,
 }

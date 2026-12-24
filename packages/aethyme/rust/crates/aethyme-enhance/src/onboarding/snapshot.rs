@@ -22,7 +22,7 @@ pub(in crate::onboarding) use path_bytes::path_bytes;
 
 // ── snapshots ───────────────────────────────────────────────────────────────
 
-struct OnboardingSnapshot {
+pub(in crate::onboarding) struct OnboardingSnapshot {
     pub(in crate::onboarding) repo_name: String,
     pub(in crate::onboarding) source_digest: String,
     pub(in crate::onboarding) source_file_count: usize,

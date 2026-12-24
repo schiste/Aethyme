@@ -2,7 +2,7 @@
 
 use super::*;
 
-struct ParsedSubject {
+pub(in crate::hygiene) struct ParsedSubject {
     pub(in crate::hygiene) commit_type: String,
     pub(in crate::hygiene) scope: Option<String>,
     pub(in crate::hygiene) summary: String,

@@ -3,7 +3,7 @@
 use super::*;
 
 #[derive(Clone)]
-enum JsonKind {
+pub(in crate::relationships) enum JsonKind {
     ObjectStart,
     ObjectEnd,
     ArrayStart,
@@ -15,7 +15,7 @@ enum JsonKind {
 }
 
 #[derive(Clone)]
-struct JsonToken {
+pub(in crate::relationships) struct JsonToken {
     pub(in crate::relationships) kind: JsonKind,
     pub(in crate::relationships) line: u32,
 }

@@ -2,7 +2,7 @@
 
 use super::*;
 
-type CommandTuple = (String, String, String, String);
+pub(in crate::onboarding) type CommandTuple = (String, String, String, String);
 
 pub(in crate::onboarding) fn commands_from_github_actions(repo_path: &Path) -> Vec<CommandTuple> {
     let workflows_dir = repo_path.join(".github").join("workflows");
