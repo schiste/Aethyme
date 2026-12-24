@@ -51,10 +51,13 @@ impl Fixture {
     }
 
     pub(super) fn up(&self) -> Result<EnvironmentRecord, LifecycleError> {
+        let main_root = crate::git::GitRepo::discover(&self.repo)
+            .and_then(|repo| repo.main_root())
+            .unwrap();
         self.lifecycle().up(
             &self.snapshot(),
             &self.repo,
-            Some(&self.repo),
+            Some(&main_root),
             None,
             &UpOptions {
                 wait: Duration::from_secs(2),

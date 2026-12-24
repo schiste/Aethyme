@@ -481,7 +481,7 @@ pub(super) fn run_trust_command(parsed: &Parsed) -> Result<(), UsageError> {
     } else {
         "test_escape"
     };
-    let report = gate_trust::trust(&dir, source)?;
+    let report = gate_trust::trust(&dir, source, &status.sources)?;
     if parsed.json {
         out!("{}", serde_json::to_string_pretty(&report)?);
     } else {

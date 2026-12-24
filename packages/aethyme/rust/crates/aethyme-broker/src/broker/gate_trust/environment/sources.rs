@@ -8,6 +8,7 @@ use super::super::{BrokerOpError, GatePolicy, PolicySource, read_record, record_
 use super::{Unit, policy};
 use crate::environments::compile::{CompiledComponent, compile_component};
 use crate::environments::spec::EnvironmentsFile;
+use crate::git::GitRepo;
 
 /// Every environments file that may be used for this repository, plus the
 /// commands recorded for its live environments (what a wake or restart runs).
@@ -16,7 +17,10 @@ pub(in super::super) fn sources(
     main_root: &Path,
     checkout_root: &Path,
 ) -> Result<Vec<PolicySource>, BrokerOpError> {
-    match policy::required(main_root, checkout_root) {
+    let required = GitRepo::discover(checkout_root)
+        .map_err(|error| error.to_string())
+        .and_then(|repo| policy::required(&repo, main_root, checkout_root));
+    match required {
         Ok(Some(_)) => {}
         Ok(None) => return Ok(Vec::new()),
         Err(detail) => {

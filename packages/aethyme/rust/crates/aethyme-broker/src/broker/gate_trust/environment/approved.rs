@@ -13,6 +13,24 @@ use crate::environments::compile::CompiledComponent;
 /// Oldest entries are dropped past this; the bound only keeps the file small.
 const MAX_APPROVED_UNITS: usize = 1024;
 
+/// What to record: gate and prepare policies as they are now, environment
+/// commands only as the person was shown them.
+pub(in super::super) fn as_shown(
+    current: Vec<PolicySource>,
+    shown: &[PolicySource],
+) -> Vec<PolicySource> {
+    current
+        .into_iter()
+        .filter(|entry| entry.units.is_empty())
+        .chain(
+            shown
+                .iter()
+                .filter(|entry| !entry.units.is_empty())
+                .cloned(),
+        )
+        .collect()
+}
+
 /// Record every source not yet trusted: gate and prepare policies by digest,
 /// environment sources by the components they list.
 pub(in super::super) fn record_pending(
@@ -40,6 +58,9 @@ pub(in super::super) fn record_pending(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;
 
 /// Record `units` as approved in the record at `path`.
 fn add(path: &Path, main_root: &Path, units: &[Unit]) -> Result<(), BrokerOpError> {

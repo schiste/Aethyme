@@ -9,11 +9,6 @@ use super::super::PolicyCommand;
 use crate::environments::compile::CompiledComponent;
 use crate::environments::spec::Runtime;
 
-/// Variables `env up` adds to a component for the shared environments it
-/// uses. A repository file cannot declare `AETHYME_*` names, so leaving them
-/// out of the comparison leaves out nothing the file chose.
-const ADDED_BY_AETHYME: &str = "AETHYME_SHARED_";
-
 /// One component's approved execution: field name to the SHA-256 of its value.
 /// The record holds digests only, never the commands.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,7 +79,8 @@ impl Unit {
         let env: Vec<String> = component
             .env
             .iter()
-            .filter(|(name, _)| !name.starts_with(ADDED_BY_AETHYME))
+            // Added by `env up` for shared environments, not by the file.
+            .filter(|(name, _)| !component.injected_env.contains(*name))
             .map(|(name, value)| format!("{name}={value:?}"))
             .collect();
         if !env.is_empty() {

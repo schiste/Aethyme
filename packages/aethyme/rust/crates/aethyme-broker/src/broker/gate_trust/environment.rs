@@ -21,6 +21,6 @@ pub use approval::ApprovalRefusal;
 pub(crate) use approval::require;
 #[cfg(test)]
 pub(crate) use approved::approve_for_host_state;
-pub(super) use approved::record_pending;
+pub(super) use approved::{as_shown, record_pending};
 pub(super) use sources::sources;
 pub use units::Unit;

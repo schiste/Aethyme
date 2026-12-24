@@ -571,17 +571,21 @@ pub(crate) fn status(dir: &Path) -> Result<GateTrustStatus, BrokerOpError> {
 
 /// Record every untrusted source of the repository containing `dir`.
 /// The caller has already shown them to a human and obtained approval.
-pub(crate) fn trust(dir: &Path, source: &str) -> Result<GateTrustReport, BrokerOpError> {
+pub(crate) fn trust(
+    dir: &Path,
+    source: &str,
+    shown: &[PolicySource],
+) -> Result<GateTrustReport, BrokerOpError> {
     let current = status(dir)?;
     let main_root = PathBuf::from(&current.repository);
-    let recorded = current
-        .sources
+    let sources = environment::as_shown(current.sources, shown);
+    let recorded = sources
         .iter()
         .filter(|entry| !entry.trusted)
         .map(|entry| entry.policy.policy_sha256.clone())
         .collect::<Vec<_>>();
     if !recorded.is_empty() {
-        environment::record_pending(&main_root, &current.sources, source)?;
+        environment::record_pending(&main_root, &sources, source)?;
         if let Ok(Some(mut store)) = BrokerStore::open_current_in_repo(&main_root) {
             for digest in &recorded {
                 crate::warn_unrecorded(

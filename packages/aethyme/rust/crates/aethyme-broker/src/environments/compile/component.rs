@@ -35,6 +35,7 @@ pub(crate) fn compile_component(
             .collect(),
         routed: component.routed(),
         env: component.env.clone(),
+        injected_env: Default::default(),
         pass_env: component.pass_env.clone(),
         stop_grace_seconds: component
             .stop_grace_seconds

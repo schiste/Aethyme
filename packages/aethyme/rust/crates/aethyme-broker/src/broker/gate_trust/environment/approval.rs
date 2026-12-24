@@ -5,6 +5,7 @@ use std::path::Path;
 use super::super::{read_record, record_path_for_host_state, trust_command};
 use super::{Unit, policy};
 use crate::environments::compile::CompiledComponent;
+use crate::git::{GitError, GitRepo};
 
 /// Why nothing was run. `code` is a stable reason code.
 #[derive(Debug, Clone, thiserror::Error)]
@@ -32,8 +33,8 @@ impl ApprovalRefusal {
 /// record unless the repository requires approval.
 ///
 /// `checkout` is the tree whose configuration may add the requirement and
-/// that the approval command names; `main_root` is found from it when the
-/// caller does not know it. Outside a Git repository nothing can require it.
+/// that the approval command names; `main_root` stands in when the checkout
+/// cannot be opened. Outside a Git repository nothing can require it.
 pub(crate) fn require(
     host_state_dir: Option<&Path>,
     main_root: Option<&Path>,
@@ -44,15 +45,16 @@ pub(crate) fn require(
         .iter()
         .filter_map(|component| Unit::of(component).map(|(unit, _)| unit))
         .collect();
-    let start = main_root.unwrap_or(checkout);
-    if units.is_empty() || !start.ancestors().any(|path| path.join(".git").exists()) {
+    if units.is_empty() {
         return Ok(());
     }
     let policy_span = crate::phase_telemetry::span("env_approval.policy");
-    let main_root = crate::git::GitRepo::discover(start)
-        .and_then(|repo| repo.main_root())
-        .map_err(ApprovalRefusal::unreadable)?;
-    let set_in = policy::required(&main_root, checkout).map_err(ApprovalRefusal::unreadable)?;
+    let Some(repo) = repository(checkout, main_root)? else {
+        return Ok(());
+    };
+    let main_root = repo.main_root().map_err(ApprovalRefusal::unreadable)?;
+    let set_in =
+        policy::required(&repo, &main_root, checkout).map_err(ApprovalRefusal::unreadable)?;
     drop(policy_span);
     let Some(set_in) = set_in else {
         return Ok(());
@@ -87,4 +89,21 @@ pub(crate) fn require(
         ),
         next_action: format!("run `{command}` in a terminal"),
     })
+}
+
+/// The repository Git finds from the checkout, else from `main_root`. `None`
+/// only when Git says neither is in one.
+fn repository(
+    checkout: &Path,
+    main_root: Option<&Path>,
+) -> Result<Option<GitRepo>, ApprovalRefusal> {
+    let mut failure = None;
+    for path in std::iter::once(checkout).chain(main_root) {
+        match GitRepo::discover(path) {
+            Ok(repo) => return Ok(Some(repo)),
+            Err(GitError::NotARepository { .. }) => {}
+            Err(error) => failure = Some(error),
+        }
+    }
+    failure.map_or(Ok(None), |error| Err(ApprovalRefusal::unreadable(error)))
 }
