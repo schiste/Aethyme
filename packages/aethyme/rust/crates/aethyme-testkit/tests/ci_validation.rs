@@ -926,12 +926,7 @@ fn macos_nightly_warms_the_release_test_cache() {
 #[test]
 fn release_builds_overlap_the_gates_and_publication_requires_them() {
     let release = workflow("release.yml");
-    for job in [
-        "  build-macos-aarch64:",
-        "  build-macos-x86_64:",
-        "  build:",
-        "  build-windows:",
-    ] {
+    for job in ["  build-macos-aarch64:", "  build:", "  build-windows:"] {
         let body = block(&release, job);
         assert!(
             !body
@@ -962,9 +957,8 @@ fn release_builds_overlap_the_gates_and_publication_requires_them() {
     );
 
     // Two-phase publication: macOS arm64 first, from the gates and the aarch64
-    // darwin build alone; the full release signs and attaches the Intel
-    // archive and the rest, with the signed manifest, once every target is
-    // built and the macOS release exists.
+    // darwin build alone; the full release attaches the rest, with the signed
+    // manifest, once every target is built and the macOS release exists.
     let publish_if =
         &"    if: ${{ success() && github.event_name == 'push' && github.ref_type == 'tag' }}";
     let macos_release = block(&release, "  release-macos:");
@@ -976,46 +970,50 @@ fn release_builds_overlap_the_gates_and_publication_requires_them() {
         !macos_release.iter().any(|line| line.contains("needs:")
             && (line.contains("build,")
                 || line.contains("build-windows")
-                || line.contains("build-macos-x86_64")
                 || line.contains(", build]"))),
-        "the macOS release must not wait for the Intel, Linux or Windows builds"
+        "the macOS release must not wait for the Linux or Windows builds"
     );
     let attach = block(&release, "  release:");
     assert!(attach.contains(
-        &"    needs: [verify-release-source, fast-gates, cosign-installer-smoke, suite, build-macos-aarch64, build-macos-x86_64, build, build-windows, release-macos]"
+        &"    needs: [verify-release-source, fast-gates, cosign-installer-smoke, suite, build-macos-aarch64, build, build-windows, release-macos]"
     ));
     assert!(attach.contains(publish_if));
-    // The five-target requirement of the signed manifest is unchanged.
+    // Phase two still requires the complete set: four tarballs, the zip, and
+    // the signed manifest.
     assert!(
         attach
             .iter()
-            .any(|line| line.contains("test \"$tar_count\" = \"5\""))
+            .any(|line| line.contains("test \"$tar_count\" = \"4\""))
     );
-    // Each darwin build is its own job (matrix entries cannot be depended on
-    // one by one, and phase one must need the aarch64 build alone), and the
-    // Linux builds hold no darwin target.
+    for required in [
+        "x86_64-unknown-linux-gnu.tar.gz",
+        "aarch64-unknown-linux-gnu.tar.gz",
+        "x86_64-unknown-linux-musl.tar.gz",
+        "x86_64-pc-windows-msvc.zip",
+        "x86_64-pc-windows-msvc.zip.sigstore.json",
+        "release-manifest.json release-manifest.sigstore.json",
+    ] {
+        assert!(
+            attach.iter().any(|line| line.contains(required)),
+            "phase two must check that {required} is attached"
+        );
+    }
+    // The darwin build is its own job (a matrix entry cannot be depended on,
+    // and phase one must need the aarch64 build alone), and there is no Intel
+    // Mac build anywhere.
     let aarch64_build = block(&release, "  build-macos-aarch64:").join("\n");
     assert!(aarch64_build.contains("target: aarch64-apple-darwin"));
-    assert!(!aarch64_build.contains("x86_64"));
-    let intel_build = block(&release, "  build-macos-x86_64:").join("\n");
-    assert!(intel_build.contains("target: x86_64-apple-darwin"));
-    assert!(!intel_build.contains("aarch64"));
-    for darwin_build in [&aarch64_build, &intel_build] {
-        assert!(!darwin_build.contains("linux") && !darwin_build.contains("windows"));
-        assert!(!darwin_build.contains("matrix"));
+    assert!(!aarch64_build.contains("x86_64") && !aarch64_build.contains("matrix"));
+    for name in ["release.yml", "release-cache-warm.yml"] {
+        assert!(!workflow(name).contains("x86_64-apple-darwin"), "{name}");
     }
-    // Phase two signs and attaches the Intel archive with the same cosign
-    // steps; phase one carries the aarch64 archive only.
     let phase_one = block(&release, "  release-macos:").join("\n");
     assert!(phase_one.contains("--name aethyme-aarch64-apple-darwin"));
-    assert!(!phase_one.contains("x86_64-apple-darwin"));
-    assert!(attach.join("\n").contains("-x86_64-apple-darwin.tar.gz"));
     let linux_build = block(&release, "  build:").join("\n");
     assert!(!linux_build.contains("apple-darwin"));
     // Every heavy job has a timeout, and no job asks for a larger runner.
     for job in [
         "  build-macos-aarch64:",
-        "  build-macos-x86_64:",
         "  build:",
         "  build-windows:",
         "  release-macos:",
@@ -1083,7 +1081,6 @@ fn release_builds_overlap_the_gates_and_publication_requires_them() {
         "suite",
         "verify-release-source",
         "build-macos-aarch64",
-        "build-macos-x86_64",
         "build",
         "build-windows",
     ] {
@@ -1177,8 +1174,8 @@ fn release_builds_overlap_the_gates_and_publication_requires_them() {
 /// merge queued a ~55 minute run nobody read) and is no required check.
 ///
 /// release.yml calls it after the release builds rather than both starting on
-/// the tag push: on v0.8.185 its eight macOS jobs held the runners and the
-/// x86_64-apple-darwin release build queued 27 minutes behind them.
+/// the tag push: on v0.8.185 its eight macOS jobs held the runners and a macOS
+/// release build queued 27 minutes behind them.
 #[test]
 fn macos_tests_run_the_workspace_suite_per_release() {
     let run_lines = |text: &str, job: &str| -> Vec<String> {
@@ -1194,7 +1191,7 @@ fn macos_tests_run_the_workspace_suite_per_release() {
         block(&macos, "on:"),
         ["  workflow_call:", "  workflow_dispatch:"]
     );
-    // The release calls it once both builds succeeded, never beside them nor
+    // The release calls it once the macOS build succeeded, never beside them nor
     // after one GitHub cancelled (its rerun waits for the run to end), and
     // publication does not wait for its verdict.
     let release = workflow("release.yml");
@@ -1203,7 +1200,7 @@ fn macos_tests_run_the_workspace_suite_per_release() {
         call,
         [
             "    name: macOS tests",
-            "    needs: [verify-release-source, fast-gates, suite, build-macos-aarch64, build-macos-x86_64]",
+            "    needs: [verify-release-source, fast-gates, suite, build-macos-aarch64]",
             "    if: ${{ success() && github.ref_type == 'tag' }}",
             "    permissions:",
             "      contents: read",

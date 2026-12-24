@@ -22,8 +22,7 @@ runs:
     - name: Add the target to the pinned toolchain
       # rust-toolchain.toml pins the channel, so inside the checkout cargo
       # runs that toolchain, not the `stable` one set up above. A target
-      # that is not the runner's host (musl, x86_64 macOS on Apple Silicon)
-      # must be added to the pinned toolchain, or std is missing:
+      # that is not the runner's host (musl) must be added to the pinned toolchain, or std is missing:
       # "can't find crate for `core`" (v0.8.5).
       shell: bash
       working-directory: packages/aethyme/rust
@@ -36,16 +35,6 @@ runs:
       run: |
         sudo apt-get update
         sudo apt-get install --yes --no-install-recommends musl-tools
-
-    - name: Ensure Rosetta 2 for the x86_64 macOS binaries
-      if: inputs.target == 'x86_64-apple-darwin'
-      shell: bash
-      working-directory: packages/aethyme/rust
-      run: |
-        if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
-          sudo softwareupdate --install-rosetta --agree-to-license
-        fi
-        arch -x86_64 /usr/bin/true
 
     # Restore only: release-cache-warm.yml saves this key from main (a cache
     # written on a tag or branch is visible to that ref alone). The key is
@@ -92,14 +81,10 @@ runs:
       shell: bash
       working-directory: packages/aethyme/rust
       run: |
-        case "${{ inputs.target }}" in
-          x86_64-apple-darwin) expected=x86_64 ;;
-          aarch64-apple-darwin) expected=arm64 ;;
-        esac
         for binary in aethyme aethyme-engine-cli; do
           archs="$(lipo -archs "target/${{ inputs.target }}/release/$binary")"
           echo "$binary: $archs"
-          test "$archs" = "$expected"
+          test "$archs" = arm64
         done
 
     - name: Verify release version contract
@@ -126,15 +111,12 @@ runs:
     - name: Verify embedded release versions
       env:
         REF_NAME: ${{ inputs.tag }}
-        TARGET: ${{ inputs.target }}
       shell: bash
       working-directory: packages/aethyme/rust
       run: |
-        # x86_64 macOS binaries run under Rosetta 2 on the Apple Silicon runner.
-        run_target() { if [ "$TARGET" = x86_64-apple-darwin ]; then arch -x86_64 "$@"; else "$@"; fi; }
         expected="${REF_NAME#v}"
-        router_version="$(run_target ./target/${{ inputs.target }}/release/aethyme --version | awk '{print $2}')"
-        engine_version="$(run_target ./target/${{ inputs.target }}/release/aethyme-engine-cli --version | awk '{print $2}')"
+        router_version="$(./target/${{ inputs.target }}/release/aethyme --version | awk '{print $2}')"
+        engine_version="$(./target/${{ inputs.target }}/release/aethyme-engine-cli --version | awk '{print $2}')"
         test "$router_version" = "$expected"
         test "$engine_version" = "$expected"
 
@@ -157,19 +139,15 @@ runs:
     - name: Smoke installed archive
       env:
         REF_NAME: ${{ inputs.tag }}
-        TARGET: ${{ inputs.target }}
       shell: bash
       working-directory: packages/aethyme/rust
       run: |
-        # x86_64 macOS binaries run under Rosetta 2 on the Apple Silicon
-        # runner; `arch -x86_64` fails rather than falling back to arm64.
-        run_target() { if [ "$TARGET" = x86_64-apple-darwin ]; then arch -x86_64 "$@"; else "$@"; fi; }
         smoke_root="$(mktemp -d)"
         trap 'rm -rf "$smoke_root"' EXIT
         tar -xzf "aethyme-${REF_NAME}-${{ inputs.target }}.tar.gz" -C "$smoke_root"
-        run_target "$smoke_root/aethyme" --version
-        run_target "$smoke_root/aethyme-engine-cli" --version
-        run_target "$smoke_root/aethyme" broker quick-test
+        "$smoke_root/aethyme" --version
+        "$smoke_root/aethyme-engine-cli" --version
+        "$smoke_root/aethyme" broker quick-test
         graph_repo="$smoke_root/graph-refresh"
         git init --quiet --initial-branch=main "$graph_repo"
         mkdir -p "$graph_repo/.aethyme"
@@ -178,10 +156,10 @@ runs:
         printf 'def release_smoke():\n    return True\n' > "$graph_repo/app.py"
         git -C "$graph_repo" -c user.name='Aethyme Release' -c user.email='release@example.invalid' add -A
         git -C "$graph_repo" -c user.name='Aethyme Release' -c user.email='release@example.invalid' commit --quiet -m fixture
-        run_target "$smoke_root/aethyme" graph status --repo "$graph_repo" --json
-        plan_sha="$(run_target "$smoke_root/aethyme" graph refresh plan --repo "$graph_repo" --json | sed -n 's/.*"plan_sha256": "\([0-9a-f]*\)".*/\1/p')"
+        "$smoke_root/aethyme" graph status --repo "$graph_repo" --json
+        plan_sha="$("$smoke_root/aethyme" graph refresh plan --repo "$graph_repo" --json | sed -n 's/.*"plan_sha256": "\([0-9a-f]*\)".*/\1/p')"
         test "${#plan_sha}" = 64
-        run_target "$smoke_root/aethyme" graph refresh execute --repo "$graph_repo" --confirm "$plan_sha"
+        "$smoke_root/aethyme" graph refresh execute --repo "$graph_repo" --confirm "$plan_sha"
         test -f "$graph_repo/.aethyme/graph_store.redb"
 
     - name: Upload artifact

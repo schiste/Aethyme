@@ -640,6 +640,8 @@ pub enum UpdateError {
     ChannelMismatch { requested: String, actual: String },
     #[error("release manifest has no artifact for {0}")]
     UnsupportedTarget(String),
+    #[error("{0}")]
+    IntelMacEnded(String),
     #[error("invalid current version {0:?}")]
     InvalidCurrentVersion(String),
     #[error("invalid target version {0:?}")]
@@ -670,6 +672,7 @@ pub fn release_target_for_libc(
 ) -> Result<&'static str, UpdateError> {
     match (os, arch, musl) {
         ("macos", "aarch64", _) => Ok("aarch64-apple-darwin"),
+        // Not published after 0.8.288, but older releases still carry it.
         ("macos", "x86_64", _) => Ok("x86_64-apple-darwin"),
         ("linux", "x86_64", false) => Ok("x86_64-unknown-linux-gnu"),
         ("linux", "aarch64", false) => Ok("aarch64-unknown-linux-gnu"),
@@ -768,7 +771,7 @@ pub fn build_update_plan(
     }
     let artifact = manifest
         .artifact_for_target(target)
-        .ok_or_else(|| UpdateError::UnsupportedTarget(target.to_string()))?;
+        .ok_or_else(|| crate::intel_mac::missing_artifact(target, &manifest.version))?;
     let current = Version::parse(current_version)
         .map_err(|_| UpdateError::InvalidCurrentVersion(current_version.to_string()))?;
     let target_version = Version::parse(&manifest.version)
