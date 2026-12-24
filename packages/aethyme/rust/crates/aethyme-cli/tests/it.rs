@@ -111,6 +111,9 @@ mod update_cli;
 #[path = "content_gate_compare_cli.rs"]
 mod content_gate_compare_cli;
 
+#[cfg(unix)]
+#[path = "knowledge_coverage_cli.rs"]
+mod knowledge_coverage_cli;
 #[path = "knowledge_delivery_cli.rs"]
 mod knowledge_delivery_cli;
 #[path = "knowledge_delivery/cost.rs"]
@@ -122,5 +125,14 @@ mod knowledge_delivery_fixture;
 mod knowledge_delivery_refusal;
 #[path = "knowledge_enrollment.rs"]
 mod knowledge_enrollment;
+#[cfg(unix)]
+#[path = "knowledge_publish_cli.rs"]
+mod knowledge_publish_cli;
+#[cfg(unix)]
+#[path = "knowledge_publish_previews_cli.rs"]
+mod knowledge_publish_previews_cli;
+#[cfg(unix)]
+#[path = "knowledge_publish_races_cli.rs"]
+mod knowledge_publish_races_cli;
 #[path = "knowledge_switch_cli.rs"]
 mod knowledge_switch_cli;

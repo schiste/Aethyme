@@ -8,7 +8,7 @@ use aethyme_graph_schema::knowledge::{
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
-mod blob;
+pub(super) mod blob;
 mod hierarchy;
 pub(crate) mod passages;
 mod plan;
@@ -27,6 +27,9 @@ pub(super) struct Selection {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     subdomains: Vec<Subdomain>,
     documents: Vec<Document>,
+    /// Published records to leave exactly as they are. Only `publish` sets it.
+    #[serde(skip)]
+    pub(super) held: BTreeSet<String>,
 }
 
 #[derive(Serialize, Deserialize)]

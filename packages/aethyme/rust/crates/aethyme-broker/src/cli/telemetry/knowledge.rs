@@ -34,6 +34,8 @@ pub fn run_knowledge(args: &[String]) -> u8 {
         Some("html") => "knowledge.html",
         Some("enroll") => "knowledge.enroll",
         Some("curate") => "knowledge.curate",
+        Some("coverage") => "knowledge.coverage",
+        Some("publish") => "knowledge.publish",
         Some("ask") => "knowledge.ask",
         Some("approve") => "knowledge.approve",
         Some("reject") => "knowledge.reject",

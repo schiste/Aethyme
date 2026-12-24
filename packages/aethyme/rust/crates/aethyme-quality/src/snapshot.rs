@@ -9,7 +9,7 @@ mod paths;
 mod rules;
 use git::{git_root, linguist_generated_paths};
 #[cfg(test)]
-use materialize::write_copy;
+use materialize::{create_private_dir, write_copy};
 use paths::{bytes_to_path, split_nul_paths};
 use rules::{is_generated, is_safe_relative_path, is_vendored_path};
 
@@ -259,5 +259,26 @@ mod tests {
             message.starts_with("could not materialize tracked file directory: "),
             "{message}"
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_snapshot_root_is_private_to_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = crate::testsupport::tmpdir("snapshot-mode");
+        git(&root, &["init", "-q"]);
+        let snapshot = TrackedSnapshot::materialize(&root).unwrap();
+        let copy = snapshot.root().to_path_buf();
+        let mode = fs::metadata(&copy).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        drop(snapshot);
+        assert!(!copy.exists());
+    }
+
+    #[test]
+    fn an_existing_snapshot_root_is_refused() {
+        let root = crate::testsupport::tmpdir("snapshot-existing");
+        let error = create_private_dir(&root).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
     }
 }

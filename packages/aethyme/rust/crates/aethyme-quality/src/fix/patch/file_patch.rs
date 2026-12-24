@@ -1,7 +1,8 @@
 //! One proposed file rewrite.
 
 use super::super::safety::RiskLevel;
-use super::{FilePatch, PatchSummary};
+use super::{FilePatch, PatchSummary, contained};
+use crate::nofollow;
 use std::path::{Path, PathBuf};
 
 impl FilePatch {
@@ -55,6 +56,9 @@ impl FilePatch {
     /// Python swallows the exception the same way, which is what makes
     /// a "partial" apply status reachable.
     ///
+    /// A symlink as the last component is refused. With `repo_path`, so is
+    /// any path, relative or absolute, whose resolved parent is outside it.
+    ///
     /// No parent directory is created: the Python `open(..., "w")` does
     /// not, and every fixer proposes files in directories it already
     /// walked.
@@ -66,11 +70,10 @@ impl FilePatch {
     /// patch to the same file would otherwise silently discard the first;
     /// it fails instead and is reported.
     pub fn apply(&self, repo_path: Option<&Path>) -> bool {
-        let target_path = match repo_path {
-            Some(root) if !self.file_path.is_absolute() => root.join(&self.file_path),
-            _ => self.file_path.clone(),
+        let Some(target) = contained::resolve(repo_path, &self.file_path) else {
+            return false;
         };
-        let current = match std::fs::read_to_string(&target_path) {
+        let current = match nofollow::read(&target) {
             Ok(current) => current,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(_) => return false,
@@ -82,6 +85,6 @@ impl FilePatch {
         if current != self.original_content {
             return false;
         }
-        std::fs::write(&target_path, &self.new_content).is_ok()
+        nofollow::write(&target, &self.new_content).is_ok()
     }
 }

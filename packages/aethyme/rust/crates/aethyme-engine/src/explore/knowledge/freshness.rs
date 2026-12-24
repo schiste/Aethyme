@@ -4,9 +4,10 @@ use super::*;
 use std::path::{Component, PathBuf};
 
 #[derive(Debug, Eq, PartialEq)]
-enum Found {
+pub(crate) enum Found {
     Current,
-    Moved(usize, usize),
+    /// The nearest copy's lines, and how many copies the file holds.
+    Moved(usize, usize, usize),
     Changed,
 }
 
@@ -28,7 +29,7 @@ pub(super) fn check(root: &Path, snapshot: &Snapshot, output: &mut Value) {
             .map_or(Found::Changed, |text| locate(text, body, first));
         row["source_check"] = json!(match found {
             Found::Current => "current",
-            Found::Moved(first, last) => {
+            Found::Moved(first, last, _) => {
                 row["start_line"] = json!(first);
                 row["end_line"] = json!(last);
                 "moved"
@@ -74,21 +75,26 @@ fn read(checkout: &Path, path: &str) -> Option<String> {
 }
 
 /// Whole lines only. Repeated text resolves to the copy nearest the old place.
-fn locate(text: &str, body: &str, first: usize) -> Found {
+pub(crate) fn locate(text: &str, body: &str, first: usize) -> Found {
     let lines = text.lines().collect::<Vec<_>>();
-    let wanted = body.lines().collect::<Vec<_>>();
-    if wanted.is_empty() {
+    // Split, not `lines()`: a passage may end in blank lines, which count.
+    let wanted = body.split('\n').collect::<Vec<_>>();
+    if body.trim().is_empty() {
         return Found::Changed;
     }
-    let nearest = lines
+    let copies = lines
         .windows(wanted.len())
         .enumerate()
         .filter(|(_, window)| *window == wanted)
         .map(|(index, _)| index + 1)
+        .collect::<Vec<_>>();
+    let nearest = copies
+        .iter()
+        .copied()
         .min_by_key(|line| line.abs_diff(first));
     match nearest {
         Some(line) if line == first => Found::Current,
-        Some(line) => Found::Moved(line, line + wanted.len() - 1),
+        Some(line) => Found::Moved(line, line + wanted.len() - 1, copies.len()),
         None => Found::Changed,
     }
 }

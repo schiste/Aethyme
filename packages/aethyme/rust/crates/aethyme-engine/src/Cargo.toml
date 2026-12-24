@@ -31,6 +31,7 @@ bincode = { workspace = true }
 rusqlite = { workspace = true }
 redb = { workspace = true }
 regex = { workspace = true }
+tempfile = { workspace = true }
 libc = { workspace = true }
 aethyme-graph-storage = { path = "../../aethyme-graph-storage" }
 aethyme-graph-schema = { path = "../../aethyme-graph-schema" }
@@ -41,7 +42,6 @@ aethyme-graph-indexer = { path = "../../aethyme-graph-indexer" }
 
 [dev-dependencies]
 aethyme-testkit = { path = "../../aethyme-testkit" }
-tempfile = { workspace = true }
 
 [lints]
 workspace = true

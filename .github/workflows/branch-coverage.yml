@@ -1,0 +1,160 @@
+name: Branch coverage
+
+# Line coverage of chosen crates on one branch, from those crates' own tests.
+# Runs only on request:
+#
+#   gh workflow run branch-coverage.yml --ref <branch> -f crates="aethyme-engine"
+#
+# The nightly measures the whole workspace on main in about 64 minutes, 41 of
+# them spent checking profiles one by one and writing two reports
+# (run 51308053843: 4 minutes of build, 19 of tests). This job runs the chosen
+# crates' tests, writes one report and lists the uncovered lines, so a branch
+# can be measured before it merges. It sets no threshold.
+
+on:
+  workflow_dispatch:
+    inputs:
+      crates:
+        description: Crate directories under rust/crates, separated by spaces
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_NET_RETRY: "10"
+
+concurrency:
+  group: branch-coverage-${{ github.ref }}-${{ inputs.crates }}
+  cancel-in-progress: true
+
+jobs:
+  branch-coverage:
+    name: Branch coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: packages/aethyme/rust
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The input is data: it is validated here and never interpolated into a
+      # script. The engine directory holds two packages.
+      - name: Select the crates' tests
+        env:
+          CRATES: ${{ inputs.crates }}
+        run: |
+          set -euo pipefail
+          read -r -a crates <<< "$CRATES"
+          [ "${#crates[@]}" -gt 0 ] || { echo "::error::name at least one crate"; exit 1; }
+          expr=""
+          for crate in "${crates[@]}"; do
+            if ! [[ "$crate" =~ ^aethyme-[a-z-]+$ ]] || [ ! -f "crates/$crate/Cargo.toml" ]; then
+              echo "::error::not a crate directory under rust/crates"
+              exit 1
+            fi
+            expr="${expr:+$expr | }package($crate)"
+            [ "$crate" != aethyme-engine ] || expr="$expr | package(aethyme-engine-core)"
+          done
+          {
+            echo "COVERAGE_CRATES=${crates[*]}"
+            echo "COVERAGE_TESTS=$expr"
+          } >> "$GITHUB_ENV"
+
+      - name: Set up Rust
+        uses: ./.github/actions/setup-rust-toolchain
+
+      - name: Install the coverage component
+        run: rustup component add llvm-tools-preview
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: packages/aethyme/rust
+          shared-key: branch-coverage
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-llvm-cov@0.9.1
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-nextest@0.9.146
+
+      - name: Install Jujutsu for colocated broker tests
+        uses: ./.github/actions/setup-test-jujutsu
+
+      # A failing test does not hide the coverage of the others: the report is
+      # still written, and the last step fails the job.
+      - name: Run the crates' tests with instrumentation
+        id: tests
+        continue-on-error: true
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+        run: |
+          set -euo pipefail
+          coverage_environment="$(cargo llvm-cov show-env --sh)"
+          eval "$coverage_environment"
+          cargo llvm-cov clean --workspace
+          ../scripts/test-like-ci.sh --full -- --retries 0 --no-fail-fast -E "$COVERAGE_TESTS"
+
+      # One unreadable profile fails the whole merge (macos-nightly.yml). Test
+      # processes with a restrictive umask leave some; look for others only
+      # when the merge fails, since reading each one costs minutes.
+      - name: Report uncovered lines
+        env:
+          LLVM_PROFDATA_FLAGS: "--num-threads=1"
+        run: |
+          set -euo pipefail
+          coverage_environment="$(cargo llvm-cov show-env --sh)"
+          eval "$coverage_environment"
+          mkdir -p coverage
+          profile_dir="$(dirname "$LLVM_PROFILE_FILE")"
+          find "$profile_dir" -maxdepth 1 -name '*.profraw' -exec chmod u+rw {} +
+          if ! cargo llvm-cov report --lcov --output-path coverage/lcov.info; then
+            profdata="$(find "$(rustc --print sysroot)/lib/rustlib" -name llvm-profdata -type f | head -n 1)"
+            mkdir -p "$RUNNER_TEMP/unreadable-profiles"
+            while IFS= read -r -d '' profile; do
+              if ! "$profdata" show "$profile" > /dev/null 2>&1; then
+                echo "::warning::unreadable profile left out: $(basename "$profile")"
+                mv "$profile" "$RUNNER_TEMP/unreadable-profiles/"
+              fi
+            done < <(find "$profile_dir" -maxdepth 1 -name '*.profraw' -print0)
+            cargo llvm-cov report --lcov --output-path coverage/lcov.info
+          fi
+          read -r -a crates <<< "$COVERAGE_CRATES"
+          python3 "$GITHUB_WORKSPACE/.github/scripts/uncovered-lines.py" \
+            coverage/lcov.info "${crates[@]}" > coverage/uncovered.txt
+          {
+            echo "## Branch coverage"
+            echo
+            echo '```'
+            head -n 60 coverage/uncovered.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the coverage report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: branch-coverage
+          path: |
+            packages/aethyme/rust/coverage/lcov.info
+            packages/aethyme/rust/coverage/uncovered.txt
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Fail when a test failed
+        if: steps.tests.outcome != 'success'
+        run: |
+          echo "::error::the instrumented test run failed; the coverage above is partial"
+          exit 1

@@ -143,10 +143,7 @@ fn write(
             return Err("interrupted before manifest publication".into());
         }
         // Only the final compare and rename serialize. Shards are immutable.
-        let directory_lock = File::open(&root).map_err(|e| e.to_string())?;
-        directory_lock
-            .try_lock()
-            .map_err(|_| "writer busy or unsupported directory lock")?;
+        let _lock = super::writer_lock(&root)?;
         let held = Instant::now();
         let pointer = dir.join("manifest.json");
         ensure_output_path(&root, &pointer).map_err(|e| e.to_string())?;
