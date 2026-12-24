@@ -1229,13 +1229,13 @@ pub(crate) fn pressure_adjusted_limit(limit: u32, memory: MemoryAdmission) -> u3
 
 thread_local! {
     /// Test seam: a scripted reading instead of the host's.
-    static MEMORY_ADMISSION_OVERRIDE: std::cell::Cell<Option<MemoryAdmission>> =
+    pub(crate) static MEMORY_ADMISSION_OVERRIDE: std::cell::Cell<Option<MemoryAdmission>> =
         const { std::cell::Cell::new(None) };
 }
 
 /// Read host memory pressure once, only for a request that asked to follow
 /// it: every other request plans without the system call.
-fn memory_admission_for(request: &HostResourceRequest) -> MemoryAdmission {
+pub(crate) fn memory_admission_for(request: &HostResourceRequest) -> MemoryAdmission {
     let follows_memory = request.resources.iter().any(|requirement| {
         matches!(
             requirement.resource,

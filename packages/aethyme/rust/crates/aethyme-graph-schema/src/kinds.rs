@@ -36,6 +36,12 @@
 
 use serde::{Deserialize, Serialize};
 
+mod category;
+mod errors;
+
+pub use category::{ALL_NODE_KIND_CATEGORIES, NodeKindCategory};
+pub use errors::{UnknownNodeKind, UnknownNodeKindCategory};
+
 /// Every kind of node the graph admits. See module docs for the ordering
 /// rule.
 ///
@@ -357,59 +363,6 @@ impl NodeKind {
     }
 }
 
-/// Categories of node kinds, used for tier-decision and query routing.
-///
-/// Categories are part of the schema's stable surface: they appear in
-/// derived facts (`is_callable`, `is_type_definition`) and in query
-/// filters. Adding a new category is a contract change; reordering is
-/// a contract change.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NodeKindCategory {
-    Container,
-    Callable,
-    TypeDefining,
-    SubSymbol,
-    NonCode,
-    PartialKnowledge,
-    SurfaceFlowNode,
-}
-
-impl NodeKindCategory {
-    /// Canonical snake_case name. Mirrors [`NodeKind::name`] in shape and
-    /// rationale: provides a string form that doesn't require pulling
-    /// `serde_json` into production code paths just to log a category.
-    pub const fn name(self) -> &'static str {
-        match self {
-            NodeKindCategory::Container => "container",
-            NodeKindCategory::Callable => "callable",
-            NodeKindCategory::TypeDefining => "type_defining",
-            NodeKindCategory::SubSymbol => "sub_symbol",
-            NodeKindCategory::NonCode => "non_code",
-            NodeKindCategory::PartialKnowledge => "partial_knowledge",
-            NodeKindCategory::SurfaceFlowNode => "surface_flow_node",
-        }
-    }
-
-    /// Inverse of [`NodeKindCategory::name`]. Mirrors
-    /// [`NodeKind::from_name`]'s `Result` shape so that consumers see a
-    /// uniform error-handling pattern across the two enums.
-    pub fn from_name(name: &str) -> Result<NodeKindCategory, UnknownNodeKindCategory> {
-        Ok(match name {
-            "container" => NodeKindCategory::Container,
-            "callable" => NodeKindCategory::Callable,
-            "type_defining" => NodeKindCategory::TypeDefining,
-            "sub_symbol" => NodeKindCategory::SubSymbol,
-            "non_code" => NodeKindCategory::NonCode,
-            "partial_knowledge" => NodeKindCategory::PartialKnowledge,
-            "surface_flow_node" => NodeKindCategory::SurfaceFlowNode,
-            _ => {
-                return Err(UnknownNodeKindCategory { given: name.into() });
-            }
-        })
-    }
-}
-
 /// Every variant in declaration order. Used by tests and any consumer
 /// that needs to iterate the full kind set (e.g., schema validation,
 /// docs generation).
@@ -460,68 +413,3 @@ pub const ALL_NODE_KINDS: &[NodeKind] = &[
     NodeKind::WebhookSurface,
     NodeKind::WorkerSurface,
 ];
-
-/// Every category in declaration order. Parallel to [`ALL_NODE_KINDS`]:
-/// gives consumers a canonical iteration handle that does not depend on
-/// reflecting the enum. Order is the same as the source enum, which
-/// matches the bincode discriminant order — keep in sync.
-pub const ALL_NODE_KIND_CATEGORIES: &[NodeKindCategory] = &[
-    NodeKindCategory::Container,
-    NodeKindCategory::Callable,
-    NodeKindCategory::TypeDefining,
-    NodeKindCategory::SubSymbol,
-    NodeKindCategory::NonCode,
-    NodeKindCategory::PartialKnowledge,
-    NodeKindCategory::SurfaceFlowNode,
-];
-
-/// Returned by [`NodeKind::from_name`] when the given string does not
-/// match any known node kind. Carries the rejected string so the caller
-/// can produce informative diagnostics without re-passing the input.
-///
-/// The field is `Box<str>` rather than `String` for memory compactness
-/// (16 bytes vs. 24 on 64-bit). Construction is cheap because the input
-/// is typically a borrowed `&str` from an outer parse loop; we own a
-/// copy here so the error can outlive the input.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct UnknownNodeKind {
-    given: Box<str>,
-}
-
-impl UnknownNodeKind {
-    /// The string the caller passed that did not match any node kind.
-    pub fn given(&self) -> &str {
-        &self.given
-    }
-}
-
-impl std::fmt::Display for UnknownNodeKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "unknown node kind: {:?}", self.given)
-    }
-}
-
-impl std::error::Error for UnknownNodeKind {}
-
-/// Returned by [`NodeKindCategory::from_name`] when the given string
-/// does not match any known category. Mirrors [`UnknownNodeKind`] in
-/// shape; see that type's docs for the rationale.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct UnknownNodeKindCategory {
-    given: Box<str>,
-}
-
-impl UnknownNodeKindCategory {
-    /// The string the caller passed that did not match any category.
-    pub fn given(&self) -> &str {
-        &self.given
-    }
-}
-
-impl std::fmt::Display for UnknownNodeKindCategory {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "unknown node kind category: {:?}", self.given)
-    }
-}
-
-impl std::error::Error for UnknownNodeKindCategory {}

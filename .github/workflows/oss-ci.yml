@@ -54,6 +54,7 @@ jobs:
           bash .github/scripts/test-performance-fast-lane.sh
           bash .github/scripts/test-oss-ci-rustfmt-preflight.sh
           bash .github/scripts/test-rust-test-telemetry.sh
+          bash .github/scripts/test-nextest-shard-plan.sh
           bash .github/scripts/test-gate-telemetry.sh
 
       - name: Classify changed paths
@@ -275,7 +276,7 @@ jobs:
   # separate `cargo build --bins` resolved features without dev-dependencies.
   # `rust-tests-build` compiles every test and product binary once into a
   # nextest archive; each `rust-tests-shard` extracts it over a checkout of the
-  # same tree and runs one hash partition with the CI profile. `rust-tests`
+  # same tree and runs one shard of the plan with the CI profile. `rust-tests`
   # keeps the required check name: it passes only when the build, every shard
   # and the broker performance controls passed, and it publishes the run's
   # telemetry (job phases, shard balance, slowest and flaky tests).
@@ -308,8 +309,8 @@ jobs:
       - name: Check formatting before Rust work
         run: cargo fmt --all -- --check
 
-      # Restores the cache `warm-rust-cache` saves from main. Pull requests do
-      # not save: a cache written by a pull request is visible only to that
+      # Restores the cache `release-cache-warm.yml` saves from main. Pull
+      # requests do not save: a cache written by a pull request is visible only to that
       # pull request, and would evict main's.
       - name: Cache Rust build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -363,8 +364,8 @@ jobs:
       # rust-cache restores the third-party artefacts but deletes the
       # incremental directory, so every workspace crate compiled from scratch
       # (aethyme-broker and its unit tests are ~150 s of the ~190 s build).
-      # `warm-rust-cache` keeps that directory in its own cache, written only
-      # by main, one entry per day (about 1.5 GB), and the archive build turns
+      # `release-cache-warm.yml` keeps that directory in its own cache, written
+      # by main, one entry per lockfile and day (about 1.5 GB), and the archive build turns
       # incremental on for itself only; third-party crates never build
       # incrementally, so the restored dependency cache stays valid.
       - name: Restore test-build incremental state
@@ -464,7 +465,7 @@ jobs:
         uses: ./.github/actions/setup-test-jujutsu
 
       - name: Run workspace tests
-        run: ../scripts/test-like-ci.sh --from-archive "$RUNNER_TEMP/rust-tests-archive/rust-tests.tar.zst" --partition "hash:${{ matrix.shard }}/10"
+        run: ../scripts/test-like-ci.sh --from-archive "$RUNNER_TEMP/rust-tests-archive/rust-tests.tar.zst" --partition "plan:${{ matrix.shard }}/10"
 
       - name: Upload the shard report
         if: ${{ always() }}
@@ -506,8 +507,7 @@ jobs:
   rust-tests:
     name: Rust workspace tests
     needs: [classify_changes, rust-tests-build, rust-tests-shard, broker-performance-controls]
-    # Main receives the same full workspace coverage through Aethyme Gates;
-    # `warm-rust-cache` below compiles main's tests so the build starts warm.
+    # Main receives the same full workspace coverage through Aethyme Gates.
     # Mirrored Markdown-only PRs run the exact skill parity tests with rustc
     # directly. Exact performance-reporting PRs also run parity plus bounded
     # Python/workflow checks; all uncertain diffs run the full Rust suite.
@@ -689,7 +689,7 @@ jobs:
         if: steps.scope.outputs.run == 'true'
         uses: ./.github/actions/setup-rust-toolchain
 
-      # Restores the cache `warm-rust-cache` saves from main; this job never
+      # Restores the cache `release-cache-warm.yml` saves from main; this job never
       # saves, so it cannot evict it.
       - name: Cache Rust build
         if: steps.scope.outputs.run == 'true'
@@ -756,109 +756,6 @@ jobs:
           path: tested-tree/tree
           retention-days: 14
 
-  # ── Cache warm-up ───────────────────────────────────────────────────────
-  # Compiles main's tests on each push so the contract check and a dispatched
-  # run of the test jobs above restore a warm cache instead of starting cold. Builds only; main's test
-  # verdict is Aethyme Gates. macOS is tested on every release tag
-  # (macos-tests.yml) and nightly (macos-nightly.yml), with their own caches.
-  warm-rust-cache:
-    name: Warm Rust cache (${{ matrix.os }})
-    if: github.event_name == 'push'
-    strategy:
-      matrix:
-        include:
-          - os: ubuntu-latest
-            key: rust-tests
-    runs-on: ${{ matrix.os }}
-    # Only to delete superseded incremental cache entries after the save.
-    permissions:
-      contents: read
-      actions: write
-    defaults:
-      run:
-        working-directory: packages/aethyme/rust
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Set up Rust
-        uses: ./.github/actions/setup-rust-toolchain
-
-      - name: Check formatting before Rust work
-        run: cargo fmt --all -- --check
-
-      - name: Cache Rust build
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: packages/aethyme/rust
-          shared-key: ${{ matrix.key }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
-        with:
-          tool: cargo-nextest@0.9.146
-
-      # Produce the incremental state `rust-tests-build` restores: the same
-      # command and profile settings, so rustc finds it reusable. One entry per
-      # day; later pushes that day restore it and skip the save.
-      - name: Name the incremental cache generation
-        id: incr
-        run: |
-          echo "day=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
-
-      - name: Restore test-build incremental state
-        id: incr_restore
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: packages/aethyme/rust/target/debug/incremental
-          key: test-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-${{ steps.incr.outputs.day }}
-          restore-keys: |
-            test-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-
-
-      - name: Build the test archive incrementally
-        if: ${{ steps.incr_restore.outputs.cache-hit != 'true' }}
-        env:
-          CARGO_PROFILE_DEV_DEBUG: "0"
-          CARGO_PROFILE_TEST_DEBUG: "0"
-          CARGO_INCREMENTAL: "1"
-        run: ../scripts/test-like-ci.sh --archive "$RUNNER_TEMP/rust-tests.tar.zst"
-
-      - name: Save test-build incremental state
-        if: ${{ success() && steps.incr_restore.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: packages/aethyme/rust/target/debug/incremental
-          key: test-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-${{ steps.incr.outputs.day }}
-
-      # After the incremental entry is saved, so a release's new entry exists
-      # about five minutes sooner and pull requests that rebase onto it hit
-      # sooner. This step fills the dependency cache that `rust-cache` saves at
-      # the end of the job; it must not run before the save above, because it
-      # adds debug-info sessions to the incremental directory.
-      - name: Compile the workspace tests
-        run: |
-          cargo build --locked --workspace --bins
-          cargo nextest run --locked --workspace --no-run
-          cargo test --locked --workspace --examples --no-run
-
-      # Restore keys carry the lockfile hash, so entries of an older hash can
-      # never be restored; they only crowd the dependency caches out of the
-      # repository's cache limit. Not fatal: the script only ever warns.
-      # KEEP_PREVIOUS also keeps the lock before the latest release, for pull
-      # requests branched from that main.
-      - name: Delete superseded test-build incremental entries
-        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.incr_restore.outcome == 'success' }}
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          KEEP_KEY: test-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-${{ steps.incr.outputs.day }}
-          KEEP_PREVIOUS: "1"
-        working-directory: ${{ github.workspace }}
-        run: .github/scripts/prune-superseded-caches.sh "test-incremental-${RUNNER_OS}-" "$KEEP_KEY"
-
   # ── Lint ────────────────────────────────────────────────────────────────
   # The workspace is fmt-clean and clippy-clean with zero warnings; this job
   # keeps it that way. Runs on pull requests and on pushes to main.
@@ -867,10 +764,6 @@ jobs:
     needs: classify_changes
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.classify_changes.result != 'success' || (needs.classify_changes.outputs.docs_fast != 'true' && needs.classify_changes.outputs.performance_fast != 'true')) }}
     runs-on: ubuntu-latest
-    # Only to delete superseded clippy cache entries after the save.
-    permissions:
-      contents: read
-      actions: write
     defaults:
       run:
         working-directory: packages/aethyme/rust
@@ -919,66 +812,8 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      # rust-cache restores the third-party artefacts but deletes the
-      # incremental directory, so clippy re-checked every workspace crate from
-      # scratch (about 90 s, almost all of it aethyme-broker and its tests).
-      # Keep that directory in its own cache, written only by main, and turn
-      # incremental on for this step only. Third-party crates never build
-      # incrementally, so the restored dependency fingerprints stay valid.
-      # One entry per UTC day, like the test-build cache: a key ending in the
-      # commit SHA saved a fresh 0.6-1.3 GB entry on every main push and pushed
-      # the repository over its cache limit, evicting the dependency caches.
-      - name: Name the clippy cache generation
-        id: clippy_incr
-        run: |
-          echo "day=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
-
-      - name: Restore clippy incremental state
-        id: clippy_restore
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: packages/aethyme/rust/target/debug/incremental
-          key: clippy-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-${{ steps.clippy_incr.outputs.day }}
-          restore-keys: |
-            clippy-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-
-
       - name: Run clippy
-        env:
-          CARGO_INCREMENTAL: "1"
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
-
-      # Restored entries accumulate one session directory per run; keep only
-      # the newest session per crate (the one rustc reuses) and drop any
-      # unfinished `-working` session, so the entry stops growing.
-      - name: Prune stale incremental sessions
-        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.clippy_restore.outputs.cache-hit != 'true' }}
-        run: |
-          set -euo pipefail
-          cd target/debug/incremental
-          find . -mindepth 2 -maxdepth 2 -type d -name 's-*-working' -exec rm -rf {} +
-          for crate in */; do
-            ls -1dt "$crate"s-* 2>/dev/null | tail -n +2 | xargs -r rm -rf
-          done
-          du -sh .
-
-      # Only main writes this entry, and only when today's is not yet cached;
-      # branch and dispatch runs restore it and never save.
-      - name: Save clippy incremental state
-        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.clippy_restore.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: packages/aethyme/rust/target/debug/incremental
-          key: clippy-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-${{ steps.clippy_incr.outputs.day }}
-
-      # See the test-build cache: older lockfile hashes are dead entries.
-      - name: Delete superseded clippy incremental entries
-        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          KEEP_KEY: clippy-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-${{ steps.clippy_incr.outputs.day }}
-        working-directory: ${{ github.workspace }}
-        run: .github/scripts/prune-superseded-caches.sh "clippy-incremental-${RUNNER_OS}-" "$KEEP_KEY"
 
       # Held at 17aeb3c8: bb119f76 runs cargo in its container, which honours
       # rust-toolchain.toml and fails because 1.96.0 is not installed there.

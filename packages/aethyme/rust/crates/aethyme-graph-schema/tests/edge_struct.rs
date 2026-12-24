@@ -309,3 +309,44 @@ fn reference_kind_hint_canonical_names() {
     assert_eq!(ReferenceKindHint::Mentions.name(), "mentions");
     assert_eq!(ReferenceKindHint::Alternative.name(), "alternative");
 }
+
+#[test]
+fn surface_flow_attributes_report_the_matching_kind() {
+    use aethyme_graph_schema::{EdgeAttributes as A, EdgeKind as K};
+    for (attributes, kind) in [
+        (A::Authorizes, K::Authorizes),
+        (A::Exposes, K::Exposes),
+        (A::ForwardsTo, K::ForwardsTo),
+        (A::InstallsMiddleware, K::InstallsMiddleware),
+        (A::IssuesCredential, K::IssuesCredential),
+        (A::StoresCredential, K::StoresCredential),
+        (A::UsesCredential, K::UsesCredential),
+        (A::ValidatesCredential, K::ValidatesCredential),
+        (A::RewritesHeader, K::RewritesHeader),
+        (A::TestedBy, K::TestedBy),
+    ] {
+        assert_eq!(attributes.kind(), kind);
+        assert_eq!(kind.name(), serde_json::to_value(&attributes).unwrap());
+    }
+}
+
+#[test]
+fn edge_reports_what_it_was_built_with_and_can_be_retargeted() {
+    let confidence = Confidence::from_milli(500).unwrap();
+    let edge = Edge::new(
+        fn_id("a"),
+        fn_id("b"),
+        EdgeAttributes::Calls,
+        Source::Derived,
+        confidence,
+    );
+    assert_eq!(edge.src_id(), &fn_id("a"));
+    assert_eq!(edge.dst_id(), &fn_id("b"));
+    assert_eq!(edge.source(), Source::Derived);
+    assert_eq!(edge.confidence(), confidence);
+    assert_eq!(edge.attributes(), &EdgeAttributes::Calls);
+
+    let moved = edge.with_dst_id(fn_id("c"));
+    assert_eq!(moved.dst_id(), &fn_id("c"));
+    assert_eq!(moved.src_id(), &fn_id("a"));
+}

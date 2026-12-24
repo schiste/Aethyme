@@ -12,6 +12,8 @@ const PRODUCTION_CRATES: &[&str] = &[
     "aethyme-cli",
     "aethyme-config",
     "aethyme-engine",
+    // The library half of the engine: package `aethyme-engine-core`.
+    "aethyme-engine/src",
     "aethyme-enhance",
     "aethyme-graph-indexer",
     "aethyme-graph-schema",

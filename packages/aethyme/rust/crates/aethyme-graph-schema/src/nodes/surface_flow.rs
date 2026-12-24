@@ -9,7 +9,12 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{InvalidSourceRange, NodeId, NodeIdConstructionError, NodeKind, SourceRange};
+use crate::{NodeId, NodeKind, SourceRange};
+
+mod accessors;
+mod error;
+
+pub use error::SurfaceFlowNodeConstructionError;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SurfaceFlowNode {
@@ -56,22 +61,6 @@ impl SurfaceFlowNode {
         &self.id
     }
 
-    pub fn path(&self) -> &str {
-        &self.path
-    }
-
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    pub fn detail(&self) -> &str {
-        &self.detail
-    }
-
-    pub fn source_range(&self) -> SourceRange {
-        self.source_range
-    }
-
     pub fn metadata(&self) -> &BTreeMap<Box<str>, Box<str>> {
         &self.metadata
     }
@@ -92,31 +81,3 @@ pub const fn is_surface_flow_kind(kind: NodeKind) -> bool {
             | NodeKind::WorkerSurface
     )
 }
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SurfaceFlowNodeConstructionError {
-    WrongKind { kind: NodeKind },
-    EmptyPath,
-    EmptyName,
-    Id(NodeIdConstructionError),
-    Range(InvalidSourceRange),
-}
-
-impl std::fmt::Display for SurfaceFlowNodeConstructionError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::WrongKind { kind } => {
-                write!(
-                    f,
-                    "SurfaceFlowNode: {kind:?} is not a Surface/Flow node kind"
-                )
-            }
-            Self::EmptyPath => f.write_str("SurfaceFlowNode: path must not be empty"),
-            Self::EmptyName => f.write_str("SurfaceFlowNode: name must not be empty"),
-            Self::Id(e) => write!(f, "SurfaceFlowNode id: {e}"),
-            Self::Range(e) => write!(f, "SurfaceFlowNode range: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for SurfaceFlowNodeConstructionError {}

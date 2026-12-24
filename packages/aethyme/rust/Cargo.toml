@@ -7,6 +7,7 @@ members = [
     "crates/aethyme-contracts",
     "crates/aethyme-contract-check",
     "crates/aethyme-engine",
+    "crates/aethyme-engine/src",
     "crates/aethyme-enhance",
     "crates/aethyme-graph-indexer",
     "crates/aethyme-graph-schema",
@@ -70,7 +71,7 @@ walkdir = "2"
 zstd = { version = "0.13", default-features = false }
 
 [workspace.package]
-version = "0.8.286"
+version = "0.8.287"
 
 # Workspace lint floor. Every crate opts in with `[lints] workspace = true`.
 #
