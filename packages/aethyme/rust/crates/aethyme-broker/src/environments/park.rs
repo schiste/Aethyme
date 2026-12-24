@@ -34,7 +34,7 @@
 use crate::managed_services::ManagedServicePhase;
 
 mod bindings;
-mod park;
+mod parking;
 mod restart;
 mod wake;
 mod wake_locked;

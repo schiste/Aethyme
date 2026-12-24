@@ -58,7 +58,7 @@ use handling::handle;
 use request::read_head;
 use response::{path_target_unavailable, respond, respond_json, route_snapshot_unavailable};
 pub use server::serve;
-use static_serving::{content_type, serve_static};
+use static_serving::serve_static;
 use targeting::{ensure_awake, target};
 pub use token::{ensure_token, proxy_port};
 use upstream::{open_upstream, splice};

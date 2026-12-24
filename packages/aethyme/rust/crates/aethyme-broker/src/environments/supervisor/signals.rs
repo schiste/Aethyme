@@ -1,5 +1,6 @@
 //! Signal handling and exit descriptions.
 
+#[cfg(unix)]
 use super::SIGNALLED;
 use std::io;
 

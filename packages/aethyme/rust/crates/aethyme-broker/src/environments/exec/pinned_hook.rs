@@ -1,11 +1,12 @@
 //! Hooks run from an already-pinned directory.
 
-use super::{
-    DriverError, HOOK_OUTPUT_LIMIT, HookLog, HookOutcome, INHERITED_VARIABLES, io, parse_receipt,
-};
+use super::{DriverError, HookLog, HookOutcome};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use super::{HOOK_OUTPUT_LIMIT, INHERITED_VARIABLES, io, parse_receipt};
 use std::collections::BTreeMap;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::os::unix::process::CommandExt as _;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::Command;
 use std::time::Duration;
 
