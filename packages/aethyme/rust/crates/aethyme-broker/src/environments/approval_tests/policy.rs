@@ -85,16 +85,44 @@ fn a_declared_variable_named_like_an_injected_one_needs_approval() {
 }
 
 #[test]
-fn a_default_branch_that_does_not_resolve_refuses_and_names_the_fix() {
+fn a_dangling_default_branch_without_the_setting_starts() {
     let fixture = Fixture::new(STACK);
     fixture.git(&[
         "symbolic-ref",
         "refs/remotes/origin/HEAD",
         "refs/remotes/origin/main",
     ]);
+    let env_id = fixture.up().unwrap().env_id;
+    fixture.lifecycle().down(&env_id, None).unwrap();
+}
+
+#[test]
+fn a_dangling_default_branch_still_reads_the_main_checkouts_file() {
+    let mut fixture = Fixture::new(STACK);
+    fixture.git(&[
+        "symbolic-ref",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main",
+    ]);
+    let other = tempfile::tempdir().unwrap();
+    let linked = other.path().join("linked");
+    fixture.git(&[
+        "worktree",
+        "add",
+        "-qb",
+        "agent/x",
+        linked.to_str().unwrap(),
+    ]);
+    // Only the main checkout's file says it, uncommitted.
+    std::fs::create_dir_all(fixture.repo.join(".aethyme")).unwrap();
+    std::fs::write(fixture.repo.join(".aethyme/config.toml"), REQUIRED).unwrap();
+    fixture.repo = linked.canonicalize().unwrap();
     let refused = fixture.up().unwrap_err();
-    assert_eq!(refused.code(), "environment_approval_policy_unreadable");
-    assert!(refused.to_string().contains("set-head"), "{refused}");
+    assert_eq!(
+        refused.code(),
+        "environment_commands_not_approved",
+        "{refused}"
+    );
     assert_eq!(fixture.ran(), "");
 }
 
