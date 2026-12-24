@@ -86,6 +86,11 @@ Spans: `knowledge_coverage`, `knowledge_coverage_files`,
 `knowledge_curate`. Command rows are `knowledge.coverage` and
 `knowledge.publish`.
 
+`knowledge_publish_load` covers reading the committed catalogue in the clone
+and the one in the checkout. `knowledge_source_read` is one tracked file read
+at the commit (two Git processes); its count is the number of distinct files a
+publish quotes, not the number of records (2026-12-25).
+
 An `invalid` reply of any knowledge command or request may add `detail`, a
 sentence naming the size limit that was hit, the number found and what to do.
 Branch on `status`, never on the text of `detail`.

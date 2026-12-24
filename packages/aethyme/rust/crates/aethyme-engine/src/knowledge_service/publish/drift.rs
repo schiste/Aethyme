@@ -14,9 +14,12 @@ pub(super) fn follow(
     head: &str,
     selection: &mut Value,
     refresh: &BTreeSet<String>,
+    sources: &mut curate::source::Sources,
 ) -> Result<Value, Refusal> {
     let _span = crate::phase_spans::span("knowledge_publish_drift");
     let (mut moved, mut held, mut named) = (Vec::new(), Vec::new(), BTreeSet::new());
+    // Many records quote one file, and reading it starts Git.
+    let mut unreadable = BTreeSet::new();
     let documents = selection["documents"]
         .as_array_mut()
         .ok_or(("invalid", "The selection needs a `documents` list."))?;
@@ -37,15 +40,22 @@ pub(super) fn follow(
         let path = document["path"].as_str().unwrap_or_default().to_owned();
         let first = document["first"].as_u64().unwrap_or_default() as usize;
         let last = document["last"].as_u64().unwrap_or_default() as usize;
-        let text = curate::blob::load(clone, head, &path)
-            .map_err(|_| limits::take())
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok());
+        if !sources.contains_key(&path) && !unreadable.contains(&path) {
+            match curate::blob::load(clone, head, &path).map_err(|_| limits::take()) {
+                Ok(bytes) => {
+                    sources.insert(path.clone(), bytes);
+                }
+                Err(_) => {
+                    unreadable.insert(path.clone());
+                }
+            }
+        }
+        let text = sources
+            .get(&path)
+            .and_then(|bytes| std::str::from_utf8(bytes).ok());
         // A range of another length holds other text, wherever the old one is.
         let same_length = last + 1 == first + old.body.split('\n').count();
-        let found = text
-            .as_deref()
-            .map_or(Found::Changed, |text| locate(text, &old.body, first));
+        let found = text.map_or(Found::Changed, |text| locate(text, &old.body, first));
         match found {
             Found::Current if same_length => {}
             Found::Moved(from, to, 1) if same_length => {

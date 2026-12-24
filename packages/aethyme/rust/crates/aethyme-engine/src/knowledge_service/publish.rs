@@ -110,9 +110,14 @@ fn publish(
     let previews = previews::directory(&root)?;
     let pending = pending::Pending::read(&root)?;
     let clone = checkout::Checkout::of(&root, &scratch, &pending.head)?;
+    let loading = crate::phase_spans::span("knowledge_publish_load");
     let base = store::load(&clone.path())
         .map_err(|_| ("unavailable", "The committed catalogue cannot be read."))?;
-    if !store::load(&root).is_ok_and(|here| here.revision == base.revision) {
+    let here = store::load(&root);
+    drop(loading);
+    // Each file quoted at this commit is read once for the whole command.
+    let mut sources = curate::source::Sources::default();
+    if !here.is_ok_and(|here| here.revision == base.revision) {
         return Err((
             "stale",
             "The catalogue here differs from the current commit. Commit it (git add -f .aethyme/knowledge) or restore it.",
@@ -121,8 +126,15 @@ fn publish(
     let Some(digest) = confirm else {
         let mut selection = pending.selection.clone();
         let path = clone.path();
-        let report = drift::follow(&path, &base, &pending.head, &mut selection, refresh)?;
-        let reply = match candidate::build(&path, &base, &selection, &report) {
+        let report = drift::follow(
+            &path,
+            &base,
+            &pending.head,
+            &mut selection,
+            refresh,
+            &mut sources,
+        )?;
+        let reply = match candidate::build(&path, &base, &selection, &report, &mut sources) {
             // Nothing else to publish, but the held records must still be seen.
             Err(("unchanged", _)) if report["needs_decision"][0].is_object() => {
                 return Ok(json!({"schema_version":1,"ok":true,"status":"unchanged",
@@ -136,7 +148,8 @@ fn publish(
         return Ok(candidate::reply(reply, &pending.head, &digest, false));
     };
     let (selection, report, candidate) = pending.load(&previews, &base.revision, digest)?;
-    let mut reply = candidate::build(&clone.path(), &base, &selection, &report)?;
+    let path = clone.path();
+    let mut reply = candidate::build(&path, &base, &selection, &report, &mut sources)?;
     if reply["result"]["candidate_revision"] != candidate.as_str() {
         return Err(("stale", "The candidate changed. Preview again."));
     }

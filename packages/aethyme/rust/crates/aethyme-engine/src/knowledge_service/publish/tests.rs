@@ -213,7 +213,12 @@ fn moved_passages_follow_and_changed_ones_wait_for_refresh() {
 
     write(&root, "NOTES.md", &format!("# Rules\n{NOTES}"));
     commit(&root, "heading");
+    crate::phase_spans::take();
     let done = publish_and_commit(&root, &[]);
+    let reads = crate::phase_spans::take();
+    let reads = reads.iter().filter(|(n, _)| *n == "knowledge_source_read");
+    // Both records quote one file: read once to preview, once to confirm.
+    assert_eq!(reads.count(), 2);
     let moved = done["result"]["moved"].as_array().unwrap();
     assert_eq!(
         moved[0],
@@ -591,6 +596,7 @@ fn a_document_the_catalogue_does_not_hold_is_left_as_written() {
         "head",
         &mut selection,
         &BTreeSet::new(),
+        &mut Default::default(),
     )
     .unwrap();
     assert_eq!(selection, written);

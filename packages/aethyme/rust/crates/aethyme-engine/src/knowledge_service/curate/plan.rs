@@ -4,6 +4,7 @@ pub(super) fn build(
     root: &Path,
     snapshot: &store::Snapshot,
     choice: &mut Selection,
+    sources: &mut source::Sources,
 ) -> Outcome<(Vec<store::Change>, Vec<Value>)> {
     let (most, action) = if choice.publishing {
         (limits::PUBLISH_DOCUMENTS, "Select fewer passages.")
@@ -56,7 +57,6 @@ pub(super) fn build(
     }
     let head = source::head(root)?;
     let mut extracts = Vec::new();
-    let mut sources = BTreeMap::new();
     for doc in &choice.documents {
         let id = &ids[&doc.slug];
         if choice.held.contains(id) && snapshot.entries.contains_key(id) {
@@ -65,7 +65,7 @@ pub(super) fn build(
         let domain = homes
             .get(doc.home.as_ref().unwrap_or(&choice.domain))
             .ok_or("invalid")?;
-        let body = source::excerpt(root, &head, doc, &mut sources)?;
+        let body = source::excerpt(root, &head, doc, sources)?;
         let mut new = document(doc, domain, &ids, body, &head)?;
         extracts.push(json!({"id":new.node.id,"source":new.node.source,"edition":new.resource.as_ref().unwrap().editions[0]}));
         if let Some(old) = snapshot.entries.get(&new.node.id) {
