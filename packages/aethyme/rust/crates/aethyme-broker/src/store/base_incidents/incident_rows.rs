@@ -2,12 +2,12 @@
 
 use super::*;
 
-const COLUMNS: &str =
+pub(super) const COLUMNS: &str =
     "id, base_commit, tree_hash, gate_name, definition_hash, execution_profile_hash,
     owner_session_id, repair_pr, test_ids_json, confirmed_run_id, confirmed_at,
     resolved_run_id, resolved_base_commit, resolved_at, confirmed_run_created_at";
 
-fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BaseFailureIncident> {
+pub(super) fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BaseFailureIncident> {
     let text: String = row.get(8)?;
     let test_ids = serde_json::from_str(&text).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Text, Box::new(error))

@@ -19,7 +19,7 @@ fn cleanup_cohort_row_ancestors(row: &CleanupCohortResolvedRow) -> BTreeSet<Stri
 /// planner otherwise prefers the primary key, which covers the column read but
 /// narrows by namespace alone: it walked every ancestor row of the history
 /// (143,798 on the busiest repository) for each session row verified.
-const STORED_ANCESTORS_SQL: &str = "SELECT ancestor_path
+pub(super) const STORED_ANCESTORS_SQL: &str = "SELECT ancestor_path
      FROM cleanup_cohort_scan_path_ancestors
      INDEXED BY cleanup_cohort_scan_path_ancestors_session
      WHERE namespace = ?1 AND session_id = ?2";

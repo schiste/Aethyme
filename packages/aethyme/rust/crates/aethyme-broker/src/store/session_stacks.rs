@@ -14,6 +14,8 @@ mod stack_records;
 mod stack_updates;
 
 pub(crate) use remote_branches::RemoteBranchDecisionRow;
+use stack_records::STACK_SELECT;
+use stack_records::stack_from_row;
 
 #[cfg(test)]
 mod tests {
