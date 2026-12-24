@@ -8,7 +8,7 @@ of them ran it.
 
 Prints one total per crate, then one line per file with a gap: its path, the
 uncovered and found line counts, and the uncovered ranges, largest gap first.
-Test files are left out: `tests` directories, `tests.rs`, `*_test.rs` and
+Test files are left out: `tests` and `*_tests` directories, `tests.rs`, `*_test.rs` and
 `*_tests.rs`. Inline test modules are part of their file and stay counted.
 """
 
@@ -16,7 +16,7 @@ import re
 import sys
 from pathlib import Path
 
-TEST_FILE = re.compile(r"(^|/)tests/|(^|/)tests\.rs$|_tests?\.rs$")
+TEST_FILE = re.compile(r"(^|/)([a-z0-9_]+_)?tests/|(^|/)tests\.rs$|_tests?\.rs$")
 
 
 def read_lcov(text):

@@ -215,7 +215,10 @@ jobs:
           SHARDS: ${{ needs.plan.outputs.count }}
         run: |
           set -euo pipefail
-          reports=(shards/*/lcov.info)
+          # One artifact unpacks into shards/, several into a directory each.
+          reports=()
+          while IFS= read -r report; do reports+=("$report"); done \
+            < <(find shards -name lcov.info | sort)
           if [ "${#reports[@]}" -ne "$SHARDS" ]; then
             echo "::error::${#reports[@]} of $SHARDS shards reported coverage"
             exit 1
