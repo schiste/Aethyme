@@ -50,6 +50,16 @@ use super::record::{
     FieldKind, FieldSpec, Record, RecordError, RecordId, RecordSchema, StateReading,
 };
 
+mod cursor;
+mod decode;
+mod encode;
+mod judgement;
+mod reading;
+mod vocabulary;
+
+pub use judgement::compare_profiles;
+use reading::{read_profile, read_subject};
+
 /// The `schema` of an analysis result record.
 pub const ANALYSIS_RESULT_SCHEMA_NAME: &str = "aethyme.analysis-result/experimental-v0";
 
@@ -60,9 +70,13 @@ pub const ANALYSIS_PROFILE_SCHEMA_NAME: &str = "aethyme.analysis-profile/experim
 pub const ADVISORY_AUTHORITY: &str = "advisory_analysis";
 
 const OUTCOMES: &[&str] = &["available", "unavailable", "incompatible"];
+
 const FRESHNESS: &[&str] = &["exact", "stale"];
+
 const COVERAGE: &[&str] = &["complete_within_profile", "partial"];
+
 const LIMITS: &[&str] = &["within_limits", "truncated"];
+
 const OPERATIONS: [&str; 4] = [
     "resolve_symbol",
     "find_references",
@@ -124,26 +138,6 @@ pub enum Operation {
     FindReferences,
     DescribeChange,
     ExplainImpact,
-}
-
-impl Operation {
-    pub fn as_str(self) -> &'static str {
-        OPERATIONS[self as usize]
-    }
-
-    fn parse(text: &str) -> Option<Self> {
-        Some(match OPERATIONS.iter().position(|op| *op == text)? {
-            0 => Self::ResolveSymbol,
-            1 => Self::FindReferences,
-            2 => Self::DescribeChange,
-            _ => Self::ExplainImpact,
-        })
-    }
-
-    /// Operations that compare a base with a candidate.
-    pub fn is_comparison(self) -> bool {
-        matches!(self, Self::DescribeChange | Self::ExplainImpact)
-    }
 }
 
 /// What an analysis is about.
@@ -213,19 +207,6 @@ pub enum Status {
     Incompatible,
 }
 
-impl Status {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Complete => "complete",
-            Self::Partial => "partial",
-            Self::Truncated => "truncated",
-            Self::Stale => "stale",
-            Self::Unavailable => "unavailable",
-            Self::Incompatible => "incompatible",
-        }
-    }
-}
-
 /// A decoded analysis result envelope.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AnalysisEnvelope {
@@ -252,232 +233,6 @@ pub struct AnalysisEnvelope {
     pub result: Option<Value>,
 }
 
-impl AnalysisEnvelope {
-    /// The most severe reading across the four dimensions.
-    pub fn status(&self) -> Status {
-        match self.outcome {
-            Outcome::Incompatible => return Status::Incompatible,
-            Outcome::Unavailable | Outcome::Unknown => return Status::Unavailable,
-            Outcome::Available => {}
-        }
-        if self.freshness == Freshness::Stale {
-            return Status::Stale;
-        }
-        if self.limits == Limits::Truncated {
-            return Status::Truncated;
-        }
-        if self.freshness == Freshness::Exact
-            && self.coverage == Coverage::CompleteWithinProfile
-            && self.limits == Limits::WithinLimits
-        {
-            Status::Complete
-        } else {
-            Status::Partial
-        }
-    }
-
-    /// True only when an empty result means "none exist within this profile":
-    /// available, exact, complete within the profile and not truncated.
-    pub fn absence_is_evidence(&self) -> bool {
-        self.status() == Status::Complete
-    }
-
-    /// Decode and check an analysis result record.
-    pub fn from_record(input: &[u8]) -> Result<Self, AnalysisError> {
-        let record = Record::decode(input, &[&ANALYSIS_RESULT_SCHEMA])?;
-        let text = |name: &str| match record.get(name) {
-            Some(Value::String(text)) => Some(text.clone()),
-            _ => None,
-        };
-        let operation_text = text("operation").unwrap_or_default();
-        let operation =
-            Operation::parse(&operation_text).ok_or(AnalysisError::UnsupportedOperation {
-                operation: operation_text,
-            })?;
-        if text("authority").as_deref() != Some(ADVISORY_AUTHORITY) {
-            return Err(AnalysisError::NotAdvisory);
-        }
-        let subject = read_subject("subject", record.get("subject"))?;
-        let base_subject = record
-            .get("base_subject")
-            .map(|value| read_subject("base_subject", Some(value)))
-            .transpose()?;
-        if operation.is_comparison() != base_subject.is_some() {
-            return Err(AnalysisError::BaseSubjectMismatch);
-        }
-        let profile = read_profile(record.get("profile"))?;
-        let state = |name: &str| match record.state(name) {
-            StateReading::Known(value) => Some(value),
-            StateReading::Unknown | StateReading::Unrecognized(_) => None,
-        };
-        let outcome = match state("outcome") {
-            Some("available") => Outcome::Available,
-            Some("unavailable") => Outcome::Unavailable,
-            Some("incompatible") => Outcome::Incompatible,
-            _ => Outcome::Unknown,
-        };
-        let freshness = match state("freshness") {
-            Some("exact") => Freshness::Exact,
-            Some("stale") => Freshness::Stale,
-            _ => Freshness::Unknown,
-        };
-        let coverage = match state("coverage") {
-            Some("complete_within_profile") => Coverage::CompleteWithinProfile,
-            Some("partial") => Coverage::Partial,
-            _ => Coverage::Unknown,
-        };
-        let limits = match state("limits") {
-            Some("within_limits") => Limits::WithinLimits,
-            Some("truncated") => Limits::Truncated,
-            _ => Limits::Unknown,
-        };
-        let result = record.get("result").cloned();
-        if result.is_some() && outcome != Outcome::Available {
-            return Err(AnalysisError::ResultWithoutOutcome);
-        }
-        let gaps = match record.get("gaps") {
-            Some(Value::Array(items)) => items
-                .iter()
-                .filter_map(|item| match item {
-                    Value::String(text) => Some(text.clone()),
-                    _ => None,
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
-        Ok(Self {
-            operation,
-            subject,
-            base_subject,
-            profile,
-            outcome,
-            freshness,
-            coverage,
-            limits,
-            reason: text("reason"),
-            gaps,
-            heuristic_confidence: text("heuristic_confidence"),
-            provenance: record.get("provenance").cloned(),
-            limit_detail: record.get("limit_detail").cloned(),
-            result,
-        })
-    }
-
-    /// The canonical record and its ID, for producers. Unknown dimensions are
-    /// omitted, so they read back as unknown.
-    ///
-    /// A reader passing a result on forwards the original record bytes rather
-    /// than re-encoding: re-encoding drops values it did not recognize, which a
-    /// newer reader may understand.
-    ///
-    /// # Panics
-    ///
-    /// If the envelope breaks a rule [`AnalysisEnvelope::from_record`] checks
-    /// (a result without an available outcome, a base subject on a
-    /// non-comparison, …).
-    pub fn to_record(&self) -> (Vec<u8>, RecordId) {
-        let text = |s: &str| Value::String(s.to_string());
-        let mut members = vec![
-            ("schema".to_string(), text(ANALYSIS_RESULT_SCHEMA_NAME)),
-            ("operation".to_string(), text(self.operation.as_str())),
-            ("subject".to_string(), subject_value(&self.subject)),
-            ("profile".to_string(), profile_value(&self.profile)),
-            ("authority".to_string(), text(ADVISORY_AUTHORITY)),
-        ];
-        if let Some(base) = &self.base_subject {
-            members.push(("base_subject".to_string(), subject_value(base)));
-        }
-        let states = [
-            (
-                "outcome",
-                match self.outcome {
-                    Outcome::Available => Some("available"),
-                    Outcome::Unavailable => Some("unavailable"),
-                    Outcome::Incompatible => Some("incompatible"),
-                    Outcome::Unknown => None,
-                },
-            ),
-            (
-                "freshness",
-                match self.freshness {
-                    Freshness::Exact => Some("exact"),
-                    Freshness::Stale => Some("stale"),
-                    Freshness::Unknown => None,
-                },
-            ),
-            (
-                "coverage",
-                match self.coverage {
-                    Coverage::CompleteWithinProfile => Some("complete_within_profile"),
-                    Coverage::Partial => Some("partial"),
-                    Coverage::Unknown => None,
-                },
-            ),
-            (
-                "limits",
-                match self.limits {
-                    Limits::WithinLimits => Some("within_limits"),
-                    Limits::Truncated => Some("truncated"),
-                    Limits::Unknown => None,
-                },
-            ),
-        ];
-        for (name, value) in states {
-            if let Some(value) = value {
-                members.push((name.to_string(), text(value)));
-            }
-        }
-        let optional = [
-            ("reason", self.reason.as_deref().map(text)),
-            (
-                "heuristic_confidence",
-                self.heuristic_confidence.as_deref().map(text),
-            ),
-            (
-                "gaps",
-                (!self.gaps.is_empty())
-                    .then(|| Value::Array(self.gaps.iter().map(|gap| text(gap)).collect())),
-            ),
-            ("provenance", self.provenance.clone()),
-            ("limit_detail", self.limit_detail.clone()),
-            ("result", self.result.clone()),
-        ];
-        for (name, value) in optional {
-            if let Some(value) = value {
-                members.push((name.to_string(), value));
-            }
-        }
-        let requires = ANALYSIS_RESULT_SCHEMA
-            .required_capabilities(members.iter().map(|(name, _)| name.as_str()));
-        if !requires.is_empty() {
-            members.push((
-                "requires".to_string(),
-                Value::Array(requires.into_iter().map(text).collect()),
-            ));
-        }
-        let bytes =
-            Value::Object(Object::new(members).expect("distinct keys")).to_canonical_bytes();
-        let decoded = Self::from_record(&bytes).expect("an envelope encodes to a valid record");
-        debug_assert_eq!(decoded.status(), self.status());
-        let id = Record::decode(&bytes, &[&ANALYSIS_RESULT_SCHEMA])
-            .expect("checked above")
-            .id();
-        (bytes, id)
-    }
-}
-
-/// Whether results under two profiles can be compared or combined.
-pub fn compare_profiles(base: &ProfileRef, candidate: &ProfileRef) -> Result<(), AnalysisError> {
-    if base == candidate {
-        Ok(())
-    } else {
-        Err(AnalysisError::IncompatibleProfile {
-            base: profile_label(base),
-            candidate: profile_label(candidate),
-        })
-    }
-}
-
 /// A continuation token for a paged query. It pins one analysis view and one
 /// query, so pages from different generations can never be mixed (§6.11).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -485,126 +240,6 @@ pub struct Cursor {
     pub view: String,
     pub query_digest: String,
     pub offset: u64,
-}
-
-impl Cursor {
-    /// Refuse a cursor minted for another view or another query.
-    pub fn check(&self, current_view: &str, query_digest: &str) -> Result<u64, AnalysisError> {
-        if self.view == current_view && self.query_digest == query_digest {
-            Ok(self.offset)
-        } else {
-            Err(AnalysisError::StaleCursor)
-        }
-    }
-}
-
-fn profile_label(profile: &ProfileRef) -> String {
-    match profile {
-        ProfileRef::Pinned(id) => id.to_string(),
-        ProfileRef::Legacy(name) => format!("legacy:{name}"),
-    }
-}
-
-fn subject_value(subject: &Subject) -> Value {
-    let (kind, key, value) = match subject {
-        Subject::Snapshot(id) => ("source_snapshot", "id", id.as_str()),
-        Subject::LegacyGitRevision(revision) => {
-            ("legacy_git_revision", "revision", revision.as_str())
-        }
-        Subject::ChangedPaths(digest) => ("changed_paths", "digest", digest.as_str()),
-    };
-    object(&[("kind", kind), (key, value)])
-}
-
-fn profile_value(profile: &ProfileRef) -> Value {
-    match profile {
-        ProfileRef::Pinned(id) => object(&[("kind", "pinned"), ("id", id.as_str())]),
-        ProfileRef::Legacy(name) => object(&[("kind", "legacy"), ("name", name)]),
-    }
-}
-
-fn object(members: &[(&str, &str)]) -> Value {
-    Value::Object(
-        Object::new(
-            members
-                .iter()
-                .map(|(k, v)| (k.to_string(), Value::String(v.to_string())))
-                .collect(),
-        )
-        .expect("distinct keys"),
-    )
-}
-
-/// Read a `{kind, …}` object with exactly the members its kind needs.
-fn tagged<'a>(
-    field: &str,
-    value: Option<&'a Value>,
-    kinds: &[(&str, &str)],
-) -> Result<(&'a str, &'a str), AnalysisError> {
-    let malformed = || AnalysisError::Malformed {
-        field: field.to_string(),
-    };
-    let Some(Value::Object(object)) = value else {
-        return Err(malformed());
-    };
-    let Some(Value::String(kind)) = object.get("kind") else {
-        return Err(malformed());
-    };
-    let (_, key) = kinds
-        .iter()
-        .find(|(k, _)| k == kind)
-        .ok_or_else(malformed)?;
-    match object.get(key) {
-        Some(Value::String(text)) if object.len() == 2 && !text.is_empty() => Ok((kind, text)),
-        _ => Err(malformed()),
-    }
-}
-
-fn read_subject(field: &str, value: Option<&Value>) -> Result<Subject, AnalysisError> {
-    let kinds = [
-        ("source_snapshot", "id"),
-        ("legacy_git_revision", "revision"),
-        ("changed_paths", "digest"),
-    ];
-    match tagged(field, value, &kinds)? {
-        ("source_snapshot", id) => {
-            SourceSnapshotId::parse(id)
-                .map(Subject::Snapshot)
-                .map_err(|_| AnalysisError::Malformed {
-                    field: field.to_string(),
-                })
-        }
-        ("legacy_git_revision", revision) if is_git_object_id(revision) => {
-            Ok(Subject::LegacyGitRevision(revision.to_string()))
-        }
-        ("changed_paths", digest) if digest.len() == 64 && is_git_object_id(digest) => {
-            Ok(Subject::ChangedPaths(digest.to_string()))
-        }
-        _ => Err(AnalysisError::Malformed {
-            field: field.to_string(),
-        }),
-    }
-}
-
-fn read_profile(value: Option<&Value>) -> Result<ProfileRef, AnalysisError> {
-    match tagged("profile", value, &[("pinned", "id"), ("legacy", "name")])? {
-        ("pinned", id) => {
-            RecordId::parse(id)
-                .map(ProfileRef::Pinned)
-                .map_err(|_| AnalysisError::Malformed {
-                    field: "profile".into(),
-                })
-        }
-        (_, name) => Ok(ProfileRef::Legacy(name.to_string())),
-    }
-}
-
-/// A full lowercase SHA-1 or SHA-256 Git object id.
-fn is_git_object_id(text: &str) -> bool {
-    matches!(text.len(), 40 | 64)
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

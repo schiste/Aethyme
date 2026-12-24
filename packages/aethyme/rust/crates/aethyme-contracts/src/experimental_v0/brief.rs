@@ -68,6 +68,16 @@
 use super::canonical_json::{self, Object, Value};
 use super::record::{FieldKind, FieldSpec, Record, RecordId, RecordSchema};
 
+mod decode;
+mod encode;
+mod report;
+mod rules;
+mod shape;
+mod tokens;
+
+use shape::read_fields;
+pub use tokens::count_tokens;
+
 /// Name of the counting profile; recorded in every brief record.
 pub const TOKEN_PROFILE: &str = "aethyme-brief-tokens/v0";
 
@@ -91,6 +101,7 @@ pub const MAX_SCOPE_REF_BYTES: usize = 64;
 pub const MAX_BRIEF_RECORD_BYTES: usize = 8192;
 
 const LIST_FIELDS: [&str; 3] = ["preserves", "assumptions", "deferred"];
+
 const DECISION_FIELDS: [&str; 3] = ["scope_ref", "choice", "reason"];
 
 /// The brief record schema. No field is gated by a capability: every v0
@@ -138,48 +149,6 @@ pub static BRIEF_SCHEMA: RecordSchema = RecordSchema {
     capabilities: &[],
 };
 
-/// Count `text` under `aethyme-brief-tokens/v0`.
-pub fn count_tokens(text: &str) -> usize {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Class {
-        Letter,
-        Digit,
-        TwoByte,
-    }
-    let per_token = |class| match class {
-        Class::Letter => 4,
-        Class::Digit | Class::TwoByte => 2,
-    };
-    let mut total = 0;
-    let mut run: Option<(Class, usize)> = None;
-    for ch in text.chars() {
-        let class = match ch {
-            'A'..='Z' | 'a'..='z' => Some(Class::Letter),
-            '0'..='9' => Some(Class::Digit),
-            '\u{80}'..='\u{7FF}' => Some(Class::TwoByte),
-            _ => None,
-        };
-        if let (Some((current, length)), Some(next)) = (run, class)
-            && current == next
-        {
-            run = Some((current, length + 1));
-            continue;
-        }
-        if let Some((current, length)) = run.take() {
-            total += length.div_ceil(per_token(current));
-        }
-        match class {
-            Some(next) => run = Some((next, 1)),
-            None if matches!(ch, ' ' | '\t' | '\n' | '\r') => {}
-            None => total += 1,
-        }
-    }
-    if let Some((current, length)) = run {
-        total += length.div_ceil(per_token(current));
-    }
-    total
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Brief {
     pub intent: String,
@@ -195,312 +164,6 @@ pub struct Decision {
     pub scope_ref: String,
     pub choice: String,
     pub reason: String,
-}
-
-impl Brief {
-    /// Read an agent's decision file. Unknown members are refused.
-    pub fn from_decision_file(input: &[u8]) -> Result<Self, BriefErrors> {
-        let object = match canonical_json::parse(input) {
-            Ok(Value::Object(object)) => object,
-            Ok(_) => return Err(BriefError::at("", BriefErrorKind::NotAnObject).into()),
-            Err(error) => return Err(BriefError::at("", BriefErrorKind::Json(error)).into()),
-        };
-        let mut errors = Vec::new();
-        for (name, _) in object.iter() {
-            if name != "intent" && name != "decisions" && !LIST_FIELDS.contains(&name) {
-                errors.push(BriefError::at(name, BriefErrorKind::UnknownField));
-            }
-        }
-        let brief = read_fields(|name| object.get(name), false, &mut errors);
-        finish(brief, errors)
-    }
-
-    /// Read a brief record, checking the record rules, the token profile and
-    /// every brief rule. Returns the brief and the record's ID.
-    pub fn from_record(input: &[u8]) -> Result<(Self, RecordId), BriefErrors> {
-        if input.len() > MAX_BRIEF_RECORD_BYTES {
-            return Err(BriefError::at("", BriefErrorKind::RecordTooLarge).into());
-        }
-        let record = Record::decode(input, &[&BRIEF_SCHEMA])
-            .map_err(|error| BriefError::at("", BriefErrorKind::Record(error)))?;
-        match record.get("token_profile") {
-            Some(Value::String(profile)) if profile == TOKEN_PROFILE => {}
-            other => {
-                let profile = match other {
-                    Some(Value::String(profile)) => profile.clone(),
-                    _ => String::new(),
-                };
-                return Err(BriefError::at(
-                    "token_profile",
-                    BriefErrorKind::UnsupportedProfile { profile },
-                )
-                .into());
-            }
-        }
-        let mut errors = Vec::new();
-        let brief = read_fields(|name| record.get(name), true, &mut errors);
-        finish(brief, errors).map(|brief| (brief, record.id()))
-    }
-
-    /// Every rule this brief breaks, in field order; empty when valid.
-    pub fn validate(&self) -> Vec<BriefError> {
-        let mut errors = Vec::new();
-        check_prose("intent", &self.intent, &mut errors);
-        check_entries("decisions", self.decisions.len(), &mut errors);
-        for (index, decision) in self.decisions.iter().enumerate() {
-            let path = format!("decisions[{index}].scope_ref");
-            if !is_scope_ref(&decision.scope_ref) {
-                errors.push(BriefError::at(&path, BriefErrorKind::InvalidScopeRef));
-            }
-            check_prose(
-                &format!("decisions[{index}].choice"),
-                &decision.choice,
-                &mut errors,
-            );
-            check_prose(
-                &format!("decisions[{index}].reason"),
-                &decision.reason,
-                &mut errors,
-            );
-        }
-        for (name, list) in self.lists() {
-            check_entries(name, list.len(), &mut errors);
-            for (index, text) in list.iter().enumerate() {
-                check_prose(&format!("{name}[{index}]"), text, &mut errors);
-            }
-        }
-        let bytes: usize = self.prose().map(str::len).sum();
-        if bytes > MAX_PROSE_BYTES {
-            errors.push(BriefError::at("", BriefErrorKind::OverByteBudget { bytes }));
-        }
-        let tokens = self.token_count();
-        if tokens > MAX_BRIEF_TOKENS {
-            errors.push(BriefError::at(
-                "",
-                BriefErrorKind::OverTokenBudget { tokens },
-            ));
-        }
-        errors
-    }
-
-    /// Tokens of agent-authored text, `scope_ref`s included.
-    pub fn token_count(&self) -> usize {
-        self.prose().map(count_tokens).sum()
-    }
-
-    /// The canonical brief record and its ID. `schema`, `token_profile` and
-    /// `requires` come from the tool; empty lists are omitted, so a brief has
-    /// one encoding.
-    ///
-    /// # Panics
-    ///
-    /// If the brief is invalid: validate it (or build it with a `from_*`
-    /// constructor) first.
-    pub fn to_record(&self) -> (Vec<u8>, RecordId) {
-        let errors = self.validate();
-        assert!(
-            errors.is_empty(),
-            "to_record on an invalid brief: {errors:?}"
-        );
-        let text = |s: &str| Value::String(s.to_string());
-        let mut members = vec![
-            ("schema".to_string(), text(BRIEF_SCHEMA_NAME)),
-            ("token_profile".to_string(), text(TOKEN_PROFILE)),
-            ("intent".to_string(), text(&self.intent)),
-        ];
-        if !self.decisions.is_empty() {
-            let decisions = self
-                .decisions
-                .iter()
-                .map(|d| {
-                    let members = vec![
-                        ("scope_ref".to_string(), text(&d.scope_ref)),
-                        ("choice".to_string(), text(&d.choice)),
-                        ("reason".to_string(), text(&d.reason)),
-                    ];
-                    Value::Object(Object::new(members).expect("distinct keys"))
-                })
-                .collect();
-            members.push(("decisions".to_string(), Value::Array(decisions)));
-        }
-        for (name, list) in self.lists() {
-            if !list.is_empty() {
-                members.push((
-                    name.to_string(),
-                    Value::Array(list.iter().map(|s| text(s)).collect()),
-                ));
-            }
-        }
-        let requires =
-            BRIEF_SCHEMA.required_capabilities(members.iter().map(|(name, _)| name.as_str()));
-        if !requires.is_empty() {
-            members.push((
-                "requires".to_string(),
-                Value::Array(requires.into_iter().map(text).collect()),
-            ));
-        }
-        let bytes =
-            Value::Object(Object::new(members).expect("distinct keys")).to_canonical_bytes();
-        let (_, id) = Self::from_record(&bytes).expect("a valid brief encodes to a valid record");
-        (bytes, id)
-    }
-
-    fn lists(&self) -> [(&'static str, &Vec<String>); 3] {
-        [
-            (LIST_FIELDS[0], &self.preserves),
-            (LIST_FIELDS[1], &self.assumptions),
-            (LIST_FIELDS[2], &self.deferred),
-        ]
-    }
-
-    fn prose(&self) -> impl Iterator<Item = &str> {
-        std::iter::once(self.intent.as_str())
-            .chain(
-                self.decisions
-                    .iter()
-                    .flat_map(|d| [d.scope_ref.as_str(), d.choice.as_str(), d.reason.as_str()]),
-            )
-            .chain(
-                self.lists()
-                    .into_iter()
-                    .flat_map(|(_, list)| list.iter().map(String::as_str)),
-            )
-    }
-}
-
-fn finish(brief: Brief, mut errors: Vec<BriefError>) -> Result<Brief, BriefErrors> {
-    // Shape errors first; content rules only make sense on a well-formed brief.
-    if errors.is_empty() {
-        errors = brief.validate();
-    }
-    if errors.is_empty() {
-        Ok(brief)
-    } else {
-        Err(BriefErrors(errors))
-    }
-}
-
-/// Read the brief fields through `get`, recording shape errors. In a record
-/// (`in_record`), an empty list is refused: it would be a second encoding of
-/// an absent one.
-fn read_fields<'a>(
-    get: impl Fn(&str) -> Option<&'a Value>,
-    in_record: bool,
-    errors: &mut Vec<BriefError>,
-) -> Brief {
-    let mut brief = Brief::default();
-    match get("intent") {
-        Some(Value::String(text)) => brief.intent = text.clone(),
-        Some(_) => errors.push(BriefError::at("intent", BriefErrorKind::WrongType)),
-        None => errors.push(BriefError::at("intent", BriefErrorKind::MissingField)),
-    }
-    if let Some(items) = read_list("decisions", get("decisions"), in_record, errors) {
-        for (index, item) in items.iter().enumerate() {
-            let path = format!("decisions[{index}]");
-            let Value::Object(object) = item else {
-                errors.push(BriefError::at(&path, BriefErrorKind::WrongType));
-                continue;
-            };
-            for (name, _) in object.iter() {
-                if !DECISION_FIELDS.contains(&name) {
-                    errors.push(BriefError::at(
-                        &format!("{path}.{name}"),
-                        BriefErrorKind::UnknownField,
-                    ));
-                }
-            }
-            let mut field = |name: &str| match object.get(name) {
-                Some(Value::String(text)) => text.clone(),
-                other => {
-                    let kind = if other.is_some() {
-                        BriefErrorKind::WrongType
-                    } else {
-                        BriefErrorKind::MissingField
-                    };
-                    errors.push(BriefError::at(&format!("{path}.{name}"), kind));
-                    String::new()
-                }
-            };
-            let decision = Decision {
-                scope_ref: field("scope_ref"),
-                choice: field("choice"),
-                reason: field("reason"),
-            };
-            brief.decisions.push(decision);
-        }
-    }
-    for name in LIST_FIELDS {
-        let Some(items) = read_list(name, get(name), in_record, errors) else {
-            continue;
-        };
-        let mut texts = Vec::with_capacity(items.len());
-        for (index, item) in items.iter().enumerate() {
-            match item {
-                Value::String(text) => texts.push(text.clone()),
-                _ => errors.push(BriefError::at(
-                    &format!("{name}[{index}]"),
-                    BriefErrorKind::WrongType,
-                )),
-            }
-        }
-        match name {
-            "preserves" => brief.preserves = texts,
-            "assumptions" => brief.assumptions = texts,
-            _ => brief.deferred = texts,
-        }
-    }
-    brief
-}
-
-fn read_list<'a>(
-    name: &str,
-    value: Option<&'a Value>,
-    in_record: bool,
-    errors: &mut Vec<BriefError>,
-) -> Option<&'a Vec<Value>> {
-    match value {
-        None => None,
-        Some(Value::Array(items)) if in_record && items.is_empty() => {
-            errors.push(BriefError::at(name, BriefErrorKind::Empty));
-            None
-        }
-        Some(Value::Array(items)) => Some(items),
-        Some(_) => {
-            errors.push(BriefError::at(name, BriefErrorKind::WrongType));
-            None
-        }
-    }
-}
-
-fn check_entries(path: &str, count: usize, errors: &mut Vec<BriefError>) {
-    if count > MAX_LIST_ENTRIES {
-        errors.push(BriefError::at(
-            path,
-            BriefErrorKind::TooManyEntries { count },
-        ));
-    }
-}
-
-fn check_prose(path: &str, text: &str, errors: &mut Vec<BriefError>) {
-    if text
-        .chars()
-        .all(|ch| matches!(ch, ' ' | '\t' | '\n' | '\r'))
-    {
-        errors.push(BriefError::at(path, BriefErrorKind::Empty));
-    } else if let Some(ch) = text.chars().find(|&ch| is_forbidden(ch)) {
-        errors.push(BriefError::at(
-            path,
-            BriefErrorKind::ForbiddenCharacter { ch },
-        ));
-    }
-}
-
-/// Control characters other than line feed, and bidi controls, which can make
-/// text display differently from its bytes.
-fn is_forbidden(ch: char) -> bool {
-    matches!(ch,
-        '\0'..='\u{9}' | '\u{B}'..='\u{1F}' | '\u{7F}'..='\u{9F}'
-        | '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
 /// `[a-z0-9][a-z0-9._/-]*`, at most [`MAX_SCOPE_REF_BYTES`].
@@ -523,13 +186,6 @@ pub struct BriefError {
 }
 
 impl BriefError {
-    fn at(path: &str, kind: BriefErrorKind) -> Self {
-        Self {
-            path: path.to_string(),
-            kind,
-        }
-    }
-
     /// The stable refusal code shared with the golden vectors.
     pub fn code(&self) -> &'static str {
         match &self.kind {
@@ -594,29 +250,6 @@ pub enum BriefErrorKind {
 /// them in one round.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BriefErrors(pub Vec<BriefError>);
-
-impl From<BriefError> for BriefErrors {
-    fn from(error: BriefError) -> Self {
-        Self(vec![error])
-    }
-}
-
-impl std::fmt::Display for BriefErrors {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        writeln!(f, "the decision brief has {} problem(s):", self.0.len())?;
-        for error in &self.0 {
-            let path = if error.path.is_empty() {
-                "brief"
-            } else {
-                &error.path
-            };
-            writeln!(f, "- {path}: {}", error.kind)?;
-        }
-        Ok(())
-    }
-}
-
-impl std::error::Error for BriefErrors {}
 
 #[cfg(test)]
 mod tests;

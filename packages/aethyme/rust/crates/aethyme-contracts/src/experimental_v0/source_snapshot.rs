@@ -59,17 +59,23 @@
 //! decided at materialization, which must refuse such collisions explicitly
 //! rather than let the filesystem keep one file and drop the other.
 
-use std::collections::HashSet;
-
+use super::digest;
+pub use super::digest::ID_PREFIX;
 use data_encoding::HEXLOWER;
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 
-use super::digest;
+mod entry;
+mod entry_fields;
+mod entry_kind;
+mod manifest;
+mod path_rules;
+mod snapshot_id;
+
+use path_rules::{check_file_directory_conflicts, validate_path};
 
 /// Domain-separation header that starts every v0 manifest.
 pub const MANIFEST_HEADER: &[u8] = b"aethyme source-snapshot v0\0";
-
-pub use super::digest::ID_PREFIX;
 
 /// Longest accepted path, in bytes. Longer paths are refused, not truncated.
 pub const MAX_PATH_BYTES: usize = 4096;
@@ -87,32 +93,6 @@ pub enum EntryKind {
     Symlink,
 }
 
-impl EntryKind {
-    /// The Git mode string that encodes this kind in the manifest.
-    pub fn git_mode(self) -> &'static str {
-        match self {
-            Self::Regular => "100644",
-            Self::Executable => "100755",
-            Self::Symlink => "120000",
-        }
-    }
-
-    /// Parse a Git mode string as printed by `git ls-tree`. Submodules
-    /// (`160000`), trees and anything else are refused explicitly: v0 cannot
-    /// identify their content, and silently skipping them would misreport a
-    /// partial snapshot as complete.
-    pub fn from_git_mode(mode: &str) -> Result<Self, SourceSnapshotError> {
-        match mode {
-            "100644" => Ok(Self::Regular),
-            "100755" => Ok(Self::Executable),
-            "120000" => Ok(Self::Symlink),
-            other => Err(SourceSnapshotError::UnsupportedMode {
-                mode: other.to_string(),
-            }),
-        }
-    }
-}
-
 /// One file in a snapshot: raw path bytes, kind, and the SHA-256 of its raw
 /// content.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,120 +102,15 @@ pub struct SourceEntry {
     content_sha256: [u8; 32],
 }
 
-impl SourceEntry {
-    /// Build an entry from the file's raw bytes.
-    pub fn from_content(path: impl Into<Vec<u8>>, kind: EntryKind, content: &[u8]) -> Self {
-        Self::from_content_digest(path, kind, Sha256::digest(content).into())
-    }
-
-    /// Build an entry from a SHA-256 the caller already computed, for callers
-    /// that stream large files instead of holding them in memory.
-    pub fn from_content_digest(
-        path: impl Into<Vec<u8>>,
-        kind: EntryKind,
-        content_sha256: [u8; 32],
-    ) -> Self {
-        Self {
-            path: path.into(),
-            kind,
-            content_sha256,
-        }
-    }
-
-    pub fn path(&self) -> &[u8] {
-        &self.path
-    }
-
-    pub fn kind(&self) -> EntryKind {
-        self.kind
-    }
-
-    pub fn content_sha256(&self) -> &[u8; 32] {
-        &self.content_sha256
-    }
-}
-
 /// A validated set of entries in canonical (raw path byte) order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceSnapshot {
     entries: Vec<SourceEntry>,
 }
 
-impl SourceSnapshot {
-    /// Validate and canonically order `entries`. Input order does not matter;
-    /// the first rule an entry breaks is reported.
-    pub fn new(
-        entries: impl IntoIterator<Item = SourceEntry>,
-    ) -> Result<Self, SourceSnapshotError> {
-        let mut entries: Vec<SourceEntry> = entries.into_iter().collect();
-        for entry in &entries {
-            validate_path(&entry.path)?;
-        }
-        entries.sort_by(|a, b| a.path.cmp(&b.path));
-        for pair in entries.windows(2) {
-            if pair[0].path == pair[1].path {
-                return Err(SourceSnapshotError::DuplicatePath {
-                    path: pair[0].path.clone(),
-                });
-            }
-        }
-        check_file_directory_conflicts(&entries)?;
-        Ok(Self { entries })
-    }
-
-    /// Entries in canonical order.
-    pub fn entries(&self) -> &[SourceEntry] {
-        &self.entries
-    }
-
-    /// The exact bytes the ID hashes. Exposed so another implementation can
-    /// compare its manifest byte for byte, not just its final digest.
-    pub fn manifest_bytes(&self) -> Vec<u8> {
-        let mut manifest = MANIFEST_HEADER.to_vec();
-        for entry in &self.entries {
-            manifest.extend_from_slice(entry.kind.git_mode().as_bytes());
-            manifest.push(b' ');
-            manifest.extend_from_slice(HEXLOWER.encode(&entry.content_sha256).as_bytes());
-            manifest.push(b' ');
-            manifest.extend_from_slice(&entry.path);
-            manifest.push(0);
-        }
-        manifest
-    }
-
-    pub fn id(&self) -> SourceSnapshotId {
-        SourceSnapshotId(digest::encode(&self.manifest_bytes()))
-    }
-}
-
 /// The encoded identity of a [`SourceSnapshot`]: `sha256:<64 lowercase hex>`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SourceSnapshotId(String);
-
-impl SourceSnapshotId {
-    /// Parse an encoded ID. Only the exact canonical form is accepted:
-    /// uppercase hex, other algorithms or other lengths are refused rather
-    /// than normalized.
-    pub fn parse(encoded: &str) -> Result<Self, SourceSnapshotError> {
-        if digest::is_canonical(encoded) {
-            Ok(Self(encoded.to_string()))
-        } else {
-            Err(SourceSnapshotError::MalformedId {
-                encoded: encoded.to_string(),
-            })
-        }
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::fmt::Display for SourceSnapshotId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
 
 /// Why a path cannot be part of a v0 snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -277,96 +152,6 @@ pub enum SourceSnapshotError {
 
 fn lossy(bytes: &[u8]) -> String {
     format!("{:?}", String::from_utf8_lossy(bytes))
-}
-
-fn validate_path(path: &[u8]) -> Result<(), SourceSnapshotError> {
-    let reject = |reason| {
-        Err(SourceSnapshotError::InvalidPath {
-            path: path.to_vec(),
-            reason,
-        })
-    };
-    if path.is_empty() {
-        return reject(PathRejection::Empty);
-    }
-    if path.len() > MAX_PATH_BYTES {
-        return reject(PathRejection::TooLong);
-    }
-    if path.contains(&0) {
-        return reject(PathRejection::ContainsNul);
-    }
-    if path[0] == b'/' {
-        return reject(PathRejection::Absolute);
-    }
-    if path.ends_with(b"/") {
-        return reject(PathRejection::TrailingSlash);
-    }
-    for component in path.split(|&b| b == b'/') {
-        match component {
-            b"" => return reject(PathRejection::EmptyComponent),
-            b"." | b".." => return reject(PathRejection::RelativeComponent),
-            c if is_git_component(c) => return reject(PathRejection::GitComponent),
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-/// Every name some filesystem resolves to `.git`, as Git refuses them with
-/// `core.protectHFS` and `core.protectNTFS`: any letter case (case-insensitive
-/// filesystems); HFS+ ignorable code points anywhere in the name (HFS+ drops
-/// them, so `.g\u{200c}it` is `.git`); and on NTFS, trailing dots and spaces,
-/// an alternate data stream suffix (`.git::$INDEX_ALLOCATION`) and the 8.3
-/// short name `git~1`.
-fn is_git_component(component: &[u8]) -> bool {
-    let hfs: Vec<u8> = match std::str::from_utf8(component) {
-        Ok(text) => text
-            .chars()
-            .filter(|c| {
-                !matches!(
-                    c,
-                    '\u{200C}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{206A}'..='\u{206F}' | '\u{FEFF}'
-                )
-            })
-            .collect::<String>()
-            .into_bytes(),
-        Err(_) => component.to_vec(),
-    };
-    if hfs.eq_ignore_ascii_case(b".git") {
-        return true;
-    }
-    let stream = component
-        .iter()
-        .position(|&b| b == b':')
-        .unwrap_or(component.len());
-    let mut stem = &component[..stream];
-    while let [rest @ .., b'.' | b' '] = stem {
-        stem = rest;
-    }
-    stem.eq_ignore_ascii_case(b".git") || stem.eq_ignore_ascii_case(b"git~1")
-}
-
-/// A path that is a file in one entry and a directory prefix of another
-/// (`a` and `a/b`) cannot be materialized; refuse it rather than pick one.
-fn check_file_directory_conflicts(entries: &[SourceEntry]) -> Result<(), SourceSnapshotError> {
-    let mut directories: HashSet<&[u8]> = HashSet::new();
-    for entry in entries {
-        let path = entry.path.as_slice();
-        for (index, &byte) in path.iter().enumerate() {
-            if byte == b'/' {
-                directories.insert(&path[..index]);
-            }
-        }
-    }
-    match entries
-        .iter()
-        .find(|e| directories.contains(e.path.as_slice()))
-    {
-        Some(entry) => Err(SourceSnapshotError::FileDirectoryConflict {
-            path: entry.path.clone(),
-        }),
-        None => Ok(()),
-    }
 }
 
 #[cfg(test)]
