@@ -41,7 +41,7 @@ def staged_blobs(root, pattern):
 
 
 def staged_files():
-    return staged_blobs(ROOT, r"[^/]+/(Cargo\.toml|build\.rs|(?:src|tests|examples|benches)/.+\.rs)")
+    return staged_blobs(ROOT, r"[^/]+/((?:src/)?Cargo\.toml|build\.rs|(?:src|tests|examples|benches)/.+\.rs)")
 
 
 def staged_rules():

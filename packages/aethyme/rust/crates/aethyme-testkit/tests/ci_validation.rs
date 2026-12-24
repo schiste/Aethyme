@@ -1708,6 +1708,19 @@ fn print_selection_reports_the_changed_selection_workspace_or_none() {
         )
     );
 
+    // The engine library is its own package inside the binary's directory.
+    write("packages/aethyme/rust/crates/aethyme-engine/src/daemon.rs");
+    write("packages/aethyme/rust/crates/aethyme-engine/build.rs");
+    assert_eq!(
+        select("base"),
+        (
+            Some(0),
+            format!(
+                "{repository_files} | rdeps(aethyme-engine) | rdeps(aethyme-engine-core) | rdeps(aethyme-graph-schema)\n"
+            )
+        )
+    );
+
     write("packages/aethyme/rust/Cargo.lock");
     assert_eq!(select("base"), (Some(0), "workspace\n".to_string()));
 
@@ -1857,7 +1870,7 @@ fn prepush_selection_adds_touched_modules_cheapest_first_within_the_budget() {
     };
     manifest(
         "Cargo.toml",
-        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/c\", \"crates/k\", \"crates/cli\"]\n",
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/c\", \"crates/k\", \"crates/cli\", \"crates/cli/src/inner\"]\n",
     );
     manifest(
         "crates/c/Cargo.toml",
@@ -1879,6 +1892,12 @@ fn prepush_selection_adds_touched_modules_cheapest_first_within_the_budget() {
          [[bin]]\nname = \"worker\"\npath = \"src/main.rs\"\n",
     );
     manifest("crates/cli/src/main.rs", "fn main() {}");
+    // A library package whose manifest sits beside its sources.
+    manifest(
+        "crates/cli/src/inner/Cargo.toml",
+        "[package]\nname = \"inner\"\nversion = \"0.1.0\"\n[lib]\npath = \"lib.rs\"\n",
+    );
+    manifest("crates/cli/src/inner/lib.rs", "");
     let data = repo.join("data.json");
     std::fs::write(
         &data,
@@ -1973,6 +1992,7 @@ fn prepush_selection_adds_touched_modules_cheapest_first_within_the_budget() {
         .unwrap();
     let upstream = std::str::from_utf8(&upstream.stdout).unwrap().trim();
     write("packages/aethyme/rust/crates/cli/src/session.rs");
+    write("packages/aethyme/rust/crates/cli/src/inner/deep.rs");
     git(&["add", "-A"]);
     git(&["commit", "-qm", "candidate change"]);
     git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
@@ -1981,7 +2001,7 @@ fn prepush_selection_adds_touched_modules_cheapest_first_within_the_budget() {
     assert_eq!(
         stdout,
         format!(
-            "({always} | (binary_id(cli-package::bin/worker) & test(/^session(::|$)/))){slow}\n"
+            "({always} | (binary_id(cli-package::bin/worker) & test(/^inner(::|$)/)) | (binary_id(cli-package::bin/worker) & test(/^session(::|$)/)) | (binary_id(inner) & test(/^deep(::|$)/))){slow}\n"
         )
     );
 

@@ -249,6 +249,10 @@ if [ "$coverage" = changed ]; then
     expr=""
     while IFS= read -r path; do
         case "$path" in
+            packages/aethyme/rust/crates/aethyme-engine/src/*)
+                # The library is its own package; the binary depends on it.
+                term="rdeps(aethyme-engine-core)"
+                ;;
             packages/aethyme/rust/crates/*/*)
                 crate="${path#packages/aethyme/rust/crates/}"
                 crate="${crate%%/*}"

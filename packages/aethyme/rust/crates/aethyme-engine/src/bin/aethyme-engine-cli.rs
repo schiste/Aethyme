@@ -52,6 +52,10 @@ impl FragmentBuildMode {
 }
 
 fn main() {
+    aethyme_engine::build_identity::install(
+        env!("AETHYME_GIT_REVISION"),
+        env!("AETHYME_GIT_COMMIT"),
+    );
     #[cfg(feature = "dhat-heap")]
     let _profiler = dhat::Profiler::new_heap();
 
@@ -780,20 +784,10 @@ fn run() -> Result<(), String> {
 }
 
 fn print_version() {
-    let revision = env!("AETHYME_GIT_REVISION");
-    let commit = {
-        let value = env!("AETHYME_GIT_COMMIT");
-        if value.is_empty() { "unknown" } else { value }
-    };
-    let build_date = env!("AETHYME_BUILD_DATE");
-    let stable = if revision.is_empty() {
-        format!("build_commit={commit}")
-    } else {
-        format!("build_revision={revision} build_commit={commit}")
-    };
     println!(
-        "aethyme-engine-cli {} ({stable}) build_date={build_date}",
-        env!("CARGO_PKG_VERSION")
+        "aethyme-engine-cli {} build_date={}",
+        aethyme_engine::build_identity::current(),
+        env!("AETHYME_BUILD_DATE")
     );
 }
 

@@ -20,13 +20,10 @@ fn checked(command: &mut Command) -> String {
 }
 
 fn clear_git_environment(command: &mut Command) {
-    const BUILD_IDENTITY_VARIABLES: [&str; 6] = [
+    const BUILD_IDENTITY_VARIABLES: [&str; 3] = [
         "AETHYME_GIT_COMMIT",
         "AETHYME_GIT_DESCRIBE",
         "AETHYME_GIT_REVISION",
-        "AETHYME_BROKER_GIT_COMMIT",
-        "AETHYME_BROKER_GIT_DESCRIBE",
-        "AETHYME_BROKER_GIT_REVISION",
     ];
     let inherited_fixture_variables = std::env::vars_os()
         .filter_map(|(name, _)| {
@@ -466,12 +463,6 @@ fn shared_cache_tracks_stable_revision_without_unrelated_git_metadata_rebuilds()
             include_str!("../../aethyme-engine/build.rs"),
             "AETHYME_GIT_COMMIT",
             "AETHYME_GIT_DESCRIBE",
-        ),
-        (
-            "broker",
-            include_str!("../../aethyme-broker/build.rs"),
-            "AETHYME_BROKER_GIT_COMMIT",
-            "AETHYME_BROKER_GIT_DESCRIBE",
         ),
     ];
     // Serial nested Cargo invocations have an independent tiny target and no
@@ -1323,12 +1314,6 @@ fn shallow_metadata_does_not_change_the_stable_source_identity() {
             "AETHYME_GIT_COMMIT",
             "AETHYME_GIT_DESCRIBE",
         ),
-        (
-            "broker-shallow",
-            include_str!("../../aethyme-broker/build.rs"),
-            "AETHYME_BROKER_GIT_COMMIT",
-            "AETHYME_BROKER_GIT_DESCRIBE",
-        ),
     ];
 
     for (name, script, commit_variable, legacy_alias_variable) in scripts {
@@ -1443,12 +1428,6 @@ fn symlinked_tracked_ancestor_uses_fallback_without_watching_its_target() {
             "AETHYME_GIT_COMMIT",
             "AETHYME_GIT_DESCRIBE",
         ),
-        (
-            "broker-symlink-ancestor",
-            include_str!("../../aethyme-broker/build.rs"),
-            "AETHYME_BROKER_GIT_COMMIT",
-            "AETHYME_BROKER_GIT_DESCRIBE",
-        ),
     ];
 
     for (name, script, commit_variable, legacy_alias_variable) in scripts {
@@ -1532,12 +1511,6 @@ fn build_scripts_keep_empty_identity_exports_when_git_is_unavailable() {
             "AETHYME_GIT_COMMIT",
             "AETHYME_GIT_DESCRIBE",
         ),
-        (
-            "broker-no-git",
-            include_str!("../../aethyme-broker/build.rs"),
-            "AETHYME_BROKER_GIT_COMMIT",
-            "AETHYME_BROKER_GIT_DESCRIBE",
-        ),
     ];
 
     let temp = aethyme_testkit::tmp_dir();
@@ -1578,14 +1551,12 @@ fn build_scripts_keep_empty_identity_exports_when_git_is_unavailable() {
             String::from_utf8_lossy(&output.stderr)
         );
         let stdout = String::from_utf8(output.stdout).expect("build script output UTF-8");
-        if name != "broker-no-git" {
-            assert!(
-                stdout
-                    .lines()
-                    .any(|line| line == "cargo:rustc-env=AETHYME_BUILD_DATE=unknown"),
-                "router and engine must retain their build-date export even without date or Git ({name}): {stdout}"
-            );
-        }
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line == "cargo:rustc-env=AETHYME_BUILD_DATE=unknown"),
+            "router and engine must retain their build-date export even without date or Git ({name}): {stdout}"
+        );
         assert!(
             stdout
                 .lines()
