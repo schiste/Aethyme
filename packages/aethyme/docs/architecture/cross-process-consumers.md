@@ -8680,6 +8680,15 @@ left to Git). Span `jj_workspace_read_ahead`, inside
 Skipping the index refresh instead only moved 15 to 19 s to the first
 `git status`.
 
+Since 2026-12-23 this is only the fallback. `start` first fills the index's
+file metadata itself (span `jj_workspace_index_fill`), for each file whose
+kind, executable bit and size match its committed object, so `git switch -c`
+finds the records true and reads nothing. The field
+`jj_workspace_index_left_to_git` on the `start` row counts the entries Git
+still had to read; `jj_workspace_index_fill_failed` counts a start that used
+the read-ahead instead. On a busy external volume the branch step had grown to
+a median of 288 s of a 549 s start (19,107 files, 16 starts).
+
 ## Critical-path latency attribution (Knowledge M0.2, #2460)
 
 Set `AETHYME_KNOWLEDGE_M0=1` when launching Aethyme to record opt-in interval
