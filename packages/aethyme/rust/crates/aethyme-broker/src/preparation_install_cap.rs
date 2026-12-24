@@ -548,10 +548,17 @@ pub(crate) fn acquire_install_slot(
             reason,
         })
     };
-    let mut coordinator = HostResourceCoordinator::open(resource_db_path).map_err(|error| {
+    let mut cache_lost = false;
+    let mut coordinator = HostResourceCoordinator::open_waiting(resource_db_path, wait, || {
+        renew_cache().inspect_err(|_| cache_lost = true)
+    })
+    .map_err(|error| {
+        if cache_lost {
+            return InstallSlotError::Cache(error);
+        }
         refusal(
             format!("cannot open the host resource database: {error}"),
-            false,
+            error.is_busy(),
             0,
             0,
         )

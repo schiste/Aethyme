@@ -17,6 +17,8 @@ pub(crate) mod managed_storage_inventory;
 pub(crate) use managed_storage_inventory::{ManagedStorageOwner, ManagedStorageRootSetBinding};
 #[cfg(all(test, unix))]
 mod attribution_tests;
+mod busy;
+mod open_schema;
 mod wait_queue;
 pub(crate) use wait_queue::describe_queue;
 pub use wait_queue::{
@@ -859,6 +861,9 @@ DROP TRIGGER IF EXISTS managed_storage_preparation_allocation_delete_fence;
 DROP TRIGGER IF EXISTS managed_storage_preparation_reaper_skip;
 "#;
 
+// The capacity sums start from live leases (`CROSS JOIN` fixes that order):
+// released leases are kept, and summing a busy pool's whole history took
+// seconds under the write lock.
 const SUPERVISED_HOLD_MIGRATION: &str = r#"
 CREATE TABLE resource_supervised_capacity_holds (
  lease_id TEXT NOT NULL REFERENCES resource_leases(lease_id),
@@ -880,16 +885,16 @@ WHEN NEW.kind='capacity'
  )
  AND COALESCE((
      SELECT SUM(COALESCE(a.units,0))
-     FROM resource_allocations a
-     JOIN resource_leases l ON l.lease_id=a.lease_id
+     FROM resource_leases l
+     CROSS JOIN resource_allocations a ON a.lease_id=l.lease_id
      WHERE a.kind='capacity' AND a.value=NEW.value
        AND l.state IN ('active','quarantined')
  ),0) + COALESCE(NEW.units,0) > MIN(
      COALESCE(NEW.capacity_limit,0),
      COALESCE((
          SELECT MIN(a.capacity_limit)
-         FROM resource_allocations a
-         JOIN resource_leases l ON l.lease_id=a.lease_id
+         FROM resource_leases l
+         CROSS JOIN resource_allocations a ON a.lease_id=l.lease_id
          WHERE a.kind='capacity' AND a.value=NEW.value
            AND l.state IN ('active','quarantined')
      ),COALESCE(NEW.capacity_limit,0))
@@ -1735,7 +1740,7 @@ impl HostResourceCoordinator {
         conn.pragma_update(None, "journal_mode", "wal")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        migrate_writable_schema(&mut conn)?;
+        open_schema::ensure(&mut conn)?;
         validate_schema(&conn)?;
         validate_managed_storage_schema_supported(&conn)?;
         Ok(Self {
@@ -5148,6 +5153,7 @@ fn migrate_writable_schema(conn: &mut Connection) -> Result<(), HostResourceErro
     }
     validate_schema(&tx)?;
     validate_managed_storage_schema_supported(&tx)?;
+    open_schema::finish(&tx)?;
     tx.commit()?;
     Ok(())
 }

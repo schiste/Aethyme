@@ -56,7 +56,13 @@ pub(crate) mod step_snapshot;
 pub const PREPARATION_CONFIG_RELPATH: &str = ".aethyme/prepare.toml";
 pub const PREPARATION_SCHEMA_VERSION: u32 = 1;
 pub const PREPARATION_REPORT_SCHEMA_VERSION: u32 = 2;
-const PREPARATION_LEASE_TTL_SECONDS: u64 = 30;
+/// Long enough that two renewals may be lost to a locked host database. A
+/// holder that died is reclaimed by its process id, not by this expiry.
+const PREPARATION_LEASE_TTL_SECONDS: u64 = 120;
+/// How often the preparing thread renews the cache lease and install slot.
+const PREPARATION_RENEWAL_INTERVAL: Duration = Duration::from_secs(10);
+/// How long releasing a preparation's lease waits out a locked database.
+const PREPARATION_RELEASE_WAIT: Duration = Duration::from_secs(30);
 const PREPARATION_STORAGE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const PREPARATION_CACHE_CONFIG_MAX_BYTES: u64 = 1024 * 1024;
 /// How often a `prepare` waiting on the shared cache repeats its notice.
@@ -97,12 +103,7 @@ fn renew_cache_for_install_slot(
             "cache coordinator unavailable during install slot admission".into(),
         )
     })?;
-    grant.lease = coordinator.renew(
-        &grant.lease.lease_id,
-        grant.lease.generation,
-        &grant.ownership_token,
-        PREPARATION_LEASE_TTL_SECONDS,
-    )?;
+    coordinator.renew_unless_busy(grant, PREPARATION_LEASE_TTL_SECONDS)?;
     Ok(())
 }
 
@@ -118,7 +119,7 @@ impl PreparationHeartbeat {
     fn new(now: Instant) -> Self {
         Self {
             next_storage_check: now,
-            next_renewal: now + Duration::from_secs(PREPARATION_LEASE_TTL_SECONDS / 3),
+            next_renewal: now + PREPARATION_RENEWAL_INTERVAL,
         }
     }
 
@@ -134,7 +135,7 @@ impl PreparationHeartbeat {
         }
         if now >= self.next_renewal {
             renew()?;
-            self.next_renewal = now + Duration::from_secs(PREPARATION_LEASE_TTL_SECONDS / 3);
+            self.next_renewal = now + PREPARATION_RENEWAL_INTERVAL;
         }
         Ok(())
     }
@@ -850,11 +851,7 @@ fn acquire_preparation_cache_once(
     if !unsettled {
         return Ok((grant, SharedCacheMode::Shared, None));
     }
-    coordinator.release(
-        &grant.lease.lease_id,
-        grant.lease.generation,
-        &grant.ownership_token,
-    )?;
+    coordinator.release_waiting(&grant, PREPARATION_RELEASE_WAIT)?;
     Ok((
         alone(coordinator, &mut notice)?,
         SharedCacheMode::Exclusive,
@@ -954,11 +951,7 @@ fn release_held_grant(
     grant: &mut Option<crate::HostResourceGrant>,
 ) -> Result<(), PreparationError> {
     if let Some(held) = grant.as_ref() {
-        coordinator.release(
-            &held.lease.lease_id,
-            held.lease.generation,
-            &held.ownership_token,
-        )?;
+        coordinator.release_waiting(held, PREPARATION_RELEASE_WAIT)?;
         grant.take();
     }
     Ok(())
@@ -2444,7 +2437,7 @@ impl Broker {
         let mut next_supervisor = Some(self.start_preparation_exec_supervisor()?);
         let mut coordinator = resource_db_path
             .as_deref()
-            .map(HostResourceCoordinator::open)
+            .map(|path| HostResourceCoordinator::open_waiting(path, wait, || Ok(())))
             .transpose()
             .map_err(PreparationError::from)?;
         let cache_wait_started = std::time::Instant::now();
@@ -2692,14 +2685,8 @@ impl Broker {
                             reason: "shared-cache lease is unavailable during inventory".into(),
                         });
                     };
-                    grant.lease = coordinator.renew(
-                        &grant.lease.lease_id,
-                        grant.lease.generation,
-                        &grant.ownership_token,
-                        PREPARATION_LEASE_TTL_SECONDS,
-                    )?;
-                    next_inventory_renewal =
-                        Instant::now() + Duration::from_secs(PREPARATION_LEASE_TTL_SECONDS / 3);
+                    coordinator.renew_unless_busy(grant, PREPARATION_LEASE_TTL_SECONDS)?;
+                    next_inventory_renewal = Instant::now() + PREPARATION_RENEWAL_INTERVAL;
                 }
                 Ok(())
             };
@@ -2850,14 +2837,8 @@ impl Broker {
                                 reason: "shared-cache lease is unavailable during recovery".into(),
                             });
                         };
-                        grant.lease = coordinator.renew(
-                            &grant.lease.lease_id,
-                            grant.lease.generation,
-                            &grant.ownership_token,
-                            PREPARATION_LEASE_TTL_SECONDS,
-                        )?;
-                        next_renewal =
-                            Instant::now() + Duration::from_secs(PREPARATION_LEASE_TTL_SECONDS / 3);
+                        coordinator.renew_unless_busy(grant, PREPARATION_LEASE_TTL_SECONDS)?;
+                        next_renewal = Instant::now() + PREPARATION_RENEWAL_INTERVAL;
                     }
                     Ok(())
                 };
@@ -3298,13 +3279,10 @@ impl Broker {
                                     && let (Some(coordinator), Some(grant)) =
                                         (coordinator.as_mut(), grant.as_mut())
                                 {
-                                    match coordinator.renew(
-                                        &grant.lease.lease_id,
-                                        grant.lease.generation,
-                                        &grant.ownership_token,
-                                        PREPARATION_LEASE_TTL_SECONDS,
-                                    ) {
-                                        Ok(lease) => grant.lease = lease,
+                                    match coordinator
+                                        .renew_unless_busy(grant, PREPARATION_LEASE_TTL_SECONDS)
+                                    {
+                                        Ok(_) => {}
                                         Err(error)
                                             if !outcome_recovery::renewal_failure_stops_step(
                                                 &error,
@@ -3596,18 +3574,9 @@ impl Broker {
                         else {
                             return true;
                         };
-                        match coordinator.renew(
-                            &grant.lease.lease_id,
-                            grant.lease.generation,
-                            &grant.ownership_token,
-                            PREPARATION_LEASE_TTL_SECONDS,
-                        ) {
-                            Ok(lease) => {
-                                grant.lease = lease;
-                                true
-                            }
-                            Err(_) => false,
-                        }
+                        coordinator
+                            .renew_unless_busy(grant, PREPARATION_LEASE_TTL_SECONDS)
+                            .is_ok()
                     },
                 )
             };
@@ -3630,7 +3599,16 @@ impl Broker {
                 );
             }
         }
-        release_grant(&mut coordinator, &mut grant)?;
+        match release_grant(&mut coordinator, &mut grant) {
+            // Every step finished: a lock must not discard the result. The
+            // lease is reclaimed once this process, its holder, is gone.
+            Err(PreparationError::HostResource(error)) if error.is_busy() => {
+                grant.take();
+                crate::phase_telemetry::add("prepare_finished_lease_left", Duration::ZERO);
+                warn_preparation_cleanup_failure("release host resource lease", &error);
+            }
+            released => released?,
+        }
         drop(exclusive_section_span);
         drop(lease_held_span);
         let shared_cache_operations = cache_activity_guard
@@ -4854,7 +4832,7 @@ fn preparation_source_digest_with(
 }
 
 /// Renew the shared-cache lease around a clone that can take many seconds
-/// (its lifetime is 30 s and no heartbeat runs outside a step's command). A
+/// (no heartbeat runs outside a step's command). A
 /// failure changes nothing: the lease is then judged where it always was.
 fn renew_cache_lease_best_effort(
     coordinator: &mut Option<HostResourceCoordinator>,
@@ -7940,7 +7918,7 @@ fn quarantine_grant_best_effort(
 }
 
 fn warn_preparation_cleanup_failure(action: &str, error: &impl std::fmt::Display) {
-    eprintln!("warning: could not {action} after preparation refusal: {error}");
+    eprintln!("warning: could not {action} after the preparation: {error}");
 }
 
 fn preparation_storage_with(
@@ -8047,10 +8025,7 @@ fn release_grant(
 ) -> Result<(), PreparationError> {
     match (coordinator.as_mut(), grant.as_ref()) {
         (Some(coordinator), Some(leased_grant)) => {
-            let lease_id = leased_grant.lease.lease_id.clone();
-            let generation = leased_grant.lease.generation;
-            let ownership_token = leased_grant.ownership_token.clone();
-            coordinator.release(&lease_id, generation, &ownership_token)?;
+            coordinator.release_waiting(leased_grant, PREPARATION_RELEASE_WAIT)?;
             grant.take();
         }
         (Some(_), None) | (None, None) => {}
@@ -8406,7 +8381,7 @@ mod tests {
         for reason in ["reserve exhausted", "filesystem observation unavailable"] {
             let now = Instant::now();
             let mut heartbeat = PreparationHeartbeat::new(now);
-            let due = now + Duration::from_secs(PREPARATION_LEASE_TTL_SECONDS / 3);
+            let due = now + PREPARATION_RENEWAL_INTERVAL;
             let renewals = Cell::new(0);
             let error = heartbeat
                 .tick(
@@ -8451,7 +8426,7 @@ mod tests {
     fn storage_heartbeat_renewal_failure_stays_due() {
         let now = Instant::now();
         let mut heartbeat = PreparationHeartbeat::new(now);
-        let due = now + Duration::from_secs(PREPARATION_LEASE_TTL_SECONDS / 3);
+        let due = now + PREPARATION_RENEWAL_INTERVAL;
         let error = heartbeat
             .tick(
                 due,
