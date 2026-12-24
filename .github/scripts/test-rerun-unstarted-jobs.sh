@@ -33,12 +33,13 @@ reruns() { [ -f "$work/$1/reruns" ] && tr '\n' ' ' <"$work/$1/reruns" || true; }
 check() { [ "$2" = "$3" ] || { echo "FAIL $1: expected '$3', got '$2'"; exit 1; }; echo "ok $1"; }
 
 # Two jobs without a runner are rerun one after the other, by their new ids.
+# The second attempt has the shape GitHub returned on 2026-12-24.
 mkdir "$work/two"
 run_json failure 1 >"$work/two/run.1"
-run_json failure 2 >"$work/two/run.2"
+run_json cancelled 2 >"$work/two/run.2"
 run_json success 3 >"$work/two/run.3"
 echo "{\"jobs\":[$(job 1 success 5 '[1]'),$(job 2 cancelled 0 '[]'),$(job 3 cancelled 0 '[]')]}" >"$work/two/jobs.1"
-echo "{\"jobs\":[$(job 12 success 6 '[1]'),$(job 13 cancelled 0 '[]')]}" >"$work/two/jobs.2"
+echo "{\"jobs\":[$(job 12 success 6 '[1]'),$(job 13 cancelled null '[]')]}" >"$work/two/jobs.2"
 run_case two >/dev/null
 check "each job without a runner is rerun" "$(reruns two)" "repos/o/r/actions/jobs/2/rerun repos/o/r/actions/jobs/13/rerun "
 
@@ -55,6 +56,15 @@ run_json cancelled 1 >"$work/superseded/run.1"
 echo "{\"jobs\":[$(job 2 cancelled 0 '[]')]}" >"$work/superseded/jobs.1"
 run_case superseded >/dev/null
 check "a cancelled run is left alone" "$(reruns superseded)" ""
+
+# A run cancelled while its rerun was running is left alone.
+mkdir "$work/stopped"
+run_json failure 1 >"$work/stopped/run.1"
+run_json cancelled 2 >"$work/stopped/run.2"
+echo "{\"jobs\":[$(job 2 cancelled 0 '[]'),$(job 3 cancelled 0 '[]')]}" >"$work/stopped/jobs.1"
+echo "{\"jobs\":[$(job 12 cancelled 9 '[1]'),$(job 13 cancelled null '[]')]}" >"$work/stopped/jobs.2"
+run_case stopped >/dev/null
+check "a run cancelled during a rerun is left alone" "$(reruns stopped)" "repos/o/r/actions/jobs/2/rerun "
 
 # The reruns are bounded.
 mkdir "$work/limit"

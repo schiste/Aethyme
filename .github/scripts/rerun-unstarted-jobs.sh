@@ -9,8 +9,11 @@
 # change with every attempt and a run accepts a rerun only once it is
 # completed, so jobs go one at a time and the list is read again each round.
 #
-# A run cancelled as a whole (by a person or a newer run) is left alone, and
-# so is a job that failed on a runner.
+# A rerun creates a new attempt that carries the other jobs over. There an
+# unstarted job has a null runner, and the run concludes `cancelled`, so that
+# conclusion ends the work only on the first read or once a job was cancelled
+# on a runner: then a person or a newer run cancelled the run as a whole. A job
+# that failed on a runner is left alone.
 # Needs GH_TOKEN with `actions: write`, and GITHUB_REPOSITORY. MAX_RERUNS
 # (default 6) bounds the reruns, POLL_SECONDS (default 60) spaces the reads.
 set -euo pipefail
@@ -38,14 +41,15 @@ while :; do
     sleep "$poll"
     continue
   fi
-  if [ "$conclusion" != failure ]; then
+  if [ "$conclusion" != failure ] && { [ "$conclusion" != cancelled ] || [ "$reruns" -eq 0 ]; }; then
     echo "run $run finished as $conclusion after $reruns rerun(s)"
     exit 0
   fi
   job=$(gh api "$api/runs/$run/jobs?filter=latest&per_page=100" --jq \
-    '[.jobs[] | select(.conclusion == "cancelled" and .runner_id == 0 and (.steps | length) == 0)][0].id // empty')
+    '[.jobs[] | select(.conclusion == "cancelled")] | if any(.[]; (.steps | length) > 0) then empty
+      else ([.[] | select((.runner_id // 0) == 0)][0].id // empty) end')
   if [ -z "$job" ]; then
-    echo "run $run failed, but no job was left without a runner; nothing to rerun"
+    echo "run $run finished as $conclusion after $reruns rerun(s); no job is left to rerun"
     exit 0
   fi
   if [ "$reruns" -ge "$max" ]; then
