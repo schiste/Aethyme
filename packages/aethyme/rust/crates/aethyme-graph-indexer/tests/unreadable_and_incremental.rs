@@ -4,9 +4,12 @@
 use std::collections::{BTreeSet, HashMap};
 
 use aethyme_graph_indexer::import_map::{
-    BlobReader, BuildOptions, TreeEntry, affects_resolution, build_import_map, is_resolution_config,
+    BlobReader, BuildOptions, TreeChange, TreeEntry, affects_resolution, build_import_map,
+    is_resolution_config, overlay_import_map,
 };
-use aethyme_graph_indexer::{IndexerContext, WalkOptions, index_repo_to_disk};
+use aethyme_graph_indexer::{
+    IndexerContext, SkipReason, WalkOptions, index_repo_to_disk, walk_source_tree,
+};
 
 #[test]
 fn unreadable_and_unparsable_code_is_partial_coverage() {
@@ -119,4 +122,97 @@ fn configs_and_python_root_markers_change_how_everything_resolves() {
         assert!(affects_resolution(path), "{path}");
     }
     assert!(!affects_resolution("src/tsconfig.ts"));
+}
+
+#[test]
+fn an_overlay_of_many_files_reparses_each_of_them() {
+    let mut blobs = Blobs(HashMap::new());
+    let (map, _) = build_import_map(
+        tree(&[("src/target.ts", "")], &mut blobs),
+        None,
+        &BuildOptions::default(),
+        &mut blobs,
+    )
+    .unwrap();
+    let sources: Vec<(String, String)> = (0..40)
+        .map(|index| {
+            (
+                format!("src/{index}.ts"),
+                format!("import './target';\n// {index}\n"),
+            )
+        })
+        .collect();
+    let files: Vec<(&str, &str)> = sources
+        .iter()
+        .map(|(path, content)| (path.as_str(), content.as_str()))
+        .collect();
+    let changes = tree(&files, &mut blobs)
+        .into_iter()
+        .map(|entry| TreeChange::Upsert {
+            path: entry.path,
+            oid: entry.oid,
+            size: entry.size,
+        })
+        .collect();
+    let (map, stats) = overlay_import_map(
+        map,
+        changes,
+        &HashMap::new(),
+        &BuildOptions::default(),
+        &mut blobs,
+    )
+    .unwrap();
+    assert_eq!((stats.added, stats.files_reparsed), (40, 40));
+    let target = map.file_index("src/target.ts").unwrap() as u32;
+    for (path, _) in &sources {
+        let file = &map.files[map.file_index(path).unwrap()];
+        assert_eq!(file.refs[0].targets, [target], "{path}");
+    }
+}
+
+#[test]
+fn the_walk_skips_what_it_is_told_to_and_says_why() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(temp.path().join("vendored")).unwrap();
+    for (path, content) in [
+        ("Dockerfile", "FROM x\n"),
+        ("Makefile", "a:\n"),
+        ("project.godot", ""),
+        ("big.py", "x = 1234567890\n"),
+        ("LICENSE", ""),
+        ("vendored/skipped.py", ""),
+    ] {
+        std::fs::write(temp.path().join(path), content).unwrap();
+    }
+    let context = IndexerContext::new("walk", temp.path(), "1").unwrap();
+    let options = WalkOptions {
+        extra_ignore_dirs: vec!["vendored".into()],
+        max_file_size_bytes: Some(10),
+    };
+    let found = walk_source_tree(&context, &options).unwrap();
+    let files: Vec<(&str, &str)> = found
+        .files
+        .iter()
+        .map(|file| (&*file.source_path, &*file.language))
+        .collect();
+    assert_eq!(
+        files,
+        [
+            ("Dockerfile", "dockerfile"),
+            ("Makefile", "makefile"),
+            ("project.godot", "other"),
+        ]
+    );
+    let skipped: Vec<(&str, SkipReason)> = found
+        .skipped
+        .iter()
+        .map(|file| (&*file.source_path, file.reason))
+        .collect();
+    assert_eq!(
+        skipped,
+        [
+            ("LICENSE", SkipReason::UnrecognizedExtension),
+            ("big.py", SkipReason::OverSizeLimit),
+        ]
+    );
 }
