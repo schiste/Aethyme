@@ -27,6 +27,14 @@
   `AETHYME_HOST_CACHE_DIR`, and `AETHYME_PREPARATION_CACHE_ROOT` overrides:
   they can conflict with explicit fixture storage. Isolate with temporary XDG
   state and cache directories, and reproduce failures with the same environment.
+- For JJ workspace-registration performance fixtures, initialize a colocated JJ
+  repository and seed checked-out linked Git worktrees. Match their count and
+  checkout state across binary arms, then warm one start in each fixture.
+  Measure solo starts and simultaneous start batches separately: a shorter
+  registration phase can coexist with a slower solo start and a faster batch.
+  Verify each start base and exit, binary revision, registrar-path telemetry
+  with no fallback, retries, and fixture cleanup. A serial-only run or a
+  `--no-checkout` worktree count does not establish the concurrent workload.
 - For broker SQLite legacy-migration fixtures, restrict schema-downgrade
   helpers to disposable fixtures and refuse to drop later-schema authority
   tables that contain rows. Remove empty later-schema objects before lowering
