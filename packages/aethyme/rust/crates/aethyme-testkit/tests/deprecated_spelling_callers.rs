@@ -139,17 +139,17 @@ const ALLOWED_LINES: &[(&str, &str, &str)] = &[
         "top-level words that route --help to canonical broker internals, not an invocation",
     ),
     (
-        "packages/aethyme/rust/crates/aethyme-cli/src/main_unix.rs",
+        "packages/aethyme/rust/crates/aethyme-cli/src/main_unix/spelling.rs",
         "\"aethyme readiness\",",
         "retired spelling named only in its exit-2 migration hint",
     ),
     (
-        "packages/aethyme/rust/crates/aethyme-cli/src/main_unix.rs",
+        "packages/aethyme/rust/crates/aethyme-cli/src/main_unix/spelling.rs",
         "\"aethyme enhance deploy\",",
         "retired spelling named only in its exit-2 migration hint",
     ),
     (
-        "packages/aethyme/rust/crates/aethyme-cli/src/main_unix.rs",
+        "packages/aethyme/rust/crates/aethyme-cli/src/main_unix/spelling.rs",
         "\"aethyme enhance verify\",",
         "retired spelling named only in its exit-2 migration hint",
     ),
