@@ -5,8 +5,8 @@
   When a start-and-prepare wrapper is provided, use it for the first start and
   read both the start JSON and the preparation result. If preparation fails,
   inspect that session instead of starting another to retry it. For an existing
-  session, use `broker submit prepare status --session <id>` and follow its
-  `next_action`.
+  session, use `broker submit prepare status --session <id>`, follow its
+  `next_action`, and confirm `state: current` before using dependencies.
 - If pinned broker preparation refuses a shared preparation-cache root with
   unknown entries, leave the shared cache intact. Create a private directory
   under this session's `scratch_dir` and set `AETHYME_PREPARATION_CACHE_ROOT`

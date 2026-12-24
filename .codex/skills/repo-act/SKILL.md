@@ -45,7 +45,7 @@ Paths are relative to this skill's folder (`.claude/skills/repo-act/`, or
 `.codex/skills/repo-act/` for Codex).
 
 - Fresh worktree preparation, prepare refused ("unknown entries" in the
-  preparation cache), dependency seeds, pnpm store growth:
+  preparation cache), dependency seed checks, pnpm store growth:
   `references/preparation.md`
 - Cargo, rustfmt or nextest flags, new crate or dependency, lockfile after a merge,
   `git archive` builds fail, stale build identity: `references/rust-build.md`
