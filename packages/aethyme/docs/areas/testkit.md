@@ -6,7 +6,7 @@ Last Updated: 2026-12-24
 
 With `AETHYME_TESTKIT_PREBUILT_BINS=1`, suites that resolve binaries through
 testkit's `cargo_bin` run whatever is in the target directory's `debug/`
-(`CARGO_TARGET_DIR`, else `target`); rebuild after editing product code.
+(`CARGO_TARGET_DIR`, else `target`); rebuild after code changes.
 
 Area: `aethyme-testkit/src/bins.rs` and `bins/`.
 
