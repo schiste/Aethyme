@@ -1124,7 +1124,9 @@ fn release_builds_overlap_the_gates_and_publication_requires_them() {
         "-p aethyme-contract-check -- --base \"$BASE\" --committed --commit-messages --merged-pr"
     ));
     assert!(fast.contains("PYTHONPATH=src .venv/bin/python -m pytest -q tests"));
-    assert!(fast.contains("pytest==9.1.1"));
+    // Dependencies come from the hash lock only, never an inline install.
+    assert!(fast.contains("sh scripts/ensure-venv.sh"));
+    assert!(!fast.contains("pip install"));
     assert!(fast.contains("sh scripts/test-knowledge-coverage.sh"));
     assert!(fast.contains("-m unittest -v scripts/test_verify_r9_acceptance.py"));
     assert!(fast.contains("-p test_knowledge_profiles.py"));
