@@ -415,6 +415,9 @@ fn decide(
         }
         HookEvent::PostToolUse => HookOutcome::Silent,
     };
+    // Closing the last connection to a database checkpoints its WAL.
+    let _close = crate::phase_telemetry::span("hook_broker_close");
+    drop(broker);
     Some(outcome)
 }
 

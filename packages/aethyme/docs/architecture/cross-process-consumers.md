@@ -6851,6 +6851,15 @@ while the session's own view is still fresh and no notes await delivery. Peer
 lease and scope changes remain visible at these boundaries. An ambiguous
 registration, due own-view check or unread note takes the full hook route.
 
+A writable open splits `broker_open_database` further. `store_header_probe` is
+the read-only look at the schema version and repository binding (it runs twice,
+before and under `store_bootstrap_lock`), `store_identity_base` the repository
+identity it is compared with, `store_verify_database` the read-only proof of
+the file, `store_connect` the writable connection and its pragmas, and
+`store_schema_check` the version check, migrations and missing-object repair.
+`broker_open_snapshot` times a read-only open, and `hook_broker_close` the end
+of a hook's writable connection, where SQLite may checkpoint the WAL.
+
 `hook_task_context` measures deciding whether to repeat the session's task;
 `hook_held_sessions` measures finding the sessions the calling agent process
 holds, which runs only at session start and prompts outside a session worktree.
