@@ -1,7 +1,5 @@
 //! Setting and reading errno.
 
-use super::*;
-
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn set_errno(value: libc::c_int) {
     // SAFETY: the platform errno accessor returns a writable pointer to this

@@ -3,12 +3,12 @@
 use super::*;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn filesystem_identity(device: u64) -> String {
+pub(super) fn filesystem_identity(device: u64) -> String {
     format!("unix-dev:{device:016x}")
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn filesystem_identity(_device: u64) -> String {
+pub(super) fn filesystem_identity(_device: u64) -> String {
     "unsupported".into()
 }
 

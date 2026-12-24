@@ -1,7 +1,5 @@
 //! The exit code and signal of a child.
 
-use super::*;
-
 pub(super) fn portable_exit_code(status: &std::process::ExitStatus) -> u8 {
     status
         .code()

@@ -1,7 +1,5 @@
 //! The trigger template that fences unresolved producers.
 
-use super::*;
-
 /// SQLite triggers make producer-linked root and lease fences effective for
 /// older already-open writers. Reapply these idempotently when opening an
 /// existing schema-v3 ledger so an earlier unreleased v3 build stays fenced.

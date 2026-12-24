@@ -125,6 +125,8 @@ use managed_storage_schema::MANAGED_STORAGE_PREPARATION_SETTLEMENT_PROOF_SCHEMA;
 use managed_storage_schema::MANAGED_STORAGE_PREPARATION_SETTLEMENT_TRIGGER_DROP;
 use managed_storage_schema::MANAGED_STORAGE_PRODUCER_SCHEMA;
 pub use memory_admission::CapacityPressure;
+#[cfg(test)]
+pub(crate) use memory_admission::MEMORY_ADMISSION_OVERRIDE;
 pub(crate) use memory_admission::MemoryAdmission;
 pub(crate) use memory_admission::memory_admission_for;
 pub(crate) use memory_admission::pressure_adjusted_limit;

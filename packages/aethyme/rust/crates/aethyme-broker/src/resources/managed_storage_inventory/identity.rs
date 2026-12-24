@@ -26,7 +26,7 @@ pub(crate) fn ensure_same_identity(
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn parse_filesystem_identity(value: &str) -> Result<u64, HostResourceError> {
+pub(super) fn parse_filesystem_identity(value: &str) -> Result<u64, HostResourceError> {
     let Some(hex) = value.strip_prefix("unix-dev:") else {
         return Err(managed_storage_refusal(
             "managed_storage_filesystem_invalid",

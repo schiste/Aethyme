@@ -43,7 +43,7 @@ pub(super) fn open_lock_file_nofollow(path: &Path) -> io::Result<File> {
 /// never a fresh file. A caller whose layout may have been removed since it
 /// initialized it re-initializes on `NotFound` rather than creating a lock
 /// with no marker directory beside it.
-fn open_existing_lock_file_nofollow(path: &Path) -> io::Result<File> {
+pub(super) fn open_existing_lock_file_nofollow(path: &Path) -> io::Result<File> {
     open_lock_file_nofollow_with(path, false)
 }
 

@@ -68,11 +68,14 @@ pub(crate) use errno::set_errno;
 pub(crate) use errors::io_failure;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) use errors::scan_refusal;
+use filesystem::filesystem_identity;
 use filesystem::validate_lower_hex_identifier;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) use identity::device_id;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) use identity::ensure_same_identity;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use identity::parse_filesystem_identity;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) use identity::same_identity;
 #[cfg(any(target_os = "macos", target_os = "linux"))]

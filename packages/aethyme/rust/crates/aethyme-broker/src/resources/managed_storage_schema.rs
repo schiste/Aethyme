@@ -1,7 +1,5 @@
 //! The managed-storage tables and triggers.
 
-use super::*;
-
 /// Managed-storage migrations are additive. They never rewrite or drop legacy
 /// claims, lineage, or policy rows; admission and producer state live in
 /// separate tables.

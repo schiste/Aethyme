@@ -1,7 +1,5 @@
 //! Signals held back while the child is supervised.
 
-use super::*;
-
 #[cfg(unix)]
 pub(super) struct BlockedSignals {
     pub(super) watched: libc::sigset_t,

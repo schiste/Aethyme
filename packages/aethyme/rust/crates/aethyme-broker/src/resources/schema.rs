@@ -1,7 +1,5 @@
 //! The tables of the host resource store.
 
-use super::*;
-
 pub(super) const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
 INSERT OR IGNORE INTO meta VALUES ('schema_version', 1);

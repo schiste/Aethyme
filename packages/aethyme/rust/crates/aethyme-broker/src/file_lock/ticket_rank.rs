@@ -1,7 +1,5 @@
 //! Ticket keys and ranks.
 
-use super::*;
-
 /// What a ticket's name fixes: deadline, enqueue time, PID and per-process
 /// sequence. Together with the aged flag its contents carry it gives the
 /// ticket's [`LifecycleRank`].

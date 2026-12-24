@@ -68,6 +68,7 @@ pub(crate) use named_locks::open_command_metrics_lock;
 pub(crate) use named_locks::open_gate_verdict_lock;
 use named_locks::repository_runtime_directory;
 use nofollow::ensure_real_directory;
+use nofollow::open_existing_lock_file_nofollow;
 use nofollow::open_lock_file_nofollow;
 pub(crate) use operation_locks::try_acquire_environment_operation_lock;
 pub(crate) use operation_locks::try_acquire_session_commit_lock;
