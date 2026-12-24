@@ -109,8 +109,8 @@
         "declares_workspace": true,
         "member_count": 14,
         "ci_mentions": 90,
-        "executable_entrypoints": 3,
-        "source_files": 2410
+        "executable_entrypoints": 4,
+        "source_files": 3888
       }
     },
     {
@@ -545,8 +545,8 @@
       "declares_workspace": true,
       "member_count": 14,
       "ci_mentions": 90,
-      "executable_entrypoints": 3,
-      "source_files": 2410
+      "executable_entrypoints": 4,
+      "source_files": 3888
     }
   },
   "commands": [
@@ -666,17 +666,6 @@
       "relevance": "product"
     },
     {
-      "path": "packages/aethyme/rust/crates/aethyme-graph-indexer/src/bin/aethyme-graph-index.rs",
-      "kind": "file",
-      "role": "cli",
-      "reason": "tracked Rust binary entrypoint in `packages/aethyme/rust`",
-      "confidence": "high",
-      "workspace_root": "packages/aethyme/rust",
-      "provenance": "derived from tracked workspace source",
-      "executable_name": "aethyme-graph-index",
-      "relevance": "product"
-    },
-    {
       "path": "packages/aethyme/rust/crates/aethyme-graph-indexer/src/bin/aethyme-graph-link.rs",
       "kind": "file",
       "role": "cli",
@@ -718,6 +707,17 @@
       "provenance": "derived from tracked workspace source",
       "executable_name": "broker-cli-shim",
       "relevance": "supporting"
+    },
+    {
+      "path": "packages/aethyme/rust/crates/aethyme-broker/src/bin/broker-stress-worker.rs",
+      "kind": "file",
+      "role": "cli",
+      "reason": "tracked Rust binary entrypoint in `packages/aethyme/rust`",
+      "confidence": "high",
+      "workspace_root": "packages/aethyme/rust",
+      "provenance": "derived from tracked workspace source",
+      "executable_name": "broker-stress-worker",
+      "relevance": "supporting"
     }
   ],
   "primary_entrypoints": {
@@ -751,6 +751,11 @@
       "provenance": "tracked path classification"
     },
     {
+      "path": "packages/aethyme/rust/crates/aethyme-graph-indexer/src/coverage",
+      "reason": "tracked generated or vendored surface; verify ownership before editing",
+      "provenance": "tracked path classification"
+    },
+    {
       "path": "packages/aethyme/rust/crates/aethyme-graph-storage/src/coverage",
       "reason": "tracked generated or vendored surface; verify ownership before editing",
       "provenance": "tracked path classification"
@@ -780,6 +785,11 @@
     {
       "path": ".github/workflows",
       "reason": "repository automation; changes can affect publication or shared CI",
+      "provenance": "tracked path classification"
+    },
+    {
+      "path": "packages/aethyme/rust/crates/aethyme-enhance/src/deploy",
+      "reason": "deployment, infrastructure, or migration surface; review repository policy before editing",
       "provenance": "tracked path classification"
     }
   ],
@@ -815,9 +825,9 @@
     ]
   },
   "freshness": {
-    "source_digest": "5293c49af5fc3f688153d392697f9ec75b9668b2e163e6fbe96a1bddbc8a5974",
+    "source_digest": "bff028f1f760f89f74adf14efb98898f942d558604eb7efdef5d412eaa547e5b",
     "source_commit": null,
-    "source_file_count": 5697,
+    "source_file_count": 7188,
     "generator": "deterministic"
   },
   "notes": [
@@ -851,8 +861,8 @@
       "areas": 5,
       "entrypoints": 8,
       "caution_zones": 1,
-      "generated_paths": 6,
-      "dangerous_paths": 2,
+      "generated_paths": 7,
+      "dangerous_paths": 3,
       "navigation_recipes": 3,
       "notes": 8
     },
