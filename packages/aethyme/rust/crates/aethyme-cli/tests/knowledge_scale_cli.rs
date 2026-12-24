@@ -9,7 +9,7 @@ const READ: [(&str, &str); 2] = [("AETHYME_KNOWLEDGE_K6", "1"), ("AETHYME_KNOWLE
 
 /// Publish from the session until the catalogue holds `records`, keeping the
 /// IDs of the earlier round, and commit it.
-fn grow(fixture: &Fixture, records: usize) {
+pub(crate) fn grow(fixture: &Fixture, records: usize) {
     let file = fixture.worktree.join(".aethyme/knowledge/selection.json");
     let mut selection: Value = std::fs::read(&file).map_or_else(
         |_| json!({"domain":"bulk","documents":[]}),
@@ -53,21 +53,46 @@ fn a_brief_and_a_governed_file_lookup_with_64_and_512_records() {
     for records in [64, 512] {
         grow(&fixture, records);
         let (mut briefs, mut lookups) = (Vec::new(), Vec::new());
+        // What the first lookup of a new revision gave.
+        let mut first = None;
         for sample in 0..5 {
+            // A new conversation each time, so the record is delivered again.
+            let event = json!({"session_id":format!("scale-{records}-{sample}"),
+                "tool_name":"Edit",
+                "tool_input":{"file_path":fixture.worktree.join("src/lease.rs")}});
+            let started = Instant::now();
+            let repo = fixture.worktree.to_str().unwrap();
+            let hook = ["hook", "PreToolUse", "--repo", repo];
+            let measure = [
+                ("AETHYME_KNOWLEDGE_M0", "1"),
+                ("AETHYME_MEASURE_OUTPUT", "1"),
+            ];
+            let out = fixture.run(&fixture.worktree, &hook, &measure, &event.to_string());
+            lookups.push(started.elapsed().as_millis());
+            let told = String::from_utf8(out.stdout).unwrap();
+            assert!(told.contains(HEADER), "{told}");
+            // The first lookup checks every record. Reusing that answer changes
+            // no byte of what is given.
+            assert_eq!(&told, first.get_or_insert_with(|| told.clone()));
+            // The guard against growth, whatever the machine: only the first
+            // read of a revision checks each record.
+            let log = fixture.repo.join(".aethyme/logs/command-metrics.jsonl");
+            let rows = std::fs::read_to_string(log).unwrap();
+            let row: Value = serde_json::from_str(rows.lines().last().unwrap()).unwrap();
+            let phases = &row["knowledge_phase_us"];
+            let skipped = sample > 0;
+            assert_eq!(
+                phases["knowledge_parse_verified"].is_u64(),
+                skipped,
+                "{row}"
+            );
+            assert_eq!(phases["knowledge_parse"].is_null(), skipped, "{row}");
             let args = ["knowledge", "brief", "mirror quota uploads"];
             let started = Instant::now();
             let out = fixture.run(&fixture.worktree, &args, &READ, "");
             briefs.push(started.elapsed().as_millis());
             let text = String::from_utf8_lossy(&out.stdout);
             assert!(text.contains("Mirror quota"), "{text}");
-            // A new conversation each time, so the record is delivered again.
-            let event = json!({"session_id":format!("scale-{records}-{sample}"),
-                "tool_name":"Edit",
-                "tool_input":{"file_path":fixture.worktree.join("src/lease.rs")}});
-            let started = Instant::now();
-            let told = fixture.hook(&fixture.worktree, "PreToolUse", &event);
-            lookups.push(started.elapsed().as_millis());
-            assert!(told.contains(HEADER), "{told}");
         }
         briefs.sort_unstable();
         lookups.sort_unstable();

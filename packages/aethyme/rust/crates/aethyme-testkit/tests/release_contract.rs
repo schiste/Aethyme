@@ -443,49 +443,26 @@ fn release_workflow_smokes_the_installed_archive_contract() {
     }
 }
 
-/// The Intel macOS runner took 1482 s to build the release pair and was the
-/// release's critical path, so x86_64 macOS is cross-compiled on the same
-/// Apple Silicon runner as aarch64. The archive must still be proven to be
-/// x86_64 and to run as x86_64 (under Rosetta 2), not merely to build.
+/// Intel Macs have had no release build since 0.8.288: free macOS runners were
+/// too scarce for it. The one macOS archive must still be proven to be arm64.
 #[test]
-fn release_workflow_cross_compiles_intel_macos_on_apple_silicon() {
+fn release_workflow_builds_no_intel_macos_archive() {
     let workflow = release_with_build_steps();
-
-    let job_runner = |job: &str, target: &str| {
-        let tail = &workflow[workflow
-            .find(job)
-            .unwrap_or_else(|| panic!("missing {job}"))..];
-        let mut body = String::new();
-        for (index, line) in tail.lines().enumerate() {
-            let indent = line.len() - line.trim_start().len();
-            if index > 0 && !line.is_empty() && indent <= 2 {
-                break;
-            }
-            body.push_str(line);
-            body.push('\n');
-        }
-        assert!(
-            body.contains(&format!("          target: {target}\n")),
-            "{job}"
-        );
-        body
-    };
-    let arm_job = job_runner("  build-macos-aarch64:\n", "aarch64-apple-darwin");
-    assert!(
-        arm_job.contains("    runs-on: macos-15\n"),
-        "aarch64 macOS runner moved"
-    );
-    let intel_job = job_runner("  build-macos-x86_64:\n", "x86_64-apple-darwin");
-    assert!(
-        intel_job.contains("    runs-on: macos-15\n"),
-        "x86_64-apple-darwin must build on the Apple Silicon runner: {intel_job}"
-    );
-    for intel_runner in ["macos-26-intel", "macos-15-intel", "macos-13"] {
-        assert!(
-            !workflow.contains(intel_runner),
-            "release workflow names the Intel runner {intel_runner}"
-        );
+    for gone in [
+        "x86_64-apple-darwin",
+        "build-macos-x86_64",
+        "Rosetta",
+        "arch -x86_64",
+        "macos-26-intel",
+        "macos-15-intel",
+        "macos-13",
+    ] {
+        assert!(!workflow.contains(gone), "release workflow names {gone}");
     }
+    let arm_job = &workflow[workflow.find("  build-macos-aarch64:\n").unwrap()..];
+    let arm_job = &arm_job[..arm_job.find("\n  build:\n").unwrap()];
+    assert!(arm_job.contains("    runs-on: macos-15\n"));
+    assert!(arm_job.contains("          target: aarch64-apple-darwin\n"));
 
     let add_target = workflow_step_block(&workflow, "Add the target to the pinned toolchain");
     assert!(add_target.contains("run: rustup target add ${{ inputs.target }}"));
@@ -494,47 +471,9 @@ fn release_workflow_cross_compiles_intel_macos_on_apple_silicon() {
         "the cross target must be added to the pinned toolchain on every runner"
     );
 
-    let rosetta = workflow_step_block(&workflow, "Ensure Rosetta 2 for the x86_64 macOS binaries");
-    assert!(rosetta.contains("if: inputs.target == 'x86_64-apple-darwin'"));
-    assert!(rosetta.contains("softwareupdate --install-rosetta --agree-to-license"));
-    assert!(
-        workflow.find("- name: Ensure Rosetta 2").unwrap()
-            < workflow
-                .find("- name: Verify release version contract")
-                .unwrap()
-    );
-
     let architecture = workflow_step_script(&workflow, "Verify macOS binary architecture");
-    assert!(architecture.contains("x86_64-apple-darwin) expected=x86_64 ;;"));
-    assert!(architecture.contains("aarch64-apple-darwin) expected=arm64 ;;"));
     assert!(architecture.contains("lipo -archs"));
-    assert!(architecture.contains("test \"$archs\" = \"$expected\""));
-
-    let run_target = "run_target() { if [ \"$TARGET\" = x86_64-apple-darwin ]; then arch -x86_64 \"$@\"; else \"$@\"; fi; }";
-    for step in [
-        "Verify embedded release versions",
-        "Smoke installed archive",
-    ] {
-        assert!(
-            workflow_step_block(&workflow, step).contains("TARGET: ${{ inputs.target }}"),
-            "{step} must know the target it runs"
-        );
-        let script = workflow_step_script(&workflow, step);
-        assert!(
-            script.contains(run_target),
-            "{step} must run x86_64 under Rosetta"
-        );
-        for line in script.lines().filter(|line| {
-            line.contains("/aethyme ")
-                || line.contains("/aethyme\" ")
-                || line.contains("aethyme-engine-cli")
-        }) {
-            if line.contains("run_target") || line.trim_start().starts_with("tar ") {
-                continue;
-            }
-            panic!("{step} runs a release binary without run_target: {line}");
-        }
-    }
+    assert!(architecture.contains("test \"$archs\" = arm64"));
 }
 
 #[test]
@@ -573,7 +512,7 @@ fn release_workflow_uses_ephemeral_checkouts_and_source_sha_contract() {
         .collect();
     assert_eq!(
         checkout_steps.len(),
-        9,
+        8,
         "review checkout coverage when it changes"
     );
     for step in checkout_steps {
@@ -644,7 +583,7 @@ fn release_workflow_renders_the_homebrew_formula_from_the_manifest() {
 
     let download_products = workflow_step_script(&workflow, "Download artifacts");
     assert!(download_products.contains("--pattern 'aethyme-*' --dir dist"));
-    assert!(download_products.contains("test \"$tar_count\" = \"5\""));
+    assert!(download_products.contains("test \"$tar_count\" = \"4\""));
     assert!(download_products.contains("test \"$windows_count\" = \"1\""));
 
     let download_helpers = workflow_step_script(&workflow, "Download release helper artifact");
@@ -1067,8 +1006,6 @@ fn release_signing_uses_retry_safe_legacy_cosign_and_preserves_standard_bundle()
     std::fs::write(dist.join("release-manifest.json"), "fixture manifest\n").unwrap();
     let zip_relative = "dist/aethyme-v0.8.29-x86_64-pc-windows-msvc.zip";
     std::fs::write(fixture_root.join(zip_relative), "fixture zip\n").unwrap();
-    let intel_relative = "dist/aethyme-v0.8.29-x86_64-apple-darwin.tar.gz";
-    std::fs::write(fixture_root.join(intel_relative), "fixture intel archive\n").unwrap();
 
     let legacy_cosign = runner_temp.join("cosign-v2.6.5/cosign");
     let modern_cosign = runner_temp.join("cosign-v3.1.3/cosign");
@@ -1086,7 +1023,7 @@ printf 'v2:%s\n' "${1:-}" >> "$COSIGN_TRACE"
 bundle="$6"
 artifact="$7"
 case "$artifact" in
-  dist/release-manifest.json|dist/aethyme-v0.8.29-x86_64-pc-windows-msvc.zip|dist/aethyme-v0.8.29-x86_64-apple-darwin.tar.gz) ;;
+  dist/release-manifest.json|dist/aethyme-v0.8.29-x86_64-pc-windows-msvc.zip) ;;
   *) exit 94 ;;
 esac
 mkdir -p "$(dirname "$bundle")"
@@ -1186,24 +1123,9 @@ esac
             .exists()
     );
     assert!(!dist.join("release-manifest.legacy.json").exists());
-    // The x86_64 darwin archive is signed and verified here, in phase two.
-    assert!(
-        signature_dir
-            .join("aethyme-v0.8.29-x86_64-apple-darwin.legacy.json")
-            .exists()
-    );
-    assert!(
-        fixture_root
-            .join(format!("{intel_relative}.sigstore.json"))
-            .exists()
-    );
-
     let expected_trace = [
         "v2:sign-blob",
         "v2:sign-blob",
-        "v2:sign-blob",
-        "v3:bundle create",
-        "v3:verify-blob --bundle",
         "v3:bundle create",
         "v3:verify-blob --bundle",
         "v3:bundle create",
@@ -1532,7 +1454,7 @@ fn windows_release_builds_and_smokes_the_native_zip() {
         "x86_64-pc-windows-msvc",
         "Compress-Archive",
         "windows-release-smoke.ps1",
-        "needs: [verify-release-source, fast-gates, cosign-installer-smoke, suite, build-macos-aarch64, build-macos-x86_64, build, build-windows, release-macos]",
+        "needs: [verify-release-source, fast-gates, cosign-installer-smoke, suite, build-macos-aarch64, build, build-windows, release-macos]",
         "windows_count",
         "test \"$windows_count\" = \"1\"",
         "Sign release assets with retry-safe legacy Cosign",

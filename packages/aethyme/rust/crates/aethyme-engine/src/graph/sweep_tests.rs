@@ -529,7 +529,7 @@ const PHP: &[(&str, &str)] = &[
     ),
     (
         "includes/web/Controller.php",
-        "<?php\nuse App\\Auth\\Service;\n\nfunction handle() {\n    $s = Service::make();\n    $s->login(1);\n    $x = used_helper();\n    return $x;\n}\n",
+        "<?php\nuse App\\Auth\\Service;\n\nfunction handle() {\n    $s = Service::make();\n    $s->login(1);\n    return used_helper();\n}\n",
     ),
     ("config/hooks.json", "{\"hook\": \"used_helper\"}\n"),
     ("docs/auth.md", "# Auth\n\nCall `used_helper` first.\n"),

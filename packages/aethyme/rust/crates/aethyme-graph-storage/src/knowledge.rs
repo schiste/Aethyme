@@ -16,12 +16,14 @@ pub use candidate::check_candidate;
 mod codec;
 pub use codec::digest;
 mod disk;
-pub use disk::{ReadSession, from_blobs};
+pub use disk::{ReadSession, from_blobs, load_served};
 mod lock;
 pub use lock::writer_lock;
 pub mod policy;
 pub mod reconcile;
 mod records;
+mod timing;
+pub use timing::take_timings;
 #[cfg(test)]
 mod refusal_tests;
 #[cfg(test)]
@@ -100,7 +102,7 @@ pub struct Snapshot {
 }
 
 pub fn load(root: &Path) -> Result<Snapshot> {
-    disk::load(root)
+    disk::load(root, None)
 }
 
 pub fn mutate(root: &Path, request: &Request, dry_run: bool) -> Result<Receipt> {

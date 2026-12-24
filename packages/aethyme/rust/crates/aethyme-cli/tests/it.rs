@@ -138,6 +138,9 @@ mod knowledge_delivery_refusal;
 #[path = "knowledge_enrollment.rs"]
 mod knowledge_enrollment;
 #[cfg(unix)]
+#[path = "knowledge_phases_cli.rs"]
+mod knowledge_phases_cli;
+#[cfg(unix)]
 #[path = "knowledge_publish_cli.rs"]
 mod knowledge_publish_cli;
 #[cfg(unix)]
