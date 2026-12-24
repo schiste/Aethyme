@@ -339,4 +339,10 @@ fn a_local_activation_step_that_fails_is_named_and_not_reported_as_verified() {
     assert_eq!(code, 0, "{stderr}");
     assert!(stderr.contains("warning: MCP server gone"), "{stderr}");
     assert!(stderr.contains("does not exist"), "{stderr}");
+
+    // Git that cannot say what is tracked is a failure, never a pass.
+    fs::write(fixture.repo.join(".git/index"), "not an index").unwrap();
+    let (code, _, stderr) = fixture.run(&["deploy", "verify", "--local-only"]);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains("aethyme deploy verify:"), "{stderr}");
 }

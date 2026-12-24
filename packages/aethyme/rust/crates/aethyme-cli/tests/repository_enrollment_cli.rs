@@ -1021,8 +1021,9 @@ impl Stopped {
 
     fn worktree(&self, key: &str) -> PathBuf {
         let id = self.journal()[key].as_i64().unwrap();
-        let mut broker = aethyme_broker::Broker::open(&self.fixture.clone).unwrap();
-        PathBuf::from(broker.store().session(id).unwrap().worktree_path)
+        // The store alone: opening a broker would read this host's state.
+        let mut store = aethyme_broker::BrokerStore::open_in_repo(&self.fixture.clone).unwrap();
+        PathBuf::from(store.session(id).unwrap().worktree_path)
     }
 
     fn resume_refused(&self) -> String {
@@ -1078,6 +1079,29 @@ fn an_unfetchable_base_or_unfinishable_bootstrap_session_stops_and_resumes() {
     let stopped = Stopped::after("runtime_prepared");
     let repo = stopped.fixture.clone.clone();
     let before = stopped.remote_main();
+    // The session an interrupted run had already started and recorded.
+    let started = run(
+        &repo,
+        &[
+            "broker",
+            "start",
+            "--task",
+            "bootstrap",
+            "--short-name",
+            "bootstrap",
+        ],
+    );
+    assert!(
+        started.status.success(),
+        "{}",
+        failure_context(&repo, &started)
+    );
+    let session = aethyme_broker::BrokerStore::open_in_repo(&repo)
+        .unwrap()
+        .live_sessions()
+        .unwrap()[0]
+        .id;
+    stopped.rewrite(|journal| journal["bootstrap_session_id"] = session.into());
     git(&repo, &["update-ref", "-d", "refs/remotes/origin/main"]);
     let lock = repo.join(".git/refs/remotes/origin/main.lock");
     std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
@@ -1087,8 +1111,7 @@ fn an_unfetchable_base_or_unfinishable_bootstrap_session_stops_and_resumes() {
     assert!(error.contains("enrollment fetch operation"), "{error}");
     std::fs::remove_file(&lock).unwrap();
 
-    // The bootstrap session is recovered by id, and uncommitted work in it
-    // keeps it open.
+    // Uncommitted work in the recovered session keeps it open.
     let stray = stopped.worktree("bootstrap_session_id").join("stray.txt");
     std::fs::write(&stray, "keep me\n").unwrap();
     let error = stopped.resume_refused();
@@ -1142,7 +1165,8 @@ fn files_changed_under_a_stopped_enrollment_are_neither_overwritten_nor_publishe
     let reviewed = std::fs::read(&agents).unwrap();
     std::fs::write(&agents, "hand edited\n").unwrap();
     stopped.rewrite(|journal| journal["phase"] = "session_created".into());
-    stopped.resume_refused();
+    let error = stopped.resume_refused();
+    assert!(error.contains("blocked"), "{error}");
     assert_eq!(std::fs::read_to_string(&agents).unwrap(), "hand edited\n");
     assert_eq!(stopped.remote_main(), before);
 
@@ -1356,4 +1380,22 @@ fn an_unusable_lock_or_journal_stops_before_any_write() {
         )
         .is_empty()
     );
+}
+
+#[test]
+fn a_commit_that_fails_its_gate_is_never_published() {
+    let stopped = Stopped::after("committed");
+    let before = stopped.remote_main();
+    let gate = "[[gate]]\nname = \"refuses\"\ncommand = \"false\"\n";
+    let config = stopped.fixture.clone.join(".aethyme");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("gates.toml"), gate).unwrap();
+
+    let error = stopped.resume_refused();
+    assert!(
+        error.contains("publication requires a verified entry"),
+        "{error}"
+    );
+    assert_eq!(stopped.remote_main(), before);
+    assert_eq!(stopped.journal()["phase"], "committed");
 }
