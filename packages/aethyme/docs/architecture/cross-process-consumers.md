@@ -9071,3 +9071,19 @@ could not read. Spans: `dead_worktree_registrations_pass`, `_read`, `_judge`,
 `_containment` and `_remove`; counter `dead_worktree_registration_removed`.
 Broker meta keys: `dead_worktree_registrations.next_due_ms` and
 `dead_worktree_registrations.summary`.
+
+## Linker: imports resolve by path, and `source_model_ms` (introduced 2026-12-24)
+
+`aethyme-graph-link` JSON output and the `link` object of
+`aethyme-graph-index` JSON output add `source_model_ms`: the milliseconds the
+linker spent reading sources and manifests to build the path models it
+resolves imports with (mostly parsing the Rust files for their module tree).
+It is part of the link time, holds no paths or names, and is additive: readers
+of the other fields are unaffected.
+
+The same change alters what stored fragments contain. An `Imports` or `Calls`
+edge is no longer bound by a repository-wide name match, nor to a file of
+another language that shares a module name, so some edges that pointed at a
+node now point at an `UnresolvedSymbol`. Fragments linked by an earlier
+version keep their old edges until the graph is rebuilt; the engine-version
+pin already makes `graph refresh` rebuild after an upgrade.

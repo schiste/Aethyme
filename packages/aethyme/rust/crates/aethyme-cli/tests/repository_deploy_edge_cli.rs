@@ -283,3 +283,66 @@ fn local_only_verification_reports_a_damaged_marker_and_missing_policy() {
     fs::remove_file(fixture.repo.join(".aethyme/local/AGENTS.md")).unwrap();
     verify("fail      ");
 }
+
+/// Each step of local activation can fail on what the checkout already holds.
+/// The command then names the step and never reports the checkout as verified.
+#[test]
+fn a_local_activation_step_that_fails_is_named_and_not_reported_as_verified() {
+    let fixture = Fixture::new();
+    let (code, _, stderr) = fixture.run(&["deploy", "bridge"]);
+    assert_eq!(code, 0, "{stderr}");
+    fixture.commit_all("bridge");
+    let activate = |message: &str| {
+        let (code, stdout, stderr) = fixture.run(&["deploy", "--local-only"]);
+        assert_eq!(code, 1, "{message}: {stdout}\n{stderr}");
+        assert!(stderr.contains(message), "{message}: {stderr}");
+        assert!(!stdout.contains("activation verified"), "{stdout}");
+    };
+    let local = fixture.repo.join(".aethyme/local");
+
+    // Local activation must never take over a file the repository tracks.
+    fs::create_dir_all(&local).unwrap();
+    fs::write(local.join("enabled"), "tracked\n").unwrap();
+    fixture.git(&["add", "-f", ".aethyme/local/enabled"]);
+    fixture.git(&["commit", "-qm", "track the local marker"]);
+    activate("aethyme deploy: ");
+    assert_eq!(
+        fs::read_to_string(local.join("enabled")).unwrap(),
+        "tracked\n"
+    );
+    fixture.git(&["rm", "-q", ".aethyme/local/enabled"]);
+    fixture.git(&["commit", "-qm", "untrack it"]);
+
+    let database = fixture.repo.join(".aethyme/broker.db");
+    fs::create_dir_all(&database).unwrap();
+    activate("local broker scaffold:");
+    fs::remove_dir(&database).unwrap();
+
+    fs::create_dir_all(local.join("AGENTS.md")).unwrap();
+    activate("aethyme deploy: ");
+    fs::remove_dir(local.join("AGENTS.md")).unwrap();
+
+    fs::create_dir_all(local.join("repository.json")).unwrap();
+    activate("write local repository schema marker:");
+    fs::remove_dir(local.join("repository.json")).unwrap();
+
+    let (code, stdout, stderr) = fixture.run(&["deploy", "--local-only"]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+
+    // A broken agent MCP entry is warned about and does not fail verification.
+    fs::write(
+        fixture.repo.join(".mcp.json"),
+        r#"{"mcpServers":{"gone":{"command":"/no/such/server"}}}"#,
+    )
+    .unwrap();
+    let (code, _, stderr) = fixture.run(&["deploy", "verify", "--local-only"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stderr.contains("warning: MCP server gone"), "{stderr}");
+    assert!(stderr.contains("does not exist"), "{stderr}");
+
+    // Git that cannot say what is tracked is a failure, never a pass.
+    fs::write(fixture.repo.join(".git/index"), "not an index").unwrap();
+    let (code, _, stderr) = fixture.run(&["deploy", "verify", "--local-only"]);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains("aethyme deploy verify:"), "{stderr}");
+}
