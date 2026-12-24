@@ -3,6 +3,11 @@ use std::path::Path;
 
 use crate::model::config::ConfigNode;
 
+mod parsers;
+mod scan;
+use parsers::{extract_npm_deps, extract_python_deps};
+use scan::{extract_json_keys, find_matching_brace};
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ExternalDep {
     pub name: String,
@@ -49,139 +54,6 @@ fn extract_cargo_deps(contents: &str, source: &str) -> Vec<ExternalDep> {
         }
     }
     deps
-}
-
-fn extract_npm_deps(contents: &str, source: &str) -> Vec<ExternalDep> {
-    let mut deps = Vec::new();
-    let dep_sections = ["\"dependencies\"", "\"devDependencies\""];
-    for section in dep_sections {
-        if let Some(start) = contents.find(section) {
-            let after = &contents[start + section.len()..];
-            if let Some(brace_start) = after.find('{') {
-                let obj = &after[brace_start..];
-                if let Some(brace_end) = find_matching_brace(obj) {
-                    let inner = &obj[1..brace_end];
-                    for key in extract_json_keys(inner) {
-                        deps.push(ExternalDep {
-                            name: key,
-                            dep_type: "npm".to_string(),
-                            source_config: source.to_string(),
-                        });
-                    }
-                }
-            }
-        }
-    }
-    deps
-}
-
-fn extract_python_deps(contents: &str, source: &str) -> Vec<ExternalDep> {
-    let mut deps = Vec::new();
-    if source.ends_with("requirements.txt") {
-        for line in contents.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('-') {
-                continue;
-            }
-            let name = trimmed
-                .split(&['>', '<', '=', '!', '~', '[', ';'][..])
-                .next()
-                .unwrap_or("")
-                .trim();
-            if !name.is_empty() {
-                deps.push(ExternalDep {
-                    name: name.to_string(),
-                    dep_type: "pip".to_string(),
-                    source_config: source.to_string(),
-                });
-            }
-        }
-    } else if source.ends_with("pyproject.toml") {
-        let mut in_deps = false;
-        for line in contents.lines() {
-            let trimmed = line.trim();
-            if trimmed == "dependencies = [" || trimmed.starts_with("[project.dependencies]") {
-                in_deps = true;
-                continue;
-            }
-            if in_deps {
-                if trimmed == "]" || (trimmed.starts_with('[') && trimmed.ends_with(']')) {
-                    in_deps = false;
-                    continue;
-                }
-                let cleaned = trimmed.trim_matches(|c| c == '"' || c == '\'' || c == ',');
-                let name = cleaned
-                    .split(&['>', '<', '=', '!', '~', '[', ';'][..])
-                    .next()
-                    .unwrap_or("")
-                    .trim();
-                if !name.is_empty() {
-                    deps.push(ExternalDep {
-                        name: name.to_string(),
-                        dep_type: "pip".to_string(),
-                        source_config: source.to_string(),
-                    });
-                }
-            }
-        }
-    }
-    deps
-}
-
-fn find_matching_brace(s: &str) -> Option<usize> {
-    let mut depth = 0;
-    let mut in_string = false;
-    let mut escaped = false;
-    for (i, ch) in s.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' if in_string => escaped = true,
-            '"' => in_string = !in_string,
-            '{' if !in_string => depth += 1,
-            '}' if !in_string => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn extract_json_keys(inner: &str) -> Vec<String> {
-    let mut keys = Vec::new();
-    let mut remaining = inner;
-    while let Some(quote_start) = remaining.find('"') {
-        let after_start = &remaining[quote_start + 1..];
-        if let Some(quote_end) = after_start.find('"') {
-            let key = &after_start[..quote_end];
-            keys.push(key.to_string());
-            let after_key = &after_start[quote_end + 1..];
-            if let Some(colon) = after_key.find(':') {
-                remaining = &after_key[colon + 1..];
-                if let Some(next_quote) = remaining.find('"') {
-                    let after_val_start = &remaining[next_quote + 1..];
-                    if let Some(val_end) = after_val_start.find('"') {
-                        remaining = &after_val_start[val_end + 1..];
-                    } else {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            } else {
-                break;
-            }
-        } else {
-            break;
-        }
-    }
-    keys
 }
 
 #[cfg(test)]

@@ -85,6 +85,10 @@ mod exec_guard_cli;
 mod external_events;
 #[path = "external_events_cli.rs"]
 mod external_events_cli;
+#[path = "failed_fetch_broker.rs"]
+mod failed_fetch_broker;
+#[path = "failed_fetch_start.rs"]
+mod failed_fetch_start;
 #[path = "finish_cli.rs"]
 mod finish_cli;
 #[path = "fx08_context.rs"]

@@ -21,7 +21,10 @@ pub(super) const FETCH_FLAGS: &[&str] = &[
 ];
 
 /// Keep brokered fetch output compact and avoid implicit tag transfers unless
-/// the caller selects an output or tag mode explicitly. Ref-limited fetches
+/// the caller selects an output or tag mode explicitly, and write no
+/// commit-graph unless the caller asks for one: with `fetch.writeCommitGraph`
+/// set, a leftover `commit-graph-chain.lock` makes a fetch exit 128 after its
+/// refs moved. Ref-limited fetches
 /// remain the caller's responsibility because the broker cannot infer which
 /// remote refs the task needs. Partial object filters and shallow depth limits
 /// are also task/repository-specific, so the broker does not inject them into
@@ -49,13 +52,22 @@ pub(super) fn apply_fetch_defaults(args: &mut Vec<String>) {
     let tag_mode_explicit = options
         .iter()
         .any(|arg| matches!(arg.as_str(), "--tags" | "--no-tags"));
+    let graph_mode_explicit = options.iter().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--write-commit-graph" | "--no-write-commit-graph"
+        )
+    });
 
-    let mut defaults = Vec::with_capacity(2);
+    let mut defaults = Vec::with_capacity(3);
     if !output_mode_explicit {
         defaults.push("--quiet".to_owned());
     }
     if !tag_mode_explicit {
         defaults.push("--no-tags".to_owned());
+    }
+    if !graph_mode_explicit {
+        defaults.push("--no-write-commit-graph".to_owned());
     }
     if !defaults.is_empty() {
         drop(args.splice(index + 1..index + 1, defaults));
@@ -1230,7 +1242,7 @@ pub(crate) const REPEATABLE_FETCH_AUTO_RESOLVED: &str =
 /// unknown state, and repeating it converges on whatever the remote holds, so
 /// an interrupted or failed attempt never needs anyone to inspect external
 /// state. Both spellings the broker issues qualify: the strict profile above
-/// and `fetch [--quiet] [--no-tags] <remote>
+/// and `fetch [--quiet] [--no-tags] [--no-write-commit-graph] <remote>
 /// refs/heads/<b>:refs/remotes/<remote>/<b>`. Any other fetch (extra flags,
 /// globs, forced or several refspecs, leading global options, a URL remote)
 /// keeps the conservative unknown-outcome handling.
@@ -1247,8 +1259,14 @@ pub(crate) fn is_repeatable_tracking_fetch(args: &[String]) -> bool {
     let mut operands = tail;
     while let Some(option) = operands.first().map(String::as_str) {
         match option {
-            "--quiet" | "-q" | "--verbose" | "-v" | "--progress" | "--no-progress"
-            | "--no-tags" => operands = &operands[1..],
+            "--quiet"
+            | "-q"
+            | "--verbose"
+            | "-v"
+            | "--progress"
+            | "--no-progress"
+            | "--no-tags"
+            | "--no-write-commit-graph" => operands = &operands[1..],
             "--" => {
                 operands = &operands[1..];
                 break;

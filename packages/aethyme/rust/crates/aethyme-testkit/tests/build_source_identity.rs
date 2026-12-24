@@ -40,22 +40,72 @@ const CLI_BUILD_SCRIPT_MODULES: [(&str, &str); 7] = [
     ),
 ];
 
-/// Write one production build script, with any modules it declares, to `path`.
+/// The modules the engine's build script declares.
+const ENGINE_BUILD_SCRIPT_MODULES: [(&str, &str); 9] = [
+    (
+        "diff_index.rs",
+        include_str!("../../aethyme-engine/build_script/diff_index.rs"),
+    ),
+    (
+        "file_watch.rs",
+        include_str!("../../aethyme-engine/build_script/file_watch.rs"),
+    ),
+    (
+        "git_env.rs",
+        include_str!("../../aethyme-engine/build_script/git_env.rs"),
+    ),
+    (
+        "git_run.rs",
+        include_str!("../../aethyme-engine/build_script/git_run.rs"),
+    ),
+    (
+        "local_config.rs",
+        include_str!("../../aethyme-engine/build_script/local_config.rs"),
+    ),
+    (
+        "locations.rs",
+        include_str!("../../aethyme-engine/build_script/locations.rs"),
+    ),
+    (
+        "ref_watch.rs",
+        include_str!("../../aethyme-engine/build_script/ref_watch.rs"),
+    ),
+    (
+        "revision.rs",
+        include_str!("../../aethyme-engine/build_script/revision.rs"),
+    ),
+    (
+        "watch_paths.rs",
+        include_str!("../../aethyme-engine/build_script/watch_paths.rs"),
+    ),
+];
+
+/// Write one production build script, with the modules it declares, to `path`.
+/// Both crates name some modules alike, so the set follows the script.
 fn write_build_script(path: &Path, script: &str) {
     fs::write(path, script).unwrap();
-    if !script.contains("#[path = \"build_script/") {
+    let modules: &[(&str, &str)] = if script.contains("\"build_script/git_config.rs\"") {
+        &CLI_BUILD_SCRIPT_MODULES
+    } else if script.contains("\"build_script/diff_index.rs\"") {
+        &ENGINE_BUILD_SCRIPT_MODULES
+    } else {
+        assert!(
+            !script.contains("#[path = \"build_script/"),
+            "build script declares modules this fixture does not know"
+        );
         return;
-    }
-    let modules = path.parent().unwrap().join("build_script");
-    fs::create_dir_all(&modules).unwrap();
-    for (name, source) in CLI_BUILD_SCRIPT_MODULES {
+    };
+    let directory = path.parent().unwrap().join("build_script");
+    fs::create_dir_all(&directory).unwrap();
+    for (name, source) in modules {
         assert!(
             script.contains(&format!("\"build_script/{name}\"")),
             "build script no longer declares {name}"
         );
-        fs::write(modules.join(name), source).unwrap();
+        fs::write(directory.join(name), source).unwrap();
     }
 }
+
 fn checked(command: &mut Command) -> String {
     let output: Output = command.output().expect("spawn fixture command");
     assert!(

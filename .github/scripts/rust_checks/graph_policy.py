@@ -7,7 +7,7 @@ def audit(files):
             continue
         if re.search(rb"\bfn (?:config_(?:weight|family_key|is_overview_eligible)_redb|repo_navigation_seed)\(", data):
             yield f"{path}: share the overview policy between adapters"
-        if path.endswith("/graph/overview.rs") and b"seed.contains(" in data:
+        if ("/graph/overview/" in path or path.endswith("/graph/overview.rs")) and b"seed.contains(" in data:
             yield f"{path}: index previously emitted seed paths"
 
 

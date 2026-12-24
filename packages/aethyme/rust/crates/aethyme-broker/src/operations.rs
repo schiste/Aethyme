@@ -4188,6 +4188,7 @@ fn journal_details(
     details
 }
 
+mod fetch_settlement;
 mod git_scopes;
 pub(crate) mod outcome_journal;
 #[cfg(test)]
