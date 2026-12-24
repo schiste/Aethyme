@@ -8,8 +8,7 @@ Collaboration GC must block when it cannot resolve what is retained, such as a
 capture without an outcome, instead of treating the unresolved data as
 unrooted; recover first, then plan again.
 
-Area: `aethyme-broker/src/collaboration_gc.rs`, `collaboration_capture.rs`,
-`collaboration_archive.rs`.
+Area: `aethyme-broker/src/collaboration_gc.rs` and `collaboration_gc/`.
 
 - Kept: what live contribution roots, reader leases and object pins reach.
 - Captures hold the archive shared and `apply` holds it exclusively.
