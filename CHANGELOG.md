@@ -4,6 +4,49 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [Unreleased]
+
+### Removed
+
+- **No more release build for Intel Macs** (`x86_64-apple-darwin`). 0.8.288 is the last version with one. An installed copy keeps working; to run a newer version, build from source with `cargo install --locked` for `aethyme-cli` and `aethyme-engine`. `install.sh`, `self-update` and the Homebrew formula say so instead of failing on a missing download. Apple Silicon, Linux and Windows are unchanged, and their installed copies update as before. GitHub gave the release too few free macOS machines, and the Intel archives were downloaded at most twice per release.
+
+### Fixed
+
+- **`install.sh` under Rosetta 2 installs the Apple Silicon build** instead of the Intel one.
+
+## [0.8.288] - 2026-12-24
+
+A locked host database no longer fails a waiting `prepare`, a failed `git fetch` no longer blocks a repository, and agents get commands to set up repository knowledge. Effects on real use have not been measured yet unless a number is given.
+
+### Fixed
+
+- **`submit prepare --wait` keeps waiting while the host resource database is locked** (#2630). It could fail after minutes with "database is locked", or have its cache lease refused as quarantined. Opening the database and renewing or releasing the cache lease now retry, and a finished install is recorded even if the lock lasts. One cause of long locks is gone: a request made while a protected build ran summed the build pool's whole history (median 620 ms in 7 runs on one busy Mac, now 0 ms).
+- **A failed `git fetch` no longer blocks every write to a repository** (#2635). Fetches the broker runs do not write Git's commit-graph cache unless asked, so a leftover `commit-graph-chain.lock` cannot fail them. An ordinary fetch that exits with an error is recorded as `failed`, with a note that running it again is safe. Interrupted fetches and unusual options are still recorded as unknown.
+- **A `broker start` that cannot fetch its base says why** (#2635). It keeps up to three lines of Git's error, without credentials.
+- **`aethyme knowledge brief "<task>"` lists the best match first** (#2613). Approved records came first even when they had little to do with the task.
+- **Autofix cannot write outside the repository through a symbolic link** (#2631), and default `scorecard-report` files that are links are refused (#2632). A path given with `--output` is still followed.
+
+### Performance
+
+- **A session start hook asks Git once which checkout it is in** (#2614). In this repository, 30 of its 37 Git processes repeated the same two questions.
+- **Installs known to be short can pass a full install queue** (#2616). One extra slot takes a preparation whose last run with the same inputs needed under 30 s.
+
+### Added
+
+- **`aethyme knowledge coverage`** shows which source files have a knowledge record (#2621).
+- **`aethyme knowledge publish`** previews and publishes draft records from committed Markdown (#2621). It never approves a record, and it refuses to reword an approved one. The Aethyme skill has a new setup guide, `references/knowledge.md`. Knowledge stays off by default.
+- **`[review.file_rules] rust`** applies the file size and function limits to Rust (#2622). It is off by default.
+
+### Upgrade notes
+
+- No configuration change is needed. Fetches already recorded as `outcome_unknown` stay that way; settle them with `aethyme broker advanced operations reconcile`.
+- Update every Aethyme binary before setting `[review.file_rules] rust`: an older binary warns about the unknown key and does not check Rust files.
+
+### Release process
+
+- **Fewer rebuilds and fresher test caches in CI** (#2626): a new commit no longer invalidates the engine and broker libraries. No speedup has been measured yet.
+- **Mac cache jobs that never got a machine are rerun automatically** (#2637).
+
 ## [0.8.287] - 2026-12-24
 
 Session starts, preparations and cleanup wait less on busy Macs and large repositories. The effects on real use will be read from telemetry after this release.

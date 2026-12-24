@@ -297,6 +297,8 @@ pub enum UpdateError {
     ChannelMismatch { requested: String, actual: String },
     #[error("release manifest has no artifact for {0}")]
     UnsupportedTarget(String),
+    #[error("{0}")]
+    IntelMacEnded(String),
     #[error("invalid current version {0:?}")]
     InvalidCurrentVersion(String),
     #[error("invalid target version {0:?}")]

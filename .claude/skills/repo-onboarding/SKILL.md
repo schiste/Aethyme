@@ -17,7 +17,7 @@ description: Use when starting work in an unfamiliar repository, when the task a
 - Kind: `monorepo`
 - Languages: `rust, python, typescript, javascript`
 - Package manager: `cargo`
-- Key manifests: `packages/aethyme-eval/benchmarks/local-v3/fx08/v14-frozen/tasks/H01/a-state/package.json, packages/aethyme-eval/benchmarks/local-v3/fx08/v14-frozen/tasks/H02/a-state/package.json, packages/aethyme-eval/benchmarks/local-v3/fx08/v14-frozen/tasks/P01/a-state/package.json, packages/aethyme-eval/benchmarks/local-v3/fx08/v14-frozen/tasks/P02/a-state/package.json, packages/aethyme-eval/benchmarks/local-v3/fx08/v14-frozen/tasks/P03/a-state/package.json, packages/aethyme-eval/benchmarks/local-v3/fx08/v14-frozen/tasks/P04/a-state/package.json, packages/aethyme-eval/benchmarks/performance/fixture/package.json, packages/aethyme-eval/benchmarks/performance/fixture/pyproject.toml, packages/aethyme-eval/benchmarks/performance/fixture/src/rust/Cargo.toml, packages/aethyme-eval/pyproject.toml, packages/aethyme/rust/Cargo.toml, packages/aethyme/rust/crates/aethyme-broker/Cargo.toml, packages/aethyme/rust/crates/aethyme-cli/Cargo.toml, packages/aethyme/rust/crates/aethyme-config/Cargo.toml, packages/aethyme/rust/crates/aethyme-contract-check/Cargo.toml, packages/aethyme/rust/crates/aethyme-contracts/Cargo.toml, packages/aethyme/rust/crates/aethyme-engine/Cargo.toml, packages/aethyme/rust/crates/aethyme-enhance/Cargo.toml, packages/aethyme/rust/crates/aethyme-graph-indexer/Cargo.toml, packages/aethyme/rust/crates/aethyme-graph-schema/Cargo.toml, packages/aethyme/rust/crates/aethyme-graph-storage/Cargo.toml, packages/aethyme/rust/crates/aethyme-producers/Cargo.toml, packages/aethyme/rust/crates/aethyme-quality/Cargo.toml, packages/aethyme/rust/crates/aethyme-testkit/Cargo.toml, packages/aethyme/rust/vendor/libsqlite3-sys-0.30.1/Cargo.toml`
+- Key manifests: `packages/aethyme-eval/benchmarks/local-v3/fx08/v14-frozen/tasks/H01/a-state/package.json, packages/aethyme-eval/benchmarks/local-v3/fx08/v14-frozen/tasks/H02/a-state/package.json, packages/aethyme-eval/benchmarks/local-v3/fx08/v14-frozen/tasks/P01/a-state/package.json, packages/aethyme-eval/benchmarks/local-v3/fx08/v14-frozen/tasks/P02/a-state/package.json, packages/aethyme-eval/benchmarks/local-v3/fx08/v14-frozen/tasks/P03/a-state/package.json, packages/aethyme-eval/benchmarks/local-v3/fx08/v14-frozen/tasks/P04/a-state/package.json, packages/aethyme-eval/benchmarks/performance/fixture/package.json, packages/aethyme-eval/benchmarks/performance/fixture/pyproject.toml, packages/aethyme-eval/benchmarks/performance/fixture/src/rust/Cargo.toml, packages/aethyme-eval/pyproject.toml, packages/aethyme/rust/Cargo.toml, packages/aethyme/rust/crates/aethyme-broker/Cargo.toml, packages/aethyme/rust/crates/aethyme-cli/Cargo.toml, packages/aethyme/rust/crates/aethyme-config/Cargo.toml, packages/aethyme/rust/crates/aethyme-contract-check/Cargo.toml, packages/aethyme/rust/crates/aethyme-contracts/Cargo.toml, packages/aethyme/rust/crates/aethyme-engine/Cargo.toml, packages/aethyme/rust/crates/aethyme-engine/src/Cargo.toml, packages/aethyme/rust/crates/aethyme-enhance/Cargo.toml, packages/aethyme/rust/crates/aethyme-graph-indexer/Cargo.toml, packages/aethyme/rust/crates/aethyme-graph-schema/Cargo.toml, packages/aethyme/rust/crates/aethyme-graph-storage/Cargo.toml, packages/aethyme/rust/crates/aethyme-producers/Cargo.toml, packages/aethyme/rust/crates/aethyme-quality/Cargo.toml, packages/aethyme/rust/crates/aethyme-testkit/Cargo.toml, packages/aethyme/rust/vendor/libsqlite3-sys-0.30.1/Cargo.toml`
 
 ## Workspaces
 
@@ -92,6 +92,7 @@ description: Use when starting work in an unfamiliar repository, when the task a
 
 - Generated/vendor `.aethyme/generated`: tracked generated or vendored surface; verify ownership before editing
 - Generated/vendor `packages/aethyme/rust/crates/aethyme-engine/src/phase_spans/coverage`: tracked generated or vendored surface; verify ownership before editing
+- Generated/vendor `packages/aethyme/rust/crates/aethyme-graph-storage/src/coverage`: tracked generated or vendored surface; verify ownership before editing
 - Generated/vendor `packages/aethyme/rust/crates/aethyme-quality/tests/fixtures/quality_surface/src/generated`: tracked generated or vendored surface; verify ownership before editing
 - Generated/vendor `packages/aethyme/rust/vendor`: tracked generated or vendored surface; verify ownership before editing
 - Generated/vendor `target`: tracked generated or vendored surface; verify ownership before editing
@@ -111,7 +112,7 @@ description: Use when starting work in an unfamiliar repository, when the task a
 
 ## Freshness
 
-- Source digest: `4ef2c9ea7b2f145a65d183ac37312b6439baf1d4fe0f8bfbe2eada8d3af86dd0`
-- Tracked source files: `4900`
+- Source digest: `5293c49af5fc3f688153d392697f9ec75b9668b2e163e6fbe96a1bddbc8a5974`
+- Tracked source files: `5697`
 - Overrides applied: `True`
 - Sections generated: `repo, workspaces, primary_workspace, commands, areas, entrypoints, caution_zones, generated_paths, dangerous_paths, navigation_recipes, summon, freshness`

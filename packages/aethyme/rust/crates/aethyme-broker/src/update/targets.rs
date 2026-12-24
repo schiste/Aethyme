@@ -24,6 +24,7 @@ pub fn release_target_for_libc(
 ) -> Result<&'static str, UpdateError> {
     match (os, arch, musl) {
         ("macos", "aarch64", _) => Ok("aarch64-apple-darwin"),
+        // Not published after 0.8.288, but older releases still carry it.
         ("macos", "x86_64", _) => Ok("x86_64-apple-darwin"),
         ("linux", "x86_64", false) => Ok("x86_64-unknown-linux-gnu"),
         ("linux", "aarch64", false) => Ok("aarch64-unknown-linux-gnu"),

@@ -24,7 +24,7 @@ pub fn build_update_plan(
     }
     let artifact = manifest
         .artifact_for_target(target)
-        .ok_or_else(|| UpdateError::UnsupportedTarget(target.to_string()))?;
+        .ok_or_else(|| crate::intel_mac::missing_artifact(target, &manifest.version))?;
     let current = Version::parse(current_version)
         .map_err(|_| UpdateError::InvalidCurrentVersion(current_version.to_string()))?;
     let target_version = Version::parse(&manifest.version)

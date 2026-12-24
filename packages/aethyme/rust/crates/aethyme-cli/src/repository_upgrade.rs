@@ -39,6 +39,8 @@ mod journal_writing;
 mod marker_reading;
 mod markers;
 mod migration_outputs;
+#[cfg(all(test, unix))]
+mod migration_safety_tests;
 mod plan_building;
 mod plan_entry;
 mod plan_types;
@@ -55,6 +57,8 @@ mod replacement_files;
 mod state_paths;
 mod transaction;
 mod transaction_entries;
+#[cfg(all(test, unix))]
+mod transaction_safety_tests;
 mod tree_changes;
 mod tree_paths;
 mod upgrade_lock;

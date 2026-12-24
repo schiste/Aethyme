@@ -38,6 +38,7 @@ pub(super) fn follow(
         let first = document["first"].as_u64().unwrap_or_default() as usize;
         let last = document["last"].as_u64().unwrap_or_default() as usize;
         let text = curate::blob::load(clone, head, &path)
+            .map_err(|_| limits::take())
             .ok()
             .and_then(|bytes| String::from_utf8(bytes).ok());
         // A range of another length holds other text, wherever the old one is.

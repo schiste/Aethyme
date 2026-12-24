@@ -23,6 +23,8 @@ mod build_source_identity;
 mod composition_fixtures;
 #[path = "gate_validation.rs"]
 mod gate_validation;
+#[path = "installer_intel_mac.rs"]
+mod installer_intel_mac;
 #[path = "pr_monitor_script.rs"]
 mod pr_monitor_script;
 #[path = "skill_index_size.rs"]

@@ -153,6 +153,7 @@ pub(crate) mod inline_exec_supervisor;
 pub mod insights;
 pub mod install_health;
 pub mod install_replacement;
+mod intel_mac;
 mod issue_form;
 mod issue_set;
 mod issue_set_apply;

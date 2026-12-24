@@ -64,7 +64,18 @@ pub(super) fn transaction_if(
         ..Default::default()
     };
     let key = codec::digest(request.idempotency_key.as_bytes());
-    let fingerprint = codec::digest(&codec::line(request)?);
+    // A request too large for one canonical document is identified by its
+    // canonical changes. One that fits keeps the fingerprint it always had.
+    let fingerprint = match codec::line(request) {
+        Ok(line) => codec::digest(&line),
+        Err(_) => {
+            let mut parts = codec::digest(request.expected_revision.as_bytes()) + &key;
+            for change in &request.changes {
+                parts.push_str(&codec::digest(&codec::line(change)?));
+            }
+            codec::digest(parts.as_bytes())
+        }
+    };
     if let Some(previous) = snapshot.manifest.requests.get(&key) {
         if *previous != fingerprint {
             return Err("idempotency key reused for another operation".into());
