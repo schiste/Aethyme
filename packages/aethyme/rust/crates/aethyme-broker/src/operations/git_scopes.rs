@@ -35,6 +35,7 @@ use fetch_footprint::ref_component;
 use fetch_reproof::FETCH_COMMON_OBJECT_CONDITIONS;
 #[cfg(test)]
 pub(crate) use fetch_reproof::FETCH_COMMON_REPROOF_VOLUME_UUID;
+use fetch_reproof::FETCH_COMMON_VOLUME_REFUSED;
 use fetch_reproof::fetch_common_directory_decision;
 pub(super) use hooks::pre_push_hook_installed;
 pub(super) use hooks::push_follows_tags;

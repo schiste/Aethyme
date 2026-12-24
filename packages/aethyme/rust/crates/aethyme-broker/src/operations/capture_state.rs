@@ -1,7 +1,5 @@
 //! The bounded capture of a command's output.
 
-use super::*;
-
 pub(super) const MAX_COORDINATED_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) struct OutputCaptureState {

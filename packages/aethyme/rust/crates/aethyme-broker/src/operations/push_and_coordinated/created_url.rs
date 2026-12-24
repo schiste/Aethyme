@@ -1,7 +1,5 @@
 //! The URL of a created resource.
 
-use super::*;
-
 /// The URL `gh` prints for a resource it just created in this repository.
 ///
 /// Scoped to the asserted repository, so an unrelated link in the output -- one

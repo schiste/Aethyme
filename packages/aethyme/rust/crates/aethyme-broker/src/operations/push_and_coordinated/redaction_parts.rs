@@ -1,7 +1,5 @@
 //! Redacting configuration and headers.
 
-use super::*;
-
 /// Redact the value of a Git `key=value` configuration assignment whose key
 /// can carry a credential: any `*extraheader` (`http.extraHeader`,
 /// `http.<url>.extraHeader`), or a key naming an authorization, token, or

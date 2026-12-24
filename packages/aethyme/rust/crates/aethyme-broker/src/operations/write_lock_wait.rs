@@ -23,7 +23,7 @@ impl RepositoryWriteLock {
         )
     }
 
-    fn acquire_with_progress_interval(
+    pub(super) fn acquire_with_progress_interval(
         main_root: &Path,
         repository: &str,
         owner: (i64, Option<i64>),

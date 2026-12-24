@@ -1,7 +1,5 @@
 //! Short flags and forced refspecs.
 
-use super::*;
-
 /// True when a bundled short-option argument such as `-fdx` or `-uf`
 /// includes `flag`. Matching `has_any` against `-f` alone misses bundles.
 pub(super) fn has_short_flag(args: &[String], flag: char) -> bool {

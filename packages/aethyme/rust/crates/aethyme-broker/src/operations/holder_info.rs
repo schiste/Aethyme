@@ -18,7 +18,7 @@ pub(super) struct LockHolderInfo {
 /// Describe a known matching running operation, or report that the holder
 /// cannot be identified in this repository journal (for example, another alias).
 #[cfg(test)]
-fn lock_holder_info(store: &mut crate::BrokerStore, repository: &str) -> LockHolderInfo {
+pub(super) fn lock_holder_info(store: &mut crate::BrokerStore, repository: &str) -> LockHolderInfo {
     lock_holder_info_for_scope(store, repository, None, false)
 }
 

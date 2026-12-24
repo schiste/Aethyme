@@ -1,7 +1,5 @@
 //! Humanized durations and the clock.
 
-use super::*;
-
 /// Milliseconds as the shortest readable span: `850ms`, `4.2s`, `1m 31s`.
 pub(crate) fn humanize_ms(milliseconds: u64) -> String {
     match milliseconds {

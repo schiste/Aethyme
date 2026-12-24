@@ -1,7 +1,5 @@
 //! Which gh commands change pull requests.
 
-use super::*;
-
 /// The `(command, action)` pair a `gh` invocation names.
 ///
 /// Flags may precede the subcommand (`--repo o/n issue create`), and dropping

@@ -122,10 +122,13 @@ use git_arguments::git_subcommand_index;
 use heartbeat::OperationHeartbeat;
 use heartbeat::OperationHeartbeatState;
 use holder_info::LockHolderInfo;
+#[cfg(test)]
+use holder_info::lock_holder_info;
 use holder_info::lock_holder_info_for_domain;
 use holder_info::lock_holder_info_for_scope;
 pub(crate) use holder_record::LockHolderRecord;
 use holder_record::lock_holder_record_path;
+#[cfg(test)]
 pub(crate) use holder_recording::recorded_lock_holder;
 use holder_recording::with_recorded_holder;
 use holder_recording::write_lock_holder_record;
@@ -175,6 +178,7 @@ pub(crate) use processes::process_is_gone;
 use progress::append_progress_event;
 use progress::consume_progress_file;
 pub(crate) use push_shape::PushKind;
+#[cfg(test)]
 pub(crate) use push_shape::PushShape;
 pub(crate) use push_shape::classify_push;
 use push_shape::export_push_shape;
@@ -189,6 +193,8 @@ use push_types::PushPlanning;
 pub use push_types::PushedRef;
 pub(crate) use read_budgets::is_long_running_read;
 use read_budgets::read_operation_budget;
+#[cfg(test)]
+use read_budgets::read_operation_budget_from;
 use readers::discard_output_capture;
 use readers::finish_output_capture;
 use readers::join_output_reader;
@@ -212,7 +218,6 @@ use rewritten::same_directory;
 use scope_keys::coordination_lock_key;
 use scope_keys::session_commit_scope;
 use scope_keys::stored_resource_scope;
-use scopes::GH_VALUE_FLAGS;
 use scopes::first_positional;
 use scopes::resource_lock_scope;
 pub use unknown_outcome::UnknownOutcomeRecovery;

@@ -1,5 +1,6 @@
 //! The budget for a resource database and binding.
 
+#[cfg(test)]
 use super::*;
 
 #[cfg(test)]

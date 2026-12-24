@@ -1,14 +1,12 @@
 //! Flags of gh commands.
 
-use super::*;
-
 /// `gh` flags that take a value, in any of the commands whose file
 /// arguments [`gh_file_arguments`] reads. Their value is skipped, so text such
 /// as `--title -F` is never mistaken for a flag. A value flag missing here
 /// lets its value be read as a flag again; a switch listed here would hide the
 /// argument after it, which is why per-command switches are carved out in
 /// [`gh_command_switches`].
-const GH_VALUE_FLAGS: &[&str] = &[
+pub(super) const GH_VALUE_FLAGS: &[&str] = &[
     "-R",
     "--repo",
     "--hostname",

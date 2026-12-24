@@ -74,7 +74,7 @@ pub(super) const SHARED_CACHE_ROTATION_PROBE_MAX_ENTRIES: usize = 4096;
 
 /// When a cache root's last budget check completed, in the repository's
 /// broker metadata; the suffix is a digest of the cache root.
-const SHARED_CACHE_BUDGET_CHECKED_KEY_PREFIX: &str =
+pub(super) const SHARED_CACHE_BUDGET_CHECKED_KEY_PREFIX: &str =
     "preparation.shared_cache_budget_checked_at_ms.";
 
 fn default_shared_cache_max_concurrent() -> u32 {

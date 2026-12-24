@@ -1,5 +1,6 @@
 //! Bytes of a directory within limits.
 
+#[cfg(test)]
 use super::*;
 
 #[cfg(test)]

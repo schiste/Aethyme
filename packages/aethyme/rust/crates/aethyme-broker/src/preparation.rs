@@ -79,7 +79,7 @@ mod outputs;
 mod package_reclaim;
 #[path = "preparation_package_store.rs"]
 pub(crate) mod package_store;
-mod package_store;
+mod package_store_setup;
 mod prepare;
 mod probe_record_reads;
 mod probe_record_types;
@@ -148,6 +148,7 @@ use budget_guard::shared_cache_budget_at_with_guard;
 use budget_guard::shared_cache_budget_at_with_scan_limits;
 use budget_types::SHARED_CACHE_BUDGET_CHECK_INTERVAL_MS;
 use budget_types::SHARED_CACHE_BUDGET_CHECK_OVERDUE_MS;
+use budget_types::SHARED_CACHE_BUDGET_CHECKED_KEY_PREFIX;
 pub(crate) use budget_types::SHARED_CACHE_MAX_CONCURRENT;
 use budget_types::SHARED_CACHE_ROTATION_PROBE_BUDGET;
 use budget_types::SHARED_CACHE_ROTATION_PROBE_MAX_ENTRIES;
@@ -185,6 +186,7 @@ pub(crate) use config_load::load_config;
 pub(crate) use config_load::parse_config;
 use config_types::ManagedPreparationCachePlan;
 use config_types::ManagedPreparationOutputPlan;
+#[cfg(test)]
 pub use config_types::ManagedPreparationStepStorage;
 use config_types::ManagedPreparationStepStoragePlan;
 use config_types::ManagedPreparationStoragePlan;
@@ -268,7 +270,7 @@ use liveness_read::resolve_runtime_executable_before;
 use outputs::missing_outputs;
 use outputs::missing_step_outputs;
 use outputs::stripped_marker_path;
-use package_store::prepare_package_store;
+use package_store_setup::prepare_package_store;
 use probe_record_types::PACKAGE_STORE_VOLUME_KEY;
 pub(crate) use probe_record_types::PackageStoreVolumeRecord;
 pub use probe_record_types::PreparationCacheWaitingOn;
@@ -322,6 +324,7 @@ pub use report_types::PreparationStatus;
 pub use report_types::PreparationStepResult;
 pub(crate) use resources::preparation_cache_exclusive_resources;
 pub(crate) use resources::preparation_cache_lease_name;
+#[cfg(test)]
 use resources::preparation_cache_users;
 use resources::preparation_resource_request;
 use root_identity::ensure_preparation_cache_root_identity;
@@ -369,8 +372,10 @@ use step_results::attach_preparation_steps;
 use step_results::preparation_step_error_outcome;
 use step_results::preparation_step_timings;
 use step_storage::preparation_storage_with;
+#[cfg(test)]
 use step_storage::preparation_storage_within;
 use step_storage::require_running_step_storage;
+#[cfg(test)]
 use step_storage::running_step_storage_with;
 pub(crate) use step_types::PreparationActivity;
 pub use step_types::PreparationState;

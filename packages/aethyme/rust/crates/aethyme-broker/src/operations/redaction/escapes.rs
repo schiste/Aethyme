@@ -1,7 +1,5 @@
 //! Consuming terminal escape sequences.
 
-use super::*;
-
 pub(super) fn consume_csi_sequence(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
     for character in chars.by_ref() {
         if ('@'..='~').contains(&character) {

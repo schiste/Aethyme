@@ -30,7 +30,7 @@ pub(super) fn read_operation_budget(provider: OperationProvider) -> std::time::D
     read_operation_budget_from(configured.as_deref(), default)
 }
 
-fn read_operation_budget_from(
+pub(super) fn read_operation_budget_from(
     configured: Option<&str>,
     default: std::time::Duration,
 ) -> std::time::Duration {

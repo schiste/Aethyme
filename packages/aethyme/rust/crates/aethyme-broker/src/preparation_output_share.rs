@@ -113,6 +113,7 @@ pub(crate) use roots::output_roots;
 pub(crate) use roots::share_outputs;
 #[cfg(test)]
 use roots::share_outputs_settled;
+#[cfg(test)]
 pub(crate) use roots::skip_reason;
 #[cfg(target_os = "macos")]
 pub(crate) use unshared::unshared_bytes;

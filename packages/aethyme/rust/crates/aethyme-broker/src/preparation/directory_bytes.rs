@@ -1,5 +1,6 @@
 //! Bytes of a cache directory.
 
+#[cfg(test)]
 use super::*;
 
 #[cfg(test)]

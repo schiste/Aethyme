@@ -67,6 +67,7 @@ pub use placement::CacheRootPlacement;
 pub use placement::PackageStoreReport;
 pub(crate) use placement::platform_component;
 pub(crate) use placement::shared_store_root;
+#[cfg(test)]
 pub(crate) use probe::probe_summary;
 pub(crate) use probe::run_runtime_probe;
 pub(crate) use probe_cache::CachedProbe;
