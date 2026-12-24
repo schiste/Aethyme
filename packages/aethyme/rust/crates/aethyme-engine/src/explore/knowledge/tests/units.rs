@@ -117,7 +117,7 @@ fn projection_hides_what_is_not_permitted_and_states_what_is_stale() {
     assert_eq!(state("floating"), ("current", false, false));
 
     let ruled = fact(&catalog, "ruled").unwrap();
-    assert_eq!(ruled.item.references, ["gap"]);
+    assert_eq!(ruled.item.references, ["gap".to_owned()].into());
     assert_eq!(ruled.item.fields["edge:gap"], "references");
     assert_eq!(ruled.item.fields["rejected"], "a".repeat(120));
     assert_eq!(ruled.item.fields["historic:OldName"], "ruled");
@@ -223,7 +223,7 @@ fn traversal_is_bounded_and_says_when_it_stopped() {
     // A neighbour reached through a record without an ID is named by path.
     let mut parent = native_fact("guide.md", "# Guide\nbody", "native");
     parent.item.id.clear();
-    parent.item.references = vec!["b".into()];
+    parent.item.references = ["b".to_owned()].into();
     let c = chain(vec![parent, plain("b", &[])]);
     let found = walk::expand(&c, &seeds, "impact");
     let mut row = json!({});
@@ -243,7 +243,7 @@ fn drift_reports_each_disagreement_once_within_its_limit() {
         .fields
         .insert("historic:OldName".into(), "rule".into());
     let mut note = native_fact("note.md", "# Note\nUse OldName and OldName", "native");
-    note.item.references = vec!["rule".into()];
+    note.item.references = ["rule".to_owned()].into();
     let inventory = |status: &str, path: &str, owner: Option<&str>| {
         let mut f = native_fact(path, "# Inventory\nrow", "native");
         f.item.kind = "inventory";
@@ -326,7 +326,7 @@ fn native_matches_rank_identifiers_above_ordinary_text() {
     let mut target = native_fact("lib.md", "# Lease table\nholds paths", "native");
     target.item.id = "LEASE-1".into();
     let mut citing = native_fact("use.md", "# Use\nsee it", "native");
-    citing.item.references = vec!["LEASE-1".into()];
+    citing.item.references = ["LEASE-1".to_owned()].into();
     let mut words = native_fact("other.md", "# Other\nlease-1 is mentioned", "native");
     words.item.id.clear();
     let mut c = Catalog {

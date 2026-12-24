@@ -6,6 +6,7 @@ use aethyme_graph_schema::knowledge::{
     Edge, Relation,
     profiles::{Authority, Editorial, Profile},
 };
+use std::path::PathBuf;
 use store::Change;
 
 fn name(test: &str) -> String {

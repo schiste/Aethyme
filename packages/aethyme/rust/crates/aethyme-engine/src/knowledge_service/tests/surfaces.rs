@@ -1,6 +1,7 @@
 //! Usage text, the CLI observer and the measurements a host can read back.
 use super::*;
 use crate::knowledge_service::test_support::*;
+use std::path::PathBuf;
 
 fn name(test: &str) -> String {
     format!("{}::{test}", module_path!())
