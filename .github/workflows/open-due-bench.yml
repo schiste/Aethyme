@@ -32,7 +32,7 @@ jobs:
             tree="$GITHUB_WORKSPACE"
             [ "$side" = before ] && tree="$RUNNER_TEMP/base"
             cargo build --locked --release --manifest-path "$tree/packages/aethyme/rust/Cargo.toml" \
-              -p aethyme-cli --bin aethyme -p aethyme-engine
+              -p aethyme-cli --bin aethyme -p aethyme-engine --bin aethyme-engine-cli
             mkdir -p "$HOME/bins/$side"
             cp "$CARGO_TARGET_DIR/release/aethyme" "$CARGO_TARGET_DIR/release/aethyme-engine-cli" "$HOME/bins/$side/"
           done
