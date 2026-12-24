@@ -64,6 +64,7 @@ pub(crate) mod guarded_exec;
 mod knowledge_scope;
 mod lease_gate_merge_rows;
 mod lease_releases;
+mod live_session_sql;
 mod metric_window;
 mod note_rows;
 mod open;

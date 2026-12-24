@@ -1,5 +1,6 @@
 //! Page through open sessions.
 
+use super::super::live_session_sql::STALE_SESSION_COUNT_SQL;
 use super::*;
 
 impl BrokerStore {
@@ -26,11 +27,9 @@ impl BrokerStore {
         &self,
         except: Option<i64>,
     ) -> Result<u64, BrokerError> {
-        Ok(self.conn.query_row(
-            "SELECT COUNT(*) FROM sessions WHERE status = 'stale' AND id IS NOT ?1",
-            [except],
-            |row| row.get(0),
-        )?)
+        Ok(self
+            .conn
+            .query_row(STALE_SESSION_COUNT_SQL, [except], |row| row.get(0))?)
     }
 
     /// Highest open-session identity for bounded abandonment maintenance.

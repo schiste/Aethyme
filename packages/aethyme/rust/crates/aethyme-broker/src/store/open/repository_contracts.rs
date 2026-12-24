@@ -1,5 +1,6 @@
 //! Worktree paths, repository contracts and activity.
 
+use super::super::live_session_sql::MISSING_CONTRACT_TAIL;
 use super::*;
 
 impl BrokerStore {
@@ -13,9 +14,9 @@ impl BrokerStore {
     }
 
     pub(crate) fn sessions_missing_repository_contract(&self) -> Result<Vec<Session>, BrokerError> {
-        let mut stmt = self.conn.prepare(&format!(
-            "{SESSION_SELECT} WHERE status <> 'cleaned' AND deployment_state_digest IS NULL ORDER BY id"
-        ))?;
+        let mut stmt = self
+            .conn
+            .prepare(&format!("{SESSION_SELECT} {MISSING_CONTRACT_TAIL}"))?;
         let rows = stmt.query_map([], session_from_row)?;
         let mut sessions = Vec::new();
         for row in rows {

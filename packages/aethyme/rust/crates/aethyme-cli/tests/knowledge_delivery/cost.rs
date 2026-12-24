@@ -92,3 +92,28 @@ fn unreadable_rules_change_no_verdict_and_give_nothing() {
     let refused = run();
     assert!(refused.contains("Path leases"), "{refused}");
 }
+
+#[test]
+fn a_stop_leaves_the_artifact_sweep_to_session_start() {
+    let f = Fixture::new(false);
+    let stop = row(&f, "Stop", &json!({"session_id":"conversation-one"}));
+    assert!(stop.contains("open_contract_backfill"), "{stop}");
+    let sweep = ["open_gc_inline_sweep", "open_gc_worker_admission"];
+    // Nor does a waited-for hook ask Git which checkout it is in.
+    assert!(!stop.contains("rev_parse"), "{stop}");
+    let edit = json!({"session_id":"conversation-one","tool_name":"Edit",
+        "tool_input":{"file_path":f.worktree.join("src/other.rs")}});
+    let edit = row(&f, "PreToolUse", &edit);
+    assert!(!edit.contains("rev_parse"), "{edit}");
+    for span in sweep {
+        assert!(!stop.contains(span), "{stop}");
+    }
+    let start = row(
+        &f,
+        "SessionStart",
+        &json!({"session_id":"conversation-one"}),
+    );
+    for span in sweep {
+        assert!(start.contains(span), "{start}");
+    }
+}

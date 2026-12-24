@@ -1,5 +1,6 @@
 //! Update session context and read by branch.
 
+use super::super::live_session_sql::LIVE_SESSIONS_TAIL;
 use super::*;
 
 impl BrokerStore {
@@ -87,9 +88,9 @@ impl BrokerStore {
 
     /// All sessions not yet cleaned, oldest first.
     pub fn live_sessions(&self) -> Result<Vec<Session>, BrokerError> {
-        let mut stmt = self.conn.prepare(&format!(
-            "{SESSION_SELECT} WHERE status <> 'cleaned' ORDER BY id"
-        ))?;
+        let mut stmt = self
+            .conn
+            .prepare(&format!("{SESSION_SELECT} {LIVE_SESSIONS_TAIL}"))?;
         let rows = stmt.query_map([], session_from_row)?;
         let mut sessions = Vec::new();
         for row in rows {

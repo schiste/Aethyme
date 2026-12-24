@@ -25,6 +25,8 @@ mod composition_fixtures;
 mod gate_validation;
 #[path = "installer_intel_mac.rs"]
 mod installer_intel_mac;
+#[path = "macos_release_proof.rs"]
+mod macos_release_proof;
 #[path = "pr_monitor_script.rs"]
 mod pr_monitor_script;
 #[path = "skill_index_size.rs"]

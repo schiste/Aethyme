@@ -8,6 +8,7 @@ pub(super) fn open_verified_current(
     identity: &VerifiedRepositoryIdentity,
     binding_scope: &super::super::repository_identity::RepositoryBindingScope,
 ) -> Result<BrokerStore, BrokerError> {
+    let connect = crate::phase_telemetry::span("store_connect");
     let mut connection = Connection::open_with_flags(
         db_path,
         OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -18,7 +19,11 @@ pub(super) fn open_verified_current(
     connection.pragma_update(None, "journal_mode", "wal")?;
     connection.pragma_update(None, "synchronous", "NORMAL")?;
     connection.pragma_update(None, "foreign_keys", "ON")?;
-    schema::migrate(&connection)?;
+    drop(connect);
+    {
+        let _span = crate::phase_telemetry::span("store_schema_check");
+        schema::migrate(&connection)?;
+    }
     let store = BrokerStore {
         conn: connection,
         path: logical_path.to_path_buf(),

@@ -2,7 +2,9 @@ name: Build one release target
 description: >-
   Build, verify, package, smoke and upload the release archive for one target
   (shared by the macOS and the Linux build jobs of release.yml). Publishes
-  nothing: the archive goes to the workflow run as an artifact.
+  nothing: the archive goes to the workflow run as an artifact. An Intel Mac
+  builds the Apple Silicon archive but cannot run it: that build is inspected
+  here, and release-macos waits for proof that the archive runs.
 inputs:
   target:
     description: Rust target triple
@@ -87,8 +89,22 @@ runs:
           test "$archs" = arm64
         done
 
+    # Only this one pair is known not to run; anything else must run.
+    - name: Check whether this runner can run the target
+      id: host
+      env:
+        TARGET: ${{ inputs.target }}
+      shell: bash
+      run: |
+        case "$TARGET $(uname -m)" in
+          "aarch64-apple-darwin x86_64") runs=false ;;
+          *) runs=true ;;
+        esac
+        echo "runs=$runs" >> "$GITHUB_OUTPUT"
+        echo "$(uname -s) $(uname -m) can run $TARGET: $runs"
+
     - name: Verify release version contract
-      if: inputs.target != 'x86_64-unknown-linux-gnu'
+      if: inputs.target != 'x86_64-unknown-linux-gnu' && steps.host.outputs.runs == 'true'
       env:
         AETHYME_RELEASE_TAG: ${{ inputs.tag }}
         AETHYME_RELEASE_COMMIT: ${{ github.sha }}
@@ -96,6 +112,22 @@ runs:
       shell: bash
       working-directory: packages/aethyme/rust
       run: cargo test --locked -p aethyme-testkit --test release_contract
+
+    # The skipped test runs both binaries for their --version. The directory
+    # stays set: if the test is renamed, it runs and fails instead of passing on
+    # binaries of this runner's own architecture.
+    - name: Verify release contract without the binaries that cannot run here
+      if: steps.host.outputs.runs == 'false'
+      env:
+        AETHYME_RELEASE_TAG: ${{ inputs.tag }}
+        AETHYME_RELEASE_COMMIT: ${{ github.sha }}
+        AETHYME_RELEASE_BINARY_DIR: ${{ github.workspace }}/packages/aethyme/rust/target/${{ inputs.target }}/release
+      shell: bash
+      working-directory: packages/aethyme/rust
+      run: |
+        echo "NOT RUN HERE: production_crates_and_binaries_share_the_release_version"
+        cargo test --locked -p aethyme-testkit --test release_contract -- \
+          --skip production_crates_and_binaries_share_the_release_version
 
     - name: Verify release helper contract
       if: inputs.target == 'x86_64-unknown-linux-gnu'
@@ -109,6 +141,7 @@ runs:
       run: cargo test --locked -p aethyme-testkit --test release_contract
 
     - name: Verify embedded release versions
+      if: steps.host.outputs.runs == 'true'
       env:
         REF_NAME: ${{ inputs.tag }}
       shell: bash
@@ -137,30 +170,25 @@ runs:
           "$epoch" aethyme aethyme-engine-cli
 
     - name: Smoke installed archive
+      if: steps.host.outputs.runs == 'true'
       env:
         REF_NAME: ${{ inputs.tag }}
       shell: bash
       working-directory: packages/aethyme/rust
       run: |
-        smoke_root="$(mktemp -d)"
-        trap 'rm -rf "$smoke_root"' EXIT
-        tar -xzf "aethyme-${REF_NAME}-${{ inputs.target }}.tar.gz" -C "$smoke_root"
-        "$smoke_root/aethyme" --version
-        "$smoke_root/aethyme-engine-cli" --version
-        "$smoke_root/aethyme" broker quick-test
-        graph_repo="$smoke_root/graph-refresh"
-        git init --quiet --initial-branch=main "$graph_repo"
-        mkdir -p "$graph_repo/.aethyme"
-        printf '[graph]\nauthority="committed_fragments"\nrepository="release-smoke"\n' > "$graph_repo/.aethyme/config.toml"
-        printf '%s\n' "${REF_NAME#v}" > "$graph_repo/.aethyme/engine-version"
-        printf 'def release_smoke():\n    return True\n' > "$graph_repo/app.py"
-        git -C "$graph_repo" -c user.name='Aethyme Release' -c user.email='release@example.invalid' add -A
-        git -C "$graph_repo" -c user.name='Aethyme Release' -c user.email='release@example.invalid' commit --quiet -m fixture
-        "$smoke_root/aethyme" graph status --repo "$graph_repo" --json
-        plan_sha="$("$smoke_root/aethyme" graph refresh plan --repo "$graph_repo" --json | sed -n 's/.*"plan_sha256": "\([0-9a-f]*\)".*/\1/p')"
-        test "${#plan_sha}" = 64
-        "$smoke_root/aethyme" graph refresh execute --repo "$graph_repo" --confirm "$plan_sha"
-        test -f "$graph_repo/.aethyme/graph_store.redb"
+        bash "$GITHUB_WORKSPACE/.github/scripts/smoke-release-archive.sh" \
+          "aethyme-${REF_NAME}-${{ inputs.target }}.tar.gz" "${REF_NAME#v}" "$GITHUB_SHA"
+
+    # Not a smoke test, and named so: it says in the log what was not run.
+    - name: Inspect the archive that this runner cannot run
+      if: steps.host.outputs.runs == 'false'
+      env:
+        REF_NAME: ${{ inputs.tag }}
+      shell: bash
+      working-directory: packages/aethyme/rust
+      run: |
+        bash "$GITHUB_WORKSPACE/.github/scripts/inspect-macos-archive.sh" \
+          "aethyme-${REF_NAME}-${{ inputs.target }}.tar.gz" "${REF_NAME#v}" "$GITHUB_SHA"
 
     - name: Upload artifact
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
