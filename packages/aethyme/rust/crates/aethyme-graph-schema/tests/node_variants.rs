@@ -291,9 +291,11 @@ fn unresolved_symbol() {
     check(n.clone().into(), n.id(), Some("u"), None);
 }
 
+type Wrap = fn(SurfaceFlowNode) -> Node;
+
 #[test]
 fn surface_flow_nodes() {
-    let variants: [(NodeKind, fn(SurfaceFlowNode) -> Node); 10] = [
+    let variants: [(NodeKind, Wrap); 10] = [
         (NodeKind::BehaviorTestSurface, Node::BehaviorTestSurface),
         (NodeKind::CliSurface, Node::CliSurface),
         (NodeKind::CredentialOperation, Node::CredentialOperation),

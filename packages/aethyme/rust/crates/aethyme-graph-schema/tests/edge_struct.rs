@@ -329,3 +329,24 @@ fn surface_flow_attributes_report_the_matching_kind() {
         assert_eq!(kind.name(), serde_json::to_value(&attributes).unwrap());
     }
 }
+
+#[test]
+fn edge_reports_what_it_was_built_with_and_can_be_retargeted() {
+    let confidence = Confidence::from_milli(500).unwrap();
+    let edge = Edge::new(
+        fn_id("a"),
+        fn_id("b"),
+        EdgeAttributes::Calls,
+        Source::Derived,
+        confidence,
+    );
+    assert_eq!(edge.src_id(), &fn_id("a"));
+    assert_eq!(edge.dst_id(), &fn_id("b"));
+    assert_eq!(edge.source(), Source::Derived);
+    assert_eq!(edge.confidence(), confidence);
+    assert_eq!(edge.attributes(), &EdgeAttributes::Calls);
+
+    let moved = edge.with_dst_id(fn_id("c"));
+    assert_eq!(moved.dst_id(), &fn_id("c"));
+    assert_eq!(moved.src_id(), &fn_id("a"));
+}
