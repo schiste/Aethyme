@@ -134,6 +134,37 @@ fn unresolved_targets_say_why_and_show_no_source() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn links_are_followed_only_to_files_a_target_could_name() {
+    use std::os::unix::fs::symlink;
+    let (dir, root) = sources();
+    write(&root, ".aethyme/state.txt", "zzqqx\n");
+    write(&root, ".chau7/found.txt", "zzqqx\n");
+    write(&root, "real.txt", "zzqqx\n");
+    write(dir.path(), "beyond.txt", "zzqqx\n");
+    symlink(root.join(".aethyme/state.txt"), root.join("state.txt")).unwrap();
+    symlink(root.join(".chau7"), root.join("cache")).unwrap();
+    symlink(dir.path().join("beyond.txt"), root.join("beyond.txt")).unwrap();
+    symlink(root.join("real.txt"), root.join("alias.txt")).unwrap();
+    for (path, status) in [
+        ("state.txt", "unresolved"),
+        ("cache/found.txt", "unresolved"),
+        ("beyond.txt", "unresolved"),
+        ("alias.txt", "verified_span"),
+    ] {
+        let item = json!({"path": path, "target": "zzqqx"});
+        let report = verify(&root, &json!({"answer": [item]}), &[]);
+        let found = &report["targets"][0];
+        assert_eq!(found["status"], status, "{path}: {report}");
+        assert_eq!(
+            found["lines"] == json!([]),
+            status == "unresolved",
+            "{path}: {report}"
+        );
+    }
+}
+
 #[test]
 fn the_line_budget_and_the_target_limit_are_reported_as_truncation() {
     let (_dir, root) = sources();
