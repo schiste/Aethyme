@@ -26,6 +26,7 @@ mod snapshot;
 mod system;
 
 use system::descends;
+#[cfg(any(target_os = "linux", test))]
 pub(crate) use system::pid_open_under;
 #[cfg(test)]
 pub(crate) use system::proc_open_under;
