@@ -7,7 +7,7 @@ use std::process::Command;
 
 const GRANT: [(&str, &str); 2] = [("AETHYME_KNOWLEDGE_K6", "1"), ("AETHYME_KNOWLEDGE_K2", "1")];
 
-fn publish(root: &Path, scratch: &Path, args: &[&str]) -> Value {
+pub(crate) fn publish(root: &Path, scratch: &Path, args: &[&str]) -> Value {
     let out = Command::new(env!("CARGO_BIN_EXE_aethyme"))
         .current_dir(root)
         .env_remove("AETHYME_KNOWLEDGE_M0")
@@ -60,11 +60,18 @@ fn previews_confirms_and_leaves_approved_records_alone() {
     let saved: Value =
         serde_json::from_slice(&std::fs::read(catalogue.join("selection.json")).unwrap()).unwrap();
     assert_eq!(saved["documents"][0]["id"], id.as_str());
-    let clones = std::fs::read_dir(scratch.join("knowledge-publish"))
+    // Without a broker session the clone was made under TMPDIR, and removed.
+    let left = std::fs::read_dir(&scratch)
         .unwrap()
-        .filter(|entry| entry.as_ref().unwrap().path().is_dir())
+        .filter(|entry| {
+            let name = entry.as_ref().unwrap().file_name();
+            name.to_string_lossy().starts_with("knowledge-publish")
+        })
         .count();
-    assert_eq!(clones, 0, "the temporary clone is removed");
+    assert_eq!(left, 0);
+    let previews = main.join(".git/worktrees/work/aethyme/knowledge-publish");
+    let saved = std::fs::read_dir(previews).unwrap().count();
+    assert_eq!(saved, 0, "a confirmed preview is removed");
 
     // The owner approves, then the wording changes under the record.
     let revision = applied["revision"].as_str().unwrap();
@@ -95,14 +102,19 @@ fn a_session_publishes_through_its_scratch_and_the_managed_main_checkout_cannot(
     assert_eq!(run(&fixture.repo)["status"], "denied");
     let preview = run(&fixture.worktree);
     assert_eq!(preview["result"]["preview"], true, "{preview}");
+    // The session's scratch directory held the clone and holds nothing now.
     let status = ["broker", "status", "--session", &fixture.session, "--json"];
     let out = fixture.run(&fixture.worktree, &status, &[], "");
     let status: Value = serde_json::from_slice(&out.stdout).unwrap();
     let scratch = status["session"]["scratch_dir"].as_str().unwrap();
-    assert!(
-        Path::new(scratch).join("knowledge-publish").is_dir(),
-        "{scratch}"
-    );
+    let left = std::fs::read_dir(scratch)
+        .unwrap()
+        .filter(|entry| {
+            let name = entry.as_ref().unwrap().file_name();
+            name.to_string_lossy().starts_with("knowledge-publish")
+        })
+        .count();
+    assert_eq!(left, 0);
 }
 
 #[test]

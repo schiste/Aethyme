@@ -8,10 +8,11 @@ mod candidate;
 mod checkout;
 mod copy;
 mod pending;
+mod previews;
 mod render;
 
-/// Where a checkout's temporary files go. The broker knows; the engine alone
-/// uses the system temporary directory.
+/// Where a checkout's clone goes. The broker knows; without it the clone is a
+/// private, randomly named directory under the system temporary directory.
 static SCRATCH: OnceLock<fn(&Path) -> Option<PathBuf>> = OnceLock::new();
 
 pub fn install(scratch: fn(&Path) -> Option<PathBuf>) {
@@ -80,11 +81,11 @@ fn publish(confirm: Option<&str>) -> Result<Value, Refusal> {
     let scratch = SCRATCH
         .get()
         .and_then(|scratch| scratch(&root))
-        .unwrap_or_else(std::env::temp_dir)
-        .join("knowledge-publish");
+        .unwrap_or_else(std::env::temp_dir);
+    let previews = previews::directory(&root)?;
     let pending = pending::Pending::read(&root)?;
     let clone = checkout::Checkout::of(&root, &scratch, &pending.head)?;
-    let base = store::load(clone.path())
+    let base = store::load(&clone.path())
         .map_err(|_| ("unavailable", "The committed catalogue cannot be read."))?;
     if !store::load(&root).is_ok_and(|here| here.revision == base.revision) {
         return Err((
@@ -93,20 +94,23 @@ fn publish(confirm: Option<&str>) -> Result<Value, Refusal> {
         ));
     }
     let Some(digest) = confirm else {
-        let reply = candidate::build(clone.path(), &base, &pending.selection)?;
-        let digest = pending.save(&scratch, &base.revision, &reply["result"])?;
+        let reply = candidate::build(&clone.path(), &base, &pending.selection)?;
+        previews::prune(&previews, None);
+        let digest = pending.save(&previews, &base.revision, &reply["result"])?;
         return Ok(candidate::reply(reply, &pending.head, &digest, false));
     };
-    let (selection, candidate) = pending.load(&scratch, &base.revision, digest)?;
-    let reply = candidate::build(clone.path(), &base, &selection)?;
+    let (selection, candidate) = pending.load(&previews, &base.revision, digest)?;
+    let reply = candidate::build(&clone.path(), &base, &selection)?;
     if reply["result"]["candidate_revision"] != candidate.as_str() {
         return Err(("stale", "The candidate changed. Preview again."));
     }
     copy::back(
-        clone.path(),
+        &clone.path(),
         &root,
         &base.revision,
+        &candidate,
         &reply["result"]["selection"],
     )?;
+    previews::prune(&previews, Some(digest));
     Ok(candidate::reply(reply, &pending.head, digest, true))
 }

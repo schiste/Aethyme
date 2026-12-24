@@ -14,6 +14,7 @@ pub use approval::{approve, wording};
 mod candidate;
 pub use candidate::check_candidate;
 mod codec;
+pub use codec::digest;
 mod disk;
 pub use disk::{ReadSession, from_blobs};
 pub mod policy;

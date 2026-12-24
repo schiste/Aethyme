@@ -4095,8 +4095,10 @@ Next: Tie a record to `src` in .aethyme/knowledge/delivery.json, writing its not
 
 Publishes `.aethyme/knowledge/selection.json` from the current commit. It needs
 `AETHYME_KNOWLEDGE_K6=1` and `AETHYME_KNOWLEDGE_K2=1`, as `curate` does. It
-clones the commit into the session's scratch directory (the system temporary
-directory without a session), runs curation there and removes the clone.
+clones the commit into a randomly named private directory in the session's
+scratch directory (the system temporary directory without a session), runs
+curation there and removes the clone. The preview it saves stays in this
+checkout's Git directory until confirmation, at most about a day.
 Without `--confirm` it prints the excerpts, changes and a digest, and writes
 nothing here. With the digest it applies that candidate and writes the
 selection, shards and manifest into this checkout for you to commit. The digest

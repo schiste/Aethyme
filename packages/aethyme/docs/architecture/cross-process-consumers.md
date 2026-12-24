@@ -68,8 +68,10 @@ and `result`: `reading_enabled`, `catalogue` (`records`,
 the curation reply with `result.commit` and `result.digest` in place of
 `candidate_revision`; `revision` is the manifest revision of the checkout after
 the command. A refusal adds `detail` to the usual `status` and `remediation`.
-The pending preview is `<scratch>/knowledge-publish/<digest>.json`, private to
-this command.
+The pending preview is `<git dir>/aethyme/knowledge-publish/<digest>.json` of
+the checkout, private to this command, mode 0600, removed on confirmation or
+after 24 hours. The clone is a randomly named 0700 directory in the session
+scratch directory, or the system temporary directory without a session.
 
 Spans: `knowledge_coverage`, `knowledge_coverage_files`,
 `knowledge_coverage_history`, `knowledge_publish`, `knowledge_publish_scratch`,
