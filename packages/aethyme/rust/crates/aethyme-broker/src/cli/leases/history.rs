@@ -1,9 +1,7 @@
 //! Owners of shared edits and the coordination history.
 
-use super::*;
-
 #[derive(Debug, serde::Serialize)]
-struct SharedEditOwnerGroup {
+pub(super) struct SharedEditOwnerGroup {
     pub(super) session_id: i64,
     pub(super) owner_status: crate::SessionStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -14,7 +12,7 @@ struct SharedEditOwnerGroup {
 }
 
 #[derive(Debug, serde::Serialize)]
-struct SharedEditOwnerClaim {
+pub(super) struct SharedEditOwnerClaim {
     pub(super) requested_path: String,
     pub(super) lease_path: String,
     pub(super) relation: crate::LeaseOverlapRelation,
@@ -23,7 +21,7 @@ struct SharedEditOwnerClaim {
 }
 
 #[derive(Debug, serde::Serialize)]
-struct CoordinationHistoryDrilldown {
+pub(super) struct CoordinationHistoryDrilldown {
     pub(super) loaded: bool,
     pub(super) release_requests_command: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]

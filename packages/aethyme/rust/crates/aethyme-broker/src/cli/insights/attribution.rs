@@ -8,6 +8,8 @@ mod costs;
 mod measurement;
 mod windows;
 
+#[cfg(test)]
+use costs::Attribution;
 use costs::Costs;
 use costs::Record;
 use windows::TaskKey;

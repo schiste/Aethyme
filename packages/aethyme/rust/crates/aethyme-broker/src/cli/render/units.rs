@@ -1,7 +1,5 @@
 //! Times, sizes and counts as text.
 
-use super::*;
-
 pub(in super::super) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

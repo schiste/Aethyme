@@ -34,7 +34,7 @@ pub(super) struct Record {
 }
 
 #[derive(Deserialize)]
-struct Attribution {
+pub(super) struct Attribution {
     pub(super) child_command_ms: u64,
     pub(super) queue_wait_ms: u64,
     pub(super) broker_and_unattributed_ms: u64,

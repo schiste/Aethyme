@@ -1,7 +1,5 @@
 //! What a wrapped command changed and how it ended.
 
-use super::*;
-
 pub(super) fn changed_paths_remaining(report: &crate::GuardedExecReport) -> Vec<String> {
     let mut paths = report.touched_paths.clone();
     paths.extend(report.new_untracked_paths.iter().cloned());

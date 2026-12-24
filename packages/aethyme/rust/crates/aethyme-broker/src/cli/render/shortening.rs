@@ -1,7 +1,5 @@
 //! Shortening text for one line.
 
-use super::*;
-
 pub(in super::super) fn capped_join(values: &[String], limit: usize) -> String {
     let mut shown: Vec<String> = values.iter().take(limit).cloned().collect();
     if values.len() > shown.len() {

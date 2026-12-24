@@ -1,7 +1,5 @@
 //! Events and timings of a resource run.
 
-use super::*;
-
 // Progress is advisory: a disconnected caller must not terminate the
 // supervisor while its child still owns resources.
 pub(super) fn write_resource_run_event(

@@ -1,7 +1,5 @@
 //! Instants as ISO-8601 and RFC 3339 text.
 
-use super::*;
-
 pub(super) fn optional_timestamp(ms: Option<i64>) -> String {
     ms.map_or("unknown".to_string(), timestamp)
 }

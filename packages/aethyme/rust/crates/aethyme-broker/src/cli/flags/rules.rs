@@ -1,7 +1,5 @@
 //! Which flags each subcommand reads.
 
-use super::*;
-
 /// Which flags each subcommand reads, keyed by its command path.
 ///
 /// The parser fills one shared `Parsed` for every subcommand, so a flag that is
