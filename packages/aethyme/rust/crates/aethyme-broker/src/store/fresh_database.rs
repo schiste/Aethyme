@@ -1692,11 +1692,17 @@ mod unix {
     }
 
     fn open_existing(repo_root: &Path, paths: &DbPaths) -> Result<BrokerStore, BrokerError> {
-        let header = read_header(paths)?;
+        let header = {
+            let _span = crate::phase_telemetry::span("store_header_probe");
+            read_header(paths)?
+        };
         if let Some(binding) = header.binding.as_ref()
             && binding.state != RepositoryWorktreeBindingState::LegacyUnbound
         {
-            let _bootstrap_lock = acquire_bootstrap_lock(paths)?;
+            let _bootstrap_lock = {
+                let _span = crate::phase_telemetry::span("store_bootstrap_lock");
+                acquire_bootstrap_lock(paths)?
+            };
             verify_parent(paths)?;
             if lstat_optional(&paths.final_path)?.is_none()
                 || lstat_optional(&paths.stage_path)?.is_some()
@@ -1719,12 +1725,18 @@ mod unix {
         paths: &DbPaths,
         require_nonlegacy: bool,
     ) -> Result<BrokerStore, BrokerError> {
-        check_existing_sidecars(paths, &paths.final_path)?;
-        let header = read_header(paths)?;
+        let header = {
+            let _span = crate::phase_telemetry::span("store_header_probe");
+            check_existing_sidecars(paths, &paths.final_path)?;
+            read_header(paths)?
+        };
         if let Some(binding) = header.binding.as_ref()
             && binding.state != RepositoryWorktreeBindingState::LegacyUnbound
         {
-            let base = capture_identity_base(repo_root, &paths.final_path)?;
+            let base = {
+                let _span = crate::phase_telemetry::span("store_identity_base");
+                capture_identity_base(repo_root, &paths.final_path)?
+            };
             let identity = validate_binding_identity(binding, &base)?;
             if header.floor.unwrap_or_default() < 54 {
                 return Err(refusal(
@@ -1744,7 +1756,10 @@ mod unix {
                     DatabaseProof::PublishedLegacyBound { expected_links: 1 }
                 }
             };
-            let verified = verify_database(paths, &paths.final_path, &base, proof)?;
+            let verified = {
+                let _span = crate::phase_telemetry::span("store_verify_database");
+                verify_database(paths, &paths.final_path, &base, proof)?
+            };
             if verified.identity != identity {
                 return Err(refusal(
                     "repository database identity changed between read-only checks",
@@ -1920,6 +1935,7 @@ mod unix {
         identity: &VerifiedRepositoryIdentity,
         binding_scope: &super::repository_identity::RepositoryBindingScope,
     ) -> Result<BrokerStore, BrokerError> {
+        let connect = crate::phase_telemetry::span("store_connect");
         let mut connection = Connection::open_with_flags(
             db_path,
             OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -1930,7 +1946,11 @@ mod unix {
         connection.pragma_update(None, "journal_mode", "wal")?;
         connection.pragma_update(None, "synchronous", "NORMAL")?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
-        schema::migrate(&connection)?;
+        drop(connect);
+        {
+            let _span = crate::phase_telemetry::span("store_schema_check");
+            schema::migrate(&connection)?;
+        }
         let store = BrokerStore {
             conn: connection,
             path: logical_path.to_path_buf(),

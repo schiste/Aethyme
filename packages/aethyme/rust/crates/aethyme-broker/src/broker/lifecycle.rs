@@ -5047,6 +5047,7 @@ impl Broker {
     /// Readable older storage is copied and migrated only in a temporary
     /// snapshot owned by this broker instance.
     pub fn open_snapshot(path_inside_repo: &Path) -> Result<Self, BrokerOpError> {
+        let _span = crate::phase_telemetry::span("broker_open_snapshot");
         let mut storage_context = BrokerStorageContext::capture(BrokerOpenOptions::default());
         storage_context.ensure_valid()?;
         let here = GitRepo::discover(path_inside_repo)?;

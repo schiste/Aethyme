@@ -2935,6 +2935,7 @@ mod coordination;
 pub(crate) mod fresh_database;
 pub(crate) mod guarded_exec;
 mod knowledge_scope;
+mod live_session_sql;
 mod open;
 pub(crate) use open::SessionCheckoutRow;
 mod pull_requests;
