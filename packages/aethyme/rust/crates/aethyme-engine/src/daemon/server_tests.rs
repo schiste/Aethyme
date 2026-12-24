@@ -23,6 +23,9 @@ fn daemon_child_process() {
     let Some(repo) = std::env::var_os(REPO_ENV) else {
         return;
     };
+    // Without an installed identity every process gets its own, and with it
+    // its own socket name.
+    crate::build_identity::install("test", "test");
     let mut config = DaemonConfig::new(PathBuf::from(repo));
     assert_eq!(config.idle_timeout.as_secs(), DEFAULT_IDLE_TIMEOUT_SECONDS);
     if let Ok(idle) = std::env::var(IDLE_ENV) {
@@ -32,6 +35,14 @@ fn daemon_child_process() {
         Ok(()) => eprintln!("child: served"),
         Err(error) => eprintln!("child: failed: {error}"),
     }
+}
+
+fn identity() -> String {
+    crate::build_identity::BuildIdentity {
+        revision: "test".into(),
+        commit: "test".into(),
+    }
+    .to_string()
 }
 
 struct Daemon {
@@ -56,7 +67,7 @@ impl Daemon {
         }
         let mut child = command.spawn().unwrap();
         let stderr = BufReader::new(child.stderr.take().unwrap());
-        let socket = socket_path_in_dir(repo, socket_dir, &runtime_build_identity());
+        let socket = socket_path_in_dir(repo, socket_dir, &identity());
         Self {
             child,
             stderr,
@@ -73,6 +84,10 @@ impl Daemon {
             let read = self.stderr.read_line(&mut line).unwrap();
             assert!(read > 0, "daemon ended without {needle:?}:\n{}", self.log);
             self.log.push_str(&line);
+            // A daemon that was meant to fail would otherwise be waited on
+            // for ever.
+            let unexpected = needle.starts_with("child:") && line.contains("listening on");
+            assert!(!unexpected, "daemon started:\n{}", self.log);
             if line.contains(needle) {
                 return line;
             }
@@ -139,7 +154,7 @@ fn a_served_daemon_answers_each_command_and_stops_on_shutdown() {
         json!({
             "ok": true,
             "protocol_version": ENGINE_PROTOCOL_VERSION,
-            "build_identity": runtime_build_identity(),
+            "build_identity": identity(),
         })
     );
 
@@ -240,7 +255,7 @@ fn a_stale_socket_is_replaced_and_a_live_one_is_respected() {
     let (temp, repo) = indexed_repo();
     let sockets = temp.path().join("s");
     fs::create_dir(&sockets).unwrap();
-    let socket = socket_path_in_dir(&repo, &sockets, &runtime_build_identity());
+    let socket = socket_path_in_dir(&repo, &sockets, &identity());
     drop(UnixListener::bind(&socket).unwrap());
     assert!(socket.exists(), "a dropped listener leaves its file");
 

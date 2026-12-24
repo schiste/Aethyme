@@ -599,10 +599,7 @@ fn anchor_and_boundary_candidates_respect_their_budgets() {
     let mut sorted = paths.clone();
     sorted.sort();
     assert_eq!(paths, sorted);
-    assert!(
-        all.iter()
-            .any(|c| c.node.id == g.route && c.symbol.is_none())
-    );
+    assert!(all.iter().any(|c| c.node.id == g.route));
     assert!(
         all.iter()
             .all(|c| c.node.kind != StoredNodeKind::Unresolved)

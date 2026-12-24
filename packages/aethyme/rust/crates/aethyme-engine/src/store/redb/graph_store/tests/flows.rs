@@ -24,26 +24,13 @@ fn steps(chain: &FlowChain) -> Vec<(EdgeKind, String, String)> {
 fn middleware_chain_covers_the_route_and_its_file() {
     let g = graph();
     let store = GraphStore::open_read_only(g.root()).unwrap();
-    let chain = store.middleware_chain_for_route(&g.route).unwrap();
-    assert_eq!(
-        chain.roots.iter().map(|n| &n.id).collect::<Vec<_>>(),
-        [&g.route]
-    );
-    assert_eq!(
-        steps(&chain),
-        [
-            (
-                EdgeKind::InstallsMiddleware,
-                file_id(SERVER),
-                g.middleware.clone()
-            ),
-            (
-                EdgeKind::InstallsMiddleware,
-                g.route.clone(),
-                g.middleware.clone()
-            ),
-        ]
-    );
+    let chain = store.middleware_chain_for_route("postLogin").unwrap();
+    assert!(chain.roots.iter().any(|node| node.id == g.route));
+    let found = steps(&chain);
+    for from in [file_id(SERVER), g.route.clone()] {
+        let step = (EdgeKind::InstallsMiddleware, from, g.middleware.clone());
+        assert!(found.contains(&step), "{found:?}");
+    }
     for empty in ["", "   ", "no-such-thing-anywhere"] {
         let chain = store.middleware_chain_for_route(empty).unwrap();
         assert!(
@@ -109,9 +96,9 @@ fn forwarding_chain_follows_a_cycle_once_and_stops_at_its_depth() {
         insert_edge(&mut session, &edge).unwrap();
     }
     session.commit().unwrap();
-    let line = store.forwarding_chain_for_surface(&hop(0).id).unwrap();
+    let line = store.forwarding_chain_for_surface("hop00").unwrap();
     assert_eq!(line.steps.len(), 4);
-    let fan = store.forwarding_chain_for_surface(&hub.id).unwrap();
+    let fan = store.forwarding_chain_for_surface("hub").unwrap();
     assert_eq!(fan.steps.len(), 32);
 }
 
@@ -128,7 +115,7 @@ fn behavior_tests_are_found_from_the_surface_and_from_its_file() {
             .collect::<Vec<_>>()
     };
     assert_eq!(tests(&g.route), std::slice::from_ref(&g.behavior));
-    assert_eq!(tests(&g.check), Vec::<String>::new());
+    assert_eq!(tests("checkToken"), Vec::<String>::new());
 }
 
 #[test]

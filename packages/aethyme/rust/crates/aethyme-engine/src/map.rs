@@ -32,6 +32,8 @@ mod compat_edges;
 mod compat_symbols;
 mod construct;
 mod construct_fragments;
+#[cfg(test)]
+mod crafted_tests;
 mod edges;
 mod file_roles;
 mod fragment_files;

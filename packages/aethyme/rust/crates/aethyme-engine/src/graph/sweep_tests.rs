@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 
-use crate::context_pack::{Anchor, AnchorKind};
+use crate::context_pack::{Anchor, AnchorKind, Budget};
 use crate::graph::activation::{
     hormone_profile, spread_activation, spread_activation_redb, spread_from_seed,
     spread_from_seed_redb,
@@ -26,6 +26,10 @@ use crate::graph::usage_boundary::{
 };
 use crate::map::RepositoryMap;
 use crate::model::task::{TaskInput, TaskKind};
+use crate::pipeline::{
+    build_context_pack, build_context_pack_inputs_redb, build_context_pack_with_content,
+    build_context_pack_with_content_redb,
+};
 use crate::store::redb::graph_store::{GraphStore, ReadOnlyGraphStore};
 
 const FILES: &[(&str, &str)] = &[
@@ -230,15 +234,26 @@ fn relation_views_answer_for_the_asked_target_without_repeats() {
 fn callers_and_callees_name_the_calling_functions() {
     let repo = repo_of(FILES);
     let target = "services/auth/service.py::validate_token";
-    let expected = "services/api/routes.py::handle_login";
-    let memory = displays(&callers_view(&repo.map, target));
-    assert!(memory.contains(expected), "{memory:?}");
-    let disk = displays(&callers_view_redb(&repo.store, target).unwrap());
-    assert!(disk.contains(expected), "{disk:?}");
-    let callees = displays(&callees_view(&repo.map, expected));
-    assert!(callees.contains(target), "{callees:?}");
-    let callees = displays(&callees_view_redb(&repo.store, expected).unwrap());
-    assert!(callees.contains(target), "{callees:?}");
+    for view in [
+        callers_view(&repo.map, target),
+        callers_view_redb(&repo.store, target).unwrap(),
+    ] {
+        let callers = displays(&view);
+        for file in ["services/api/routes.py", "tests/test_auth.py"] {
+            assert!(callers.contains(file), "{callers:?}");
+        }
+    }
+    let caller = "services/api/routes.py";
+    for view in [
+        callees_view(&repo.map, caller),
+        callees_view_redb(&repo.store, caller).unwrap(),
+    ] {
+        let callees = displays(&view);
+        assert!(
+            callees.iter().any(|name| name.contains("validate_token")),
+            "{callees:?}"
+        );
+    }
 }
 
 const TASKS: &[(&str, TaskKind)] = &[
@@ -425,7 +440,8 @@ fn overview_lists_the_code_areas_and_workspace_manifest() {
             "{view:?}"
         );
         assert!(
-            view.key_configs.contains(&"Cargo.toml".to_string()),
+            view.key_configs
+                .contains(&"crates/core/Cargo.toml".to_string()),
             "{view:?}"
         );
         for reference in &view.reference_areas {
@@ -495,49 +511,123 @@ fn dead_code_separates_used_unused_and_ambiguous_functions() {
     assert!(!none.observability.degraded_reasons.is_empty());
 }
 
+const PHP: &[(&str, &str)] = &[
+    (
+        "includes/auth/Service.php",
+        "<?php\nnamespace App\\Auth;\n\nclass Service {\n    public function login($t) { return $this->check($t); }\n    public function check($t) { return true; }\n    private function secret() { return 1; }\n    public static function make() { return new self(); }\n}\n\nfunction used_helper() { return 1; }\n\nfunction unused_helper() { return 2; }\n",
+    ),
+    (
+        "includes/web/Controller.php",
+        "<?php\nuse App\\Auth\\Service;\n\nfunction handle() {\n    $s = Service::make();\n    $s->login(1);\n    return used_helper();\n}\n",
+    ),
+    ("config/hooks.json", "{\"hook\": \"used_helper\"}\n"),
+    ("docs/auth.md", "# Auth\n\nCall `used_helper` first.\n"),
+];
+
 #[test]
-fn scope_first_usage_analysis_finds_the_same_users_from_disk() {
-    let repo = repo_of(FILES);
-    for scope in ["services/auth", "crates/core", "web", "java", "game"] {
-        for include_methods in [false, true] {
-            for budget in [None, Some(0), Some(60_000)] {
+fn scope_first_usage_analysis_finds_the_users_of_a_php_scope() {
+    let repo = repo_of(PHP);
+    let roots = ["includes".to_string(), "config".to_string()];
+    for include_methods in [false, true] {
+        for budget in [None, Some(0), Some(60_000)] {
+            for searched in [&[][..], &roots[..]] {
                 let scanned = analyze_usage_boundary_scope_first(
                     repo.dir.path(),
-                    scope,
-                    &[],
+                    "includes/auth",
+                    searched,
                     include_methods,
                     budget,
-                    2,
+                    1,
                 )
                 .unwrap();
                 let stored = analyze_usage_boundary_scope_first_redb(
                     repo.dir.path(),
                     &repo.store,
-                    scope,
-                    &["services".to_string(), "docs".to_string()],
+                    "includes/auth",
+                    searched,
                     include_methods,
                     budget,
-                    2,
+                    1,
                 )
                 .unwrap();
                 for answer in [&scanned, &stored] {
-                    assert_eq!(answer.query.scope, scope);
+                    assert_eq!(answer.query.scope, "includes/auth");
                     for candidate in answer.candidates.iter().chain(&answer.excluded) {
-                        assert!(candidate.evidence.external_callers.len() <= 2);
-                        assert!(candidate.evidence.internal_callers.len() <= 2);
+                        assert!(candidate.evidence.external_callers.len() <= 1);
+                        assert!(candidate.evidence.internal_callers.len() <= 1);
                     }
                 }
             }
         }
     }
-    let answer =
-        analyze_usage_boundary_scope_first(repo.dir.path(), "services/auth", &[], false, None, 5)
-            .unwrap();
-    assert!(
-        answer
-            .excluded
-            .iter()
-            .any(|candidate| candidate.function.name == "validate_token"),
-        "{answer:?}"
-    );
+    for answer in [
+        analyze_usage_boundary_scope_first(repo.dir.path(), "includes/auth", &[], false, None, 5)
+            .unwrap(),
+        analyze_usage_boundary_scope_first_redb(
+            repo.dir.path(),
+            &repo.store,
+            "includes/auth",
+            &[],
+            false,
+            None,
+            5,
+        )
+        .unwrap(),
+    ] {
+        assert!(
+            answer
+                .excluded
+                .iter()
+                .any(|candidate| candidate.function.name == "used_helper"),
+            "{answer:?}"
+        );
+        assert!(
+            answer
+                .candidates
+                .iter()
+                .any(|candidate| candidate.function.name == "unused_helper"),
+            "{answer:?}"
+        );
+    }
+}
+
+#[test]
+fn context_packs_stay_within_their_budgets_from_either_source() {
+    let repo = repo_of(FILES);
+    let root = repo.dir.path();
+    for (text, kind) in TASKS {
+        let task = TaskInput::from_task_text(text);
+        let memory = build_context_pack_with_content(root, &repo.map, task.clone(), 2_000);
+        let disk =
+            build_context_pack_with_content_redb(root, &repo.store, task.clone(), 2_000).unwrap();
+        for pack in [&memory, &disk] {
+            assert!(
+                pack.anchors.len() <= pack.budget.max_anchors.max(8),
+                "{text}"
+            );
+            let bytes: usize = pack.file_contents.iter().map(|c| c.content.len()).sum();
+            assert!(bytes <= 2_000, "{text}: {bytes}");
+            for content in &pack.file_contents {
+                assert!(
+                    root.join(&content.path).is_file(),
+                    "{text}: {}",
+                    content.path
+                );
+            }
+        }
+        assert_eq!(
+            build_context_pack(root, &repo.map, task.clone())
+                .file_contents
+                .len(),
+            0
+        );
+        let budget = Budget::default();
+        let inputs = build_context_pack_inputs_redb(root, &repo.store, &task, &budget).unwrap();
+        assert!(inputs.anchors.len() <= budget.max_anchors.max(8), "{text}");
+        assert_eq!(
+            inputs.overview == Default::default(),
+            *kind != TaskKind::ExplainRepo,
+            "{text}"
+        );
+    }
 }

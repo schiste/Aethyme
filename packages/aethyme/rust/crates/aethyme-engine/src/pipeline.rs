@@ -32,6 +32,8 @@ use crate::store::redb::graph_store::{
 };
 
 mod build_redb;
+#[cfg(test)]
+mod content_tests;
 mod contents;
 mod focused;
 mod focused_redb;
