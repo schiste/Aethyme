@@ -1,5 +1,7 @@
 //! Ranking and signals over a map with a layout chosen by the test.
 
+use std::fs;
+
 use super::*;
 use crate::graph::navigation::{graph_overview_view, graph_overview_view_redb};
 use crate::graph::overview::{build_repo_overview, repo_overview_seed};
