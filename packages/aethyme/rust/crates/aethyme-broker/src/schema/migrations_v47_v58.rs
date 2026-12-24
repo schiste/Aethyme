@@ -1,7 +1,5 @@
 //! Migration SQL for schema versions 47 to 58.
 
-use super::*;
-
 /// Preserve gate-result history when an operator invalidates a cached verdict,
 /// and make row ids monotonic even when retention later physically purges rows.
 pub(super) const MIGRATION_V47: &str = "

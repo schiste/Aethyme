@@ -1,7 +1,5 @@
 //! Migration SQL for schema versions 1 to 16.
 
-use super::*;
-
 pub(crate) const MIGRATION_V1: &str = "
 CREATE TABLE sessions (
     id               INTEGER PRIMARY KEY,

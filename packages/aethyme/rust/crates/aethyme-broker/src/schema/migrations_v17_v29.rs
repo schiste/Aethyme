@@ -1,7 +1,5 @@
 //! Migration SQL for schema versions 17 to 29.
 
-use super::*;
-
 pub(super) const MIGRATION_V17: &str = "
 -- Promoted paths remain an entry-level exposure until publication is proven.
 -- Advisory acknowledgement is an operator action; verified publication uses

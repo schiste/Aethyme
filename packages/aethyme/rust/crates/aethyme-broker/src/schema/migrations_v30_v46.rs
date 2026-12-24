@@ -1,7 +1,5 @@
 //! Migration SQL for schema versions 30 to 46.
 
-use super::*;
-
 pub(super) const MIGRATION_V30: &str = "
 -- Suppression is a maintainer-only control layered over the established
 -- acknowledged state, so widening the durable state constraint is unnecessary.

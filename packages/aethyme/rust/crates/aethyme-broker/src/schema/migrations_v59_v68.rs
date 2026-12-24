@@ -1,7 +1,5 @@
 //! Migration SQL for schema versions 59 to 68.
 
-use super::*;
-
 // Cleanup discovery checkpoints are hints only; only a complete snapshot
 // whose session and witness revision still matches may supply candidates.
 // Keep the revision triggers narrow so last_activity_at/PID/updated_at

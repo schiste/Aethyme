@@ -2,7 +2,7 @@
 
 use super::*;
 
-struct Header {
+pub(super) struct Header {
     pub(super) floor: Option<i64>,
     pub(super) binding: Option<RepositoryWorktreeBinding>,
 }
