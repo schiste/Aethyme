@@ -106,6 +106,11 @@ def self_test():
     ]:
         if not list(audit({path: bad})):
             raise SystemExit(f"Unexpected workspace check pass for {bad!r}")
+    child = "aethyme-broker/src/store/pull_requests/gc_deletion.rs"
+    if list(audit({child: b"SELECT q.* FROM merge_queue q"})):
+        raise SystemExit("Allowed projection in a child module rejected")
+    if not list(audit({child: b"SELECT * FROM sessions"})):
+        raise SystemExit("Unprojected read in a child module accepted")
     child = "aethyme-broker/src/local_authority/inspection.rs"
     if list(audit({child: b'SELECT * FROM \\"{quoted}\\"'})):
         raise SystemExit("Full-row allowance lost in a child module")
