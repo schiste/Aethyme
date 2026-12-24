@@ -1,10 +1,12 @@
 import re
 
+from .walk import tree
+
+HUB = "aethyme-broker/src/mcp/hub"
+
 
 def audit(files):
-    path = "aethyme-broker/src/mcp/hub.rs"
-    if path in files:
-        src = files[path]
+    for path, src in tree(files, HUB):
         fields = src.partition(b"struct UpstreamState {")[2].partition(b"\n}")[0]
         if re.search(rb"\b(?:starting|stopped|running)\s*:\s*bool\b", fields):
             yield f"{path}: use ProcessPhase for upstream lifetime"
@@ -13,9 +15,9 @@ def audit(files):
 
 
 def self_test():
-    path = "aethyme-broker/src/mcp/hub.rs"
-    for bad in (b"struct UpstreamState { starting: bool, stopped: bool }", b"let status = child.wait(); upstream_exited()"):
-        if not list(audit({path: bad})):
-            raise SystemExit("Unmanaged hub lifetime accepted")
-    if list(audit({path: b"struct UpstreamState { phase: ProcessPhase }"})):
+    for path in (HUB + ".rs", HUB + "/state.rs"):
+        for bad in (b"struct UpstreamState { starting: bool, stopped: bool }\n}", b"let status = child.wait(); upstream_exited()"):
+            if not list(audit({path: bad})):
+                raise SystemExit("Unmanaged hub lifetime accepted")
+    if list(audit({HUB + ".rs": b"struct UpstreamState { phase: ProcessPhase }"})):
         raise SystemExit("Explicit hub phase rejected")

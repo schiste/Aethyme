@@ -28,148 +28,59 @@
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
 use std::ffi::OsString;
+
+use crate::scheduled_service::{executable, invalid, text, xml};
+use serde_json::{Value, json};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
-
-use crate::scheduled_service::{executable, invalid, text, xml};
-
 /// The launchd label, and the unit's file stem.
 pub const LABEL: &str = "dev.aethyme.mcp-hub";
+
 /// The status schema.
 pub const SCHEMA: &str = "aethyme.mcp-hub-service/v1";
+
 const UNIT_DIRECTORY: &str = "Library/LaunchAgents";
 const MAX_UNIT_BYTES: u64 = 64 * 1024;
-
-/// Everything the unit file is rendered from.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Plan {
-    pub home: PathBuf,
-    pub uid: u32,
-    pub executable: PathBuf,
-    pub directory: PathBuf,
-    pub unit_path: PathBuf,
-    pub log: PathBuf,
-    pub environment: Vec<(String, String)>,
-}
 
 /// What launchd answered to one `launchctl` call.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) use crate::scheduled_service::launchd::Observation;
 
+mod kickstart;
+mod launchctl;
+mod lifecycle;
+mod readiness;
+mod run;
+mod unit;
+mod unit_file;
+
+#[cfg(any(target_os = "macos", test))]
+#[cfg(test)]
+pub(crate) use kickstart::kickstart_with;
+#[cfg(target_os = "macos")]
+pub(crate) use kickstart::start;
+#[cfg(not(target_os = "macos"))]
+pub(crate) use kickstart::start;
+#[cfg(any(target_os = "macos", test))]
+use launchctl::loaded;
+use launchctl::{domain, target};
+#[cfg(any(target_os = "macos", test))]
+pub(crate) use lifecycle::{install_with, status_with, uninstall_with};
+#[cfg(target_os = "macos")]
+pub(crate) use readiness::service_ready;
+#[cfg(not(target_os = "macos"))]
+pub(crate) use readiness::service_ready;
+use run::current_plan;
+pub use run::run;
+use unit::program_block;
+pub use unit::{Plan, plan, render_unit};
+use unit_file::{unit_is_current, unit_is_identical};
+
 /// One `launchctl` call; the real one on macOS, a recorder in tests.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) type Runner<'a> = &'a dyn Fn(&[String]) -> io::Result<Observation>;
-
-/// The plan for this user, executable and hub directory.
-pub fn plan(
-    home: &Path,
-    uid: u32,
-    executable_path: &Path,
-    directory: &Path,
-    environment: &[(OsString, OsString)],
-) -> io::Result<Plan> {
-    if uid == 0 || !home.is_absolute() {
-        return Err(invalid(
-            "the hub service needs a non-root user and an absolute HOME",
-        ));
-    }
-    let executable = executable(executable_path)?;
-    if !directory.is_absolute() {
-        return Err(invalid("the hub directory must be an absolute path"));
-    }
-    let mut environment: Vec<(String, String)> = environment
-        .iter()
-        .filter_map(|(name, value)| Some((name.to_str()?.to_string(), value.to_str()?.to_string())))
-        .collect();
-    environment.sort();
-    environment.dedup_by(|a, b| a.0 == b.0);
-    Ok(Plan {
-        unit_path: home.join(UNIT_DIRECTORY).join(format!("{LABEL}.plist")),
-        log: directory.join("service.log"),
-        home: home.to_path_buf(),
-        uid,
-        executable,
-        directory: directory.to_path_buf(),
-        environment,
-    })
-}
-
-/// The unit file text.
-pub fn render_unit(plan: &Plan) -> io::Result<String> {
-    let mut environment = String::new();
-    for (name, value) in &plan.environment {
-        environment.push_str(&format!(
-            "    <key>{}</key>\n    <string>{}</string>\n",
-            xml(name)?,
-            xml(value)?
-        ));
-    }
-    Ok(format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
-<plist version=\"1.0\">\n<dict>\n\
-  <key>Label</key>\n  <string>{LABEL}</string>\n\
-{program}\
-  <key>WorkingDirectory</key>\n  <string>{dir}</string>\n\
-  <key>EnvironmentVariables</key>\n  <dict>\n{environment}  </dict>\n\
-  <key>RunAtLoad</key>\n  <false/>\n\
-  <key>KeepAlive</key>\n  <dict>\n    <key>SuccessfulExit</key>\n    <false/>\n  </dict>\n\
-  <key>ThrottleInterval</key>\n  <integer>5</integer>\n\
-  <key>StandardOutPath</key>\n  <string>/dev/null</string>\n\
-  <key>StandardErrorPath</key>\n  <string>{log}</string>\n\
-</dict>\n</plist>\n",
-        program = program_block(plan)?,
-        dir = xml(text(&plan.directory)?)?,
-        log = xml(text(&plan.log)?)?,
-    ))
-}
-
-/// The `ProgramArguments` entry: which binary serves which directory.
-fn program_block(plan: &Plan) -> io::Result<String> {
-    Ok(format!(
-        "  <key>ProgramArguments</key>\n  <array>\n    <string>{}</string>\n    <string>mcp</string>\n    <string>hub</string>\n    <string>serve</string>\n    <string>{}</string>\n    <string>--launchd</string>\n  </array>\n",
-        xml(text(&plan.executable)?)?,
-        xml(text(&plan.directory)?)?,
-    ))
-}
-
-fn target(plan: &Plan) -> String {
-    format!("gui/{}/{LABEL}", plan.uid)
-}
-
-fn domain(plan: &Plan) -> String {
-    format!("gui/{}", plan.uid)
-}
-
-/// Whether the unit file on disk starts this binary on this directory. The
-/// environment is not compared: it is whatever the installing caller had,
-/// and every agent's differs.
-fn unit_is_current(plan: &Plan) -> io::Result<bool> {
-    Ok(
-        read_unit(plan)?
-            .is_some_and(|unit| unit.contains(&program_block(plan).unwrap_or_default())),
-    )
-}
-
-/// Whether the unit file on disk is exactly what `plan` renders.
-fn unit_is_identical(plan: &Plan) -> io::Result<bool> {
-    Ok(read_unit(plan)?.is_some_and(|unit| render_unit(plan).is_ok_and(|text| text == unit)))
-}
-
-fn read_unit(plan: &Plan) -> io::Result<Option<String>> {
-    let metadata = match fs::symlink_metadata(&plan.unit_path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    if !metadata.is_file() || metadata.len() > MAX_UNIT_BYTES {
-        return Ok(None);
-    }
-    fs::read_to_string(&plan.unit_path).map(Some)
-}
 
 /// What `status` reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,269 +107,6 @@ impl Status {
             "loaded": self.loaded,
             "hub": hub.map(|hub| json!({"pid": hub.get("pid"), "build": hub.get("build")})),
         })
-    }
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn loaded(plan: &Plan, run: Runner<'_>) -> Option<bool> {
-    match run(&["print".to_string(), target(plan)]) {
-        Ok(Observation::Success) => Some(true),
-        Ok(Observation::Refused) => Some(false),
-        _ => None,
-    }
-}
-
-#[cfg(any(target_os = "macos", test))]
-pub(crate) fn status_with(plan: &Plan, run: Runner<'_>) -> io::Result<Status> {
-    let _span = crate::phase_telemetry::span("mcp_hub_service_status");
-    let installed = fs::symlink_metadata(&plan.unit_path).is_ok();
-    Ok(Status {
-        unit_path: plan.unit_path.clone(),
-        installed,
-        current: installed && unit_is_current(plan)?,
-        loaded: loaded(plan, run),
-    })
-}
-
-/// Write the unit and bootstrap it, replacing a loaded older one. Returns
-/// whether it was already current and loaded (nothing changed).
-#[cfg(any(target_os = "macos", test))]
-pub(crate) fn install_with(plan: &Plan, run: Runner<'_>) -> io::Result<bool> {
-    use std::io::Write as _;
-    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
-    let _span = crate::phase_telemetry::span("mcp_hub_service_install");
-    if unit_is_identical(plan)? && loaded(plan, run) == Some(true) {
-        return Ok(true);
-    }
-    let unit_directory = plan
-        .unit_path
-        .parent()
-        .ok_or_else(|| invalid("the unit path has no directory"))?;
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o755)
-        .create(unit_directory)?;
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&plan.directory)?;
-    let partial = unit_directory.join(format!(".{LABEL}.plist.partial"));
-    {
-        let mut file = fs::File::create(&partial)?;
-        file.write_all(render_unit(plan)?.as_bytes())?;
-        file.set_permissions(fs::Permissions::from_mode(0o644))?;
-        file.sync_all()?;
-    }
-    fs::rename(&partial, &plan.unit_path)?;
-    if loaded(plan, run) == Some(true) {
-        // A loaded job keeps its old definition until it is booted out.
-        run(&["bootout".to_string(), target(plan)])?;
-    }
-    match run(&[
-        "bootstrap".to_string(),
-        domain(plan),
-        text(&plan.unit_path)?.to_string(),
-    ])? {
-        Observation::Success => Ok(false),
-        Observation::Refused => Err(invalid(
-            "launchd refused to bootstrap the unit; run `launchctl print gui/<uid>` to see why",
-        )),
-        Observation::Unknown => Err(invalid(
-            "launchd did not answer the bootstrap in time; run `status` to see where it stands",
-        )),
-    }
-}
-
-/// Boot the agent out and remove its unit. Returns whether anything was
-/// there.
-#[cfg(any(target_os = "macos", test))]
-pub(crate) fn uninstall_with(plan: &Plan, run: Runner<'_>) -> io::Result<bool> {
-    let _span = crate::phase_telemetry::span("mcp_hub_service_uninstall");
-    let was_loaded = loaded(plan, run) == Some(true);
-    if was_loaded {
-        match run(&["bootout".to_string(), target(plan)])? {
-            Observation::Success => {}
-            _ => {
-                return Err(invalid(
-                    "launchd did not boot the agent out; the unit file is left in place",
-                ));
-            }
-        }
-    }
-    let existed = match fs::remove_file(&plan.unit_path) {
-        Ok(()) => true,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-        Err(error) => return Err(error),
-    };
-    Ok(was_loaded || existed)
-}
-
-/// Whether an installed unit starts this binary on `directory`, read from the
-/// unit file alone (no `launchctl`). `connect` asks this on every attach, so
-/// it must stay cheap; whether launchd has the job loaded is learned only
-/// when nobody answers on the socket and `kickstart` is tried.
-#[cfg(target_os = "macos")]
-pub(crate) fn service_ready(directory: &Path) -> bool {
-    let _span = crate::phase_telemetry::span("mcp_hub_service_ready");
-    current_plan(directory)
-        .and_then(|plan| unit_is_current(&plan))
-        .unwrap_or(false)
-}
-
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn service_ready(_directory: &Path) -> bool {
-    false
-}
-
-/// Start the launchd agent's hub: `launchctl kickstart`, which refuses when
-/// the job is not bootstrapped. Whether the hub then answers is up to the
-/// caller's wait.
-#[cfg(any(target_os = "macos", test))]
-pub(crate) fn kickstart_with(plan: &Plan, run: Runner<'_>) -> bool {
-    let _span = crate::phase_telemetry::span("mcp_hub_service_kickstart");
-    matches!(
-        run(&["kickstart".to_string(), target(plan)]),
-        Ok(Observation::Success)
-    )
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn start(directory: &Path) -> bool {
-    current_plan(directory)
-        .map(|plan| kickstart_with(&plan, &crate::scheduled_service::launchd::launchctl))
-        .unwrap_or(false)
-}
-
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn start(_directory: &Path) -> bool {
-    false
-}
-
-fn current_plan(directory: &Path) -> io::Result<Plan> {
-    // SAFETY: getuid takes no arguments and cannot fail.
-    let uid = unsafe { libc::getuid() };
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or_else(|| invalid("HOME is not set"))?;
-    let executable = std::env::current_exe()?.canonicalize()?;
-    plan(
-        &home,
-        uid,
-        &executable,
-        directory,
-        &super::hub_client::hub_environment(),
-    )
-}
-
-#[cfg(target_os = "macos")]
-fn directory_for_cli() -> io::Result<PathBuf> {
-    super::hub_client::hub_directory()
-        .ok_or_else(|| invalid("the host state directory is unusable"))
-}
-
-/// `aethyme mcp hub service install|uninstall|status [--json]`.
-pub fn run(args: &[String]) -> u8 {
-    let json_output = args.iter().any(|arg| arg == "--json");
-    let action = args.iter().find(|arg| !arg.starts_with("--"));
-    #[cfg(target_os = "macos")]
-    {
-        use crate::exit_status;
-        let run = &crate::scheduled_service::launchd::launchctl;
-        let fail = |message: String| -> u8 {
-            if json_output {
-                println!("{}", json!({"schema": SCHEMA, "error": message}));
-            } else {
-                eprintln!("aethyme mcp hub service: {message}");
-            }
-            exit_status::ENVIRONMENT
-        };
-        let plan = match directory_for_cli().and_then(|directory| current_plan(&directory)) {
-            Ok(plan) => plan,
-            Err(error) => return fail(error.to_string()),
-        };
-        match action.map(String::as_str) {
-            Some("install") => match install_with(&plan, run) {
-                Ok(unchanged) => {
-                    let note = if unchanged {
-                        "already installed"
-                    } else {
-                        "installed"
-                    };
-                    if json_output {
-                        println!(
-                            "{}",
-                            json!({"schema": SCHEMA, "label": LABEL, "result": note, "unit_path": plan.unit_path})
-                        );
-                    } else {
-                        println!(
-                            "mcp hub service: {note} ({}); the next shared `connect` starts the hub through launchd",
-                            plan.unit_path.display()
-                        );
-                    }
-                    exit_status::SUCCESS
-                }
-                Err(error) => fail(error.to_string()),
-            },
-            Some("uninstall") => match uninstall_with(&plan, run) {
-                Ok(existed) => {
-                    let note = if existed { "removed" } else { "not installed" };
-                    if json_output {
-                        println!(
-                            "{}",
-                            json!({"schema": SCHEMA, "label": LABEL, "result": note})
-                        );
-                    } else {
-                        println!("mcp hub service: {note}");
-                    }
-                    exit_status::SUCCESS
-                }
-                Err(error) => fail(error.to_string()),
-            },
-            Some("status") => match status_with(&plan, run) {
-                Ok(status) => {
-                    let hub = super::hub_client::query_status();
-                    if json_output {
-                        println!("{}", status.to_json(hub.as_ref()));
-                    } else {
-                        let loaded = match status.loaded {
-                            Some(true) => "loaded",
-                            Some(false) => "not loaded",
-                            None => "launchd did not answer",
-                        };
-                        println!(
-                            "mcp hub service: {}, {}, {loaded}; hub {}",
-                            if status.installed {
-                                "installed"
-                            } else {
-                                "not installed"
-                            },
-                            if status.installed && !status.current {
-                                "from another build or environment (connect ignores it; run install again)"
-                            } else {
-                                "current"
-                            },
-                            hub.as_ref()
-                                .map_or("not running".to_string(), |hub| format!(
-                                    "running (pid {})",
-                                    hub.get("pid").and_then(Value::as_u64).unwrap_or(0)
-                                )),
-                        );
-                    }
-                    exit_status::SUCCESS
-                }
-                Err(error) => fail(error.to_string()),
-            },
-            _ => {
-                eprintln!("aethyme mcp hub service: use install, uninstall or status [--json]");
-                exit_status::USAGE
-            }
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _unused = (json_output, action);
-        eprintln!("aethyme mcp hub service: launchd agents exist only on macOS");
-        crate::exit_status::ENVIRONMENT
     }
 }
 
