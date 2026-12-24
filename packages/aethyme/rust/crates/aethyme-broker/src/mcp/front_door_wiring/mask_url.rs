@@ -1,3 +1,4 @@
+#[cfg(test)]
 use super::*;
 
 /// A URL without its user information, query or fragment.

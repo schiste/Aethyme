@@ -65,6 +65,7 @@ pub(crate) use kickstart::start;
 pub(crate) use kickstart::start;
 #[cfg(any(target_os = "macos", test))]
 use launchctl::loaded;
+#[cfg(any(target_os = "macos", test))]
 use launchctl::{domain, target};
 #[cfg(any(target_os = "macos", test))]
 pub(crate) use lifecycle::{install_with, status_with, uninstall_with};
@@ -72,10 +73,12 @@ pub(crate) use lifecycle::{install_with, status_with, uninstall_with};
 pub(crate) use readiness::service_ready;
 #[cfg(not(target_os = "macos"))]
 pub(crate) use readiness::service_ready;
+#[cfg(target_os = "macos")]
 use run::current_plan;
 pub use run::run;
 use unit::program_block;
 pub use unit::{Plan, plan, render_unit};
+#[cfg(any(target_os = "macos", test))]
 use unit_file::{unit_is_current, unit_is_identical};
 
 /// One `launchctl` call; the real one on macOS, a recorder in tests.

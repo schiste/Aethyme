@@ -109,9 +109,4 @@ use processes::is_aethyme_starter;
 pub use processes::{marker_in, parse_ps};
 use report::elapsed_ms;
 pub use scan::{record, scan};
-#[cfg(target_os = "linux")]
-use snapshot::{SOURCE, snapshot};
-#[cfg(target_os = "macos")]
-use snapshot::{SOURCE, snapshot};
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 use snapshot::{SOURCE, snapshot};

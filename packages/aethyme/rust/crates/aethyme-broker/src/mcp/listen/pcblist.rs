@@ -1,5 +1,3 @@
-use super::*;
-
 /// What `net.inet.tcp.pcblist_n` showed.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Debug, PartialEq, Eq)]

@@ -1,5 +1,3 @@
-use super::*;
-
 /// For each TCP listener on `port` in `netstat -an -p tcp` output: whether
 /// it is bound to 127.0.0.1 over IPv4. Only the leading columns are read
 /// (`Proto Recv-Q Send-Q Local Foreign (state)`); `None` when any TCP line

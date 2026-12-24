@@ -75,6 +75,7 @@ mod verify;
 use hub_connector::Connected;
 pub use hub_connector::HubConnector;
 pub(super) use hub_connector::HubFailure;
+#[cfg(test)]
 pub(super) use hub_fallback::or_private;
 pub use managed_process::ManagedProcess;
 use options::{json_requested, mcp_directory, parse_options, report_error};
@@ -94,6 +95,7 @@ use signals::{spawn_signal_thread, write_state};
 pub use start_wait::canonical_name;
 use start_wait::{lock, start_wait, stop_unanswered_child};
 pub use trusted_resolver::http_identity;
+#[cfg(test)]
 pub(super) use verify::{is_front_door_command, verify_front_door};
 use verify::{port_is_held, verify_live};
 

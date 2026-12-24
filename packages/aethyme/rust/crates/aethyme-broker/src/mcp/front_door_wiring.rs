@@ -67,8 +67,10 @@ use claude_user::render_claude_user;
 use codex::render_codex;
 use codex_url::{fill_codex_url, fill_codex_url_like};
 pub use command::run_command;
+#[cfg(test)]
+use diff::masked;
 pub use diff::masked_diff;
-use diff::{masked, targets};
+use diff::targets;
 use json_members::{append_members, claude_entry};
 use json_text::{is_multiline, parse_json, pretty};
 use mask_args::{mask_arg_list, mask_args};
@@ -76,9 +78,11 @@ use mask_args::{mask_arg_list, mask_args};
 pub use mask_json::mask_url_for_tests;
 use mask_json::{hide_toml, mask_json_value};
 use mask_toml::mask_toml;
+use mask_url::mask_text;
+#[cfg(test)]
+use mask_url::mask_url;
 #[cfg(test)]
 pub use mask_url::{mask_arg_for_tests, masked_for_tests};
-use mask_url::{mask_text, mask_url};
 use mask_words::{long_flag_name, secretive, strict_flag};
 use print::{print_text, valid_entry_name};
 use process::process;

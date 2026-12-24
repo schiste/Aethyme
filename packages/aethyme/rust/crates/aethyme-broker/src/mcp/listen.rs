@@ -79,22 +79,38 @@ mod pcblist;
 mod proc_net;
 mod reconcile;
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) use netstat::{lsof_owned_sockets, netstat_listeners};
 #[cfg(test)]
 use pcblist::{
     INP_IPV4, INPCB_LOCAL_V4, INPCB_LPORT, INPCB_VFLAG, TCPCB_STATE, TCPS_LISTEN, XSO_INPCB,
     XSO_TCPCB,
 };
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) use pcblist::{PcbList, parse_pcblist_n};
-pub use proc_net::check;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(any(target_os = "linux", test))]
 pub(crate) use proc_net::parse_proc_net;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(any(target_os = "linux", test))]
 use proc_net::{Listener, judge};
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) use reconcile::reconcile;
+
+/// Judge the TCP listeners on `port` against process group `group`.
+pub fn check(port: u16, group: u32) -> Listeners {
+    #[cfg(target_os = "linux")]
+    {
+        linux::check(port, group)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::check(port, group)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _unused = (port, group);
+        Listeners::Unverifiable("unsupported_platform".into())
+    }
+}
 
 #[cfg(test)]
 mod tests {

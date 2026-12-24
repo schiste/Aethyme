@@ -1,5 +1,3 @@
-use super::*;
-
 pub(super) fn parse_value(rest: &str) -> Result<String, &'static str> {
     let rest = rest.trim_start();
     let mut chars = rest.chars();

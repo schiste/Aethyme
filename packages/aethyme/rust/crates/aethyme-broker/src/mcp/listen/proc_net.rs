@@ -21,23 +21,6 @@ pub(super) fn judge(listeners: &[Listener]) -> Listeners {
     }
 }
 
-/// Judge the TCP listeners on `port` against process group `group`.
-pub fn check(port: u16, group: u32) -> Listeners {
-    #[cfg(target_os = "linux")]
-    {
-        linux::check(port, group)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        macos::check(port, group)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _unused = (port, group);
-        Listeners::Unverifiable("unsupported_platform".into())
-    }
-}
-
 /// `(local address hex, inode)` of each listening socket on `port` in one
 /// `/proc/net/tcp*` table.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
