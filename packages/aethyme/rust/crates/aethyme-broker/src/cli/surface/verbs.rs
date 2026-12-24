@@ -1,7 +1,5 @@
 //! The public and advanced verbs.
 
-use super::*;
-
 /// The verbs `aethyme broker --help` lists.
 pub const PUBLIC_VERBS: &[(&str, &str)] = &[
     (

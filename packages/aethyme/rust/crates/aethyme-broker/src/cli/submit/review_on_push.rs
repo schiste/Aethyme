@@ -1,7 +1,5 @@
 //! The review a push runs.
 
-use super::*;
-
 /// `[review] run_on_push`: run one review for the pushed pull request.
 ///
 /// The review is the same `broker advanced review run --from-provider` a tick

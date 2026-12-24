@@ -1,7 +1,5 @@
 //! Restoring and building signal state.
 
-use super::*;
-
 #[cfg(unix)]
 pub(super) fn restore_service_signal_mask(mask: &libc::sigset_t) -> std::io::Result<()> {
     // SAFETY: `mask` is the live signal set captured by `pthread_sigmask` in
