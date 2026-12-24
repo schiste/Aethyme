@@ -4,6 +4,25 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.287] - 2026-12-24
+
+Session starts, preparations and cleanup wait less on busy Macs and large repositories. The effects on real use will be read from telemetry after this release.
+
+### Fixed
+
+- **`broker start` no longer reads every file back on JJ repositories** (#2608). JJ leaves the checkout's Git index without file metadata, so attaching the session branch hashed the whole checkout: a median of 288 s in a repository with 19,107 files on a busy disk. The broker now fills in the metadata first. On a 3,000-file prototype the step went from 1.05 s to 0.06 s.
+- **A slow version check no longer forces a full install** (#2607). `submit prepare` gave tools such as `pnpm --version` 5 s to answer; on a busy Mac that skipped the shared snapshot in 44 of 362 installs. The limit is now 30 s.
+- **`broker finish cleanup resolve --allow-adopted` no longer deletes the checkout while holding the repository lock** (#2612). It moves a checkout in the broker's pool to the trash, and the background deleter removes it. The old behavior held the lock for up to 614 s and made other sessions' starts and submits time out.
+- **`operations list` with both `--session` and `--provider` uses one index** (#2606). It could read about 1 GB and take 8 to 15 s.
+
+### Added
+
+- **Telemetry** for these paths: `jj_workspace_index_fill`, `jj_workspace_index_left_to_git`, `jj_workspace_index_fill_failed`, `runtime_probe_slow`, and a metrics row for an `operations` read of 1 s or more.
+
+### Upgrade notes
+
+- No configuration change is needed. macOS may ask again whether `aethyme` can access files on a removable volume; scheduled cleanup of worktrees on such a volume waits for the answer.
+
 ## [0.8.286] - 2026-12-23
 
 Aethyme now cleans up after itself: old adopted checkouts, dead Git worktree registrations, old database records and leftover small files go without a reviewed plan.

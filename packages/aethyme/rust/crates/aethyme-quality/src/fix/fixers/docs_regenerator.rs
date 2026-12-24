@@ -5,13 +5,14 @@
 //! (`can_fix` is `false` and `fix` is `None` in the Python too) and
 //! exposes `create_folder_docs` instead.
 
+use crate::fix::fixers::base::Fixer;
+use regex::Regex;
 use std::path::{Path, PathBuf};
 
-use regex::Regex;
-
-use crate::fix::fixers::base::{FixProposal, Fixer};
-use crate::fix::safety::GeneratedFileDetector;
-use crate::walk;
+mod discovery;
+mod purpose;
+mod render;
+use render::read_dir_sorted;
 
 pub const FOLDER_DOC_NAME: &str = "FOLDER.md";
 
@@ -55,194 +56,6 @@ impl DocsRegenerator {
             js_docblock: Regex::new(r"(?s)/\*\*(.*?)\*/").unwrap(),
         }
     }
-
-    /// Port of `find_directories_missing_folder_doc`.
-    pub fn find_directories_missing_folder_doc(&self) -> Vec<PathBuf> {
-        let mut missing = Vec::new();
-        for entry in walk::rglob_all(&self.repo_path) {
-            if !entry.is_dir {
-                continue;
-            }
-            let dirpath = &entry.path;
-            if dirpath
-                .components()
-                .any(|part| SKIP_DIRS.iter().any(|skip| part.as_os_str() == *skip))
-            {
-                continue;
-            }
-
-            let has_code = read_dir_sorted(dirpath, false).iter().any(|item| {
-                item.is_file() && CODE_SUFFIXES.contains(&walk::py_suffix(item).as_str())
-            });
-            if !has_code {
-                continue;
-            }
-
-            if !dirpath.join(FOLDER_DOC_NAME).exists() {
-                missing.push(dirpath.clone());
-            }
-        }
-        missing
-    }
-
-    /// Port of `generate_folder_doc`.
-    pub fn generate_folder_doc(&self, directory: &Path) -> String {
-        let mut files: Vec<PathBuf> = Vec::new();
-        let mut subdirs: Vec<PathBuf> = Vec::new();
-        // `sorted(directory.iterdir())` — Path ordering on POSIX is
-        // ordering of the full path string.
-        for item in read_dir_sorted(directory, true) {
-            if item
-                .file_name()
-                .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
-            {
-                continue;
-            }
-            if item.is_file() {
-                files.push(item);
-            } else if item.is_dir() {
-                subdirs.push(item);
-            }
-        }
-
-        let rel_path = match directory.strip_prefix(&self.repo_path) {
-            Ok(rel) if !rel.as_os_str().is_empty() => rel.to_path_buf(),
-            Ok(_) => PathBuf::from("."),
-            Err(_) => directory.to_path_buf(),
-        };
-
-        let mut lines: Vec<String> = vec![
-            format!("# {}", directory.file_name().unwrap_or_default().display()),
-            String::new(),
-            format!("**Location:** `{}`", rel_path.display()),
-            String::new(),
-            "## Overview".to_string(),
-            String::new(),
-            format!(
-                "This directory contains {} files and {} subdirectories.",
-                files.len(),
-                subdirs.len()
-            ),
-            String::new(),
-        ];
-
-        if !files.is_empty() {
-            // Grouping by extension; the keys are then sorted, so the
-            // grouping's own insertion order does not leak.
-            let mut files_by_ext: Vec<(String, Vec<PathBuf>)> = Vec::new();
-            for f in &files {
-                let suffix = walk::py_suffix(f);
-                let ext = if suffix.is_empty() {
-                    "no extension".to_string()
-                } else {
-                    suffix
-                };
-                match files_by_ext.iter_mut().find(|(k, _)| *k == ext) {
-                    Some((_, bucket)) => bucket.push(f.clone()),
-                    None => files_by_ext.push((ext, vec![f.clone()])),
-                }
-            }
-            files_by_ext.sort_by(|a, b| a.0.cmp(&b.0));
-
-            lines.push("## Files".to_string());
-            lines.push(String::new());
-            for (ext, bucket) in &files_by_ext {
-                lines.push(format!("### {ext}"));
-                lines.push(String::new());
-                let mut sorted_bucket = bucket.clone();
-                sorted_bucket.sort();
-                for f in &sorted_bucket {
-                    let name = f.file_name().unwrap_or_default().display();
-                    match self.extract_file_purpose(f) {
-                        Some(purpose) => lines.push(format!("- `{name}` - {purpose}")),
-                        None => lines.push(format!("- `{name}`")),
-                    }
-                }
-                lines.push(String::new());
-            }
-        }
-
-        if !subdirs.is_empty() {
-            lines.push("## Subdirectories".to_string());
-            lines.push(String::new());
-            for d in &subdirs {
-                lines.push(format!(
-                    "- `{}/`",
-                    d.file_name().unwrap_or_default().display()
-                ));
-            }
-            lines.push(String::new());
-        }
-
-        lines.push("---".to_string());
-        lines.push(String::new());
-        lines.push("*This file was auto-generated by Aethyme Autofixer.*".to_string());
-        lines.join("\n")
-    }
-
-    /// Port of `_extract_file_purpose`: the first 20 lines, decoded
-    /// with `errors="ignore"`, searched for a module docstring (Python)
-    /// or a `/** ... */` block (JS/TS), first line truncated to 100
-    /// characters.
-    ///
-    /// Because only 20 lines are read, a docstring whose opening and
-    /// closing delimiters straddle the window produces no match — the
-    /// regex simply fails on the truncated text.
-    fn extract_file_purpose(&self, file_path: &Path) -> Option<String> {
-        let content = read_first_lines(file_path, 20)?;
-        let suffix = walk::py_suffix(file_path);
-
-        if suffix == ".py" {
-            if let Some(caps) = self.py_docstring.captures(&content) {
-                let doc = crate::util::py_strip(caps.get(1).unwrap().as_str());
-                return Some(first_line_truncated(doc));
-            }
-            if let Some(caps) = self.py_docstring_single.captures(&content) {
-                let doc = crate::util::py_strip(caps.get(1).unwrap().as_str());
-                return Some(first_line_truncated(doc));
-            }
-        }
-
-        if [".js", ".ts", ".tsx", ".jsx"].contains(&suffix.as_str())
-            && let Some(caps) = self.js_docblock.captures(&content)
-        {
-            let doc = crate::util::py_strip(caps.get(1).unwrap().as_str());
-            // Strip a leading `*` from each line, then take the
-            // first. `split('\n')` here, not splitlines.
-            let stripped: Vec<String> = doc
-                .split('\n')
-                .map(|line| {
-                    crate::util::py_strip(crate::util::py_strip(line).trim_start_matches('*'))
-                        .to_string()
-                })
-                .collect();
-            return Some(first_line_truncated(&stripped.join("\n")));
-        }
-
-        None
-    }
-
-    /// Port of `create_folder_docs`. Every proposal has an EMPTY
-    /// original, which is what trips the safety engine's doubling check
-    /// and lands these patches at medium risk.
-    pub fn create_folder_docs(&self) -> Vec<FixProposal> {
-        // The safety engine refuses to write a generated path, so proposing
-        // one only produces a patch that can never apply.
-        let generated = GeneratedFileDetector::new();
-        self.find_directories_missing_folder_doc()
-            .into_iter()
-            .filter(|directory| !generated.is_generated(&directory.join(FOLDER_DOC_NAME)))
-            .map(|directory| {
-                let content = self.generate_folder_doc(&directory);
-                FixProposal {
-                    file_path: directory.join(FOLDER_DOC_NAME),
-                    original_content: String::new(),
-                    new_content: content,
-                    fix_type: self.fix_type().to_string(),
-                }
-            })
-            .collect()
-    }
 }
 
 impl Fixer for DocsRegenerator {
@@ -259,33 +72,6 @@ impl Fixer for DocsRegenerator {
     fn fix(&self, _file_path: &Path, _content: &str) -> Option<String> {
         None
     }
-}
-
-/// `Path.iterdir()`, optionally sorted the way `sorted(...)` orders
-/// `Path` objects on POSIX (by the full path string).
-fn read_dir_sorted(directory: &Path, sorted: bool) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return Vec::new();
-    };
-    let mut items: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-    if sorted {
-        items.sort();
-    }
-    items
-}
-
-/// The first `max_lines` lines of a file (terminators kept), decoded
-/// lossily so a stray invalid byte does not hide the docblock.
-fn read_first_lines(path: &Path, max_lines: usize) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
-    let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
-    Some(text.split_inclusive('\n').take(max_lines).collect())
-}
-
-/// `doc.split('\n')[0][:100]`.
-fn first_line_truncated(doc: &str) -> String {
-    let first = doc.split('\n').next().unwrap_or("");
-    crate::util::py_slice(first, 100)
 }
 
 #[cfg(test)]
@@ -493,5 +279,48 @@ mod tests {
         assert_eq!(fixer.fix_type(), "docs_regen");
         assert!(!fixer.can_fix(Path::new("anything.py")));
         assert_eq!(fixer.fix(Path::new("anything.py"), "x"), None);
+    }
+
+    #[test]
+    fn location_is_dot_at_the_root_and_the_full_path_outside_it() {
+        let tmp = tmpdir("docs-location");
+        fs::create_dir_all(tmp.join("repo/sub")).unwrap();
+        fs::create_dir_all(tmp.join("elsewhere")).unwrap();
+        let fixer = DocsRegenerator::new(&tmp.join("repo"));
+        let root = fixer.generate_folder_doc(&tmp.join("repo"));
+        assert!(root.contains("**Location:** `.`"), "{root}");
+        assert!(root.contains("contains 0 files and 1 subdirectories"));
+        assert!(!root.contains("## Files"));
+        let outside = fixer.generate_folder_doc(&tmp.join("elsewhere"));
+        assert!(outside.contains(&format!(
+            "**Location:** `{}`",
+            tmp.join("elsewhere").display()
+        )));
+        let missing = fixer.generate_folder_doc(&tmp.join("repo/absent"));
+        assert!(missing.contains("contains 0 files and 0 subdirectories"));
+    }
+
+    #[test]
+    fn a_fixer_that_returns_the_same_content_proposes_nothing() {
+        struct Unchanged;
+        impl Fixer for Unchanged {
+            fn fix_type(&self) -> &'static str {
+                "unchanged"
+            }
+            fn can_fix(&self, _file_path: &Path) -> bool {
+                true
+            }
+            fn fix(&self, _file_path: &Path, content: &str) -> Option<String> {
+                Some(content.to_string())
+            }
+        }
+        use crate::fix::{FixSelection, collect_group};
+        let tmp = tmpdir("fixer-unchanged");
+        write(&tmp, "a.md", "a\n");
+        assert!(crate::fix::fixers::process_directory(&Unchanged, &tmp).is_empty());
+        assert_eq!(Unchanged.fix_type(), "unchanged");
+        // "all" selects every group but is not itself one.
+        let proposals = collect_group(&tmp, FixSelection::All, FixSelection::All).unwrap();
+        assert!(proposals.is_empty());
     }
 }

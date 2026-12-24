@@ -202,15 +202,35 @@ OSS CI on the tag and waits for it) and every platform build; the attach job
 needs all of them. Nothing merging to `main` starts it. Aethyme Gates, OSS CI
 (lint, the product path, the broker performance controls and the whole suite),
 Windows smoke and the release-targets build run on request only. The Homebrew
-rehearsal is the one thing a push to `main` still starts: a single read-only
-Ubuntu job, only when the publication path changes; it never writes to the tap.
+rehearsal and one cache warm-up job are the only things a push to `main` still
+starts. The rehearsal is a single read-only Ubuntu job, only when the
+publication path changes; it never writes to the tap. The warm-up job is
+described below; it runs only when `Cargo.lock` or `rust-toolchain.toml`
+changes.
 
 `.github/workflows/release-cache-warm.yml` runs on `main` (dispatched by the
 last job of a successful release, or by hand; no schedule) and saves the
 Rust build caches that a release run restores (per-target release builds, the
 fast-gate builds and the workspace-suite build). It compiles and runs no tests.
 A cache saved on a tag or branch is visible to that ref alone, which is why
-only a `main` run can warm a release.
+only a `main` run can warm a release. A push to `main` that changes the
+lockfile or the toolchain saves the test build's incremental state at once, so
+branch runs on that `main` restore it. A release branch and its tag cannot:
+their version is not on `main` yet.
+
+OSS CI splits the suite into ten shards balanced by measured duration.
+`.github/nextest-shard-plan.txt` lists the heaviest test modules of shards 1 to
+9; shard 10 runs everything else, so a new or renamed test runs exactly once
+without a plan change. Rewrite the plan when the run telemetry shows one shard
+well above the others, from the shard reports of one or two runs:
+
+```bash
+gh run download <run> -p 'rust-tests-junit-shard-*' -D <dir>
+python3 .github/scripts/nextest-shard-plan.py plan <dir> [<dir>...]
+bash .github/scripts/test-nextest-shard-plan.sh
+```
+
+Aethyme Gates and the macOS workflow still split by hash.
 
 Pull requests run one check, the cross-process contract check, because it reads
 the PR body and its verdict is only useful before the merge.

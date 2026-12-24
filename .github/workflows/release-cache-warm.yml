@@ -17,7 +17,20 @@ name: Release cache warm-up
 #
 # Dispatch it on a branch to measure a cold run against a warm one: the cache
 # is then saved under that branch's ref.
+#
+# A push to main that changes the lockfile or the toolchain runs one job only,
+# `warm-tests`, and saves only the test build's incremental state. That state's
+# key carries both files, and a release warm-up alone came too late: of 57 OSS
+# CI runs before this trigger, 54 found no entry for their lockfile, because the
+# entry was saved hours after the lockfile landed. A release branch and its tag
+# still build cold: their new version is not on main yet, and a version bump
+# renames every workspace crate's incremental directory.
 on:
+  push:
+    branches: [main]
+    paths:
+      - packages/aethyme/rust/Cargo.lock
+      - rust-toolchain.toml
   workflow_dispatch:
 
 permissions:
@@ -27,13 +40,15 @@ env:
   CARGO_NET_RETRY: "10"
 
 concurrency:
-  group: release-cache-warm-${{ github.ref }}
+  # A push must not cancel a release warm-up in progress, or the reverse.
+  group: release-cache-warm-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 jobs:
   # Linux release targets.
   warm-release-linux:
     name: Warm release build (${{ matrix.target }})
+    if: github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
@@ -109,7 +124,7 @@ jobs:
   # builds these platforms cold) or delete this job.
   warm-release-platform:
     name: Warm release build (${{ matrix.target }})
-    if: ${{ vars.WARM_PLATFORM_CACHES != 'off' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && vars.WARM_PLATFORM_CACHES != 'off' }}
     strategy:
       fail-fast: false
       matrix:
@@ -182,6 +197,7 @@ jobs:
 
   warm-fast-gates:
     name: Warm fast gate (${{ matrix.check }})
+    if: github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
@@ -230,6 +246,10 @@ jobs:
     name: Warm workspace-suite build
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    # Only to delete superseded incremental cache entries after the save.
+    permissions:
+      contents: read
+      actions: write
     defaults:
       run:
         working-directory: packages/aethyme/rust
@@ -248,7 +268,9 @@ jobs:
         with:
           workspaces: packages/aethyme/rust
           shared-key: rust-tests
-          save-if: true
+          # A push builds too little to fill this key: saving it would keep a
+          # later release warm-up from saving the full one.
+          save-if: ${{ github.event_name == 'workflow_dispatch' }}
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
@@ -284,9 +306,24 @@ jobs:
           path: packages/aethyme/rust/target/debug/incremental
           key: test-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-${{ steps.incr.outputs.day }}
 
+      # Restore keys carry the lockfile hash, so entries of an older hash are
+      # never restored again; they crowd the dependency caches out of the
+      # repository's cache limit. KEEP_PREVIOUS keeps the lock before this one,
+      # for branches not yet rebased. The script only ever warns.
+      - name: Delete superseded test-build incremental entries
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.incr_restore.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEEP_KEY: test-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-${{ steps.incr.outputs.day }}
+          KEEP_PREVIOUS: "1"
+        working-directory: ${{ github.workspace }}
+        run: .github/scripts/prune-superseded-caches.sh "test-incremental-${RUNNER_OS}-" "$KEEP_KEY"
+
       # After the incremental entry is saved: this step adds debug-info
-      # sessions to the incremental directory (see oss-ci.yml warm-rust-cache).
+      # sessions to the incremental directory.
       - name: Compile the workspace tests
+        if: github.event_name == 'workflow_dispatch'
         run: |
           cargo build --locked --workspace --bins
           cargo nextest run --locked --workspace --no-run

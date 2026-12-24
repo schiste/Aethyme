@@ -4,6 +4,10 @@ use std::env;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    aethyme_engine::build_identity::install(
+        env!("AETHYME_GIT_REVISION"),
+        env!("AETHYME_GIT_COMMIT"),
+    );
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(command) = args.first().map(String::as_str) else {
         print_help();
@@ -49,20 +53,10 @@ fn print_help() {
 }
 
 fn print_version() {
-    let revision = env!("AETHYME_GIT_REVISION");
-    let commit = {
-        let value = env!("AETHYME_GIT_COMMIT");
-        if value.is_empty() { "unknown" } else { value }
-    };
-    let build_date = env!("AETHYME_BUILD_DATE");
-    let stable = if revision.is_empty() {
-        format!("build_commit={commit}")
-    } else {
-        format!("build_revision={revision} build_commit={commit}")
-    };
     println!(
-        "aethyme {} ({stable}) build_date={build_date}",
-        env!("CARGO_PKG_VERSION")
+        "aethyme {} build_date={}",
+        aethyme_engine::build_identity::current(),
+        env!("AETHYME_BUILD_DATE")
     );
 }
 

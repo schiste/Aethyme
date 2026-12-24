@@ -153,10 +153,13 @@ pub(super) fn observed(
     }
     ranked.sort_by_key(|&(index, n, _)| {
         let f = &c.facts[index];
+        // A task brief has three places. Approval only breaks a tie there:
+        // put first, a few approved records took them for every task.
         (
             f.item.historical,
-            !f.authoritative,
+            op != "reading-list" && !f.authoritative,
             std::cmp::Reverse(n),
+            !f.authoritative,
             index,
         )
     });
