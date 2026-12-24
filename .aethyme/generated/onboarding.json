@@ -30,6 +30,7 @@
       "packages/aethyme/rust/crates/aethyme-contract-check/Cargo.toml",
       "packages/aethyme/rust/crates/aethyme-contracts/Cargo.toml",
       "packages/aethyme/rust/crates/aethyme-engine/Cargo.toml",
+      "packages/aethyme/rust/crates/aethyme-engine/src/Cargo.toml",
       "packages/aethyme/rust/crates/aethyme-enhance/Cargo.toml",
       "packages/aethyme/rust/crates/aethyme-graph-indexer/Cargo.toml",
       "packages/aethyme/rust/crates/aethyme-graph-schema/Cargo.toml",
@@ -58,6 +59,7 @@
         "packages/aethyme/rust/crates/aethyme-contract-check",
         "packages/aethyme/rust/crates/aethyme-contracts",
         "packages/aethyme/rust/crates/aethyme-engine",
+        "packages/aethyme/rust/crates/aethyme-engine/src",
         "packages/aethyme/rust/crates/aethyme-enhance",
         "packages/aethyme/rust/crates/aethyme-graph-indexer",
         "packages/aethyme/rust/crates/aethyme-graph-schema",
@@ -91,12 +93,12 @@
         },
         {
           "kind": "workspace_members",
-          "detail": "13 tracked member roots",
+          "detail": "14 tracked member roots",
           "confidence": "high"
         },
         {
           "kind": "ci_usage",
-          "detail": "workspace root mentioned 98 time(s) in CI",
+          "detail": "workspace root mentioned 90 time(s) in CI",
           "confidence": "medium"
         }
       ],
@@ -105,10 +107,10 @@
       "ranking": {
         "root_manifest": false,
         "declares_workspace": true,
-        "member_count": 13,
-        "ci_mentions": 98,
+        "member_count": 14,
+        "ci_mentions": 90,
         "executable_entrypoints": 3,
-        "source_files": 1643
+        "source_files": 2410
       }
     },
     {
@@ -493,6 +495,7 @@
       "packages/aethyme/rust/crates/aethyme-contract-check",
       "packages/aethyme/rust/crates/aethyme-contracts",
       "packages/aethyme/rust/crates/aethyme-engine",
+      "packages/aethyme/rust/crates/aethyme-engine/src",
       "packages/aethyme/rust/crates/aethyme-enhance",
       "packages/aethyme/rust/crates/aethyme-graph-indexer",
       "packages/aethyme/rust/crates/aethyme-graph-schema",
@@ -526,12 +529,12 @@
       },
       {
         "kind": "workspace_members",
-        "detail": "13 tracked member roots",
+        "detail": "14 tracked member roots",
         "confidence": "high"
       },
       {
         "kind": "ci_usage",
-        "detail": "workspace root mentioned 98 time(s) in CI",
+        "detail": "workspace root mentioned 90 time(s) in CI",
         "confidence": "medium"
       }
     ],
@@ -540,10 +543,10 @@
     "ranking": {
       "root_manifest": false,
       "declares_workspace": true,
-      "member_count": 13,
-      "ci_mentions": 98,
+      "member_count": 14,
+      "ci_mentions": 90,
       "executable_entrypoints": 3,
-      "source_files": 1643
+      "source_files": 2410
     }
   },
   "commands": [
@@ -748,6 +751,11 @@
       "provenance": "tracked path classification"
     },
     {
+      "path": "packages/aethyme/rust/crates/aethyme-graph-storage/src/coverage",
+      "reason": "tracked generated or vendored surface; verify ownership before editing",
+      "provenance": "tracked path classification"
+    },
+    {
       "path": "packages/aethyme/rust/crates/aethyme-quality/tests/fixtures/quality_surface/src/generated",
       "reason": "tracked generated or vendored surface; verify ownership before editing",
       "provenance": "tracked path classification"
@@ -807,9 +815,9 @@
     ]
   },
   "freshness": {
-    "source_digest": "4ef2c9ea7b2f145a65d183ac37312b6439baf1d4fe0f8bfbe2eada8d3af86dd0",
+    "source_digest": "5293c49af5fc3f688153d392697f9ec75b9668b2e163e6fbe96a1bddbc8a5974",
     "source_commit": null,
-    "source_file_count": 4900,
+    "source_file_count": 5697,
     "generator": "deterministic"
   },
   "notes": [
@@ -843,7 +851,7 @@
       "areas": 5,
       "entrypoints": 8,
       "caution_zones": 1,
-      "generated_paths": 5,
+      "generated_paths": 6,
       "dangerous_paths": 2,
       "navigation_recipes": 3,
       "notes": 8
