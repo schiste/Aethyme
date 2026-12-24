@@ -295,6 +295,38 @@ fn named_commands_print_text_for_a_reader_and_report_to_the_observer() {
     editor.push(("AETHYME_KNOWLEDGE_EDITOR_ROOT", checkout));
     let stale = cli(&root, &["editorial"], &editor, &edit);
     assert_eq!(stale.replies()[0]["status"], "stale");
+    // Every guard ahead of an edit refuses, and nothing is proposed.
+    let revision = store::load(&root).unwrap().revision;
+    let refusal = |fields: Value| {
+        let mut request = json!({"revision":revision,"request":ids[0],"edit":{"action":"inspect"}});
+        for (key, value) in fields.as_object().unwrap() {
+            request[key] = value.clone();
+        }
+        let ran = cli(
+            &root,
+            &["request", "--allow-write"],
+            &editor,
+            &line("editorial", request),
+        );
+        ran.replies()[0]["status"].clone()
+    };
+    assert_eq!(refusal(json!({})), "ok");
+    assert_eq!(refusal(json!({"target":"peer"})), "invalid");
+    assert_eq!(refusal(json!({"cursor":1})), "invalid");
+    assert_eq!(refusal(json!({"mutation":"{}"})), "invalid");
+    assert_eq!(refusal(json!({"request":"x".repeat(257)})), "invalid");
+    assert_eq!(refusal(json!({"edit":null})), "invalid");
+    assert_eq!(
+        refusal(json!({"request":"document_absent_AAAAAAAAAA"})),
+        "denied"
+    );
+    assert_eq!(store::load(&root).unwrap().revision, revision);
+    let manifest = root.join(".aethyme/knowledge/manifest.json");
+    let kept = std::fs::read(&manifest).unwrap();
+    std::fs::write(&manifest, "torn").unwrap();
+    assert_eq!(refusal(json!({})), "unavailable");
+    std::fs::write(&manifest, kept).unwrap();
+
     for input in ["{".to_owned(), line("capabilities", json!({}))] {
         let ran = cli(&root, &["editorial"], &editor, &input);
         assert_eq!(ran.replies()[0]["status"], "invalid");
