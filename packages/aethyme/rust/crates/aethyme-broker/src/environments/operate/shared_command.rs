@@ -47,6 +47,7 @@ pub(super) fn attach_shared(
     for component in &mut snapshot.components {
         for (key, value) in &variables {
             component.env.insert(key.clone(), value.clone());
+            component.injected_env.insert(key.clone());
         }
     }
     Ok(())

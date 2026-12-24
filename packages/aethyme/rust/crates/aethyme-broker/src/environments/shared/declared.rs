@@ -14,7 +14,16 @@ pub fn default_branch_file(main_root: &Path) -> Option<EnvironmentsFile> {
 /// resolves and has no such file; an error when it cannot be read or parsed,
 /// so callers never mistake a failure for "nothing declared".
 pub fn declared_file(main_root: &Path) -> Result<Option<EnvironmentsFile>, String> {
-    let sha = resolve_ref(main_root, "default_branch")?;
+    file_at_ref(main_root, "default_branch")
+}
+
+/// The environments file committed at `reference`; `Ok(None)` only when the
+/// ref resolves and has no such file.
+pub(crate) fn file_at_ref(
+    main_root: &Path,
+    reference: &str,
+) -> Result<Option<EnvironmentsFile>, String> {
+    let sha = resolve_ref(main_root, reference)?;
     let path = format!("{sha}:{ENVIRONMENTS_FILE}");
     // `ls-tree` succeeds with no output for an absent file and fails when Git
     // cannot tell; `cat-file -e` fails for both.

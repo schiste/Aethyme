@@ -17,7 +17,10 @@ impl Lifecycle {
         let started = Instant::now();
         let result = self.wake_locked(&record.env_id, wait);
         // Waking is a warm up: everything provisioned is kept (#1239).
-        if record.phase == EnvironmentPhase::Parked {
+        // A refused wake started nothing, so it is not a warm up to time.
+        if record.phase == EnvironmentPhase::Parked
+            && !matches!(result, Err(LifecycleError::NotApproved(_)))
+        {
             self.record_timing(
                 &record.repository,
                 &format!("up.{}", record.profile),
