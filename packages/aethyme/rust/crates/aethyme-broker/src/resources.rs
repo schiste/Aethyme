@@ -17,6 +17,7 @@ pub(crate) mod managed_storage_inventory;
 pub(crate) use managed_storage_inventory::{ManagedStorageOwner, ManagedStorageRootSetBinding};
 #[cfg(all(test, unix))]
 mod attribution_tests;
+mod busy;
 mod open_schema;
 mod wait_queue;
 pub(crate) use wait_queue::describe_queue;

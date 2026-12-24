@@ -6924,8 +6924,9 @@ apply their schema on every open. `submit prepare --wait` also covers the
 opens themselves: while the database is locked it tries again until the wait
 ends (span `host_resource_open_retry`, one per pause), renewing the shared
 cache lease it holds before each further try. Counter
-`install_slot_cache_renewal_busy`: a renewal lost to a locked database while
-the lease was still valid; the wait goes on and the next check renews it.
+`resource_lease_renewal_busy`: a cache lease renewal lost to a locked database
+while the lease was still valid, in the wait, a measurement or a running step;
+the preparation goes on and the next renewal catches up.
 
 `preparation_judged_interrupted` is counted by two paths: the full status and
 this check. While a preparation is still `in_progress`, the status

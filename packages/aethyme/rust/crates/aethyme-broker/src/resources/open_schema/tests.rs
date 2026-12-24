@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use super::*;
 
 /// The trigger as binaries before the live-first join created it.

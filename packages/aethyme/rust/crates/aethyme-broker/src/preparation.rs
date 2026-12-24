@@ -59,6 +59,8 @@ pub const PREPARATION_REPORT_SCHEMA_VERSION: u32 = 2;
 /// Long enough that two renewals may be lost to a locked host database. A
 /// holder that died is reclaimed by its process id, not by this expiry.
 const PREPARATION_LEASE_TTL_SECONDS: u64 = 120;
+/// How often the preparing thread renews the cache lease and install slot.
+const PREPARATION_RENEWAL_INTERVAL: Duration = Duration::from_secs(10);
 const PREPARATION_STORAGE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const PREPARATION_CACHE_CONFIG_MAX_BYTES: u64 = 1024 * 1024;
 /// How often a `prepare` waiting on the shared cache repeats its notice.
@@ -99,19 +101,7 @@ fn renew_cache_for_install_slot(
             "cache coordinator unavailable during install slot admission".into(),
         )
     })?;
-    match coordinator.renew(
-        &grant.lease.lease_id,
-        grant.lease.generation,
-        &grant.ownership_token,
-        PREPARATION_LEASE_TTL_SECONDS,
-    ) {
-        Ok(lease) => grant.lease = lease,
-        // The lease is still ours; the next check renews it.
-        Err(error) if error.is_busy() && remaining_ms > 0 => {
-            crate::phase_telemetry::add("install_slot_cache_renewal_busy", Duration::ZERO);
-        }
-        Err(error) => return Err(error),
-    }
+    coordinator.renew_unless_busy(grant, PREPARATION_LEASE_TTL_SECONDS)?;
     Ok(())
 }
 
@@ -127,7 +117,7 @@ impl PreparationHeartbeat {
     fn new(now: Instant) -> Self {
         Self {
             next_storage_check: now,
-            next_renewal: now + Duration::from_secs(PREPARATION_LEASE_TTL_SECONDS / 3),
+            next_renewal: now + PREPARATION_RENEWAL_INTERVAL,
         }
     }
 
@@ -143,7 +133,7 @@ impl PreparationHeartbeat {
         }
         if now >= self.next_renewal {
             renew()?;
-            self.next_renewal = now + Duration::from_secs(PREPARATION_LEASE_TTL_SECONDS / 3);
+            self.next_renewal = now + PREPARATION_RENEWAL_INTERVAL;
         }
         Ok(())
     }
@@ -2701,14 +2691,8 @@ impl Broker {
                             reason: "shared-cache lease is unavailable during inventory".into(),
                         });
                     };
-                    grant.lease = coordinator.renew(
-                        &grant.lease.lease_id,
-                        grant.lease.generation,
-                        &grant.ownership_token,
-                        PREPARATION_LEASE_TTL_SECONDS,
-                    )?;
-                    next_inventory_renewal =
-                        Instant::now() + Duration::from_secs(PREPARATION_LEASE_TTL_SECONDS / 3);
+                    coordinator.renew_unless_busy(grant, PREPARATION_LEASE_TTL_SECONDS)?;
+                    next_inventory_renewal = Instant::now() + PREPARATION_RENEWAL_INTERVAL;
                 }
                 Ok(())
             };
@@ -2859,14 +2843,8 @@ impl Broker {
                                 reason: "shared-cache lease is unavailable during recovery".into(),
                             });
                         };
-                        grant.lease = coordinator.renew(
-                            &grant.lease.lease_id,
-                            grant.lease.generation,
-                            &grant.ownership_token,
-                            PREPARATION_LEASE_TTL_SECONDS,
-                        )?;
-                        next_renewal =
-                            Instant::now() + Duration::from_secs(PREPARATION_LEASE_TTL_SECONDS / 3);
+                        coordinator.renew_unless_busy(grant, PREPARATION_LEASE_TTL_SECONDS)?;
+                        next_renewal = Instant::now() + PREPARATION_RENEWAL_INTERVAL;
                     }
                     Ok(())
                 };
@@ -3307,13 +3285,10 @@ impl Broker {
                                     && let (Some(coordinator), Some(grant)) =
                                         (coordinator.as_mut(), grant.as_mut())
                                 {
-                                    match coordinator.renew(
-                                        &grant.lease.lease_id,
-                                        grant.lease.generation,
-                                        &grant.ownership_token,
-                                        PREPARATION_LEASE_TTL_SECONDS,
-                                    ) {
-                                        Ok(lease) => grant.lease = lease,
+                                    match coordinator
+                                        .renew_unless_busy(grant, PREPARATION_LEASE_TTL_SECONDS)
+                                    {
+                                        Ok(_) => {}
                                         Err(error)
                                             if !outcome_recovery::renewal_failure_stops_step(
                                                 &error,
@@ -3605,18 +3580,9 @@ impl Broker {
                         else {
                             return true;
                         };
-                        match coordinator.renew(
-                            &grant.lease.lease_id,
-                            grant.lease.generation,
-                            &grant.ownership_token,
-                            PREPARATION_LEASE_TTL_SECONDS,
-                        ) {
-                            Ok(lease) => {
-                                grant.lease = lease;
-                                true
-                            }
-                            Err(_) => false,
-                        }
+                        coordinator
+                            .renew_unless_busy(grant, PREPARATION_LEASE_TTL_SECONDS)
+                            .is_ok()
                     },
                 )
             };
@@ -4863,7 +4829,7 @@ fn preparation_source_digest_with(
 }
 
 /// Renew the shared-cache lease around a clone that can take many seconds
-/// (its lifetime is 30 s and no heartbeat runs outside a step's command). A
+/// (no heartbeat runs outside a step's command). A
 /// failure changes nothing: the lease is then judged where it always was.
 fn renew_cache_lease_best_effort(
     coordinator: &mut Option<HostResourceCoordinator>,

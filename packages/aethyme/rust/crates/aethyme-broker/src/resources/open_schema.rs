@@ -8,17 +8,12 @@
 //! on every open; two binaries with different schema text each re-apply
 //! theirs, which is what every open did before.
 
-use std::time::{Duration, Instant};
-
 use super::*;
 
 #[cfg(test)]
 mod tests;
 
 const HOLD_INSERT_TRIGGER: &str = "resource_supervised_hold_capacity_insert";
-
-/// Pause between tries to open a busy database.
-const OPEN_RETRY_PAUSE: Duration = Duration::from_millis(500);
 
 /// A positive number naming this binary's schema text.
 fn fingerprint() -> i64 {
@@ -67,40 +62,4 @@ pub(super) fn finish(tx: &rusqlite::Transaction<'_>) -> Result<(), HostResourceE
     }
     tx.pragma_update(None, "user_version", fingerprint())?;
     Ok(())
-}
-
-impl HostResourceError {
-    /// SQLite refused because another connection held the lock.
-    pub(crate) fn is_busy(&self) -> bool {
-        matches!(self, Self::Sqlite(error) if matches!(
-            error.sqlite_error_code(),
-            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
-        ))
-    }
-}
-
-impl HostResourceCoordinator {
-    /// Open the database, trying again while it is locked until `wait` has
-    /// passed. `between` runs before each further try, so a caller can renew
-    /// what it already holds; its error ends the wait.
-    pub(crate) fn open_waiting(
-        path: &Path,
-        wait: Duration,
-        mut between: impl FnMut() -> Result<(), HostResourceError>,
-    ) -> Result<Self, HostResourceError> {
-        let started = Instant::now();
-        loop {
-            let error = match Self::open(path) {
-                Err(error) if error.is_busy() => error,
-                other => return other,
-            };
-            let remaining = wait.saturating_sub(started.elapsed());
-            if remaining.is_zero() {
-                return Err(error);
-            }
-            between()?;
-            let _span = crate::phase_telemetry::span("host_resource_open_retry");
-            std::thread::sleep(OPEN_RETRY_PAUSE.min(remaining));
-        }
-    }
 }
