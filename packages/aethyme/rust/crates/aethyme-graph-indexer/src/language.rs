@@ -6,13 +6,15 @@
 //! pipeline (commit 3.2) and the per-language AST work (commits
 //! 3.3+).
 
+use crate::context::IndexerContext;
+use crate::filesystem::IndexedFile;
+use aethyme_graph_schema::{Edge, Node};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use aethyme_graph_schema::{Edge, Node};
-
-use crate::context::IndexerContext;
-use crate::filesystem::IndexedFile;
+mod line_index;
+mod lookup;
+mod registry;
 
 /// Additional graph payload produced by a language indexer.
 ///
@@ -68,72 +70,6 @@ pub struct LanguageRegistry {
     indexers: BTreeMap<&'static str, Arc<dyn LanguageIndexer>>,
 }
 
-impl LanguageRegistry {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Register an indexer. Panics if a different indexer is
-    /// already registered for the same language — the registry
-    /// is built once at startup and silent overrides would be a
-    /// configuration bug.
-    pub fn register<I: LanguageIndexer + 'static>(&mut self, indexer: I) {
-        let language = indexer.language();
-        self.insert(language, Arc::new(indexer));
-    }
-
-    /// Register `indexer` under an additional canonical language tag.
-    ///
-    /// One parser can serve more than one canonical tag. The oxc-based
-    /// indexer declares `typescript` as its primary tag, while the
-    /// walker classifies `.js`/`.jsx`/`.cjs`/`.mjs` files as
-    /// `javascript`. Registering only the primary tag left every
-    /// JavaScript file without an indexer, so it was reported as
-    /// `parser_unavailable` and contributed no symbols at all.
-    ///
-    /// Both tags share one indexer instance, so an alias costs no
-    /// extra allocation and cannot observe different state. Panics if
-    /// the primary tag or the alias is already taken, matching
-    /// [`LanguageRegistry::register`].
-    pub fn register_alias<I: LanguageIndexer + 'static>(
-        &mut self,
-        indexer: I,
-        alias: &'static str,
-    ) {
-        let language = indexer.language();
-        assert!(
-            alias != language,
-            "LanguageRegistry: alias {alias:?} must differ from the primary \
-             tag {language:?} of the indexer it aliases"
-        );
-        let shared: Arc<dyn LanguageIndexer> = Arc::new(indexer);
-        self.insert(language, Arc::clone(&shared));
-        self.insert(alias, shared);
-    }
-
-    fn insert(&mut self, tag: &'static str, indexer: Arc<dyn LanguageIndexer>) {
-        let prev = self.indexers.insert(tag, indexer);
-        assert!(
-            prev.is_none(),
-            "LanguageRegistry: a different indexer was already \
-             registered for language {tag:?}; the registry \
-             should be built once at startup"
-        );
-    }
-
-    pub fn get(&self, language: &str) -> Option<&dyn LanguageIndexer> {
-        self.indexers.get(language).map(|b| &**b)
-    }
-
-    pub fn parser_for(&self, language: &str) -> Option<&'static str> {
-        self.get(language).map(LanguageIndexer::parser)
-    }
-
-    pub fn languages(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.indexers.keys().copied()
-    }
-}
-
 #[derive(Debug)]
 pub enum LanguageIndexError {
     /// Source did not parse. `message` is the parser's diagnostic
@@ -165,25 +101,4 @@ impl std::error::Error for LanguageIndexError {}
 pub struct LineIndex {
     newline_offsets: Vec<usize>,
     content_len: usize,
-}
-
-impl LineIndex {
-    pub fn new(content: &str) -> Self {
-        let newline_offsets = content
-            .bytes()
-            .enumerate()
-            .filter_map(|(i, b)| if b == b'\n' { Some(i) } else { None })
-            .collect();
-        Self {
-            newline_offsets,
-            content_len: content.len(),
-        }
-    }
-
-    /// Convert a byte offset to a 1-based line number.
-    pub fn line_at(&self, byte_offset: usize) -> u32 {
-        let clamped = byte_offset.min(self.content_len);
-        let line = self.newline_offsets.partition_point(|&pos| pos < clamped) + 1;
-        line as u32
-    }
 }
