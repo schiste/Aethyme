@@ -47,6 +47,17 @@ fn only_an_edit_of_a_governed_path_opens_the_catalogue() {
     for private in ["src/lease.rs", "conversation-two", "Path leases"] {
         assert!(!governed.contains(private), "{governed}");
     }
+    // A prompt of an agent holding records loads the catalogue once and
+    // reads the session's branch without a Git child.
+    let held = json!({"session_id":"conversation-two","prompt":"mirror quota"});
+    let held: Value = serde_json::from_str(&row(&f, "UserPromptSubmit", &held)).unwrap();
+    assert!(
+        held["phase_timings_ms"]["knowledge_branch"].is_number(),
+        "{held}"
+    );
+    assert_eq!(held["phase_counts"]["knowledge_snapshot"], 1, "{held}");
+    let children = held["git_child_by_subcommand"].to_string();
+    assert!(!children.contains("rev_parse"), "{held}");
     // Nor does a prompt of an agent that was shown nothing.
     let prompt = json!({"session_id":"conversation-three","prompt":"mirror quota"});
     let prompt = row(&f, "UserPromptSubmit", &prompt);

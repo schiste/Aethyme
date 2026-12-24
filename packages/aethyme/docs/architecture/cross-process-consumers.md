@@ -8962,6 +8962,13 @@ lifetime, as broker commands do. Each use checks the checkout's `.git` entry
 again. No field is new. Expected effect: `rev_parse` in
 `git_child_by_subcommand` of `hook.SessionStart` falls from over 30.
 
+Later the same day, `SessionStart` began reading the identity of its own and
+the main checkout from their files before the broker opens, so those two count
+under `git_checkout_identity`. The knowledge branch check reads `HEAD` in
+process: it moves from a `rev_parse` child to the `symbolic_ref` and
+`head_commit` keys of `git_read`. The span `knowledge_branch_identity` and the
+variable `AETHYME_KNOWLEDGE_WARM_SCOPE`, which tried that, are gone.
+
 ### The trash deleter no longer finds itself using an entry (2026-12-22)
 
 A single-threaded trash drain opened an entry and then listed the host's open
