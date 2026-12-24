@@ -225,3 +225,44 @@ fn file_path_from_caller_id(id: &str) -> Option<String> {
     }
     Some(path.to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::SymbolHit;
+    use super::*;
+
+    fn hit(name: &str) -> SymbolHit {
+        SymbolHit {
+            name: name.into(),
+            kind: "function".into(),
+            file: "a.rs".into(),
+            line: 1,
+            score: 1,
+        }
+    }
+
+    #[test]
+    fn symbol_names_are_taken_from_each_query_in_turn() {
+        let matches = SymbolBatchResults {
+            query_order: vec!["broad".into(), "narrow".into(), "none".into()],
+            by_query: [
+                ("broad".to_string(), vec![hit("a"), hit("b"), hit("c")]),
+                ("narrow".to_string(), vec![hit("x"), hit("a")]),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        assert_eq!(collect_symbol_names(&matches, 2), ["a", "x"]);
+        assert_eq!(collect_symbol_names(&matches, 9), ["a", "x", "b", "c"]);
+    }
+
+    #[test]
+    fn a_caller_id_names_its_file_only_when_it_has_all_four_parts() {
+        assert_eq!(
+            file_path_from_caller_id("function:r:src/a.rs:f"),
+            Some("src/a.rs".into())
+        );
+        assert_eq!(file_path_from_caller_id("function:r::f"), None);
+        assert_eq!(file_path_from_caller_id("file:r:src/a.rs"), None);
+    }
+}
