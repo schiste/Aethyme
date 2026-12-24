@@ -11,7 +11,8 @@ authorised discarding work.
 Area: `git.rs`.
 
 - Git deadlines and isolation are thread-local. A worker thread must adopt the
-  caller's isolation (`current_git_isolation`,
+  caller's isolation, which does not carry the deadline
+  (`current_git_isolation`,
   `adopt_git_isolation_on_this_thread`), or it reads inherited `GIT_*` and
   global config. A parallel lease scan once ran another repository's hook.
 - Patch identity uses `patch-id --verbatim`. Ignoring whitespace would call a
@@ -32,9 +33,11 @@ read as "absent" or "not contained".
 
 Area: `git_read.rs`.
 
-- Only a positive ref resolution is answered in process.
-- Shallow or partial history, replace refs, grafts and inherited `GIT_*`
-  routing fall back. Add the fallback before adding a new fast path.
+- It answers ref resolution, ancestry, path existence and file reads, and can
+  answer "no". A ref name that resolves to nothing still goes to Git.
+- Replace refs, grafts and inherited `GIT_*` routing fall back. Shallow history
+  falls back for ancestry; partial clones fall back for missing objects and
+  ancestry. Add the fallback before adding a new fast path.
 
 Proof: `git_read_tests.rs`, for example
 `shallow_and_partial_clones_never_answer_from_missing_history`.

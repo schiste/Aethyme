@@ -4,14 +4,14 @@ Last Updated: 2026-12-24
 
 ## Adding or changing a verb or flag
 
-A new flag must be added to `FLAG_RULES` in `cli/flags.rs` for its subcommand
-and to the usage text; tests compare them with `docs/reference/cli.md`, and help
-text changes also move the CLI help snapshots.
+A new flag needs a parser arm, a `FLAG_RULES` entry and a usage line. Tests
+check documented flags against usage, not the reverse, so update
+`docs/reference/cli.md` by hand.
 
 Area: `aethyme-broker/src/cli/`.
 
-- The CLI only parses and renders; behaviour belongs in the library. Every
-  command has a `--json` form built from the library's serializable types.
+- The CLI only parses and renders; behaviour belongs in the library. Most
+  `--json` output is the library's serializable types; some is built by hand.
 - `cli/surface.rs` only translates public verbs and old spellings to the
   internal subcommand names. Flag rules, command metrics and compatibility
   policy stay keyed on the internal names.

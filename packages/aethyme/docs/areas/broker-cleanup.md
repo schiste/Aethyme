@@ -15,11 +15,11 @@ Area: `broker/cleanup.rs` and `cleanup_resolve.rs`.
 - Claim the repository's worktree lifecycle lock before mutating checkouts. It
   lives under the main checkout's state, never inside a linked worktree that
   the operation may delete.
-- `finish cleanup resolve <id> --archive` is the path between keeping a checkout
-  for ever and `--force`: it writes a recovery archive, reads every part back,
-  and only then removes. A failed verification leaves the worktree in place.
+- `finish cleanup resolve <id> --archive` only prints a plan. With
+  `--confirm <digest>` it writes a recovery archive, reads every part back, and
+  only then removes. A failed verification leaves the worktree in place.
 
-Proof: `cleanup_resolve_cli.rs`, for example
+Proof (resolve): `cleanup_resolve_cli.rs`, for example
 `a_failed_archive_leaves_the_worktree_in_place` and
 `a_stale_digest_is_refused_and_nothing_moves`.
 Detail: `docs/guides/worktree-cleanup.md`.

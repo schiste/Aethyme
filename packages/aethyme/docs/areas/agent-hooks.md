@@ -15,8 +15,8 @@ Area: `agent_hook.rs`, `agent_hook/`,
   installed separately. An unknown event is silent, so an older CLI is safe
   behind a newer plugin.
 - Silence is the default. Say something only when the agent does not have it.
-- Hooks run on every tool call. A pre-tool event with no write target returns
-  before opening repository state, and the edit path reads a snapshot.
+- Hooks run on every tool call. A pre-tool event with no write target and no
+  primary-checkout finding returns before opening repository state, and the edit path reads a snapshot.
 - A denial is for a few cases only, such as an agent trying to answer a
   knowledge question for the owner, or a turn on a session already closed. An
   overlap with another session is information, not a denial.

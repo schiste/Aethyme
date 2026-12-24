@@ -4,26 +4,25 @@ Last Updated: 2026-12-24
 
 ## Closing a session without finish
 
-An automatic close deletes nothing: it is the same state change a successful
-`finish` makes. Removing the checkout is a later, separate step with its own
-proofs.
+An automatic close can remove the checkout in the same maintenance pass or ask
+the retirement lane to, so anything a close path leaves unsaved or ignored is
+at stake.
 
 Area: `session_auto_close.rs` and the close lanes in `broker/leases.rs`.
 
-- The landed lane needs work proven on the fetched default branch, a clean
-  checkout and nothing running. The abandonment window is a separate lane for
-  sessions that stay inactive.
-- A running gate, an unresolved coordinated operation, or a submission still
-  being simulated or verified keeps the session. Evidence that cannot be read
-  keeps it too.
+- Lanes: landed, merged pull request, no work, and the abandonment window. The
+  abandonment window may first push unlanded commits to a rescue ref.
+- The running-work check runs for the merged and no-work lanes, and for
+  sessions with a task binding or a moved-on holder. There a running gate keeps
+  the session, and unreadable evidence does too; receipts proven dead are
+  ignored, and some lanes also skip outcomes that were only lost.
 - A landed proof that runs out of time keeps its session; its budget doubles
   on each consecutive timeout.
 - The close records why (`close_reason`, pull requests, head) and leaves a
-  note, so an agent that comes back gets an explanation and a way to continue
-  instead of a bare refusal. Keep that when you add a close path.
+  note, so a returning agent learns why and how to continue. Keep that when you
+  add a close path.
 
 Proof: the `lane_tests` module in `session_auto_close.rs`, for example
-`the_merged_lane_keeps_sessions_with_running_work`,
-`work_between_the_proof_and_the_close_keeps_the_session` and
-`a_live_holder_keeps_its_latest_session_and_any_session_in_use`.
+`the_merged_lane_keeps_sessions_with_running_work` and
+`work_between_the_proof_and_the_close_keeps_the_session`.
 Detail: `docs/guides/automatic-checkout-maintenance.md`.

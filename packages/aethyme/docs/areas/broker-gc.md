@@ -12,8 +12,9 @@ Area: `gc.rs`, `gc/`, `gc_sweep_service.rs`.
 
 - The plan digest binds the command-metrics cutoff, not the log's bytes. Apply
   re-reads the log and drops only rows older than the cutoff.
-- Writers of `command-metrics.jsonl` take the metrics lock around each append;
-  the trim holds it from read to rename.
+- Writers of `command-metrics.jsonl` take the metrics lock, but give up after
+  2 s and append anyway. `gc apply` holds it from read to rename; the
+  unattended trim locks only to copy the tail.
 - A resume that keeps failing is backed off by journal hash. An explicit
   `gc apply` ignores the backoff.
 - Only the detached worker is paced: rate limit, one deleter per host, throttle

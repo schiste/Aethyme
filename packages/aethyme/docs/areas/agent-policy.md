@@ -15,9 +15,12 @@ Area: `aethyme-enhance/src/agents*`, `deploy.rs`, `templates.rs`,
   `verify` can tell an older generation from a later edit.
 - The override file accepts only the known keys. An unknown key, or invalid
   JSON, marks the whole override invalid; it is reported and not rewritten.
-- Templates are embedded at build time from `packages/aethyme/skills/aethyme/`.
-  Deployed skill copies are restored from them, so edit the source template.
-- A second deploy with nothing to change touches no file.
+- Edit the source of a deployed file, not the copy. `references/broker.md` is
+  rendered from `agents.rs`, `repo-onboarding` and `repo-act` from the
+  repository (`onboarding.rs`); templates in `packages/aethyme/skills/aethyme/`
+  are embedded at build time.
+- A second deploy with nothing to change rewrites no managed file, but still
+  appends a telemetry line.
 
 Proof: `aethyme-enhance/tests/deploy_repository.rs`, for example
 `an_edited_generated_policy_requires_a_reviewed_upgrade`,

@@ -4,16 +4,17 @@ Last Updated: 2026-12-24
 
 ## Changing gates or build scripts
 
-A Rust gate, the pre-push selection and the capacity wrapper are coupled: tests
-fail if a guard stops preceding `cargo-test`, or if a gate's host-capacity
-units and limit drift from `with-host-capacity.sh`.
+Rust gates are coupled to `with-host-capacity.sh`: tests compare each gate's
+pool and limit with the script and its units with its cost, and fail if a guard
+stops preceding `cargo-test`.
 
 Area: `.aethyme/gates.toml`, `packages/aethyme/scripts/`.
 
 - Run local cargo builds and tests through `with-host-capacity.sh`, so agents
   on one machine queue instead of stacking builds.
-- `test-like-ci.sh` without `--full` tests the changed crates with one build job
-  and two test workers.
+- Without `--full`, `test-like-ci.sh` tests changed crates and their reverse
+  dependencies with one build job and two test workers. Shared Rust inputs or
+  workflow changes run the whole workspace.
 - A trigger added to `cargo-test` must also be added to `fast-guards`.
 - Every trigger glob must match a tracked file.
 - `oss-ci.yml` runs only on request, so a merge does not show that the suite

@@ -4,9 +4,9 @@ Last Updated: 2026-12-24
 
 ## Ranking and safety
 
-Explore is a ranked text search that agents must verify: it reads the symbol
-graph only with `--use-graph`, and source-search hits are never marked safe to
-use as an answer.
+Explore is a ranked text search to verify: it reads the symbol graph only with
+`--use-graph` or `--intent usage_boundary_query`, and source-search hits are
+never marked safe to use as an answer.
 
 Area: `aethyme-engine/src/explore*`.
 
