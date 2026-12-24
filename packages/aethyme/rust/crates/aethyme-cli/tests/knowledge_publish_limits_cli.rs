@@ -10,16 +10,24 @@ use std::process::{Command, Stdio};
 
 const LIMIT: usize = 512 * 1024;
 
-/// A linked worktree whose committed note has one rule per line, and `count`
-/// documents that each quote their own line.
+/// A linked worktree whose committed notes have one rule per line, and `count`
+/// documents that each quote their own line. Wide lines are split over several
+/// files, each under the 256 KiB a source file may be.
 fn repository(base: &Path, count: usize, width: usize) -> (PathBuf, PathBuf, Value) {
     let (main, work, scratch) = (base.join("main"), base.join("work"), base.join("scratch"));
     std::fs::create_dir_all(main.join("docs")).unwrap();
     std::fs::create_dir_all(&scratch).unwrap();
-    let note: String = (1..=600)
-        .map(|line| format!("Rule {line} keeps ledger {line}. {}\n", "x".repeat(width)))
-        .collect();
-    std::fs::write(main.join("docs/rules.md"), note).unwrap();
+    let per_file = if width == 0 { 600 } else { 100 };
+    let path = |line: usize| match (line - 1) / per_file {
+        0 => "docs/rules.md".to_owned(),
+        file => format!("docs/rules{file}.md"),
+    };
+    for start in (1..=600).step_by(per_file) {
+        let note: String = (start..start + per_file)
+            .map(|line| format!("Rule {line} keeps ledger {line}. {}\n", "x".repeat(width)))
+            .collect();
+        std::fs::write(main.join(path(start)), note).unwrap();
+    }
     git(&main, &["init", "-q", "-b", "main"]);
     git(&main, &["add", "-A"]);
     git(&main, &["commit", "-qm", "note"]);
@@ -28,7 +36,8 @@ fn repository(base: &Path, count: usize, width: usize) -> (PathBuf, PathBuf, Val
     let documents: Vec<Value> = (1..=count)
         .map(|line| {
             json!({"slug":format!("rule-{line}"),"kind":"requirement","title":"Ledger",
-                "language":"en","path":"docs/rules.md","first":line,"last":line})
+                "language":"en","path":path(line),
+                "first":(line - 1) % per_file + 1,"last":(line - 1) % per_file + 1})
         })
         .collect();
     let selection = json!({"domain":"product","documents":documents});
