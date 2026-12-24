@@ -115,6 +115,9 @@ mod update_cli;
 mod content_gate_compare_cli;
 
 #[cfg(unix)]
+#[path = "dispatch_edge_cli.rs"]
+mod dispatch_edge_cli;
+#[cfg(unix)]
 #[path = "knowledge_coverage_cli.rs"]
 mod knowledge_coverage_cli;
 #[path = "knowledge_delivery_cli.rs"]
@@ -139,3 +142,6 @@ mod knowledge_publish_previews_cli;
 mod knowledge_publish_races_cli;
 #[path = "knowledge_switch_cli.rs"]
 mod knowledge_switch_cli;
+#[cfg(unix)]
+#[path = "repository_deploy_edge_cli.rs"]
+mod repository_deploy_edge_cli;
