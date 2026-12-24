@@ -5,6 +5,7 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 
 use super::super::{BrokerOpError, GatePolicy, PolicySource, read_record, record_path};
+use super::approval::record_file;
 use super::{Unit, policy};
 use crate::environments::compile::{CompiledComponent, compile_component};
 use crate::environments::spec::EnvironmentsFile;
@@ -17,10 +18,8 @@ pub(in super::super) fn sources(
     main_root: &Path,
     checkout_root: &Path,
 ) -> Result<Vec<PolicySource>, BrokerOpError> {
-    let required = GitRepo::discover(checkout_root)
-        .map_err(|error| error.to_string())
-        .and_then(|repo| policy::required(&repo, main_root, checkout_root));
-    match required {
+    let repo = GitRepo::discover(checkout_root)?;
+    match policy::required(&repo, main_root, checkout_root) {
         Ok(Some(_)) => {}
         Ok(None) => return Ok(Vec::new()),
         Err(detail) => {
@@ -28,7 +27,8 @@ pub(in super::super) fn sources(
             return Ok(Vec::new());
         }
     }
-    let approved = read_record(&record_path(main_root)?)?
+    let path = record_file(record_path(main_root)?, main_root, &repo)?;
+    let approved = read_record(&path)?
         .map(|record| record.environment_commands)
         .unwrap_or_default();
     let mut listed: Vec<Unit> = Vec::new();

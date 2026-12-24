@@ -79,6 +79,8 @@ mod doctor_debris;
 mod e1_browser;
 #[path = "e1_composition.rs"]
 mod e1_composition;
+#[path = "env_trust_cli.rs"]
+mod env_trust_cli;
 #[path = "exec_guard_cli.rs"]
 mod exec_guard_cli;
 #[path = "external_events.rs"]
@@ -95,8 +97,6 @@ mod finish_cli;
 mod fx08_context;
 #[path = "gate_cache_inventory.rs"]
 mod gate_cache_inventory;
-#[path = "env_trust_cli.rs"]
-mod env_trust_cli;
 #[path = "gate_trust_cli.rs"]
 mod gate_trust_cli;
 #[path = "gates_cli.rs"]

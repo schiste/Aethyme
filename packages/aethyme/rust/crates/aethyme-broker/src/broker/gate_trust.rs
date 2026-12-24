@@ -578,14 +578,20 @@ pub(crate) fn trust(
 ) -> Result<GateTrustReport, BrokerOpError> {
     let current = status(dir)?;
     let main_root = PathBuf::from(&current.repository);
-    let sources = environment::as_shown(current.sources, shown);
+    let sources = environment::as_shown(current.sources, shown).ok_or_else(|| {
+        BrokerOpError::InvalidCoordinatedOperation {
+            reason: "the commands changed after they were shown, so nothing was recorded; \
+                     run the command again and read them"
+                .into(),
+        }
+    })?;
     let recorded = sources
         .iter()
         .filter(|entry| !entry.trusted)
         .map(|entry| entry.policy.policy_sha256.clone())
         .collect::<Vec<_>>();
     if !recorded.is_empty() {
-        environment::record_pending(&main_root, &sources, source)?;
+        environment::record_pending(&main_root, dir, &sources, source)?;
         if let Ok(Some(mut store)) = BrokerStore::open_current_in_repo(&main_root) {
             for digest in &recorded {
                 crate::warn_unrecorded(

@@ -29,6 +29,14 @@ pub(super) fn required(
             )));
         }
     }
+    // Without origin/HEAD the default branch is the main checkout's upstream;
+    // a session branch has none. A main root that is not this repository (a
+    // bare or separated Git directory) has no main checkout to ask.
+    let common = repo.git_common_dir().ok();
+    let main = GitRepo::discover(main_root)
+        .ok()
+        .filter(|main| main.git_common_dir().ok() == common);
+    let repo = main.as_ref().unwrap_or(repo);
     // A configured default branch that does not resolve is not "not set":
     // one local Git command could otherwise turn the requirement off.
     let found = repo.upstream_default_checked().map_err(|error| {

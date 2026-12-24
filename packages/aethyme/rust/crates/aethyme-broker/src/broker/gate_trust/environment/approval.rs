@@ -1,8 +1,8 @@
 //! The check made before environment commands run.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use super::super::{read_record, record_path_for_host_state, trust_command};
+use super::super::{BrokerOpError, read_record, record_path_for_host_state, trust_command};
 use super::{Unit, policy};
 use crate::environments::compile::CompiledComponent;
 use crate::git::{GitError, GitRepo};
@@ -63,6 +63,7 @@ pub(crate) fn require(
     let host_state_dir = host_state_dir
         .ok_or_else(|| ApprovalRefusal::unreadable("the host state directory is unavailable"))?;
     let approved = record_path_for_host_state(&main_root, host_state_dir)
+        .and_then(|base| record_file(base, &main_root, &repo))
         .and_then(|path| read_record(&path))
         .map_err(ApprovalRefusal::unreadable)?
         .map(|record| record.environment_commands)
@@ -106,4 +107,17 @@ fn repository(
         }
     }
     failure.map_or(Ok(None), |error| Err(ApprovalRefusal::unreadable(error)))
+}
+
+/// Where environment approvals live: beside `base`, keyed by the Git common
+/// directory, so two clones never share one. For an ordinary clone this is
+/// `base` itself, the gate record.
+pub(super) fn record_file(
+    base: PathBuf,
+    main_root: &Path,
+    repo: &GitRepo,
+) -> Result<PathBuf, BrokerOpError> {
+    let common = repo.git_common_dir()?;
+    let key = crate::host_state::repository_key(main_root, Some(&common));
+    Ok(base.with_file_name(format!("{key}.json")))
 }

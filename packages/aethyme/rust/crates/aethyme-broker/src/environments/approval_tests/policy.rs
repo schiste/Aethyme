@@ -97,3 +97,58 @@ fn a_default_branch_that_does_not_resolve_refuses_and_names_the_fix() {
     assert!(refused.to_string().contains("set-head"), "{refused}");
     assert_eq!(fixture.ran(), "");
 }
+
+#[test]
+fn a_session_worktree_uses_the_main_checkouts_default_branch() {
+    let mut fixture = Fixture::new(STACK);
+    fixture.commit(".aethyme/config.toml", REQUIRED);
+    fixture.git(&["remote", "add", "origin", "."]);
+    fixture.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    fixture.git(&["branch", "-q", "--set-upstream-to=origin/main"]);
+    // No origin/HEAD, and neither checkout's file says true any more.
+    fixture.commit(".aethyme/config.toml", "");
+    let other = tempfile::tempdir().unwrap();
+    let linked = other.path().join("linked");
+    fixture.git(&[
+        "worktree",
+        "add",
+        "-qb",
+        "agent/x",
+        linked.to_str().unwrap(),
+    ]);
+    fixture.repo = linked.canonicalize().unwrap();
+    let refused = fixture.up().unwrap_err();
+    assert_eq!(
+        refused.code(),
+        "environment_commands_not_approved",
+        "{refused}"
+    );
+    assert_eq!(fixture.ran(), "");
+}
+
+#[test]
+fn two_bare_clones_in_one_directory_do_not_share_an_approval() {
+    let mut fixture = Fixture::new(STACK);
+    fixture.commit(".aethyme/config.toml", REQUIRED);
+    let origin = fixture.repo.clone();
+    let other = tempfile::tempdir().unwrap();
+    let linked: Vec<_> = ["one", "two"]
+        .iter()
+        .map(|name| {
+            let bare = other.path().join(format!("{name}.git"));
+            let bare = bare.to_str().unwrap();
+            let linked = other.path().join(name);
+            fixture.repo = origin.clone();
+            fixture.git(&["clone", "-q", "--bare", ".", bare]);
+            let path = linked.to_str().unwrap();
+            fixture.git(&["--git-dir", bare, "worktree", "add", "-q", path]);
+            linked.canonicalize().unwrap()
+        })
+        .collect();
+    fixture.repo = linked[0].clone();
+    fixture.approve();
+    fixture.repo = linked[1].clone();
+    let refused = fixture.up().unwrap_err();
+    assert_eq!(refused.code(), "environment_commands_not_approved");
+    assert_eq!(fixture.ran(), "");
+}
