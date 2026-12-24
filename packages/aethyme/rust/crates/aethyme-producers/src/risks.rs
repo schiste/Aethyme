@@ -411,6 +411,17 @@ mod tests {
     }
 
     #[test]
+    fn path_risks_flags_permission_surfaces_high() {
+        for path in ["src/permissions/check.ts", "src/rbac/roles.ts"] {
+            let flags = path_risks(path);
+            assert_eq!(flags.len(), 1, "{path}");
+            assert_eq!(flags[0].area, RiskArea::Permissions);
+            assert_eq!(flags[0].level, RiskLevel::High);
+            assert_eq!(flags[0].reason, "permission boundary");
+        }
+    }
+
+    #[test]
     fn path_risks_infra_helper_is_low_not_medium() {
         // `infra` + `helper` downgrades to Low; plain infra is Medium.
         let helper = path_risks("infra/helpers/dns.ts");

@@ -20,6 +20,8 @@ pub mod policy;
 pub mod reconcile;
 mod records;
 #[cfg(test)]
+mod refusal_tests;
+#[cfg(test)]
 mod tests;
 
 pub type Result<T> = std::result::Result<T, String>;
