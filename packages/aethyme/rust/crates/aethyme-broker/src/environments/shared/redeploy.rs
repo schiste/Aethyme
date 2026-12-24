@@ -7,7 +7,6 @@ use super::{
 use crate::environments::lifecycle::{Lifecycle, LifecycleError, now_ms};
 use crate::environments::spec::{HostEnvironmentsFile, RedeployOn};
 use serde_json::json;
-use std::io::{self};
 use std::path::Path;
 use std::time::Duration;
 

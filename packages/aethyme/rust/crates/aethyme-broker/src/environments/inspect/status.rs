@@ -1,12 +1,9 @@
 //! The status and list commands.
 
-use super::{
-    read_store, root, store_failure, summary, summary_line, supervisor_line, supervisor_status,
-};
+use super::{read_store, store_failure, summary, summary_line, supervisor_line, supervisor_status};
 use crate::environments::cli::{Failure, LIST_SCHEMA, Options, Output, STATUS_SCHEMA, workspace};
 use crate::environments::logs::environments_directory;
 use crate::environments::store::{EnvironmentRecord, StoreError};
-use crate::environments::supervisor::{self};
 use crate::exit_status;
 use serde_json::{Value, json};
 

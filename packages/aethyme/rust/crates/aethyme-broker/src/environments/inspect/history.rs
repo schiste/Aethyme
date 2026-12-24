@@ -75,11 +75,16 @@ pub(in crate::environments) fn run_logs(options: &Options) -> Result<Output, Fai
         // empty) and every hook phase that has written something (#1522).
         let phases: Vec<&str> = match &options.phase {
             Some(phase) => vec![phase.as_str()],
-            None => std::iter::once(super::logs::RUN_PHASE)
-                .chain(super::logs::HOOK_PHASES.iter().copied().filter(|phase| {
-                    super::super::logs::phase_log_path(&root, &record.env_id, name, phase)
-                        .is_some_and(|path| path.exists())
-                }))
+            None => std::iter::once(super::super::logs::RUN_PHASE)
+                .chain(
+                    super::super::logs::HOOK_PHASES
+                        .iter()
+                        .copied()
+                        .filter(|phase| {
+                            super::super::logs::phase_log_path(&root, &record.env_id, name, phase)
+                                .is_some_and(|path| path.exists())
+                        }),
+                )
                 .collect(),
         };
         for phase in phases {

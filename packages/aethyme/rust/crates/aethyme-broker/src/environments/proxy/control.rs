@@ -6,7 +6,7 @@ use super::{
 };
 use crate::environments::routes::etag;
 use serde_json::json;
-use std::io::{self, Read};
+use std::io::{self};
 use std::net::TcpStream;
 
 fn authorized(head: &Head, token: &str) -> bool {

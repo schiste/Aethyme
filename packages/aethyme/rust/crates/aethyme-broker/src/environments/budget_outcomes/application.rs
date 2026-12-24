@@ -1,8 +1,6 @@
 //! Applying outcome actions through a sink.
 
-use super::{
-    ActionKind, ActionOutcome, OutcomeAction, OutcomeSink, OutcomeState, fingerprint, render,
-};
+use super::{ActionKind, ActionOutcome, OutcomeAction, OutcomeSink, OutcomeState, render};
 use crate::environments::spec::BudgetOutcomesSpec;
 use std::collections::BTreeMap;
 

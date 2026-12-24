@@ -68,7 +68,7 @@ fn worktree_environments(
     lifecycle: &Lifecycle,
     worktree: &std::path::Path,
     file: &super::super::spec::EnvironmentsFile,
-) -> Result<Vec<(super::store::EnvironmentRecord, u32)>, Failure> {
+) -> Result<Vec<(super::super::store::EnvironmentRecord, u32)>, Failure> {
     let fingerprint = crate::console::worktree_fingerprint(worktree);
     Ok(lifecycle
         .store

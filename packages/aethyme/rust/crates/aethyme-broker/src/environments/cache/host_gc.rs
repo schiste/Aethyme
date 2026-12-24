@@ -34,7 +34,7 @@ pub(crate) fn host_gc_inventory_in(
         return (None, Vec::new());
     };
     let deadline = cache_gc_deadline(deadline);
-    let root = host_state.join(super::logs::ENVIRONMENTS_DIRECTORY);
+    let root = host_state.join(super::super::logs::ENVIRONMENTS_DIRECTORY);
     match EnvironmentStore::open_cache_gc_read_only_in(host_state, deadline) {
         Ok(store) => gc_inventory(Some(&store), &root, repository, budget_bytes(), deadline),
         Err(error) => {
@@ -93,7 +93,7 @@ pub(crate) fn host_gc_evict_in(
     }
     let host_state = host_state.ok_or("the host state directory is unavailable")?;
     let resource_db = resource_db.ok_or("the host resource database is unavailable")?;
-    let root = host_state.join(super::logs::ENVIRONMENTS_DIRECTORY);
+    let root = host_state.join(super::super::logs::ENVIRONMENTS_DIRECTORY);
     let store = EnvironmentStore::open_cache_gc_read_only_in(host_state, deadline)
         .map_err(|e| e.to_string())?;
     if deadline.is_some_and(|deadline| Instant::now() >= deadline) {

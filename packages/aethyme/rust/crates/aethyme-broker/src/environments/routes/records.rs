@@ -61,7 +61,7 @@ pub(super) fn record_routes(
                     (None, Some(path.to.clone()))
                 } else if let Some(shared) = path.to.strip_prefix("shared:") {
                     (
-                        Some(super::shared::alias_host(
+                        Some(super::super::shared::alias_host(
                             &record.repository,
                             shared,
                             domain,

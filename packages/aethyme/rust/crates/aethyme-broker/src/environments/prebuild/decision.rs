@@ -1,6 +1,6 @@
 //! Deciding what to build and when.
 
-use super::{Decision, PrebuildState, gate};
+use super::{Decision, PrebuildState};
 use crate::environments::compile::CompiledComponent;
 use crate::environments::spec::{PrebuildArtifact, PrebuildSpec};
 

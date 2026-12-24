@@ -53,7 +53,7 @@ impl EnvironmentStore {
                  WHERE env_id = ?1 ORDER BY seq DESC LIMIT 1",
                 params![env_id],
                 |row| {
-                    Ok(super::metrics::Sample {
+                    Ok(super::super::metrics::Sample {
                         bytes: row.get::<_, Option<i64>>(0)?.map(|b| b as u64),
                         cpu_pct: row.get(1)?,
                         method: row.get(2)?,

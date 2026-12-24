@@ -1,7 +1,7 @@
 //! A stable reading of the serving pointer.
 
 use super::{
-    SERVING_FILE, SERVING_OWNER_MAX_BYTES, ServingPointerSnapshot, home, io, open_serving_pointer,
+    SERVING_FILE, SERVING_OWNER_MAX_BYTES, ServingPointerSnapshot, home, open_serving_pointer,
     serving_file_identity,
 };
 use std::io::{self, Read};

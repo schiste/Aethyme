@@ -41,7 +41,7 @@ pub(in crate::environments) fn run_routes(_: &Options) -> Result<Output, Failure
         json!({
             "schema": super::super::cli::ROUTES_SCHEMA,
             "proxy": format!("http://127.0.0.1:{port}"),
-            "token_file": root.join(super::proxy::TOKEN_FILE),
+            "token_file": root.join(super::super::proxy::TOKEN_FILE),
             "etag": super::super::routes::etag(&routes),
             "routes": routes,
         }),

@@ -64,7 +64,7 @@ pub(in crate::environments) fn run_pin(options: &Options) -> Result<Output, Fail
     })?;
     let cap = host
         .max_pin_seconds
-        .unwrap_or(super::activity::MAX_PIN.as_secs());
+        .unwrap_or(super::super::activity::MAX_PIN.as_secs());
     let max_pin = super::super::activity::MAX_PIN.as_secs();
     if cap != 0 && !(60..=max_pin).contains(&cap) {
         return Err(Failure {

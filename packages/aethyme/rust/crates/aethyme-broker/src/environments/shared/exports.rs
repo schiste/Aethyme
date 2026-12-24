@@ -1,7 +1,7 @@
 //! Recognising and removing exported source trees.
 
-use super::{EXPORT_MARKER, SHARED_DIRECTORY, home, io};
-use std::io::{self, Read};
+use super::{EXPORT_MARKER, SHARED_DIRECTORY, home};
+use std::io::{self};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 

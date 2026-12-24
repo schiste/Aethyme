@@ -63,8 +63,8 @@ pub(super) fn validate_prebuild(c: &mut Collector<'_>, file: &EnvironmentsFile) 
                 ),
                 Some(component)
                     if !match entry.artifact {
-                        Some(super::spec::PrebuildArtifact::Template) => component.template.is_some(),
-                        Some(super::spec::PrebuildArtifact::Build) => {
+                        Some(super::super::spec::PrebuildArtifact::Template) => component.template.is_some(),
+                        Some(super::super::spec::PrebuildArtifact::Build) => {
                             component.build.is_some() && !component.cache_inputs.is_empty()
                         }
                         None => {
@@ -83,8 +83,8 @@ pub(super) fn validate_prebuild(c: &mut Collector<'_>, file: &EnvironmentsFile) 
                             entry.name,
                             entry.component,
                             match entry.artifact {
-                                Some(super::spec::PrebuildArtifact::Template) => "template",
-                                Some(super::spec::PrebuildArtifact::Build) => "build",
+                                Some(super::super::spec::PrebuildArtifact::Template) => "template",
+                                Some(super::super::spec::PrebuildArtifact::Build) => "build",
                                 None => "template or build",
                             }
                         ),

@@ -1,9 +1,9 @@
 //! Parsing an environments file into a located result.
 
 use super::Loaded;
+use super::validate::Diagnostic;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
-use validate::Diagnostic;
 
 pub fn parse_loaded<T: serde::de::DeserializeOwned>(
     path: PathBuf,

@@ -19,12 +19,8 @@
 //! matching prefix, so one address can serve a built app and forward `/api`
 //! and `/ws` to a backend.
 
-#[cfg(test)]
-use super::store::{EnvironmentStore, StoreError};
 use serde::Serialize;
 use std::collections::BTreeSet;
-#[cfg(test)]
-use std::path::Path;
 use std::path::PathBuf;
 
 mod building;
@@ -39,9 +35,6 @@ pub use matching::{lookup, prefix_matches, route_alias, select_path};
 use records::record_routes;
 use serving::{current_serving_record, shared_route_groups};
 pub use snapshot::route_table;
-#[cfg(test)]
-use snapshot::route_table_with_observer;
-#[cfg(test)]
 #[cfg(test)]
 pub(super) use snapshot::{route_table_with_list_hook, route_table_with_test_hook};
 

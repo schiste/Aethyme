@@ -3,7 +3,7 @@
 use super::{BusyState, Idleness, PROBE_TIMEOUT, busy_state, last_touch_ms, tighter, touch};
 use std::time::Duration;
 
-impl super::lifecycle::Lifecycle {
+impl super::super::lifecycle::Lifecycle {
     /// Whether an environment is idle at `now`. Probes run only when every
     /// cheaper signal says idle, so their cost is bounded to environments
     /// about to be parked; a probe that says active counts as a touch.

@@ -3,7 +3,6 @@
 use super::SECOND_SLOT;
 use crate::environments::spec::SharedSpec;
 use sha2::{Digest, Sha256};
-use std::io::Read;
 
 pub(super) fn owner_name(spec: &SharedSpec) -> String {
     format!("{}@{}", spec.name, spec.reference)

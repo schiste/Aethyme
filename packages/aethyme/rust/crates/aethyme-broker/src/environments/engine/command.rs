@@ -54,13 +54,17 @@ pub(super) fn run_program(
 ) -> Result<String, DriverError> {
     let mut command = Command::new(program);
     command.args(args).current_dir(cwd).env_clear();
-    for variable in super::exec::INHERITED_VARIABLES.iter().copied().chain([
-        "DOCKER_HOST",
-        "DOCKER_CONTEXT",
-        "DOCKER_CONFIG",
-        "CONTAINER_HOST",
-        "XDG_RUNTIME_DIR",
-    ]) {
+    for variable in super::super::exec::INHERITED_VARIABLES
+        .iter()
+        .copied()
+        .chain([
+            "DOCKER_HOST",
+            "DOCKER_CONTEXT",
+            "DOCKER_CONFIG",
+            "CONTAINER_HOST",
+            "XDG_RUNTIME_DIR",
+        ])
+    {
         if let Some(value) = std::env::var_os(variable) {
             command.env(variable, value);
         }

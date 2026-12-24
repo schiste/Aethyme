@@ -21,7 +21,7 @@ pub(crate) fn idle_prune_due(last_started_ms: Option<i64>, now_ms: i64) -> bool 
 /// paced, within `deadline`. Best effort: a refusal is recorded in
 /// telemetry and retried next hour.
 pub(crate) fn prune_idle_builds_if_due(host_state: &Path, now_ms: i64, deadline: Instant) {
-    let root = host_state.join(super::logs::ENVIRONMENTS_DIRECTORY);
+    let root = host_state.join(super::super::logs::ENVIRONMENTS_DIRECTORY);
     if !root.join(CACHE_DIRECTORY).join(BUILDS).is_dir() {
         crate::phase_telemetry::add("env_cache_idle_prune_no_cache", Duration::ZERO);
         return;
@@ -66,7 +66,8 @@ pub(crate) fn prune_idle_builds_if_due(host_state: &Path, now_ms: i64, deadline:
     }
     drop(claim_lock);
     let _span = crate::phase_telemetry::span("env_cache_idle_prune");
-    let store = match EnvironmentStore::open(&host_state.join(super::store::ENVIRONMENTS_DB)) {
+    let store = match EnvironmentStore::open(&host_state.join(super::super::store::ENVIRONMENTS_DB))
+    {
         Ok(store) => store,
         Err(error) => {
             crate::warn_unrecorded::<(), _>("open the environment store to prune", Err(error));

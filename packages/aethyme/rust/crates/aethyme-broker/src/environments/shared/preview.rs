@@ -7,7 +7,6 @@ use crate::environments::compile::{
 };
 use crate::environments::lifecycle::{Lifecycle, LifecycleError};
 use crate::environments::spec::{EnvironmentsFile, HostEnvironmentsFile};
-use std::io::{self};
 
 /// Compile the caller's checked-out declaration as a worktree-owned preview.
 /// Its distinct owner keeps its namespace and lifecycle separate from both the

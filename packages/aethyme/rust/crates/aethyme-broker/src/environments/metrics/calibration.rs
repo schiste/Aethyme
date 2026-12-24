@@ -1,6 +1,6 @@
 //! Footprints and the proposed pool limits.
 
-use super::{Calibration, MIN_SAMPLES, ProfileFootprint, host_memory_bytes};
+use super::{Calibration, MIN_SAMPLES, ProfileFootprint};
 use crate::environments::spec::{EnvironmentsFile, PoolScope};
 use std::collections::BTreeMap;
 

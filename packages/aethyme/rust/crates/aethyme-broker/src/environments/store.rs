@@ -17,8 +17,6 @@ use super::compile::{CompiledEnvironment, EnvironmentOwner};
 use crate::managed_services::ManagedServicePhase;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-#[cfg(test)]
-use std::path::Path;
 use std::path::PathBuf;
 
 mod annotations;

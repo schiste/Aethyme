@@ -44,7 +44,7 @@ pub(super) fn start_proxy() -> bool {
             return !retry;
         }
     };
-    let config = std::sync::Arc::new(super::proxy::ProxyConfig {
+    let config = std::sync::Arc::new(super::super::proxy::ProxyConfig {
         root,
         store_path,
         host_db,

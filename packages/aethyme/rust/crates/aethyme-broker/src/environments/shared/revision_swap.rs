@@ -6,7 +6,6 @@ use crate::environments::lifecycle::{Lifecycle, LifecycleError, UpOptions};
 use crate::environments::spec::HostEnvironmentsFile;
 use crate::environments::store::{EnvironmentPhase, StoreError};
 use serde_json::json;
-use std::io::{self};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 

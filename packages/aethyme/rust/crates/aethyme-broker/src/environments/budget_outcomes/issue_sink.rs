@@ -1,6 +1,6 @@
 //! The sink that files outcomes against a repository.
 
-use super::{OutcomeSink, RepositorySink, fingerprint};
+use super::{OutcomeSink, RepositorySink};
 
 impl RepositorySink<'_> {
     fn send(

@@ -76,6 +76,7 @@ pub use declaration::{is_worktree_subdirectory, output_of};
 use entries::cache_entries;
 pub use gc_inventory::gc_inventory;
 pub use holders::coalesce_wait;
+#[cfg(test)]
 pub(super) use holders::holder_path;
 pub use host_gc::{host_gc_evict, host_gc_inventory};
 pub(crate) use host_gc::{host_gc_evict_in, host_gc_inventory_in};

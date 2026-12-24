@@ -16,7 +16,7 @@ impl super::super::supervisor::SupervisorWork for LifecycleWork {
             crate::warn_unrecorded("sweep orphaned environments", lifecycle.sweep_orphans());
             crate::warn_unrecorded(
                 "park idle environments",
-                lifecycle.park_idle(super::activity::now_ms()),
+                lifecycle.park_idle(super::super::activity::now_ms()),
             );
             self.start_shared_sync(|| {
                 if let Ok((mut lifecycle, _)) = open("supervisor shared sync", false) {
@@ -30,7 +30,7 @@ impl super::super::supervisor::SupervisorWork for LifecycleWork {
                 self.last_sample = Some(std::time::Instant::now());
                 crate::warn_unrecorded(
                     "sample environment resources",
-                    lifecycle.sample_active(super::activity::now_ms()),
+                    lifecycle.sample_active(super::super::activity::now_ms()),
                 );
             }
             if self

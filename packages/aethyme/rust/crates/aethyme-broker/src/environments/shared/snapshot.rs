@@ -7,7 +7,6 @@ use crate::environments::compile::{
 use crate::environments::lifecycle::{Lifecycle, LifecycleError, export_commit};
 use crate::environments::spec::{EnvironmentsFile, HostEnvironmentsFile, SharedSpec};
 use crate::environments::{ENVIRONMENTS_FILE, parse_loaded};
-use std::io::{self};
 use std::path::{Path, PathBuf};
 
 impl Lifecycle {

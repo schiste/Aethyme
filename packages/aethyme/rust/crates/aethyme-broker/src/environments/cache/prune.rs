@@ -2,7 +2,7 @@
 
 use super::{
     PRUNE_INVENTORY_BUDGET, PRUNE_WAIT, PruneReport, TEMPLATE_ID_VARIABLE, TemplateKeep,
-    attach_prune_counters, budget_bytes, cache_gc_deadline, entries_in_use_until, repository_dir,
+    attach_prune_counters, budget_bytes, cache_gc_deadline, entries_in_use_until,
     template_prune_identity,
 };
 use crate::environments::exec::run_hook_in_directory_fd;

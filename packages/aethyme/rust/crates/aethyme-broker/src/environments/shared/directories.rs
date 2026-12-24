@@ -1,7 +1,6 @@
 //! Where a shared environment keeps its files.
 
 use super::SHARED_DIRECTORY;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Stable per (repository, name): the shared environment's identity and its

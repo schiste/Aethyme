@@ -8,7 +8,6 @@ use crate::environments::compile::EnvironmentOwner;
 use crate::environments::lifecycle::{Lifecycle, LifecycleError, UpOptions};
 use crate::environments::spec::HostEnvironmentsFile;
 use crate::environments::store::{EnvironmentPhase, EnvironmentRecord};
-use std::io::{self};
 use std::path::Path;
 use std::time::Duration;
 

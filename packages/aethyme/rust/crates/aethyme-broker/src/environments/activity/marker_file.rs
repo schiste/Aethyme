@@ -1,7 +1,6 @@
 //! Opening marker files without following replaced paths.
 
 use std::fs;
-use std::io::Read;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 

@@ -1,8 +1,7 @@
 //! Hooks run from an already-pinned directory.
 
 use super::{
-    DriverError, HOOK_OUTPUT_LIMIT, HookLog, HookOutcome, INHERITED_VARIABLES, command, io,
-    parse_receipt,
+    DriverError, HOOK_OUTPUT_LIMIT, HookLog, HookOutcome, INHERITED_VARIABLES, io, parse_receipt,
 };
 use std::collections::BTreeMap;
 #[cfg(any(target_os = "macos", target_os = "linux"))]

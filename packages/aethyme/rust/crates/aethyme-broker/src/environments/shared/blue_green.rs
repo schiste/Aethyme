@@ -8,7 +8,6 @@ use crate::environments::lifecycle::{Lifecycle, LifecycleError, UpOptions};
 use crate::environments::spec::HostEnvironmentsFile;
 use crate::environments::store::EnvironmentRecord;
 use serde_json::json;
-use std::io::{self};
 use std::path::Path;
 
 impl Lifecycle {

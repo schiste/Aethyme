@@ -1,10 +1,10 @@
 //! Opening and identifying the serving pointer file.
 
-use super::{ServingFileIdentity, io};
+use super::ServingFileIdentity;
 use std::fs::File;
 #[cfg(unix)]
 use std::fs::OpenOptions;
-use std::io::{self, Read};
+use std::io::{self};
 use std::path::Path;
 
 #[cfg(unix)]

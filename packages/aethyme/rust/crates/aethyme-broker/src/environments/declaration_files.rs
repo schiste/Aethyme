@@ -1,7 +1,7 @@
 //! Reading the repository and host environments files.
 
+use super::spec::{EnvironmentsFile, HostEnvironmentsFile};
 use super::{ENVIRONMENTS_FILE, HOST_ENVIRONMENTS_FILE, Loaded, parse_loaded};
-use spec::{EnvironmentsFile, HostEnvironmentsFile};
 use std::fs;
 use std::path::{Path, PathBuf};
 

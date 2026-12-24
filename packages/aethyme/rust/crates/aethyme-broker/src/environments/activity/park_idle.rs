@@ -3,7 +3,7 @@
 use super::{Idleness, MAX_PIN, now_ms, tighter};
 use std::time::Duration;
 
-impl super::lifecycle::Lifecycle {
+impl super::super::lifecycle::Lifecycle {
     /// Park every active environment that is idle at `now`. Returns the ids
     /// it parked; a park that fails is recorded on its environment.
     pub fn park_idle(

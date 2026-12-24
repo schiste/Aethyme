@@ -12,7 +12,7 @@
 //! printing one JSON object on a line starting with `AETHYME_RECEIPT `; the
 //! last such line wins.
 
-use super::logs::{LogRun, tail};
+use super::logs::LogRun;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;

@@ -4,7 +4,6 @@ use super::{SERVING_FILE, home, io, other_slot, owner_name};
 use crate::environments::compile::EnvironmentOwner;
 use crate::environments::lifecycle::{Lifecycle, LifecycleError};
 use crate::environments::spec::SharedSpec;
-use std::io::{self};
 
 impl Lifecycle {
     /// The serving slot's owner name.
@@ -39,7 +38,10 @@ impl Lifecycle {
         env_id: &str,
         alias: Option<&str>,
     ) -> Result<(), LifecycleError> {
-        let path = self.root.join(env_id).join(super::routes::ROUTE_ALIAS_FILE);
+        let path = self
+            .root
+            .join(env_id)
+            .join(super::super::routes::ROUTE_ALIAS_FILE);
         match alias {
             Some(alias) => {
                 std::fs::create_dir_all(self.root.join(env_id)).map_err(io)?;

@@ -2,7 +2,6 @@
 
 use super::{SWAP_MARKER, SWAP_MARKER_TTL_MS, SwapGuard, SwapOwner, io};
 use crate::environments::lifecycle::{LifecycleError, now_ms};
-use std::io::{self};
 use std::path::Path;
 
 /// Whether a live redeploy is swapping the environment. A marker left by a

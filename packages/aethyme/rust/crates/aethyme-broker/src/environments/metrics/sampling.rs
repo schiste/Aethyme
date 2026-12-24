@@ -73,7 +73,7 @@ pub fn sample(
     }
 }
 
-impl super::lifecycle::Lifecycle {
+impl super::super::lifecycle::Lifecycle {
     /// Sample every active environment once, from one shared process-table
     /// snapshot. Returns how many were sampled.
     pub fn sample_active(

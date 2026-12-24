@@ -120,7 +120,7 @@ pub(super) fn describe(lifecycle: &Lifecycle, record: &EnvironmentRecord) -> (Va
         variables.insert("AETHYME_ENV_NAMESPACE".into(), json!(namespace));
         variables.insert(
             "AETHYME_ENV_COMPOSE_PROJECT".into(),
-            json!(super::drivers::project_name(namespace)),
+            json!(super::super::drivers::project_name(namespace)),
         );
     }
     let mut text = format!(

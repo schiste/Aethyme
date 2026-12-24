@@ -1,6 +1,5 @@
 //! Writing proxy responses.
 
-use super::content_type;
 use crate::environments::routes::Route;
 use serde_json::json;
 use std::io::{self, Write};

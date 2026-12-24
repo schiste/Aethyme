@@ -229,7 +229,7 @@ pub(super) fn run_one(
                         pruned: Vec::new(),
                     }),
             };
-            if let Err(super::exec::DriverError::Preempted { reason, .. }) = &result {
+            if let Err(super::super::exec::DriverError::Preempted { reason, .. }) = &result {
                 state.status = Status::Waiting;
                 state.reason = Some(format!(
                     "stopped to yield: {reason}; builds again in the next window"

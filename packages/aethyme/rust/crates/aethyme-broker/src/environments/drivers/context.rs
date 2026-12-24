@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 impl DriverContext<'_> {
     /// The runtime log: what the started process prints.
     pub fn log(&self) -> PathBuf {
-        self.phase_log(super::logs::RUN_PHASE)
+        self.phase_log(super::super::logs::RUN_PHASE)
     }
 
     /// The log of one hook phase (`build`, `provision`, ...), beside the
@@ -20,8 +20,10 @@ impl DriverContext<'_> {
         } else {
             super::super::logs::RUN_PHASE
         };
-        self.directory
-            .join(super::logs::phase_file_name(&self.component.name, phase))
+        self.directory.join(super::super::logs::phase_file_name(
+            &self.component.name,
+            phase,
+        ))
     }
 
     pub fn vars(&self) -> BTreeMap<String, String> {

@@ -37,11 +37,11 @@ pub(super) fn attach_shared(
                 Duration::from_secs(options.wait_seconds),
             )
             .map_err(lifecycle_failure)?;
-        variables.extend(super::shared::consumer_variables(
+        variables.extend(super::super::shared::consumer_variables(
             &lifecycle.root,
             &name,
             &record,
-            Some(super::proxy::proxy_port()),
+            Some(super::super::proxy::proxy_port()),
         ));
     }
     for component in &mut snapshot.components {
@@ -173,7 +173,7 @@ pub(in crate::environments) fn run_shared(options: &Options) -> Result<Output, F
         _ => return Err(usage()),
     };
     let mut value = value;
-    value["schema"] = json!(super::cli::SHARED_SCHEMA);
+    value["schema"] = json!(super::super::cli::SHARED_SCHEMA);
     if let Some(warning) = warning {
         value["warning"] = json!(warning);
     }
