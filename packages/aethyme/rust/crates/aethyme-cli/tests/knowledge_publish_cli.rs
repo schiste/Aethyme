@@ -75,12 +75,18 @@ fn previews_confirms_and_leaves_approved_records_alone() {
 
     // The owner approves, then the wording changes under the record.
     let revision = applied["revision"].as_str().unwrap();
-    aethyme_graph_storage::knowledge::approve(&work, revision, &BTreeSet::from([id])).unwrap();
+    let ids = BTreeSet::from([id.clone()]);
+    aethyme_graph_storage::knowledge::approve(&work, revision, &ids).unwrap();
     std::fs::write(work.join("docs/rule.md"), "Builds run at once.\n").unwrap();
     git(&work, &["add", "-f", "docs", ".aethyme/knowledge"]);
     git(&work, &["commit", "-qm", "approved, then edited"]);
     let before = std::fs::read(&manifest).unwrap();
-    let blocked = publish(&work, &scratch, &["--allow-write"]);
+    // Unnamed, the changed record stays as approved.
+    let held = publish(&work, &scratch, &["--allow-write"]);
+    assert_eq!(held["result"]["needs_decision"][0]["id"], id.as_str());
+    assert_eq!(std::fs::read(&manifest).unwrap(), before);
+    // Naming it does not get an approved record reworded either.
+    let blocked = publish(&work, &scratch, &["--allow-write", "--refresh", &id]);
     assert_eq!(blocked["status"], "blocked", "{blocked}");
     assert_eq!(std::fs::read(&manifest).unwrap(), before);
 }

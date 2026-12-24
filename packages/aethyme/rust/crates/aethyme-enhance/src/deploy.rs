@@ -976,8 +976,8 @@ mod tests {
             };
             assert_eq!(action.action, expected, "{}", action.relative_path);
         }
-        // 1 AGENTS + README + 6 onboarding + 20 targets + settings = 29.
-        assert_eq!(actions.len(), 29);
+        // 1 AGENTS + README + 6 onboarding + 22 targets + settings = 31.
+        assert_eq!(actions.len(), 31);
 
         let codex_broker_reference =
             std::fs::read_to_string(repo.join(".codex/skills/aethyme/references/broker.md"))

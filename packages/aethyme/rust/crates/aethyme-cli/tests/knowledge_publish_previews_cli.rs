@@ -27,7 +27,7 @@ fn an_edited_preview_and_a_linked_preview_directory_are_refused() {
     let digest = preview["result"]["digest"].as_str().unwrap().to_owned();
     let saved = root.join(format!(".git/aethyme/knowledge-publish/{digest}.json"));
     let mut record: Value = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
-    record["selection"]["documents"][0]["title"] = json!("Another title");
+    record["kept"]["selection"]["documents"][0]["title"] = json!("Another title");
     std::fs::write(&saved, record.to_string()).unwrap();
     let confirm = ["--allow-write", "--confirm", &digest];
     assert_eq!(publish(&root, &scratch, &confirm)["status"], "stale");
