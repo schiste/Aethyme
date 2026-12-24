@@ -2,6 +2,10 @@
 
 use std::path::Path;
 
+use ra_ap_syntax::ast;
+use ra_ap_syntax::{AstNode, Edition, SourceFile};
+
+use super::rust_extract::visit;
 use super::*;
 
 pub(crate) struct RustPaths {
@@ -36,7 +40,7 @@ impl RustPaths {
             class: classify(path, Lang::Rust),
             lang: Lang::Rust,
             oid: [0; 20],
-            refs: extract_refs(path, Lang::Rust, &read(path)),
+            refs: declaration_refs(&read(path)),
         };
         // The parser recurses per nesting level, so it gets a deep stack.
         let files: Vec<MapFile> = rayon::ThreadPoolBuilder::new()
@@ -71,4 +75,32 @@ impl RustPaths {
         let (found, _) = self.model.resolve(&lookup, from, &reference);
         self.paths.get(*found.first()? as usize).map(String::as_str)
     }
+}
+
+/// The `mod`, `use` and `extern crate` items of a file, inline modules
+/// included. Function bodies are not walked: the linker never asks about the
+/// paths written in code, which are most of what a full extraction reads.
+fn declaration_refs(bytes: &[u8]) -> Vec<RawRef> {
+    if !nesting_within_limit(bytes) {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let tree = SourceFile::parse(&text, Edition::CURRENT).tree();
+    let mut refs = Vec::new();
+    let mut contexts: Vec<Vec<String>> = vec![Vec::new()];
+    let mut stack = vec![(tree.syntax().clone(), 0)];
+    while let Some((node, context)) = stack.pop() {
+        for child in node.children() {
+            if ast::ItemList::can_cast(child.kind()) {
+                stack.push((child, context));
+            } else if (ast::Module::can_cast(child.kind())
+                || ast::Use::can_cast(child.kind())
+                || ast::ExternCrate::can_cast(child.kind()))
+                && let Some(next) = visit(&child, &mut contexts, context, &mut refs)
+            {
+                stack.push((child, next));
+            }
+        }
+    }
+    refs
 }

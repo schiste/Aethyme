@@ -34,6 +34,23 @@ jobs:
           cd packages/aethyme/rust
           cargo run -q -p aethyme-graph-indexer --bin aethyme-graph-index -- \
             --repo-root "$corpus" --repo-name corpus --engine-version ci 2>&1 | sed 's/^/CORPUS:/'
+      - name: Time the linker, release build, before and after
+        if: always()
+        run: |
+          set -uo pipefail
+          git fetch -q --depth=1 origin 88e7c3221b1fdddf72e0cce1bea0b2e557b13a92
+          git worktree add -q "$RUNNER_TEMP/base" 88e7c3221b1fdddf72e0cce1bea0b2e557b13a92
+          here="$PWD"
+          for side in "$RUNNER_TEMP/base" "$here"; do
+            (cd "$side/packages/aethyme/rust" && CARGO_TARGET_DIR="$here/packages/aethyme/rust/target" \
+              cargo build -q --release -p aethyme-graph-indexer --bins)
+            bin="$here/packages/aethyme/rust/target/release"
+            rm -rf "$RUNNER_TEMP/timing"; mkdir -p "$RUNNER_TEMP/timing"
+            git archive HEAD packages/aethyme/rust | tar -x -C "$RUNNER_TEMP/timing"
+            "$bin/aethyme-graph-index" --repo-root "$RUNNER_TEMP/timing" --repo-name timing \
+              --engine-version ci --skip-link > "$RUNNER_TEMP/index.log" 2>&1
+            "$bin/aethyme-graph-link" --repo-root "$RUNNER_TEMP/timing" --json 2> "$RUNNER_TEMP/link.log" | sed "s|^|TIMING:$side:|"
+          done
       - name: Lint the indexer
         if: always()
         run: |

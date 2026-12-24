@@ -153,6 +153,17 @@ fn imports_through_source_roots_and_reexports_stay_linked() {
             "helper",
         ),
         (
+            "rust function re-exported under its module's name",
+            &[
+                ("src/lib.rs", "mod api;\nmod run;\npub use run::run;\n"),
+                ("src/api.rs", "use crate::run;\n"),
+                ("src/run.rs", "pub fn run() {}\n"),
+            ],
+            "src/api.rs",
+            "src/run.rs",
+            "run",
+        ),
+        (
             "rust workspace crate",
             &[
                 (

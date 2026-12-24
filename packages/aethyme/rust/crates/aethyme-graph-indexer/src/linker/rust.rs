@@ -21,7 +21,11 @@ impl GlobalSymbolIndex {
         if let Some(target) = target
             && (holder_path.is_empty() || Some(target) != holder)
         {
-            return self.files.get(target).cloned();
+            // A function may share the module's name; calls need it.
+            let mut functions =
+                holder.map_or_else(Vec::new, |holder| self.symbol_in(holder, name, seen));
+            functions.retain(|record| record.kind == NodeKind::Function);
+            return unique(functions).or_else(|| self.files.get(target).cloned());
         }
         if let Some(holder) = holder {
             // `a::Kind::Item`, with `Kind` an item of `a`, names no symbol.
