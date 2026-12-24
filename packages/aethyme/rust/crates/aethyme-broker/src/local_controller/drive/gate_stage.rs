@@ -8,7 +8,7 @@ pub(super) fn dispatch_succeeded(outcome: crate::OperationStatus) -> bool {
     outcome == crate::OperationStatus::Succeeded
 }
 
-fn require_fresh_native(job: &native_gates::Job) -> Result<(), ControllerError> {
+pub(super) fn require_fresh_native(job: &native_gates::Job) -> Result<(), ControllerError> {
     if job.state != "prepared" {
         return Err(ControllerError::DispatchHeld(format!(
             "native job {}",
