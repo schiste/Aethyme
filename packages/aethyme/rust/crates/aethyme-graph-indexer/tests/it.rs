@@ -21,8 +21,12 @@
 // did when each was a crate root, so each suite keeps a private copy.
 #![allow(clippy::duplicate_mod)]
 
+#[path = "calls_refresh.rs"]
+mod calls_refresh;
 #[path = "cli_binary.rs"]
 mod cli_binary;
+#[path = "config_values.rs"]
+mod config_values;
 #[path = "coverage.rs"]
 mod coverage;
 #[path = "declared_decisions.rs"]
@@ -31,6 +35,8 @@ mod declared_decisions;
 mod edge_production;
 #[path = "filesystem.rs"]
 mod filesystem;
+#[path = "link_bindings.rs"]
+mod link_bindings;
 #[path = "link_cli.rs"]
 mod link_cli;
 #[path = "linker.rs"]
@@ -43,11 +49,15 @@ mod pipeline;
 mod python_indexer;
 #[path = "query_cli.rs"]
 mod query_cli;
+#[path = "reference_resolution.rs"]
+mod reference_resolution;
 #[path = "relationships.rs"]
 mod relationships;
 #[path = "rust_indexer.rs"]
 mod rust_indexer;
 #[path = "surface_flow_indexer.rs"]
 mod surface_flow_indexer;
+#[path = "surface_rules.rs"]
+mod surface_rules;
 #[path = "typescript_indexer.rs"]
 mod typescript_indexer;

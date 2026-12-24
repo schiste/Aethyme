@@ -194,3 +194,61 @@ fn binary_rejects_relative_repo_root() {
         "expected an absolute-path complaint in stderr, got: {stderr}"
     );
 }
+
+fn git(root: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args(args)
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {args:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn mentions(directory: &Path, needle: &str) -> bool {
+    std::fs::read_dir(directory).unwrap().any(|entry| {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            mentions(&path, needle)
+        } else {
+            String::from_utf8_lossy(&std::fs::read(path).unwrap()).contains(needle)
+        }
+    })
+}
+
+/// The output names the commit it was built from only when the checkout
+/// matches that commit.
+#[test]
+fn binary_binds_output_to_head_only_when_the_checkout_is_clean() {
+    for dirty in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "src/cli.py", b"def hello(): pass\n");
+        write(tmp.path(), ".gitignore", b".aethyme/\n");
+        git(tmp.path(), &["init", "-q"]);
+        git(tmp.path(), &["add", "."]);
+        git(tmp.path(), &["commit", "-q", "-m", "one"]);
+        let head = git(tmp.path(), &["rev-parse", "HEAD"]);
+        if dirty {
+            write(tmp.path(), "untracked.py", b"");
+        }
+        let output = Command::new(bin_path())
+            .arg("--repo-root")
+            .arg(tmp.path().canonicalize().unwrap())
+            .args(["--repo-name", "testrepo", "--engine-version", "0.1.0"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(mentions(&tmp.path().join(".aethyme"), &head), !dirty);
+    }
+}

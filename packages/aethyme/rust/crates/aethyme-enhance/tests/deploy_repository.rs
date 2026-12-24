@@ -453,3 +453,51 @@ fn deploy_refuses_to_write_through_a_symlinked_target_directory() {
         "nothing may land outside the repository"
     );
 }
+
+#[test]
+fn verification_of_an_undeployed_repository_finds_every_target_absent() {
+    let repo = rust_repo("undeployed");
+    let results = verify(repo.path()).unwrap();
+    assert!(!is_ok(&results));
+    assert!(
+        results
+            .iter()
+            .all(|result| !result.exists && !result.matches_canonical),
+        "{results:?}"
+    );
+    let required = |path: &str| {
+        results
+            .iter()
+            .find(|result| result.relative_path == path)
+            .unwrap_or_else(|| panic!("{path} not verified"))
+            .required
+    };
+    assert!(required("AGENTS.md"));
+    assert!(!required("CLAUDE.md") || TARGETS.iter().any(|(path, _)| *path == "CLAUDE.md"));
+    for result in &results {
+        if result.relative_path.starts_with(".claude/") {
+            assert!(!result.required, "{}", result.relative_path);
+        }
+    }
+}
+
+#[test]
+fn verification_distinguishes_a_broken_settings_file_from_a_missing_hook() {
+    let repo = rust_repo("settings");
+    deploy(repo.path(), false).unwrap();
+    let hook = |repo: &Fixture| {
+        verify(repo.path())
+            .unwrap()
+            .into_iter()
+            .find(|result| result.relative_path.starts_with(SETTINGS_FILE))
+            .unwrap()
+    };
+    let wired = hook(&repo);
+    assert!(wired.exists && wired.matches_canonical);
+    repo.write(SETTINGS_FILE, "not json");
+    let broken = hook(&repo);
+    assert!(broken.exists && !broken.matches_canonical);
+    repo.write(SETTINGS_FILE, "{}\n");
+    let unwired = hook(&repo);
+    assert!(!unwired.exists && !unwired.matches_canonical);
+}

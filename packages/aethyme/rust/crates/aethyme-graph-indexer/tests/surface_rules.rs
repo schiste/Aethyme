@@ -11,7 +11,12 @@ use aethyme_graph_schema::NodeKind::{
 use aethyme_graph_storage::read_fragment;
 
 /// Index one repository holding `files` and return each file's named nodes.
-fn index(files: &[(&str, &str)]) -> (tempfile::TempDir, impl Fn(&str) -> BTreeSet<(NodeKind, String)>) {
+fn index(
+    files: &[(&str, &str)],
+) -> (
+    tempfile::TempDir,
+    impl Fn(&str) -> BTreeSet<(NodeKind, String)>,
+) {
     let temp = tempfile::tempdir().unwrap();
     for (relative, contents) in files {
         let path = temp.path().join(relative);
@@ -76,7 +81,10 @@ fn django_routes_middleware_and_rest_defaults() {
     ]);
     assert_has(
         &surfaces("app/urls.py"),
-        &[(RouteSurface, "route:admin/"), (RouteSurface, "route:^x\\'y$")],
+        &[
+            (RouteSurface, "route:admin/"),
+            (RouteSurface, "route:^x\\'y$"),
+        ],
     );
     let settings = surfaces("app/settings.py");
     assert_has(
@@ -145,7 +153,10 @@ fn deployment_configuration_names_proxies_and_auth_settings() {
             "destination: \"https://backend.example\"\nupstream: backend\n\
              AUTH_TOKEN: value\n# SECRET: commented\nplain: value\n",
         ),
-        ("netlify.toml", "from = \"/api/*\"\nto = \"/functions/api\"\n"),
+        (
+            "netlify.toml",
+            "from = \"/api/*\"\nto = \"/functions/api\"\n",
+        ),
     ]);
     let yaml = surfaces("deploy/app.env.yaml");
     assert_has(
@@ -156,7 +167,10 @@ fn deployment_configuration_names_proxies_and_auth_settings() {
             (CredentialOperation, "env:AUTH_TOKEN"),
         ],
     );
-    assert!(!yaml.iter().any(|(_, name)| name.contains("SECRET")), "{yaml:?}");
+    assert!(
+        !yaml.iter().any(|(_, name)| name.contains("SECRET")),
+        "{yaml:?}"
+    );
     assert_has(
         &surfaces("netlify.toml"),
         &[(ProxySurface, "/api/*"), (ProxySurface, "/functions/api")],
@@ -170,7 +184,10 @@ fn tests_that_exercise_auth_are_behavior_surfaces() {
             "tests/test_login.py",
             "def test_login_rejects():\n    pass\nasync def test_route_allows():\n    pass\n",
         ),
-        ("src/auth.test.ts", "describe(\"token expiry\", () => {});\n"),
+        (
+            "src/auth.test.ts",
+            "describe(\"token expiry\", () => {});\n",
+        ),
         ("tests/helpers.py", "AUTH = 1\n"),
         ("tests/test_math.py", "def test_add():\n    pass\n"),
     ]);
@@ -181,7 +198,10 @@ fn tests_that_exercise_auth_are_behavior_surfaces() {
             (BehaviorTestSurface, "test_route_allows"),
         ],
     );
-    assert_has(&surfaces("src/auth.test.ts"), &[(BehaviorTestSurface, "token expiry")]);
+    assert_has(
+        &surfaces("src/auth.test.ts"),
+        &[(BehaviorTestSurface, "token expiry")],
+    );
     assert_has(
         &surfaces("tests/helpers.py"),
         &[(BehaviorTestSurface, "auth behavior coverage")],

@@ -7,7 +7,8 @@ fn only_direct_calls_of_the_path_are_rewritten() {
     let source = "fn f() {\n    crate::a::old(1);\n    crate::a::old(crate::a::old(2));\n    \
                   let g = crate::a::old;\n    g(3);\n    x.old();\n    (h)(4);\n    \
                   // crate::a::old()\n    let s = \"crate::a::old()\";\n    m!(crate::a::old());\n}\n";
-    let (updated, count) = replace_rust_calls(source, "crate::a::old", "crate::b::new_one").unwrap();
+    let (updated, count) =
+        replace_rust_calls(source, "crate::a::old", "crate::b::new_one").unwrap();
     assert_eq!(count, 3);
     assert_eq!(
         updated,
@@ -36,7 +37,10 @@ fn paths_outside_the_crate_and_broken_source_are_refused() {
         ("crate::a", "crate::b-c"),
     ] {
         let error = replace_rust_calls("fn f() {}", from, to).unwrap_err();
-        assert!(error.contains("distinct crate-qualified paths"), "{from} {to}");
+        assert!(
+            error.contains("distinct crate-qualified paths"),
+            "{from} {to}"
+        );
     }
     let error = replace_rust_calls("fn f( {", "crate::a", "crate::b").unwrap_err();
     assert!(error.contains("parseable source"), "{error}");

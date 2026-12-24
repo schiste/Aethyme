@@ -64,7 +64,13 @@ fn scalars_are_read_from_json_yaml_and_toml() {
     assert_eq!(keys(root, "broken.json"), set(&[]));
     assert_eq!(
         keys(root, "app.yaml"),
-        set(&["server.handler", "server.quoted key", "server.dq", "server.esc", "top"])
+        set(&[
+            "server.handler",
+            "server.quoted key",
+            "server.dq",
+            "server.esc",
+            "top"
+        ])
     );
     assert_eq!(
         keys(root, "app.toml"),
@@ -82,7 +88,11 @@ fn a_value_naming_a_symbol_references_it() {
         "path.json",
         "{\"handler\": \"src/handlers.py#handle_request\"}\n",
     );
-    write(root, "dotted.yaml", "handler: src.handlers#handle_request\n");
+    write(
+        root,
+        "dotted.yaml",
+        "handler: src.handlers#handle_request\n",
+    );
     write(
         root,
         "not.yaml",
@@ -105,7 +115,7 @@ fn a_value_naming_a_symbol_references_it() {
             .unwrap()
             .edges()
             .iter()
-            .filter(|edge| edge.kind() == EdgeKind::References && edge.dst() == &handler)
+            .filter(|edge| edge.kind() == EdgeKind::References && edge.dst_id() == &handler)
             .count()
     };
     assert_eq!(references("path.json"), 1);
