@@ -28,6 +28,11 @@ impl DocsRegenerator {
     /// closing delimiters straddle the window produces no match — the
     /// regex simply fails on the truncated text.
     pub(super) fn extract_file_purpose(&self, file_path: &Path) -> Option<String> {
+        // The text ends up in a committed document, so a link is not
+        // followed to a file that may be outside the repository.
+        if file_path.is_symlink() {
+            return None;
+        }
         let content = read_first_lines(file_path, 20)?;
         let suffix = walk::py_suffix(file_path);
 

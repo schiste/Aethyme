@@ -11,6 +11,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 mod collect;
+mod contained;
 mod execute;
 mod file_patch;
 mod report;
@@ -156,8 +157,9 @@ mod tests {
         );
         assert!(patch.apply(None));
         assert_eq!(fs::read_to_string(&file_path).unwrap(), "new content");
-        // An absolute path ignores the repo root, as in the Python.
-        assert!(patch.apply(Some(Path::new("/nonexistent"))));
+        // With a repo root the path has to lie inside it.
+        assert!(patch.apply(Some(&tmp)));
+        assert!(!patch.apply(Some(Path::new("/nonexistent"))));
     }
 
     #[test]
@@ -544,5 +546,113 @@ mod tests {
             .add_patch(&tmp.join("a.md"), "one\n", "two\n", "link_fix")
             .unwrap();
         assert_eq!(patches.patches[index].file_path, PathBuf::from("a.md"));
+    }
+
+    // ── Containment ──────────────────────────────────────────────────
+
+    #[cfg(unix)]
+    fn rewrite(file_path: PathBuf, original: &str) -> FilePatch {
+        FilePatch::new(
+            file_path,
+            original.to_string(),
+            "new".to_string(),
+            "test_fix".to_string(),
+            RiskLevel::Low,
+        )
+    }
+
+    /// A repository and a sibling directory holding `keep.txt`.
+    #[cfg(unix)]
+    fn repo_and_outside(tag: &str) -> (PathBuf, PathBuf) {
+        let tmp = tmpdir(tag);
+        let (repo, outside) = (tmp.join("repo"), tmp.join("outside"));
+        fs::create_dir(&repo).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), "old").unwrap();
+        (repo, outside)
+    }
+
+    #[cfg(unix)]
+    fn kept(outside: &Path) -> String {
+        fs::read_to_string(outside.join("keep.txt")).unwrap()
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn apply_refuses_a_symlinked_target() {
+        let (repo, outside) = repo_and_outside("patch-link-file");
+        std::os::unix::fs::symlink(outside.join("keep.txt"), repo.join("link.txt")).unwrap();
+        let patch = rewrite(PathBuf::from("link.txt"), "old");
+        assert!(!patch.apply(Some(&repo)));
+        assert!(!rewrite(repo.join("link.txt"), "old").apply(None));
+        assert_eq!(kept(&outside), "old");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn apply_refuses_a_symlinked_parent_leaving_the_repository() {
+        let (repo, outside) = repo_and_outside("patch-link-parent");
+        std::os::unix::fs::symlink(&outside, repo.join("sub")).unwrap();
+        assert!(!rewrite(PathBuf::from("sub/keep.txt"), "old").apply(Some(&repo)));
+        assert!(!rewrite(PathBuf::from("sub/created.txt"), "").apply(Some(&repo)));
+        assert_eq!(kept(&outside), "old");
+        assert!(!outside.join("created.txt").exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn apply_refuses_a_parent_component_that_leaves_the_repository() {
+        let (repo, outside) = repo_and_outside("patch-dotdot");
+        assert!(!rewrite(PathBuf::from("../outside/keep.txt"), "old").apply(Some(&repo)));
+        assert!(!rewrite(PathBuf::from(".."), "").apply(Some(&repo)));
+        assert_eq!(kept(&outside), "old");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn apply_refuses_an_absolute_path_outside_the_root() {
+        let (repo, outside) = repo_and_outside("patch-abs-outside");
+        assert!(!rewrite(outside.join("keep.txt"), "old").apply(Some(&repo)));
+        assert_eq!(kept(&outside), "old");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn apply_accepts_in_repository_paths_through_an_aliased_root() {
+        let (repo, outside) = repo_and_outside("patch-alias");
+        let alias = outside.with_file_name("alias");
+        std::os::unix::fs::symlink(&repo, &alias).unwrap();
+        fs::write(repo.join("a.txt"), "old").unwrap();
+        fs::write(repo.join("b.txt"), "old").unwrap();
+        assert!(rewrite(repo.join("a.txt"), "old").apply(Some(&alias)));
+        assert!(rewrite(alias.join("b.txt"), "old").apply(Some(&repo)));
+        assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "new");
+        assert_eq!(fs::read_to_string(repo.join("b.txt")).unwrap(), "new");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn apply_creates_new_files_and_keeps_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let (repo, _) = repo_and_outside("patch-create");
+        assert!(rewrite(PathBuf::from("created.txt"), "").apply(Some(&repo)));
+        assert_eq!(fs::read_to_string(repo.join("created.txt")).unwrap(), "new");
+        let script = repo.join("run.sh");
+        fs::write(&script, "old").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(rewrite(PathBuf::from("run.sh"), "old").apply(Some(&repo)));
+        let mode = fs::metadata(&script).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o750);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_link_that_appears_after_the_check_is_not_opened() {
+        let (repo, outside) = repo_and_outside("patch-race");
+        let link = repo.join("late.txt");
+        std::os::unix::fs::symlink(outside.join("keep.txt"), &link).unwrap();
+        assert!(contained::read(&link).is_err());
+        assert!(contained::write(&link, "new").is_err());
+        assert_eq!(kept(&outside), "old");
     }
 }
