@@ -109,7 +109,7 @@ pub(super) fn build_literal_fallback(symbol: &str) -> Result<Vec<usize>, String>
 /// Count non-overlapping, boundary-delimited occurrences in a line. Counting
 /// occurrences instead of matching lines preserves the result when text is
 /// wrapped or unwrapped, and exposes a removal from a repeated declaration.
-fn literal_symbol_match_count(body: &str, symbol: &str, fallback: &[usize]) -> usize {
+pub(super) fn literal_symbol_match_count(body: &str, symbol: &str, fallback: &[usize]) -> usize {
     if symbol.is_empty() || !body.contains(symbol) {
         return 0;
     }

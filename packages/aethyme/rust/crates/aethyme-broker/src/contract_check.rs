@@ -112,6 +112,7 @@ use lexing::skip_ws;
 #[cfg(test)]
 use matcher::build_literal_fallback;
 use matcher::build_symbol_matcher;
+use matcher::literal_symbol_match_count;
 #[cfg(test)]
 #[cfg(test)]
 use matcher::literal_symbol_matches;
