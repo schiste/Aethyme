@@ -10,8 +10,6 @@ lock, so this is checked again immediately before removal.
 
 Area: `broker/cleanup.rs` and `cleanup_resolve.rs`.
 
-- Decide by whether the content is represented somewhere else, never by
-  whether the directory looks idle. A clean `git status` can hold unique work.
 - `finish cleanup --all-cleaned --apply` needs the digest of the plan you read.
   A stale digest is refused, and each item is revalidated before removal.
 - Claim the repository's worktree lifecycle lock before mutating checkouts. It

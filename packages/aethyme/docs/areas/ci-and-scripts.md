@@ -16,6 +16,8 @@ Area: `.aethyme/gates.toml`, `packages/aethyme/scripts/`.
   and two test workers.
 - A trigger added to `cargo-test` must also be added to `fast-guards`.
 - Every trigger glob must match a tracked file.
+- `oss-ci.yml` runs only on request, so a merge does not show that the suite
+  passed. Dispatch it on your branch when you need that.
 - Gate commands that use a database must suffix it with
   `$AETHYME_TEST_DB_SUFFIX`.
 - Broker production code has a ratchet on discarded results (`let _ =`).

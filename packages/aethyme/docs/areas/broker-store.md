@@ -15,11 +15,7 @@ Area: `store.rs`, `store/`, `schema.rs` (`.aethyme/broker.db`).
   least `meta.min_compatible_schema`. Raise `MIN_COMPATIBLE_SCHEMA` in the
   same change as a migration older writers cannot tolerate. New tables, indexes
   and nullable or defaulted columns do not need it.
-- Telemetry must not create or migrate a database: the post-command metric
-  writes only when one exists at exactly this binary's version.
 - The `events` table is append-only; the store offers no update or delete.
-- Tests that need a database of their own set `AETHYME_BROKER_DB` to an
-  absolute path.
 
 Proof: `tests/store.rs` and the tests in `schema.rs`, for example
 `an_older_binary_opens_a_newer_database_only_when_declared_compatible`.

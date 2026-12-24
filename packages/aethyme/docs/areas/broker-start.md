@@ -10,10 +10,6 @@ environment variable does. A session that already lives there can be re-entered.
 
 Area: `broker/lifecycle.rs` (start, adopt, reuse) and `start_reservation.rs`.
 
-- Without `--base`, the branch is cut from the fetched default branch, then the
-  local default branch, then `main` or `master`. `start` never fetches for that
-  choice, so upstream is only as fresh as the last fetch. Integration is never
-  a session base.
 - The repository-wide lifecycle lock covers only the cheap decisions. The slow
   `git worktree add` runs under a per-checkout reservation, so starts do not
   wait for each other. Do not move slow work back under the wide lock.

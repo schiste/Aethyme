@@ -4,8 +4,8 @@ Last Updated: 2026-12-24
 
 ## Adding or changing a verb or flag
 
-A new flag must be added to `FLAG_RULES` in `cli/flags.rs` for its subcommand,
-and to the usage text and `docs/reference/cli.md`; tests compare them, and help
+A new flag must be added to `FLAG_RULES` in `cli/flags.rs` for its subcommand
+and to the usage text; tests compare them with `docs/reference/cli.md`, and help
 text changes also move the CLI help snapshots.
 
 Area: `aethyme-broker/src/cli/`.
