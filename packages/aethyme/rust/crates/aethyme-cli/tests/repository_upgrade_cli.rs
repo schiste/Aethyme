@@ -2494,3 +2494,48 @@ fn recovery_refuses_temporary_files_it_did_not_write() {
     assert!(run(&repo, &recover).status.success());
     assert_eq!(git_status(&repo), "");
 }
+
+#[test]
+fn committed_markers_that_cannot_be_current_block_the_plan_with_the_reason() {
+    let temp = tmp_dir();
+    let repo = repository(temp.path());
+    let deployed = run(&repo, &["deploy"]);
+    assert!(deployed.status.success());
+    let marker = repo.join(".aethyme/repository.json");
+    let original = fs::read_to_string(&marker).unwrap();
+    let blockers = |contents: &str| {
+        fs::write(&marker, contents).unwrap();
+        commit_all(&repo, "rewrite the marker");
+        json(&run(&repo, &["upgrade", "plan", "--json"]))["blockers"].to_string()
+    };
+
+    let mut value: Value = serde_json::from_str(&original).unwrap();
+    value["applied_migrations"] = serde_json::json!([]);
+    let incomplete = blockers(&value.to_string());
+    assert!(
+        incomplete.contains("is incomplete: required migration"),
+        "{incomplete}"
+    );
+    value["schema_version"] = 99.into();
+    let newer = blockers(&value.to_string());
+    assert!(
+        newer.contains("schema 99 is newer than supported schema"),
+        "{newer}"
+    );
+    let garbage = blockers("not json\n");
+    assert!(
+        garbage.contains("is not a valid repository marker"),
+        "{garbage}"
+    );
+
+    // At the current schema a hand-edited policy is reported, not rewritten.
+    fs::write(&marker, &original).unwrap();
+    fs::write(repo.join("CLAUDE.md"), "# Entirely ours\n").unwrap();
+    commit_all(&repo, "hand-edit policy");
+    let plan = json(&run(&repo, &["upgrade", "plan", "--json"]));
+    let warnings = plan["warnings"].to_string();
+    assert!(
+        warnings.contains("customized policy CLAUDE.md is hand-edited"),
+        "{warnings}"
+    );
+}

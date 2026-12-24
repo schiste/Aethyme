@@ -70,6 +70,20 @@ impl Fixture {
         ]);
     }
 
+    /// The map is keyed by the repository's identity marker, which the first
+    /// session start writes.
+    fn register(&self) {
+        let (code, stdout, stderr) = self.run(&[
+            "broker",
+            "start",
+            "--task",
+            "read the map",
+            "--short-name",
+            "map",
+        ]);
+        assert_eq!(code, 0, "{stdout}\n{stderr}");
+    }
+
     /// Run `aethyme`: exit code, stdout, stderr.
     fn run(&self, args: &[&str]) -> (i32, String, String) {
         let output = isolated(aethyme_bin(), self.temporary.path(), &self.repo)
@@ -119,6 +133,7 @@ fn a_repository_without_a_map_says_how_one_gets_built() {
     let fixture = Fixture::new();
     fixture.write("a.py", "x = 1\n");
     fixture.publish("one");
+    fixture.register();
     let (code, stdout, stderr) = fixture.run(&["graph", "related", "a.py"]);
     assert_eq!(code, 0, "{stderr}");
     assert!(
@@ -142,6 +157,7 @@ fn importers_tests_and_docs_are_listed_and_capped() {
     fixture.write("tests/conftest.py", "import pytest\n");
     fixture.write("docs/core.md", "See `pkg/core.py`.\n");
     fixture.publish("one");
+    fixture.register();
     let (code, stdout, stderr) = fixture.run(&["broker", "advanced", "main-graph", "build"]);
     assert_eq!(code, 0, "{stdout}\n{stderr}");
 

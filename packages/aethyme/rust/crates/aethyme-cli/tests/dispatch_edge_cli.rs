@@ -246,3 +246,13 @@ fn navigation_commands_report_bad_usage_and_failures_apart() {
     );
     assert_eq!(code, 1, "{stderr}");
 }
+
+#[test]
+fn engine_analyses_are_dispatched_with_their_usage_errors() {
+    let temporary = tmp_dir();
+    for command in ["analyze", "facts"] {
+        let (code, _, stderr) = run(temporary.path(), &[command, "--no-such-flag"]);
+        assert_ne!(code, 0, "{command}: {stderr}");
+        assert!(!stderr.is_empty(), "{command}");
+    }
+}
