@@ -52,7 +52,7 @@ def history(path):
     for n in range(HISTORY):
         ident, pending = 1000 + n, n < PENDING
         state = "closed" if pending else "cleaned"
-        insert("sessions", {**session, "id": ident, "status": state, "cleanup_state": state, "origin": "spawned",
+        insert("sessions", {**session, "id": ident, "status": "cleaned", "cleanup_state": state, "origin": "spawned",
                             "worktree_path": f"{session['worktree_path']}-h{n}", "task": "history " * 250})
         insert("closed_checkout_cleanup_requests", {**request, "session_id": ident,
                "not_before_ms": now + 86_400_000, "completed_at_ms": None if pending else now})
