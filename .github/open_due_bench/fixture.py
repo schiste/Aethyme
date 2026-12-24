@@ -21,7 +21,7 @@ def fixture(root, binary):
            "GIT_AUTHOR_NAME": "b", "GIT_AUTHOR_EMAIL": "b@example.invalid",
            "GIT_COMMITTER_NAME": "b", "GIT_COMMITTER_EMAIL": "b@example.invalid"}
     (repo / ".aethyme").mkdir()
-    (repo / ".aethyme/config.toml").write_text("[cleanup]\nauto_remove = true\n")
+    (repo / ".aethyme/config.toml").write_text("[cleanup]\nauto_remove = true\n[worktrees]\nmax_checkouts = 0\n")
     (repo / ".gitignore").write_text(".aethyme/*\n!.aethyme/config.toml\n")
     for i in range(200):
         (repo / f"f{i}.txt").write_text("x\n" * 50)
