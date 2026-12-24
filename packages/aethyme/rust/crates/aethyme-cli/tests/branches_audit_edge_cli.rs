@@ -238,6 +238,11 @@ fn an_unreachable_remote_falls_back_to_tracking_refs_and_says_so() {
 fn a_remote_without_a_resolvable_head_uses_master_as_the_default() {
     let repo = Repo::new();
     git(&repo.work, &["push", "-q", "origin", "main:master"]);
+    // Leave the remote's HEAD dangling.
+    git(
+        &repo.bare,
+        &["config", "receive.denyDeleteCurrent", "ignore"],
+    );
     git(&repo.work, &["push", "-q", "origin", ":main"]);
     let report = repo.json(&repo.empty_gh(), &[]);
     assert_eq!(report["default_branch"], "master");

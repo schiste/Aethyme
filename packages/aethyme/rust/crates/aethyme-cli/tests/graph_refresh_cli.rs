@@ -1354,10 +1354,27 @@ fn text_surfaces_report_the_plan_execution_units_and_materialization() {
 
     // Nothing to write and a current store: executing the plan is a no-op.
     let settled = plan(&repo);
-    let store = repo.join(".aethyme/graph_store.redb");
-    let modified = fs::metadata(&store).unwrap().modified().unwrap();
-    execute_plan(&repo, settled["plan_sha256"].as_str().unwrap());
-    assert_eq!(fs::metadata(&store).unwrap().modified().unwrap(), modified);
+    assert_eq!(settled["changes"], serde_json::json!([]));
+    assert_eq!(settled["derived_store"]["action"], "none");
+    let executed: Value = serde_json::from_str(&success(run(
+        &repo,
+        &[
+            "graph",
+            "refresh",
+            "execute",
+            "--repo",
+            ".",
+            "--confirm",
+            settled["plan_sha256"].as_str().unwrap(),
+            "--json",
+        ],
+    )))
+    .unwrap();
+    assert_eq!(
+        executed["performance"]["fragment_application"]["bytes_written"],
+        0
+    );
+    assert_eq!(git(&repo, &["status", "--porcelain", "--", "app.py"]), "");
 
     let units = success(run(
         &repo,
@@ -1367,6 +1384,7 @@ fn text_surfaces_report_the_plan_execution_units_and_materialization() {
     assert!(units.contains("(1 item(s), coverage "), "{units}");
     assert!(units.contains("  app.py:"), "{units}");
 
+    let store = repo.join(".aethyme/graph_store.redb");
     fs::remove_file(&store).unwrap();
     let materialized = success(run(&repo, &["graph", "materialize", "--repo", "."]));
     assert!(materialized.starts_with("Graph store "), "{materialized}");
