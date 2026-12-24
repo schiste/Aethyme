@@ -1,12 +1,14 @@
-//! Git service layer: every git operation the broker performs, in one
-//! module, shelling out to the `git` binary. The measured need appeared
+//! Git service layer: most of the broker's git operations, shelling out to
+//! the `git` binary. The measured need appeared
 //! (323,258 Git processes in 13 hours on the busiest repository): a few
 //! read-only queries are answered in-process by `git_read`, with the program
 //! here as their fallback.
 //!
-//! No other broker code may run git directly. Keeping the surface here
-//! makes the broker's git contract auditable and testable against real
-//! throwaway repositories.
+//! Operations belong here, where they are tested against real throwaway
+//! repositories. It is not the only place git runs: other modules build their
+//! own command from `git_command` (the proven binary, hardened when the
+//! process asked for it) or a read-only listing command, and a few still
+//! spawn `git` by name.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -1360,8 +1362,8 @@ pub(crate) fn harden_git_for_this_process() {
 /// A [`Command`] for the `git` this process proved, rather than the one the
 /// ambient PATH happens to offer.
 ///
-/// Every direct spawn in this crate goes through here, including the ones
-/// whose subcommand no known wrapper touches. Routing only the sites that a
+/// Use this for a direct spawn, including one whose subcommand no known
+/// wrapper touches (a few older sites still name `git`). Routing only the sites that a
 /// wrapper is observed to intercept would be a list to maintain against
 /// wrappers nobody has written yet, and #178 is what that list costs when it
 /// falls behind: three call sites kept `Command::new("git")` after #176

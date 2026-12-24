@@ -155,10 +155,10 @@
       "title": "Shared path claims, advisory leases and concurrent edits"
     },
     {
-      "first": 57,
+      "first": 64,
       "id": "document_context_ZD3T4EMJGS",
       "language": "en",
-      "last": 74,
+      "last": 97,
       "path": "packages/aethyme/docs/architecture/knowledge-service.md",
       "references": [
         "brief"
@@ -167,10 +167,10 @@
       "title": "Automatic task context and agent hooks"
     },
     {
-      "first": 366,
+      "first": 369,
       "id": "document_curation_KQY1T8P9E4",
       "language": "en",
-      "last": 406,
+      "last": 409,
       "path": "packages/aethyme/docs/architecture/knowledge-service.md",
       "references": [
         "brief"
@@ -179,10 +179,10 @@
       "title": "Publish and refresh a selection of public source passages"
     },
     {
-      "first": 445,
+      "first": 448,
       "id": "document_brief_ENQ11Y6KJY",
       "language": "en",
-      "last": 458,
+      "last": 461,
       "path": "packages/aethyme/docs/architecture/knowledge-service.md",
       "references": [
         "curation"
@@ -498,11 +498,11 @@
       "title": "Interpret precision, recall and grounding in Timing and quality"
     },
     {
-      "first": 76,
+      "first": 160,
       "home": "agent-experience",
       "id": "document_hook-refresh_CHG2Q6A7WY",
       "language": "en",
-      "last": 89,
+      "last": 169,
       "path": "packages/aethyme/docs/architecture/knowledge-service.md",
       "references": [
         "context"
@@ -511,11 +511,11 @@
       "title": "When hook context is replaced, appended or suppressed"
     },
     {
-      "first": 91,
+      "first": 190,
       "home": "quality",
       "id": "document_context-delivery_54273QWNH2",
       "language": "en",
-      "last": 105,
+      "last": 207,
       "path": "packages/aethyme/docs/architecture/knowledge-service.md",
       "references": [
         "hook-refresh"
@@ -524,11 +524,11 @@
       "title": "Measure emitted context and diagnose missing hook deliveries"
     },
     {
-      "first": 475,
+      "first": 478,
       "home": "delivery",
       "id": "document_review-signature_HTXBKD5V98",
       "language": "en",
-      "last": 484,
+      "last": 487,
       "path": "packages/aethyme/docs/architecture/knowledge-service.md",
       "references": [
         "editorial-service"
@@ -537,11 +537,11 @@
       "title": "Verify the detached human approval statement and signer"
     },
     {
-      "first": 488,
+      "first": 491,
       "home": "agent-experience",
       "id": "document_domain-selection_9D160QGEQB",
       "language": "en",
-      "last": 495,
+      "last": 498,
       "path": "packages/aethyme/docs/architecture/knowledge-service.md",
       "references": [
         "curation"
@@ -693,7 +693,7 @@
       "first": 7,
       "id": "document_area-agent-hooks_61N3Z4VD05",
       "language": "en",
-      "last": 26,
+      "last": 33,
       "path": "packages/aethyme/docs/areas/agent-hooks.md",
       "references": [],
       "slug": "area-agent-hooks",
@@ -740,20 +740,20 @@
       "title": "Remove a worktree by represented content, not idleness"
     },
     {
-      "first": 1328,
+      "first": 1330,
       "id": "document_area-start-base_94BMEKFJ8W",
       "language": "en",
-      "last": 1338,
+      "last": 1340,
       "path": "packages/aethyme/docs/guides/broker-workflows.md",
       "references": [],
       "slug": "area-start-base",
       "title": "Base of a new session branch"
     },
     {
-      "first": 290,
+      "first": 296,
       "id": "document_area-live-database_6VY5PB4P1C",
       "language": "en",
-      "last": 302,
+      "last": 308,
       "path": "packages/aethyme/docs/guides/testing.md",
       "references": [],
       "slug": "area-live-database",

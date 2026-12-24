@@ -51,3 +51,5 @@ mod non_code;
 mod sub_symbols;
 #[path = "types.rs"]
 mod types;
+#[path = "variant_order.rs"]
+mod variant_order;

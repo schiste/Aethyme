@@ -1,13 +1,13 @@
 //! What an automatic session close records, and what it tells the agent.
 //!
-//! The broker closes an open session without `finish` in two lanes, both in
-//! `Broker::try_close_session_inner`: the landed lane (the session's work is
-//! proven on the fetched default branch, its checkout is clean and nothing
-//! runs for it; earliest after `session_merged_after_hours` when every
-//! recorded pull request merged) and the abandonment window
-//! (`session_abandoned_after_hours`). Either close is the state transition a
-//! successful `finish` makes: nothing is deleted, the checkout waits out its
-//! closed-checkout grace and automatic removal judges it on its own proofs.
+//! The broker closes an open session without `finish` in four lanes, all
+//! through `Broker::try_close_session_inner` (`SessionCloseLane`):
+//! abandonment (`session_abandoned_after_hours`), landed (the work is proven
+//! on the fetched default branch), merged pull request and no work. A close
+//! is the state transition a successful `finish` makes, and each lane then
+//! tries to retire the checkout: in the same pass when the caller has time
+//! for it, otherwise through the retirement lane. Uncommitted work is
+//! snapshotted before removal; ignored files are not kept.
 //!
 //! An agent that comes back to such a session must learn why it is closed
 //! and how to continue, instead of a bare refusal. This module owns the
