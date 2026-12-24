@@ -96,7 +96,7 @@ fn verify_of_a_fresh_deployment_summarizes_and_records_it() {
     }
     assert!(!result.stdout.contains("Override freshness"));
     assert!(repo
-        .read(".aethyme/logs/experience.jsonl")
+        .read(".aethyme/generated/experience-telemetry.jsonl")
         .contains("enhance.verify"));
     assert!(repo
         .path()

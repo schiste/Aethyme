@@ -142,7 +142,7 @@ fn compiling_skills_writes_the_files_and_records_them() {
         .path()
         .join(".aethyme/generated/onboarding.json")
         .is_file());
-    let log = repo.read(".aethyme/logs/experience.jsonl");
+    let log = repo.read(".aethyme/generated/experience-telemetry.jsonl");
     assert!(log.contains("repo.compile-skills"), "{log}");
 }
 
@@ -215,7 +215,7 @@ fn an_override_path_that_is_a_directory_cannot_be_overwritten() {
 }
 
 fn log(repo: &Scratch) -> String {
-    repo.read(".aethyme/logs/experience.jsonl")
+    repo.read(".aethyme/generated/experience-telemetry.jsonl")
 }
 
 #[test]
@@ -255,14 +255,22 @@ fn a_wrapper_invocation_that_fails_to_parse_leaves_a_note() {
 #[test]
 fn an_unwritable_event_log_is_a_runtime_error() {
     let repo = Scratch::new("log-blocked");
-    repo.write(".aethyme/logs", "a file");
+    repo.write(".aethyme/generated/experience-telemetry.jsonl/x", "");
     fails(
         &["record-wrapper-invocation", repo.arg(), "--wrapper", "x"],
         1,
         "logs",
     );
-    fails(&["validate-agents-overrides", repo.arg()], 1, "logs");
-    fails(&["init-agents-overrides", repo.arg()], 1, "logs");
+    fails(
+        &["validate-agents-overrides", repo.arg()],
+        1,
+        "experience-telemetry.jsonl",
+    );
+    fails(
+        &["init-agents-overrides", repo.arg()],
+        1,
+        "experience-telemetry.jsonl",
+    );
 }
 
 #[test]
