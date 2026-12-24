@@ -67,5 +67,8 @@ pub fn session(root: &Path, repo: &Path) -> (Broker, i64, PathBuf) {
         .unwrap()
         .into_broker();
     let id = broker.adopt(&worktree, None).unwrap().id;
+    // Adopting refreshes the default branch: put the tracking ref behind again
+    // so the fetch under test has a ref to move.
+    git(repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
     (broker, id, worktree)
 }
