@@ -35,18 +35,45 @@
 //! partial; a partial measurement warns ("function count may be low") and never
 //! blocks, because a count that may be low cannot prove a violation either way.
 
+use crate::review_trigger::path_matches;
+use serde::{Deserialize, Serialize};
 use std::io::Write as _;
 use std::path::Path;
 use std::process::Stdio;
 
-use serde::{Deserialize, Serialize};
-
-use crate::review_trigger::path_matches;
-
+mod blobs;
+mod defaults;
+mod evaluate;
+mod excluded;
+mod measure;
+mod messages;
+mod policy;
+mod push;
 mod rust;
+mod session;
+
+use blobs::git_text;
+use blobs::measure_source;
+#[cfg(test)]
+use blobs::parse_batch;
+use blobs::read_blobs;
+use defaults::default_functions_level;
+use defaults::default_lines_level;
+use defaults::default_max_functions;
+use defaults::default_max_lines;
+pub use evaluate::evaluate;
+use excluded::classification_excludes;
+pub use excluded::default_excluded;
+pub use measure::measure_change;
+use measure::record_outcome;
+pub(crate) use push::check;
+pub(crate) use push::enforce_before_push;
+#[cfg(test)]
+use session::stacked_compare_ref;
 
 /// The default function limit per code file.
 pub const DEFAULT_MAX_FUNCTIONS: u64 = 4;
+
 /// The default line limit per code file, in code lines.
 pub const DEFAULT_MAX_LINES: u64 = 400;
 
@@ -91,153 +118,6 @@ pub struct FileRulesPolicy {
     pub configured: bool,
 }
 
-fn default_max_functions() -> u64 {
-    DEFAULT_MAX_FUNCTIONS
-}
-fn default_functions_level() -> FileRuleLevel {
-    FileRuleLevel::Error
-}
-fn default_max_lines() -> u64 {
-    DEFAULT_MAX_LINES
-}
-fn default_lines_level() -> FileRuleLevel {
-    FileRuleLevel::Warning
-}
-
-impl Default for FileRulesPolicy {
-    fn default() -> Self {
-        Self {
-            max_functions: DEFAULT_MAX_FUNCTIONS,
-            functions_level: FileRuleLevel::Error,
-            max_lines: DEFAULT_MAX_LINES,
-            lines_level: FileRuleLevel::Warning,
-            rust: false,
-            exclude_paths: Vec::new(),
-            classification_excludes: Vec::new(),
-            configured: false,
-        }
-    }
-}
-
-impl FileRulesPolicy {
-    /// Parse the policy out of a whole `.aethyme/config.toml`, strictly: no
-    /// file or no table is the default; an unknown key or invalid value is an
-    /// error.
-    pub fn parse_strict(text: Option<&str>) -> Result<Self, String> {
-        let Some(text) = text else {
-            return Ok(Self::default());
-        };
-        let value: toml::Value = text
-            .parse()
-            .map_err(|error| format!("invalid .aethyme/config.toml: {error}"))?;
-        let review = value.get("review");
-        let mut policy = match review.and_then(|review| review.get("file_rules")) {
-            Some(table) => {
-                let mut policy: Self = table.clone().try_into().map_err(|error| {
-                    format!("invalid {FILE_RULES_TABLE} in .aethyme/config.toml: {error}")
-                })?;
-                policy.configured = true;
-                policy
-            }
-            None => Self::default(),
-        };
-        if policy.max_functions == 0 || policy.max_lines == 0 {
-            return Err(format!(
-                "invalid {FILE_RULES_TABLE} in .aethyme/config.toml: max_functions and \
-                 max_lines must be above zero"
-            ));
-        }
-        policy.classification_excludes = classification_excludes(review);
-        Ok(policy)
-    }
-
-    /// The policy `broker push` and `broker submit` apply. The policy is read
-    /// from the default branch, so refusing on an invalid table would refuse
-    /// every push, including the one that fixes it. An invalid table is a
-    /// loud warning instead: every key that parses keeps its value, every key
-    /// that does not (and every unknown key) falls back to its default, and
-    /// the warning names the parse error.
-    pub fn from_config_text(text: Option<&str>) -> (Self, Option<String>) {
-        let error = match Self::parse_strict(text) {
-            Ok(policy) => return (policy, None),
-            Err(error) => error,
-        };
-        let value: Option<toml::Value> = text.and_then(|text| text.parse().ok());
-        let review = value.as_ref().and_then(|value| value.get("review"));
-        let table = review.and_then(|review| review.get("file_rules"));
-        let mut policy = Self {
-            configured: table.is_some(),
-            classification_excludes: classification_excludes(review),
-            ..Self::default()
-        };
-        let get = |key: &str| table.and_then(|table| table.get(key)).cloned();
-        let limit = |key: &str| {
-            get(key)
-                .and_then(|value| value.as_integer())
-                .and_then(|value| u64::try_from(value).ok())
-                .filter(|value| *value > 0)
-        };
-        let level = |key: &str| get(key).and_then(|value| value.try_into::<FileRuleLevel>().ok());
-        if let Some(value) = limit("max_functions") {
-            policy.max_functions = value;
-        }
-        if let Some(value) = limit("max_lines") {
-            policy.max_lines = value;
-        }
-        if let Some(value) = level("functions_level") {
-            policy.functions_level = value;
-        }
-        if let Some(value) = level("lines_level") {
-            policy.lines_level = value;
-        }
-        if let Some(value) = get("rust").and_then(|value| value.as_bool()) {
-            policy.rust = value;
-        }
-        if let Some(paths) = get("exclude_paths").and_then(|value| value.try_into().ok()) {
-            policy.exclude_paths = paths;
-        }
-        (
-            policy,
-            Some(format!(
-                "{error}; keys that could not be read use their defaults until the table is \
-                 fixed"
-            )),
-        )
-    }
-
-    /// Whether neither rule measures anything.
-    pub fn is_off(&self) -> bool {
-        self.functions_level == FileRuleLevel::Off && self.lines_level == FileRuleLevel::Off
-    }
-
-    /// Whether `path` is checked: a supported language, not excluded.
-    pub fn applies_to(&self, path: &str) -> bool {
-        (aethyme_quality::code_shape_scan::is_supported(Path::new(path))
-            || (rust::enabled(self.rust) && rust::supported(path)))
-            && !default_excluded(path)
-            && !self
-                .exclude_paths
-                .iter()
-                .chain(&self.classification_excludes)
-                .any(|pattern| path_matches(pattern, path))
-    }
-}
-
-fn classification_excludes(review: Option<&toml::Value>) -> Vec<String> {
-    review
-        .and_then(|review| review.get("classification"))
-        .and_then(|table| table.get("exclude_paths"))
-        .and_then(toml::Value::as_array)
-        .map(|paths| {
-            paths
-                .iter()
-                .filter_map(toml::Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 /// Directories whose files are never checked: tests, generated and vendored
 /// code, build output, fixtures and migrations.
 const EXCLUDED_DIRECTORIES: &[&str] = &[
@@ -262,40 +142,6 @@ const EXCLUDED_DIRECTORIES: &[&str] = &[
     "__fixtures__",
     "migrations",
 ];
-
-/// Whether a path is left out by default: in an [`EXCLUDED_DIRECTORIES`]
-/// directory, a test, story or mock file (`*.test.*`, `*.spec.*`,
-/// `*.stories.*`, `*.mock.*`, Python `test_*.py`, `*_test.py`,
-/// `conftest.py`), a declaration file (`*.d.ts` and its module twins), a
-/// minified bundle (`*.min.js`) or generated code (`*.generated.*`, protobuf
-/// `*_pb2.py` and `*_pb2_grpc.py`).
-pub fn default_excluded(path: &str) -> bool {
-    let mut segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    let Some(name) = segments.pop() else {
-        return true;
-    };
-    if segments
-        .iter()
-        .any(|segment| EXCLUDED_DIRECTORIES.contains(segment))
-    {
-        return true;
-    }
-    [".test.", ".spec.", ".generated.", ".stories.", ".mock."]
-        .iter()
-        .any(|marker| name.contains(marker))
-        || [
-            ".d.ts",
-            ".d.mts",
-            ".d.cts",
-            ".min.js",
-            "_pb2.py",
-            "_pb2_grpc.py",
-        ]
-        .iter()
-        .any(|suffix| name.ends_with(suffix))
-        || (name.ends_with(".py")
-            && (name.starts_with("test_") || name.ends_with("_test.py") || name == "conftest.py"))
-}
 
 /// Which rule a finding is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -371,513 +217,16 @@ pub struct FileSample {
     pub head: FileMeasure,
 }
 
-/// Judge one change. Pure: the caller measured every file.
-pub fn evaluate(policy: &FileRulesPolicy, samples: &[FileSample]) -> Vec<FileRuleFinding> {
-    let mut findings = Vec::new();
-    for sample in samples {
-        let finding = |rule, severity, base: Option<u64>, head, limit, partial| FileRuleFinding {
-            path: sample.path.clone(),
-            old_path: sample.old_path.clone(),
-            rule,
-            severity,
-            base,
-            head,
-            limit,
-            partial,
-        };
-        let base_partial = sample.base.is_some_and(|base| base.partial);
-        // Only a file that is new or grew is reported at all: a file the
-        // change touched but did not enlarge is grandfathered, warnings too.
-        let functions_grew = sample
-            .base
-            .is_none_or(|base| sample.head.functions > base.functions);
-        let lines_grew = sample
-            .base
-            .is_none_or(|base| sample.head.lines > base.lines);
-        if policy.functions_level != FileRuleLevel::Off {
-            let base = sample.base.map(|base| base.functions);
-            let head = sample.head.functions;
-            let violates = head > policy.max_functions && functions_grew;
-            if sample.head.partial && (functions_grew || lines_grew) {
-                // A count that may be low proves nothing: warn, never block.
-                findings.push(finding(
-                    FileRule::Functions,
-                    FileRuleLevel::Warning,
-                    base,
-                    head,
-                    policy.max_functions,
-                    true,
-                ));
-            } else if violates && base_partial {
-                findings.push(finding(
-                    FileRule::Functions,
-                    FileRuleLevel::Warning,
-                    base,
-                    head,
-                    policy.max_functions,
-                    true,
-                ));
-            } else if violates && !sample.head.partial {
-                findings.push(finding(
-                    FileRule::Functions,
-                    policy.functions_level,
-                    base,
-                    head,
-                    policy.max_functions,
-                    false,
-                ));
-            }
-        }
-        if policy.lines_level != FileRuleLevel::Off
-            && sample.head.lines > policy.max_lines
-            && lines_grew
-        {
-            let partial = sample.head.partial || base_partial;
-            let severity = if policy.lines_level == FileRuleLevel::Error && !partial {
-                FileRuleLevel::Error
-            } else {
-                FileRuleLevel::Warning
-            };
-            findings.push(finding(
-                FileRule::Lines,
-                severity,
-                sample.base.map(|base| base.lines),
-                sample.head.lines,
-                policy.max_lines,
-                sample.head.partial,
-            ));
-        }
-    }
-    findings
-}
-
-impl FileRuleReport {
-    fn describe(finding: &FileRuleFinding) -> String {
-        let unit = match finding.rule {
-            FileRule::Functions => "functions",
-            FileRule::Lines => "code lines",
-        };
-        let counts = match finding.base {
-            None => format!("new file, {} {unit}", finding.head),
-            Some(base) => format!("{base} -> {} {unit}", finding.head),
-        };
-        let renamed = finding
-            .old_path
-            .as_deref()
-            .map_or(String::new(), |old| format!(" (renamed from {old})"));
-        format!(
-            "{}{renamed}: {counts} (limit {})",
-            finding.path, finding.limit
-        )
-    }
-
-    /// Why the change is refused, naming every blocking file.
-    pub fn refusal_message(&self) -> String {
-        let blocking: Vec<&FileRuleFinding> = self
-            .findings
-            .iter()
-            .filter(|finding| finding.severity == FileRuleLevel::Error)
-            .collect();
-        let mut message = format!(
-            "{} code file(s) exceed the {FILE_RULES_TABLE} limits (max_functions = {}, \
-             max_lines = {}), and each is new in this change or grew:",
-            blocking.len(),
-            self.max_functions,
-            self.max_lines
-        );
-        for finding in blocking {
-            message.push_str("\n  - ");
-            message.push_str(&Self::describe(finding));
-        }
-        message.push_str(&format!(
-            "\nSplit each file into modules of at most {} functions; a file that was already \
-             over the limit only needs to not grow. Functions are top-level functions, \
-             function-valued top-level variables and top-level class methods. Configure under \
-             {FILE_RULES_TABLE} in .aethyme/config.toml.",
-            self.max_functions
-        ));
-        message
-    }
-
-    /// One human line per warning, without a leading `Warning:`.
-    pub fn warning_lines(&self) -> Vec<String> {
-        let findings = self
-            .findings
-            .iter()
-            .filter(|finding| finding.severity == FileRuleLevel::Warning)
-            .map(|finding| match (finding.rule, finding.partial) {
-                (FileRule::Functions, true) => format!(
-                    "{} could not be fully parsed; function count may be low ({} counted, \
-                     limit {}). {FILE_RULES_TABLE} did not block it.",
-                    finding.path, finding.head, finding.limit
-                ),
-                (FileRule::Functions, false) => format!(
-                    "{}; split it into modules of at most {} functions ({FILE_RULES_TABLE}).",
-                    Self::describe(finding),
-                    finding.limit
-                ),
-                (FileRule::Lines, _) => format!(
-                    "{} has {} code lines, over {FILE_RULES_TABLE} max_lines = {}; it may be \
-                     too long, consider splitting it.",
-                    finding.path, finding.head, finding.limit
-                ),
-            });
-        self.notices.iter().cloned().chain(findings).collect()
-    }
-
-    /// A report for a change that could not be measured: nothing enforced.
-    pub fn unmeasured(policy: &FileRulesPolicy, head: &str, reason: &str) -> Self {
-        Self {
-            max_functions: policy.max_functions,
-            functions_level: policy.functions_level,
-            max_lines: policy.max_lines,
-            lines_level: policy.lines_level,
-            configured: policy.configured,
-            base: String::new(),
-            head: head.to_string(),
-            files_checked: 0,
-            files_skipped: 0,
-            files_partial: 0,
-            blocked: false,
-            measured: false,
-            findings: Vec::new(),
-            notices: vec![format!(
-                "could not measure {FILE_RULES_TABLE} ({reason}); not enforced for this change."
-            )],
-        }
-    }
-}
-
-/// Measure the change `merge-base(base_ref, head)..head` in `root`.
-pub fn measure_change(
-    root: &Path,
-    base_ref: &str,
-    head: &str,
-    policy: &FileRulesPolicy,
-) -> Result<FileRuleReport, String> {
-    let _span = crate::phase_telemetry::span("file_rules_measure");
-    let base = git_text(root, &["merge-base", base_ref, head])?
-        .trim()
-        .to_string();
-    let changed = {
-        let _span = crate::phase_telemetry::span("file_rules_diff");
-        // A lenient similarity and a high rename limit, so a moved and lightly
-        // edited file keeps its base and is not judged as new.
-        let numstat = git_text(
-            root,
-            &[
-                "-c",
-                RENAME_LIMIT,
-                "diff",
-                "--numstat",
-                "-z",
-                RENAME_SIMILARITY,
-                &format!("{base}..{head}"),
-            ],
-        )?;
-        crate::parse_numstat_z(&numstat)
-    };
-    let (checked, skipped): (Vec<_>, Vec<_>) = changed
-        .into_iter()
-        .partition(|file| policy.applies_to(&file.path) && !file.path.contains('\n'));
-    let mut specs = Vec::new();
-    for file in &checked {
-        let old = file.old_path.as_deref().unwrap_or(&file.path);
-        specs.push(format!("{head}:{}", file.path));
-        specs.push(format!("{base}:{old}"));
-    }
-    let blobs = {
-        let _span = crate::phase_telemetry::span("file_rules_read");
-        read_blobs(root, &specs)?
-    };
-    let mut samples = Vec::new();
-    let mut notices = Vec::new();
-    {
-        let _span = crate::phase_telemetry::span("file_rules_parse");
-        let rust_measured = rust::enabled(policy.rust);
-        for (file, pair) in checked.iter().zip(blobs.chunks(2)) {
-            // Missing at the head: the change deleted it.
-            let Some(head_source) = &pair[0] else {
-                continue;
-            };
-            if head_source.len() > MAX_MEASURED_BYTES {
-                notices.push(format!(
-                    "{} is over 1 MiB; {FILE_RULES_TABLE} did not measure it.",
-                    file.path
-                ));
-                continue;
-            }
-            let old = file.old_path.as_deref().unwrap_or(&file.path);
-            samples.push(FileSample {
-                path: file.path.clone(),
-                old_path: file.old_path.clone(),
-                base: pair[1]
-                    .as_ref()
-                    .map(|source| measure_source(old, source, rust_measured)),
-                head: measure_source(&file.path, head_source, rust_measured),
-            });
-        }
-    }
-    let findings = evaluate(policy, &samples);
-    let report = FileRuleReport {
-        max_functions: policy.max_functions,
-        functions_level: policy.functions_level,
-        max_lines: policy.max_lines,
-        lines_level: policy.lines_level,
-        configured: policy.configured,
-        base,
-        head: head.to_string(),
-        files_checked: samples.len() as u64,
-        files_skipped: (skipped.len() + notices.len()) as u64,
-        files_partial: samples.iter().filter(|s| s.head.partial).count() as u64,
-        blocked: findings.iter().any(|f| f.severity == FileRuleLevel::Error),
-        measured: true,
-        findings,
-        notices,
-    };
-    record_outcome(&report);
-    Ok(report)
-}
-
-/// Counters for the command's metric line; no paths.
-fn record_outcome(report: &FileRuleReport) {
-    let count = |severity| {
-        report
-            .findings
-            .iter()
-            .filter(|finding| finding.severity == severity)
-            .count()
-    };
-    crate::phase_telemetry::attach(
-        "file_rules",
-        serde_json::json!({
-            "files_checked": report.files_checked,
-            "files_skipped": report.files_skipped,
-            "files_partial": report.files_partial,
-            "blocked": count(FileRuleLevel::Error),
-            "warned": count(FileRuleLevel::Warning),
-            "unmeasured": u64::from(!report.measured),
-        }),
-    );
-}
-
 /// Files larger than this at the head are skipped with a notice: minified or
 /// generated code the default excludes missed, not worth parsing per push.
 const MAX_MEASURED_BYTES: usize = 1024 * 1024;
+
 /// Rename detection: a moved file that kept at least 30% of its content keeps
 /// its base.
 const RENAME_SIMILARITY: &str = "-M30%";
+
 /// High enough that a large refactor still detects its renames.
 const RENAME_LIMIT: &str = "diff.renameLimit=20000";
-
-/// Measure one file's text. A file the parser cannot measure at all counts as
-/// a partial zero, which warns and never blocks.
-fn measure_source(path: &str, source: &[u8], rust_measured: bool) -> FileMeasure {
-    if source.len() > MAX_MEASURED_BYTES {
-        // A base too large to measure cannot prove growth: partial.
-        return FileMeasure {
-            functions: 0,
-            lines: 0,
-            partial: true,
-        };
-    }
-    // By extension alone: the base of a file renamed out of a test name is
-    // measured by the same parser as its head.
-    if rust_measured && path.ends_with(".rs") {
-        return rust::measure(source);
-    }
-    let text = String::from_utf8_lossy(source);
-    match aethyme_quality::code_shape_scan::measure_tolerant(Path::new(path), &text) {
-        Ok(measured) => FileMeasure {
-            functions: measured.metrics.callables as u64,
-            lines: measured.metrics.source_lines as u64,
-            partial: measured.partial,
-        },
-        Err(_) => FileMeasure {
-            functions: 0,
-            lines: 0,
-            partial: true,
-        },
-    }
-}
-
-fn git_text(root: &Path, args: &[&str]) -> Result<String, String> {
-    let output = crate::git::git_command()
-        .current_dir(root)
-        .args(args)
-        .output()
-        .map_err(|error| format!("could not run git: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "git {} exited with {}: {}",
-            args.iter()
-                .find(|arg| !arg.starts_with('-') && !arg.contains('='))
-                .unwrap_or(&""),
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-/// Read `<rev>:<path>` objects with one `git cat-file --batch`; `None` for an
-/// object that does not exist or is not a blob.
-fn read_blobs(root: &Path, specs: &[String]) -> Result<Vec<Option<Vec<u8>>>, String> {
-    if specs.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut child = crate::git::git_command()
-        .current_dir(root)
-        .args(["cat-file", "--batch"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("could not run git cat-file: {error}"))?;
-    let input: String = specs.iter().map(|spec| format!("{spec}\n")).collect();
-    let mut stdin = child.stdin.take().expect("piped stdin");
-    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
-    let output = child
-        .wait_with_output()
-        .map_err(|error| format!("git cat-file: {error}"))?;
-    let written = writer.join().map_err(|_| "git cat-file writer panicked")?;
-    written.map_err(|error| format!("git cat-file: {error}"))?;
-    if !output.status.success() {
-        return Err(format!("git cat-file exited with {}", output.status));
-    }
-    parse_batch(&output.stdout, specs.len())
-}
-
-fn parse_batch(mut stdout: &[u8], expected: usize) -> Result<Vec<Option<Vec<u8>>>, String> {
-    let mut blobs = Vec::with_capacity(expected);
-    while blobs.len() < expected {
-        let newline = stdout
-            .iter()
-            .position(|byte| *byte == b'\n')
-            .ok_or("truncated git cat-file output")?;
-        let header = String::from_utf8_lossy(&stdout[..newline]).into_owned();
-        stdout = &stdout[newline + 1..];
-        let fields: Vec<&str> = header.split(' ').collect();
-        let size = match fields.as_slice() {
-            [_, kind, size] if matches!(*kind, "blob" | "tree" | "commit" | "tag") => size
-                .parse::<usize>()
-                .map_err(|_| format!("unreadable git cat-file header {header:?}"))?,
-            // `<object> missing` or `<object> ambiguous`.
-            _ => {
-                blobs.push(None);
-                continue;
-            }
-        };
-        if stdout.len() < size + 1 {
-            return Err("truncated git cat-file output".into());
-        }
-        blobs.push((fields[1] == "blob").then(|| stdout[..size].to_vec()));
-        stdout = &stdout[size + 1..];
-    }
-    Ok(blobs)
-}
-
-impl crate::Broker {
-    /// `[review.file_rules]` for a session's committed branch under the
-    /// policy the default branch holds, against [`Self::file_rules_base`].
-    /// `Ok(None)` when there is no trusted default branch or both rules are
-    /// off. A change that cannot be measured is an unmeasured report, never
-    /// an error: only a measured violation refuses.
-    pub fn session_file_rules(&self, session_id: i64) -> Result<Option<FileRuleReport>, String> {
-        let session = self
-            .store_ref()
-            .session(session_id)
-            .map_err(|error| error.to_string())?;
-        let repo = self.repo_handle();
-        let Some(default) = crate::session_push::tracked_default(repo) else {
-            return Ok(None);
-        };
-        let text =
-            crate::session_push::policy_text(repo, &default).map_err(|error| error.to_string())?;
-        let (head, _) = self
-            .session_push_tips(&session, Some(&default))
-            .map_err(|error| error.to_string())?;
-        let base = self.file_rules_base(session_id, &default);
-        Ok(check(self.main_root(), &base, &head, text.as_deref()))
-    }
-
-    /// The ref a session's change is measured from: its stacked parent's
-    /// remote branch when it is stacked on a published parent, else the
-    /// default branch's tracking ref -- the base `[review.boundaries]` uses,
-    /// so a parent's files are never charged to the child.
-    pub(crate) fn file_rules_base(
-        &self,
-        session_id: i64,
-        default: &crate::session_push::TrackedDefault,
-    ) -> String {
-        stacked_compare_ref(
-            self.store_ref()
-                .session_stack(session_id)
-                .ok()
-                .flatten()
-                .map(|stack| stack.base_branch),
-            default,
-            |name| self.repo_handle().resolve_ref(name).is_some(),
-        )
-    }
-}
-
-/// [`crate::Broker::file_rules_base`] without the broker: `base_branch` is
-/// the stacked parent's branch, if any.
-fn stacked_compare_ref(
-    base_branch: Option<String>,
-    default: &crate::session_push::TrackedDefault,
-    resolves: impl Fn(&str) -> bool,
-) -> String {
-    base_branch
-        .filter(|branch| *branch != default.branch)
-        .map(|branch| format!("refs/remotes/{}/{branch}", default.remote))
-        .filter(|compare| resolves(compare))
-        .unwrap_or_else(|| default.tracking_ref.clone())
-}
-
-/// The whole check, as push and submit run it. `None` when both rules are
-/// off. Never fails: an invalid table warns and falls back to defaults, and a
-/// change that cannot be measured is reported unmeasured.
-pub(crate) fn check(
-    root: &Path,
-    base_ref: &str,
-    head: &str,
-    policy_text: Option<&str>,
-) -> Option<FileRuleReport> {
-    let (policy, config_warning) = FileRulesPolicy::from_config_text(policy_text);
-    if policy.is_off() {
-        return None;
-    }
-    let mut report = match measure_change(root, base_ref, head, &policy) {
-        Ok(report) => report,
-        Err(reason) => {
-            let report = FileRuleReport::unmeasured(&policy, head, &reason);
-            record_outcome(&report);
-            report
-        }
-    };
-    if let Some(warning) = config_warning {
-        report.notices.insert(0, warning);
-    }
-    Some(report)
-}
-
-/// The check `broker push` runs before anything is pushed. `Err` is the
-/// refusal reason, only ever for a measured violation.
-pub(crate) fn enforce_before_push(
-    root: &Path,
-    base_ref: &str,
-    head: &str,
-    policy_text: Option<&str>,
-) -> Result<Option<FileRuleReport>, String> {
-    match check(root, base_ref, head, policy_text) {
-        Some(report) if report.blocked => {
-            Err(format!("{}\nNothing was pushed.", report.refusal_message()))
-        }
-        report => Ok(report),
-    }
-}
 
 #[cfg(test)]
 mod tests {
