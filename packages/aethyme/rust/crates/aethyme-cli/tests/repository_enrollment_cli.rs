@@ -1022,7 +1022,7 @@ impl Stopped {
     fn worktree(&self, key: &str) -> PathBuf {
         let id = self.journal()[key].as_i64().unwrap();
         // The store alone: opening a broker would read this host's state.
-        let mut store = aethyme_broker::BrokerStore::open_in_repo(&self.fixture.clone).unwrap();
+        let store = aethyme_broker::BrokerStore::open_in_repo(&self.fixture.clone).unwrap();
         PathBuf::from(store.session(id).unwrap().worktree_path)
     }
 
