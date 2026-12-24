@@ -97,11 +97,22 @@ fn stdout(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).to_string()
 }
 
+/// The shipped targets, plus the Intel Mac when the tests run on one: a
+/// release that still carries it installs as before (`intel_mac`).
+const FIXTURE_TARGETS: &[&str] = if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+    &[
+        "aarch64-apple-darwin",
+        "x86_64-unknown-linux-gnu",
+        "x86_64-apple-darwin",
+    ]
+} else {
+    &["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"]
+};
+
 /// A manifest the CLI's own validation accepts: artifact names have to carry
 /// the version they belong to, so a version bump is not a one-field edit.
 fn manifest(version: &str) -> Vec<u8> {
-    let targets = ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"];
-    let artifacts = targets
+    let artifacts = FIXTURE_TARGETS
         .iter()
         .map(|target| {
             json!({
@@ -125,7 +136,7 @@ fn manifest(version: &str) -> Vec<u8> {
         "required_binaries": ["aethyme", "aethyme-engine-cli"],
         "schema_version": 1,
         "source_sha": "a".repeat(40),
-        "supported_platforms": targets,
+        "supported_platforms": FIXTURE_TARGETS,
         "version": version
     }))
     .unwrap()

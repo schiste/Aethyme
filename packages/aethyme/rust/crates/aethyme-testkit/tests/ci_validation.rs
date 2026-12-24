@@ -887,6 +887,9 @@ fn the_disk_step_removes_toolchains_only_below_its_threshold() {
 fn macos_nightly_runs_the_whole_workspace_suite() {
     let nightly = workflow("macos-nightly.yml");
     let job = block(&nightly, "  rust-tests-macos-full:");
+    // The only run of the suite on Apple Silicon: the release's macOS tests
+    // run on Intel Macs.
+    assert!(job.contains(&"    runs-on: macos-15"));
     assert!(job.contains(&"        run: ../scripts/test-like-ci.sh --full"));
     assert!(job.contains(&"        run: cargo test --locked --workspace --examples"));
     assert!(job.contains(&"        run: cargo test --locked --workspace --doc"));
@@ -902,7 +905,8 @@ fn macos_nightly_warms_the_release_test_cache() {
     let release = workflow("macos-tests.yml");
     let warm = block(&nightly, "  macos-release-test-cache:").join("\n");
     let build = block(&release, "  macos-tests-build:").join("\n");
-    assert!(warm.contains("runs-on: macos-15") && build.contains("runs-on: macos-15"));
+    // The cache key names the architecture, so both must use one runner.
+    assert!(warm.contains("runs-on: macos-26-intel") && build.contains("runs-on: macos-26-intel"));
     for shared in [
         "toolchain: stable",
         "workspaces: packages/aethyme/rust",
@@ -1225,7 +1229,7 @@ fn macos_tests_run_the_workspace_suite_per_release() {
         "  macos-tests-examples-doctests:",
     ] {
         assert!(
-            block(&macos, job).contains(&"    runs-on: macos-15"),
+            block(&macos, job).contains(&"    runs-on: macos-26-intel"),
             "{job}"
         );
     }

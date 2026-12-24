@@ -5,6 +5,18 @@ use std::process::Command;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+/// The shipped targets, plus the Intel Mac when the tests run on one: a
+/// release that still carries it installs as before (`intel_mac`).
+const FIXTURE_TARGETS: &[&str] = if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+    &[
+        "aarch64-apple-darwin",
+        "x86_64-unknown-linux-gnu",
+        "x86_64-apple-darwin",
+    ]
+} else {
+    &["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"]
+};
+
 fn current_target() -> &'static str {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", "aarch64") => "aarch64-apple-darwin",
@@ -25,8 +37,7 @@ fn write_manifest(root: &Path, channel: &str, version: &str, preview: bool) {
         root.join("releases/latest/download")
     };
     fs::create_dir_all(&directory).unwrap();
-    let targets = ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"];
-    let artifacts = targets
+    let artifacts = FIXTURE_TARGETS
         .iter()
         .map(|target| {
             json!({
@@ -54,7 +65,7 @@ fn write_manifest(root: &Path, channel: &str, version: &str, preview: bool) {
         "required_binaries": ["aethyme", "aethyme-engine-cli"],
         "schema_version": 1,
         "source_sha": "a".repeat(40),
-        "supported_platforms": targets,
+        "supported_platforms": FIXTURE_TARGETS,
         "version": version
     });
     let encoded = serde_json::to_vec_pretty(&manifest).unwrap();
@@ -125,8 +136,7 @@ fn write_executable_manifest(root: &Path, version: &str) {
 
 fn write_executable_pair_manifest(root: &Path, version: &str, engine_version: &str) {
     let (archive, digest, size) = write_fake_pair_archive(root, version, engine_version);
-    let targets = ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"];
-    let artifacts = targets
+    let artifacts = FIXTURE_TARGETS
         .iter()
         .map(|target| {
             let selected = *target == current_target();
@@ -151,7 +161,7 @@ fn write_executable_pair_manifest(root: &Path, version: &str, engine_version: &s
         "required_binaries": ["aethyme", "aethyme-engine-cli"],
         "schema_version": 1,
         "source_sha": "a".repeat(40),
-        "supported_platforms": targets,
+        "supported_platforms": FIXTURE_TARGETS,
         "version": version
     });
     let latest = root.join("releases/latest/download");

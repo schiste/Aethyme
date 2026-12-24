@@ -22,8 +22,18 @@ name: macOS tests
 # Not a required check and not a release gate: release.yml's attach job does
 # not wait for it.
 #
+# Runner: every macOS job runs on `macos-26-intel`. Free Apple Silicon
+# machines are too scarce: 28% of `macos-15` jobs between 2026-12-12 and
+# 2026-12-24 were cancelled without one, and half of the tests of 0.8.288 and
+# 0.8.289 never ran. So this suite compiles and tests x86_64, a target no
+# release builds: it covers macOS behaviour (files, processes, launchd,
+# symlinks), not Apple Silicon (arm64 code generation and memory ordering,
+# 16 KiB pages, and the kernel refusing a binary with an invalid signature).
+# The Apple Silicon suite is the nightly's (macos-nightly.yml), and a release
+# runs its arm64 archive on a real Mac before publishing it.
+#
 # Shape: the commands and jobs of aethyme-gates.yml's cargo-test gate, on
-# macos-15. One job compiles the suite once into a nextest archive, two shard
+# macOS. One job compiles the suite once into a nextest archive, two shard
 # jobs each run one hash partition of it, one job runs examples and doctests,
 # and `macos-tests` gives the one verdict. Keep runner demand small: hosted
 # macOS jobs can be cancelled before starting when capacity is scarce.
@@ -59,7 +69,7 @@ concurrency:
 jobs:
   macos-tests-build:
     name: macOS tests (build)
-    runs-on: macos-15
+    runs-on: macos-26-intel
     defaults:
       run:
         working-directory: packages/aethyme/rust
@@ -77,7 +87,9 @@ jobs:
           toolchain: stable
 
       # A macOS-only key: it never restores or overwrites the Linux
-      # `rust-tests` entry. This job is the one that saves it, from main.
+      # `rust-tests` entry. rust-cache adds the runner's architecture to it
+      # (`...-Darwin-x64-...`), so an arm64 entry is never restored here. From
+      # main this job saves it; the nightly warms it.
       - name: Cache Rust build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -167,7 +179,7 @@ jobs:
       fail-fast: false
       matrix:
         shard: [1, 2]
-    runs-on: macos-15
+    runs-on: macos-26-intel
     defaults:
       run:
         working-directory: packages/aethyme/rust
@@ -218,7 +230,7 @@ jobs:
   # nextest runs neither example targets nor doctests.
   macos-tests-examples-doctests:
     name: macOS tests (examples and doctests)
-    runs-on: macos-15
+    runs-on: macos-26-intel
     defaults:
       run:
         working-directory: packages/aethyme/rust
