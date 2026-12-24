@@ -16,10 +16,10 @@ impl Drop for Client {
     }
 }
 
-struct Response {
-    pub(super) status: std::process::ExitStatus,
-    pub(super) file: tempfile::NamedTempFile,
-    pub(super) error: String,
+pub(super) struct Response {
+    pub(in super::super) status: std::process::ExitStatus,
+    pub(in super::super) file: tempfile::NamedTempFile,
+    pub(in super::super) error: String,
 }
 
 pub(super) fn call(

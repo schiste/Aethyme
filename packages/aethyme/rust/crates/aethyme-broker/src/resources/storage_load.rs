@@ -11,9 +11,9 @@ pub(super) fn managed_storage_refusal(code: &str, message: &str) -> HostResource
 }
 
 #[derive(Debug, Clone)]
-struct ManagedStoragePolicyRow {
-    pub(super) policy: ManagedStoragePolicy,
-    pub(super) policy_digest: String,
+pub(super) struct ManagedStoragePolicyRow {
+    pub(in super::super) policy: ManagedStoragePolicy,
+    pub(in super::super) policy_digest: String,
 }
 
 pub(super) fn load_managed_storage_policy(

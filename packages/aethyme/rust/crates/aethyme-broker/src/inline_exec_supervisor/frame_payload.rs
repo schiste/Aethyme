@@ -29,9 +29,9 @@ pub(super) fn frame_length(payload: &[u8]) -> io::Result<u32> {
 }
 
 #[cfg(unix)]
-struct BoundedPayload {
-    pub(super) bytes: Vec<u8>,
-    pub(super) limit: usize,
+pub(super) struct BoundedPayload {
+    pub(in super::super) bytes: Vec<u8>,
+    pub(in super::super) limit: usize,
 }
 
 #[cfg(unix)]

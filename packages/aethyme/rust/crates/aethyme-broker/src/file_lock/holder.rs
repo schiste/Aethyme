@@ -53,12 +53,12 @@ pub(super) fn record_lifecycle_holder(lock: &ExclusiveFileLock, kind: LifecycleC
 }
 
 /// The fields a lock file's holder record carries; `None` when it has none.
-struct LifecycleHolderRecord {
-    pub(super) pid: i64,
-    pub(super) since_ms: i64,
-    pub(super) kind: Option<String>,
-    pub(super) session: Option<String>,
-    pub(super) operation: Option<String>,
+pub(super) struct LifecycleHolderRecord {
+    pub(in super::super) pid: i64,
+    pub(in super::super) since_ms: i64,
+    pub(in super::super) kind: Option<String>,
+    pub(in super::super) session: Option<String>,
+    pub(in super::super) operation: Option<String>,
 }
 
 pub(super) fn read_lifecycle_holder(path: &Path) -> Option<LifecycleHolderRecord> {

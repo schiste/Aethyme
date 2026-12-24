@@ -21,13 +21,13 @@ pub(super) fn quarantine_reclaimable_with_diagnostics(
     reclaim_dead_capacity_with_diagnostics(conn, now)
 }
 
-struct PendingReapCandidate {
-    pub(super) lease_id: String,
-    pub(super) generation: u64,
-    pub(super) holder_pid: i64,
-    pub(super) expires_at: i64,
-    pub(super) quarantined: bool,
-    pub(super) unresolved_preparation: bool,
+pub(super) struct PendingReapCandidate {
+    pub(in super::super) lease_id: String,
+    pub(in super::super) generation: u64,
+    pub(in super::super) holder_pid: i64,
+    pub(in super::super) expires_at: i64,
+    pub(in super::super) quarantined: bool,
+    pub(in super::super) unresolved_preparation: bool,
 }
 
 /// Project active-to-quarantined transitions without writing. Use the same
