@@ -52,7 +52,13 @@ fn an_unapproved_prebuild_runs_nothing_and_says_so_once() {
 
 #[test]
 fn an_unapproved_redeploy_changes_nothing_and_says_so_once() {
-    let fixture = Fixture::new(BACKGROUND);
+    // No template: its input digest needs Git, which a shared export lacks.
+    let declared: String = BACKGROUND
+        .lines()
+        .filter(|line| !line.starts_with("template"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let fixture = Fixture::new(&declared);
     fixture.commit(".aethyme/config.toml", REQUIRED);
     fixture.approve();
     let mut lifecycle = fixture.lifecycle();
@@ -61,7 +67,7 @@ fn an_unapproved_redeploy_changes_nothing_and_says_so_once() {
     let serving = lifecycle
         .shared_up(&fixture.repo, "repo-test", "base", &host, wait)
         .unwrap();
-    let changed = BACKGROUND.replace("echo provision", "echo reprovision");
+    let changed = declared.replace("echo provision", "echo reprovision");
     fixture.commit(".aethyme/environments.toml", &changed);
     let before = fixture.ran();
 
