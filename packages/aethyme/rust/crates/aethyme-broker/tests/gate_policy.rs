@@ -15,9 +15,7 @@
 //! single-glob matcher built below is byte-identical to one member of the
 //! set the broker compiles.
 
-use aethyme_broker::{
-    GATES_CONFIG_RELPATH, HostResourceKind, load_gates, parse_gates, select_gates,
-};
+use aethyme_broker::{GATES_CONFIG_RELPATH, HostResourceKind, load_gates, select_gates};
 use aethyme_testkit::repo_root;
 use globset::Glob;
 use std::fs;
@@ -102,7 +100,8 @@ fn gate_policy_changes_select_a_triggered_gate() {
 }
 
 #[test]
-fn eval_gate_pins_pytest_and_hashes_the_pin_into_its_definition() {
+fn eval_gate_installs_only_the_hash_locked_dependencies() {
+    const LOCK: &str = "packages/aethyme-eval/requirements-dev.txt";
     const PIN: &str = "pytest==9.1.1";
 
     let root = repo_root();
@@ -111,25 +110,46 @@ fn eval_gate_pins_pytest_and_hashes_the_pin_into_its_definition() {
         .iter()
         .find(|gate| gate.name == "pytest-aethyme-eval")
         .expect("the eval gate is configured");
-    assert!(
-        gate.command.contains(PIN),
-        "pytest-aethyme-eval must install the reviewed exact version {PIN}"
-    );
+    assert!(gate.command.contains("sh scripts/ensure-venv.sh"));
+    assert!(!gate.command.contains("pip install"));
 
-    let config = fs::read_to_string(root.join(GATES_CONFIG_RELPATH)).unwrap();
-    let changed_pin = config.replacen(PIN, "pytest==9.1.2", 1);
-    assert_ne!(
-        changed_pin, config,
-        "the exact pin must occur in the command"
-    );
-    let changed_gates = parse_gates(&changed_pin).expect("changing the pin keeps valid TOML");
-    let changed_gate = changed_gates
-        .iter()
-        .find(|candidate| candidate.name == "pytest-aethyme-eval")
-        .expect("the changed config still contains the eval gate");
-    assert_ne!(
-        gate.definition_hash, changed_gate.definition_hash,
-        "changing the pinned pytest version must invalidate cached verdicts"
+    let read = |path: &str| fs::read_to_string(root.join(path)).unwrap();
+    let script = read("packages/aethyme-eval/scripts/ensure-venv.sh");
+    let installs: Vec<&str> = script
+        .lines()
+        .filter(|line| line.contains("pip install"))
+        .collect();
+    assert_eq!(installs.len(), 1, "one install site: {installs:?}");
+    assert!(installs[0].contains("--require-hashes -r \"$lock\""));
+    assert!(script.contains("lock=requirements-dev.txt"));
+
+    // Every requirement is exact and hashed, and pytest agrees with pyproject.
+    let lock = read(LOCK).replace("\\\n", " ");
+    let requirements: Vec<&str> = lock
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+        .collect();
+    for requirement in &requirements {
+        assert!(
+            requirement.contains("==") && requirement.contains("--hash=sha256:"),
+            "unlocked requirement: {requirement}"
+        );
+    }
+    assert!(requirements.iter().any(|line| line.starts_with(PIN)));
+    assert!(read("packages/aethyme-eval/pyproject.toml").contains(&format!("\"{PIN}\"")));
+
+    // The version lives in the lock, not the command, so a changed lock must
+    // move the tree hash cached verdicts are keyed on: tracked and selected.
+    let tracked = Command::new("git")
+        .args(["ls-files", "--error-unmatch", LOCK])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(tracked.status.success(), "{LOCK} must be tracked");
+    assert!(
+        select_gates(&gates, &[LOCK.to_string()])
+            .iter()
+            .any(|selection| selection.gate.name == "pytest-aethyme-eval")
     );
 }
 
@@ -340,45 +360,73 @@ fn every_trigger_glob_matches_a_tracked_file() {
 
 #[test]
 #[cfg(unix)]
-fn eval_gate_repairs_a_wrong_warm_pytest_and_reuses_the_exact_version() {
+fn eval_gate_rebuilds_the_venv_only_when_the_lock_changes() {
     use std::os::unix::fs::PermissionsExt;
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();
     let eval = root.join("packages/aethyme-eval");
-    let bin = eval.join(".venv/bin");
-    fs::create_dir_all(&bin).unwrap();
-    let python = bin.join("python");
+    fs::create_dir_all(eval.join("scripts")).unwrap();
+    for file in ["scripts/ensure-venv.sh", "requirements-dev.txt"] {
+        fs::copy(
+            repo_root().join("packages/aethyme-eval").join(file),
+            eval.join(file),
+        )
+        .unwrap();
+    }
+    // `python3 -m venv --clear .venv` yields an interpreter that records what
+    // it is asked to do and rejects an install that does not require hashes.
+    let bin = root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let python3 = bin.join("python3");
     fs::write(
-        &python,
+        &python3,
         r#"#!/bin/sh
 set -eu
-case "$1" in
-  -c) test "$(cat "$MOCK_VERSION")" = '9.1.1' ;;
-  -m)
-    case "$2" in
-      pip) printf '9.1.1\n' > "$MOCK_VERSION"; printf 'install\n' >> "$MOCK_EVENTS" ;;
-      pytest) printf 'test\n' >> "$MOCK_EVENTS" ;;
-      *) exit 91 ;;
-    esac ;;
-  *) exit 92 ;;
+test "$*" = '-m venv --clear .venv'
+printf 'venv\n' >> "$MOCK_EVENTS"
+rm -rf .venv
+mkdir -p .venv/bin
+cat > .venv/bin/python <<'PYTHON'
+#!/bin/sh
+case "$*" in
+  "-c ") ;;
+  "-m pip install "*"--require-hashes -r requirements-dev.txt") printf 'install\n' >> "$MOCK_EVENTS" ;;
+  "-m pytest "*) printf 'test\n' >> "$MOCK_EVENTS" ;;
+  *) exit 91 ;;
 esac
+PYTHON
+chmod +x .venv/bin/python
 "#,
     )
     .unwrap();
-    fs::set_permissions(&python, fs::Permissions::from_mode(0o700)).unwrap();
-    let version = root.join("version");
+    fs::set_permissions(&python3, fs::Permissions::from_mode(0o700)).unwrap();
+    // A warm `.venv` symlink with no stamp: it is replaced, its target kept.
+    let shared = root.join("shared-venv");
+    fs::create_dir(&shared).unwrap();
+    fs::write(shared.join("keep"), "").unwrap();
+    std::os::unix::fs::symlink(&shared, eval.join(".venv")).unwrap();
     let events = root.join("events");
-    fs::write(&version, "9.0.0\n").unwrap();
     let gate = load_gates(&repo_root())
         .unwrap()
         .into_iter()
         .find(|gate| gate.name == "pytest-aethyme-eval")
         .unwrap();
-    for expected in ["install\ntest\n", "install\ntest\ntest\n"] {
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    for (change_lock, expected) in [
+        (false, "venv\ninstall\ntest\n"),
+        (false, "install\ntest\n"),
+        (true, "venv\ninstall\ntest\n"),
+    ] {
+        if change_lock {
+            let lock = eval.join("requirements-dev.txt");
+            let text = fs::read_to_string(&lock).unwrap();
+            fs::write(&lock, format!("{text}# changed\n")).unwrap();
+        }
+        fs::write(&events, "").unwrap();
         let output = Command::new("/bin/sh")
             .args(["-c", &gate.command])
             .current_dir(root)
-            .env("MOCK_VERSION", &version)
+            .env("PATH", &path)
             .env("MOCK_EVENTS", &events)
             .output()
             .unwrap();
@@ -387,9 +435,9 @@ esac
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert_eq!(fs::read_to_string(&version).unwrap(), "9.1.1\n");
         assert_eq!(fs::read_to_string(&events).unwrap(), expected);
     }
+    assert!(shared.join("keep").exists(), "the link target was emptied");
 }
 
 /// A host dedicated to the gates raises every Rust gate's bounds through their own

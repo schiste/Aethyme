@@ -63,12 +63,13 @@ timeout_seconds = 120
 # it is verifying rather than the main checkout's. The venv is gitignored,
 # so it does not change the tree hash the result cache keys on. Creating
 # it costs ~2s once per worktree; every run after that reuses it.
-# Pin pytest because its version affects evaluation behavior. The command is
-# part of this gate's definition hash, so changing the pin invalidates verdicts.
+# Dependencies are hash-locked in requirements-dev.txt because the pytest
+# version affects evaluation behavior. The lock is a tracked file, so changing
+# it changes the tree hash that cached verdicts are keyed on.
 name = "pytest-aethyme-eval"
 # Heavy verification runs explicitly in GitHub build CI.
 explicit_only = true
-command = 'export CHAU7_CTO_OPTIM_ACTIVE=1 && cd packages/aethyme-eval && { [ -x .venv/bin/python ] || python3 -m venv .venv; } && { .venv/bin/python -c "import importlib.metadata as m; assert m.version(\"pytest\") == \"9.1.1\"" || .venv/bin/python -m pip install --quiet --disable-pip-version-check pytest==9.1.1; } && PYTHONPATH=src .venv/bin/python -m pytest -q tests'
+command = 'export CHAU7_CTO_OPTIM_ACTIVE=1 && cd packages/aethyme-eval && sh scripts/ensure-venv.sh && PYTHONPATH=src .venv/bin/python -m pytest -q tests'
 cost = 1
 timeout_seconds = 300
 triggers = ["packages/aethyme-eval/**"]
