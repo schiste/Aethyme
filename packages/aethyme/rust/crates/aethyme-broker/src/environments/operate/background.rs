@@ -81,10 +81,10 @@ pub(super) fn run_prebuilds(roots: &std::collections::BTreeSet<std::path::PathBu
             &mut reporter,
         ) {
             Ok(reports) => {
-                for report in reports
-                    .iter()
-                    .filter(|r| matches!(r.result, "failed" | "error"))
-                {
+                for report in reports.iter().filter(|r| {
+                    matches!(r.result, "failed" | "error")
+                        || r.result == "not_approved" && r.detail.is_some()
+                }) {
                     eprintln!(
                         "warning: aethyme env supervisor: prebuild {} for {}: {}",
                         report.name,

@@ -23,6 +23,7 @@ impl LifecycleError {
             Self::ReconfigureRequired { .. } => "reconfigure_required",
             Self::RecreateRequired { .. } => "recreate_required",
             Self::NotActive { .. } => "not_active",
+            Self::NotApproved(refusal) => refusal.code,
             Self::Io(_) => "io_error",
         }
     }
