@@ -1,7 +1,5 @@
 //! Fixed shared identifiers in gate commands.
 
-use super::*;
-
 /// A fixed value assigned to a name that identifies a shared resource
 /// (`COMPOSE_PROJECT_NAME=app`, `DATABASE_URL=...`).
 pub(super) fn fixed_shared_name(command: &str) -> bool {

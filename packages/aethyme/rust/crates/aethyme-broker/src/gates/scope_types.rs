@@ -75,7 +75,7 @@ pub enum GateScopeError {
     Git(#[from] crate::GitError),
 }
 
-fn is_false(value: &bool) -> bool {
+pub(super) fn is_false(value: &bool) -> bool {
     !value
 }
 

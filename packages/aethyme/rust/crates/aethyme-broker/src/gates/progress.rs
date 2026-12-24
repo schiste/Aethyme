@@ -1,7 +1,5 @@
 //! Reporting gate progress.
 
-use super::*;
-
 /// Sink for human-readable gate progress. Production uses stderr; tests can
 /// inject a collector without changing child stdout/stderr capture.
 pub trait GateProgressSink: Send + Sync {

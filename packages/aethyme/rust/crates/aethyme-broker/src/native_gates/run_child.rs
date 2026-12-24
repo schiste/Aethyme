@@ -1,7 +1,5 @@
 //! Running in a clean Git child.
 
-use super::*;
-
 #[cfg(all(test, unix))]
 pub(crate) fn run_in_clean_git_child(test_name: &str) -> bool {
     const CHILD_TEST_ENV: &str = "AETHYME_NATIVE_GATES_CLEAN_CHILD_TEST";

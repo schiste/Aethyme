@@ -1,7 +1,5 @@
 //! Marking artifact use while gates run.
 
-use super::*;
-
 /// Own the per-gate marker from preflight through command settlement. A known
 /// not-started path removes it explicitly; Drop is the conservative fallback
 /// for early errors and leaves any running/ambiguous marker untouched.

@@ -149,7 +149,6 @@ use diagnostics::append_gate_diagnostic;
 use diagnostics::preserve_failed_gate_log;
 use diagnostics::write_gate_diagnostic;
 use directory_identity::checked_gate_record_active;
-#[cfg(test)]
 use directory_identity::parse_checked_gate_pid_record;
 use directory_identity::same_gate_directory_version;
 use environment_errors::contains_environment_error;
@@ -270,6 +269,7 @@ pub use scope_types::GateScopeSelection;
 pub use scope_types::GraphIntegrityScopeContract;
 pub use scope_types::ManagedGateCache;
 pub use scope_types::SemanticGateScopeContract;
+use scope_types::is_false;
 pub use selection::Selection;
 use selection::gate_definition_hash;
 pub use selection::select_gates;

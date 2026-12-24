@@ -1,7 +1,5 @@
 //! Process start times.
 
-use super::*;
-
 /// When `pid` started, as an opaque value comparable only on this host:
 /// microseconds since the epoch on macOS, clock ticks since boot on Linux.
 /// `None` when the process does not exist or the platform cannot say.

@@ -55,8 +55,6 @@ mod lane;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use lane::not_due;
-
 /// Broker meta key: when the last complete pass finished (epoch ms).
 pub(crate) const LAST_PASS_KEY: &str = "gate_rows.last_pass_ms";
 

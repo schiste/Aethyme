@@ -1,7 +1,5 @@
 //! Counts and terminal escapes.
 
-use super::*;
-
 pub(super) fn starts_with_digit(text: &str) -> bool {
     text.starts_with(|first: char| first.is_ascii_digit())
 }

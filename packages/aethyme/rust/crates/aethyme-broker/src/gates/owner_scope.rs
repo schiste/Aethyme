@@ -1,7 +1,5 @@
 //! Owner scopes and worker identity.
 
-use super::*;
-
 pub(super) fn gate_owner_scope(owner_paths: &[String]) -> Vec<String> {
     if owner_paths.is_empty() {
         return vec!["all".into()];

@@ -1,7 +1,5 @@
 //! A load sample.
 
-use super::*;
-
 /// One reading of the host's load.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct LoadSample {
