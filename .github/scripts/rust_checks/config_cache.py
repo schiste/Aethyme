@@ -1,6 +1,11 @@
 import re
 
-from .walk import tree
+
+def tree(files, module):
+    """The module's file and every file split out of it."""
+    return [(p, data) for p, data in sorted(files.items())
+            if p == module + ".rs" or p.startswith(module + "/")]
+
 
 HYGIENE = "aethyme-broker/src/mcp_config_hygiene"
 
