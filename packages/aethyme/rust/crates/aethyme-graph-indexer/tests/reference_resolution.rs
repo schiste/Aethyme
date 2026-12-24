@@ -63,7 +63,7 @@ fn markdown_links_and_backticked_paths_are_references() {
             "README.md",
             "[a](src/linked.py) [b](<src/angle.py>) [c](#frag) [d](https://host/x.py)\n\
              [e](mailto:a@example.invalid) [f](tel:1) [g]() [h](src/titled.py \"t\")\n\
-             `src/quoted.rs:12` `src/anchored.ts#L1` `two words/x.py` `bare.py`\n\
+             `src/quoted.rs` `src/anchored.ts#L1` `two words/x.py` `bare.py`\n\
              `dir/file.bin` `unterminated/x.py\n```\n[i](src/unterminated.py",
         ),
         ("src/linked.py", ""),

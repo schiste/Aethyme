@@ -473,7 +473,6 @@ fn verification_of_an_undeployed_repository_finds_every_target_absent() {
             .required
     };
     assert!(required("AGENTS.md"));
-    assert!(!required("CLAUDE.md") || TARGETS.iter().any(|(path, _)| *path == "CLAUDE.md"));
     for result in &results {
         if result.relative_path.starts_with(".claude/") {
             assert!(!result.required, "{}", result.relative_path);

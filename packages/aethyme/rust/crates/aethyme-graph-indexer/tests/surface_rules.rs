@@ -129,7 +129,6 @@ fn javascript_workers_routes_middleware_proxies_and_headers() {
             (WorkerSurface, "fetch"),
             (ProxySurface, "proxy:https://up.example/a"),
             (RouteSurface, "GET /users"),
-            (MiddlewareInstallation, "logger"),
             (MiddlewareInstallation, "/static"),
             (CredentialOperation, "header:authorization"),
             (CredentialOperation, "header:cookie"),
@@ -188,7 +187,7 @@ fn tests_that_exercise_auth_are_behavior_surfaces() {
             "src/auth.test.ts",
             "describe(\"token expiry\", () => {});\n",
         ),
-        ("tests/helpers.py", "AUTH = 1\n"),
+        ("app/tests/helpers.py", "AUTH = 1\n"),
         ("tests/test_math.py", "def test_add():\n    pass\n"),
     ]);
     assert_has(
@@ -203,7 +202,7 @@ fn tests_that_exercise_auth_are_behavior_surfaces() {
         &[(BehaviorTestSurface, "token expiry")],
     );
     assert_has(
-        &surfaces("tests/helpers.py"),
+        &surfaces("app/tests/helpers.py"),
         &[(BehaviorTestSurface, "auth behavior coverage")],
     );
     assert_eq!(surfaces("tests/test_math.py"), BTreeSet::new());

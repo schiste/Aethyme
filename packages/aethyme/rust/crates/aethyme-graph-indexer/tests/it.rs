@@ -33,6 +33,8 @@ mod coverage;
 mod declared_decisions;
 #[path = "edge_production.rs"]
 mod edge_production;
+#[path = "errors.rs"]
+mod errors;
 #[path = "filesystem.rs"]
 mod filesystem;
 #[path = "link_bindings.rs"]
@@ -41,6 +43,8 @@ mod link_bindings;
 mod link_cli;
 #[path = "linker.rs"]
 mod linker;
+#[path = "package_resolution.rs"]
+mod package_resolution;
 #[path = "php_indexer.rs"]
 mod php_indexer;
 #[path = "pipeline.rs"]
