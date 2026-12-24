@@ -161,3 +161,37 @@ fn an_unknown_first_segment_is_flagged_unless_a_glob_could_supply_it() {
     );
     assert_eq!(flagged(&map, "src/globbed.rs"), set(&[]));
 }
+
+#[test]
+fn php_names_resolve_inside_braced_namespaces_and_group_uses() {
+    let map = build(&[
+        (
+            "composer.json",
+            r#"{"autoload": {"psr-4": {"App\\": "src/"}}}"#,
+        ),
+        (
+            "index.php",
+            "<?php\nnamespace App\\Web {\n    use App\\{First, Second as Other};\n    \
+             new Sibling();\n}\nnamespace {\n    new \\App\\Global_();\n}\n",
+        ),
+        ("src/First.php", "<?php\nnamespace App;\nclass First {}\n"),
+        ("src/Second.php", "<?php\nnamespace App;\nclass Second {}\n"),
+        (
+            "src/Global_.php",
+            "<?php\nnamespace App;\nclass Global_ {}\n",
+        ),
+        (
+            "src/Web/Sibling.php",
+            "<?php\nnamespace App\\Web;\nclass Sibling {}\n",
+        ),
+    ]);
+    assert_eq!(
+        reaches(&map, "index.php"),
+        set(&[
+            "src/First.php",
+            "src/Second.php",
+            "src/Global_.php",
+            "src/Web/Sibling.php",
+        ])
+    );
+}
