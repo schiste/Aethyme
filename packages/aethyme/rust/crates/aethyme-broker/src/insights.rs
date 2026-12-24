@@ -43,9 +43,28 @@
 //! reports the gap rather than filling it: [`Coverage`] separates *measured*
 //! from *unmeasured*, and the unmeasured count is never added to a duration.
 
+use crate::types::SessionOrigin;
 use std::collections::BTreeMap;
 
-use crate::types::SessionOrigin;
+mod counts;
+mod durations;
+mod events;
+mod funnel;
+mod inputs;
+mod names;
+mod query;
+mod report;
+pub(crate) mod turn;
+mod window;
+
+pub use events::STAGE_EVENT_PREFIXES;
+pub use events::STAGE_EVENTS;
+pub use events::TERMINAL_FAILURE_EVENTS;
+pub use events::fold_events;
+pub use events::outcome_for_event;
+pub use events::stage_for_event;
+pub use inputs::stage_map;
+pub use report::report;
 
 /// Schema version of the `insights` JSON contract.
 pub const INSIGHTS_SCHEMA_VERSION: u32 = 1;
@@ -101,17 +120,6 @@ impl Stage {
         Stage::PullRequestOpened,
         Stage::PullRequestMerged,
     ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Registered => "registered",
-            Self::Submitted => "submitted",
-            Self::Verified => "verified",
-            Self::Landed => "landed",
-            Self::PullRequestOpened => "pr_opened",
-            Self::PullRequestMerged => "pr_merged",
-        }
-    }
 }
 
 /// How a session's work left the broker.
@@ -137,19 +145,6 @@ pub enum Outcome {
     InFlight,
 }
 
-impl Outcome {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Landed => "landed",
-            Self::Rejected => "rejected",
-            Self::Superseded => "superseded",
-            Self::Conflicted => "conflicted",
-            Self::Unsubmitted => "unsubmitted",
-            Self::InFlight => "in_flight",
-        }
-    }
-}
-
 /// A duration figure with the shape of its distribution attached.
 ///
 /// `mean_ms` is reported next to the percentiles rather than instead of them,
@@ -163,52 +158,6 @@ pub struct DurationSummary {
     pub p50_ms: Option<i64>,
     pub p95_ms: Option<i64>,
     pub max_ms: Option<i64>,
-}
-
-impl DurationSummary {
-    /// Fold one observation in. Negative values are treated as zero: a clock
-    /// that went backwards would otherwise subtract time worked.
-    pub fn push(&mut self, value_ms: i64) {
-        let value = value_ms.max(0);
-        self.count += 1;
-        self.total_ms = self.total_ms.saturating_add(value);
-        self.max_ms = Some(self.max_ms.map_or(value, |max| max.max(value)));
-    }
-
-    /// Fill `mean_ms` and, at or above [`DISTRIBUTION_FLOOR`] samples, the
-    /// percentiles. `values` must be the same observations that were pushed.
-    pub fn finish(&mut self, mut values: Vec<i64>) {
-        self.mean_ms = (self.count > 0).then(|| self.total_ms / self.count as i64);
-        if values.len() < DISTRIBUTION_FLOOR {
-            return;
-        }
-        for value in &mut values {
-            *value = (*value).max(0);
-        }
-        values.sort_unstable();
-        self.p50_ms = Some(nearest_rank(&values, 50));
-        self.p95_ms = Some(nearest_rank(&values, 95));
-    }
-
-    /// Build a summary from raw observations.
-    pub fn from_values(values: Vec<i64>) -> Self {
-        let mut summary = Self::default();
-        for value in &values {
-            summary.push(*value);
-        }
-        summary.finish(values);
-        summary
-    }
-}
-
-/// Nearest-rank percentile over a sorted, non-empty slice.
-///
-/// Nearest rank rather than interpolation: a percentile of a handful of
-/// integer millisecond observations should be an observation somebody actually
-/// recorded, not a fraction between two.
-fn nearest_rank(sorted: &[i64], percentile: usize) -> i64 {
-    let rank = (percentile * sorted.len()).div_ceil(100).max(1);
-    sorted[rank.min(sorted.len()) - 1]
 }
 
 /// Counts of sessions that reached each stage, plus the durations between
@@ -267,28 +216,6 @@ pub struct OutcomeCounts {
     pub in_flight: u64,
 }
 
-impl OutcomeCounts {
-    pub fn record(&mut self, outcome: Outcome) {
-        match outcome {
-            Outcome::Landed => self.landed += 1,
-            Outcome::Rejected => self.rejected += 1,
-            Outcome::Superseded => self.superseded += 1,
-            Outcome::Conflicted => self.conflicted += 1,
-            Outcome::Unsubmitted => self.unsubmitted += 1,
-            Outcome::InFlight => self.in_flight += 1,
-        }
-    }
-
-    pub fn total(&self) -> u64 {
-        self.landed
-            + self.rejected
-            + self.superseded
-            + self.conflicted
-            + self.unsubmitted
-            + self.in_flight
-    }
-}
-
 /// What was measured and what was not.
 ///
 /// The `unmeasured` figures are the point of this struct. An activity table
@@ -328,21 +255,6 @@ pub struct SessionSummary {
     /// Wall-clock not accounted for by `active_ms`. `None` when either side is
     /// unknown, so a partial pair never presents as a real idle figure.
     pub idle_ms: Option<i64>,
-}
-
-impl SessionSummary {
-    /// Idle time, only when both sides of the subtraction are known.
-    ///
-    /// Refuses to guess: wall-clock without active time is not idle time, it is
-    /// a wall-clock figure of unknown composition, and reporting the
-    /// difference would invent an activity history for every session recorded
-    /// before the table existed.
-    pub fn idle_ms(&self) -> Option<i64> {
-        match (self.wall_clock_ms, self.active_ms) {
-            (Some(wall_clock), Some(active)) => Some((wall_clock - active).max(0)),
-            _ => None,
-        }
-    }
 }
 
 /// One pull request's measured lifetime.
@@ -459,35 +371,6 @@ pub struct Window {
     pub until_ms: i64,
 }
 
-pub(crate) mod turn;
-
-impl Window {
-    /// The `days` days ending at `now_ms`, floored at one day.
-    ///
-    /// A zero-day window is floored rather than left empty: an empty window
-    /// would divide every rate by a clamped denominator and report an
-    /// infinite sessions-per-day, and "all history" is expressed by passing no
-    /// window at all rather than by a window of no length.
-    pub fn from_last_days(now_ms: i64, days: i64) -> Option<Self> {
-        let days = days.max(1);
-        Some(Self {
-            from_ms: now_ms.saturating_sub(days.saturating_mul(86_400_000)),
-            until_ms: now_ms,
-        })
-    }
-
-    pub fn days(&self) -> f64 {
-        let span = self.until_ms.saturating_sub(self.from_ms).max(1) as f64;
-        span / 86_400_000.0
-    }
-
-    /// Whether `ts` falls inside the window. A `None` window admits
-    /// everything, which is what makes it optional rather than unbounded.
-    pub fn contains(&self, ts: i64) -> bool {
-        ts >= self.from_ms && ts <= self.until_ms
-    }
-}
-
 /// What to compute, and how much of it to keep.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InsightsQuery {
@@ -498,30 +381,6 @@ pub struct InsightsQuery {
     pub session_limit: usize,
     /// Cap on per-pull-request rows.
     pub pull_request_limit: usize,
-}
-
-impl Default for InsightsQuery {
-    fn default() -> Self {
-        Self {
-            window: None,
-            session_limit: 50,
-            pull_request_limit: 50,
-        }
-    }
-}
-
-impl InsightsQuery {
-    /// A query over the last `days` days, ending now.
-    pub fn last_days(now_ms: i64, days: i64) -> Self {
-        Self {
-            window: Window::from_last_days(now_ms, days),
-            ..Self::default()
-        }
-    }
-
-    fn admits(&self, ts: i64) -> bool {
-        self.window.is_none_or(|window| window.contains(ts))
-    }
 }
 
 /// Fold one session's transitions into the shared funnel and outcome counts.
@@ -538,60 +397,6 @@ struct FunnelAccumulator {
     to_verify: Vec<i64>,
     to_land: Vec<i64>,
     to_pr_merge: Vec<i64>,
-}
-
-impl FunnelAccumulator {
-    fn stage_times(&mut self, reached: Stage, stage: Stage, elapsed_ms: i64) {
-        if reached < stage {
-            return;
-        }
-        match stage {
-            Stage::Submitted => {
-                self.funnel.to_submit_ms.push(elapsed_ms);
-                self.to_submit.push(elapsed_ms);
-            }
-            Stage::Verified => {
-                self.funnel.to_verify_ms.push(elapsed_ms);
-                self.to_verify.push(elapsed_ms);
-            }
-            Stage::Landed => {
-                self.funnel.to_land_ms.push(elapsed_ms);
-                self.to_land.push(elapsed_ms);
-            }
-            Stage::PullRequestMerged => {
-                self.funnel.to_pr_merge_ms.push(elapsed_ms);
-                self.to_pr_merge.push(elapsed_ms);
-            }
-            Stage::Registered | Stage::PullRequestOpened => {}
-        }
-    }
-
-    /// Fill every duration's mean and percentiles from the values collected.
-    fn finish(&mut self) {
-        let (to_submit, to_verify, to_land, to_pr_merge) = (
-            std::mem::take(&mut self.to_submit),
-            std::mem::take(&mut self.to_verify),
-            std::mem::take(&mut self.to_land),
-            std::mem::take(&mut self.to_pr_merge),
-        );
-        self.funnel.to_submit_ms.finish(to_submit);
-        self.funnel.to_verify_ms.finish(to_verify);
-        self.funnel.to_land_ms.finish(to_land);
-        self.funnel.to_pr_merge_ms.finish(to_pr_merge);
-    }
-
-    fn rates(&self, window: Window) -> FunnelRates {
-        let days = window.days();
-        let per_day = |count: u64| count as f64 / days;
-        FunnelRates {
-            window_days: days,
-            registered: per_day(self.funnel.registered),
-            submitted: per_day(self.funnel.submitted),
-            verified: per_day(self.funnel.verified),
-            landed: per_day(self.funnel.landed),
-            pr_merged: per_day(self.funnel.pr_merged),
-        }
-    }
 }
 
 /// Gate rows, flattened from the store into the fields the report needs.
@@ -674,440 +479,6 @@ pub struct InsightGateRow {
     pub wait_duration_ms: Option<i64>,
     pub first_output_ms: Option<i64>,
     pub failure_class: Option<String>,
-}
-
-impl From<InsightGateRow> for GateObservation {
-    fn from(row: InsightGateRow) -> Self {
-        Self {
-            gate_name: row.gate_name,
-            status: row.status,
-            duration_ms: row.duration_ms,
-            wait_duration_ms: row.wait_duration_ms,
-            first_output_ms: row.first_output_ms,
-            failure_class: row.failure_class,
-        }
-    }
-}
-
-/// The stage times a fold produced, as the `InsightsInput` wants them.
-pub fn stage_map(
-    folded: &FoldedEvents,
-    pull_requests: &[PullRequestObservation],
-) -> BTreeMap<i64, BTreeMap<Stage, i64>> {
-    let mut stages = folded.stages.clone();
-    // Pull request milestones are keyed by pull request, not by session, so
-    // they are folded back onto every session that owns one. A pull request
-    // linked to two sessions gives both the same milestone: the pull request
-    // opened once.
-    for observation in pull_requests {
-        for session_id in &observation.session_ids {
-            let entry = stages.entry(*session_id).or_default();
-            if let Some(opened) = observation.opened_at {
-                entry
-                    .entry(Stage::PullRequestOpened)
-                    .and_modify(|existing| *existing = (*existing).min(opened))
-                    .or_insert(opened);
-            }
-            if let Some(merged) = observation.merged_at {
-                entry
-                    .entry(Stage::PullRequestMerged)
-                    .and_modify(|existing| *existing = (*existing).min(merged))
-                    .or_insert(merged);
-            }
-        }
-    }
-    stages
-}
-
-/// Compute the report.
-pub fn report(query: InsightsQuery, input: &InsightsInput) -> InsightsReport {
-    let measured = turn::enabled();
-    let mut accumulator = FunnelAccumulator::default();
-    let mut coverage = Coverage::default();
-    let mut summaries = Vec::with_capacity(input.sessions.len());
-
-    let mut observed_from: Option<i64> = None;
-    let mut observed_until: Option<i64> = None;
-    let mut observe = |ts: i64| {
-        observed_from = Some(observed_from.map_or(ts, |from| from.min(ts)));
-        observed_until = Some(observed_until.map_or(ts, |until| until.max(ts)));
-    };
-
-    for row in &input.sessions {
-        if !query.admits(row.created_at) {
-            continue;
-        }
-        coverage.sessions += 1;
-        observe(row.created_at);
-
-        let times = input.stage_times.get(&row.session_id);
-        let reached = times
-            .map(|stages| {
-                Stage::ORDER
-                    .iter()
-                    .copied()
-                    .rfind(|stage| stages.contains_key(stage))
-                    .unwrap_or(Stage::Registered)
-            })
-            .unwrap_or(Stage::Registered);
-
-        if times.is_some_and(|stages| stages.contains_key(&Stage::Registered)) {
-            accumulator.funnel.registered += 1;
-        }
-        for stage in Stage::ORDER {
-            if let Some(at) = times.and_then(|stages| stages.get(&stage))
-                && query.admits(*at)
-            {
-                observe(*at);
-                match stage {
-                    Stage::Registered => {}
-                    Stage::Submitted => accumulator.funnel.submitted += 1,
-                    Stage::Verified => accumulator.funnel.verified += 1,
-                    Stage::Landed => accumulator.funnel.landed += 1,
-                    Stage::PullRequestOpened => accumulator.funnel.pr_opened += 1,
-                    Stage::PullRequestMerged => accumulator.funnel.pr_merged += 1,
-                }
-            }
-        }
-
-        // Durations are differences between a session's own stages, so they
-        // are computed from the session's stage map directly rather than from
-        // the windowed counters above: narrowing the window narrows which
-        // sessions are counted, never how long one session took.
-        if let Some(stages) = times {
-            let first = |stage: Stage| stages.get(&stage).copied();
-            for (from, to) in [
-                (Stage::Registered, Stage::Submitted),
-                (Stage::Submitted, Stage::Verified),
-                (Stage::Verified, Stage::Landed),
-                (Stage::Landed, Stage::PullRequestMerged),
-            ] {
-                if let (Some(start), Some(end)) = (first(from), first(to))
-                    && end >= start
-                {
-                    accumulator.stage_times(reached, to, end - start);
-                }
-            }
-        }
-
-        // Opening a PR alone does not establish a landing.
-        let open_only = measured
-            && reached == Stage::PullRequestOpened
-            && times.is_none_or(|stages| !stages.contains_key(&Stage::Landed));
-        let outcome = resolve_outcome(
-            if open_only { Stage::Submitted } else { reached },
-            input.failure_times.get(&row.session_id),
-            row.in_flight || open_only,
-        );
-        accumulator.outcomes.record(outcome);
-
-        match row.active_ms {
-            Some(_) => coverage.sessions_with_activity += 1,
-            None => coverage.sessions_without_activity += 1,
-        }
-
-        let wall_clock_ms = row.closed_at.map(|closed| closed - row.created_at);
-        let idle_ms = match (wall_clock_ms, row.active_ms) {
-            (Some(wall_clock), Some(active)) => Some((wall_clock - active).max(0)),
-            _ => None,
-        };
-        summaries.push(SessionSummary {
-            session_id: row.session_id,
-            origin: row.origin,
-            outcome,
-            stage: reached,
-            wall_clock_ms,
-            active_ms: row.active_ms,
-            signals: row.signals,
-            idle_ms,
-        });
-    }
-
-    accumulator.finish();
-    accumulator.funnel.per_day = query.window.map(|window| accumulator.rates(window));
-    // Read straight from the outcome count rather than derived by subtraction:
-    // "never submitted" is its own fact, and deriving it as
-    // `total - submitted - in_flight` silently goes negative the moment a live
-    // session has already submitted, which is the common case.
-    accumulator.funnel.unsubmitted = accumulator.outcomes.unsubmitted;
-
-    let gates = gate_summary(&input.gates);
-    let mut observations_by_name: BTreeMap<String, Vec<GateObservation>> = BTreeMap::new();
-    for observation in &input.gates {
-        observations_by_name
-            .entry(observation.gate_name.clone())
-            .or_default()
-            .push(observation.clone());
-    }
-    let gates_by_name = observations_by_name
-        .into_iter()
-        .map(|(name, observations)| (name, gate_summary(&observations)))
-        .collect();
-
-    let mut pull_requests: Vec<PullRequestSummary> = Vec::new();
-    for observation in &input.pull_requests {
-        if observation.opened_at.is_some_and(|at| !query.admits(at))
-            || observation.merged_at.is_some_and(|at| !query.admits(at))
-        {
-            continue;
-        }
-        match observation.opened_at {
-            Some(_) => coverage.prs_with_open_time += 1,
-            None => coverage.prs_without_open_time += 1,
-        }
-        if let Some(opened) = observation.opened_at {
-            observe(opened);
-        }
-        if let Some(merged) = observation.merged_at {
-            observe(merged);
-        }
-        pull_requests.push(PullRequestSummary {
-            repository: observation.repository.clone(),
-            pr_number: observation.pr_number,
-            opened_at: observation.opened_at,
-            merged_at: observation.merged_at,
-            to_merge_ms: match (observation.opened_at, observation.merged_at) {
-                (Some(opened), Some(merged)) if merged >= opened => Some(merged - opened),
-                _ => None,
-            },
-            session_ids: observation.session_ids.clone(),
-        });
-    }
-    pull_requests.sort_by_key(|pr| (pr.merged_at, pr.opened_at, pr.pr_number));
-
-    summaries.sort_by_key(|summary| std::cmp::Reverse(summary.session_id));
-    let sessions_total = summaries.len();
-    summaries.truncate(query.session_limit);
-    let pull_requests_total = pull_requests.len();
-    pull_requests.truncate(query.pull_request_limit);
-
-    InsightsReport {
-        schema_version: INSIGHTS_SCHEMA_VERSION,
-        idle_gap_ms: IDLE_GAP_MS,
-        window: query.window,
-        observed_from_ms: observed_from,
-        observed_until_ms: observed_until,
-        coverage,
-        funnel: accumulator.funnel,
-        outcomes: accumulator.outcomes,
-        gates: GateSummary {
-            cached: input.gates_cached,
-            cache_misses: input.gates_cache_misses,
-            cache_hit_rate: (input.gates_cache_misses > 0).then(|| {
-                input.gates_cached as f64 / (input.gates_cached + input.gates_cache_misses) as f64
-            }),
-            cached_saved_ms: input.gates_cached_saved_ms,
-            ..gates
-        },
-        coordination: CoordinationSummary {
-            overlaps_warned: input.overlaps_warned,
-            conflicts_caught_pre_gate: input.conflicts_caught_pre_gate,
-            out_of_lease_writes: input.out_of_lease_writes,
-            environment_failures: input
-                .gates
-                .iter()
-                .filter(|gate| gate.failure_class.as_deref() == Some("environment"))
-                .count() as u64,
-            resource_contention_failures: input
-                .gates
-                .iter()
-                .filter(|gate| gate.failure_class.as_deref() == Some("resource_contention"))
-                .count() as u64,
-            timeout_failures: input
-                .gates
-                .iter()
-                .filter(|gate| gate.failure_class.as_deref() == Some("timeout"))
-                .count() as u64,
-        },
-        operations: OperationSummary {
-            succeeded: input.operations_succeeded,
-            failed: input.operations_failed,
-            outcome_unknown: input.operations_outcome_unknown,
-        },
-        gates_by_name,
-        sessions_total,
-        sessions_truncated: sessions_total > summaries.len(),
-        pull_requests_total,
-        pull_requests_truncated: pull_requests_total > pull_requests.len(),
-        sessions: summaries,
-        pull_requests,
-    }
-}
-
-/// Decide how a session's work ended.
-///
-/// Landing wins over every stopping event, because a session that was rejected
-/// once and landed on a later attempt did land, and counting it as rejected
-/// would understate the pipeline on exactly the sessions that needed a retry —
-/// the ones whose first attempt was wrong.
-///
-/// Among stopping events, the *earliest* is the outcome: work that conflicted
-/// and was then superseded never got as far as being superseded.
-fn resolve_outcome(
-    reached: Stage,
-    failures: Option<&BTreeMap<Outcome, i64>>,
-    in_flight: bool,
-) -> Outcome {
-    if matches!(
-        reached,
-        Stage::Landed | Stage::PullRequestOpened | Stage::PullRequestMerged
-    ) {
-        return Outcome::Landed;
-    }
-    match failures.and_then(|failures| {
-        failures
-            .iter()
-            .min_by_key(|(_, at)| **at)
-            .map(|(outcome, _)| *outcome)
-    }) {
-        Some(outcome) => outcome,
-        None if in_flight => Outcome::InFlight,
-        None => Outcome::Unsubmitted,
-    }
-}
-
-/// Fold gate observations into one summary.
-fn gate_summary(observations: &[GateObservation]) -> GateSummary {
-    let mut execute = Vec::new();
-    let mut wait = Vec::new();
-    let mut first_output = Vec::new();
-    let mut passed = 0u64;
-
-    for observation in observations {
-        if observation.status == "pass" {
-            passed += 1;
-        }
-        if let Some(duration) = observation.duration_ms {
-            execute.push(duration);
-        }
-        if let Some(waited) = observation.wait_duration_ms {
-            wait.push(waited);
-        }
-        if let Some(startup) = observation.first_output_ms {
-            first_output.push(startup);
-        }
-    }
-
-    let runs = observations.len() as u64;
-    GateSummary {
-        runs,
-        passed,
-        cached: 0,
-        cache_misses: 0,
-        cache_hit_rate: None,
-        pass_rate: (runs > 0).then(|| passed as f64 / runs as f64),
-        execute_ms: DurationSummary::from_values(execute),
-        wait_ms: DurationSummary::from_values(wait),
-        first_output_ms: DurationSummary::from_values(first_output),
-        cached_saved_ms: 0,
-    }
-}
-
-/// The event kind that advances each stage, and the stage it advances.
-///
-/// `merge.externally_landed` counts as landing. The session's work reached the
-/// default branch by some route, and excluding it would report the pipeline as
-/// slower than it was by exactly the sessions a human rescued — the outcome
-/// that matters most is the one a human had to step in for.
-///
-/// Rejection and supersession are recorded as *kinds* rather than stages: they
-/// are how work stops, not how far it got, and [`Outcome`] is where they are
-/// counted.
-pub const STAGE_EVENTS: [(&str, Stage); 5] = [
-    ("session.registered", Stage::Registered),
-    ("merge.submitted", Stage::Submitted),
-    ("merge.verified", Stage::Verified),
-    ("merge.promoted", Stage::Landed),
-    ("merge.externally_landed", Stage::Landed),
-];
-
-/// Event kinds that mark work stopping short of landing, and the outcome each
-/// one implies for the session it belongs to.
-pub const TERMINAL_FAILURE_EVENTS: [(&str, Outcome); 3] = [
-    ("merge.rejected", Outcome::Rejected),
-    ("merge.superseded", Outcome::Superseded),
-    ("merge.conflict", Outcome::Conflicted),
-];
-
-/// Event prefixes the funnel reads. One query per prefix keeps each scan on an
-/// index it can use; a single `IN` over every kind would not.
-pub const STAGE_EVENT_PREFIXES: [&str; 5] = [
-    "session.registered",
-    "merge.",
-    "pr.",
-    "guard.out_of_lease_write",
-    "lease.overlap",
-];
-
-/// The stage an event kind advances, if any.
-pub fn stage_for_event(kind: &str) -> Option<Stage> {
-    STAGE_EVENTS
-        .iter()
-        .find(|(name, _)| *name == kind)
-        .map(|(_, stage)| *stage)
-}
-
-/// The outcome an event kind implies, if it is a stopping kind.
-pub fn outcome_for_event(kind: &str) -> Option<Outcome> {
-    TERMINAL_FAILURE_EVENTS
-        .iter()
-        .find(|(name, _)| *name == kind)
-        .map(|(_, outcome)| *outcome)
-}
-
-/// Fold an event log into the per-session stage map and coordination counts.
-///
-/// The first timestamp of each kind wins. A session that submits, gets
-/// rejected, and resubmits keeps its *first* submit time: the funnel measures
-/// how long the first attempt took, and a later attempt that succeeded would
-/// otherwise make the whole thing look faster than it was.
-pub fn fold_events(events: &[crate::types::Event]) -> FoldedEvents {
-    let mut stages: BTreeMap<i64, BTreeMap<Stage, i64>> = BTreeMap::new();
-    let mut failures: BTreeMap<i64, BTreeMap<Outcome, i64>> = BTreeMap::new();
-    let mut overlaps_warned = 0u64;
-    let mut conflicts_caught_pre_gate = 0u64;
-    let mut out_of_lease_writes = 0u64;
-
-    for event in events {
-        // Merge events carry a session id; the ones that do not (the
-        // integration branch's own events) describe the branch, not a session.
-        let Some(session_id) = event.session_id else {
-            continue;
-        };
-        match event.kind.as_str() {
-            "lease.overlap" => overlaps_warned += 1,
-            "guard.out_of_lease_write" => out_of_lease_writes += 1,
-            _ => {}
-        }
-        if let Some(stage) = stage_for_event(&event.kind) {
-            stages
-                .entry(session_id)
-                .or_default()
-                .entry(stage)
-                .or_insert(event.ts);
-        }
-        if let Some(outcome) = outcome_for_event(&event.kind) {
-            // `merge.conflict` is counted both as a stopping outcome and as a
-            // caught-pre-gate conflict: the first says what happened to the
-            // session, the second says what the broker prevented.
-            if outcome == Outcome::Conflicted {
-                conflicts_caught_pre_gate += 1;
-            }
-            failures
-                .entry(session_id)
-                .or_default()
-                .entry(outcome)
-                .or_insert(event.ts);
-        }
-    }
-
-    FoldedEvents {
-        stages,
-        failures,
-        overlaps_warned,
-        conflicts_caught_pre_gate,
-        out_of_lease_writes,
-    }
 }
 
 /// What [`fold_events`] extracts from an event log.

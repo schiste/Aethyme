@@ -18,6 +18,23 @@ use std::cell::Cell;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod counts;
+mod outcomes;
+mod writes;
+
+pub(crate) use counts::emitted_bytes_since;
+pub(crate) use counts::emitted_since;
+pub(crate) use counts::process_emitted_bytes;
+pub(crate) use counts::snapshot;
+pub(crate) use outcomes::failed_since;
+pub(crate) use outcomes::output_attempted_since;
+use outcomes::record_failure;
+use outcomes::record_success;
+pub(crate) use writes::exit_code_after_output;
+pub(crate) use writes::write_line;
+#[cfg(test)]
+pub(crate) use writes::write_line_and_record;
+
 static EMITTED: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -33,86 +50,6 @@ thread_local! {
             write_failures: 0,
         })
     };
-}
-
-pub(crate) fn snapshot() -> OutputSnapshot {
-    INVOCATION_OUTPUT.with(Cell::get)
-}
-
-/// Bytes printed through [`out!`] by every thread of this process so far.
-/// Another thread (the interrupted-command flush) can read it, unlike the
-/// per-invocation snapshot.
-pub(crate) fn process_emitted_bytes() -> u64 {
-    EMITTED.load(Ordering::Relaxed)
-}
-
-pub(crate) fn emitted_since(snapshot: OutputSnapshot) -> bool {
-    emitted_bytes_since(snapshot) > 0
-}
-
-pub(crate) fn emitted_bytes_since(snapshot: OutputSnapshot) -> u64 {
-    INVOCATION_OUTPUT.with(|state| {
-        state
-            .get()
-            .emitted_bytes
-            .saturating_sub(snapshot.emitted_bytes)
-    })
-}
-
-pub(crate) fn failed_since(snapshot: OutputSnapshot) -> bool {
-    INVOCATION_OUTPUT.with(|state| state.get().write_failures > snapshot.write_failures)
-}
-
-pub(crate) fn output_attempted_since(snapshot: OutputSnapshot) -> bool {
-    emitted_since(snapshot) || failed_since(snapshot)
-}
-
-fn record_success(bytes: u64) {
-    EMITTED.fetch_add(bytes, Ordering::Relaxed);
-    INVOCATION_OUTPUT.with(|state| {
-        let current = state.get();
-        state.set(OutputSnapshot {
-            emitted_bytes: current.emitted_bytes.saturating_add(bytes),
-            write_failures: current.write_failures,
-        });
-    });
-}
-
-fn record_failure() {
-    INVOCATION_OUTPUT.with(|state| {
-        let current = state.get();
-        state.set(OutputSnapshot {
-            emitted_bytes: current.emitted_bytes,
-            write_failures: current.write_failures.saturating_add(1),
-        });
-    });
-}
-
-pub(crate) fn exit_code_after_output(before: OutputSnapshot, code: u8) -> u8 {
-    if code == crate::exit_status::SUCCESS && failed_since(before) {
-        crate::exit_status::ENVIRONMENT
-    } else {
-        code
-    }
-}
-
-fn write_line_to(writer: &mut impl Write, line: &str) -> io::Result<()> {
-    writer.write_all(line.as_bytes())?;
-    writer.write_all(b"\n")?;
-    writer.flush()
-}
-
-pub(crate) fn write_line_and_record(writer: &mut impl Write, line: &str) {
-    let bytes = line.len() as u64 + 1;
-    if write_line_to(writer, line).is_ok() {
-        record_success(bytes);
-    } else {
-        record_failure();
-    }
-}
-
-pub(crate) fn write_line(line: &str) {
-    write_line_and_record(&mut io::stdout().lock(), line);
 }
 
 /// `println!`-like output; fully written lines count their bytes and newline.

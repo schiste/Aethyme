@@ -63,7 +63,8 @@
       "paths": [
         "packages/aethyme/rust/crates/aethyme-broker/src/broker/lifecycle.rs",
         "packages/aethyme/rust/crates/aethyme-broker/src/start_reservation.rs",
-        "packages/aethyme/rust/crates/aethyme-broker/src/cli/session.rs"
+        "packages/aethyme/rust/crates/aethyme-broker/src/cli/session.rs",
+        "packages/aethyme/rust/crates/aethyme-broker/src/cli/session/"
       ]
     },
     "document_area-start-base_94BMEKFJ8W": {
@@ -122,6 +123,7 @@
     "document_area-broker-database_5EG42VFE0Y": {
       "paths": [
         "packages/aethyme/rust/crates/aethyme-broker/src/schema.rs",
+        "packages/aethyme/rust/crates/aethyme-broker/src/schema/",
         "packages/aethyme/rust/crates/aethyme-broker/src/store.rs",
         "packages/aethyme/rust/crates/aethyme-broker/src/store/"
       ]
@@ -129,7 +131,8 @@
     "document_area-live-database_6VY5PB4P1C": {
       "paths": [
         "packages/aethyme/rust/crates/aethyme-broker/tests/",
-        "packages/aethyme/rust/crates/aethyme-broker/src/store/open.rs"
+        "packages/aethyme/rust/crates/aethyme-broker/src/store/open.rs",
+        "packages/aethyme/rust/crates/aethyme-broker/src/store/open/"
       ]
     },
     "document_area-git-spawning_8M78Y217VA": {
