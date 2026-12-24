@@ -67,3 +67,5 @@ mod surface_rules;
 mod symbol_forms;
 #[path = "typescript_indexer.rs"]
 mod typescript_indexer;
+#[path = "unreadable_and_incremental.rs"]
+mod unreadable_and_incremental;
