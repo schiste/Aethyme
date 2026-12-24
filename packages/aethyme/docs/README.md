@@ -22,6 +22,7 @@ page before reaching for lower-level graph, eval, or architecture references.
 - [`architecture/distribution-tool-spike-2026-08-23.md`](architecture/distribution-tool-spike-2026-08-23.md)
 - [`getting-started/quickstart.md`](getting-started/quickstart.md)
 - [`guides/broker-workflows.md`](guides/broker-workflows.md)
+- [`guides/environment-command-approval.md`](guides/environment-command-approval.md)
 - [`guides/report-capture.md`](guides/report-capture.md)
 - [`guides/review-routing.md`](guides/review-routing.md)
 - [`reference/cli.md`](reference/cli.md)

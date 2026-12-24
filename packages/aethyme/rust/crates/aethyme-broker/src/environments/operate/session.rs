@@ -21,6 +21,7 @@ pub(super) fn lifecycle_failure(error: LifecycleError) -> Failure {
                 .join(" ")
         ),
         LifecycleError::WrongPhase { next, .. } => next.clone(),
+        LifecycleError::NotApproved(refusal) => refusal.next_action.clone(),
         LifecycleError::NotActive { env_id, .. } => {
             format!("run `aethyme env wake {env_id}` (or `aethyme env up`) first")
         }
@@ -41,7 +42,9 @@ pub(super) fn lifecycle_failure(error: LifecycleError) -> Failure {
             | "not_active"
             | "reconfigure_required"
             | "recreate_required"
-            | "capacity_timeout" => exit_status::REFUSED,
+            | "capacity_timeout"
+            | "environment_commands_not_approved"
+            | "environment_approval_policy_unreadable" => exit_status::REFUSED,
             _ => exit_status::FAILED,
         },
     }

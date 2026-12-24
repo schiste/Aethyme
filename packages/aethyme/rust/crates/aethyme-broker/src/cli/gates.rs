@@ -2,6 +2,9 @@
 
 use super::*;
 
+mod trust_render;
+use trust_render::{render_environment_note, render_trust_sources};
+
 pub(super) fn aethyme_gates_load(
     main_root: &std::path::Path,
 ) -> Result<Vec<crate::Gate>, UsageError> {
@@ -448,6 +451,7 @@ pub(super) fn run_trust_command(parsed: &Parsed) -> Result<(), UsageError> {
              submits, runs gates, commits, or prepares a session:",
             status.repository
         );
+        render_environment_note(&pending);
         for source in &pending {
             eprintln!(
                 "\n{} policy sha256 {}:",
@@ -493,32 +497,6 @@ pub(super) fn run_trust_command(parsed: &Parsed) -> Result<(), UsageError> {
         }
     }
     Ok(())
-}
-
-pub(super) fn render_trust_sources(sources: &[crate::broker::gate_trust::PolicySource]) {
-    if sources.is_empty() {
-        out!("This repository defines no gate or prepare commands.");
-    }
-    for source in sources {
-        out!(
-            "{} policy {} ({}):",
-            source.source,
-            source.policy.policy_sha256,
-            if source.trusted {
-                "trusted"
-            } else {
-                "not trusted"
-            }
-        );
-        for command in &source.policy.commands {
-            out!(
-                "  [{}] {}: {}",
-                command.source,
-                command.name,
-                command.command
-            );
-        }
-    }
 }
 
 /// `broker gates`.

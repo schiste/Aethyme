@@ -95,6 +95,8 @@ mod finish_cli;
 mod fx08_context;
 #[path = "gate_cache_inventory.rs"]
 mod gate_cache_inventory;
+#[path = "env_trust_cli.rs"]
+mod env_trust_cli;
 #[path = "gate_trust_cli.rs"]
 mod gate_trust_cli;
 #[path = "gates_cli.rs"]

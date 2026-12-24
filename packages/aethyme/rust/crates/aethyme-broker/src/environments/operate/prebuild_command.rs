@@ -60,6 +60,8 @@ pub(in crate::environments) fn run_prebuild(options: &Options) -> Result<Output,
         });
         let exit = if failed {
             exit_status::FAILED
+        } else if reports.iter().any(|r| r.result == "not_approved") {
+            exit_status::REFUSED
         } else {
             exit_status::SUCCESS
         };

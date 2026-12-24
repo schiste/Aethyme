@@ -40,6 +40,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+mod approval;
 mod checkout;
 mod conditions;
 mod decision;
@@ -52,6 +53,7 @@ mod run;
 mod state;
 mod supervision;
 
+use approval::unapproved;
 pub use checkout::checkout_at;
 use checkout::home;
 pub use decision::{artifact_of, decide, local_minutes};

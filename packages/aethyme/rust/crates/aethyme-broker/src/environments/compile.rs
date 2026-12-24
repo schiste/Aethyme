@@ -26,7 +26,7 @@ mod requests;
 mod selection;
 mod snapshot;
 
-use component::compile_component;
+pub(crate) use component::compile_component;
 pub use component::{port_key, topological_order};
 pub use identity::{default_profile_name, environment_id};
 pub use selection::{component_url, select_components};

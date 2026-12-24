@@ -6,6 +6,10 @@ artifacts and their exact source revision are recorded in each signed
 
 ## [Unreleased]
 
+### Added
+
+- **A repository can require your approval before its environment commands run.** Set `[environments] require_approval = true` in `.aethyme/config.toml`, then approve them with `aethyme broker advanced trust`. It is off by default, and nothing changes without it. Approval covers the command text, not the scripts it calls.
+
 ### Removed
 
 - **No more release build for Intel Macs** (`x86_64-apple-darwin`). 0.8.288 is the last version with one. An installed copy keeps working; to run a newer version, build from source with `cargo install --locked` for `aethyme-cli` and `aethyme-engine`. `install.sh`, `self-update` and the Homebrew formula say so instead of failing on a missing download. Apple Silicon, Linux and Windows are unchanged, and their installed copies update as before. GitHub gave the release too few free macOS machines, and the Intel archives were downloaded at most twice per release.
