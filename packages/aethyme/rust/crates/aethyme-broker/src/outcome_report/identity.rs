@@ -1,5 +1,7 @@
 //! Report status, error codes and fingerprints.
 
+use super::*;
+
 impl OutcomeReport {
     /// Whether any action was refused or failed.
     pub fn incomplete(&self) -> bool {

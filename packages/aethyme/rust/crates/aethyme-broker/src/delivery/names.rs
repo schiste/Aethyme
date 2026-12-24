@@ -1,5 +1,7 @@
 //! Stored names of delivery policy and status.
 
+use super::*;
+
 impl DeliveryPolicy {
     pub fn as_str(self) -> &'static str {
         match self {

@@ -1,5 +1,7 @@
 //! Waiting for and killing the child.
 
+use super::*;
+
 impl ChildReaper {
     pub(super) fn new(child: std::process::Child) -> Self {
         Self {

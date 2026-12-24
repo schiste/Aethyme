@@ -14,7 +14,6 @@
 //! CLI prints and never includes output produced by a child process the
 //! broker merely forwards.
 
-pub(crate) use out;
 use std::cell::Cell;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,6 +32,7 @@ use outcomes::record_failure;
 use outcomes::record_success;
 pub(crate) use writes::exit_code_after_output;
 pub(crate) use writes::write_line;
+#[cfg(test)]
 pub(crate) use writes::write_line_and_record;
 
 static EMITTED: AtomicU64 = AtomicU64::new(0);
@@ -62,6 +62,8 @@ macro_rules! out {
         $crate::cli_output::write_line(&rendered);
     }};
 }
+
+pub(crate) use out;
 
 #[cfg(test)]
 mod tests {

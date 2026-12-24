@@ -1,5 +1,7 @@
 //! The time window of a report.
 
+use super::*;
+
 impl Window {
     /// The `days` days ending at `now_ms`, floored at one day.
     ///

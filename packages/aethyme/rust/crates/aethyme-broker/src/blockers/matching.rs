@@ -1,7 +1,5 @@
 //! Small tests of processes and remotes.
 
-use super::*;
-
 pub(super) fn short(tree: &str) -> &str {
     &tree[..12.min(tree.len())]
 }

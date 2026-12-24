@@ -1,5 +1,7 @@
 //! Totals that may be incomplete.
 
+use super::*;
+
 impl MeasuredTotal {
     pub fn complete(&self) -> bool {
         self.unmeasured == 0

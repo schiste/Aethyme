@@ -1,5 +1,7 @@
 //! Names of stages and outcomes.
 
+use super::*;
+
 impl Stage {
     pub fn as_str(self) -> &'static str {
         match self {
