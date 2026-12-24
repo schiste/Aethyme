@@ -64,9 +64,10 @@ def redundant_dev_dependencies(config):
 
 
 def audit(files):
-    for path in ("aethyme-broker/src/object_store.rs",
-                 "aethyme-broker/src/environments/prebuild.rs"):
-        if re.search(rb"\benv::var(?:_os)?\s*\(\s*(?:MAINTENANCE_ENV|\x22AETHYME_PREBUILD_NUDGE\x22)", files.get(path, b"")):
+    for path, data in sorted(files.items()):
+        if (path in ("aethyme-broker/src/object_store.rs", "aethyme-broker/src/environments/prebuild.rs")
+                or path.startswith("aethyme-broker/src/environments/prebuild/")) \
+                and re.search(rb"\benv::var(?:_os)?\s*\(\s*(?:MAINTENANCE_ENV|\x22AETHYME_PREBUILD_NUDGE\x22)", data):
             yield f"{path}: parse job switches through background_config"
     for path, data in sorted(files.items()):
         if (path == "aethyme-enhance/src/pyjson.rs" or path.startswith("aethyme-enhance/src/pyjson/")) \
@@ -127,6 +128,9 @@ def self_test():
         raise SystemExit("Late surrogate widening in a child module was accepted")
     if not list(audit({"aethyme-broker/src/object_store.rs": b"std::env::var(MAINTENANCE_ENV)"})):
         raise SystemExit("Unparsed background switch was accepted")
+    if not list(audit({"aethyme-broker/src/environments/prebuild/registration.rs":
+                       b"std::env::var_os(\x22AETHYME_PREBUILD_NUDGE\x22)"})):
+        raise SystemExit("Unparsed background switch in a child module was accepted")
     duplicate = {
         "dependencies": {"shared": {"workspace": True}, "extra": "1"},
         "dev-dependencies": {"shared": {"workspace": True},
