@@ -609,11 +609,7 @@ fn anchor_and_boundary_candidates_respect_their_budgets() {
         .unwrap();
     assert_eq!(classes.len(), 1);
     assert_eq!(classes[0].symbol.as_ref().unwrap().name, "SessionStore");
-    assert_eq!(
-        store
-            .usage_boundary_candidates("src", None, 1)
-            .unwrap()
-            .len(),
-        1
-    );
+    assert!(all.len() > 2);
+    let two = store.usage_boundary_candidates("src/api", None, 2).unwrap();
+    assert_eq!(two.len(), 2, "{two:?}");
 }

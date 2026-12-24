@@ -451,7 +451,9 @@ fn a_pin_file_is_removed_only_while_it_is_still_the_locked_file() {
     };
     let pin = claim();
     let path = pin.pin_path().to_path_buf();
-    fs::remove_file(&path).unwrap();
+    // The locked file stays linked elsewhere, so only its identity tells the
+    // two apart.
+    fs::rename(&path, i.root.join("moved-pin")).unwrap();
     fs::write(&path, b"someone else's").unwrap();
     assert_eq!(
         pin.remove_pin_file().unwrap_err().to_string(),

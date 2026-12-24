@@ -491,6 +491,16 @@ fn dead_code_separates_used_unused_and_ambiguous_functions() {
     assert_eq!(status("orphan_password").as_deref(), Some("Unused"));
     assert_eq!(status("main").as_deref(), Some("Ambiguous"));
     assert_eq!(status("_secret"), None);
+    // Surest first, whatever the names.
+    let confidences: Vec<f32> = answer
+        .candidates
+        .iter()
+        .map(|candidate| candidate.confidence)
+        .collect();
+    assert!(
+        confidences.windows(2).all(|pair| pair[0] >= pair[1]),
+        "{confidences:?}"
+    );
     assert_eq!(
         answer.summary.total_candidates,
         answer.summary.unused + answer.summary.ambiguous + answer.summary.used

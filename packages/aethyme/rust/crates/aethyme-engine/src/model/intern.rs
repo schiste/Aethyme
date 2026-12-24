@@ -199,7 +199,8 @@ mod tests {
         assert_eq!(AsRef::<str>::as_ref(&value), "path");
         let set: HashSet<InternedStr> = [value.clone()].into();
         assert!(set.contains("path"), "looked up through Borrow<str>");
-        assert!(value == *"path" && *"path" == value);
+        assert!(value == *"path");
+        assert!(*"path" == value);
         assert!(ArcInterner::new().is_empty());
     }
 }
