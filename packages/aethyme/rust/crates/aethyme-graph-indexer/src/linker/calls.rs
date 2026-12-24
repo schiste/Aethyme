@@ -47,8 +47,16 @@ impl GlobalSymbolIndex {
         if module_part.is_empty() || symbol_part.is_empty() {
             return None;
         }
-        let root = module_part.split('.').next()?;
-        let root_target = unique_import_binding(local_import_bindings, root)?;
+        // The longest bound prefix of the receiver.
+        let (root, root_target) = std::iter::successors(Some(module_part), |prefix| {
+            prefix.rsplit_once('.').map(|(shorter, _)| shorter)
+        })
+        .find_map(|prefix| {
+            Some((
+                prefix,
+                unique_import_binding(local_import_bindings, prefix)?,
+            ))
+        })?;
         if !is_namespace_target_kind(root_target.kind) {
             return None;
         }

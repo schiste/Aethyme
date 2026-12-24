@@ -57,7 +57,12 @@ fn calls_through_every_import_form_reach_the_function() {
             "unrelated.py",
             "import pkg.util\n\ndef f():\n    pkg.other.helper()\n",
         ),
+        (
+            "shallow.py",
+            "import pkg.util\n\ndef f():\n    pkg.helper()\n",
+        ),
     ]);
+    assert!(!calls(temp.path(), "shallow.py", "helper"));
     for file in ["dotted.py", "aliased.py", "named.py"] {
         assert!(calls(temp.path(), file, "helper"), "{file}");
     }
