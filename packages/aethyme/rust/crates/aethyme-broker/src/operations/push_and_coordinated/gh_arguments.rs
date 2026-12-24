@@ -6,7 +6,7 @@
 /// lets its value be read as a flag again; a switch listed here would hide the
 /// argument after it, which is why per-command switches are carved out in
 /// [`gh_command_switches`].
-pub(super) const GH_VALUE_FLAGS: &[&str] = &[
+const GH_VALUE_FLAGS: &[&str] = &[
     "-R",
     "--repo",
     "--hostname",
