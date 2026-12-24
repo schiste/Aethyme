@@ -56,6 +56,7 @@ jobs:
           bash .github/scripts/test-rust-test-telemetry.sh
           bash .github/scripts/test-nextest-shard-plan.sh
           bash .github/scripts/test-gate-telemetry.sh
+          bash .github/scripts/test-rerun-unstarted-jobs.sh
 
       - name: Classify changed paths
         id: classify
