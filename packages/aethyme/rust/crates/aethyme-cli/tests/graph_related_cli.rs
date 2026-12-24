@@ -16,6 +16,7 @@ fn isolated(program: impl AsRef<std::ffi::OsStr>, root: &Path, repo: &Path) -> C
         .env("XDG_STATE_HOME", root.join("state"))
         .env("XDG_CONFIG_HOME", root.join("config"))
         .env("AETHYME_HOST_STATE_DIR", root.join("host-state"))
+        .env("AETHYME_MAIN_GRAPH_DIR", root.join("main-graph"))
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1");
     command
@@ -33,9 +34,6 @@ impl Fixture {
         fs::create_dir(&repo).unwrap();
         let fixture = Self { temporary, repo };
         fixture.git(&["init", "-q", "-b", "main"]);
-        // The main map is keyed by the broker's repository identity.
-        let (code, _, stderr) = fixture.run(&["broker", "status"]);
-        assert_eq!(code, 0, "{stderr}");
         fixture
     }
 

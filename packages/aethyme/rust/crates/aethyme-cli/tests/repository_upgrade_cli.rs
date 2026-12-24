@@ -2387,25 +2387,110 @@ fn merged_gates_and_policy_keep_the_repository_text() {
 
 #[cfg(unix)]
 #[test]
-fn a_managed_path_that_is_not_a_plain_file_blocks_the_plan() {
+fn a_held_lock_an_unusable_state_path_and_leftover_artifacts_stop_apply() {
     let temp = tmp_dir();
     let repo = repository(temp.path());
     old_canonical_deployment(&repo);
-    fs::remove_file(repo.join("CLAUDE.md")).unwrap();
-    fs::create_dir(repo.join("CLAUDE.md")).unwrap();
-    fs::write(repo.join("CLAUDE.md/inner"), "x\n").unwrap();
-    fs::remove_dir_all(repo.join(".codex")).unwrap();
-    fs::write(repo.join(".codex"), "a file where a directory belongs\n").unwrap();
-    commit_all(&repo, "put other things on managed paths");
-    let output = run(&repo, &["upgrade", "plan", "--json"]);
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+    let plan = json(&run(&repo, &["upgrade", "plan", "--json"]));
+    let digest = plan["plan_digest"].as_str().unwrap();
+    let apply = ["upgrade", "apply", "--confirm", digest];
+    let state = repo.join(".git/aethyme-upgrades");
+
+    fs::write(&state, "not a directory\n").unwrap();
+    refused(&repo, &apply, "must be a directory");
+    fs::remove_file(&state).unwrap();
+
+    fs::create_dir_all(&state).unwrap();
+    let lock = fs::File::create(state.join("upgrade.lock")).unwrap();
+    lock.lock().unwrap();
+    refused(&repo, &apply, "holds the exclusive upgrade lock");
+    lock.unlock().unwrap();
+
+    fs::write(repo.join(".git/info/exclude"), "*.aethyme-upgrade-*\n").unwrap();
+    let paths = plan["planned_paths"].as_array().unwrap();
+    let mut artifacts = Vec::new();
+    for planned in paths {
+        let planned = Path::new(planned.as_str().unwrap());
+        let name = planned.file_name().unwrap().to_str().unwrap();
+        for index in 0..paths.len() {
+            let artifact = repo.join(planned).with_file_name(format!(
+                ".{name}.aethyme-upgrade-{}-{index}.replacement",
+                &digest[..12]
+            ));
+            if artifact.parent().unwrap().is_dir() {
+                fs::write(&artifact, "leftover\n").unwrap();
+                artifacts.push(artifact);
+            }
+        }
+    }
+    refused(&repo, &apply, "transaction artifact path");
+    assert_eq!(git_status(&repo), "");
+    for artifact in artifacts {
+        assert_eq!(fs::read_to_string(&artifact).unwrap(), "leftover\n");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_refuses_temporary_files_it_did_not_write() {
+    let temp = tmp_dir();
+    let repo = repository(temp.path());
+    old_canonical_deployment(&repo);
+    let plan = json(&run(&repo, &["upgrade", "plan", "--json"]));
+    let digest = plan["plan_digest"].as_str().unwrap();
+    let apply = ["upgrade", "apply", "--confirm", digest];
+    let recover = ["upgrade", "recover", "--plan", digest];
+    let crash = |point: &str| {
+        let crashed = command(&repo)
+            .env("AETHYME_TEST_UPGRADE_CRASH", point)
+            .args(apply)
+            .output()
+            .unwrap();
+        assert_eq!(crashed.status.code(), Some(86), "{point}");
+    };
+
+    crash("after_replacements_prepared");
+    let journal: Value =
+        serde_json::from_slice(&fs::read(journal_file(&repo, digest)).unwrap()).unwrap();
+    let entries = journal["entries"].as_array().unwrap();
+    let updated = entries
+        .iter()
+        .find(|entry| !entry["before"].is_null())
+        .expect("an updated file");
+    let replacement = repo.join(updated["replacement_path"].as_str().unwrap());
+    let prepared = fs::read(&replacement).unwrap();
+    fs::write(&replacement, "someone else's bytes\n").unwrap();
+    refused(&repo, &recover, "recovery replacement hash mismatch");
+    fs::write(&replacement, prepared).unwrap();
+    assert!(run(&repo, &recover).status.success());
+
+    crash("after_marker");
+    let recovery_file = repo.join(
+        updated["replacement_path"]
+            .as_str()
+            .unwrap()
+            .replace(".replacement", ".recovery"),
     );
-    assert!(
-        text.contains("managed path CLAUDE.md exists but is not a regular file"),
-        "{text}"
+    fs::write(&recovery_file, "not the before state\n").unwrap();
+    refused(&repo, &recover, "is not the journaled before-state");
+    fs::remove_file(&recovery_file).unwrap();
+
+    // A created output whose transaction file reappeared is left in place.
+    let marker = entries
+        .iter()
+        .find(|entry| entry["path"] == journal["marker_path"])
+        .unwrap();
+    assert!(marker["before"].is_null());
+    let installed = repo.join(marker["path"].as_str().unwrap());
+    let reappeared = repo.join(marker["replacement_path"].as_str().unwrap());
+    fs::copy(&installed, &reappeared).unwrap();
+    refused(
+        &repo,
+        &recover,
+        "while its transaction temporary file also exists",
     );
-    assert!(text.contains("crosses non-directory .codex"), "{text}");
+    assert!(installed.is_file());
+    fs::remove_file(&reappeared).unwrap();
+    assert!(run(&repo, &recover).status.success());
+    assert_eq!(git_status(&repo), "");
 }

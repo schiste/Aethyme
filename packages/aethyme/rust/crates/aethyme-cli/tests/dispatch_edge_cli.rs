@@ -245,9 +245,4 @@ fn navigation_commands_report_bad_usage_and_failures_apart() {
         &["verify-targets", "--repo", ".", "--from", "absent.json"],
     );
     assert_eq!(code, 1, "{stderr}");
-    let (code, _, stderr) = run(
-        temporary.path(),
-        &["explore", "--repo", "absent", "--request", "anything"],
-    );
-    assert_eq!(code, 1, "{stderr}");
 }

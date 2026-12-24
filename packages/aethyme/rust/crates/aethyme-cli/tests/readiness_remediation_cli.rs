@@ -516,3 +516,72 @@ fn git_stdout(repo: &Path, args: &[&str]) -> String {
     assert_success(&output);
     String::from_utf8(output.stdout).unwrap().trim().to_string()
 }
+
+#[test]
+fn malformed_remediation_requests_are_refused_and_text_reports_name_the_work() {
+    let temp = tmp_dir();
+    let repo = repository(temp.path());
+    remove_for_remediation(&repo);
+    let readiness = |args: &[&str]| {
+        let mut all = vec!["broker", "status", "readiness"];
+        all.extend_from_slice(args);
+        run(&repo, &all)
+    };
+    let cases: [(&[&str], &str); 9] = [
+        (&["plan", "--nope"], "unknown option --nope"),
+        (&["plan", "--repo"], "--repo requires a path"),
+        (&["apply", "--confirm"], "--confirm requires a digest"),
+        (&["recover", "--plan"], "--plan requires a digest"),
+        (
+            &["plan", "--resolution-file"],
+            "--resolution-file requires a path",
+        ),
+        (&["plan", "--json", "--diff"], "separate review formats"),
+        (&["apply", "--diff"], "--diff is available only"),
+        (&["apply"], "apply requires --confirm"),
+        (&["recover", "--diff"], "recover accepts only"),
+    ];
+    for (args, message) in cases {
+        let output = readiness(args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(stderr.contains(message), "{args:?}: {stderr}");
+    }
+    let help = readiness(&["plan", "--help"]);
+    assert_success(&help);
+
+    fs::write(repo.join("notes.txt"), "uncommitted\n").unwrap();
+    let planned = readiness(&["plan", "--diff"]);
+    assert_success(&planned);
+    let text = String::from_utf8_lossy(&planned.stdout);
+    for expected in [
+        "  action: ",
+        "  disjoint dirty path: notes.txt",
+        "Next: ",
+        "Remediation diff:",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?}: {text}");
+    }
+
+    let digest = json(&readiness(&["plan", "--json"]))["plan_sha256"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let crashed = command(&repo)
+        .env("AETHYME_TEST_UPGRADE_CRASH", "after_first_replacement")
+        .args(["broker", "status", "readiness", "apply", "--confirm"])
+        .arg(&digest)
+        .output()
+        .unwrap();
+    assert_eq!(crashed.status.code(), Some(86));
+    let recovered = readiness(&["recover", "--plan", &digest]);
+    assert_success(&recovered);
+    let text = String::from_utf8_lossy(&recovered.stdout);
+    assert!(
+        text.contains(&format!("Recovered plan: {digest}")),
+        "{text}"
+    );
+    assert!(text.contains("  restored: "), "{text}");
+    let applied = readiness(&["apply", "--confirm", &digest]);
+    assert_success(&applied);
+}
