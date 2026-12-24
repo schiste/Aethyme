@@ -642,3 +642,6 @@ impl Parser<'_> {
         Ok(u32::from_str_radix(digits, 16).expect("validated hex"))
     }
 }
+
+#[cfg(test)]
+mod tests;

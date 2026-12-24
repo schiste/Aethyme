@@ -546,3 +546,6 @@ fn check_key(
         _ => Ok(()),
     }
 }
+
+#[cfg(test)]
+mod tests;

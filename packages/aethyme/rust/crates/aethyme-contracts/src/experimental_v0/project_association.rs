@@ -339,3 +339,6 @@ fn validate_project_key(value: &str, field: &'static str) -> Result<(), ProjectA
 fn text(value: &str) -> Value {
     Value::String(value.into())
 }
+
+#[cfg(test)]
+mod tests;

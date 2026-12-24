@@ -440,3 +440,6 @@ impl RecordError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -368,3 +368,6 @@ fn check_file_directory_conflicts(entries: &[SourceEntry]) -> Result<(), SourceS
         None => Ok(()),
     }
 }
+
+#[cfg(test)]
+mod tests;

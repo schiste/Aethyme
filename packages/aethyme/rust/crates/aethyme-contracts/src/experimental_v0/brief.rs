@@ -617,3 +617,6 @@ impl std::fmt::Display for BriefErrors {
 }
 
 impl std::error::Error for BriefErrors {}
+
+#[cfg(test)]
+mod tests;

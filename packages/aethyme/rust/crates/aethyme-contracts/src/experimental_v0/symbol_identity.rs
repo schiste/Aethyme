@@ -403,3 +403,6 @@ fn scope_text<'a>(scope: &'a Object, field: &'static str) -> Result<&'a str, Sym
 fn bounded_scope_text(scope: &Object, field: &'static str) -> Result<(), SymbolIdentityError> {
     scope_text(scope, field).map(|_| ())
 }
+
+#[cfg(test)]
+mod tests;

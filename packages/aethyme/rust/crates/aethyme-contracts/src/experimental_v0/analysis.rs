@@ -652,3 +652,6 @@ impl AnalysisError {
 pub fn profile_id(profile_record: &Record) -> Option<RecordId> {
     (profile_record.schema() == ANALYSIS_PROFILE_SCHEMA_NAME).then(|| profile_record.id())
 }
+
+#[cfg(test)]
+mod tests;

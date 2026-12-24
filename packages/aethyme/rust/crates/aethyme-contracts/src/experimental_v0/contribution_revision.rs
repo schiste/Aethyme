@@ -640,3 +640,6 @@ pub enum ContributionRevisionError {
     #[error("canonical JSON error: {0}")]
     Canonical(#[from] canonical_json::CanonicalJsonError),
 }
+
+#[cfg(test)]
+mod tests;

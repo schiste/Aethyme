@@ -118,3 +118,6 @@ fn record_value(
         _ => {}
     }
 }
+
+#[cfg(test)]
+mod tests;
