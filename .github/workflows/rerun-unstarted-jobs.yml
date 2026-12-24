@@ -1,0 +1,46 @@
+name: Rerun jobs without a runner
+
+# GitHub cancels a job that waited 15 minutes for a hosted runner. It did this
+# to the macOS jobs of the cache warm-up on 2026-12-23 and 2026-12-24, so those
+# caches stayed stale until someone noticed. This reruns such jobs, and only
+# those; see the script for the rule. Dispatch it by hand with a run id to do
+# the same for any finished run.
+on:
+  workflow_run:
+    workflows: ["Release cache warm-up"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Id of the finished run"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  # A rerun completes the same run again; the job already waiting for it is
+  # the one that goes on.
+  group: rerun-unstarted-${{ github.event.workflow_run.id || inputs.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  rerun:
+    name: Rerun jobs without a runner
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rerun them
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+        run: .github/scripts/rerun-unstarted-jobs.sh "$RUN_ID"

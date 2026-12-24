@@ -168,6 +168,10 @@ the requested version change.
    variable `WARM_PLATFORM_CACHES` to `off` to skip the macOS and Windows
    warm-ups. A lockfile or toolchain change on `main` also runs the workflow's
    test-build job alone, for OSS CI's incremental state.
+   GitHub cancels a job that waited 15 minutes for a runner, which left the
+   macOS caches stale twice in December 2026. The workflow `Rerun jobs without
+   a runner` reruns such warm-up jobs, at most six times, and leaves real
+   failures alone. Dispatch it with a `run_id` for any other finished run.
 
    To rehearse or to measure without tagging or publishing, dispatch the same
    workflow on a branch:
