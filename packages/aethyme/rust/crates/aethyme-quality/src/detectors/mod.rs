@@ -49,6 +49,14 @@
 //! - `re.escape` escapes more characters than `regex::escape`, but both
 //!   produce literal-matching patterns — semantics identical.
 
+use crate::model::Finding;
+use std::path::Path;
+
+mod applicability;
+mod evidence;
+pub use applicability::DetectorApplicability;
+use evidence::{applies_to_content, applies_to_extensions, applies_to_named_file};
+
 pub mod ability_coverage;
 pub mod data_ui_coverage;
 pub mod folder_docs;
@@ -57,30 +65,6 @@ pub mod i18n_gaps;
 pub mod relative_links;
 pub mod route_coverage;
 pub mod schema_drift;
-
-use std::path::Path;
-
-use crate::model::Finding;
-use crate::walk::{py_suffix, read_file_safe, rglob_all, should_skip_file};
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DetectorApplicability {
-    Applicable { evidence: String },
-    NotApplicable { reason: String },
-}
-
-impl DetectorApplicability {
-    pub fn is_applicable(&self) -> bool {
-        matches!(self, Self::Applicable { .. })
-    }
-
-    pub fn reason(&self) -> &str {
-        match self {
-            Self::Applicable { evidence } => evidence,
-            Self::NotApplicable { reason } => reason,
-        }
-    }
-}
 
 /// A scorecard detector (port of `BaseDetector`). Detectors are pure
 /// functions of the repository tree; shared walk/skip/read helpers live
@@ -103,76 +87,6 @@ pub trait Detector {
     /// precise contract is available. The default preserves parity.
     fn inspect(&self, repo_path: &Path) -> Vec<Finding> {
         self.detect(repo_path)
-    }
-}
-
-pub(super) fn applies_to_extensions(
-    repo_path: &Path,
-    extensions: &[&str],
-    description: &str,
-) -> DetectorApplicability {
-    let found = rglob_all(repo_path).into_iter().any(|entry| {
-        entry.is_file
-            && !should_skip_file(&entry.path)
-            && extensions.contains(&py_suffix(&entry.path).as_str())
-    });
-    if found {
-        DetectorApplicability::Applicable {
-            evidence: format!("tracked snapshot contains {description}"),
-        }
-    } else {
-        DetectorApplicability::NotApplicable {
-            reason: format!("tracked snapshot contains no {description}"),
-        }
-    }
-}
-
-pub(super) fn applies_to_content(
-    repo_path: &Path,
-    extensions: &[&str],
-    markers: &[&str],
-    description: &str,
-) -> DetectorApplicability {
-    let found = rglob_all(repo_path).into_iter().any(|entry| {
-        if !entry.is_file
-            || should_skip_file(&entry.path)
-            || !extensions.contains(&py_suffix(&entry.path).as_str())
-        {
-            return false;
-        }
-        read_file_safe(&entry.path)
-            .map(|content| markers.iter().any(|marker| content.contains(marker)))
-            .unwrap_or(false)
-    });
-    if found {
-        DetectorApplicability::Applicable {
-            evidence: format!("tracked snapshot contains {description}"),
-        }
-    } else {
-        DetectorApplicability::NotApplicable {
-            reason: format!("tracked snapshot contains no {description}"),
-        }
-    }
-}
-
-pub(super) fn applies_to_named_file(
-    repo_path: &Path,
-    file_name: &str,
-    description: &str,
-) -> DetectorApplicability {
-    let found = rglob_all(repo_path).into_iter().any(|entry| {
-        entry.is_file
-            && !should_skip_file(&entry.path)
-            && entry.path.file_name().is_some_and(|name| name == file_name)
-    });
-    if found {
-        DetectorApplicability::Applicable {
-            evidence: format!("tracked snapshot contains {description}"),
-        }
-    } else {
-        DetectorApplicability::NotApplicable {
-            reason: format!("tracked snapshot contains no {description}"),
-        }
     }
 }
 

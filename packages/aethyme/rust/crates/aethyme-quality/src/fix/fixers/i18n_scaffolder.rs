@@ -3,13 +3,16 @@
 //! Wraps hardcoded JSX text and string props in `t("...")` calls and
 //! scaffolds the `useTranslation` import plus hook.
 
+use crate::fix::fixers::base::Fixer;
+use crate::walk;
+use regex::Regex;
 use std::path::{Path, PathBuf};
 
-use regex::Regex;
-
-use crate::fix::fixers::base::Fixer;
-use crate::util::py_strip;
-use crate::walk;
+mod detection;
+mod report;
+mod rewrite;
+#[cfg(test)]
+use detection::py_islower;
 
 const FIXABLE_SUFFIXES: [&str; 3] = [".tsx", ".jsx", ".vue"];
 
@@ -68,163 +71,6 @@ impl I18nScaffolder {
             open_brace: Regex::new(r"\{").unwrap(),
         }
     }
-
-    fn has_i18n(&self, content: &str) -> bool {
-        self.i18n_patterns.iter().any(|p| p.is_match(content))
-    }
-
-    /// Port of `_is_likely_code`.
-    fn is_likely_code(&self, text: &str) -> bool {
-        let len = text.chars().count();
-        if !(3..=100).contains(&len) {
-            return true;
-        }
-        if CODE_INDICATORS
-            .iter()
-            .any(|indicator| text.contains(indicator))
-        {
-            return true;
-        }
-        if py_islower(text) && !text.contains(' ') {
-            return true;
-        }
-        if self.camel_start.is_match(text) || text.contains('_') {
-            return true;
-        }
-        false
-    }
-
-    /// Port of `_generate_i18n_key`.
-    fn generate_i18n_key(&self, text: &str, file_path: &Path) -> String {
-        let namespace = file_path
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_lowercase();
-        let lowered = text.to_lowercase();
-        let key = self.non_word.replace_all(&lowered, "");
-        let key = self.whitespace_run.replace_all(&key, "_").to_string();
-        let key = if key.chars().count() > 40 {
-            key.split('_').take(4).collect::<Vec<_>>().join("_")
-        } else {
-            key
-        };
-        format!("{namespace}.{key}")
-    }
-
-    /// Port of `_fix_jsx_strings`.
-    fn fix_jsx_strings(&self, content: &str, file_path: &Path) -> (String, bool) {
-        let mut new_content = content.to_string();
-        let mut changes_made = false;
-        let mut replacements: Vec<(String, String)> = Vec::new();
-
-        for caps in self.jsx_text.captures_iter(content) {
-            let raw = caps.get(1).unwrap().as_str();
-            let text = py_strip(raw);
-            if self.is_likely_code(text) {
-                continue;
-            }
-            let key = self.generate_i18n_key(text, file_path);
-            // The needle is built from the UNSTRIPPED capture, while
-            // the regex consumed surrounding whitespace OUTSIDE the
-            // group. When the source had leading space (`> Text <`),
-            // the reconstructed `>Text <` is not a substring and the
-            // replacement is silently dropped below.
-            replacements.push((format!(">{raw}<"), format!(">{{t(\"{key}\")}}<")));
-        }
-
-        for caps in self.string_literal.captures_iter(content) {
-            let raw = caps.get(1).unwrap().as_str();
-            let text = py_strip(raw);
-            if self.is_likely_code(text) {
-                continue;
-            }
-            let key = self.generate_i18n_key(text, file_path);
-            let old_literal = caps.get(0).unwrap().as_str();
-            // `old_literal.split("=")[0].strip()` — for a colon-style
-            // property (`label: "x"`) there is no `=`, so this is the
-            // WHOLE literal and the rewrite produces
-            // `label: "x"={t("...")}`. Preserved.
-            let prop_name = py_strip(old_literal.split('=').next().unwrap_or(""));
-            replacements.push((
-                old_literal.to_string(),
-                format!("{prop_name}={{t(\"{key}\")}}"),
-            ));
-        }
-
-        for (old, new) in &replacements {
-            if !new_content.contains(old.as_str()) {
-                continue;
-            }
-            new_content = new_content.replacen(old.as_str(), new, 1);
-            changes_made = true;
-        }
-
-        if changes_made && new_content.contains("import") {
-            if let Some(m) = self.first_import.find(&new_content)
-                && !new_content.contains(IMPORT_STATEMENT)
-            {
-                let start = m.start();
-                new_content = format!(
-                    "{}{}{}",
-                    &new_content[..start],
-                    IMPORT_STATEMENT,
-                    &new_content[start..]
-                );
-            }
-
-            if let Some(m) = self.component_head.find(&new_content) {
-                let start = m.end();
-                if let Some(brace) = self.open_brace.find(&new_content[start..]) {
-                    let pos = start + brace.end();
-                    if !new_content.contains(HOOK_STATEMENT) {
-                        new_content = format!(
-                            "{}{}{}",
-                            &new_content[..pos],
-                            HOOK_STATEMENT,
-                            &new_content[pos..]
-                        );
-                    }
-                }
-            }
-        }
-
-        (new_content, changes_made)
-    }
-
-    /// Port of `find_hardcoded_strings` (reporting surface; the CLI
-    /// does not use it). Entries are `(file, line, text, kind)`.
-    pub fn find_hardcoded_strings(&self) -> Vec<(String, i64, String, &'static str)> {
-        let mut hardcoded = Vec::new();
-        for entry in walk::rglob_all(&self.repo_path) {
-            if !self.can_fix(&entry.path) {
-                continue;
-            }
-            let Some(content) = walk::read_file_safe(&entry.path) else {
-                continue;
-            };
-            if self.has_i18n(&content) {
-                continue;
-            }
-            let rel = entry
-                .path
-                .strip_prefix(&self.repo_path)
-                .unwrap_or(&entry.path);
-            let rel = rel.display().to_string();
-            for (regex, kind) in [(&self.jsx_text, "jsx_text"), (&self.string_literal, "prop")] {
-                for caps in regex.captures_iter(&content) {
-                    let text = py_strip(caps.get(1).unwrap().as_str());
-                    if self.is_likely_code(text) {
-                        continue;
-                    }
-                    let start = caps.get(0).unwrap().start();
-                    let line = content[..start].matches('\n').count() as i64 + 1;
-                    hardcoded.push((rel.clone(), line, text.to_string(), kind));
-                }
-            }
-        }
-        hardcoded
-    }
 }
 
 impl Fixer for I18nScaffolder {
@@ -247,21 +93,6 @@ impl Fixer for I18nScaffolder {
             None
         }
     }
-}
-
-/// CPython `str.islower()`: at least one cased character, and no cased
-/// character is upper- or titlecase.
-fn py_islower(text: &str) -> bool {
-    let mut has_cased = false;
-    for c in text.chars() {
-        if c.is_uppercase() {
-            return false;
-        }
-        if c.is_lowercase() {
-            has_cased = true;
-        }
-    }
-    has_cased
 }
 
 #[cfg(test)]

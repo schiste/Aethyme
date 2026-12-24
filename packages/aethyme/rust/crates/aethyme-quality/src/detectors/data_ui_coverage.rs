@@ -1,40 +1,17 @@
 //! Detector for missing data-ui test selectors (port of
 //! `src/scorecard/detectors/data_ui_coverage.py`).
 
-use std::path::Path;
-use std::sync::OnceLock;
-
-use regex::Regex;
-
 use crate::model::{Finding, Severity};
 use crate::util::{py_slice, py_strip};
 use crate::walk::{py_suffix, read_file_safe, rglob_all, should_skip_file};
+use std::path::Path;
+
+mod patterns;
+use patterns::patterns;
 
 pub struct DataUiCoverageDetector;
 
 const EXTENSIONS: [&str; 4] = [".tsx", ".jsx", ".html", ".vue"];
-
-struct Patterns {
-    components: Vec<(Regex, &'static str)>,
-    data_ui: Regex,
-}
-
-fn patterns() -> &'static Patterns {
-    static CELL: OnceLock<Patterns> = OnceLock::new();
-    CELL.get_or_init(|| Patterns {
-        // Component patterns match case-insensitively (re.IGNORECASE);
-        // the data-ui check below is case-SENSITIVE, like the original.
-        components: vec![
-            (Regex::new(r"(?i)<button[^>]*>").unwrap(), "button"),
-            (Regex::new(r"(?i)<input[^>]*>").unwrap(), "input"),
-            (Regex::new(r"(?i)<select[^>]*>").unwrap(), "select"),
-            (Regex::new(r"(?i)<form[^>]*>").unwrap(), "form"),
-            (Regex::new(r"(?i)<a[^>]*href=").unwrap(), "link"),
-            (Regex::new(r"(?i)<textarea[^>]*>").unwrap(), "textarea"),
-        ],
-        data_ui: Regex::new(r#"data-ui=["'][\w-]+"#).unwrap(),
-    })
-}
 
 impl super::Detector for DataUiCoverageDetector {
     fn name(&self) -> &'static str {

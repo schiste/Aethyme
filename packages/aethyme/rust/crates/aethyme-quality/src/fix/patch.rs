@@ -5,9 +5,17 @@
 //! safety engine, and executes the dry-run / apply flow including the
 //! approval gate.
 
-use std::path::{Path, PathBuf};
-
 use super::safety::{RiskLevel, SafetyEngine, ValidationResult};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
+
+mod collect;
+mod execute;
+mod file_patch;
+mod report;
+#[cfg(test)]
+use collect::relative_to;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PatchMode {
@@ -48,88 +56,6 @@ pub struct FilePatch {
     pub validation: Option<ValidationResult>,
 }
 
-impl FilePatch {
-    pub fn new(
-        file_path: PathBuf,
-        original_content: String,
-        new_content: String,
-        fix_type: String,
-        risk_level: RiskLevel,
-    ) -> Self {
-        FilePatch {
-            file_path,
-            original_content,
-            new_content,
-            fix_type,
-            risk_level,
-            validation: None,
-        }
-    }
-
-    /// Unified diff (3 lines of context) from `a/<path>` to `b/<path>`;
-    /// empty when the content is unchanged.
-    pub fn generate_diff(&self) -> String {
-        let name = self.file_path.display();
-        similar::udiff::unified_diff(
-            similar::Algorithm::Myers,
-            &self.original_content,
-            &self.new_content,
-            3,
-            Some((&format!("a/{name}"), &format!("b/{name}"))),
-        )
-    }
-
-    pub fn get_summary(&self) -> PatchSummary {
-        let orig_lines = self.original_content.lines().count() as i64;
-        let new_lines = self.new_content.lines().count() as i64;
-        PatchSummary {
-            file: self.file_path.display().to_string(),
-            fix_type: self.fix_type.clone(),
-            risk_level: self.risk_level,
-            lines_added: new_lines - orig_lines,
-            size_change: self.new_content.chars().count() as i64
-                - self.original_content.chars().count() as i64,
-            has_changes: self.original_content != self.new_content,
-        }
-    }
-
-    /// Port of `apply`: write `new_content` to `repo_path / file_path`
-    /// (or to `file_path` itself when it is absolute, or when no repo
-    /// root was supplied). Returns false on any write failure — the
-    /// Python swallows the exception the same way, which is what makes
-    /// a "partial" apply status reachable.
-    ///
-    /// No parent directory is created: the Python `open(..., "w")` does
-    /// not, and every fixer proposes files in directories it already
-    /// walked.
-    ///
-    /// The write only happens while the file still holds the content the
-    /// patch was computed from (or is still absent, for a created file);
-    /// a file that already holds the new content counts as applied.
-    /// Every fixer reads the tree before any patch is written, so a second
-    /// patch to the same file would otherwise silently discard the first;
-    /// it fails instead and is reported.
-    pub fn apply(&self, repo_path: Option<&Path>) -> bool {
-        let target_path = match repo_path {
-            Some(root) if !self.file_path.is_absolute() => root.join(&self.file_path),
-            _ => self.file_path.clone(),
-        };
-        let current = match std::fs::read_to_string(&target_path) {
-            Ok(current) => current,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(_) => return false,
-        };
-        if current == self.new_content {
-            // Already applied: re-applying is a no-op, not a conflict.
-            return true;
-        }
-        if current != self.original_content {
-            return false;
-        }
-        std::fs::write(&target_path, &self.new_content).is_ok()
-    }
-}
-
 /// Result of `PatchGenerator::apply`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApplyOutcome {
@@ -166,197 +92,6 @@ pub struct PatchGenerator {
     pub repo_path: PathBuf,
     pub safety_engine: SafetyEngine,
     pub patches: Vec<FilePatch>,
-}
-
-impl PatchGenerator {
-    pub fn new(repo_path: &Path, safety_engine: SafetyEngine) -> Self {
-        PatchGenerator {
-            repo_path: repo_path.to_path_buf(),
-            safety_engine,
-            patches: Vec::new(),
-        }
-    }
-
-    /// Port of `add_patch`. Returns the index of the stored patch, or
-    /// `None` where the Python returns `None`: a path outside the repo,
-    /// a no-op change, or a file the safety engine refuses.
-    ///
-    /// The low→medium escalation on an unsafe validation is preserved.
-    /// Combined with the doubling check tripping on empty originals,
-    /// that is why every newly created file lands as medium risk and so
-    /// requires approval before `--apply` writes it.
-    pub fn add_patch(
-        &mut self,
-        file_path: &Path,
-        original_content: &str,
-        new_content: &str,
-        fix_type: &str,
-    ) -> Option<usize> {
-        let mut file_path = file_path.to_path_buf();
-        if file_path.is_absolute() {
-            match relative_to(&file_path, &self.repo_path) {
-                Some(rel) => file_path = rel,
-                None => return None, // Python: logs "File outside repo".
-            }
-        }
-
-        if original_content == new_content {
-            return None;
-        }
-
-        let full_path = self.repo_path.join(&file_path);
-        let mut risk_level = match self.safety_engine.assess_risk(&full_path, fix_type) {
-            Ok(level) => level,
-            Err(_) => return None, // Python: logs "Cannot patch file".
-        };
-
-        let validation = self
-            .safety_engine
-            .validate_changes(original_content, new_content);
-        if !validation.safe && risk_level == RiskLevel::Low {
-            risk_level = RiskLevel::Medium;
-        }
-
-        let mut patch = FilePatch::new(
-            file_path,
-            original_content.to_string(),
-            new_content.to_string(),
-            fix_type.to_string(),
-            risk_level,
-        );
-        patch.validation = Some(validation);
-        self.patches.push(patch);
-        Some(self.patches.len() - 1)
-    }
-
-    /// Every patch's unified diff, concatenated (each already ends in a
-    /// newline, so the result is one multi-file patch).
-    pub fn generate_unified_diff(&self) -> String {
-        self.patches
-            .iter()
-            .map(|patch| patch.generate_diff())
-            .collect()
-    }
-
-    pub fn get_summary(&self) -> GeneratorSummary {
-        let mut low = 0i64;
-        let mut medium = 0i64;
-        let mut high = 0i64;
-        let mut by_fix_type: Vec<(String, i64)> = Vec::new();
-        for patch in &self.patches {
-            match patch.risk_level {
-                RiskLevel::Low => low += 1,
-                RiskLevel::Medium => medium += 1,
-                RiskLevel::High => high += 1,
-            }
-            match by_fix_type.iter_mut().find(|(k, _)| *k == patch.fix_type) {
-                Some((_, count)) => *count += 1,
-                None => by_fix_type.push((patch.fix_type.clone(), 1)),
-            }
-        }
-        GeneratorSummary {
-            total_files: self.patches.len() as i64,
-            total_low_risk: low,
-            total_medium_risk: medium,
-            total_high_risk: high,
-            by_fix_type,
-            requires_approval: medium + high,
-        }
-    }
-
-    /// Port of `dry_run` — the diff and per-patch summaries, nothing
-    /// written.
-    pub fn dry_run(&self) -> (GeneratorSummary, String, Vec<PatchSummary>) {
-        (
-            self.get_summary(),
-            self.generate_unified_diff(),
-            self.patches.iter().map(FilePatch::get_summary).collect(),
-        )
-    }
-
-    /// Port of `apply`. The approval gate is evaluated BEFORE any file
-    /// is touched: if any patch is medium or high risk and approval was
-    /// not explicitly skipped, nothing at all is written.
-    pub fn apply(&self, skip_approval: bool) -> ApplyOutcome {
-        if !skip_approval {
-            let requires_approval: Vec<&FilePatch> = self
-                .patches
-                .iter()
-                .filter(|patch| matches!(patch.risk_level, RiskLevel::Medium | RiskLevel::High))
-                .collect();
-            if !requires_approval.is_empty() {
-                return ApplyOutcome::RequiresApproval {
-                    message: format!("{} patches require approval", requires_approval.len()),
-                    patches: requires_approval
-                        .into_iter()
-                        .map(FilePatch::get_summary)
-                        .collect(),
-                };
-            }
-        }
-
-        let mut applied: Vec<String> = Vec::new();
-        let mut failed: Vec<String> = Vec::new();
-        for patch in &self.patches {
-            let name = patch.file_path.display().to_string();
-            if patch.apply(Some(&self.repo_path)) {
-                applied.push(name);
-            } else {
-                failed.push(name);
-            }
-        }
-
-        ApplyOutcome::Executed {
-            status: if failed.is_empty() {
-                "success"
-            } else {
-                "partial"
-            },
-            applied,
-            failed,
-        }
-    }
-
-    pub fn create_commit_message(&self) -> String {
-        let summary = self.get_summary();
-        let mut lines = vec!["fix: apply autofixes".to_string(), String::new()];
-        for (fix_type, count) in &summary.by_fix_type {
-            lines.push(format!("- {fix_type}: {count} files"));
-        }
-        lines.push(String::new());
-        lines.push(format!("Total files modified: {}", summary.total_files));
-        lines.push(format!(
-            "Risk levels: {} low, {} medium, {} high",
-            summary.total_low_risk, summary.total_medium_risk, summary.total_high_risk
-        ));
-        lines.push(String::new());
-        lines.push("Generated with Aethyme Autofixer".to_string());
-        lines.join("\n")
-    }
-
-    pub fn save_patch_file(&self, output_path: &Path) -> std::io::Result<PathBuf> {
-        std::fs::write(output_path, self.generate_unified_diff())?;
-        Ok(output_path.to_path_buf())
-    }
-
-    pub fn get_changed_files(&self) -> Vec<PathBuf> {
-        self.patches
-            .iter()
-            .map(|patch| self.repo_path.join(&patch.file_path))
-            .collect()
-    }
-}
-
-/// `Path.relative_to`: purely lexical, `None` where Python raises
-/// `ValueError`. A path equal to the base yields `.` (Python's
-/// `PurePath('.')`), not the empty path.
-fn relative_to(path: &Path, base: &Path) -> Option<PathBuf> {
-    let rel = path.strip_prefix(base).ok()?;
-    if rel.as_os_str().is_empty() {
-        Some(PathBuf::from("."))
-    } else {
-        Some(rel.to_path_buf())
-    }
 }
 
 #[cfg(test)]

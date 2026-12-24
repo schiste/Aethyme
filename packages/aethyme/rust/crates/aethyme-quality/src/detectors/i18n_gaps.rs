@@ -1,43 +1,17 @@
 //! Detector for hardcoded user-facing strings (port of
 //! `src/scorecard/detectors/i18n_gaps.py`).
 
-use std::path::Path;
-use std::sync::OnceLock;
-
-use regex::Regex;
-
 use crate::model::{Finding, Severity};
 use crate::util::{py_slice, py_strip};
 use crate::walk::{py_suffix, read_file_safe, rglob_all, should_skip_file};
+use std::path::Path;
+
+mod patterns;
+use patterns::patterns;
 
 pub struct I18nGapsDetector;
 
 const EXTENSIONS: [&str; 3] = [".tsx", ".jsx", ".vue"];
-
-struct Patterns {
-    jsx_strings: Vec<Regex>,
-    skips: Vec<Regex>,
-    code_chars: Regex,
-}
-
-fn patterns() -> &'static Patterns {
-    static CELL: OnceLock<Patterns> = OnceLock::new();
-    CELL.get_or_init(|| Patterns {
-        jsx_strings: vec![
-            Regex::new(r">\s*([A-Z][a-zA-Z\s]{10,})\s*<").unwrap(),
-            Regex::new(r#"placeholder=["']([^"']{10,})["']"#).unwrap(),
-            Regex::new(r#"title=["']([^"']{10,})["']"#).unwrap(),
-            Regex::new(r#"aria-label=["']([^"']{10,})["']"#).unwrap(),
-        ],
-        skips: vec![
-            Regex::new(r#"t\(["']"#).unwrap(),
-            Regex::new(r"i18n\.").unwrap(),
-            Regex::new(r"\$t\(").unwrap(),
-            Regex::new(r"formatMessage").unwrap(),
-        ],
-        code_chars: Regex::new(r"[{}()\[\]]").unwrap(),
-    })
-}
 
 impl super::Detector for I18nGapsDetector {
     fn name(&self) -> &'static str {

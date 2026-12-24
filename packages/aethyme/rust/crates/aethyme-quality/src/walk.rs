@@ -28,8 +28,16 @@
 //! Rust's `read_dir` and Python's `os.scandir` are both thin `readdir`
 //! wrappers, so on a given filesystem the per-directory order matches.
 
-use std::fs;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
+
+mod content;
+mod skip;
+mod traverse;
+pub use content::{py_suffix, read_file_safe};
+pub use skip::{count_files_skip, should_skip_file};
+pub use traverse::{any_entry_named, rglob_all};
 
 /// One walked entry. Type flags follow symlinks (Python's
 /// `Path.is_file()` / `Path.is_dir()` stat semantics); a broken symlink
@@ -38,176 +46,6 @@ pub struct WalkEntry {
     pub path: PathBuf,
     pub is_file: bool,
     pub is_dir: bool,
-}
-
-/// Equivalent of `repo_path.rglob('*')`: every entry under `root`
-/// (files, dirs, symlinks), in Python's traversal order (see the
-/// module docs for the exact hybrid stack/wildcard algorithm).
-pub fn rglob_all(root: &Path) -> Vec<WalkEntry> {
-    let mut out = Vec::new();
-    // Wildcard pre-step: yield the root's children.
-    yield_children(root, &mut out);
-    let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue; // glob suppresses OSError
-        };
-        for entry in entries.flatten() {
-            // Step decision: entry type WITHOUT following symlinks
-            // (pathlib recurse_symlinks=False).
-            let is_subdir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-            if is_subdir {
-                let path = entry.path();
-                yield_children(&path, &mut out);
-                stack.push(path);
-            }
-        }
-    }
-    out
-}
-
-/// The `'*'` wildcard selector: append every child of `dir` in
-/// `readdir` order, with follow-symlink type flags
-/// (`Path.is_file()`/`is_dir()` stat semantics; broken symlinks report
-/// neither).
-fn yield_children(dir: &Path, out: &mut Vec<WalkEntry>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return; // wildcard selector suppresses OSError too
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let (is_file, is_dir) = match fs::metadata(&path) {
-            Ok(meta) => (meta.is_file(), meta.is_dir()),
-            Err(_) => (false, false),
-        };
-        out.push(WalkEntry {
-            path,
-            is_file,
-            is_dir,
-        });
-    }
-}
-
-/// Equivalent of `glob('**/{name}')` used only for existence checks:
-/// does any entry (file OR directory — pathlib name-matches both) named
-/// `name` exist under `root`? No ignore rules — the Python call sites
-/// applied none.
-pub fn any_entry_named(root: &Path, name: &str) -> bool {
-    let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            if entry.file_name().to_string_lossy() == name {
-                return true;
-            }
-            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                stack.push(entry.path());
-            }
-        }
-    }
-    false
-}
-
-/// Directory names excluded by every detector (`BaseDetector`'s
-/// `exclude_dirs`).
-const EXCLUDE_DIRS: [&str; 13] = [
-    "node_modules",
-    "__pycache__",
-    ".git",
-    "venv",
-    ".venv",
-    "dist",
-    "build",
-    ".pytest_cache",
-    ".mypy_cache",
-    "site-packages",
-    ".next",
-    "coverage",
-    ".tox",
-];
-
-/// Port of `BaseDetector.should_skip_file`. Operates on the FULL
-/// (absolute) path's components, exactly like the Python
-/// `file_path.parts` checks — including the quirk that a repository
-/// living under a dotted directory (e.g. a `.claude/worktrees/...`
-/// checkout) causes every path to be skipped. Parity first; V2 may
-/// scope this to the repo-relative path.
-pub fn should_skip_file(path: &Path) -> bool {
-    for component in path.components() {
-        let std::path::Component::Normal(name) = component else {
-            continue;
-        };
-        let name = name.to_string_lossy();
-        if EXCLUDE_DIRS.contains(&name.as_ref()) {
-            return true;
-        }
-        if name.starts_with('.') && name != ".env.example" && name != ".env.template" {
-            return true;
-        }
-    }
-    false
-}
-
-/// Directory names the engine's `_count_files` excludes (same list as
-/// `EXCLUDE_DIRS`, but WITHOUT the hidden-component rule — the Python
-/// engine only intersected `parts` with the skip set).
-pub fn count_files_skip(path: &Path) -> bool {
-    for component in path.components() {
-        let std::path::Component::Normal(name) = component else {
-            continue;
-        };
-        if EXCLUDE_DIRS.contains(&name.to_string_lossy().as_ref()) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Port of `BaseDetector.read_file_safe`: strict UTF-8, `None` on any
-/// read/decode failure, and — because Python's `read_text` opens in
-/// text mode — universal-newline translation (`\r\n` → `\n`, lone
-/// `\r` → `\n`), which shifts line numbers and evidence exactly like
-/// CPython does.
-pub fn read_file_safe(path: &Path) -> Option<String> {
-    let bytes = fs::read(path).ok()?;
-    let text = String::from_utf8(bytes).ok()?;
-    Some(translate_newlines(&text))
-}
-
-fn translate_newlines(text: &str) -> String {
-    if !text.contains('\r') {
-        return text.to_string();
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\r' {
-            if chars.peek() == Some(&'\n') {
-                chars.next();
-            }
-            out.push('\n');
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
-/// Python `Path.suffix`: the final `.`-suffix of the last component,
-/// empty for names that start with the only dot (`.gitignore`) or end
-/// with a bare trailing dot (`foo.`). Rust's `Path::extension` differs
-/// on the trailing-dot case, hence this port.
-pub fn py_suffix(path: &Path) -> String {
-    let Some(name) = path.file_name() else {
-        return String::new();
-    };
-    let name = name.to_string_lossy();
-    match name.rfind('.') {
-        Some(i) if i > 0 && i < name.len() - 1 => name[i..].to_string(),
-        _ => String::new(),
-    }
 }
 
 #[cfg(test)]
