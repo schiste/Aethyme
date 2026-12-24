@@ -36,14 +36,17 @@ printf '#!/bin/sh\n[ "$1" = -s ] && echo "${SYSTEM:-Darwin}" || echo "${MACHINE:
 chmod +x "$work/bin/"*
 
 # fixture <case> [quick-test exit code] [version] [commit]: a draft release.
+# ODD names the one binary with that version and commit; without it, both.
 fixture() {
-  local dir="$work/$1" binary
+  local dir="$work/$1" binary version source
   mkdir -p "$dir/pair"
   for binary in aethyme aethyme-engine-cli; do
+    version="${3:-1.0.0}"; source="${4:-$commit}"
+    if [ "${ODD:-$binary}" != "$binary" ]; then version=1.0.0; source=$commit; fi
     cat >"$dir/pair/$binary" <<PAIR
 #!/bin/sh
 case "\$*" in
-  --version) echo "$binary ${3:-1.0.0} (build_revision=${4:-$commit} build_commit=${4:-$commit}) build_date=2026-12-24T00:00:00Z" ;;
+  --version) echo "$binary $version (build_revision=$source build_commit=$source) build_date=2026-12-24T00:00:00Z" ;;
   "broker quick-test") echo "home \$HOME token \${GH_TOKEN:-none}"; exit ${2:-0} ;;
   "graph refresh plan"*) echo '"plan_sha256": "$(printf '%064d' 7)"' ;;
   "graph refresh execute"*) touch "\$5/.aethyme/graph_store.redb" ;;
@@ -82,10 +85,12 @@ VERSION=v1.0.0 expect passes 0 "result:  passed" report
 
 fixture broken 1
 expect broken 1 "-f state=failure -f context=release/macos-smoke -f description='sha256:$digest FAILED" report
-fixture wrong-version 0 1.0.1
-expect wrong-version 1 "-f state=failure" report
-fixture dirty 0 1.0.0 "$commit-dirty"
-expect dirty 1 "-f state=failure" report
+for odd in aethyme aethyme-engine-cli; do
+  ODD=$odd fixture "version-$odd" 0 1.0.1
+  expect "version-$odd" 1 "-f state=failure" report
+  ODD=$odd fixture "dirty-$odd" 0 1.0.0 "$commit-dirty"
+  expect "dirty-$odd" 1 "-f state=failure" report
+done
 
 fixture intel-mac
 MACHINE=x86_64 expect intel-mac 1 "needs an Apple Silicon Mac"
@@ -124,6 +129,8 @@ echo x >"$work/pack/aethyme"; echo x >"$work/pack/extra"
 ln -s /etc/passwd "$work/pack/aethyme-engine-cli"
 chmod +x "$work/pack/aethyme"
 tar -C "$work/pack" -czf "$work/link.tar.gz" aethyme aethyme-engine-cli
+rm "$work/pack/aethyme-engine-cli"
+cp "$work/pack/aethyme" "$work/pack/aethyme-engine-cli"
 tar -C "$work/pack" -czf "$work/extra.tar.gz" aethyme aethyme-engine-cli extra
 for archive in link extra; do
   if bash "$scripts/unpack-release-archive.sh" "$work/$archive.tar.gz" "$work/unpacked" 2>/dev/null; then

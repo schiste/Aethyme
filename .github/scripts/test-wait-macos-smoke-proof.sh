@@ -96,7 +96,7 @@ fixture failed-later "$ours"
 echo "[$(status 8 success "sha256:$ours")][$(status 9 failure "sha256:$ours")]" >"$work/failed-later/statuses.$sha.1"
 expect failed-later 1 "reported as failed"
 fixture passed-later "$ours"
-echo "[$(status 8 failure "sha256:$ours")][$(status 9 success "sha256:$ours")]" >"$work/passed-later/statuses.$sha.1"
+echo "[$(status 9 success "sha256:$ours")][$(status 8 failure "sha256:$ours")]" >"$work/passed-later/statuses.$sha.1"
 expect passed-later 0 "Proven: archive $ours"
 
 # No digest, a short one, a longer one, and two of them are no proof.
