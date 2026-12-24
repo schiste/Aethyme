@@ -17,8 +17,10 @@ mod recognition;
 mod system;
 
 pub(crate) use claude::claude_session_live;
+#[cfg(test)]
 pub(crate) use claude::project_dir_name;
 pub(crate) use recognition::is_claude;
+pub(crate) use recognition::is_codex;
 pub(crate) use recognition::names_session;
 
 /// One running Claude Code process.

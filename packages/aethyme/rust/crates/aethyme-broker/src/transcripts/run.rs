@@ -41,6 +41,7 @@ use cadence::record_worker_pass;
 use cadence::worker_pass_due;
 use discovery::full_discovery_due;
 use discovery::kept_by_known_links;
+#[cfg(test)]
 pub(crate) use health::linkage_advice_from;
 pub(crate) use health::linkage_degraded_advice;
 use health::pass_health;
@@ -58,6 +59,7 @@ pub(crate) use status::archived_rows;
 pub(crate) use status::status;
 pub(crate) use worker::acknowledge_manual_apply;
 pub(crate) use worker::run_worker_lane;
+#[cfg(test)]
 pub(crate) use worker::worker_pass;
 
 pub const RUN_SCHEMA: &str = "aethyme.transcripts-archive/v1";

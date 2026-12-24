@@ -27,6 +27,7 @@ mod system;
 
 use system::descends;
 pub(crate) use system::pid_open_under;
+#[cfg(test)]
 pub(crate) use system::proc_open_under;
 
 /// How long one host-wide `lsof` observation may run.

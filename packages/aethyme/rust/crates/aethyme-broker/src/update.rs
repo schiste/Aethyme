@@ -115,6 +115,7 @@ use symlinks::atomic_symlink_with_sync;
 use symlinks::ensure_public_links;
 pub use targets::current_release_target;
 pub use targets::release_target_for;
+#[cfg(test)]
 pub use targets::release_target_for_libc;
 #[cfg(test)]
 use tools::inspect_broker_schema_at;
