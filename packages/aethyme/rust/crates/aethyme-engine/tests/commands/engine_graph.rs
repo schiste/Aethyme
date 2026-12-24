@@ -122,7 +122,7 @@ fn overview_neighbor_and_activation_commands_answer_from_the_store() {
         "{callers}"
     );
     assert!(
-        !callers.contains(path),
+        !callers.lines().any(|line| line.starts_with(path)),
         "paths are repository-relative: {callers}"
     );
     assert_eq!(
@@ -227,7 +227,7 @@ fn task_and_context_commands_answer_from_the_store() {
         let text = ok(&engine(&[command, "--repo", path]));
         assert!(text.starts_with("Task: Explain this repo\n"), "{text}");
         for line in [
-            "Languages: python",
+            "Languages: markdown, python, toml",
             "README: README.md",
             "\nNavigation order:\n- ",
         ] {

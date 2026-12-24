@@ -20,7 +20,7 @@ fn repo_commands_report_the_map_and_engine_state() {
 
     let full = ok(&router(&["repo", "inspect", path]));
     for line in [
-        "Languages: python\n",
+        "Languages: markdown, python, toml\n",
         "Top-level directories: docs, src\n",
         "Files: ",
         "Symbols: ",

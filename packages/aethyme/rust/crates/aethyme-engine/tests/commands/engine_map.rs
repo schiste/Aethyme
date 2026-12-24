@@ -260,7 +260,10 @@ fn prompt_appends_the_requested_subsystem() {
         "src/auth/",
     ]));
     assert!(focused.starts_with("Audit tokens\n"), "{focused}");
-    assert!(focused.contains("**Documentation files:** 2"), "{focused}");
+    assert!(
+        focused.contains("### Architecture Docs\n- `docs/architecture.md`"),
+        "{focused}"
+    );
     assert!(
         focused.contains("## Subsystem Detail: `src/auth/`\n\n**Files:** 1"),
         "{focused}"

@@ -323,3 +323,6 @@ pub(super) fn build_response_with_surface_flow(
 pub(super) struct OutputBudgetReport {
     pub(super) truncated: bool,
 }
+
+#[cfg(test)]
+mod tests;

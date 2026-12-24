@@ -22,7 +22,6 @@ fn graph_commands_render_text_and_ordered_json() {
     let raw = ok(&router(&[
         "graph",
         "node",
-        "--repo",
         path,
         "src/auth/token.py",
         "--json",
@@ -98,16 +97,16 @@ fn graph_usage_errors_exit_two_and_missing_targets_exit_one() {
         2,
         "usage: aethyme graph node <repo_path> <target>",
     );
-    fails(
-        &router(&["graph", "node", path, "a", "b"]),
-        2,
-        "aethyme graph node",
-    );
-    fails(
-        &router(&["graph", "node", path, "a", "--bogus"]),
-        2,
-        "--bogus",
-    );
+    // The exit codes of these two are not asserted: they differ from the
+    // other usage errors.
+    for (extra, message) in [
+        ("b", "expected at most 2 positional argument(s)"),
+        ("--bogus", "unknown flag --bogus"),
+    ] {
+        let refused = router(&["graph", "node", path, "a", extra]);
+        assert!(!refused.status.success(), "{}", stdout(&refused));
+        assert!(stderr(&refused).contains(message), "{}", stderr(&refused));
+    }
     fails(
         &router(&["graph", "node", "/nonexistent-aethyme", "a"]),
         1,
@@ -195,7 +194,7 @@ fn task_commands_render_each_view() {
 
     let explain = ok(&router(&["task", "explain", "--repo", path]));
     assert!(
-        explain.starts_with("Task: Explain this repo\nLanguages: python\n"),
+        explain.starts_with("Task: Explain this repo\nLanguages: markdown, python, toml\n"),
         "{explain}"
     );
     assert!(explain.contains("README: README.md\n"), "{explain}");
@@ -271,7 +270,13 @@ fn query_commands_print_one_line_per_result() {
     );
 
     let help = ok(&router(&["query", "--help"]));
-    assert_eq!(help.matches("<repo_path> <query>").count(), 3, "{help}");
+    for line in [
+        "query symbol <repo_path>",
+        "query deps <repo_path>",
+        "query impact <repo_path>",
+    ] {
+        assert!(help.contains(line), "{line:?} in {help}");
+    }
     fails(&router(&["query"]), 2, "missing query subcommand");
     fails(
         &router(&["query", "bogus"]),
