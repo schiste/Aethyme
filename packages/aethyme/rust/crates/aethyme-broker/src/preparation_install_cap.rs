@@ -29,28 +29,64 @@
 //! An install known to be short may take the separate one-unit pool in
 //! [`lane`] instead of queueing here.
 
-use std::path::Path;
-use std::time::{Duration, Instant};
-
-use serde::{Deserialize, Serialize};
-
 use crate::resources::CapacityPressure;
 use crate::{
     HostResourceCoordinator, HostResourceError, HostResourceGrant, HostResourceKind,
     HostResourceRequest, HostResourceRequirement,
 };
+pub use lane::InstallLane;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::time::{Duration, Instant};
 
+#[path = "preparation_install_cap/acquire.rs"]
+mod acquire;
+#[path = "preparation_install_cap/configured_limit.rs"]
+mod configured_limit;
+#[path = "preparation_install_cap/holders.rs"]
+mod holders;
 #[path = "preparation_install_lane.rs"]
 pub(crate) mod lane;
-pub use lane::InstallLane;
+#[path = "preparation_install_cap/limit.rs"]
+mod limit;
+#[path = "preparation_install_cap/persisted_limit.rs"]
+mod persisted_limit;
+#[path = "preparation_install_cap/slot.rs"]
+mod slot;
+#[path = "preparation_install_cap/slot_release.rs"]
+mod slot_release;
+
+pub(crate) use acquire::InstallSlotError;
+pub(crate) use acquire::acquire_install_slot;
+use acquire::elapsed_ms;
+pub(crate) use configured_limit::configured_limit;
+pub(crate) use configured_limit::default_install_limit;
+#[cfg(test)]
+pub(crate) use configured_limit::parse_install_limit;
+use holders::active_install_lease;
+pub(crate) use holders::active_pool_limit;
+pub(crate) use holders::install_holders;
+pub(crate) use holders::install_slot_request;
+pub(crate) use limit::HostFacts;
+pub(crate) use limit::PersistedDefault;
+pub(crate) use limit::choose_limit;
+use persisted_limit::read_persisted_default;
+use persisted_limit::write_persisted_default;
+pub(crate) use slot::InstallSlot;
+use slot::InstallSlotRequest;
+pub(crate) use slot_release::InstallSlotRefusal;
+use slot_release::is_zero;
 
 /// The host capacity pool every ordinary preparation install draws one unit
 /// from.
 pub(crate) const INSTALL_POOL: &str = "aethyme-prepare-installs";
+
 /// The host-state file holding `[installs] max_concurrent`.
 pub(crate) const INSTALL_CAP_FILE: &str = "preparation.toml";
+
 /// The most installs any default or configuration admits at once.
 pub(crate) const INSTALL_CAP_MAX: u32 = 64;
+
 /// Lease lifetime; the preparation heartbeat renews it while steps run.
 ///
 /// Five minutes, not 30 seconds: the heartbeat renews every ten, but on a
@@ -62,11 +98,14 @@ pub(crate) const INSTALL_CAP_MAX: u32 = 64;
 /// A holder that dies is reclaimed by its process id, not by the lifetime, so a
 /// longer lifetime strands nothing.
 pub(crate) const INSTALL_SLOT_TTL_SECONDS: u64 = 300;
+
 /// Set in every preparation step's environment to the lease id of the slot
 /// the step runs under, so a nested preparation reuses it.
 pub(crate) const PARENT_SLOT_ENV: &str = "AETHYME_PREPARE_INSTALL_SLOT";
+
 /// The host-state file persisting the chosen default limit.
 pub(crate) const DEFAULT_LIMIT_FILE: &str = "preparation-install-limit.json";
+
 /// Physical memory budgeted per concurrent install by the default.
 const DEFAULT_BYTES_PER_INSTALL: u64 = 4 * 1024 * 1024 * 1024;
 
@@ -99,149 +138,6 @@ pub enum InstallCapSource {
     ShortLane,
 }
 
-/// The host facts a default limit was derived from.
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
-pub(crate) struct HostFacts {
-    pub(crate) cpus: usize,
-    pub(crate) memory_bytes: Option<u64>,
-}
-
-impl HostFacts {
-    pub(crate) fn observe() -> Self {
-        Self {
-            cpus: std::thread::available_parallelism().map_or(1, usize::from),
-            memory_bytes: crate::environments::metrics::host_memory_bytes(),
-        }
-    }
-}
-
-/// A persisted default limit and the facts it came from.
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
-pub(crate) struct PersistedDefault {
-    pub(crate) limit: u32,
-    pub(crate) facts: HostFacts,
-}
-
-/// The limit one request uses, and what to persist.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct LimitChoice {
-    pub(crate) limit: u32,
-    pub(crate) source: InstallCapSource,
-    pub(crate) warning: Option<String>,
-    pub(crate) persist: Option<PersistedDefault>,
-}
-
-/// Choose the limit for one request. Active holders' limit always wins (a
-/// differing configured value applies once they finish, and says so); with
-/// none active a configured value wins; otherwise the persisted default is
-/// reused unless the host facts changed and are fully known now.
-pub(crate) fn choose_limit(
-    configured: Option<u32>,
-    active: Option<u32>,
-    persisted: Option<PersistedDefault>,
-    facts: HostFacts,
-) -> LimitChoice {
-    if let Some(active) = active {
-        let warning = configured.filter(|configured| *configured != active).map(|configured| {
-            format!(
-                "[installs] max_concurrent = {configured} applies once the installs holding the pool under limit {active} finish; this preparation uses {active}"
-            )
-        });
-        return LimitChoice {
-            limit: active,
-            source: InstallCapSource::ActivePool,
-            warning,
-            persist: None,
-        };
-    }
-    if let Some(configured) = configured {
-        return LimitChoice {
-            limit: configured,
-            source: InstallCapSource::Configured,
-            warning: None,
-            persist: None,
-        };
-    }
-    let reuse = persisted.filter(|persisted| {
-        // A sandboxed caller may see no memory size or fewer CPUs: never let
-        // partial facts replace a default derived from complete ones.
-        persisted.facts == facts || facts.memory_bytes.is_none()
-    });
-    match reuse {
-        Some(persisted) => LimitChoice {
-            limit: persisted.limit,
-            source: InstallCapSource::Default,
-            warning: None,
-            persist: None,
-        },
-        None => {
-            let limit = default_install_limit(facts.cpus, facts.memory_bytes);
-            LimitChoice {
-                limit,
-                source: InstallCapSource::Default,
-                warning: None,
-                persist: Some(PersistedDefault { limit, facts }),
-            }
-        }
-    }
-}
-
-fn read_persisted_default(host_state: Option<&Path>) -> Option<PersistedDefault> {
-    let bytes = std::fs::read(host_state?.join(DEFAULT_LIMIT_FILE)).ok()?;
-    serde_json::from_slice::<PersistedDefault>(&bytes)
-        .ok()
-        .filter(|persisted| (1..=INSTALL_CAP_MAX).contains(&persisted.limit))
-}
-
-fn write_persisted_default(host_state: &Path, persisted: &PersistedDefault) -> std::io::Result<()> {
-    let bytes = serde_json::to_vec(persisted).map_err(std::io::Error::other)?;
-    let mut file = tempfile::NamedTempFile::new_in(host_state)?;
-    std::io::Write::write_all(&mut file, &bytes)?;
-    file.persist(host_state.join(DEFAULT_LIMIT_FILE))
-        .map_err(|error| error.error)?;
-    Ok(())
-}
-
-/// The default limit: half the CPUs, and one install per 4 GiB of physical
-/// memory, whichever is smaller, at least 1 and at most [`INSTALL_CAP_MAX`].
-pub(crate) fn default_install_limit(cpus: usize, memory_bytes: Option<u64>) -> u32 {
-    let by_cpu = u64::try_from(cpus / 2).unwrap_or(u64::MAX).max(1);
-    let by_memory = memory_bytes
-        .map(|bytes| (bytes / DEFAULT_BYTES_PER_INSTALL).max(1))
-        .unwrap_or(by_cpu);
-    u32::try_from(by_cpu.min(by_memory))
-        .unwrap_or(INSTALL_CAP_MAX)
-        .clamp(1, INSTALL_CAP_MAX)
-}
-
-/// The configured limit, if any. An unreadable or invalid file counts as
-/// unset and says why.
-pub(crate) fn configured_limit(host_state: Option<&Path>) -> (Option<u32>, Option<String>) {
-    let Some(host_state) = host_state else {
-        return (None, None);
-    };
-    match std::fs::read_to_string(host_state.join(INSTALL_CAP_FILE)) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, None),
-        Err(error) => (None, Some(format!("{INSTALL_CAP_FILE}: {error}"))),
-        Ok(text) => match parse_install_limit(&text) {
-            Ok(limit) => (limit, None),
-            Err(reason) => (None, Some(format!("{INSTALL_CAP_FILE}: {reason}"))),
-        },
-    }
-}
-
-/// Parse `[installs] max_concurrent`; `Ok(None)` when it is not set.
-pub(crate) fn parse_install_limit(text: &str) -> Result<Option<u32>, String> {
-    let file = toml::from_str::<InstallCapFile>(text).map_err(|error| error.to_string())?;
-    match file.installs.max_concurrent {
-        None => Ok(None),
-        Some(limit) if (1..=INSTALL_CAP_MAX).contains(&limit) => Ok(Some(limit)),
-        Some(limit) => Err(format!(
-            "installs.max_concurrent must be 1..={INSTALL_CAP_MAX}, not {limit}"
-        )),
-    }
-}
-
 /// What the install slot did for one preparation.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct InstallSlotReport {
@@ -260,453 +156,6 @@ pub struct InstallSlotReport {
     /// Slot renewals that failed while steps ran; the install continued.
     #[serde(skip_serializing_if = "is_zero")]
     pub renewal_failures: u64,
-}
-
-fn is_zero(value: &u64) -> bool {
-    *value == 0
-}
-
-/// One held install slot. Dropping it releases the lease.
-pub(crate) struct InstallSlot {
-    /// Absent for a slot borrowed from a parent preparation.
-    coordinator: Option<HostResourceCoordinator>,
-    grant: Option<HostResourceGrant>,
-    /// What a lost lease is asked for again with.
-    request: Option<InstallSlotRequest>,
-    warned: bool,
-}
-
-/// The facts a replacement slot request is built from.
-#[derive(Clone)]
-struct InstallSlotRequest {
-    repository: String,
-    session_id: i64,
-    worktree: std::path::PathBuf,
-    limit: u32,
-    lane: InstallLane,
-}
-
-impl InstallSlot {
-    /// Renew the lease; the preparation heartbeat calls this while steps run.
-    /// A lease the pool already gave up on (expired and quarantined, which
-    /// cannot be renewed again) is released and asked for afresh without
-    /// waiting, so the install holds a counted slot again. A failure is
-    /// reported, counted and otherwise ignored: an install that already
-    /// started is never stopped for its slot (admitting one install too many
-    /// later is the accepted cost). Returns whether the slot is held.
-    pub(crate) fn renew_best_effort(&mut self) -> bool {
-        let (Some(coordinator), Some(grant)) = (self.coordinator.as_mut(), self.grant.as_mut())
-        else {
-            return true;
-        };
-        let error = match coordinator.renew(
-            &grant.lease.lease_id,
-            grant.lease.generation,
-            &grant.ownership_token,
-            INSTALL_SLOT_TTL_SECONDS,
-        ) {
-            Ok(lease) => {
-                grant.lease = lease;
-                return true;
-            }
-            Err(error) => error,
-        };
-        crate::phase_telemetry::add("install_slot_renewal_failed", Duration::ZERO);
-        if self.reacquire() {
-            return true;
-        }
-        if !self.warned {
-            self.warned = true;
-            eprintln!(
-                "warning: aethyme could not renew the preparation install slot; the install continues: {error}"
-            );
-        }
-        false
-    }
-
-    /// Replace a lost lease with a new one, if the pool admits it now.
-    fn reacquire(&mut self) -> bool {
-        let _span = crate::phase_telemetry::span("install_slot_reacquire");
-        let (Some(coordinator), Some(grant), Some(request)) = (
-            self.coordinator.as_mut(),
-            self.grant.as_ref(),
-            self.request.clone(),
-        ) else {
-            return false;
-        };
-        // The lost lease still counts against the pool while this process
-        // lives, so give its unit back first.
-        crate::warn_unrecorded(
-            "give back the lost install slot's unit",
-            coordinator.release(
-                &grant.lease.lease_id,
-                grant.lease.generation,
-                &grant.ownership_token,
-            ),
-        );
-        let replacement = request.lane.retarget(install_slot_request(
-            &request.repository,
-            request.session_id,
-            &request.worktree,
-            request.limit,
-        ));
-        match coordinator.acquire_with_wait(&replacement, Duration::ZERO, |_| {}) {
-            Ok(replacement) => {
-                crate::phase_telemetry::add("install_slot_reacquired", Duration::ZERO);
-                self.grant = Some(replacement);
-                self.warned = false;
-                true
-            }
-            Err(_) => {
-                crate::phase_telemetry::add("install_slot_reacquire_refused", Duration::ZERO);
-                false
-            }
-        }
-    }
-
-    /// The lease id nested preparations reuse, when this slot holds one.
-    pub(crate) fn lease_id(&self) -> Option<&str> {
-        self.grant
-            .as_ref()
-            .map(|grant| grant.lease.lease_id.as_str())
-    }
-
-    /// Release the lease now.
-    pub(crate) fn release(mut self) {
-        self.release_inner();
-    }
-
-    fn release_inner(&mut self) {
-        if let (Some(coordinator), Some(grant)) = (self.coordinator.as_mut(), self.grant.take()) {
-            crate::warn_unrecorded(
-                "release the preparation install slot",
-                coordinator.release(
-                    &grant.lease.lease_id,
-                    grant.lease.generation,
-                    &grant.ownership_token,
-                ),
-            );
-        }
-    }
-}
-
-impl Drop for InstallSlot {
-    fn drop(&mut self) {
-        self.release_inner();
-    }
-}
-
-/// Why no install slot was granted.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct InstallSlotRefusal {
-    pub(crate) limit: u32,
-    pub(crate) holders: usize,
-    pub(crate) waited_ms: u64,
-    pub(crate) timed_out: bool,
-    pub(crate) reason: String,
-}
-
-impl InstallSlotRefusal {
-    pub(crate) fn next_action(&self, session_id: i64) -> String {
-        if self.timed_out {
-            format!(
-                "retry `aethyme broker submit prepare --session {session_id} --wait <longer>` once one of the {} running install(s) finishes, or raise `[installs] max_concurrent` (now {}) in <host state>/{INSTALL_CAP_FILE}; `aethyme broker advanced resources list` shows the holders",
-                self.holders, self.limit
-            )
-        } else {
-            format!(
-                "the install pool refused this request without a wait that could help ({}); inspect `aethyme broker advanced resources list` and reconcile any stranded install lease, then retry `aethyme broker submit prepare --session {session_id}`",
-                self.reason
-            )
-        }
-    }
-}
-
-/// The request for one install slot.
-pub(crate) fn install_slot_request(
-    repository: &str,
-    session_id: i64,
-    worktree: &Path,
-    limit: u32,
-) -> HostResourceRequest {
-    use sha2::{Digest, Sha256};
-    static NEXT_ATTEMPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let attempt = NEXT_ATTEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis())
-        .unwrap_or(0);
-    let run_id = format!("prepare-install-s{session_id}");
-    HostResourceRequest {
-        schema_version: crate::HOST_RESOURCE_REQUEST_SCHEMA_VERSION,
-        request_id: format!("{run_id}-{}-{now}-{attempt}", std::process::id()),
-        repository: repository.to_owned(),
-        worktree_fingerprint: format!(
-            "{:x}",
-            Sha256::digest(worktree.to_string_lossy().as_bytes())
-        ),
-        run_id,
-        ttl_seconds: INSTALL_SLOT_TTL_SECONDS,
-        holder_pid: Some(std::process::id()),
-        resources: vec![HostResourceRequirement {
-            key: "preparation_install".into(),
-            resource: HostResourceKind::Capacity {
-                pool: INSTALL_POOL.into(),
-                units: 1,
-                limit,
-                pressure: Some(CapacityPressure::Memory),
-            },
-        }],
-    }
-}
-
-/// Active install leases in `lanes` other than `except`.
-pub(crate) fn install_holders(
-    coordinator: &HostResourceCoordinator,
-    except: Option<&str>,
-    lanes: &[InstallLane],
-) -> usize {
-    coordinator
-        .list(false)
-        .map(|leases| {
-            leases
-                .iter()
-                .filter(|lease| lease.state == crate::HostLeaseState::Active)
-                .filter(|lease| Some(lease.lease_id.as_str()) != except)
-                .filter(|lease| {
-                    lease.allocations.iter().any(|allocation| {
-                        allocation.kind == "capacity"
-                            && InstallLane::of_pool(&allocation.value)
-                                .is_some_and(|lane| lanes.contains(&lane))
-                    })
-                })
-                .count()
-        })
-        .unwrap_or(0)
-}
-
-/// The limit of the installs holding the ordinary pool now, if any hold it.
-/// The short lane's limit is not it.
-pub(crate) fn active_pool_limit(coordinator: &HostResourceCoordinator) -> Option<u32> {
-    coordinator.list(false).ok()?.iter().find_map(|lease| {
-        (lease.state == crate::HostLeaseState::Active)
-            .then(|| {
-                lease.allocations.iter().find_map(|allocation| {
-                    (allocation.kind == "capacity" && allocation.value == INSTALL_POOL)
-                        .then_some(allocation.capacity_limit)
-                        .flatten()
-                })
-            })
-            .flatten()
-    })
-}
-
-/// The lane of `lease_id`, when it is an active install lease.
-fn active_install_lease(
-    coordinator: &HostResourceCoordinator,
-    lease_id: &str,
-) -> Option<InstallLane> {
-    coordinator
-        .list(false)
-        .ok()?
-        .iter()
-        .filter(|lease| lease.lease_id == lease_id && lease.state == crate::HostLeaseState::Active)
-        .flat_map(|lease| lease.allocations.iter())
-        .filter(|allocation| allocation.kind == "capacity")
-        .find_map(|allocation| InstallLane::of_pool(&allocation.value))
-}
-
-#[derive(Debug)]
-pub(crate) enum InstallSlotError {
-    Cache(HostResourceError),
-    Refused(InstallSlotRefusal),
-}
-
-/// Wait in arrival order, up to `wait`, for one install slot. `parent_slot`
-/// is the inherited [`PARENT_SLOT_ENV`]: while that lease is active, this
-/// preparation runs under it and takes no slot. A `known_short` preparation
-/// first tries the short lane (see [`lane`]).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn acquire_install_slot(
-    resource_db_path: &Path,
-    host_state: Option<&Path>,
-    repository: &str,
-    session_id: i64,
-    worktree: &Path,
-    wait: Duration,
-    parent_slot: Option<&str>,
-    known_short: bool,
-    mut renew_cache: impl FnMut() -> Result<(), HostResourceError>,
-) -> Result<(InstallSlot, InstallSlotReport), InstallSlotError> {
-    let started = Instant::now();
-    let refusal = |reason: String, timed_out: bool, holders: usize, limit: u32| {
-        InstallSlotError::Refused(InstallSlotRefusal {
-            limit,
-            holders,
-            waited_ms: elapsed_ms(started),
-            timed_out,
-            reason,
-        })
-    };
-    let mut cache_lost = false;
-    let mut coordinator = HostResourceCoordinator::open_waiting(resource_db_path, wait, || {
-        renew_cache().inspect_err(|_| cache_lost = true)
-    })
-    .map_err(|error| {
-        if cache_lost {
-            return InstallSlotError::Cache(error);
-        }
-        refusal(
-            format!("cannot open the host resource database: {error}"),
-            error.is_busy(),
-            0,
-            0,
-        )
-    })?;
-    if let Some((parent, lane)) =
-        parent_slot.and_then(|parent| Some((parent, active_install_lease(&coordinator, parent)?)))
-    {
-        crate::phase_telemetry::add("install_slot_parent_reused", Duration::ZERO);
-        let limit = match lane {
-            InstallLane::Ordinary => active_pool_limit(&coordinator).unwrap_or(0),
-            InstallLane::Short => lane::SHORT_INSTALL_LIMIT,
-        };
-        return Ok((
-            InstallSlot {
-                coordinator: None,
-                grant: None,
-                request: None,
-                warned: false,
-            },
-            InstallSlotReport {
-                limit,
-                limit_source: InstallCapSource::ParentSlot,
-                lane,
-                wait_ms: 0,
-                other_holders: install_holders(
-                    &coordinator,
-                    Some(parent),
-                    &[InstallLane::Ordinary, InstallLane::Short],
-                ),
-                configuration_warning: None,
-                renewal_failures: 0,
-            },
-        ));
-    }
-    if known_short
-        && let Some(admitted) =
-            lane::try_short_lane(resource_db_path, repository, session_id, worktree)
-    {
-        return Ok(admitted);
-    }
-    let (configured, file_warning) = configured_limit(host_state);
-    let facts = HostFacts::observe();
-    let persisted = read_persisted_default(host_state);
-    // Another process may start or stop holding the pool between choosing a
-    // limit and asking for it; a mismatch is then re-planned once.
-    let mut attempts = 0;
-    loop {
-        attempts += 1;
-        let choice = choose_limit(
-            configured,
-            active_pool_limit(&coordinator),
-            persisted,
-            facts,
-        );
-        if let (Some(persist), Some(host_state)) = (choice.persist, host_state) {
-            crate::warn_unrecorded(
-                "persist the default preparation install limit",
-                write_persisted_default(host_state, &persist),
-            );
-        }
-        let warning = file_warning.clone().or(choice.warning.clone());
-        if let Some(warning) = &warning {
-            eprintln!("warning: aethyme install limit {}: {warning}", choice.limit);
-        }
-        let request = install_slot_request(repository, session_id, worktree, choice.limit);
-        let mut announced = false;
-        let limit = choice.limit;
-        let mut cache_failed = false;
-        let result = coordinator.acquire_with_wait_checked(
-            &request,
-            wait.saturating_sub(started.elapsed()),
-            |message| {
-                if !announced {
-                    announced = true;
-                    eprintln!(
-                        "preparation: waiting for one of {limit} host install slot(s): {message}"
-                    );
-                }
-                renew_cache().inspect_err(|_| cache_failed = true)
-            },
-        );
-        match result {
-            Err(error) if cache_failed => {
-                crate::phase_telemetry::add("install_slot_wait", started.elapsed());
-                return Err(InstallSlotError::Cache(error));
-            }
-            Ok(grant) => {
-                crate::phase_telemetry::add("install_slot_wait", started.elapsed());
-                crate::phase_telemetry::add("install_slot_admitted", Duration::ZERO);
-                let other_holders = install_holders(
-                    &coordinator,
-                    Some(&grant.lease.lease_id),
-                    &[InstallLane::Ordinary, InstallLane::Short],
-                );
-                return Ok((
-                    InstallSlot {
-                        coordinator: Some(coordinator),
-                        grant: Some(grant),
-                        request: Some(InstallSlotRequest {
-                            repository: repository.to_owned(),
-                            session_id,
-                            worktree: worktree.to_path_buf(),
-                            limit,
-                            lane: InstallLane::Ordinary,
-                        }),
-                        warned: false,
-                    },
-                    InstallSlotReport {
-                        limit,
-                        limit_source: choice.source,
-                        lane: InstallLane::Ordinary,
-                        wait_ms: elapsed_ms(started),
-                        other_holders,
-                        configuration_warning: warning,
-                        renewal_failures: 0,
-                    },
-                ));
-            }
-            Err(HostResourceError::Conflict { conflicts, .. })
-                if attempts < 2
-                    && conflicts
-                        .iter()
-                        .any(|conflict| conflict.code == "capacity_policy_mismatch") =>
-            {
-                crate::phase_telemetry::add("install_slot_limit_replanned", Duration::ZERO);
-            }
-            Err(error) => {
-                crate::phase_telemetry::add("install_slot_wait", started.elapsed());
-                // The ordinary pool's holders: what the limit counts.
-                let holders = install_holders(&coordinator, None, &[InstallLane::Ordinary]);
-                let timed_out = matches!(&error, HostResourceError::Conflict { conflicts, .. }
-                    if conflicts.iter().all(|conflict| conflict.code == "resource_contention"));
-                crate::phase_telemetry::add(
-                    if timed_out {
-                        "install_slot_timed_out"
-                    } else {
-                        "install_slot_refused"
-                    },
-                    Duration::ZERO,
-                );
-                return Err(refusal(error.to_string(), timed_out, holders, limit));
-            }
-        }
-    }
-}
-
-fn elapsed_ms(started: Instant) -> u64 {
-    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]

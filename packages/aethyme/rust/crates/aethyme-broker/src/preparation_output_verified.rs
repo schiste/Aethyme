@@ -18,21 +18,44 @@
 //! hashed again. It is trusted as far as the pool's owner: anyone able to
 //! rewrite it as that user can rewrite the checkouts too.
 
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io;
 use std::path::Path;
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+#[path = "preparation_output_verified/entries.rs"]
+mod entries;
+#[path = "preparation_output_verified/identity.rs"]
+mod identity;
+#[path = "preparation_output_verified/record_writes.rs"]
+mod record_writes;
+#[path = "preparation_output_verified/records.rs"]
+mod records;
+#[path = "preparation_output_verified/verdicts.rs"]
+mod verdicts;
+
+pub(crate) use entries::KnownFrom;
+use entries::Record;
+use entries::Verified;
+pub(crate) use entries::VerifiedEntries;
+pub(crate) use identity::EntryIdentity;
+#[cfg(not(unix))]
+use record_writes::read_bounded;
+use record_writes::write_new;
+use records::millis;
+use records::read_record;
 
 /// The record's name in the pool. Every entry lives in a two-digit bucket
 /// directory, so a file here is never taken for an entry.
 pub(crate) const RECORD_FILE: &str = ".aethyme-verified-entries.json";
 
 const RECORD_VERSION: u32 = 1;
+
 #[cfg(unix)]
 const MAX_RECORD_BYTES: u64 = 2 * 1024 * 1024;
+
 const MAX_RECORDED_ENTRIES: usize = 4096;
 
 /// How long an entry must have been unchanged when hashed to be recorded.
@@ -40,230 +63,6 @@ pub(crate) const SETTLE: Duration = Duration::from_secs(60);
 
 /// How long a recorded result stands before the entry is hashed again.
 pub(crate) const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
-
-/// What must be unchanged for an earlier hash of a file to still hold.
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct EntryIdentity {
-    dev: u64,
-    ino: u64,
-    len: u64,
-    mtime: i64,
-    mtime_ns: i64,
-    ctime: i64,
-    ctime_ns: i64,
-}
-
-impl EntryIdentity {
-    #[cfg(unix)]
-    pub(crate) fn of(metadata: &fs::Metadata) -> Option<Self> {
-        use std::os::unix::fs::MetadataExt;
-        Some(Self {
-            dev: metadata.dev(),
-            ino: metadata.ino(),
-            len: metadata.len(),
-            mtime: metadata.mtime(),
-            mtime_ns: metadata.mtime_nsec(),
-            ctime: metadata.ctime(),
-            ctime_ns: metadata.ctime_nsec(),
-        })
-    }
-
-    /// No strict identity here, so nothing is ever trusted unread.
-    #[cfg(not(unix))]
-    pub(crate) fn of(_metadata: &fs::Metadata) -> Option<Self> {
-        None
-    }
-
-    fn unchanged_for(&self, age: Duration, now_ms: i64) -> bool {
-        let changed_ms = self
-            .ctime
-            .saturating_mul(1000)
-            .saturating_add(self.ctime_ns / 1_000_000);
-        now_ms.saturating_sub(changed_ms) >= millis(age)
-    }
-}
-
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-struct Verified {
-    identity: EntryIdentity,
-    verified_at_ms: i64,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Record {
-    version: u32,
-    entries: BTreeMap<String, Verified>,
-}
-
-/// Where an entry's verification was found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum KnownFrom {
-    ThisPass,
-    Record,
-}
-
-/// One pass's view of the record and what it adds to it.
-pub(crate) struct VerifiedEntries {
-    recorded: BTreeMap<String, Verified>,
-    this_pass: HashMap<String, EntryIdentity>,
-    learned: BTreeMap<String, Verified>,
-    rejected: BTreeSet<String>,
-    settle: Duration,
-    /// A record was present but not usable.
-    pub(crate) record_ignored: bool,
-}
-
-impl VerifiedEntries {
-    pub(crate) fn load(pool: &Path, settle: Duration, now_ms: i64) -> Self {
-        let (recorded, record_ignored) = match read_record(&pool.join(RECORD_FILE), now_ms) {
-            Ok(entries) => (entries, false),
-            Err(error) => (BTreeMap::new(), error.kind() != io::ErrorKind::NotFound),
-        };
-        Self {
-            recorded,
-            this_pass: HashMap::new(),
-            learned: BTreeMap::new(),
-            rejected: BTreeSet::new(),
-            settle,
-            record_ignored,
-        }
-    }
-
-    /// Whether the entry named `digest`, now `identity`, was hashed before.
-    pub(crate) fn known(&self, digest: &str, identity: &EntryIdentity) -> Option<KnownFrom> {
-        if self.this_pass.get(digest) == Some(identity) {
-            return Some(KnownFrom::ThisPass);
-        }
-        self.recorded
-            .get(digest)
-            .is_some_and(|verified| verified.identity == *identity)
-            .then_some(KnownFrom::Record)
-    }
-
-    /// This pass published the entry after hashing its bytes. Too recent to
-    /// record; the next pass hashes the entry itself.
-    pub(crate) fn published(&mut self, digest: &str, identity: EntryIdentity) {
-        self.this_pass.insert(digest.to_owned(), identity);
-    }
-
-    /// The entry hashed to its name in a read begun at `now_ms`, with
-    /// `identity` both before and after it.
-    pub(crate) fn verified(&mut self, digest: &str, identity: EntryIdentity, now_ms: i64) {
-        self.this_pass.insert(digest.to_owned(), identity);
-        if identity.unchanged_for(self.settle, now_ms) {
-            self.rejected.remove(digest);
-            self.learned.insert(
-                digest.to_owned(),
-                Verified {
-                    identity,
-                    verified_at_ms: now_ms,
-                },
-            );
-        }
-    }
-
-    pub(crate) fn rejected(&mut self, digest: &str) {
-        self.this_pass.remove(digest);
-        self.learned.remove(digest);
-        self.recorded.remove(digest);
-        self.rejected.insert(digest.to_owned());
-    }
-
-    /// Merge what this pass learned into the record on disk, through
-    /// `temporary` beside it. Nothing is written when nothing was learned.
-    pub(crate) fn save(&self, pool: &Path, temporary: &Path, now_ms: i64) -> io::Result<()> {
-        if self.learned.is_empty() {
-            return Ok(());
-        }
-        let path = pool.join(RECORD_FILE);
-        let mut entries = read_record(&path, now_ms).unwrap_or_default();
-        entries.extend(
-            self.learned
-                .iter()
-                .map(|(digest, verified)| (digest.clone(), *verified)),
-        );
-        entries.retain(|digest, _| !self.rejected.contains(digest));
-        if entries.len() > MAX_RECORDED_ENTRIES {
-            let mut newest: Vec<_> = entries.into_iter().collect();
-            newest.sort_by_key(|(_, verified)| std::cmp::Reverse(verified.verified_at_ms));
-            newest.truncate(MAX_RECORDED_ENTRIES);
-            entries = newest.into_iter().collect();
-        }
-        let bytes = serde_json::to_vec(&Record {
-            version: RECORD_VERSION,
-            entries,
-        })
-        .map_err(io::Error::other)?;
-        write_new(temporary, &bytes)?;
-        fs::rename(temporary, &path)
-    }
-}
-
-fn millis(duration: Duration) -> i64 {
-    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
-}
-
-/// The record's current entries. An error means it is absent or unusable.
-fn read_record(path: &Path, now_ms: i64) -> io::Result<BTreeMap<String, Verified>> {
-    let bytes = read_bounded(path)?;
-    let record: Record = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-    if record.version != RECORD_VERSION {
-        return Err(io::Error::other("another record format"));
-    }
-    let mut entries = record.entries;
-    entries.retain(|_, verified| {
-        let age = now_ms.saturating_sub(verified.verified_at_ms);
-        (0..=millis(MAX_AGE)).contains(&age)
-    });
-    Ok(entries)
-}
-
-#[cfg(unix)]
-fn read_bounded(path: &Path) -> io::Result<Vec<u8>> {
-    use std::io::Read;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    let metadata = file.metadata()?;
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    let owner = unsafe { libc::geteuid() };
-    if !metadata.is_file()
-        // Zero links: another pass replaced the record since the open.
-        || metadata.nlink() > 1
-        || metadata.uid() != owner
-        || metadata.mode() & 0o022 != 0
-        || metadata.len() > MAX_RECORD_BYTES
-    {
-        return Err(io::Error::other("not a private regular record"));
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_RECORD_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_RECORD_BYTES {
-        return Err(io::Error::other("the record is too large"));
-    }
-    Ok(bytes)
-}
-
-#[cfg(not(unix))]
-fn read_bounded(_path: &Path) -> io::Result<Vec<u8>> {
-    Err(io::ErrorKind::NotFound.into())
-}
-
-fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    io::Write::write_all(&mut options.open(path)?, bytes)
-}
 
 #[cfg(all(test, unix))]
 mod tests {

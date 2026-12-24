@@ -18,12 +18,26 @@
 //!
 //! The decisions here are pure, so each is tested without a broker.
 
+use super::cache_activity::{PreparationCacheActivity, STALE_AFTER_MS};
+use super::{PreparationRecord, PreparationState};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::cache_activity::{PreparationCacheActivity, STALE_AFTER_MS};
-use super::{PreparationRecord, PreparationState};
+#[path = "preparation_outcome_recovery/follow.rs"]
+mod follow;
+#[path = "preparation_outcome_recovery/reconcile.rs"]
+mod reconcile;
+
+pub(super) use follow::FollowDecision;
+pub(super) use follow::busy_cache_retry_action;
+pub(super) use follow::follow_holder_decision;
+pub(super) use follow::status_retry_after_seconds;
+pub(super) use follow::uncertain_outcome_retry_action;
+pub(super) use reconcile::ReconciledRecord;
+pub(super) use reconcile::UncertainVerdict;
+pub(super) use reconcile::reconcile_choice;
+pub(super) use reconcile::uncertain_outcome_verdict;
 
 /// Free bytes a running step's heartbeat requires on the broker's state
 /// (`.aethyme`, the host resource database): enough to write the step's
@@ -56,6 +70,7 @@ pub(super) const SHARED_CACHE_FOLLOW_MAX: Duration = Duration::from_secs(2 * 60 
 /// when the holder reported no live progress (it may be gone), later when it
 /// is still working.
 pub(super) const RETRY_AFTER_HOLDER_SILENT_SECONDS: u64 = 30;
+
 pub(super) const RETRY_AFTER_HOLDER_WORKING_SECONDS: u64 = 120;
 
 pub(super) fn fallback_outcome_path(scratch: &Path) -> PathBuf {
@@ -76,195 +91,6 @@ pub(super) fn renewal_failure_stops_step(error: &crate::HostResourceError) -> bo
         error,
         crate::HostResourceError::RequestNotActive { state, .. } if state == "quarantined"
     )
-}
-
-/// Which record describes a session's last preparation when both the
-/// repository's record and a fallback journal exist.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ReconciledRecord {
-    Primary,
-    Fallback,
-}
-
-/// The fallback journal wins when the repository's record is missing or
-/// unreadable, when it is from a later run, or when it records the end of
-/// the same run the repository's record still calls in progress.
-pub(super) fn reconcile_choice(
-    primary: Option<&PreparationRecord>,
-    fallback: &PreparationRecord,
-) -> ReconciledRecord {
-    let Some(primary) = primary else {
-        return ReconciledRecord::Fallback;
-    };
-    if primary.session_id != fallback.session_id {
-        return ReconciledRecord::Primary;
-    }
-    let later_run = fallback.started_at > primary.started_at;
-    let same_run_ended = fallback.started_at == primary.started_at
-        && fallback.digest == primary.digest
-        && primary.state == PreparationState::InProgress
-        && fallback.state != PreparationState::InProgress;
-    if later_run || same_run_ended {
-        ReconciledRecord::Fallback
-    } else {
-        ReconciledRecord::Primary
-    }
-}
-
-/// What a preparation does about a prior run whose outcome was never
-/// recorded (`interrupted`: the record says in progress, its preparer is
-/// gone).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum UncertainVerdict {
-    /// Not an interrupted run, or nothing of it can be trusted: run every
-    /// step.
-    RunAll,
-    /// Every step finished, verified its outputs and was recorded before
-    /// the run was interrupted: accept the install without running anything.
-    AcceptComplete,
-    /// The leading steps named here finished and were recorded: run only
-    /// the rest.
-    Resume(BTreeSet<String>),
-}
-
-/// Judge an interrupted run against the checkout as it is now.
-///
-/// A step counts only when the run recorded it as finished (exit 0, outputs
-/// verified) before it was interrupted, its inputs still hash to the same
-/// key, and no declared output is missing or was stripped since. A step whose
-/// own exit was never observed is run again even when its outputs exist: a
-/// package manager stopped mid-import leaves `node_modules` present and
-/// incomplete, and accepting that would hand an agent a broken checkout.
-/// Only a leading run of finished steps is skipped, so a later step never
-/// runs on an earlier one that did not finish.
-pub(super) fn uncertain_outcome_verdict(
-    state: PreparationState,
-    record: Option<&PreparationRecord>,
-    source_digest: &str,
-    missing_outputs: &[String],
-    stripped: bool,
-    steps: &[&str],
-) -> UncertainVerdict {
-    if state != PreparationState::Interrupted {
-        return UncertainVerdict::RunAll;
-    }
-    let Some(record) = record else {
-        return UncertainVerdict::RunAll;
-    };
-    if record.source_digest != source_digest || !missing_outputs.is_empty() || stripped {
-        return UncertainVerdict::RunAll;
-    }
-    let finished: BTreeSet<&str> = record
-        .steps
-        .iter()
-        .filter(|timing| timing.outcome == "ok")
-        .map(|timing| timing.name.as_str())
-        .collect();
-    let completed: BTreeSet<String> = steps
-        .iter()
-        .take_while(|step| finished.contains(**step))
-        .map(|step| (*step).to_owned())
-        .collect();
-    if completed.is_empty() {
-        UncertainVerdict::RunAll
-    } else if completed.len() == steps.len() {
-        UncertainVerdict::AcceptComplete
-    } else {
-        UncertainVerdict::Resume(completed)
-    }
-}
-
-/// What a preparation whose `--wait` ran out on a busy shared cache does.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum FollowDecision {
-    /// The holder is another session making progress: keep waiting for it,
-    /// printing this line once per wait window.
-    Follow { line: String },
-    /// Report the conflict.
-    GiveUp,
-}
-
-/// Keep waiting while the holder of the shared cache reports live progress.
-///
-/// `--wait 0s` still fails fast, a holder with no fresh progress record (an
-/// older broker, a cache sweep, a stalled or dead process) is not followed,
-/// and following stops after [`SHARED_CACHE_FOLLOW_MAX`].
-pub(super) fn follow_holder_decision(
-    wait: Duration,
-    followed_for: Duration,
-    holder: Option<&PreparationCacheActivity>,
-    now_ms: i64,
-) -> FollowDecision {
-    if wait.is_zero() || followed_for >= SHARED_CACHE_FOLLOW_MAX {
-        return FollowDecision::GiveUp;
-    }
-    let Some(holder) = holder else {
-        return FollowDecision::GiveUp;
-    };
-    let silent_ms = now_ms.saturating_sub(holder.updated_at_ms);
-    if silent_ms > STALE_AFTER_MS {
-        return FollowDecision::GiveUp;
-    }
-    let since = holder
-        .lease_acquired_at_ms
-        .unwrap_or(holder.operation_started_at_ms);
-    FollowDecision::Follow {
-        line: format!(
-            "waiting for session {}'s {} (running {}s, last progress {}s ago); this prepare \
-             goes on when it finishes and reuses the filled cache; `--wait 0s` fails fast instead",
-            holder.session_id,
-            holder.operation.as_str(),
-            now_ms.saturating_sub(since).max(0) / 1_000,
-            silent_ms.max(0) / 1_000,
-        ),
-    }
-}
-
-/// The structured next step an agent gets when the shared cache stayed busy,
-/// so it schedules one retry instead of polling `prepare status`.
-pub(super) fn busy_cache_retry_action(
-    session_id: i64,
-    holder: Option<&PreparationCacheActivity>,
-) -> serde_json::Value {
-    let (retry_after, holder_session) = match holder {
-        Some(holder) => (RETRY_AFTER_HOLDER_WORKING_SECONDS, Some(holder.session_id)),
-        None => (RETRY_AFTER_HOLDER_SILENT_SECONDS, None),
-    };
-    serde_json::json!({
-        "kind": "retry_prepare",
-        "reason": "shared_cache_busy",
-        "retry_after_seconds": retry_after,
-        "holder_session_id": holder_session,
-        "command": super::prepare_command(session_id),
-    })
-}
-
-/// The structured next step after a step whose outcome could not be
-/// confirmed: retry now; steps the run recorded as finished are verified,
-/// not run again.
-pub(super) fn uncertain_outcome_retry_action(session_id: i64) -> serde_json::Value {
-    serde_json::json!({
-        "kind": "retry_prepare",
-        "reason": "outcome_unconfirmed",
-        "retry_after_seconds": 0,
-        "command": super::prepare_command(session_id),
-        "note": "steps the interrupted run recorded as finished are verified against their outputs and not run again",
-    })
-}
-
-/// How long a `prepare status` reader should wait before reading again, or
-/// `None` when nothing is running and the answer will not change by itself.
-pub(super) fn status_retry_after_seconds(
-    state: PreparationState,
-    waiting_on_another_session: bool,
-) -> Option<u64> {
-    if waiting_on_another_session {
-        Some(RETRY_AFTER_HOLDER_WORKING_SECONDS)
-    } else if state == PreparationState::InProgress {
-        Some(RETRY_AFTER_HOLDER_SILENT_SECONDS)
-    } else {
-        None
-    }
 }
 
 #[cfg(test)]
