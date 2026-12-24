@@ -1,5 +1,3 @@
-use super::*;
-
 /// Split a `sh -c` string that is one simple command: words, single quotes
 /// and double quotes without expansions, optionally behind `exec`. Any
 /// other shell syntax (operators, redirections, expansions, globs,

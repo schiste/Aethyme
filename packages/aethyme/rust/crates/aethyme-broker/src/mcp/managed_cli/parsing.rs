@@ -1,5 +1,3 @@
-use super::*;
-
 /// Parsed options: flags, repeated values, positionals.
 #[derive(Default)]
 pub(super) struct Parsed {

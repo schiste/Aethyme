@@ -1,5 +1,3 @@
-use super::*;
-
 /// What an argv starts, as far as matching needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Invocation {
