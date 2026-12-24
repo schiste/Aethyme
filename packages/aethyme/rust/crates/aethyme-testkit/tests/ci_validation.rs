@@ -223,17 +223,6 @@ fn main_has_one_automatic_full_workspace_owner() {
             .any(|line| line.contains("cargo") || line.contains("go run"))
     );
 
-    // The cache warm-up compiles on pushes and never runs tests, so main
-    // keeps exactly one automatic full-workspace owner: Aethyme Gates.
-    let warm = block(&oss, "  warm-rust-cache:");
-    assert!(warm.contains(&"    if: github.event_name == 'push'"));
-    assert!(warm.iter().any(|line| line.contains("--no-run")));
-    assert!(
-        !warm.iter().any(|line| line.contains("--profile ci")
-            || line.trim() == "cargo test --locked --workspace --examples"),
-        "the warm-up job must not run tests"
-    );
-
     let gates = workflow("aethyme-gates.yml");
     assert_eq!(block(&gates, "on:"), ["  workflow_dispatch:"]);
     // Nothing picks a narrower scope: no event or ref decides it.
@@ -727,10 +716,10 @@ fn the_cargo_test_jobs_run_the_pull_request_suite() {
         .filter(|line| line.contains("--from-archive"))
         .collect();
     assert_eq!(oss_shard.len(), 1);
-    let command = oss_shard[0]
-        .strip_prefix("run: ")
-        .unwrap()
-        .replace("plan:${{ matrix.shard }}/10\"", "hash:${{ matrix.shard }}/12\"");
+    let command = oss_shard[0].strip_prefix("run: ").unwrap().replace(
+        "plan:${{ matrix.shard }}/10\"",
+        "hash:${{ matrix.shard }}/12\"",
+    );
     let shard_lines: Vec<&str> = shard.iter().map(|line| line.trim()).collect();
     assert!(shard_lines.contains(&command.as_str()), "{command}");
     let selected = format!("{command} --selection \"$SELECTION\"");
@@ -1269,7 +1258,10 @@ fn macos_tests_run_the_workspace_suite_per_release() {
         .collect();
     assert_eq!(oss_shard.len(), 1);
     // Only OSS CI has a ten-shard plan; macOS splits the same command by hash.
-    let command = oss_shard[0].replace("plan:${{ matrix.shard }}/10\"", "hash:${{ matrix.shard }}/2\"");
+    let command = oss_shard[0].replace(
+        "plan:${{ matrix.shard }}/10\"",
+        "hash:${{ matrix.shard }}/2\"",
+    );
     assert!(
         run_lines(&macos, "  macos-tests-shard:").contains(&command),
         "{command}"
@@ -1484,39 +1476,37 @@ fn changed_workflows_have_read_only_permissions() {
 
 #[test]
 fn only_the_cache_saving_jobs_prune_superseded_cache_entries() {
-    let oss = workflow("oss-ci.yml");
-    // Exactly two jobs may write to Actions, and only to delete cache entries
-    // of the keys they save on main.
+    // Exactly one job may write to Actions, and only to delete cache entries
+    // of the key it saves on main.
+    assert!(!workflow("oss-ci.yml").contains("actions: write"));
+    let warm = workflow("release-cache-warm.yml");
     assert_eq!(
-        oss.lines()
+        warm.lines()
             .filter(|line| line.trim() == "actions: write")
             .count(),
-        2
+        1
     );
-    for (job, step) in [
-        (
-            "  warm-rust-cache:",
-            "Delete superseded test-build incremental entries",
-        ),
-        ("  lint:", "Delete superseded clippy incremental entries"),
-    ] {
-        let job = block(&oss, job);
-        assert!(job.contains(&"      actions: write"), "{step}: permission");
-        let at = job
-            .iter()
+    let job = block(&warm, "  warm-tests:");
+    assert!(job.contains(&"      actions: write"));
+    let at = |step: &str| {
+        job.iter()
             .position(|line| line.contains(step))
-            .unwrap_or_else(|| panic!("missing step {step}"));
-        let body = &job[at..job.len().min(at + 10)];
-        assert!(
-            body.iter()
-                .any(|l| l.contains("github.ref == 'refs/heads/main'"))
-        );
-        assert!(body.iter().any(|l| l.trim() == "continue-on-error: true"));
-        assert!(
-            body.iter()
-                .any(|l| l.contains("prune-superseded-caches.sh"))
-        );
-    }
+            .unwrap_or_else(|| panic!("missing step {step}"))
+    };
+    let save = at("Save test-build incremental state");
+    let prune = at("Delete superseded test-build incremental entries");
+    assert!(save < prune, "the entry to keep is saved first");
+    let body = &job[prune..job.len().min(prune + 10)];
+    assert!(
+        body.iter()
+            .any(|l| l.contains("github.ref == 'refs/heads/main'"))
+    );
+    assert!(body.iter().any(|l| l.trim() == "continue-on-error: true"));
+    assert!(body.iter().any(|l| l.trim() == "KEEP_PREVIOUS: \"1\""));
+    assert!(
+        body.iter()
+            .any(|l| l.contains("prune-superseded-caches.sh"))
+    );
 }
 
 #[test]
@@ -2387,7 +2377,7 @@ fn oss_ci_installs_the_pinned_toolchain_not_stable() {
     let setups = oss
         .matches("uses: ./.github/actions/setup-rust-toolchain")
         .count();
-    assert_eq!(setups, 7, "seven cargo jobs install the pinned toolchain");
+    assert_eq!(setups, 6, "six cargo jobs install the pinned toolchain");
     assert!(
         !oss.contains("run: rustup toolchain install"),
         "installs go through the cached composite action"
@@ -2410,11 +2400,46 @@ fn oss_ci_installs_the_pinned_toolchain_not_stable() {
 
 /// Caches are warmed after a release, never on a schedule: platform builds run
 /// only when a release is cut, and a tag's own caches are invisible to the
-/// next release, so the release dispatches the warm-up on main.
+/// next release, so the release dispatches the warm-up on main. A push to main
+/// runs one Linux job, and only when the incremental cache's key changes.
 #[test]
 fn release_caches_are_warmed_after_a_release_not_on_a_schedule() {
     let warm = workflow("release-cache-warm.yml");
-    assert_eq!(block(&warm, "on:"), ["  workflow_dispatch:"]);
+    assert_eq!(
+        block(&warm, "on:"),
+        [
+            "  push:",
+            "    branches: [main]",
+            "    paths:",
+            "      - packages/aethyme/rust/Cargo.lock",
+            "      - rust-toolchain.toml",
+            "  workflow_dispatch:",
+        ]
+    );
+    // Every other job needs a dispatch: no release or platform build on a push.
+    for job in [
+        "  warm-release-linux:",
+        "  warm-release-platform:",
+        "  warm-fast-gates:",
+    ] {
+        let dispatch_only = block(&warm, job).iter().any(|line| {
+            *line == "    if: github.event_name == 'workflow_dispatch'"
+                || line.starts_with("    if: ${{ github.event_name == 'workflow_dispatch' && ")
+        });
+        assert!(dispatch_only, "{job}");
+    }
+    assert_eq!(
+        warm.lines()
+            .filter(|line| line.starts_with("  warm-") && line.ends_with(':'))
+            .count(),
+        4,
+        "a new warm-up job must say whether a push runs it"
+    );
+    let tests = block(&warm, "  warm-tests:");
+    assert!(tests.contains(&"    runs-on: ubuntu-latest"));
+    assert!(tests.contains(&"        if: github.event_name == 'workflow_dispatch'"));
+    assert!(tests.contains(&"          save-if: ${{ github.event_name == 'workflow_dispatch' }}"));
+    assert!(!tests.iter().any(|line| line.contains("--profile ci")));
     let release = workflow("release.yml");
     let job = block(&release, "  warm-caches-for-next-release:").join("\n");
     assert!(job.contains("needs: [release]"));
