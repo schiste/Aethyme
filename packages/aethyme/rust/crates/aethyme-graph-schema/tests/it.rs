@@ -33,12 +33,18 @@ mod determinism;
 mod edge_struct;
 #[path = "edges.rs"]
 mod edges;
+#[path = "error_messages.rs"]
+mod error_messages;
 #[path = "identity.rs"]
 mod identity;
 #[path = "kinds.rs"]
 mod kinds;
+#[path = "knowledge.rs"]
+mod knowledge;
 #[path = "node_enum.rs"]
 mod node_enum;
+#[path = "node_variants.rs"]
+mod node_variants;
 #[path = "non_code.rs"]
 mod non_code;
 #[path = "sub_symbols.rs"]
