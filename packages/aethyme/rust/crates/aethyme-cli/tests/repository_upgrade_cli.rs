@@ -2203,9 +2203,15 @@ fn a_tampered_rollback_journal_never_touches_the_repository() {
     );
     tamper(
         &|journal| {
-            journal["entries"].as_array_mut().unwrap().remove(marker);
+            let entry = &mut journal["entries"][marker];
+            let replacement = entry["replacement_path"].as_str().unwrap();
+            let tombstone = replacement.replace(".replacement", ".removed");
+            entry["action"] = "delete".into();
+            entry["after_sha256"] = Value::Null;
+            entry["tombstone_path"] = tombstone.into();
+            entry["replacement_path"] = Value::Null;
         },
-        "does not contain the repository marker",
+        "does not install the repository marker last",
     );
 
     fs::write(&path, "{").unwrap();
@@ -2271,4 +2277,135 @@ fn a_human_plan_lists_what_blocks_it() {
     ] {
         assert!(stdout.contains(expected), "missing {expected:?}: {stdout}");
     }
+}
+
+#[test]
+fn customized_gates_and_broken_markers_name_the_choices_that_remain() {
+    let temp = tmp_dir();
+    let repo = repository(temp.path());
+    old_canonical_deployment(&repo);
+    let gates = repo.join(".aethyme/gates.toml");
+    let claude = "# ours\n<!-- AETHYME:BEGIN generated -->\nunterminated\n";
+    fs::create_dir_all(gates.parent().unwrap()).unwrap();
+    let blockers = |gates_text: &str, choice: &str| {
+        fs::write(&gates, gates_text).unwrap();
+        fs::write(repo.join("CLAUDE.md"), claude).unwrap();
+        commit_all(&repo, "customize gates and policy");
+        let resolutions = write_resolutions(
+            temp.path(),
+            "gates.json",
+            serde_json::json!({".aethyme/gates.toml": choice, "CLAUDE.md": "merge"}),
+        );
+        let plan = json(&run(
+            &repo,
+            &[
+                "upgrade",
+                "plan",
+                "--resolution-file",
+                resolutions.to_str().unwrap(),
+                "--json",
+            ],
+        ));
+        plan["blockers"].to_string()
+    };
+
+    let invalid = blockers("this is [not toml\n", "merge");
+    assert!(
+        invalid
+            .contains("cannot merge customized .aethyme/gates.toml: gates.toml is not valid TOML"),
+        "{invalid}"
+    );
+    assert!(
+        invalid.contains("cannot merge malformed managed markers in CLAUDE.md"),
+        "{invalid}"
+    );
+    let future = blockers("schema = 9\n", "merge");
+    assert!(future.contains("gates.toml schema must be"), "{future}");
+    let replaced = blockers("this is [not toml\n", "replace");
+    assert!(
+        replaced.contains("cannot replace .aethyme/gates.toml because no supported manifest"),
+        "{replaced}"
+    );
+}
+
+#[test]
+fn merged_gates_and_policy_keep_the_repository_text() {
+    let temp = tmp_dir();
+    let repo = repository(temp.path());
+    old_canonical_deployment(&repo);
+    let gates =
+        "# ours\n[[gate]]\nname = \"ours\"\ntriggers = [\"**\"]\ncommand = \"true\"\ncost = 1\n";
+    fs::create_dir_all(repo.join(".aethyme")).unwrap();
+    fs::write(repo.join(".aethyme/gates.toml"), gates).unwrap();
+    fs::write(repo.join("CLAUDE.md"), "# Our rules\n").unwrap();
+    commit_all(&repo, "customize gates and policy");
+    let resolutions = write_resolutions(
+        temp.path(),
+        "merge.json",
+        serde_json::json!({".aethyme/gates.toml": "merge", "CLAUDE.md": "merge"}),
+    );
+    let resolutions = resolutions.to_str().unwrap();
+    let plan = json(&run(
+        &repo,
+        &[
+            "upgrade",
+            "plan",
+            "--resolution-file",
+            resolutions,
+            "--json",
+        ],
+    ));
+    assert_eq!(plan["safe"], true, "{plan}");
+    let applied = run(
+        &repo,
+        &[
+            "upgrade",
+            "apply",
+            "--resolution-file",
+            resolutions,
+            "--confirm",
+            plan["plan_digest"].as_str().unwrap(),
+        ],
+    );
+    let stdout = String::from_utf8_lossy(&applied.stdout);
+    assert!(
+        applied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    assert!(stdout.contains("Applied: true"), "{stdout}");
+    let migrated = fs::read_to_string(repo.join(".aethyme/gates.toml")).unwrap();
+    assert!(migrated.contains("# ours"), "{migrated}");
+    assert!(migrated.contains("schema = 1"), "{migrated}");
+    let claude = fs::read_to_string(repo.join("CLAUDE.md")).unwrap();
+    assert!(claude.starts_with("# Our rules\n"), "{claude}");
+    assert!(
+        claude.contains("<!-- AETHYME:BEGIN generated -->"),
+        "{claude}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_managed_path_that_is_not_a_plain_file_blocks_the_plan() {
+    let temp = tmp_dir();
+    let repo = repository(temp.path());
+    old_canonical_deployment(&repo);
+    fs::remove_file(repo.join("CLAUDE.md")).unwrap();
+    fs::create_dir(repo.join("CLAUDE.md")).unwrap();
+    fs::write(repo.join("CLAUDE.md/inner"), "x\n").unwrap();
+    fs::remove_dir_all(repo.join(".codex")).unwrap();
+    fs::write(repo.join(".codex"), "a file where a directory belongs\n").unwrap();
+    commit_all(&repo, "put other things on managed paths");
+    let output = run(&repo, &["upgrade", "plan", "--json"]);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        text.contains("managed path CLAUDE.md exists but is not a regular file"),
+        "{text}"
+    );
+    assert!(text.contains("crosses non-directory .codex"), "{text}");
 }

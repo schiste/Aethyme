@@ -194,3 +194,60 @@ fn graph_impact_text_report_creates_no_broker_where_none_exists() {
     let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(report["request"]["mode"], "calls", "{report}");
 }
+
+#[test]
+fn help_is_answered_without_running_the_command() {
+    let temporary = tmp_dir();
+    let (code, stdout, stderr) = run(temporary.path(), &["--help"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stdout.starts_with("aethyme — repository navigation"),
+        "{stdout}"
+    );
+    for command in [
+        "intents",
+        "update",
+        "self-update",
+        "plugin",
+        "ai-ready",
+        "quality",
+        "autofix",
+        "deploy",
+        "upgrade",
+        "collab",
+        "env",
+        "mcp",
+        "storage",
+        "transcripts",
+    ] {
+        let (code, stdout, stderr) = run(temporary.path(), &[command, "--help"]);
+        assert_eq!(code, 0, "{command}: {stderr}");
+        assert!(!stdout.is_empty() || !stderr.is_empty(), "{command}");
+    }
+    assert_eq!(fs::read_dir(temporary.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn navigation_commands_report_bad_usage_and_failures_apart() {
+    let temporary = tmp_dir();
+    for command in ["explore", "explore-summary", "verify-targets"] {
+        let (code, _, stderr) = run(temporary.path(), &[command, "--no-such-flag"]);
+        assert_eq!(code, 2, "{command}: {stderr}");
+        assert!(!stderr.is_empty(), "{command}");
+    }
+    let (code, _, stderr) = run(
+        temporary.path(),
+        &["explore-summary", "--from", "absent.json"],
+    );
+    assert_eq!(code, 1, "{stderr}");
+    let (code, _, stderr) = run(
+        temporary.path(),
+        &["verify-targets", "--repo", ".", "--from", "absent.json"],
+    );
+    assert_eq!(code, 1, "{stderr}");
+    let (code, _, stderr) = run(
+        temporary.path(),
+        &["explore", "--repo", "absent", "--request", "anything"],
+    );
+    assert_eq!(code, 1, "{stderr}");
+}

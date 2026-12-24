@@ -33,6 +33,9 @@ impl Fixture {
         fs::create_dir(&repo).unwrap();
         let fixture = Self { temporary, repo };
         fixture.git(&["init", "-q", "-b", "main"]);
+        // The main map is keyed by the broker's repository identity.
+        let (code, _, stderr) = fixture.run(&["broker", "status"]);
+        assert_eq!(code, 0, "{stderr}");
         fixture
     }
 

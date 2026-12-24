@@ -240,3 +240,46 @@ fn deploying_the_primary_checkout_warns_about_a_dead_hooks_path_and_modified_out
     assert!(stderr.contains("no-such-hooks"), "{stderr}");
     assert!(stderr.contains("  fix: "), "{stderr}");
 }
+
+#[test]
+fn local_only_verification_reports_a_damaged_marker_and_missing_policy() {
+    let fixture = Fixture::new();
+    let (code, stdout, stderr) = fixture.run(&["deploy", "bridge"]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(stdout.contains("Review and commit AGENTS.md"), "{stdout}");
+    fixture.commit_all("bridge");
+    let (code, stdout, stderr) = fixture.run(&["deploy", "--local-only"]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("Local-only Aethyme activation verified"),
+        "{stdout}"
+    );
+    let (code, _, stderr) = fixture.run(&["deploy", "verify", "--local-only"]);
+    assert_eq!(code, 0, "{stderr}");
+
+    let marker = fixture.repo.join(".aethyme/local/repository.json");
+    let original = fs::read_to_string(&marker).unwrap();
+    let mut value: serde_json::Value = serde_json::from_str(&original).unwrap();
+    let verify = |message: &str| {
+        let (code, _, stderr) = fixture.run(&["deploy", "verify", "--local-only"]);
+        assert_eq!(code, 1, "{message}: {stderr}");
+        assert!(stderr.contains(message), "{message}: {stderr}");
+    };
+    value["applied_migrations"] = serde_json::json!([]);
+    fs::write(&marker, value.to_string()).unwrap();
+    verify("does not record required migration");
+    value["schema_version"] = 99.into();
+    fs::write(&marker, value.to_string()).unwrap();
+    verify("repository schema is 99");
+    fs::write(&marker, "not json").unwrap();
+    verify("is not a valid repository marker");
+    fs::remove_file(&marker).unwrap();
+    verify("missing ");
+    fs::create_dir(&marker).unwrap();
+    verify("aethyme deploy verify:");
+    fs::remove_dir(&marker).unwrap();
+    fs::write(&marker, original).unwrap();
+
+    fs::remove_file(fixture.repo.join(".aethyme/local/AGENTS.md")).unwrap();
+    verify("fail      ");
+}

@@ -1385,7 +1385,8 @@ fn text_surfaces_report_the_plan_execution_units_and_materialization() {
         &["graph", "units", "--repo", ".", "--limit", "1"],
     ));
     assert!(units.starts_with("Graph units for "), "{units}");
-    assert!(units.contains("(1 item(s), coverage "), "{units}");
+    // Units starting at the same byte are never split across pages.
+    assert!(units.contains("(2 item(s), coverage "), "{units}");
     assert!(units.contains("  app.py:"), "{units}");
 
     let store = repo.join(".aethyme/graph_store.redb");

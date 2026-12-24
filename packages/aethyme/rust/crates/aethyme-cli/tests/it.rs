@@ -148,3 +148,6 @@ mod knowledge_switch_cli;
 #[cfg(unix)]
 #[path = "repository_deploy_edge_cli.rs"]
 mod repository_deploy_edge_cli;
+#[cfg(unix)]
+#[path = "content_gate_refusals_cli.rs"]
+mod content_gate_refusals_cli;
