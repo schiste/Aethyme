@@ -10,6 +10,10 @@ artifacts and their exact source revision are recorded in each signed
 
 - **A repository can require your approval before its environment commands run.** Set `[environments] require_approval = true` in `.aethyme/config.toml`, then approve them with `aethyme broker advanced trust`. It is off by default, and nothing changes without it. Approval covers the command text, not the scripts it calls.
 
+### Changed
+
+- **Ordinary commands no longer pay for the background cleanup checks.** A command used to work out, as it started, whether cleanup was due; in a repository with a long session history that was about a second each time. It now reads one timestamp. At most every 30 seconds one command starts a small background process that makes those checks and starts the cleanup worker as before. Closing a session makes the next command start a check at once. Deletion rules and `gc` commands are unchanged.
+
 ## [0.8.289] - 2026-12-24
 
 The code graph no longer invents links, a repository can hold up to 512 knowledge records, and Intel Macs no longer get a release build.

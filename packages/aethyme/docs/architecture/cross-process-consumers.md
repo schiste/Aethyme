@@ -1852,6 +1852,29 @@ the timer lane.
   `gc.artifact_sweep.*.coalesced_requests` now counts every open that found
   the worker running, not only those that had found work due first.
 
+## Ordinary commands leave the worker's due checks to a check process
+
+A writable open no longer runs worker admission. It reads the broker meta stamp
+`gc.worker_due_check.next_ms`. Before the stamp, it records the zero-duration
+counter `worker_admission_not_due` and does nothing else. After it, one open
+moves the stamp 30 seconds on by compare-and-set, records
+`worker_admission_check_claimed` and starts the private command
+`gc __check-due <root>` (span `worker_admission_check_spawn`). Closing a session
+or trashing a checkout sets the stamp to zero.
+
+- **Where the admission spans are now.** The command row of `gc.__check-due`
+  carries `worker_admission_cleanup_outbox`,
+  `worker_admission_compact_backfill`, `worker_admission_live_worker_probe`,
+  `worker_admission_due_checks`, `worker_admission_pacing` and
+  `worker_admission_launch`, and the counters named above. An ordinary command
+  keeps `open_gc_worker_admission`, which now measures the stamp read, the
+  claim and the spawn.
+- **Fallback.** A process that cannot start the check (no installed
+  router/engine pair, a test or build environment) runs admission itself, still
+  at most once per 30 seconds, and its row carries the spans as before.
+- `gc.artifact_sweep.*.coalesced_requests` counts checks that found the worker
+  running, no longer every open that did.
+
 ## Unattended worker passes are paced when nothing is new (2026-11-30)
 
 Any broker open can admit the detached `gc __continue-artifacts` worker.

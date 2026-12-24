@@ -69,7 +69,12 @@ pub(in super::super) fn command_records_metric(args: &[String]) -> bool {
         // drain` record their lane (`checkout_trash_catchup`) and drains.
         Some("gc") => match args.get(1).map(String::as_str) {
             Some(
-                "apply" | "sweep" | "__continue-artifacts" | "__trash-catchup" | "__retire-lane",
+                "apply"
+                | "sweep"
+                | "__continue-artifacts"
+                | "__check-due"
+                | "__trash-catchup"
+                | "__retire-lane",
             ) => true,
             Some("trash") => args.get(2).map(String::as_str) == Some("drain"),
             _ => false,
