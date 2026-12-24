@@ -234,3 +234,12 @@ fn required_record_text_must_be_present_and_bounded() {
         assert_eq!(error.code(), expected, "{value}: {error}");
     }
 }
+
+#[test]
+fn a_member_that_is_not_text_is_named() {
+    let record = Record::decode(&bytes(&symbol_ref(json!({}))), &SYMBOL_IDENTITY_SCHEMAS).unwrap();
+    assert_eq!(
+        required_text(&record, "scope"),
+        Err(SymbolIdentityError::InvalidField("scope"))
+    );
+}

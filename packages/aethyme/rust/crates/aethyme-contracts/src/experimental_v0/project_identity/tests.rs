@@ -205,16 +205,16 @@ fn a_state_that_does_not_describe_the_base_is_refused() {
     let mut state = descriptor(&[("a", "1"), ("b", "2")])
         .initial_file_identity_state()
         .unwrap();
-    let id = state.files[&b"a".to_vec()].file_id.clone();
+    let id = state.files[b"a".as_slice()].file_id.clone();
 
     let mut duplicated = state.clone();
-    duplicated.files.get_mut(&b"b".to_vec()).unwrap().file_id = id;
+    duplicated.files.get_mut(b"b".as_slice()).unwrap().file_id = id;
     assert_eq!(
         advance_file_identities(&project(), &duplicated, "p", &base, &base, &[]),
         Err(ProjectIdentityError::DuplicateBaseFileId)
     );
 
-    state.files.get_mut(&b"a".to_vec()).unwrap().content_sha256 = [0; 32];
+    state.files.get_mut(b"a".as_slice()).unwrap().content_sha256 = [0; 32];
     assert_eq!(
         advance_file_identities(&project(), &state, "p", &base, &base, &[]),
         Err(ProjectIdentityError::BaseIdentitySnapshotMismatch)
@@ -236,7 +236,8 @@ fn operations_that_do_not_match_the_snapshots_are_refused() {
         to: to.iter().map(|path| path.as_bytes().to_vec()).collect(),
     };
     let base: &[(&str, &str)] = &[("a", "1"), ("k", "9")];
-    let cases: &[(&[(&str, &str)], FileOperation, &str)] = &[
+    type Case<'a> = (&'a [(&'a str, &'a str)], FileOperation, &'a str);
+    let cases: &[Case<'_>] = &[
         (&[("b", "1")], rename("x", "b"), "rename source is absent"),
         (
             &[("b", "1")],
