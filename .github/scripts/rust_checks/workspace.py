@@ -6,7 +6,9 @@ import tomllib
 
 # Full-row consumers need a stable snapshot of every column.
 FULL_ROWS = {
-    "aethyme-broker/src/collaboration_sensitive.rs": ("SELECT * FROM {}",),
+    "aethyme-broker/src/collaboration_sensitive/database_inventory.rs": (
+        "SELECT * FROM {}",
+    ),
     "aethyme-broker/src/local_authority.rs": ('SELECT * FROM \\"{quoted}\\"',),
     "aethyme-broker/src/local_compatibility.rs": ('SELECT * FROM \\"{}\\"',),
     "aethyme-broker/src/store/pull_requests.rs": (
@@ -81,7 +83,7 @@ def audit(files):
         # Migration SQL copies entire tables by design.
         if path in {
             "aethyme-broker/src/schema.rs",
-            "aethyme-broker/src/collaboration_state.rs",
+            "aethyme-broker/src/collaboration_state/schema_migrations.rs",
         }:
             continue
         source = data.split(b"#[cfg(test)]\nmod tests", 1)[0]
@@ -126,3 +128,9 @@ alias={package="a",version="1"}"""
     pair["a/Cargo.toml"] = b'[package]\nname="aethyme-config"\n[dependencies]\nb="1"'
     if not any("foundation" in e for e in audit(pair)):
         raise SystemExit("Foundation import accepted")
+    for child in (
+        "aethyme-broker/src/collaboration_sensitive/purge.rs",
+        "aethyme-broker/src/collaboration_state/initialise.rs",
+    ):
+        if not list(audit({child: b"SELECT * FROM incidents"})):
+            raise SystemExit(f"Unprojected read accepted in {child}")

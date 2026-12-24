@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Set by a command that wants these answers, once, before it looks at a
-/// repository. Only the prompt hook does: it is where the Git children were
-/// measured, and it neither removes nor closes anything. Every other command
+/// repository. Only the prompt, pre-tool and stop hooks do: they are waited
+/// for and neither remove a checkout nor close a session. Every other command
 /// asks Git.
 pub static CHECKOUT_IDENTITY_FROM_FILES: AtomicBool = AtomicBool::new(false);
 

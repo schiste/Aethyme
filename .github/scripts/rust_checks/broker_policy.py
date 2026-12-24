@@ -28,6 +28,9 @@ def self_test():
         raise SystemExit("Duplicated tail rendering accepted")
     if list(audit({path: b"use crate::bounded_output::tail_lines;"})):
         raise SystemExit("Shared tail rendering rejected")
-    child = "aethyme-broker/src/verify_loop/render.rs"
-    if not list(audit({child: b"fn tail_lines(t: &str) {}"})):
-        raise SystemExit("Duplicated tail rendering in a child module accepted")
+    child = "aethyme-broker/src/collaboration_cli/run/options.rs"
+    if not list(audit({child: b"fn base32_lower(b: &[u8]) {}"})):
+        raise SystemExit("Duplicated encoder in a child module accepted")
+    owner = "aethyme-broker/src/collaboration_identity_store/replay_reads.rs"
+    if list(audit({owner: b"fn base32_lower(b: &[u8]) {}"})):
+        raise SystemExit("Encoder in its owner's child module rejected")

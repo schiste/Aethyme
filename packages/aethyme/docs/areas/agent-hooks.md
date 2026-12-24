@@ -17,6 +17,13 @@ Area: `agent_hook.rs`, `agent_hook/`,
 - Silence is the default. Say something only when the agent does not have it.
 - Hooks run on every tool call. A pre-tool event with no write target and no
   primary-checkout finding returns before opening repository state, and the edit path reads a snapshot.
+- A prompt and a stop are waited for, so their open does writable recovery and
+  resumes a confirmed GC journal but starts no artifact sweep or worker;
+  SessionStart and regular broker commands do.
+- Pre-tool, prompt and stop hooks read checkout identity from files
+  (`git_checkout_identity.rs`); add no `rev-parse` child to them.
+- Read open sessions through `store/live_session_sql.rs`: a plain
+  `status <> 'cleaned' ORDER BY id` scans every session ever cleaned.
 - A denial is for a few cases only, such as an agent trying to answer a
   knowledge question for the owner, or a turn on a session already closed. An
   overlap with another session is information, not a denial.
