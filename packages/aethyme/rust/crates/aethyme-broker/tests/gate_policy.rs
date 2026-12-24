@@ -139,17 +139,19 @@ fn eval_gate_installs_only_the_hash_locked_dependencies() {
     assert!(read("packages/aethyme-eval/pyproject.toml").contains(&format!("\"{PIN}\"")));
 
     // The version lives in the lock, not the command, so a changed lock must
-    // move the tree hash cached verdicts are keyed on: tracked and selected.
+    // move the tree hash cached verdicts are keyed on: tracked and covered by a trigger.
     let tracked = Command::new("git")
         .args(["ls-files", "--error-unmatch", LOCK])
         .current_dir(&root)
         .output()
         .unwrap();
     assert!(tracked.status.success(), "{LOCK} must be tracked");
+    // `select_gates` skips explicit-only gates, so read the triggers directly.
     assert!(
-        select_gates(&gates, &[LOCK.to_string()])
+        gate.triggers
             .iter()
-            .any(|selection| selection.gate.name == "pytest-aethyme-eval")
+            .any(|trigger| Glob::new(trigger).unwrap().compile_matcher().is_match(LOCK)),
+        "{LOCK} must match a trigger of the eval gate"
     );
 }
 
