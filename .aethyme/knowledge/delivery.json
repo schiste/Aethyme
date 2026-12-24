@@ -11,7 +11,8 @@
     "requirement_semantic-gate-boundary_MVS53PG3DW": {
       "paths": [
         ".aethyme/gates.toml",
-        "packages/aethyme/rust/crates/aethyme-broker/src/gates.rs"
+        "packages/aethyme/rust/crates/aethyme-broker/src/gates.rs",
+        "packages/aethyme/rust/crates/aethyme-broker/src/gates/"
       ],
       "gates": [
         "gate-policy"
@@ -30,7 +31,8 @@
     },
     "requirement_explicit-preparation_1AZG3MWQEN": {
       "paths": [
-        "packages/aethyme/rust/crates/aethyme-broker/src/preparation.rs"
+        "packages/aethyme/rust/crates/aethyme-broker/src/preparation.rs",
+        "packages/aethyme/rust/crates/aethyme-broker/src/preparation/"
       ]
     },
     "requirement_merge-evidence-scope_PTM4TW3VFY": {
@@ -46,12 +48,15 @@
     "decision_review-routing-policy_BFBE83BPW8": {
       "paths": [
         "packages/aethyme/rust/crates/aethyme-broker/src/review_trigger.rs",
-        "packages/aethyme/rust/crates/aethyme-broker/src/review_backend.rs"
+        "packages/aethyme/rust/crates/aethyme-broker/src/review_trigger/",
+        "packages/aethyme/rust/crates/aethyme-broker/src/review_backend.rs",
+        "packages/aethyme/rust/crates/aethyme-broker/src/review_backend/"
       ]
     },
     "decision_readiness-quality-boundary_SW8MRDYAFQ": {
       "paths": [
-        "packages/aethyme/rust/crates/aethyme-broker/src/readiness.rs"
+        "packages/aethyme/rust/crates/aethyme-broker/src/readiness.rs",
+        "packages/aethyme/rust/crates/aethyme-broker/src/readiness/"
       ]
     },
     "document_lease-policy_D6G0F8WVBF": {
@@ -82,7 +87,8 @@
     "document_area-checkout-removal_EPPGBK31TH": {
       "paths": [
         "packages/aethyme/rust/crates/aethyme-broker/src/broker/cleanup.rs",
-        "packages/aethyme/rust/crates/aethyme-broker/src/cleanup_resolve.rs"
+        "packages/aethyme/rust/crates/aethyme-broker/src/cleanup_resolve.rs",
+        "packages/aethyme/rust/crates/aethyme-broker/src/cleanup_resolve/"
       ]
     },
     "document_area-removal-rule_HWWFYF7TCG": {
@@ -98,7 +104,9 @@
         "packages/aethyme/rust/crates/aethyme-broker/src/broker/retire.rs",
         "packages/aethyme/rust/crates/aethyme-broker/src/broker/retire/",
         "packages/aethyme/rust/crates/aethyme-broker/src/broker/retire_deadline.rs",
-        "packages/aethyme/rust/crates/aethyme-broker/src/broker/snapshot.rs"
+        "packages/aethyme/rust/crates/aethyme-broker/src/broker/retire_deadline/",
+        "packages/aethyme/rust/crates/aethyme-broker/src/broker/snapshot.rs",
+        "packages/aethyme/rust/crates/aethyme-broker/src/broker/snapshot/"
       ]
     },
     "document_area-checkout-parking_8BM4S9PWBA": {
@@ -110,6 +118,7 @@
       "paths": [
         "packages/aethyme/rust/crates/aethyme-broker/src/checkout_trash.rs",
         "packages/aethyme/rust/crates/aethyme-broker/src/broker/retire.rs",
+        "packages/aethyme/rust/crates/aethyme-broker/src/broker/retire/",
         "packages/aethyme/rust/crates/aethyme-broker/src/broker/park.rs"
       ]
     },
@@ -151,16 +160,20 @@
     "document_area-jj-workspaces_VKVQSMKFA6": {
       "paths": [
         "packages/aethyme/rust/crates/aethyme-broker/src/vcs.rs",
+        "packages/aethyme/rust/crates/aethyme-broker/src/vcs/",
         "packages/aethyme/rust/crates/aethyme-broker/src/jj_registrar.rs",
         "packages/aethyme/rust/crates/aethyme-broker/src/jj_workspace_add.rs",
         "packages/aethyme/rust/crates/aethyme-broker/src/jj_workspace_link.rs",
-        "packages/aethyme/rust/crates/aethyme-broker/src/jj_workspace_lock.rs"
+        "packages/aethyme/rust/crates/aethyme-broker/src/jj_workspace_lock.rs",
+        "packages/aethyme/rust/crates/aethyme-broker/src/jj_workspace_lock/"
       ]
     },
     "document_area-jj-history_KZ3PTFFHMN": {
       "paths": [
         "packages/aethyme/rust/crates/aethyme-broker/src/jj_op_history.rs",
-        "packages/aethyme/rust/crates/aethyme-broker/src/jj_orphan_workspaces.rs"
+        "packages/aethyme/rust/crates/aethyme-broker/src/jj_op_history/",
+        "packages/aethyme/rust/crates/aethyme-broker/src/jj_orphan_workspaces.rs",
+        "packages/aethyme/rust/crates/aethyme-broker/src/jj_orphan_workspaces/"
       ]
     },
     "document_area-broker-cli_EA9HB3D14E": {
@@ -173,7 +186,9 @@
         "packages/aethyme/rust/crates/aethyme-broker/src/mcp.rs",
         "packages/aethyme/rust/crates/aethyme-broker/src/mcp/",
         "packages/aethyme/rust/crates/aethyme-broker/src/mcp_processes.rs",
-        "packages/aethyme/rust/crates/aethyme-broker/src/mcp_config_hygiene.rs"
+        "packages/aethyme/rust/crates/aethyme-broker/src/mcp_processes/",
+        "packages/aethyme/rust/crates/aethyme-broker/src/mcp_config_hygiene.rs",
+        "packages/aethyme/rust/crates/aethyme-broker/src/mcp_config_hygiene/"
       ]
     },
     "document_area-agent-hooks_61N3Z4VD05": {
@@ -186,35 +201,21 @@
     "document_area-explore-safety_K8KY5XJ27A": {
       "paths": [
         "packages/aethyme/rust/crates/aethyme-engine/src/explore.rs",
-        "packages/aethyme/rust/crates/aethyme-engine/src/explore/callsite.rs",
-        "packages/aethyme/rust/crates/aethyme-engine/src/explore/disclosure_tests.rs",
-        "packages/aethyme/rust/crates/aethyme-engine/src/explore/filename_match.rs",
-        "packages/aethyme/rust/crates/aethyme-engine/src/explore/graph_free.rs",
-        "packages/aethyme/rust/crates/aethyme-engine/src/explore/graph_path.rs",
-        "packages/aethyme/rust/crates/aethyme-engine/src/explore/observability.rs",
-        "packages/aethyme/rust/crates/aethyme-engine/src/explore/params.rs",
-        "packages/aethyme/rust/crates/aethyme-engine/src/explore/path_role.rs",
-        "packages/aethyme/rust/crates/aethyme-engine/src/explore/query_terms.rs",
-        "packages/aethyme/rust/crates/aethyme-engine/src/explore/quoted_phrase.rs",
-        "packages/aethyme/rust/crates/aethyme-engine/src/explore/ranking.rs",
-        "packages/aethyme/rust/crates/aethyme-engine/src/explore/response.rs",
-        "packages/aethyme/rust/crates/aethyme-engine/src/explore/source_fallback.rs",
-        "packages/aethyme/rust/crates/aethyme-engine/src/explore/source_fallback/",
-        "packages/aethyme/rust/crates/aethyme-engine/src/explore/surface_coverage.rs",
-        "packages/aethyme/rust/crates/aethyme-engine/src/explore/symbol_index.rs",
-        "packages/aethyme/rust/crates/aethyme-engine/src/explore/tests.rs",
-        "packages/aethyme/rust/crates/aethyme-engine/src/explore/text_search.rs",
-        "packages/aethyme/rust/crates/aethyme-engine/src/explore/usage_boundary.rs",
+        "packages/aethyme/rust/crates/aethyme-engine/src/explore/",
         "packages/aethyme/rust/crates/aethyme-engine/src/explore_brief.rs",
+        "packages/aethyme/rust/crates/aethyme-engine/src/explore_brief/",
         "packages/aethyme/rust/crates/aethyme-engine/src/explore_cli.rs"
       ]
     },
     "document_area-agent-policy_3QJR0GB67J": {
       "paths": [
         "packages/aethyme/rust/crates/aethyme-enhance/src/agents.rs",
+        "packages/aethyme/rust/crates/aethyme-enhance/src/agents/",
         "packages/aethyme/rust/crates/aethyme-enhance/src/deploy.rs",
+        "packages/aethyme/rust/crates/aethyme-enhance/src/deploy/",
         "packages/aethyme/rust/crates/aethyme-enhance/src/templates.rs",
         "packages/aethyme/rust/crates/aethyme-enhance/src/bridge.rs",
+        "packages/aethyme/rust/crates/aethyme-enhance/src/bridge/",
         "packages/aethyme/rust/crates/aethyme-enhance/src/skills.rs",
         "packages/aethyme/skills/aethyme/",
         "AGENTS.md",

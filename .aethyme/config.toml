@@ -116,6 +116,7 @@ paths = [
 #   what must go through the coordinated lane. A command misclassified as
 #   `read` runs uncoordinated against shared state and reports success.
     "packages/aethyme/rust/crates/aethyme-broker/src/operations.rs",
+    "packages/aethyme/rust/crates/aethyme-broker/src/operations/**",
 #   The publication lane: full-SHA confirmation and operator authorization.
 #   Everything this repository refuses to do by accident, it refuses here.
     "packages/aethyme/rust/crates/aethyme-broker/src/ship.rs",
@@ -123,12 +124,15 @@ paths = [
 #   other control is downstream of it, and a wrong cache key turns each gate
 #   into a silent no-op that still prints `pass`.
     "packages/aethyme/rust/crates/aethyme-broker/src/gates.rs",
+    "packages/aethyme/rust/crates/aethyme-broker/src/gates/**",
 #   The per-user crash barrier for remote mutations -- what stops a second
 #   clone from retrying an ambiguous remote outcome.
     "packages/aethyme/rust/crates/aethyme-broker/src/host_operations.rs",
+    "packages/aethyme/rust/crates/aethyme-broker/src/host_operations/**",
 #   Self-update swaps the installed binary pair. A provenance bug here
 #   installs unverified code on every machine that updates.
     "packages/aethyme/rust/crates/aethyme-broker/src/update.rs",
+    "packages/aethyme/rust/crates/aethyme-broker/src/update/**",
 #   Every safety predicate in the broker is a parse of this module's output,
 #   so it decides what the controls above are even shown. Added 2026-09-12
 #   after #176: `is_dirty` compared raw command output instead of using the
@@ -149,6 +153,9 @@ paths = [
 # only), and `leases.rs` / `exposures.rs` (coordination and reporting, not
 # authorization). None of them can silently grant something, and none of
 # them is an input to something that can.
+#
+# A file here that is split keeps its folder listed too: moving code into a
+# child module must not take it off the list.
 # ---------------------------------------------------------------------------
 
 # How often a dimension may be spent. Predicates decide what a change
