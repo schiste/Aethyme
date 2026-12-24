@@ -8381,7 +8381,7 @@ mod tests {
         for reason in ["reserve exhausted", "filesystem observation unavailable"] {
             let now = Instant::now();
             let mut heartbeat = PreparationHeartbeat::new(now);
-            let due = now + Duration::from_secs(PREPARATION_LEASE_TTL_SECONDS / 3);
+            let due = now + PREPARATION_RENEWAL_INTERVAL;
             let renewals = Cell::new(0);
             let error = heartbeat
                 .tick(
@@ -8426,7 +8426,7 @@ mod tests {
     fn storage_heartbeat_renewal_failure_stays_due() {
         let now = Instant::now();
         let mut heartbeat = PreparationHeartbeat::new(now);
-        let due = now + Duration::from_secs(PREPARATION_LEASE_TTL_SECONDS / 3);
+        let due = now + PREPARATION_RENEWAL_INTERVAL;
         let error = heartbeat
             .tick(
                 due,
