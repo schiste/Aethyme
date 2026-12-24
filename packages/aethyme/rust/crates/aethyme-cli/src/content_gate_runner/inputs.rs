@@ -21,7 +21,7 @@ pub(super) fn read(path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn optional(path: &Option<PathBuf>) -> Result<Option<Vec<u8>>, String> {
+pub(super) fn optional(path: &Option<PathBuf>) -> Result<Option<Vec<u8>>, String> {
     path.as_ref().map(|p| read(p)).transpose()
 }
 
