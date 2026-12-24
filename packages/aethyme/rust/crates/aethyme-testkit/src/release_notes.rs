@@ -12,7 +12,11 @@
 //! checks the pairing for every release), so the renderer the workflow uses
 //! is the one the tests exercise.
 
-use std::collections::BTreeMap;
+mod entries;
+mod violations;
+
+pub use entries::{changelog_entries, upgrading_sections};
+pub use violations::contract_violations;
 
 /// Opens the CHANGELOG entry of a release that has an `UPGRADING.md` section.
 pub const BREAKING_MARKER: &str = "**Breaking:**";
@@ -29,97 +33,9 @@ pub fn upgrade_anchor(version: &str) -> String {
     format!("v{}", version.replace('.', ""))
 }
 
-/// Split a document into `(key, body)` pairs at level-2 headings, where
-/// `key` returns the version a heading names (or `None` for other headings,
-/// which end the previous section without starting a new one).
-fn sections(text: &str, key: impl Fn(&str) -> Option<String>) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    let mut current: Option<(String, Vec<&str>)> = None;
-    let mut in_fence = false;
-    for line in text.lines() {
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
-        }
-        if !in_fence && line.starts_with("## ") {
-            if let Some((version, body)) = current.take() {
-                out.insert(version, body.join("\n").trim().to_string());
-            }
-            current = key(line).map(|version| (version, Vec::new()));
-            continue;
-        }
-        if let Some((_, body)) = current.as_mut() {
-            body.push(line);
-        }
-    }
-    if let Some((version, body)) = current {
-        out.insert(version, body.join("\n").trim().to_string());
-    }
-    out
-}
-
-/// CHANGELOG entries keyed by version: `## [X.Y.Z] - <date>`. The
-/// `[Unreleased]` entry is not a release and is skipped.
-pub fn changelog_entries(changelog: &str) -> BTreeMap<String, String> {
-    sections(changelog, |line| {
-        let rest = line.strip_prefix("## [")?;
-        let (version, tail) = rest.split_once(']')?;
-        (tail.starts_with(" - ") && version != "Unreleased").then(|| version.to_string())
-    })
-}
-
-/// UPGRADING sections keyed by version: `## vX.Y.Z`.
-pub fn upgrading_sections(upgrading: &str) -> BTreeMap<String, String> {
-    sections(upgrading, |line| {
-        let version = line.strip_prefix("## v")?.trim();
-        (!version.is_empty()
-            && version
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-'))
-        .then(|| version.to_string())
-    })
-}
-
 /// Whether a CHANGELOG entry declares itself breaking.
 pub fn is_marked_breaking(entry: &str) -> bool {
     entry.trim_start().starts_with(BREAKING_MARKER)
-}
-
-/// Every violation of the CHANGELOG/UPGRADING pairing, one message each.
-pub fn contract_violations(changelog: &str, upgrading: &str) -> Vec<String> {
-    let entries = changelog_entries(changelog);
-    let upgrades = upgrading_sections(upgrading);
-    let mut problems = Vec::new();
-    for (version, entry) in &entries {
-        let marked = is_marked_breaking(entry);
-        match (marked, upgrades.contains_key(version)) {
-            (true, false) => problems.push(format!(
-                "CHANGELOG {version} is marked {BREAKING_MARKER} but UPGRADING.md has no `## v{version}` section"
-            )),
-            (false, true) => problems.push(format!(
-                "UPGRADING.md has `## v{version}` but its CHANGELOG entry does not open with {BREAKING_MARKER}"
-            )),
-            _ => {}
-        }
-        let anchor = format!("UPGRADING.md#{}", upgrade_anchor(version));
-        if marked && !entry.lines().next().unwrap_or("").contains(&anchor) {
-            problems.push(format!(
-                "CHANGELOG {version}: the {BREAKING_MARKER} line must link {anchor}"
-            ));
-        }
-    }
-    for (version, section) in &upgrades {
-        if !entries.contains_key(version) {
-            problems.push(format!(
-                "UPGRADING.md has `## v{version}` but CHANGELOG.md has no `## [{version}] - <date>` entry"
-            ));
-        }
-        for heading in REQUIRED_UPGRADE_HEADINGS {
-            if !section.lines().any(|line| line.trim_end() == *heading) {
-                problems.push(format!("UPGRADING.md v{version} is missing `{heading}`"));
-            }
-        }
-    }
-    problems
 }
 
 /// Render the GitHub release body for `tag` (`vX.Y.Z`).
