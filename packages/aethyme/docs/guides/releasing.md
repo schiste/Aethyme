@@ -202,12 +202,20 @@ the requested version change.
    Cosign 3. It downloads the draft's archive into a private temporary
    directory, checks its SHA-256 and that `release.yml` signed it for this tag
    and commit, and runs the smoke test that the Linux builds run on their own
-   runners. It installs nothing and writes nothing to GitHub. It prints a
-   `gh api` command that posts the result as a commit status on the tagged
-   commit: context `release/macos-smoke`, with the archive's SHA-256 in the
-   description. The release operator runs that command. The coordinated lane
-   (`aethyme broker advanced gh`) refuses commit statuses, because its list of
-   safe API writes does not hold them, so an agent cannot post the proof.
+   runners. It installs nothing and writes nothing to GitHub. It prints the
+   command that reports the result. Run it through the coordinated lane:
+
+   ```bash
+   aethyme broker advanced gh --session <id> --repo schiste/Aethyme \
+     --reason "<authorization>" -- workflow run release-macos-proof.yml \
+     --ref main -f version=X.Y.Z -f digest=<sha256> -f result=success
+   ```
+
+   That workflow posts one commit status on the tagged commit: context
+   `release/macos-smoke`, with the archive's SHA-256 in the description. Anyone
+   who may dispatch workflows can attest: the proof guards against an untested
+   archive, not against a malicious maintainer. Both the script and the
+   workflow accept only X.Y.Z, so a preview tag cannot publish for macOS.
 
    The job reads the statuses every 20 seconds. It publishes only when the
    newest one is a success that names the SHA-256 of the archive it signed, and

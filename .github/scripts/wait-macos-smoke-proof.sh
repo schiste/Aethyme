@@ -28,7 +28,7 @@ digest="$( (sha256sum "$archive" 2>/dev/null || shasum -a 256 "$archive") | cut 
 how_to_prove() {
   echo "To prove it, on an Apple Silicon Mac, in a checkout of this repository:"
   echo "  1. .github/scripts/smoke-macos-release.sh ${tag#v}"
-  echo "  2. run the status command that it prints for commit $GITHUB_SHA"
+  echo "  2. run the command that it prints; it reports on commit $GITHUB_SHA"
   echo "  3. if this job has ended by then, rerun it by its id once the run is completed"
 }
 

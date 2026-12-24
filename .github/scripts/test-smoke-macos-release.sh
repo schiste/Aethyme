@@ -18,7 +18,7 @@ last="${*: -1}"
 case "$*" in
   *repos/o/r/releases\?*) cat "$STATE/releases" ;;
   *repos/o/r/git/ref/tags/v1.0.0) echo '{"object":{"type":"tag","sha":"3333333333333333333333333333333333333333"}}' ;;
-  *repos/o/r/git/tags/3333333333333333333333333333333333333333*) echo 1111111111111111111111111111111111111111 ;;
+  *repos/o/r/git/tags/3333333333333333333333333333333333333333*) echo '{"object":{"type":"commit","sha":"1111111111111111111111111111111111111111"}}' ;;
   *repos/o/r/releases/assets/*) cat "$STATE/asset.${last##*/}" ;;
   *) echo "unexpected: gh $*" >&2; exit 1 ;;
 esac
@@ -70,7 +70,7 @@ expect() {
   if [ "$rc" != "$2" ] || ! grep -qF -- "$3" "$work/out"; then
     echo "FAIL $1: exit $rc, wanted $2 and '$3'"; cat "$work/out"; exit 1
   fi
-  if [ "${4:-}" != report ] && grep -q 'state=' "$work/out"; then
+  if [ "${4:-}" != report ] && grep -q 'result=' "$work/out"; then
     echo "FAIL $1: a report is offered"; cat "$work/out"; exit 1
   fi
   [ -z "$(ls -A "$work/tmp")" ] || { echo "FAIL $1: the temporary directory was left behind"; exit 1; }
@@ -79,17 +79,17 @@ expect() {
 }
 
 fixture passes
-expect passes 0 "gh api -X POST repos/o/r/statuses/$commit -f state=success -f context=release/macos-smoke -f description='sha256:$digest passed on Apple Silicon (v1.0.0)'" report
+expect passes 0 "gh workflow run release-macos-proof.yml --ref main -f version=1.0.0 -f digest=$digest -f result=success" report
 grep -q "home $work/tmp/.* token none" "$work/out" || { echo "FAIL: the binaries saw this user's home or token"; exit 1; }
 VERSION=v1.0.0 expect passes 0 "result:  passed" report
 
 fixture broken 1
-expect broken 1 "-f state=failure -f context=release/macos-smoke -f description='sha256:$digest FAILED" report
+expect broken 1 "-f version=1.0.0 -f digest=$digest -f result=failure" report
 for odd in aethyme aethyme-engine-cli; do
   ODD=$odd fixture "version-$odd" 0 1.0.1
-  expect "version-$odd" 1 "-f state=failure" report
+  expect "version-$odd" 1 "-f result=failure" report
   ODD=$odd fixture "dirty-$odd" 0 1.0.0 "$commit-dirty"
-  expect "dirty-$odd" 1 "-f state=failure" report
+  expect "dirty-$odd" 1 "-f result=failure" report
 done
 
 fixture intel-mac
@@ -119,7 +119,7 @@ expect unsigned 1 "did not sign this archive"
 
 mkdir "$work/bad-version"
 # shellcheck disable=SC2016 # the text must reach the script as it is
-for version in v 1.0 '1.0.0;id' '1.0.0/../x' '$(id)'; do
+for version in v 1.0 1.0.0-rc.1 '1.0.0;id' '1.0.0/../x' '$(id)'; do
   VERSION="$version" expect bad-version 1 "usage:"
 done
 

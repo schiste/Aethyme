@@ -60,6 +60,7 @@ jobs:
           bash .github/scripts/test-wait-macos-smoke-proof.sh
           bash .github/scripts/test-smoke-macos-release.sh
           bash .github/scripts/test-inspect-macos-archive.sh
+          bash .github/scripts/test-post-macos-smoke-proof.sh
 
       - name: Classify changed paths
         id: classify

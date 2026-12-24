@@ -46,12 +46,24 @@ fn nothing_is_published_before_the_archive_is_proven_to_run() {
     assert!(!wait.contains("continue-on-error") && !wait.contains("if:"));
     assert!(phase_one.contains("      statuses: read\n"));
     assert!(!release.contains("statuses: write"));
+
+    // The one workflow that may post the proof can do nothing else.
+    let proof = repo_file(".github/workflows/release-macos-proof.yml");
+    assert!(proof.contains("\non:\n  workflow_dispatch:\n"));
+    assert!(proof.contains("\npermissions:\n  contents: read\n  statuses: write\n\njobs:\n"));
+    assert_eq!(proof.matches("write").count(), 1);
+    assert!(proof.contains("    if: github.ref == 'refs/heads/main'\n"));
+    assert_eq!(proof.matches(" uses: ").count(), 1);
+    assert!(proof.contains("uses: actions/checkout@"));
+    assert_eq!(proof.matches("run: ").count(), 1);
+    assert!(!proof.split("run: ").nth(1).unwrap().contains("${{"));
 }
 
-/// The cache key names the runner's architecture, so the warm-up must run where
-/// the release builds.
+/// Every step that runs the built binaries is skipped where they cannot run,
+/// and its replacement has another name. The cache key names the runner's
+/// architecture, so the warm-up must run where the release builds.
 #[test]
-fn the_cache_is_warmed_on_the_runner_that_builds_the_release() {
+fn the_steps_and_the_cache_fit_the_runner_that_builds() {
     let runner = "macos-26-intel";
     let release = repo_file(".github/workflows/release.yml");
     let build = &release[release.find("\n  build-macos-aarch64:\n").unwrap()..];
@@ -60,12 +72,7 @@ fn the_cache_is_warmed_on_the_runner_that_builds_the_release() {
     assert!(warm.contains(&format!(
         "- os: {runner}\n            target: aarch64-apple-darwin\n"
     )));
-}
 
-/// Every step that runs the built binaries is skipped where they cannot run,
-/// and its replacement has another name.
-#[test]
-fn steps_that_run_the_binaries_are_tied_to_the_runner() {
     let action = repo_file(".github/actions/build-release-target/action.yml");
     let host = step(&action, "Check whether this runner can run the target");
     assert!(host.contains("\"aarch64-apple-darwin x86_64\") runs=false ;;"));

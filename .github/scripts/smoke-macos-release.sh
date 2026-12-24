@@ -16,7 +16,7 @@ fail() { echo "smoke-macos-release: $1" >&2; exit 1; }
 
 version="${1:-}"
 version="${version#v}"
-[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || fail "usage: smoke-macos-release.sh <version>"
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "usage: smoke-macos-release.sh <version>"
 [ "$(uname -s) $(uname -m)" = "Darwin arm64" ] || fail "this needs an Apple Silicon Mac and a native shell; this is $(uname -s) $(uname -m)"
 for tool in gh jq git cosign; do
   command -v "$tool" >/dev/null || fail "$tool is not on PATH"
@@ -28,15 +28,7 @@ scripts="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=release-lib.sh
 source "$scripts/release-lib.sh"
 
-# The commit of the tag; an annotated tag points at a tag object first.
-ref="$(gh_api_retry "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag")" || fail "tag $tag does not exist"
-commit="$(jq -r .object.sha <<<"$ref")"
-[[ "$commit" =~ ^[0-9a-f]{40}$ ]] || fail "tag $tag has no valid object"
-if [ "$(jq -r .object.type <<<"$ref")" = tag ]; then
-  commit="$(gh_api_retry "repos/$GITHUB_REPOSITORY/git/tags/$commit" --jq 'select(.object.type == "commit") | .object.sha')"
-fi
-[[ "$commit" =~ ^[0-9a-f]{40}$ ]] || fail "tag $tag does not name a commit"
-
+commit="$(bash "$scripts/release-tag-commit.sh" "$tag")" || fail "$tag has no commit"
 release="$(bash "$scripts/find-release.sh" "$tag")"
 [ -n "$release" ] || fail "there is no draft release for $tag yet; wait for the step that waits for proof"
 [ "$(jq -r .draft <<<"$release")" = true ] || fail "$tag is already published; there is nothing left to prove"
@@ -73,5 +65,5 @@ echo "archive: $archive"
 echo "sha256:  $digest"
 echo "result:  $verdict on $(uname -s) $(uname -m)"
 echo "Nothing was reported to GitHub. The release operator reports it with:"
-echo "  gh api -X POST repos/$GITHUB_REPOSITORY/statuses/$commit -f state=$state -f context=release/macos-smoke -f description='sha256:$digest $verdict on Apple Silicon ($tag)'"
+echo "  gh workflow run release-macos-proof.yml --ref main -f version=$version -f digest=$digest -f result=$state"
 [ "$state" = success ]
