@@ -73,6 +73,7 @@ impl Fixture {
     /// The map is keyed by the repository's identity marker, which the first
     /// session start writes.
     fn register(&self) {
+        let head = self.git(&["rev-parse", "HEAD"]);
         let (code, stdout, stderr) = self.run(&[
             "broker",
             "start",
@@ -80,6 +81,9 @@ impl Fixture {
             "read the map",
             "--short-name",
             "map",
+            // There is no real remote to fetch from.
+            "--base",
+            &head,
         ]);
         assert_eq!(code, 0, "{stdout}\n{stderr}");
     }
