@@ -185,4 +185,22 @@ mod tests {
         let none_back: Wrap = serde_json::from_str(&none_json).unwrap();
         assert_eq!(none_back, none);
     }
+
+    #[test]
+    fn conversions_keep_the_text_and_share_the_buffer_where_they_can() {
+        let shared: Arc<str> = Arc::from("path");
+        let from_arc = InternedStr::from(&shared);
+        assert!(Arc::ptr_eq(from_arc.as_arc(), &shared));
+        let copy = InternedStr::from(&from_arc);
+        assert!(Arc::ptr_eq(copy.as_arc(), &shared));
+        assert_eq!(String::from(copy), "path");
+
+        let value = InternedStr::new("path");
+        assert_eq!(AsRef::<str>::as_ref(&value), "path");
+        let set: HashSet<InternedStr> = [value.clone()].into();
+        assert!(set.contains("path"), "looked up through Borrow<str>");
+        assert!(value == *"path");
+        assert!(*"path" == value);
+        assert!(ArcInterner::new().is_empty());
+    }
 }
