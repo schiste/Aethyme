@@ -93,7 +93,8 @@ impl Harness {
     }
 }
 
-const PROCESS: &str = r#"
+const PROCESS: &str = concat!(
+    r#"
 schema = 1
 [[profiles]]
 name = "p"
@@ -101,9 +102,12 @@ name = "p"
 name = "srv"
 runtime = "process"
 listen = true
-start = "exec python3 -m http.server --bind 127.0.0.1 $AETHYME_ENV_PORT_SRV"
+start = '"#,
+    test_http_server!(),
+    r#" $AETHYME_ENV_PORT_SRV'
 health = { http = "/", timeout_seconds = 20, interval_ms = 100 }
-"#;
+"#
+);
 
 fn python_available() -> bool {
     std::process::Command::new("python3")

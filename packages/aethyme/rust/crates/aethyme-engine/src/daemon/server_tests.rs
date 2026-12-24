@@ -472,9 +472,19 @@ fn a_pinned_start_hands_the_pin_to_the_server_on_stdin() {
     let bundle = managed.join("versions").join(name);
     fs::create_dir_all(&bundle).unwrap();
     let engine = bundle.join("aethyme-engine-cli");
+    // macOS gives `/dev/stdin` the device of its descriptor filesystem, so
+    // `-ef` is false there for the same file; its `stat` with no operand reads
+    // the descriptor itself.
+    let same_file = if cfg!(target_os = "macos") {
+        r#"[ "$(stat -f %d:%i)" = "$(stat -f %d:%i "$AETHYME_ENGINE_RUNTIME_PIN_PATH")" ]"#
+    } else {
+        r#"[ /dev/stdin -ef "$AETHYME_ENGINE_RUNTIME_PIN_PATH" ]"#
+    };
     script(
         &engine,
-        "echo \"$AETHYME_ENGINE_RUNTIME_PIN_STDIN $AETHYME_ENGINE_RUNTIME_PIN_PATH\"\n[ /dev/stdin -ef \"$AETHYME_ENGINE_RUNTIME_PIN_PATH\" ] && echo same",
+        &format!(
+            "echo \"$AETHYME_ENGINE_RUNTIME_PIN_STDIN $AETHYME_ENGINE_RUNTIME_PIN_PATH\"\n{same_file} && echo same"
+        ),
     );
     let pin = RuntimeBundlePin::acquire_shared(&managed, name).unwrap();
     let pin_path = pin.pin_path().to_path_buf();

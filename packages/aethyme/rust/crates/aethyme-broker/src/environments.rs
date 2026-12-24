@@ -98,6 +98,18 @@ mod budgets_tests;
 #[cfg(test)]
 mod cache_tests;
 
+/// `python3 -m http.server` for the tests' components, without the reverse DNS
+/// lookup it makes between bind and listen (`socket.getfqdn`). On the
+/// `macos-26-intel` runners these components never listened within their 20 s
+/// health timeout. Append the port.
+#[cfg(test)]
+macro_rules! test_http_server {
+    () => {
+        "exec python3 -c \"import socket,runpy,sys;socket.getfqdn=str;\
+         runpy.run_module(sys.argv.pop(1),run_name=sys.argv.pop(1))\" \
+         http.server __main__ --bind 127.0.0.1"
+    };
+}
 #[cfg(test)]
 mod drivers_tests;
 

@@ -346,7 +346,7 @@ mod tests {
     use super::*;
 
     fn manifest(channel: &str, version: &str) -> Vec<u8> {
-        let manifest = ReleaseManifest::new(
+        let mut manifest = ReleaseManifest::new(
             version,
             "a".repeat(40),
             channel,
@@ -369,6 +369,17 @@ mod tests {
                 size_bytes: 10,
             },
         );
+        // The tests run on Intel Macs too, which no release builds for since
+        // 0.8.288; one that still carries their archive installs as before.
+        if let Ok(host) = current_release_target()
+            && manifest.artifact_for_target(host).is_none()
+        {
+            let mut artifact = manifest.artifacts[0].clone();
+            artifact.archive = release_archive_filename(version, host);
+            artifact.target = host.to_string();
+            manifest.artifacts.push(artifact);
+            manifest.supported_platforms.push(host.to_string());
+        }
         serde_json::to_vec_pretty(&manifest).unwrap()
     }
 

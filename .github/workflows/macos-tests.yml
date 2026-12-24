@@ -33,10 +33,11 @@ name: macOS tests
 # runs its arm64 archive on a real Mac before publishing it.
 #
 # Shape: the commands and jobs of aethyme-gates.yml's cargo-test gate, on
-# macOS. One job compiles the suite once into a nextest archive, two shard
-# jobs each run one hash partition of it, one job runs examples and doctests,
-# and `macos-tests` gives the one verdict. Keep runner demand small: hosted
-# macOS jobs can be cancelled before starting when capacity is scarce.
+# macOS. One job compiles the suite once into a nextest archive, four shard
+# jobs each run one hash partition of it (an Intel shard of one half took
+# 61 and 69 minutes), one job runs examples and doctests,
+# and `macos-tests` gives the one verdict. GitHub runs five macOS jobs of the
+# account at once: add no shard without counting the release's other ones.
 # `macos_tests_run_the_workspace_suite_per_release` in aethyme-testkit's
 # ci_validation.rs keeps the commands equal to the Linux shards'.
 #
@@ -173,12 +174,12 @@ jobs:
           retention-days: 14
 
   macos-tests-shard:
-    name: macOS tests (shard ${{ matrix.shard }}/2)
+    name: macOS tests (shard ${{ matrix.shard }}/4)
     needs: macos-tests-build
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3, 4]
     runs-on: macos-26-intel
     defaults:
       run:
@@ -216,7 +217,7 @@ jobs:
           path: ${{ runner.temp }}/rust-tests-archive
 
       - name: Run workspace tests
-        run: ../scripts/test-like-ci.sh --from-archive "$RUNNER_TEMP/rust-tests-archive/rust-tests.tar.zst" --partition "hash:${{ matrix.shard }}/2"
+        run: ../scripts/test-like-ci.sh --from-archive "$RUNNER_TEMP/rust-tests-archive/rust-tests.tar.zst" --partition "hash:${{ matrix.shard }}/4"
 
       - name: Upload the shard report
         if: ${{ always() }}
