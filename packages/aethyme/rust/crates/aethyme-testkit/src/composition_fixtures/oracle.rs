@@ -16,6 +16,7 @@ mod preservation;
 mod run;
 mod scenario;
 
+#[cfg(test)]
 pub(super) use answer_key::expectations;
 #[cfg(test)]
 pub(super) use calls::{argument_count, call_arities, definition_arity};
