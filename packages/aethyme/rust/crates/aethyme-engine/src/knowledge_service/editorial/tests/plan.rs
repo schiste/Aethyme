@@ -180,3 +180,88 @@ fn storage_refusals_map_to_retryable_statuses() {
         assert_eq!(wire::map(message.into()), status);
     }
 }
+
+#[test]
+fn inspect_offers_only_the_actions_the_record_allows() {
+    use crate::knowledge_service::test_support::{record, snapshot};
+    use aethyme_graph_schema::knowledge::{
+        Kind,
+        profiles::{Applicability, Editorial, Profile},
+    };
+    let entry = |id: &str, editorial: Editorial, proposal: bool| {
+        let mut entry = record(id, "Title", "body");
+        let resource = entry.resource.as_mut().unwrap();
+        resource.lifecycle.editorial = editorial;
+        if proposal {
+            entry.node.kind = Kind::Document;
+            entry.node.source = None;
+            resource.lifecycle.applicability = Applicability::Planned;
+            resource.profiles = vec![Profile::Proposal("x".into())];
+            resource.editions[0].edition = "proposal".into();
+        }
+        entry
+    };
+    let mut snap = snapshot(vec![
+        entry("draft", Editorial::Draft, false),
+        entry("review", Editorial::InReview, false),
+        entry("idea", Editorial::Draft, true),
+        entry("asked", Editorial::InReview, true),
+        entry("done", Editorial::Approved, true),
+    ]);
+    let ask = |snap: &store::Snapshot, id: &str, action: &str| {
+        let edit = serde_json::from_value(json!({"action":action})).unwrap();
+        super::super::execute(Path::new("/missing"), snap, id, edit)
+    };
+    for (id, actions) in [
+        ("draft", json!(["propose", "correct", "submit"])),
+        ("review", json!(["propose", "correct", "ratify", "return"])),
+        (
+            "idea",
+            json!(["propose", "correct", "amend", "submit", "withdraw"]),
+        ),
+        (
+            "asked",
+            json!(["propose", "correct", "approve", "return", "withdraw"]),
+        ),
+        ("done", json!(["propose", "correct"])),
+    ] {
+        let reply = ask(&snap, id, "inspect").unwrap();
+        assert_eq!(reply["result"]["actions"], actions, "{id}");
+        assert_eq!(reply["result"]["publication_authorized"], false);
+    }
+    // A record whose source cannot be confirmed is not submitted or ratified.
+    assert_eq!(ask(&snap, "draft", "submit"), Err("stale"));
+    assert_eq!(ask(&snap, "absent", "inspect"), Err("denied"));
+    assert_eq!(ask(&snap, "home", "inspect"), Err("denied"));
+
+    type Break = fn(&mut store::Entry);
+    let cases: [(Break, &str); 5] = [
+        (|e| e.node.partial = true, "denied"),
+        (
+            |e| {
+                let editions = &mut e.resource.as_mut().unwrap().editions;
+                let extra = editions[0].clone();
+                editions.push(extra);
+            },
+            "denied",
+        ),
+        (
+            |e| e.resource.as_mut().unwrap().editions[0].body = "x".repeat(8193),
+            "invalid",
+        ),
+        (
+            |e| e.resource.as_mut().unwrap().editions[0].title = "x".repeat(513),
+            "invalid",
+        ),
+        (
+            |e| e.resource.as_mut().unwrap().provenance.rationale = "x".repeat(2049),
+            "invalid",
+        ),
+    ];
+    for (broken, expected) in cases {
+        let original = snap.entries["draft"].clone();
+        broken(snap.entries.get_mut("draft").unwrap());
+        assert_eq!(ask(&snap, "draft", "inspect"), Err(expected));
+        snap.entries.insert("draft".into(), original);
+    }
+}

@@ -278,3 +278,77 @@ fn curate_reads_its_selection_from_stdin() {
         spawn_in(&root, &test, &env, stdin.as_bytes());
     }
 }
+
+#[test]
+fn only_a_component_may_implement_and_only_a_requirement_or_capability() {
+    if !isolated(
+        concat!(
+            module_path!(),
+            "::only_a_component_may_implement_and_only_a_requirement_or_capability"
+        ),
+        ALL,
+    ) {
+        return;
+    }
+    let (_dir, root) = repo(&[("NOTES.md", NOTES)]);
+    let snapshot = store::load(&root).unwrap();
+    let preview = |first_kind: &str| {
+        let selection = json!({"domain":"product","documents":[
+            {"slug":"need","kind":first_kind,"title":"Need","language":"en","path":"NOTES.md","first":1,"last":1},
+            {"slug":"part","kind":"component","title":"Part","language":"en","path":"NOTES.md","first":3,"last":3,"implements":["need"]}]});
+        super::super::run(
+            &root,
+            &snapshot,
+            serde_json::from_value(selection).unwrap(),
+            "preview",
+        )
+    };
+    for kind in ["requirement", "capability"] {
+        assert_eq!(preview(kind).unwrap()["status"], "ok", "{kind}");
+    }
+    assert_eq!(preview("decision"), Err("invalid"));
+}
+
+/// Eligibility gates which records a checkout may submit or approve.
+#[test]
+fn only_a_plain_public_advisory_draft_of_one_passage_is_eligible() {
+    use crate::knowledge_service::curate::passages::eligible;
+    use aethyme_graph_schema::knowledge::{
+        Visibility,
+        profiles::{Applicability, Authority, Editorial, Implementation},
+    };
+    let good = crate::knowledge_service::test_support::record("a", "A", "body");
+    assert!(eligible(&good));
+    type Break = fn(&mut store::Entry);
+    fn resource(e: &mut store::Entry) -> &mut aethyme_graph_schema::knowledge::profiles::Resource {
+        e.resource.as_mut().unwrap()
+    }
+    let cases: [(&str, Break); 9] = [
+        ("no source", |e| e.node.source = None),
+        ("no resource", |e| e.resource = None),
+        ("partial", |e| e.node.partial = true),
+        ("private", |e| {
+            resource(e).lifecycle.visibility = Visibility::Private
+        }),
+        ("normative", |e| {
+            resource(e).lifecycle.authority = Authority::Normative
+        }),
+        ("historical", |e| {
+            resource(e).lifecycle.applicability = Applicability::Historical
+        }),
+        ("approved", |e| {
+            resource(e).lifecycle.editorial = Editorial::Approved
+        }),
+        ("shipped", |e| {
+            resource(e).lifecycle.implementation = Implementation::Shipped
+        }),
+        ("translated", |e| {
+            resource(e).editions[0].edition = "translation".into()
+        }),
+    ];
+    for (case, broken) in cases {
+        let mut entry = good.clone();
+        broken(&mut entry);
+        assert!(!eligible(&entry), "{case}");
+    }
+}

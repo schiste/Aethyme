@@ -560,3 +560,74 @@ fn the_installed_scratch_directory_holds_the_clone_and_must_be_safe() {
     refused("denied", "inside a managed repository");
     assert!(!root.join(CATALOGUE).join("manifest.json").exists());
 }
+
+#[test]
+fn a_preview_that_cannot_be_stored_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let pending = pending::Pending {
+        input: b"{}".to_vec(),
+        selection: json!({}),
+        head: "head".into(),
+    };
+    let result = json!({"candidate_revision":"c","selection":{},"moved":[],"needs_decision":[]});
+    assert_eq!(
+        pending.save(&dir.path().join("absent"), "base", &result),
+        Err((
+            "unavailable",
+            "The preview could not be saved in the Git directory."
+        ))
+    );
+}
+
+#[test]
+fn a_document_the_catalogue_does_not_hold_is_left_as_written() {
+    let written = json!({"documents":[
+        {"slug":"a","path":"a.md","first":1,"last":1},
+        {"id":"requirement_new_AAAAAAAAAA","slug":"b","path":"b.md","first":1,"last":1}]});
+    let mut selection = written.clone();
+    let report = drift::follow(
+        Path::new("/missing"),
+        &store::Snapshot::default(),
+        "head",
+        &mut selection,
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    assert_eq!(selection, written);
+    assert_eq!(report, json!({"moved":[],"needs_decision":[]}));
+}
+
+#[cfg(unix)]
+#[test]
+fn storage_that_refuses_writes_leaves_the_catalogue_untouched() {
+    if !isolated(
+        &name("storage_that_refuses_writes_leaves_the_catalogue_untouched"),
+        ALL,
+    ) {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let (_dir, root) = fixture();
+    mode(&root.join(".git"), 0o500);
+    let refused = previews::directory(&root);
+    mode(&root.join(".git"), 0o700);
+    assert!(refused.is_err(), "{refused:?}");
+
+    publish_and_commit(&root, &[]);
+    write(&root, "NOTES.md", &format!("Intro\n\n{NOTES}"));
+    commit(&root, "move passages");
+    let shown = preview(&[]);
+    let catalogue = root.join(CATALOGUE);
+    let before = std::fs::read(catalogue.join("manifest.json")).unwrap();
+    mode(&catalogue, 0o500);
+    let done = confirm(&digest(&shown));
+    mode(&catalogue, 0o700);
+    assert_eq!(done["status"], "unavailable", "{done}");
+    assert_eq!(
+        std::fs::read(catalogue.join("manifest.json")).unwrap(),
+        before
+    );
+}

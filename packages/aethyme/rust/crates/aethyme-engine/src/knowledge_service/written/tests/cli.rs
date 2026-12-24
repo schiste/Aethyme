@@ -195,3 +195,9 @@ fn only_unasked_current_rules_of_the_changed_files_are_due() {
     assert_eq!(left.len(), 2);
     assert!(left.iter().all(|id| ids[2..].contains(id)), "{left:?}");
 }
+
+#[test]
+fn a_long_message_is_never_taken_for_an_answer() {
+    let long = format!("approve {}", "1 ".repeat(80));
+    assert_eq!(super::super::answer::parse(&long), None);
+}

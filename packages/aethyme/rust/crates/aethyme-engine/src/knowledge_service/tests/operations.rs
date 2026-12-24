@@ -351,3 +351,31 @@ fn mutations_need_both_grants_a_matching_operation_and_the_current_revision() {
     );
     assert_eq!(store::load(&root).unwrap().revision, next);
 }
+
+#[test]
+fn a_page_is_marked_partial_and_its_artifact_escapes_evidence() {
+    use super::super::dispatch::page;
+    assert_eq!(page(json!({}), 0, 1, false), error("unavailable"));
+    let view = |extra: Value| {
+        let mut view = json!({"revision":"r","citations":[{"title":"<b>&"}]});
+        for (key, value) in extra.as_object().unwrap() {
+            view[key] = value.clone();
+        }
+        view
+    };
+    for degraded in [
+        json!({"traversal_truncated":true}),
+        json!({"trust_policy":{"degraded":true}}),
+        json!({"omitted":1}),
+    ] {
+        assert_eq!(page(view(degraded), 0, 1, false)["status"], "partial");
+    }
+    let artifact = page(view(json!({})), 0, 1, true);
+    assert_eq!(artifact["status"], "ok");
+    let html = artifact["result"]["html"].as_str().unwrap();
+    assert!(
+        html.contains("&lt;b&gt;&amp;") && !html.contains("<b>"),
+        "{html}"
+    );
+    assert_eq!(page(view(json!({})), 2, 1, false), error("invalid"));
+}

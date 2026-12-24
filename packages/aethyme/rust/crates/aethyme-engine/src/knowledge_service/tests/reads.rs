@@ -35,9 +35,15 @@ fn only_advisory_drafts_may_be_linked_submitted_or_proposed() {
             qualifier: None,
         },
     };
+    let mut snap = snap;
+    let mut steering = record("steering", "Steering", "Body");
+    steering.resource.as_mut().unwrap().profiles = vec![Profile::Vision("v".into())];
+    snap.entries.insert("steering".into(), steering);
     let allowed = |change: &Change| protected::allowed(&snap, change);
     assert!(allowed(&link("a", "b", Relation::References)));
     assert!(allowed(&link("a", "b", Relation::Related)));
+    assert!(allowed(&link("proposed", "a", Relation::Related)));
+    assert!(!allowed(&link("steering", "a", Relation::Related)));
     for (from, to, relation) in [
         ("a", "b", Relation::Supersedes),
         ("official", "b", Relation::References),
@@ -254,4 +260,34 @@ fn enrollment_creates_private_domains_once_and_mints_unreserved_ids() {
     std::fs::create_dir(&nested).unwrap();
     std::env::set_current_dir(&nested).unwrap();
     assert_eq!(call(&["enroll", "--allow-write", "x"]), error("denied"));
+}
+
+#[cfg(unix)]
+#[test]
+fn enrollment_reports_storage_it_cannot_write_or_find() {
+    if !isolated(
+        &name("enrollment_reports_storage_it_cannot_write_or_find"),
+        ALL,
+    ) {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, root) = repo(&[]);
+    std::env::set_current_dir(&root).unwrap();
+    let args: Vec<String> = ["enroll", "--allow-write", "product"]
+        .map(String::from)
+        .into();
+    let mode = |mode| {
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o500);
+    let refused = enrollment::run(&args);
+    mode(0o700);
+    assert_eq!(refused, error("unavailable"));
+    assert_eq!(store::load(&root).unwrap().revision, "initial");
+    let gone = dir.path().join("gone");
+    std::fs::create_dir(&gone).unwrap();
+    std::env::set_current_dir(&gone).unwrap();
+    std::fs::remove_dir(&gone).unwrap();
+    assert_eq!(enrollment::run(&args), error("unavailable"));
 }
