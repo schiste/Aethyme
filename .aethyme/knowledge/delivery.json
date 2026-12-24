@@ -67,6 +67,7 @@
     "document_area-session-start_AYFMEDFZJT": {
       "paths": [
         "packages/aethyme/rust/crates/aethyme-broker/src/broker/lifecycle.rs",
+        "packages/aethyme/rust/crates/aethyme-broker/src/broker/lifecycle/",
         "packages/aethyme/rust/crates/aethyme-broker/src/start_reservation.rs",
         "packages/aethyme/rust/crates/aethyme-broker/src/cli/session.rs",
         "packages/aethyme/rust/crates/aethyme-broker/src/cli/session/"
@@ -75,6 +76,7 @@
     "document_area-start-base_94BMEKFJ8W": {
       "paths": [
         "packages/aethyme/rust/crates/aethyme-broker/src/broker/lifecycle.rs",
+        "packages/aethyme/rust/crates/aethyme-broker/src/broker/lifecycle/",
         "packages/aethyme/rust/crates/aethyme-broker/src/start_reservation.rs"
       ]
     },
