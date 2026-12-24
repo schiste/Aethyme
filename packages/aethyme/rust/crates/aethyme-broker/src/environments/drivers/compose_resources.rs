@@ -1,6 +1,6 @@
 //! Inspecting a Compose project.
 
-use super::{DriverContext, yaml_scalar};
+use super::{ComposeDriver, DriverContext, yaml_scalar};
 use crate::environments::engine::{ComposeCli, EngineCli};
 use crate::environments::exec::{DriverError, io};
 use crate::managed_services::FullContainerId;

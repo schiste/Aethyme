@@ -1,7 +1,8 @@
 //! Host resource requests and variable names of a snapshot.
 
 use super::{
-    CAPACITY_KEY, CAPACITY_TTL_SECONDS, CompiledComponent, NAMESPACE_KEY, RESERVATION_TTL_SECONDS,
+    CAPACITY_KEY, CAPACITY_TTL_SECONDS, CompiledComponent, CompiledEnvironment, NAMESPACE_KEY,
+    RESERVATION_TTL_SECONDS,
 };
 use crate::environments::validate::env_suffix;
 use crate::resources::{

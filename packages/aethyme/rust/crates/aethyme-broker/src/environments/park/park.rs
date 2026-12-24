@@ -2,7 +2,7 @@
 
 use super::SETTLE;
 use crate::environments::drivers::{ComponentIdentity, driver_for};
-use crate::environments::lifecycle::LifecycleError;
+use crate::environments::lifecycle::{Lifecycle, LifecycleError};
 use crate::environments::store::{EnvironmentPhase, EnvironmentRecord};
 use serde_json::json;
 use std::time::Instant;

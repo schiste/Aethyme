@@ -4,6 +4,7 @@ use super::{
     BUILDS, CACHE_DIRECTORY, PRUNE_WAIT, cache_gc_deadline, entries_in_use_until,
     planned_build_cache_lock, single_path_component,
 };
+use crate::environments::lifecycle::Lifecycle;
 use std::path::Component;
 use std::time::Instant;
 

@@ -1,6 +1,6 @@
 //! Summaries and timestamps of throttled lines.
 
-use super::Seen;
+use super::{Seen, Throttle};
 
 impl Throttle {
     pub(super) fn expire(&mut self, now_ms: i64) -> Vec<String> {

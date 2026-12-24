@@ -1,6 +1,6 @@
 //! Phase advances and timings.
 
-use super::LifecycleError;
+use super::{Lifecycle, LifecycleError};
 use crate::environments::store::{EnvironmentPhase, EnvironmentRecord};
 use crate::managed_services::ManagedServicePhase;
 use serde_json::Value;

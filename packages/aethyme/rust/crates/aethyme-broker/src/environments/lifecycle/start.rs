@@ -1,6 +1,6 @@
 //! Preparing a component start and handling failures.
 
-use super::{LifecycleError, RESERVATION_GRANT, bindings_from, read_grant};
+use super::{Lifecycle, LifecycleError, RESERVATION_GRANT, bindings_from, read_grant};
 use crate::environments::compile::CompiledEnvironment;
 use crate::environments::drivers::{ComponentIdentity, driver_for};
 use crate::environments::exec::{Bindings, DriverError, append_log};

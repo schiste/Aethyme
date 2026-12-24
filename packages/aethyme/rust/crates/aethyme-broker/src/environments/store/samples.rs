@@ -1,6 +1,6 @@
 //! Resource samples.
 
-use super::{EnvironmentRecord, StoreError};
+use super::{EnvironmentRecord, EnvironmentStore, StoreError};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 impl EnvironmentStore {

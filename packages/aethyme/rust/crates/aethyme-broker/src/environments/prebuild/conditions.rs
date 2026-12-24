@@ -1,6 +1,6 @@
 //! Conditions a prebuild waits for.
 
-use super::{GateInputs, Status};
+use super::{Condition, GateInputs, PrebuildState, Status};
 
 fn minutes(text: &str) -> Option<u16> {
     let (hours, mins) = text.split_once(':')?;

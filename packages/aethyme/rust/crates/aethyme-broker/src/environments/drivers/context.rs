@@ -1,5 +1,6 @@
 //! Logs, variables and hooks of a driver call.
 
+use super::DriverContext;
 use crate::environments::exec::{self};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

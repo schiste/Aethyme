@@ -2,7 +2,7 @@
 
 use super::{Redeploy, SwapGuard, io, is_transient};
 use crate::environments::compile::{CompiledEnvironment, EnvironmentOwner};
-use crate::environments::lifecycle::{LifecycleError, UpOptions};
+use crate::environments::lifecycle::{Lifecycle, LifecycleError, UpOptions};
 use crate::environments::spec::HostEnvironmentsFile;
 use crate::environments::store::{EnvironmentPhase, StoreError};
 use serde_json::json;

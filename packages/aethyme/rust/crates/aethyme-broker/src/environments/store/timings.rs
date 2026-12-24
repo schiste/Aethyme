@@ -1,6 +1,6 @@
 //! Timing measurements.
 
-use super::{StoreError, TIMINGS_KEPT, Timing, now_ms};
+use super::{EnvironmentStore, StoreError, TIMINGS_KEPT, Timing, now_ms};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 impl EnvironmentStore {

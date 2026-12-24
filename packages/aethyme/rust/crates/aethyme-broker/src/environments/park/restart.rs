@@ -2,7 +2,7 @@
 
 use super::SETTLE;
 use crate::environments::drivers::{ComponentIdentity, driver_for, wait_healthy};
-use crate::environments::lifecycle::{LifecycleError, now_ms};
+use crate::environments::lifecycle::{Lifecycle, LifecycleError, now_ms};
 use crate::environments::store::{EnvironmentPhase, EnvironmentRecord, StoreError};
 use crate::managed_services::ManagedServicePhase;
 use serde_json::json;

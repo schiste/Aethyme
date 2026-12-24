@@ -6,7 +6,7 @@ use super::{
 };
 use crate::environments::ENVIRONMENTS_FILE;
 use crate::environments::compile::EnvironmentOwner;
-use crate::environments::lifecycle::{LifecycleError, now_ms};
+use crate::environments::lifecycle::{Lifecycle, LifecycleError, now_ms};
 use crate::environments::spec::{HostEnvironmentsFile, SharedSpec};
 use std::path::{Path, PathBuf};
 use std::time::Duration;

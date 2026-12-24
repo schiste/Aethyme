@@ -4,7 +4,7 @@ use super::{
     BLUE_GREEN_CAPACITY_WAIT, Redeploy, alias_host, io, other_slot, serving_pointer_snapshot,
 };
 use crate::environments::compile::EnvironmentOwner;
-use crate::environments::lifecycle::{LifecycleError, UpOptions};
+use crate::environments::lifecycle::{Lifecycle, LifecycleError, UpOptions};
 use crate::environments::spec::HostEnvironmentsFile;
 use crate::environments::store::EnvironmentRecord;
 use serde_json::json;

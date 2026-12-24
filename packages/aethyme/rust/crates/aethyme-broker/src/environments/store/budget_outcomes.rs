@@ -1,6 +1,6 @@
 //! Recorded budget outcomes.
 
-use super::StoreError;
+use super::{EnvironmentStore, StoreError};
 use rusqlite::{OptionalExtension, params};
 
 impl EnvironmentStore {

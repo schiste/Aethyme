@@ -1,5 +1,6 @@
 //! Container availability and removal arguments.
 
+use super::EngineCli;
 use crate::environments::spec::Engine;
 use std::collections::BTreeMap;
 use std::path::Path;

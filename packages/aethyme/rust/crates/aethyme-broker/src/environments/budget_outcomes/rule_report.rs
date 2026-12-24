@@ -1,6 +1,6 @@
 //! Reporting a breach through an outcome rule.
 
-use super::{BUDGET_OUTCOME_SOURCE, outcome_key};
+use super::{BUDGET_OUTCOME_SOURCE, RuleSink, outcome_key};
 
 impl RuleSink<'_> {
     pub(super) fn report(

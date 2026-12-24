@@ -6,6 +6,7 @@ use super::{
     template_prune_identity,
 };
 use crate::environments::exec::run_hook_in_directory_fd;
+use crate::environments::lifecycle::Lifecycle;
 use std::time::Instant;
 
 impl Lifecycle {

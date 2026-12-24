@@ -1,6 +1,6 @@
 //! Finding environment records.
 
-use super::{EnvironmentRecord, StoreError, load_record, valid_env_id};
+use super::{EnvironmentRecord, EnvironmentStore, StoreError, load_record, valid_env_id};
 use rusqlite::params;
 
 impl EnvironmentStore {

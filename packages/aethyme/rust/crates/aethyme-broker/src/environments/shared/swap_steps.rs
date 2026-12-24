@@ -2,7 +2,7 @@
 
 use super::PHASE_SETTLE_WAIT;
 use crate::environments::compile::CompiledEnvironment;
-use crate::environments::lifecycle::LifecycleError;
+use crate::environments::lifecycle::{Lifecycle, LifecycleError};
 use crate::environments::store::{EnvironmentPhase, EnvironmentRecord, StoreError};
 use std::path::Path;
 use std::time::Duration;

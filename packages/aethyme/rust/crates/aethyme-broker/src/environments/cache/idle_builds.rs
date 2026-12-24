@@ -4,6 +4,7 @@ use super::{
     PRUNE_ENTRY_BUDGET, PRUNE_INVENTORY_BUDGET, PruneReport, attach_prune_counters,
     entries_in_use_until,
 };
+use crate::environments::lifecycle::Lifecycle;
 use std::path::Path;
 use std::time::{Duration, Instant};
 

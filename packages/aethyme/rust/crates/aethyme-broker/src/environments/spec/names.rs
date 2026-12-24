@@ -1,6 +1,6 @@
 //! Names of engines and runtimes, and routing.
 
-use super::Runtime;
+use super::{ComponentSpec, Engine, Runtime};
 
 impl Engine {
     pub fn as_str(self) -> &'static str {

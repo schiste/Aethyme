@@ -1,5 +1,6 @@
 //! What changes between two snapshots.
 
+use super::Reconfigure;
 use crate::environments::compile::{CompiledComponent, CompiledEnvironment};
 use crate::environments::spec::Runtime;
 

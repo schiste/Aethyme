@@ -1,5 +1,6 @@
 //! Lifecycle error codes and retry backoff.
 
+use super::LifecycleError;
 use crate::environments::store::StoreError;
 use crate::resources::HostResourceError;
 

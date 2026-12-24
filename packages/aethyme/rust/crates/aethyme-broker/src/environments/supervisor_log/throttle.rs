@@ -1,6 +1,6 @@
 //! Throttling repeated log lines.
 
-use super::{MAX_TRACKED, Seen};
+use super::{MAX_TRACKED, Seen, Throttle};
 use std::collections::HashMap;
 use std::time::Duration;
 

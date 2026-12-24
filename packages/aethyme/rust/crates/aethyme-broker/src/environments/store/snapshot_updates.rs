@@ -1,6 +1,8 @@
 //! Replacing namespaces, probes and snapshots.
 
-use super::{EnvironmentPhase, EnvironmentRecord, StoreError, load_record, now_ms};
+use super::{
+    EnvironmentPhase, EnvironmentRecord, EnvironmentStore, StoreError, load_record, now_ms,
+};
 use crate::environments::compile::CompiledEnvironment;
 use crate::managed_services::ManagedServicePhase;
 use rusqlite::{TransactionBehavior, params};

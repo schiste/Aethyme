@@ -1,7 +1,7 @@
 //! Components and transition history.
 
 use super::{
-    ComponentRecord, EnvironmentPhase, EnvironmentRecord, StoreError, Transition,
+    ComponentRecord, EnvironmentPhase, EnvironmentRecord, EnvironmentStore, StoreError, Transition,
     insert_transition, load_record, now_ms, parse_json, parse_phase, parse_service_phase,
 };
 use rusqlite::{TransactionBehavior, params};

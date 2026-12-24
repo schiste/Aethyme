@@ -1,6 +1,7 @@
 //! Pruning entry points and single-entry eviction.
 
 use super::{CacheEntry, PruneReport, TemplateKeep, cache_entries, entries_in_use, repository_dir};
+use crate::environments::lifecycle::Lifecycle;
 use std::path::PathBuf;
 
 impl Lifecycle {

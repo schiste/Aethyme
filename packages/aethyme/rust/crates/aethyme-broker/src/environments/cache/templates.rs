@@ -1,6 +1,7 @@
 //! Looking up cached templates.
 
 use super::{TEMPLATES, TemplateMarker, repository_dir, short};
+use crate::environments::lifecycle::Lifecycle;
 use std::path::PathBuf;
 
 impl Lifecycle {

@@ -6,6 +6,7 @@ use super::{
 };
 use crate::environments::drivers::DriverContext;
 use crate::environments::exec::{DriverError, append_log, run_hook};
+use crate::environments::lifecycle::Lifecycle;
 use std::path::PathBuf;
 use std::time::Duration;
 

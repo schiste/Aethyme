@@ -5,6 +5,7 @@ use super::{
 };
 use crate::environments::drivers::DriverContext;
 use crate::environments::exec::{DriverError, run_hook_until};
+use crate::environments::lifecycle::Lifecycle;
 
 impl Lifecycle {
     /// Make sure the component's template for its current input digest

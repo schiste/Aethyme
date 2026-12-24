@@ -1,8 +1,8 @@
 //! Schema version, reopening and registration.
 
 use super::{
-    EnvironmentPhase, EnvironmentRecord, STORE_SCHEMA_VERSION, StoreError, insert_transition,
-    load_record, now_ms, owner_columns,
+    EnvironmentPhase, EnvironmentRecord, EnvironmentStore, STORE_SCHEMA_VERSION, StoreError,
+    insert_transition, load_record, now_ms, owner_columns,
 };
 use crate::environments::compile::CompiledEnvironment;
 use crate::managed_services::ManagedServicePhase;

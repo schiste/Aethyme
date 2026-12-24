@@ -1,6 +1,6 @@
 //! Running commands through Compose.
 
-use super::{ComposeCli, ENGINE_BUDGET, find_on_path, run_program};
+use super::{ComposeCli, ENGINE_BUDGET, EngineCli, find_on_path, run_program};
 use crate::environments::exec::DriverError;
 use crate::environments::spec::Engine;
 use std::collections::BTreeMap;

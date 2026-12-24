@@ -1,6 +1,6 @@
 //! Running engine commands within a budget.
 
-use super::{ENGINE_BUDGET, ENGINE_OUTPUT_LIMIT};
+use super::{ENGINE_BUDGET, ENGINE_OUTPUT_LIMIT, EngineCli};
 use crate::environments::exec::DriverError;
 use std::collections::BTreeMap;
 use std::path::Path;

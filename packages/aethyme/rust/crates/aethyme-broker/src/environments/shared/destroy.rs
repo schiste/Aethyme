@@ -2,7 +2,7 @@
 
 use super::{default_branch_file, io, other_slot, shared_operation_key};
 use crate::environments::compile::EnvironmentOwner;
-use crate::environments::lifecycle::LifecycleError;
+use crate::environments::lifecycle::{Lifecycle, LifecycleError};
 use crate::environments::store::{EnvironmentRecord, StoreError};
 use std::io::{self};
 use std::path::Path;

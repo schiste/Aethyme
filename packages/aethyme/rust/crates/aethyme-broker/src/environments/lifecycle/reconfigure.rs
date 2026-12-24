@@ -1,6 +1,6 @@
 //! Reconfiguring a running environment.
 
-use super::{LifecycleError, Reconfigure, UpOptions, holds_data};
+use super::{Lifecycle, LifecycleError, Reconfigure, UpOptions, holds_data};
 use crate::environments::compile::{CompiledComponent, CompiledEnvironment};
 use crate::environments::drivers::{ComponentIdentity, driver_for};
 use crate::environments::store::{EnvironmentPhase, EnvironmentRecord, StoreError};

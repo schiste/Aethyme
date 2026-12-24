@@ -5,6 +5,7 @@ use super::{
     short,
 };
 use crate::environments::exec::{DriverError, run_hook_until};
+use crate::environments::lifecycle::Lifecycle;
 use std::path::PathBuf;
 
 impl Lifecycle {

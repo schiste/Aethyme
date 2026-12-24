@@ -1,6 +1,6 @@
 //! Hooks, port, labels and container name of a component.
 
-use super::{LABEL_COMPONENT, LABEL_ENV, LABEL_REPO, project_name};
+use super::{DriverContext, LABEL_COMPONENT, LABEL_ENV, LABEL_REPO, project_name};
 use crate::environments::exec::{DriverError, run_hook};
 use serde_json::Value;
 

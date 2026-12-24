@@ -2,7 +2,7 @@
 
 use crate::environments::activity::{has_live_busy_marker, last_touch_ms};
 use crate::environments::compile::{CompiledEnvironment, EnvironmentOwner};
-use crate::environments::lifecycle::LifecycleError;
+use crate::environments::lifecycle::{Lifecycle, LifecycleError};
 use crate::environments::store::EnvironmentPhase;
 use serde_json::json;
 

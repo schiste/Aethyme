@@ -1,7 +1,8 @@
 //! Taking an environment down.
 
 use super::{
-    CAPACITY_GRANT, LifecycleError, RESERVATION_GRANT, bindings_from, read_grant, remove_grant,
+    CAPACITY_GRANT, Lifecycle, LifecycleError, RESERVATION_GRANT, bindings_from, read_grant,
+    remove_grant,
 };
 use crate::environments::drivers::{ComponentIdentity, driver_for};
 use crate::environments::logs::remove_environment_directory;

@@ -1,6 +1,6 @@
 //! Pins, notes, roots and leases of a record.
 
-use super::{StoreError, insert_transition, now_ms};
+use super::{EnvironmentStore, StoreError, insert_transition, now_ms};
 use rusqlite::params;
 use std::path::Path;
 

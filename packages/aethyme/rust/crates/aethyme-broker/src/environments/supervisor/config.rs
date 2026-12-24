@@ -1,6 +1,9 @@
 //! Configuration and detection of a replaced executable.
 
-use super::{DEFAULT_LINGER, DEFAULT_TICK, ExecutableStamp, LINGER_ENV, TICK_ENV};
+use super::{
+    DEFAULT_LINGER, DEFAULT_TICK, ExecutableStamp, ExecutableWatch, LINGER_ENV, SupervisorConfig,
+    TICK_ENV,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;

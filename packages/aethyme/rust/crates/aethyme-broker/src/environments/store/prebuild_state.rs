@@ -1,6 +1,6 @@
 //! Prebuild state and footprints.
 
-use super::{StoreError, now_ms};
+use super::{EnvironmentStore, StoreError, now_ms};
 use rusqlite::{OptionalExtension, params};
 
 impl EnvironmentStore {

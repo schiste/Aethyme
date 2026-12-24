@@ -2,6 +2,7 @@
 
 use super::{CacheUses, USES_FILE, io};
 use crate::environments::exec::DriverError;
+use crate::environments::lifecycle::Lifecycle;
 use std::path::{Path, PathBuf};
 
 impl Lifecycle {

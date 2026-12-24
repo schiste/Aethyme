@@ -1,7 +1,7 @@
 //! Starting the components of an environment.
 
 use super::{
-    CAPACITY_GRANT, LifecycleError, RESERVATION_GRANT, UpOptions, bindings_from, now_ms,
+    CAPACITY_GRANT, Lifecycle, LifecycleError, RESERVATION_GRANT, UpOptions, bindings_from, now_ms,
     read_grant, write_grant,
 };
 use crate::environments::drivers::{ComponentIdentity, driver_for, wait_healthy};

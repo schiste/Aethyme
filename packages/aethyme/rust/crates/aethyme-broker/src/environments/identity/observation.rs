@@ -1,6 +1,9 @@
 //! Capturing and observing a process identity.
 
-use super::{Observation, ProcessPresence, group_exists, observe_pid_start_time, process_presence};
+use super::{
+    Observation, ProcessIdentity, ProcessPresence, group_exists, observe_pid_start_time,
+    process_presence,
+};
 
 impl ProcessIdentity {
     /// Capture the identity of a running process. `None` if it has already

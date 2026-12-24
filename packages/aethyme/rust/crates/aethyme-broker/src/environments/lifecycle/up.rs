@@ -1,6 +1,6 @@
 //! Bringing an environment up.
 
-use super::{LifecycleError, Reconfigure, UpOptions, now_ms};
+use super::{Lifecycle, LifecycleError, Reconfigure, UpOptions, now_ms};
 use crate::environments::compile::CompiledEnvironment;
 use crate::environments::store::{EnvironmentPhase, EnvironmentRecord};
 use std::path::Path;

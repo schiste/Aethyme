@@ -4,7 +4,7 @@ use super::{EXPORT_MARKER, export_for, home, io};
 use crate::environments::compile::{
     CompileContext, CompiledEnvironment, EnvironmentOwner, compile,
 };
-use crate::environments::lifecycle::{LifecycleError, export_commit};
+use crate::environments::lifecycle::{Lifecycle, LifecycleError, export_commit};
 use crate::environments::spec::{EnvironmentsFile, HostEnvironmentsFile, SharedSpec};
 use crate::environments::{ENVIRONMENTS_FILE, parse_loaded};
 use std::io::{self};

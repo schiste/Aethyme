@@ -1,6 +1,6 @@
 //! Background jobs of the supervisor.
 
-use super::open;
+use super::{LifecycleWork, open};
 use crate::environments::lifecycle::Lifecycle;
 use crate::environments::store::EnvironmentStore;
 

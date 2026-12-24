@@ -1,6 +1,6 @@
 //! Provisioning components that are missing.
 
-use super::LifecycleError;
+use super::{Lifecycle, LifecycleError};
 use crate::environments::compile::CompiledEnvironment;
 use crate::environments::drivers::driver_for;
 use crate::environments::exec::{Bindings, DriverError};

@@ -2,7 +2,7 @@
 
 use crate::environments::exec::Bindings;
 use crate::environments::lifecycle::{
-    LifecycleError, RESERVATION_GRANT, bindings_from, read_grant,
+    Lifecycle, LifecycleError, RESERVATION_GRANT, bindings_from, read_grant,
 };
 use crate::environments::store::{EnvironmentRecord, StoreError};
 use std::path::PathBuf;

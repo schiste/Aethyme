@@ -26,8 +26,6 @@
 //! cap the command and marker remain, but the environment can park. Uncertain
 //! marker or process state stays busy and is never made safe by the cap.
 
-#[cfg(test)]
-use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::time::Duration;
 

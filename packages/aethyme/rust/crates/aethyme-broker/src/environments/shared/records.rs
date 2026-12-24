@@ -5,7 +5,7 @@ use super::{
     shared_operation_key,
 };
 use crate::environments::compile::EnvironmentOwner;
-use crate::environments::lifecycle::{LifecycleError, UpOptions};
+use crate::environments::lifecycle::{Lifecycle, LifecycleError, UpOptions};
 use crate::environments::spec::HostEnvironmentsFile;
 use crate::environments::store::{EnvironmentPhase, EnvironmentRecord};
 use std::io::{self};

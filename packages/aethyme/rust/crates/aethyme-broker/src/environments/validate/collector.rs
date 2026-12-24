@@ -1,6 +1,6 @@
 //! Rendering and collecting diagnostics.
 
-use super::Diagnostic;
+use super::{Collector, Diagnostic};
 
 impl Diagnostic {
     /// One line for human output: `file:line:col: [profile/component] field: message (fix)`.

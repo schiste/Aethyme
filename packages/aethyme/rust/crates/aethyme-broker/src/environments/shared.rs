@@ -41,9 +41,7 @@
 //! destroys.
 
 #[cfg(test)]
-use super::spec::{RedeployOn, SharedSpec};
-#[cfg(test)]
-use super::store::{EnvironmentPhase, Transition};
+use super::spec::SharedSpec;
 use serde::Serialize;
 use std::fs::File;
 use std::path::PathBuf;

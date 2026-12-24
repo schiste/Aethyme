@@ -1,6 +1,6 @@
 //! Waking a parked environment.
 
-use crate::environments::lifecycle::LifecycleError;
+use crate::environments::lifecycle::{Lifecycle, LifecycleError};
 use crate::environments::store::{EnvironmentPhase, EnvironmentRecord};
 use std::time::{Duration, Instant};
 

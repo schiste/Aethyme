@@ -1,6 +1,6 @@
 //! What a phase holds on to.
 
-use super::{ENVIRONMENTS_DB, StoreError};
+use super::{ENVIRONMENTS_DB, EnvironmentPhase, StoreError};
 use std::path::PathBuf;
 
 impl EnvironmentPhase {

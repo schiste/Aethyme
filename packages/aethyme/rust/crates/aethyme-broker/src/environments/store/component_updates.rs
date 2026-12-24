@@ -1,6 +1,6 @@
 //! Errors, activity and component state.
 
-use super::{ComponentRecord, StoreError, now_ms, parse_service_phase};
+use super::{ComponentRecord, EnvironmentStore, StoreError, now_ms, parse_service_phase};
 use crate::managed_services::ManagedServicePhase;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 

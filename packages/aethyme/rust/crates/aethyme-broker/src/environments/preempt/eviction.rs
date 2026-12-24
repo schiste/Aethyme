@@ -3,6 +3,7 @@
 use super::PREEMPTED_EVENT;
 use crate::environments::activity::has_live_busy_marker;
 use crate::environments::compile::CompiledEnvironment;
+use crate::environments::lifecycle::Lifecycle;
 use crate::environments::store::{EnvironmentPhase, EnvironmentRecord};
 use serde_json::json;
 use std::collections::BTreeSet;

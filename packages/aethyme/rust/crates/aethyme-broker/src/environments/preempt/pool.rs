@@ -2,7 +2,7 @@
 
 use super::POOL_LOCK_WAIT;
 use crate::environments::compile::CompiledEnvironment;
-use crate::environments::lifecycle::LifecycleError;
+use crate::environments::lifecycle::{Lifecycle, LifecycleError};
 use crate::environments::spec::Preempt;
 use crate::environments::store::{EnvironmentPhase, EnvironmentRecord};
 use crate::resources::HostLeaseState;

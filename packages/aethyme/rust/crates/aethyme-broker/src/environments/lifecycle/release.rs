@@ -1,6 +1,6 @@
 //! Releasing leases and removing the exported source.
 
-use super::{LifecycleError, RESERVATION_GRANT, export_commit, read_grant};
+use super::{Lifecycle, LifecycleError, RESERVATION_GRANT, export_commit, read_grant};
 use crate::environments::store::EnvironmentRecord;
 use crate::resources::HostResourceError;
 use std::path::{Path, PathBuf};

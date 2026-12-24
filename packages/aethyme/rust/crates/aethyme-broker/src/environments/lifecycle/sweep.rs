@@ -1,7 +1,7 @@
 //! Sweeping orphans and renewing leases.
 
 use super::{
-    CAPACITY_GRANT, LifecycleError, MAX_DESTROY_RETRIES, RESERVATION_GRANT,
+    CAPACITY_GRANT, Lifecycle, LifecycleError, MAX_DESTROY_RETRIES, RESERVATION_GRANT,
     destroy_retry_backoff_ms, now_ms, read_grant, write_grant,
 };
 use crate::environments::store::EnvironmentPhase;

@@ -1,8 +1,8 @@
 //! The records cache garbage collection reads.
 
 use super::{
-    CACHE_GC_MAX_SNAPSHOT_BYTES, CACHE_GC_MAX_STORE_ROWS, CacheGcEnvironmentRecord, StoreError,
-    parse_phase, valid_env_id,
+    CACHE_GC_MAX_SNAPSHOT_BYTES, CACHE_GC_MAX_STORE_ROWS, CacheGcEnvironmentRecord,
+    EnvironmentStore, StoreError, parse_phase, valid_env_id,
 };
 use rusqlite::params;
 use std::time::Instant;

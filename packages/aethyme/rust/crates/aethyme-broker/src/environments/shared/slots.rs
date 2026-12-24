@@ -2,7 +2,7 @@
 
 use super::{SERVING_FILE, home, io, other_slot, owner_name};
 use crate::environments::compile::EnvironmentOwner;
-use crate::environments::lifecycle::LifecycleError;
+use crate::environments::lifecycle::{Lifecycle, LifecycleError};
 use crate::environments::spec::SharedSpec;
 use std::io::{self};
 

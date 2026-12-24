@@ -1,6 +1,6 @@
 //! Locking and the driver context.
 
-use super::{EXCLUSIVE_KEY_TTL_SECONDS, LifecycleError, now_ms};
+use super::{EXCLUSIVE_KEY_TTL_SECONDS, Lifecycle, LifecycleError, now_ms};
 use crate::environments::compile::CompiledEnvironment;
 use crate::environments::drivers::DriverContext;
 use crate::environments::exec::Bindings;

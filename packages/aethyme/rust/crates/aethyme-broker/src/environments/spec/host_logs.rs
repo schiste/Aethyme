@@ -1,5 +1,7 @@
 //! Host log retention settings.
 
+use super::HostLogsSpec;
+
 impl HostLogsSpec {
     pub(super) fn is_default(&self) -> bool {
         *self == Self::default()

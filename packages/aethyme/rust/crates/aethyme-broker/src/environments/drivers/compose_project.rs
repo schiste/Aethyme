@@ -1,6 +1,6 @@
 //! Compose project names, files and label overrides.
 
-use super::DriverContext;
+use super::{ComposeDriver, DriverContext};
 use crate::environments::engine::{ComposeCli, EngineCli, resolve};
 use crate::environments::exec::DriverError;
 

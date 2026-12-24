@@ -1,7 +1,8 @@
 //! Opening the store and migrating its schema.
 
 use super::{
-    SCHEMA, STORE_SCHEMA_VERSION, StoreError, default_store_path, timings_enabled_from_env,
+    EnvironmentStore, SCHEMA, STORE_SCHEMA_VERSION, StoreError, default_store_path,
+    timings_enabled_from_env,
 };
 use rusqlite::{Connection, OpenFlags, params};
 use std::path::Path;

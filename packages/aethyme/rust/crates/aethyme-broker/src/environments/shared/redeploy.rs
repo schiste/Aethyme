@@ -4,7 +4,7 @@ use super::{
     DEFAULT_MIN_REDEPLOY_INTERVAL, INPUTS_REVISION_FILE, Redeploy, default_branch_file,
     inputs_digest, io, resolve_ref, shared_operation_key,
 };
-use crate::environments::lifecycle::{LifecycleError, now_ms};
+use crate::environments::lifecycle::{Lifecycle, LifecycleError, now_ms};
 use crate::environments::spec::{HostEnvironmentsFile, RedeployOn};
 use serde_json::json;
 use std::io::{self};

@@ -1,6 +1,8 @@
 //! Read-only opening for cache garbage collection.
 
-use super::{CACHE_GC_SQLITE_WAIT, ENVIRONMENTS_DB, STORE_SCHEMA_VERSION, StoreError};
+use super::{
+    CACHE_GC_SQLITE_WAIT, ENVIRONMENTS_DB, EnvironmentStore, STORE_SCHEMA_VERSION, StoreError,
+};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::path::Path;
 use std::time::Instant;
