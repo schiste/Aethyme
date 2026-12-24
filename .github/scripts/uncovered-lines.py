@@ -3,6 +3,9 @@
 
 Usage: uncovered-lines.py LCOV CRATE...
 
+LCOV may hold several reports one after the other: a line is covered when any
+of them ran it.
+
 Prints one total per crate, then one line per file with a gap: its path, the
 uncovered and found line counts, and the uncovered ranges, largest gap first.
 Test files are left out: `tests` directories, `tests.rs`, `*_test.rs` and
