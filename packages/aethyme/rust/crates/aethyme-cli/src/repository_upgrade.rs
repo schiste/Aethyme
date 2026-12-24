@@ -111,8 +111,7 @@ use markers::write_pending_marker;
 pub use markers::{RepositoryMarker, RepositoryMode, write_current_marker};
 use migration_outputs::{collect_proposed_outputs, render_migration_diff};
 use plan_building::build_plan;
-pub(crate) use plan_entry::initial_enrollment_plan_with_diff;
-pub use plan_entry::{initial_enrollment_plan, plan};
+pub use plan_entry::*;
 pub(crate) use plan_types::BuiltUpgradePlan;
 use plan_types::{PlanDigest, RepositoryPlanIntent};
 pub use plan_types::{

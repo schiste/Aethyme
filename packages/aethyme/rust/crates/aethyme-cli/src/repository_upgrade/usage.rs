@@ -1,7 +1,5 @@
 //! `aethyme upgrade` usage text.
 
-use super::*;
-
 pub(super) fn print_usage() {
     println!("Usage:");
     println!(
