@@ -9,6 +9,14 @@
   set `RUSTC_WRAPPER=` for the isolated build and leave the daemon running.
   Pass the resolved directory to Codex sandboxed trials because the workspace
   sandbox rejects symlinked writable roots.
+- For isolated `main-graph build` benchmarks, put the disposable Git fixture
+  and an existing external `AETHYME_WORKTREE_ROOT` under the parent session
+  scratch. Run a normal `broker start` in the fixture to establish its
+  repository UUID marker before timing. `broker status`, `start --adopt`
+  and `AETHYME_MAIN_GRAPH_DIR` alone do not create that marker, so a build
+  refuses even with a fetched tracking ref. Give each arm a separate
+  `AETHYME_MAIN_GRAPH_DIR`, verify the same tracked commit, and close the
+  fixture sessions before the parent scratch is reclaimed.
 - For short CLI benchmarks, wait on OS process-exit notifications rather than
   adding a polling sleep to the measured wall time. Retain raw command receipts
   and normalize platform-specific CPU/RSS accounting. On Linux, a Python-launched
