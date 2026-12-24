@@ -8420,7 +8420,7 @@ The task and behavior intents of `explore` (including `auto`) answer with the ra
   - `explore_source_search`: the bounded ranked text search (the dominant cost of a default `explore`);
   - `explore_list_tracked` and `explore_wait_untracked`: inside the search, listing tracked files, and waiting for the untracked listing once the tracked files are searched;
   - `explore_scan_order`: inside the search, ordering the listed paths so a search cut short by its budget has read the most promising ones;
-  - `explore_staleness_probe`: the check that the checkout is not behind the freshest local ref;
+  - `explore_staleness_probe`: waiting for the check that the checkout is not behind the freshest local ref, which runs beside the search (before it did, this was the whole check);
   - `explore_render`: serializing the answer (`answer-json` or `brief`);
   - `explore_graph_query`: the graph-backed answer under `--use-graph`;
   - `engine_metric_enrollment`: the repository discovery and identity-marker read that decide whether a row is written (file reads only; no database open). It runs after the command's own timing stops, so it is not part of `duration_ms`;

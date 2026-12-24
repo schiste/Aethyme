@@ -14,6 +14,7 @@
 use std::path::PathBuf;
 
 use crate::explore;
+use crate::source_staleness::Probe;
 
 /// Status and reason the default text-search answer reports in place of a
 /// graph store state (`observability.graph_store`).
@@ -199,9 +200,10 @@ pub fn run(args: &[String]) -> ExploreCliOutcome {
         return ExploreCliOutcome::BadUsage(format!("--repo path is not a directory: {repo_str}"));
     }
 
+    let probe = Probe::start(&repo);
     if !has_flag(args, "--use-graph") {
         return print_graph_unavailable(
-            &repo,
+            probe,
             &request,
             (intent.as_str(), intent_source.as_str()),
             (TEXT_SEARCH_STATUS, TEXT_SEARCH_REASON.to_string()),
@@ -215,9 +217,9 @@ pub fn run(args: &[String]) -> ExploreCliOutcome {
     let outcome = explore::explore_with_intent(&repo, &request, intent, intent_source, &params);
     drop(graph_query);
     match outcome {
-        Ok(response) => emit(&repo, format, &request, &response),
+        Ok(response) => emit(probe, format, &request, &response),
         Err(explore::ExploreError::GraphUnavailable { status, reason }) => print_graph_unavailable(
-            &repo,
+            probe,
             &request,
             (intent.as_str(), intent_source.as_str()),
             (status, reason),
@@ -274,8 +276,9 @@ fn run_usage_boundary(
         return ExploreCliOutcome::BadUsage(format!("--repo path is not a directory: {repo_str}"));
     }
 
+    let probe = Probe::start(&repo);
     match explore::explore_usage_boundary(&repo, request, &params) {
-        Ok(response) => emit(&repo, format, request, &response),
+        Ok(response) => emit(probe, format, request, &response),
         Err(explore::ExploreError::BadParams(msg)) => {
             ExploreCliOutcome::BadUsage(format!("explore (usage_boundary_query): {msg}"))
         }
@@ -286,7 +289,7 @@ fn run_usage_boundary(
                 _ => explore::Detail::Compact,
             };
             print_graph_unavailable(
-                &repo,
+                probe,
                 request,
                 ("usage_boundary_query", "explicit"),
                 (status, reason),
@@ -302,7 +305,7 @@ fn run_usage_boundary(
 /// Print the graph-free envelope shaped for the caller's output profile
 /// (see [`explore::project_graph_free_output`]).
 fn print_graph_unavailable(
-    repo: &std::path::Path,
+    probe: Probe,
     request: &str,
     (intent, intent_source): (&'static str, &'static str),
     (status, reason): (&'static str, String),
@@ -311,11 +314,17 @@ fn print_graph_unavailable(
     format: Format,
 ) -> ExploreCliOutcome {
     let search = crate::phase_spans::span("explore_source_search");
-    let response =
-        explore::graph_unavailable_response(repo, request, intent, intent_source, status, reason);
+    let response = explore::graph_unavailable_response(
+        probe.repo(),
+        request,
+        intent,
+        intent_source,
+        status,
+        reason,
+    );
     drop(search);
     let response = explore::project_graph_free_output(response, detail, show_observability);
-    emit(repo, format, request, &response)
+    emit(probe, format, request, &response)
 }
 
 /// Print one answer document in the requested format.
@@ -325,14 +334,15 @@ fn print_graph_unavailable(
 /// and a withdrawn `safe_to_use_as_answer`. A current checkout's output is
 /// unchanged byte for byte.
 fn emit<T: serde::Serialize>(
-    repo: &std::path::Path,
+    probe: Probe,
     format: Format,
     request: &str,
     response: &T,
 ) -> ExploreCliOutcome {
-    let context = crate::knowledge_service::context::collect(repo, request);
+    let context = crate::knowledge_service::context::collect(probe.repo(), request);
     let staleness_probe = crate::phase_spans::span("explore_staleness_probe");
-    let staleness = crate::source_staleness::detect(repo);
+    let (repo, staleness) = probe.finish();
+    let repo = repo.as_path();
     drop(staleness_probe);
     if staleness.is_none() && context.is_none() {
         return emit_document(repo, format, response);
