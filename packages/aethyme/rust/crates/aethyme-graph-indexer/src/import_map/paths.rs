@@ -1,7 +1,5 @@
 //! Repository path arithmetic.
 
-use super::*;
-
 pub(in crate::import_map) fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }

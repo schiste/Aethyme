@@ -1,7 +1,5 @@
 //! Reading import specifiers and module paths.
 
-use super::*;
-
 /// Whether `source_path` is a file the TypeScript/JavaScript indexer reads.
 pub(in crate::linker) fn is_script_source(source_path: &str) -> bool {
     const SCRIPT_EXTENSIONS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];

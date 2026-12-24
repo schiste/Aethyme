@@ -41,7 +41,6 @@ use build::PerFile;
 pub use build::build_fragment;
 pub use build::build_index_records;
 pub use build::default_registry;
-use build::synthesize_module_name;
 use prune::previously_indexed_paths;
 use prune::prune_stale_artifacts;
 pub use write::index_repo_to_disk;

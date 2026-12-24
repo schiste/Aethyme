@@ -19,7 +19,6 @@ mod markdown;
 mod symbols;
 
 use config::add_config;
-use config::config_key;
 #[cfg(test)]
 use config::config_target;
 use config::json_scalars;
@@ -33,15 +32,12 @@ pub(crate) use index::apply;
 pub(crate) use index::index_non_code;
 pub(crate) use index::should_read;
 use markdown::add_markdown;
-use markdown::doc_symbol_ref;
-use markdown::fence_marker;
 use markdown::is_identifier;
-use markdown::linked_symbol_ref;
 #[cfg(test)]
 use markdown::markdown_headings;
 use markdown::qualified_ref;
+#[cfg(test)]
 use markdown::section_references;
-use markdown::setext_heading;
 use symbols::container_names;
 use symbols::language_family;
 use symbols::scope_matches;

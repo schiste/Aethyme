@@ -1,7 +1,5 @@
 //! Reading JSON with comments.
 
-use super::*;
-
 /// Strip `//` and `/* */` comments and trailing commas from JSON with comments.
 fn strip_jsonc(text: &str) -> String {
     let bytes = text.as_bytes();

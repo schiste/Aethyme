@@ -55,8 +55,6 @@ mod globals;
 mod imports;
 mod signatures;
 
-use calls::CallCollector;
-use calls::call_target_name;
 use calls::emit_call_placeholders;
 use definitions::build_class;
 use definitions::build_function;

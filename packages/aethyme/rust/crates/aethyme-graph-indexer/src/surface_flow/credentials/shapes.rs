@@ -1,7 +1,5 @@
 //! What a credential line does.
 
-use super::*;
-
 pub(in crate::surface_flow) fn looks_like_credential_validation(lower: &str) -> bool {
     contains_any(
         lower,

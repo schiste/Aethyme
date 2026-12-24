@@ -1,7 +1,5 @@
 //! Finding and compacting lines.
 
-use super::*;
-
 pub(in crate::surface_flow) fn find_line(content: &str, needle: &str) -> Option<u32> {
     let needle = needle.to_ascii_lowercase();
     content
