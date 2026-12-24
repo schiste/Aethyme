@@ -11163,6 +11163,9 @@ impl GitRepo {
     /// error so cleanup callers cannot mistake unknown state for no worktrees.
     pub fn worktree_inventory(&self) -> Result<Vec<GitWorktreeInfo>, GitError> {
         let started = Instant::now();
+        if let Ok(common) = self.git_common_dir() {
+            crate::worktree_list_warm::warm(&common, active_git_deadline());
+        }
         let listing = run_git_bytes(&self.root, &["worktree", "list", "--porcelain", "-z"])?;
         let entries = parse_worktree_porcelain_z(&listing)?;
         crate::phase_telemetry::add("git_worktree_list", started.elapsed());

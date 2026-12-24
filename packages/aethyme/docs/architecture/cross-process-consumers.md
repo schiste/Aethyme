@@ -8689,6 +8689,14 @@ still had to read; `jj_workspace_index_fill_failed` counts a start that used
 the read-ahead instead. On a busy external volume the branch step had grown to
 a median of 288 s of a 549 s start (19,107 files, 16 starts).
 
+### Parallel look-up before Git lists worktrees
+
+`git worktree list` checks every registration's `.git` entry in turn. With 32
+registrations or more, the broker looks those entries up with 16 threads first,
+for at most 5 s and never past the command's Git deadline. Git then makes the
+same checks itself, so the listing does not depend on the look-up. Span
+`git_worktree_list_warm`, inside `git_worktree_list`.
+
 ## Critical-path latency attribution (Knowledge M0.2, #2460)
 
 Set `AETHYME_KNOWLEDGE_M0=1` when launching Aethyme to record opt-in interval
