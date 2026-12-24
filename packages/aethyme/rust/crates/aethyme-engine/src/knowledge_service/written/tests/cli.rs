@@ -201,3 +201,23 @@ fn a_long_message_is_never_taken_for_an_answer() {
     let long = format!("approve {}", "1 ".repeat(80));
     assert_eq!(super::super::answer::parse(&long), None);
 }
+
+#[test]
+fn an_approval_that_policy_blocks_marks_nothing() {
+    if !isolated(&name("an_approval_that_policy_blocks_marks_nothing"), ALL) {
+        return;
+    }
+    let (_dir, root, ids) = catalogue();
+    std::env::set_current_dir(&root).unwrap();
+    let id = ids[0].as_str();
+    call(&["ask", id]);
+    assert_eq!(call(&["approve", "1"])["ok"], true);
+    add_partial_record(&root, &ids[1]);
+    let revision = store::load(&root).unwrap().revision;
+    let files = catalogue_files(&root);
+
+    assert_eq!(call(&["apply"]), error("blocked"));
+    assert_eq!(catalogue_files(&root), files);
+    assert_eq!(store::load(&root).unwrap().revision, revision);
+    assert!(!official(&root, id));
+}

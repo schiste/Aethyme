@@ -265,3 +265,60 @@ fn inspect_offers_only_the_actions_the_record_allows() {
         snap.entries.insert("draft".into(), original);
     }
 }
+
+#[test]
+fn a_confirmed_edit_that_policy_blocks_writes_nothing() {
+    use crate::knowledge_service::test_support::*;
+    use std::collections::BTreeSet;
+    if !isolated(
+        concat!(
+            module_path!(),
+            "::a_confirmed_edit_that_policy_blocks_writes_nothing"
+        ),
+        ALL,
+    ) {
+        return;
+    }
+    let (_dir, root, ids) = catalogue();
+    add_partial_record(&root, &ids[1]);
+    let snap = store::load(&root).unwrap();
+    let edit = |fields: Value| serde_json::from_value::<Edit>(fields).unwrap();
+    let files = catalogue_files(&root);
+
+    // The candidate a confirmation would name, built as the edit builds it, so
+    // that only the policy refusal stands between it and the write.
+    let mut submit = edit(json!({"action":"submit"}));
+    let (_, change) =
+        super::super::plan::build(&snap, &snap.entries[&ids[0]], &mut submit).unwrap();
+    let digest = blake3::hash(&serde_json::to_vec(&(&snap.revision, &change)).unwrap());
+    let request = store::Request {
+        expected_revision: snap.revision.clone(),
+        idempotency_key: format!("edit:{digest}"),
+        changes: vec![change],
+    };
+    let candidate = store::mutate(&root, &request, true).unwrap().revision;
+    assert_ne!(candidate, snap.revision);
+    let report = store::check_candidate(
+        &snap,
+        &request,
+        &store::policy::Context {
+            subject: candidate.clone(),
+            now_ms: 1,
+            human_authorities: BTreeSet::new(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!report.passes());
+
+    for fields in [
+        json!({"action":"submit"}),
+        json!({"action":"submit","confirm":candidate}),
+        json!({"action":"correct","body":"Better guidance","rationale":"Clarifies the rule"}),
+    ] {
+        let refused = super::super::execute(&root, &snap, &ids[0], edit(fields.clone()));
+        assert_eq!(refused, Err("blocked"), "{fields}");
+        assert_eq!(catalogue_files(&root), files, "{fields}");
+    }
+    assert_eq!(store::load(&root).unwrap().revision, snap.revision);
+}

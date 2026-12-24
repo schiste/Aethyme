@@ -186,3 +186,37 @@ pub(crate) fn snapshot(records: Vec<store::Entry>) -> store::Snapshot {
     }
     snapshot
 }
+
+/// Add a copy of record `like` marked partial. Publication policy cannot judge
+/// a catalogue holding one, so it refuses every candidate.
+pub(crate) fn add_partial_record(root: &Path, like: &str) {
+    let snapshot = store::load(root).unwrap();
+    let mut entry = snapshot.entries[like].clone();
+    let id = "document_partial_AAAAAAAAAA".to_owned();
+    entry.node.id = id.clone();
+    entry.node.partial = true;
+    entry.node.profile.as_mut().unwrap().id = id.clone();
+    entry.resource.as_mut().unwrap().id = id;
+    entry.links.clear();
+    let request = store::Request {
+        expected_revision: snapshot.revision,
+        idempotency_key: "partial".into(),
+        changes: vec![store::Change::Create {
+            entry: Box::new(entry),
+        }],
+    };
+    store::mutate(root, &request, false).unwrap();
+}
+
+/// Every file of the catalogue with its bytes.
+pub(crate) fn catalogue_files(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    std::fs::read_dir(root.join(".aethyme/knowledge"))
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.path().is_file())
+        .map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            (name, std::fs::read(entry.path()).unwrap())
+        })
+        .collect()
+}
