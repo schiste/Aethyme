@@ -8,7 +8,7 @@ Never hand-edit a generated `AGENTS.md` or `CLAUDE.md`: deploy then refuses
 with "requires reviewed resolution". Change the renderer, or the repository's
 `.aethyme/overrides/agents.json`.
 
-Area: `aethyme-enhance/src/agents*`, `deploy.rs`, `templates.rs`,
+Area: `aethyme-enhance/src/agents*`, `deploy*`, `templates.rs`,
 `skills/aethyme/`.
 
 - The generated block carries the generator version and a hash of its body, so
@@ -16,8 +16,8 @@ Area: `aethyme-enhance/src/agents*`, `deploy.rs`, `templates.rs`,
 - The override file accepts only the known keys. An unknown key, or invalid
   JSON, marks the whole override invalid; it is reported and not rewritten.
 - Edit the source of a deployed file, not the copy. `references/broker.md` is
-  rendered from `agents.rs`, `repo-onboarding` and `repo-act` from the
-  repository (`onboarding.rs`); templates in `packages/aethyme/skills/aethyme/`
+  rendered from `agents/broker_reference.md`, `repo-onboarding` and `repo-act` from the
+  repository (`onboarding/`); templates in `packages/aethyme/skills/aethyme/`
   are embedded at build time.
 - A second deploy with nothing to change rewrites no managed file, but still
   appends a telemetry line.
