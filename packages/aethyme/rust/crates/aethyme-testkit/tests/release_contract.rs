@@ -2140,6 +2140,21 @@ mod provenance {
         assert!(!accepted && err.contains("Cargo.toml"), "{err}");
     }
 
+    /// Under `pipefail`, `writer | grep -q` fails when the writer dies of
+    /// SIGPIPE after the match: it refused an allowed file in v0.8.288.
+    #[test]
+    fn no_check_pipes_into_grep_q() {
+        let script = aethyme_testkit::paths::repo_root()
+            .join(".github/scripts/verify-release-provenance.sh");
+        let text = std::fs::read_to_string(script).unwrap();
+        let piped: Vec<&str> = text
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .filter(|line| line.contains("| grep -q"))
+            .collect();
+        assert!(piped.is_empty(), "use a here-string: {piped:?}");
+    }
+
     #[test]
     fn rejects_an_orphan_branch() {
         let dir = fixture();

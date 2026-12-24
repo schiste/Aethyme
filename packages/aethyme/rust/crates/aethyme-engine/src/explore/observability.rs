@@ -125,3 +125,118 @@ pub(super) fn enrich_explore_observability(
 
     observability
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    fn item(kind: &str, evidence: Value) -> AnswerItem {
+        AnswerItem {
+            kind: kind.into(),
+            target: "t".into(),
+            path: Some("t".into()),
+            status: "candidate".into(),
+            confidence: 0.5,
+            reason: "r".into(),
+            role: "candidate".into(),
+            evidence,
+        }
+    }
+
+    fn names(signals: &[Value]) -> Vec<(&str, u64)> {
+        signals
+            .iter()
+            .map(|s| {
+                (
+                    s["signal"].as_str().unwrap(),
+                    s["count"].as_u64().unwrap_or(0),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn each_kind_and_each_piece_of_evidence_is_counted() {
+        let answers = [
+            item("anchor", json!({"source": "task-localize.anchors"})),
+            item("in_scope_file", json!({"source": "task-localize.scope"})),
+            item(
+                "source_text_file",
+                json!({"source": "source-text-search", "line_refs": [1], "matched_terms": [1, 2]}),
+            ),
+            item(
+                "symbol_search_file",
+                json!({"source": "elsewhere", "matched_queries": [1, 2], "ranking_signals": ["exact"]}),
+            ),
+            item("call_site_file", json!({"symbols": [1]})),
+            item(
+                "filesystem_file",
+                json!({"also_symbol_search": {"matched_queries": [1]}}),
+            ),
+            item("other", json!({"line_refs": []})),
+        ];
+        let used = explore_top_signals_used(
+            &answers,
+            &[],
+            &[],
+            &[],
+            &[],
+            &SurfaceFlowExploreEvidence::default(),
+        );
+        let used = names(&used);
+        for expected in [
+            ("ranked_answer_candidates", 1),
+            ("graph_anchor", 2),
+            ("graph_scope", 2),
+            ("source_text_match", 2),
+            ("symbol_search_match", 1),
+            ("symbol_name_match", 2),
+            ("multi_query_symbol_match", 1),
+            ("ranking_signal:exact", 1),
+            ("evidence_source:elsewhere", 1),
+        ] {
+            assert!(used.contains(&expected), "{expected:?} in {used:?}");
+        }
+        assert!(used.iter().all(|(name, _)| *name != "navigation_hints"));
+    }
+
+    #[test]
+    fn absent_signals_are_what_the_evidence_lacks() {
+        let absent = |symbols: &[AnswerItem], text: &[AnswerItem], status: &str| {
+            let signals = explore_top_signals_absent(
+                "plain request",
+                symbols,
+                text,
+                &[],
+                &SurfaceFlowExploreEvidence::default(),
+                &json!({"graph_freshness": {"status": status}}),
+            );
+            signals
+                .iter()
+                .map(|s| s["signal"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            absent(&[], &[], "stale"),
+            [
+                "fresh_graph_store",
+                "symbol_search_match",
+                "source_text_match",
+                "symbol_text_corroboration",
+                "callsite_adjacency",
+            ]
+        );
+        let single = [item("symbol_search_file", json!({"matched_queries": [1]}))];
+        let text = [item("source_text_file", json!({}))];
+        assert_eq!(
+            absent(&single, &text, "fresh"),
+            [
+                "multi_query_symbol_match",
+                "symbol_text_corroboration",
+                "callsite_adjacency",
+            ]
+        );
+    }
+}

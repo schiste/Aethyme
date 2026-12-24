@@ -139,24 +139,24 @@ const ALLOWED_LINES: &[(&str, &str, &str)] = &[
         "top-level words that route --help to canonical broker internals, not an invocation",
     ),
     (
-        "packages/aethyme/rust/crates/aethyme-cli/src/main_unix.rs",
+        "packages/aethyme/rust/crates/aethyme-cli/src/main_unix/spelling.rs",
         "\"aethyme readiness\",",
         "retired spelling named only in its exit-2 migration hint",
     ),
     (
-        "packages/aethyme/rust/crates/aethyme-cli/src/main_unix.rs",
+        "packages/aethyme/rust/crates/aethyme-cli/src/main_unix/spelling.rs",
         "\"aethyme enhance deploy\",",
         "retired spelling named only in its exit-2 migration hint",
     ),
     (
-        "packages/aethyme/rust/crates/aethyme-cli/src/main_unix.rs",
+        "packages/aethyme/rust/crates/aethyme-cli/src/main_unix/spelling.rs",
         "\"aethyme enhance verify\",",
         "retired spelling named only in its exit-2 migration hint",
     ),
     // A persisted value, not only a message: v0.8.7 readiness repairs journal
     // this key. Recovery accepts it while new journals use the canonical command.
     (
-        "packages/aethyme/rust/crates/aethyme-cli/src/repository_upgrade.rs",
+        "packages/aethyme/rust/crates/aethyme-cli/src/repository_upgrade/journal_validation.rs",
         "\"aethyme broker readiness recover\"",
         "legacy v0.8.7 recovery key remains readable for interrupted transactions",
     ),

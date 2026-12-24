@@ -2,6 +2,9 @@
 
 use super::*;
 
+#[cfg(test)]
+mod tests;
+
 pub(crate) fn classify_exposure(
     function: &crate::model::function::FunctionNode,
     include_methods: bool,
