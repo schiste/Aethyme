@@ -1025,4 +1025,91 @@ mod tests {
         assert_eq!(prettier_parser(Path::new("a.TS")), "babel");
         assert_eq!(prettier_parser(Path::new("a.unknown")), "babel");
     }
+
+    fn manifest(root: &std::path::Path, relative: &str, content: &str) {
+        let path = root.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
+    fn edition_of(repo: &std::path::Path, file: &str) -> Option<String> {
+        manifest(repo, file, "fn main() {}\n");
+        rust_edition(repo, repo, &repo.join(file))
+    }
+
+    #[test]
+    fn edition_inheritance_follows_only_well_formed_workspace_keys() {
+        let tmp = crate::testsupport::tmpdir("format-workspace-keys");
+        let inherit = "[package]\nname = 'm'\nedition.workspace = true\n";
+        manifest(
+            &tmp,
+            "root/Cargo.toml",
+            "[workspace.package]\nedition = '2021'\n",
+        );
+        let absolute = format!("{inherit}workspace = '{}'\n", tmp.join("root").display());
+        manifest(&tmp, "absolute/Cargo.toml", &absolute);
+        assert_eq!(edition_of(&tmp, "absolute/lib.rs").as_deref(), Some("2021"));
+
+        manifest(
+            &tmp,
+            "number/Cargo.toml",
+            &format!("{inherit}workspace = 3\n"),
+        );
+        assert_eq!(edition_of(&tmp, "number/lib.rs"), None);
+
+        // A package that names itself as its workspace root has none to read.
+        manifest(
+            &tmp,
+            "own/Cargo.toml",
+            &format!("{inherit}workspace = '.'\n"),
+        );
+        assert_eq!(edition_of(&tmp, "own/lib.rs"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifests_outside_the_repository_or_unreadable_are_refused() {
+        let tmp = crate::testsupport::tmpdir("format-manifest-escape");
+        let repo = tmp.join("repo");
+        manifest(&tmp, "outside.toml", "[package]\nedition = '2021'\n");
+        std::fs::create_dir_all(repo.join("linked")).unwrap();
+        std::os::unix::fs::symlink(tmp.join("outside.toml"), repo.join("linked/Cargo.toml"))
+            .unwrap();
+        assert_eq!(edition_of(&repo, "linked/lib.rs"), None);
+
+        // `<dir>/a.rs` fits in PATH_MAX while `<dir>/Cargo.toml` does not, so
+        // looking for the manifest fails with something other than "absent".
+        let limit = libc::PATH_MAX as usize;
+        let mut deep = std::fs::canonicalize(&repo).unwrap();
+        while deep.as_os_str().len() + 101 < limit - 8 {
+            deep.push("d".repeat(100));
+        }
+        let pad = (limit - 8).saturating_sub(deep.as_os_str().len() + 1);
+        deep.push("e".repeat(pad.max(1)));
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("a.rs"), "fn main() {}\n").unwrap();
+        assert_eq!(rust_edition(&repo, &repo, &deep.join("a.rs")), None);
+    }
+
+    #[test]
+    fn a_relative_root_survives_a_removed_working_directory() {
+        let doomed = crate::testsupport::tmpdir("format-no-cwd");
+        crate::testsupport::in_child(
+            concat!(
+                module_path!(),
+                "::a_relative_root_survives_a_removed_working_directory"
+            ),
+            |command| {
+                command.current_dir(&doomed);
+            },
+            "",
+            || {
+                std::fs::remove_dir(std::env::current_dir().unwrap()).unwrap();
+                assert_eq!(
+                    freeze_repo_path(std::path::Path::new("sub")),
+                    std::path::PathBuf::from("sub")
+                );
+            },
+        );
+    }
 }

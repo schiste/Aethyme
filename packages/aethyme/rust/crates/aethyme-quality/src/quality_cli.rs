@@ -477,4 +477,204 @@ mod tests {
         assert!(json.contains("\"omitted\": 0"));
         assert!(json.contains("\"full_output\": true"));
     }
+
+    use crate::testsupport::{in_child, printed, tmpdir};
+
+    fn quality(flags: &[&str]) -> u8 {
+        run(&flags.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn both_spellings_of_every_option_parse() {
+        let parsed = |args: &[&str]| {
+            parse_args(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+                .unwrap()
+                .unwrap()
+        };
+        for p in [
+            parsed(&[
+                "--repo",
+                "r",
+                "-f",
+                "json",
+                "-o",
+                "o",
+                "--detectors",
+                "a,,b",
+                "--limit",
+                "3",
+                "--full",
+                "--include-generated",
+            ]),
+            parsed(&[
+                "--repo=r",
+                "--format=json",
+                "--output=o",
+                "--detectors=a, b",
+                "--limit=3",
+                "--full",
+                "--include-generated",
+            ]),
+        ] {
+            assert_eq!(
+                (p.repo.as_deref(), p.output.as_deref()),
+                (Some("r"), Some("o"))
+            );
+            assert_eq!(
+                (p.format.as_str(), p.limit, p.full, p.include_generated),
+                ("json", 3, true, true)
+            );
+            assert_eq!(p.detectors, Some(vec!["a".to_string(), "b".to_string()]));
+        }
+        for (args, message) in [
+            (vec!["--limit=0"], "--limit must be a positive integer"),
+            (vec!["--limit", "x"], "--limit must be a positive integer"),
+            (vec!["--format=xml"], "--format must be 'json' or 'md'"),
+            (vec!["--nope"], "no such option '--nope'"),
+            (vec!["--repo"], "option '--repo' requires an argument"),
+        ] {
+            let args: Vec<String> = args.into_iter().map(String::from).collect();
+            assert_eq!(parse_args(&args).unwrap_err(), message);
+        }
+    }
+
+    #[test]
+    fn markdown_names_skips_locations_and_omissions() {
+        let report = |findings: Vec<Finding>| QualityInspection {
+            repository_path: "/repo".to_string(),
+            tracked_file_count: 2,
+            relevant_file_count: 1,
+            excluded_vendored_count: 0,
+            excluded_generated_count: 0,
+            excluded_non_regular_count: 0,
+            total_findings: findings.len(),
+            high_count: 1,
+            medium_count: 1,
+            low_count: 1,
+            findings,
+            detector_results: vec![
+                InspectionDetectorResult {
+                    detector_name: "ran".to_string(),
+                    description: "ran".to_string(),
+                    applicability: crate::detectors::DetectorApplicability::Applicable {
+                        evidence: "inputs".to_string(),
+                    },
+                    findings: vec![],
+                    execution_time_ms: 0.0,
+                    error: None,
+                },
+                InspectionDetectorResult {
+                    detector_name: "test".to_string(),
+                    description: "test".to_string(),
+                    applicability: crate::detectors::DetectorApplicability::NotApplicable {
+                        reason: "no inputs".to_string(),
+                    },
+                    findings: vec![],
+                    execution_time_ms: 0.0,
+                    error: None,
+                },
+            ],
+            total_scan_time_ms: 0.0,
+        };
+        let mut high = finding(0);
+        high.severity = Severity::Blocker;
+        let mut low = finding(1);
+        low.severity = Severity::Info;
+        low.line_number = None;
+        let full = report(vec![low, finding(2), high]);
+        let rendered = rendered_findings(&full, 2, false);
+        let markdown = format_markdown(&full, &rendered, false);
+        assert!(
+            markdown.contains("- `ran`: executed — inputs"),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("- `test`: skipped — no inputs"),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("- **high** `src/0.rs:1` — finding 0"),
+            "{markdown}"
+        );
+        assert!(markdown.contains("1 findings omitted."), "{markdown}");
+        let all = rendered_findings(&full, 2, true);
+        assert!(format_markdown(&full, &all, true).contains("- **low** `src/1.rs` — finding 1"));
+        let empty = report(vec![]);
+        assert!(
+            format_markdown(&empty, &[], false)
+                .contains("No suggestions from applicable detectors.")
+        );
+    }
+
+    #[test]
+    fn inspect_writes_reports_and_names_every_failure() {
+        let test = concat!(
+            module_path!(),
+            "::inspect_writes_reports_and_names_every_failure"
+        );
+        let doomed = tmpdir("quality-cli-cwd");
+        let child = in_child(
+            test,
+            |command| {
+                command.current_dir(&doomed);
+            },
+            "",
+            || {
+                let tmp = tmpdir("quality-cli");
+                let repo = tmp.join("repo");
+                std::fs::create_dir_all(&repo).unwrap();
+                let status = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(["init", "-q"])
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+                let repo = format!("--repo={}", repo.display());
+                let report = tmp.join("report.json");
+                let output = format!("--output={}", report.display());
+                assert_eq!(quality(&[]), 0);
+                assert_eq!(quality(&["--help"]), 0);
+                assert_eq!(quality(&["code-shape", "--help"]), 0);
+                assert_eq!(quality(&["inspect", "--help"]), 0);
+                assert_eq!(quality(&["score"]), 2);
+                assert_eq!(quality(&["inspect", "--nope"]), 2);
+                assert_eq!(quality(&["inspect", "--repo=/nonexistent-aq"]), 2);
+                assert_eq!(
+                    quality(&["inspect", &format!("--repo={}", tmp.display())]),
+                    2
+                );
+                assert_eq!(quality(&["inspect", &repo, "--include-generated"]), 0);
+                assert_eq!(quality(&["inspect", &repo, "--format=json", &output]), 0);
+                assert!(
+                    std::fs::read_to_string(&report)
+                        .unwrap()
+                        .contains("\"repository_quality\"")
+                );
+                let directory = format!("--output={}", tmp.display());
+                assert_eq!(quality(&["inspect", &repo, &directory]), 2);
+                // Without --repo the working directory is inspected.
+                let doomed = std::env::current_dir().unwrap();
+                std::env::set_current_dir(tmp.join("repo")).unwrap();
+                assert_eq!(quality(&["inspect"]), 0);
+                std::env::set_current_dir(&doomed).unwrap();
+                std::fs::remove_dir(&doomed).unwrap();
+                assert_eq!(quality(&["inspect"]), 2);
+            },
+        );
+        if let Some(output) = child {
+            let (out, err) = printed(&output);
+            assert!(out.contains("# Repository Quality Inspection"), "{out}");
+            for message in [
+                "Error: expected `aethyme quality inspect`",
+                "Error: no such option '--nope'",
+                "Error: Repository path does not exist",
+                "Error: quality inspection requires a Git working tree",
+                "Error: could not write quality report to ",
+                "Error: could not resolve current directory: ",
+            ] {
+                assert!(err.contains(message), "{message}: {err}");
+            }
+        }
+    }
 }

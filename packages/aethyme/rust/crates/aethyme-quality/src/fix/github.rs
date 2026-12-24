@@ -945,4 +945,39 @@ mod tests {
             "the autofix left uncommitted changes behind"
         );
     }
+
+    #[test]
+    fn a_failed_git_add_aborts_the_commit() {
+        let fake = FakeRunner::scripted(vec![RunOutcome::Failed]);
+        let integration = GitHubIntegration::with_runner(
+            Path::new("/repo"),
+            true,
+            Box::new(Shared(fake.clone())),
+        );
+        assert_eq!(
+            integration.commit_changes("message", Some(&[PathBuf::from("a.md")])),
+            None
+        );
+        assert_eq!(fake.argv(), vec![vec!["git", "add", "a.md"]]);
+    }
+
+    #[test]
+    fn a_partial_apply_stops_before_committing() {
+        let tmp = tmpdir("github-partial");
+        std::fs::write(tmp.join("a.md"), "one\n").unwrap();
+        let mut patches = PatchGenerator::new(&tmp, SafetyEngine::new());
+        patches
+            .add_patch(Path::new("a.md"), "one\n", "two\n", "link_fix")
+            .unwrap();
+        // The file changes underneath the patch, so it cannot be applied.
+        std::fs::write(tmp.join("a.md"), "three\n").unwrap();
+        let fake = FakeRunner::ok();
+        let integration =
+            GitHubIntegration::with_runner(&tmp, true, Box::new(Shared(fake.clone())));
+        assert_eq!(
+            integration.create_autofix_pr(&patches, "main", None),
+            AutofixPrOutcome::Failed
+        );
+        assert_eq!(fake.argv().len(), 1, "only the branch was created");
+    }
 }

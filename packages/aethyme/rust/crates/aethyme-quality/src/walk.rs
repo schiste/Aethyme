@@ -314,4 +314,35 @@ mod tests {
         assert!(read_file_safe(&tmp.join("missing")).is_none());
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_directories_and_broken_links_are_tolerated() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = crate::testsupport::tmpdir("walk-denied");
+        mk(&tmp, "locked/inner/x.py", "");
+        mk(&tmp, "open/y.py", "");
+        std::os::unix::fs::symlink(tmp.join("absent"), tmp.join("dangling")).unwrap();
+        let locked = tmp.join("locked");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let entries = rglob_all(&tmp);
+        let found = any_entry_named(&tmp, "y.py");
+        let hidden = any_entry_named(&tmp, "x.py");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let dangling = entries
+            .iter()
+            .find(|entry| entry.path.ends_with("dangling"))
+            .unwrap();
+        assert!(!dangling.is_file && !dangling.is_dir);
+        assert!(found && !hidden);
+        assert!(entries.iter().all(|entry| !entry.path.ends_with("inner")));
+    }
+
+    #[test]
+    fn a_path_without_a_file_name_has_no_suffix() {
+        assert_eq!(py_suffix(Path::new("..")), "");
+        assert_eq!(py_suffix(Path::new("/")), "");
+    }
 }

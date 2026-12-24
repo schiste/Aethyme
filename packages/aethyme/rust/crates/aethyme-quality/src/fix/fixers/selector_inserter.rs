@@ -478,4 +478,30 @@ mod tests {
         assert_eq!(kebab_from_camel("aB"), "a-b");
         assert_eq!(kebab_from_camel(""), "");
     }
+
+    #[test]
+    fn a_vue_template_with_nothing_to_change_is_left_alone() {
+        let content = "<template>\n  <div>hello</div>\n</template>\n";
+        assert_eq!(fixer().fix(Path::new("View.vue"), content), None);
+    }
+
+    #[test]
+    fn missing_selector_report_skips_what_it_cannot_or_need_not_read() {
+        let tmp = tmpdir("selectors-skips");
+        fs::write(tmp.join("notes.md"), "<button>Go</button>\n").unwrap();
+        fs::write(tmp.join("binary.tsx"), [0xff_u8, 0xfe, 0x00]).unwrap();
+        fs::write(
+            tmp.join("View.tsx"),
+            "<Card>x</Card>\n<button data-testid=\"go\">Go</button>\n<button>Stop</button>\n",
+        )
+        .unwrap();
+        let missing = SelectorInserter::new(&tmp).find_missing_selectors();
+        assert_eq!(missing.len(), 1, "{missing:?}");
+        assert_eq!((missing[0].1, missing[0].2.as_str()), (3, "button"));
+    }
+
+    #[test]
+    fn markup_without_interactive_elements_is_not_parsed() {
+        assert_eq!(fixer().fix(Path::new("View.tsx"), "<div />\n"), None);
+    }
 }

@@ -494,4 +494,47 @@ mod tests {
         assert!(!fixer.can_fix(Path::new("anything.py")));
         assert_eq!(fixer.fix(Path::new("anything.py"), "x"), None);
     }
+
+    #[test]
+    fn location_is_dot_at_the_root_and_the_full_path_outside_it() {
+        let tmp = tmpdir("docs-location");
+        fs::create_dir_all(tmp.join("repo/sub")).unwrap();
+        fs::create_dir_all(tmp.join("elsewhere")).unwrap();
+        let fixer = DocsRegenerator::new(&tmp.join("repo"));
+        let root = fixer.generate_folder_doc(&tmp.join("repo"));
+        assert!(root.contains("**Location:** `.`"), "{root}");
+        assert!(root.contains("contains 0 files and 1 subdirectories"));
+        assert!(!root.contains("## Files"));
+        let outside = fixer.generate_folder_doc(&tmp.join("elsewhere"));
+        assert!(outside.contains(&format!(
+            "**Location:** `{}`",
+            tmp.join("elsewhere").display()
+        )));
+        let missing = fixer.generate_folder_doc(&tmp.join("repo/absent"));
+        assert!(missing.contains("contains 0 files and 0 subdirectories"));
+    }
+
+    #[test]
+    fn a_fixer_that_returns_the_same_content_proposes_nothing() {
+        struct Unchanged;
+        impl Fixer for Unchanged {
+            fn fix_type(&self) -> &'static str {
+                "unchanged"
+            }
+            fn can_fix(&self, _file_path: &Path) -> bool {
+                true
+            }
+            fn fix(&self, _file_path: &Path, content: &str) -> Option<String> {
+                Some(content.to_string())
+            }
+        }
+        use crate::fix::{FixSelection, collect_group};
+        let tmp = tmpdir("fixer-unchanged");
+        write(&tmp, "a.md", "a\n");
+        assert!(crate::fix::fixers::process_directory(&Unchanged, &tmp).is_empty());
+        assert_eq!(Unchanged.fix_type(), "unchanged");
+        // "all" selects every group but is not itself one.
+        let proposals = collect_group(&tmp, FixSelection::All, FixSelection::All).unwrap();
+        assert!(proposals.is_empty());
+    }
 }

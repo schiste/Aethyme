@@ -175,4 +175,16 @@ mod tests {
         assert_eq!(findings2.len(), 1);
         assert_eq!(findings2[0].severity, Severity::Info);
     }
+
+    #[test]
+    fn short_text_and_code_between_tags_are_not_reported() {
+        let repo = tmpdir("i18n-short");
+        std::fs::write(
+            repo.join("A.tsx"),
+            "<b>Submittingnow here</b>\n<i title=\"run f(x) right now\" />\n",
+        )
+        .unwrap();
+        let findings = I18nGapsDetector.detect(&repo);
+        assert!(findings.is_empty(), "{findings:?}");
+    }
 }

@@ -474,4 +474,13 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn backtick_runs_of_another_length_do_not_close_a_code_span() {
+        assert_eq!(inline_code_ranges("`a ``b` c"), vec![0..7]);
+        assert_eq!(
+            inline_code_ranges("text ``never closed` x"),
+            Vec::<Range<usize>>::new()
+        );
+    }
 }

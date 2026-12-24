@@ -776,4 +776,38 @@ mod tests {
         );
         assert_eq!(relative_to(Path::new("/x/y"), Path::new("/a/b")), None);
     }
+
+    #[test]
+    fn mode_names_are_stable() {
+        assert_eq!(
+            [PatchMode::DryRun, PatchMode::Apply, PatchMode::Pr].map(PatchMode::as_str),
+            ["dry_run", "apply", "pr"]
+        );
+    }
+
+    #[test]
+    fn a_target_that_cannot_be_read_is_not_overwritten() {
+        let tmp = tmpdir("patch-unreadable");
+        fs::create_dir_all(tmp.join("docs.md")).unwrap();
+        let patch = FilePatch::new(
+            PathBuf::from("docs.md"),
+            "a\n".into(),
+            "b\n".into(),
+            "link_fix".into(),
+            RiskLevel::Low,
+        );
+        assert!(!patch.apply(Some(&tmp)));
+        assert!(tmp.join("docs.md").is_dir());
+    }
+
+    #[test]
+    fn absolute_paths_inside_the_repository_are_stored_relative() {
+        let tmp = tmpdir("patch-absolute");
+        fs::write(tmp.join("a.md"), "one\n").unwrap();
+        let mut patches = generator(&tmp);
+        let index = patches
+            .add_patch(&tmp.join("a.md"), "one\n", "two\n", "link_fix")
+            .unwrap();
+        assert_eq!(patches.patches[index].file_path, PathBuf::from("a.md"));
+    }
 }

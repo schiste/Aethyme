@@ -499,4 +499,37 @@ mod tests {
         assert!(py_islower("abc123"));
         assert!(!py_islower(""));
     }
+
+    #[test]
+    fn code_like_jsx_text_is_left_alone_and_a_bodiless_component_gets_no_hook() {
+        let tmp = tmpdir("i18n-no-brace");
+        let fixer = I18nScaffolder::new(&tmp);
+        assert_eq!(
+            fixer.fix(Path::new("A.tsx"), "<p>Snake_case_name</p>\n"),
+            None
+        );
+        // The only component has no brace after its head to put a hook in.
+        let fixed = fixer
+            .fix(
+                Path::new("A.tsx"),
+                "import x from 'y';\n<Input label=\"Save your work\" />\nconst A = () => null;\n",
+            )
+            .unwrap();
+        assert!(fixed.contains("{t(\"a.save_your_work\")}"), "{fixed}");
+        assert!(!fixed.contains("useTranslation();"), "{fixed}");
+    }
+
+    #[test]
+    fn the_report_skips_unreadable_translated_and_code_like_files() {
+        let tmp = tmpdir("i18n-report-skips");
+        fs::write(tmp.join("notes.md"), "<p>Plain prose here</p>\n").unwrap();
+        fs::write(tmp.join("binary.tsx"), [0xff_u8, 0xfe]).unwrap();
+        fs::write(
+            tmp.join("Done.tsx"),
+            "<h1>{t('done.title')}</h1>\n<p>Already handled here</p>\n",
+        )
+        .unwrap();
+        fs::write(tmp.join("Code.tsx"), "<p>Snake_case_name</p>\n").unwrap();
+        assert_eq!(I18nScaffolder::new(&tmp).find_hardcoded_strings(), vec![]);
+    }
 }

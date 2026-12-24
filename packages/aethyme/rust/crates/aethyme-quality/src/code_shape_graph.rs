@@ -464,4 +464,110 @@ mod tests {
         assert_eq!(graph.incomplete.len(), 1);
         assert!(graph.incomplete[0].contains("unresolved mapped alias"));
     }
+
+    fn graph(files: &[(&str, &str)], aliases: &[(&str, &str)]) -> Result<Graph, String> {
+        let sources = files
+            .iter()
+            .map(|(path, source)| (PathBuf::from(path), source.to_string()))
+            .collect();
+        let aliases = aliases
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        build(&sources, &[], &aliases)
+    }
+
+    fn edges<'a>(graph: &'a Graph, file: &str) -> Vec<&'a str> {
+        graph.edges[Path::new(file)]
+            .iter()
+            .map(|p| p.to_str().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn javascript_specifiers_resolve_like_the_compiler() {
+        let g = graph(
+            &[
+                (
+                    "src/a.tsx",
+                    "import './a'; import './b.js'; import type {T} from './t'; import {type U} from './u';\nrequire('./c'); require(name); require(); require(`./c`);\nimport '@/a'; import '@/self'; import 'node:fs'; import '../../outside';\n",
+                ),
+                ("src/b.ts", "export const b = 1;"),
+                ("src/c.jsx", "export const c = 1;"),
+                ("src/self.ts", "import '@/self';"),
+                ("src/t.ts", "export type T = string;"),
+                ("src/u.ts", "export type U = string;"),
+                ("notes.md", "ignored"),
+            ],
+            &[("@/", "src/")],
+        )
+        .unwrap();
+        assert_eq!(
+            edges(&g, "src/a.tsx"),
+            ["src/b.ts", "src/c.jsx", "src/self.ts"]
+        );
+        assert!(edges(&g, "src/self.ts").is_empty());
+        assert!(!g.edges.contains_key(Path::new("notes.md")));
+        assert_eq!(
+            g.incomplete,
+            [
+                "src/a.tsx: dynamic import cannot be resolved",
+                "src/a.tsx: unresolved relative import ../../outside",
+            ]
+        );
+        assert_eq!(resolve(Path::new("/abs"), &BTreeSet::new()), None);
+        assert_eq!(unquote("x"), None);
+    }
+
+    #[test]
+    fn python_imports_resolve_modules_names_and_relative_levels() {
+        let g = graph(
+            &[
+                (
+                    "pkg/a.py",
+                    "import pkg.b\nfrom . import c, a\nfrom .d import *\nfrom .missing import thing\nfrom ...far import x\nimport os, sys\nimport nowhere\nif TYPE_CHECKING:\n    import pkg.only_types\nelif True:\n    import pkg.e\nif typing.TYPE_CHECKING:\n    import pkg.only_types\n__import__('x')\ndef later():\n    import pkg.deferred\nimport pkg.a\n",
+                ),
+                ("pkg/b.py", "B = 1\n"),
+                ("pkg/c.py", "C = 1\n"),
+                ("pkg/d.py", "D = 1\n"),
+                ("pkg/e.py", "E = 1\n"),
+                ("pkg/only_types.py", "T = 1\n"),
+                ("pkg/deferred.py", "L = 1\n"),
+                ("pkg/__init__.py", ""),
+            ],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            edges(&g, "pkg/a.py"),
+            [
+                "pkg/__init__.py",
+                "pkg/b.py",
+                "pkg/c.py",
+                "pkg/d.py",
+                "pkg/e.py"
+            ]
+        );
+        for message in [
+            "pkg/a.py: dynamic Python import cannot be resolved",
+            "pkg/a.py: invalid relative import ...far",
+            "pkg/a.py: multiple Python imports require resolution",
+            "pkg/a.py: unresolved Python module nowhere",
+            "pkg/a.py: unresolved relative import .missing",
+        ] {
+            assert!(
+                g.incomplete.iter().any(|m| m == message),
+                "{message}: {:?}",
+                g.incomplete
+            );
+        }
+    }
+
+    #[test]
+    fn a_syntax_error_is_reported() {
+        assert_eq!(
+            graph(&[("a.ts", "function (")], &[]).unwrap_err(),
+            "could not parse a.ts"
+        );
+    }
 }

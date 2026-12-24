@@ -344,4 +344,40 @@ mod tests {
             out.ends_with("👍 **Good** - Address the warnings to improve agent effectiveness.\n")
         );
     }
+
+    #[test]
+    fn a_middling_score_reads_as_needs_improvement() {
+        let mut report = sample_report();
+        report.score = 60;
+        let markdown = format_markdown(&report);
+        assert!(markdown.contains("⚠️ **Needs Improvement** - Address blockers"));
+        assert!(
+            markdown.contains("## Overall Score: 60/100 ⚠️"),
+            "{markdown}"
+        );
+    }
+
+    #[test]
+    fn info_findings_and_a_failing_score_are_rendered() {
+        let mut report = sample_report();
+        report.add_finding(Finding {
+            detector: "i18n-gaps".to_string(),
+            severity: Severity::Info,
+            message: "a small thing".to_string(),
+            file_path: "a.tsx".to_string(),
+            line_number: None,
+            evidence: None,
+            suggestion: None,
+        });
+        report.score = 10;
+        let markdown = format_markdown(&report);
+        assert!(markdown.contains("## 🔵 Info"), "{markdown}");
+        assert!(markdown.contains("a small thing"));
+        assert!(
+            markdown.contains("## Overall Score: 10/100 🚨"),
+            "{markdown}"
+        );
+        assert!(markdown.contains("🚨 **Critical**"));
+        assert_eq!(Severity::Info.as_str(), "info");
+    }
 }

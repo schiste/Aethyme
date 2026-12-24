@@ -238,4 +238,38 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn detectors_skip_undecodable_empty_and_excluded_files() {
+        let root = crate::testsupport::tmpdir("detector-skips");
+        let suffixes = ["tsx", "ts", "js", "py", "md", "jsx", "vue"];
+        for folder in ["src/components", "src/api", "node_modules/pkg/api", "docs"] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+            for suffix in suffixes {
+                fs::write(root.join(folder).join(format!("empty.{suffix}")), "").unwrap();
+                fs::write(
+                    root.join(folder).join(format!("binary.{suffix}")),
+                    [0xff_u8],
+                )
+                .unwrap();
+            }
+        }
+        // Content every detector would report if it looked inside node_modules.
+        fs::write(
+            root.join("node_modules/pkg/api/bad.tsx"),
+            "// @generated\n<button>Create your account right now</button>\nconst a: any = 1;\nrouter.post('/x')\n",
+        )
+        .unwrap();
+        for detector in all_detectors() {
+            for finding in detector.detect(&root) {
+                assert!(
+                    !finding.file_path.contains("node_modules")
+                        && !finding.file_path.contains("empty.")
+                        && !finding.file_path.contains("binary."),
+                    "{}: {finding:?}",
+                    detector.name()
+                );
+            }
+        }
+    }
 }

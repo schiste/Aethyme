@@ -535,4 +535,84 @@ mod tests {
             assert_eq!(result.source_lines, 0);
         }
     }
+
+    fn counts(path: &str, source: &str) -> (usize, usize, usize) {
+        let m = measure(Path::new(path), source).unwrap();
+        (m.callables, m.exports, m.internal_callables)
+    }
+
+    #[test]
+    fn optional_chaining_counts_as_a_decision() {
+        let m = measure(Path::new("x.ts"), "function f(a) { return a?.b; }\n").unwrap();
+        assert_eq!(m.max_cyclomatic_complexity, 2);
+    }
+
+    #[test]
+    fn private_members_are_internal_even_on_an_exported_class() {
+        assert_eq!(
+            counts(
+                "x.ts",
+                "export class A {\n  #a() {}\n  private b() {}\n  protected c() {}\n  d() {}\n  field = 1;\n}\n"
+            ),
+            (4, 1, 3)
+        );
+    }
+
+    #[test]
+    fn default_star_and_assignment_exports() {
+        assert_eq!(
+            counts(
+                "x.ts",
+                "const a = () => 1;\nconst n = 1;\nexport default a;\n"
+            ),
+            (1, 1, 0)
+        );
+        assert_eq!(counts("x.ts", "export * from './other';\n"), (0, 1, 0));
+        assert_eq!(counts("x.ts", "export = thing;\n"), (0, 0, 0));
+    }
+
+    #[test]
+    fn python_all_is_followed_only_when_it_is_static() {
+        let body = "def a():\n    pass\n";
+        for (all, exports, internal) in [
+            ("__all__ = ['a'] + ['b']\n", 2, 0),
+            ("__all__ = ['a', name]\n", 1, 0),
+            ("__all__ = [b'a']\n", 1, 0),
+            ("__all__ = make()\n", 1, 0),
+            ("x: int\n__all__ = ()\n", 0, 1),
+            ("__all__ = ['a'] + other\n", 1, 0),
+        ] {
+            assert_eq!(
+                counts("x.py", &format!("{all}{body}")),
+                (1, exports, internal),
+                "{all}"
+            );
+        }
+    }
+
+    #[test]
+    fn decorated_python_definitions_are_counted() {
+        assert_eq!(
+            counts(
+                "x.py",
+                "@cache\ndef a():\n    pass\nclass B:\n    x = 1\n    @property\n    def c(self):\n        pass\n"
+            ),
+            (2, 2, 0)
+        );
+    }
+
+    #[test]
+    fn an_unsupported_extension_is_an_error() {
+        assert_eq!(
+            measure(Path::new("x.rs"), "").unwrap_err(),
+            "unsupported language: x.rs"
+        );
+    }
+
+    #[test]
+    fn boolean_operators_count_as_decisions() {
+        let source = "function f(a, b) { return a && b || a + 1; }\n";
+        let m = measure(Path::new("x.ts"), source).unwrap();
+        assert_eq!(m.max_cyclomatic_complexity, 3);
+    }
 }

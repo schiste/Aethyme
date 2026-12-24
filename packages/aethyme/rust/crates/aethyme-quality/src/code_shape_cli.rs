@@ -407,4 +407,156 @@ mod tests {
         assert_eq!(run(&enforce), 0);
         fs::remove_dir_all(root).unwrap();
     }
+
+    use crate::testsupport::{in_child, printed, tmpdir};
+
+    fn shape(flags: &[&str]) -> u8 {
+        run(&flags.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    fn repository(tag: &str, files: &[(&str, &str)]) -> PathBuf {
+        let root = tmpdir(tag);
+        for (path, content) in files {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        for args in [["init", "-q"], ["add", "-A"]] {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        root
+    }
+
+    #[test]
+    fn composition_roots_and_roles_are_not_behavior_files() {
+        for path in [
+            "apps/web/src/main.ts",
+            "apps/web/src/App.tsx",
+            "backend/manage.py",
+            "Agents/run.py",
+            "devops/a.py",
+            "scripts/a.ts",
+            "views_user.py",
+            "a.d.ts",
+            "types/a.ts",
+        ] {
+            assert!(!behavior(Path::new(path), &[]), "{path}");
+        }
+        assert!(!behavior(
+            Path::new("legacy/a.ts"),
+            &["legacy/".to_string()]
+        ));
+        assert!(!behavior(Path::new("a.ts"), &["a.ts".to_string()]));
+        assert!(behavior(Path::new("apps/web/src/order.ts"), &[]));
+        assert!(excluded(Path::new("a/test_x.py")) && excluded(Path::new("a/x.stories.tsx")));
+    }
+
+    #[test]
+    fn options_configuration_and_output_are_validated() {
+        let test = concat!(
+            module_path!(),
+            "::options_configuration_and_output_are_validated"
+        );
+        let child = in_child(
+            test,
+            |_| {},
+            "",
+            || {
+                let root = repository(
+                    "shape-options",
+                    &[(
+                        "src/a.ts",
+                        "import x from 'unknown'; export function go() { return x; }\n",
+                    )],
+                );
+                let repo = root.display().to_string();
+                let repo = repo.as_str();
+                let config = root.join("shape.toml");
+                let config_arg = config.display().to_string();
+                let with_config = |content: &str| {
+                    std::fs::write(&config, content).unwrap();
+                    shape(&["--repo", repo, "--config", &config_arg])
+                };
+                assert_eq!(shape(&["--help"]), 0);
+                assert_eq!(shape(&["--repo", repo, "-f", "md"]), 0);
+                assert_eq!(shape(&["--repo", repo, "--format", "json"]), 0);
+                assert_eq!(shape(&["--repo", repo, "--level", "warning"]), 0);
+                assert_eq!(
+                    shape(&["--repo", repo, "--level", "off", "--format", "json"]),
+                    0
+                );
+                assert_eq!(shape(&["--repo", repo, "--format", "xml"]), 2);
+                assert_eq!(shape(&["--repo", repo, "--level", "loud"]), 2);
+                assert_eq!(shape(&["--repo", repo, "--level"]), 2);
+                assert_eq!(shape(&["--bogus"]), 2);
+                assert_eq!(
+                    shape(&["--repo", repo, "--config", "/nonexistent-aq.toml"]),
+                    2
+                );
+                assert_eq!(with_config("not toml ="), 2);
+                for alias in ["'@' = 'src'", "'./' = 'src'", "'@/' = '../out'"] {
+                    assert_eq!(with_config(&format!("[aliases]\n{alias}\n")), 2, "{alias}");
+                }
+                assert_eq!(with_config("[aliases]\n'@/' = './src'\n"), 0);
+                assert_eq!(with_config("exclude = ['src']\n"), 0);
+                std::fs::create_dir_all(root.join(".aethyme/code-shape.toml")).unwrap();
+                assert_eq!(shape(&["--repo", repo]), 2);
+                let empty = repository("shape-empty", &[("README.md", "x\n")]);
+                assert_eq!(shape(&["--repo", &empty.display().to_string()]), 2);
+            },
+        );
+        if let Some(output) = child {
+            let (out, err) = printed(&output);
+            assert!(out.contains("Code shape: 1 behavior files;"), "{out}");
+            assert!(out.contains("analysis incomplete"), "{out}");
+            assert!(
+                out.contains("incomplete: src/a.ts: unresolved package or alias unknown"),
+                "{out}"
+            );
+            assert!(out.contains("Code shape: 0 behavior files;"), "{out}");
+            assert!(out.contains("\"level\": \"off\""), "{out}");
+            for message in [
+                "--format must be json or md",
+                "--level must be warning, error or off",
+                "--level requires a value",
+                "unknown option --bogus",
+                "cannot read /nonexistent-aq.toml",
+                "invalid ",
+                "invalid alias \"@\"",
+                "cannot read ",
+                "no eligible JavaScript, TypeScript or Python files found",
+            ] {
+                assert!(err.contains(message), "{message}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn incomplete_analysis_drops_dependency_findings_only() {
+        let root = repository(
+            "shape-incomplete",
+            &[
+                (
+                    "src/a.ts",
+                    "import './b'; import x from 'unknown'; export function go() {}\n",
+                ),
+                ("src/b.ts", "import './a'; export function back() {}\n"),
+            ],
+        );
+        let args = ["--repo".to_string(), root.display().to_string()];
+        let (report, _) = execute(&args).unwrap();
+        assert!(!report.complete && !report.findings.is_empty());
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|f| !f.violation.metric.starts_with("runtime_"))
+        );
+    }
 }

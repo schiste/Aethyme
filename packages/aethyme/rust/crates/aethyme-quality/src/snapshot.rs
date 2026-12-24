@@ -398,4 +398,82 @@ mod tests {
         drop(included);
         let _ = fs::remove_dir_all(&root);
     }
+
+    fn repository(tag: &str) -> PathBuf {
+        let root = crate::testsupport::tmpdir(tag);
+        git(&root, &["init", "-q"]);
+        root
+    }
+
+    fn error_of(root: &Path) -> String {
+        TrackedSnapshot::materialize(root).unwrap_err()
+    }
+
+    #[test]
+    fn a_directory_outside_git_and_a_damaged_index_are_errors() {
+        let plain = crate::testsupport::tmpdir("snapshot-no-git");
+        assert_eq!(
+            error_of(&plain),
+            "quality inspection requires a Git working tree"
+        );
+        let message = linguist_generated_paths(&plain, b"a\0").unwrap_err();
+        assert!(
+            message.starts_with("could not read generated-file attributes: "),
+            "{message}"
+        );
+
+        let damaged = repository("snapshot-damaged-index");
+        fs::write(damaged.join(".git/index"), "not an index").unwrap();
+        let message = error_of(&damaged);
+        assert!(
+            message.starts_with("could not list tracked files: "),
+            "{message}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deleted_and_linked_entries_are_counted_and_unreadable_ones_fail() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = repository("snapshot-entries");
+        fs::write(root.join("gone.md"), "g\n").unwrap();
+        fs::write(root.join("kept.md"), "k\n").unwrap();
+        std::os::unix::fs::symlink("kept.md", root.join("link.md")).unwrap();
+        git(&root, &["add", "-A"]);
+        fs::remove_file(root.join("gone.md")).unwrap();
+        let snapshot = TrackedSnapshot::materialize(&root).unwrap();
+        assert_eq!(snapshot.excluded_non_regular_count, 2);
+        assert_eq!(snapshot.relative_paths(), [PathBuf::from("kept.md")]);
+
+        let kept = root.join("kept.md");
+        fs::set_permissions(&kept, fs::Permissions::from_mode(0o000)).unwrap();
+        let message = error_of(&root);
+        fs::set_permissions(&kept, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            message.starts_with("could not read tracked file kept.md: "),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn an_index_entry_that_leaves_the_repository_is_not_read() {
+        let root = repository("snapshot-escape");
+        fs::create_dir_all(root.join("zz")).unwrap();
+        fs::write(root.join("zz/x"), "x\n").unwrap();
+        git(&root, &["add", "-A"]);
+        // git refuses to add such a path, but reads one from an edited index.
+        let mut index = fs::read(root.join(".git/index")).unwrap();
+        let at = index.windows(4).position(|w| w == b"zz/x").unwrap();
+        index[at..at + 4].copy_from_slice(b"../x");
+        fs::write(root.join(".git/index"), index).unwrap();
+        let snapshot = TrackedSnapshot::materialize_with(&root, GeneratedFiles::Include).unwrap();
+        assert_eq!(snapshot.excluded_non_regular_count, 1);
+        assert!(snapshot.relative_paths().is_empty());
+    }
+
+    #[test]
+    fn path_rules_ignore_non_name_components_and_know_generated_names() {
+        assert!(!is_vendored_path(Path::new("../src")));
+        assert!(is_generated(Path::new("api_pb2.py"), b""));
+    }
 }

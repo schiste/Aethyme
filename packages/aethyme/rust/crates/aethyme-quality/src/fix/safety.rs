@@ -819,4 +819,18 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn defaults_and_the_high_risk_label() {
+        let tmp = tmpdir("safety-defaults");
+        assert_eq!(RiskLevel::High.as_str(), "high");
+        let path = tmp.join("Cargo.lock");
+        touch(&path);
+        assert!(GeneratedFileDetector::default().is_generated(&path));
+        assert!(
+            SafetyEngine::default()
+                .assess_risk(&path, "link_fix")
+                .is_err()
+        );
+    }
 }

@@ -269,4 +269,17 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn a_docstring_after_the_decorator_documents_the_route() {
+        let repo = tmpdir("routes-docstring-below");
+        std::fs::write(
+            repo.join("routes.py"),
+            "@router.get(\"/a\")\ndef a():\n    \"\"\"Return a.\"\"\"\n    return 1\n\n\n\n\n\n\n\n\n\n@router.get(\"/b\")\ndef b():\n    return 2\n\n\n\n\n\n",
+        )
+        .unwrap();
+        let findings = RouteCoverageDetector.detect(&repo);
+        // Only the second route, which has no docstring, is reported.
+        assert_eq!(findings.len(), 1, "{findings:?}");
+    }
 }
