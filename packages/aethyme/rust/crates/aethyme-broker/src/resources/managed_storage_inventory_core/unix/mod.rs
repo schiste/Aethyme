@@ -26,14 +26,14 @@ pub(in crate::resources) struct InventoryScan<'a> {
     finished: bool,
 }
 
-pub(super) struct TreeScanner {
-    pub(super) device: u64,
-    pub(super) limits: ScanLimits,
-    pub(super) deadline: Instant,
-    pub(super) entry_count: usize,
-    pub(super) pending_entries: usize,
-    pub(super) allocated_bytes: u64,
-    pub(super) seen_inodes: HashSet<(u64, u64)>,
-    pub(super) digest: Sha256,
-    pub(super) frames: Vec<DirectoryFrame>,
+struct TreeScanner {
+    device: u64,
+    limits: ScanLimits,
+    deadline: Instant,
+    entry_count: usize,
+    pending_entries: usize,
+    allocated_bytes: u64,
+    seen_inodes: HashSet<(u64, u64)>,
+    digest: Sha256,
+    frames: Vec<DirectoryFrame>,
 }
