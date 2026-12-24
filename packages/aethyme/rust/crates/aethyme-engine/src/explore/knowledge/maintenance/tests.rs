@@ -1,4 +1,5 @@
 use super::*;
+mod selections;
 
 #[test]
 fn no_implicit_clearance() {
