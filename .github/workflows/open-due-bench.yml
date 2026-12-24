@@ -1,0 +1,46 @@
+name: Temporary open due-check benchmark
+
+on:
+  push:
+    branches: [agent/stop-ordinary-commands-paying-for-cleanu]
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/packages/aethyme/rust/target
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: packages/aethyme/rust
+      - name: Build before and after
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/base" 4e5e125427fb
+          for side in before after; do
+            tree="$GITHUB_WORKSPACE"
+            [ "$side" = before ] && tree="$RUNNER_TEMP/base"
+            cargo build --locked --release --manifest-path "$tree/packages/aethyme/rust/Cargo.toml" \
+              -p aethyme-cli --bin aethyme -p aethyme-engine
+            mkdir -p "$HOME/bins/$side"
+            cp "$CARGO_TARGET_DIR/release/aethyme" "$CARGO_TARGET_DIR/release/aethyme-engine-cli" "$HOME/bins/$side/"
+          done
+      - name: Measure
+        run: |
+          set -euo pipefail
+          for round in 1 2; do
+            for side in before after; do
+              python3 -I .github/open_due_bench/bench.py "$side-$round" "$HOME/bins/$side/aethyme" "$HOME/bench/$side-$round"
+            done
+          done
