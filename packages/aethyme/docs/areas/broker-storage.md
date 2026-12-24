@@ -6,7 +6,7 @@ Last Updated: 2026-12-24
 
 The storage ledger gives a top-level entry a class only by an exact name or
 pattern in the kind of root that creates it; do not loosen a match to sweep
-leftovers, because anything unmatched must stay listed and undeleted.
+leftovers: anything unmatched must stay listed and undeleted.
 
 Area: `aethyme-broker/src/storage_ledger.rs`, `storage_ledger/`.
 
@@ -22,8 +22,8 @@ Detail: `storage_ledger.rs`, `storage_ledger/evict.rs`.
 ## The producer marker
 
 A managed-artifact producer's marker is deliberately not removed on drop,
-because a crashed producer may leave children writing after its lock closes; do
-not add cleanup that treats a free lock alone as proof of idleness.
+because a crashed producer may leave children writing after its lock closes; add
+no cleanup that treats a free lock alone as proof of idleness.
 
 Area: `aethyme-broker/src/artifact_use.rs`.
 

@@ -6,7 +6,7 @@ Last Updated: 2026-12-24
 
 `broker push` authorization and the freshening settings are read from the
 default branch's committed config, so editing `.aethyme/config.toml` on a
-session branch or in a worktree does not change what that session may do.
+session branch or in a worktree does not change what it may do.
 
 Area: `aethyme-broker/src/session_push.rs`, `session_freshen.rs`.
 
