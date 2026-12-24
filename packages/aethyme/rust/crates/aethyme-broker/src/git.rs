@@ -6785,6 +6785,7 @@ impl GitRepo {
             "--no-prune",
             "--no-recurse-submodules",
             "--no-auto-gc",
+            "--no-write-commit-graph",
             "--quiet",
             remote,
             refspec.as_str(),
@@ -8669,6 +8670,7 @@ impl GitRepo {
                 "fetch",
                 "--quiet",
                 "--no-tags",
+                "--no-write-commit-graph",
                 "--no-recurse-submodules",
                 "--depth=1",
                 "--",
@@ -9738,7 +9740,10 @@ impl GitRepo {
     /// by broker repair to apply the same no-network path written into
     /// `.aethyme/broker-action-required.md`.
     pub fn fetch_local_commit(&self, commit: &str) -> Result<(), GitError> {
-        run_git(&self.root, &["fetch", ".", commit])?;
+        run_git(
+            &self.root,
+            &["fetch", "--no-write-commit-graph", ".", commit],
+        )?;
         Ok(())
     }
 
@@ -9769,7 +9774,14 @@ impl GitRepo {
     ) -> Result<(), GitError> {
         let _span = crate::phase_telemetry::span("git_fetch");
         let refspec = format!("refs/heads/{branch}:refs/remotes/{remote}/{branch}");
-        let args = ["fetch", "--no-tags", "--quiet", remote, refspec.as_str()];
+        let args = [
+            "fetch",
+            "--no-tags",
+            "--no-write-commit-graph",
+            "--quiet",
+            remote,
+            refspec.as_str(),
+        ];
         let mut command = git_command();
         command.args(args).current_dir(&self.root);
         run_git_command(command, &args, budget)?;

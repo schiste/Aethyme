@@ -281,6 +281,7 @@ fn upgrade_proposal_fetches_only_the_pinned_commit_without_changing_the_plan() {
             serde_json::json!("--quiet"),
             serde_json::json!("--depth=1"),
             serde_json::json!("--no-tags"),
+            serde_json::json!("--no-write-commit-graph"),
             serde_json::json!("--no-recurse-submodules"),
             serde_json::json!("--"),
             // The implementation canonicalizes the local repository before
