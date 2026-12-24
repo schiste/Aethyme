@@ -238,6 +238,25 @@ jobs:
             cargo build --locked -p aethyme-contract-check
           fi
 
+  # GitHub cancels a job that waited 15 minutes for a runner. This starts the
+  # workflow that reruns it. A `workflow_run` trigger there cannot: release.yml
+  # dispatches this workflow with GITHUB_TOKEN, and GitHub sends no such event
+  # for those runs. The script waits for this run to finish and decides.
+  rerun-unstarted:
+    name: Rerun platform jobs without a runner
+    needs: [warm-release-platform]
+    if: ${{ always() && github.run_attempt == 1 && contains(fromJSON('["cancelled", "failure"]'), needs.warm-release-platform.result) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Start the rerun workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF_NAME: ${{ github.ref_name }}
+        run: gh workflow run rerun-unstarted-jobs.yml --repo "$GITHUB_REPOSITORY" --ref "$REF_NAME" -f run_id="$GITHUB_RUN_ID"
+
   # The workspace-suite build of OSS CI: its dependency cache and its
   # incremental state (about 150 s of the 190 s build are the workspace crates).
   warm-tests:
