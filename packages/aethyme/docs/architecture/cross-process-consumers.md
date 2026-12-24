@@ -3708,7 +3708,8 @@ Changed 2026-12-24 (short install lane). A second host capacity pool,
 takes a preparation whose latest finished run with the same input digest
 succeeded with under 30 seconds of step time, read from the records in
 `.aethyme/run/preparation`. It is tried without waiting; otherwise the request
-queues in `aethyme-prepare-installs` as before. A nested preparation reuses a
+queues in `aethyme-prepare-installs` as before. Critical memory pressure closes
+it (counter `install_slot_short_lane_closed_by_memory`). A nested preparation reuses a
 slot of either pool, and a lost lease is replaced in its own pool. Older
 binaries do not know the pool: they never use it, and a nested older binary
 under a short-lane parent takes an ordinary slot. Output contract (additive):

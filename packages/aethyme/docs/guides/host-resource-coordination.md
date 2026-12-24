@@ -598,8 +598,8 @@ The lane is tried without waiting. When it is taken, the preparation queues in
 the ordinary pool as it would without the lane, and keeps that place even if
 the lane frees first. An install that turns out long in the lane runs to the
 end, and its recorded time sends the next one to the ordinary pool. The lane
-follows memory pressure, but pressure never takes a pool below one unit, so it
-stays open. `install_slot.lane` is `short` or `ordinary`, with `limit_source`
+is closed at critical memory pressure, where the host runs one install at a
+time (counter `install_slot_short_lane_closed_by_memory`). `install_slot.lane` is `short` or `ordinary`, with `limit_source`
 `short_lane` in the lane; phase telemetry records
 `install_slot_short_lane_admitted`, `install_slot_short_lane_fallback` and the
 span `install_lane_history`.

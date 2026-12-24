@@ -7,6 +7,7 @@ use super::super::{
 };
 use super::InstallLane;
 use crate::HostResourceCoordinator;
+use crate::resources::{MEMORY_ADMISSION_OVERRIDE, MemoryAdmission};
 
 fn host_with_one_ordinary_slot() -> tempfile::TempDir {
     let host = tempfile::tempdir().unwrap();
@@ -24,7 +25,19 @@ fn acquire(
     known_short: bool,
     parent: Option<&str>,
 ) -> Result<(InstallSlot, InstallSlotReport), InstallSlotError> {
-    acquire_install_slot(
+    acquire_at(MemoryAdmission::Normal, host, session, known_short, parent)
+}
+
+/// Scripts the memory pressure, so the host's own cannot change a result.
+fn acquire_at(
+    memory: MemoryAdmission,
+    host: &Path,
+    session: i64,
+    known_short: bool,
+    parent: Option<&str>,
+) -> Result<(InstallSlot, InstallSlotReport), InstallSlotError> {
+    MEMORY_ADMISSION_OVERRIDE.with(|cell| cell.set(Some(memory)));
+    let acquired = acquire_install_slot(
         &host.join("host-resources.sqlite3"),
         Some(host),
         "repository",
@@ -34,7 +47,19 @@ fn acquire(
         parent,
         known_short,
         || Ok(()),
-    )
+    );
+    MEMORY_ADMISSION_OVERRIDE.with(|cell| cell.set(None));
+    acquired
+}
+
+#[test]
+fn critical_memory_pressure_closes_the_lane() {
+    let host = host_with_one_ordinary_slot();
+    let host = host.path();
+    let (_long, _) = acquire(host, 1, false, None).unwrap();
+    assert!(acquire_at(MemoryAdmission::Critical, host, 2, true, None).is_err());
+    let (_short, report) = acquire_at(MemoryAdmission::Warning, host, 3, true, None).unwrap();
+    assert_eq!(report.lane, InstallLane::Short);
 }
 
 #[test]

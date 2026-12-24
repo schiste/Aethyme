@@ -13,8 +13,9 @@
 //! even if the lane frees first. An install that runs long in the lane is
 //! left to finish; its recorded time sends the next one to the ordinary pool.
 //!
-//! The lane follows memory pressure like the ordinary pool, but pressure
-//! never takes a pool below one unit, so the lane's one unit stays.
+//! Pressure never takes a pool below one unit, so a second pool would allow
+//! two installs at critical memory pressure, where the host should run one.
+//! The lane is therefore closed at critical pressure.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -25,6 +26,7 @@ use super::{
     INSTALL_POOL, InstallCapSource, InstallSlot, InstallSlotReport, InstallSlotRequest,
     install_holders, install_slot_request,
 };
+use crate::resources::{MemoryAdmission, memory_admission_for};
 use crate::{HostResourceCoordinator, HostResourceKind, HostResourceRequest};
 
 /// The host capacity pool of the short lane.
@@ -83,6 +85,10 @@ pub(super) fn try_short_lane(
         worktree,
         SHORT_INSTALL_LIMIT,
     ));
+    if memory_admission_for(&request) == MemoryAdmission::Critical {
+        crate::phase_telemetry::add("install_slot_short_lane_closed_by_memory", Duration::ZERO);
+        return None;
+    }
     let admitted = HostResourceCoordinator::open(resource_db_path).and_then(|mut coordinator| {
         let grant = coordinator.acquire_with_wait(&request, Duration::ZERO, |_| {})?;
         Ok((coordinator, grant))
