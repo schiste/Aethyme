@@ -76,10 +76,13 @@ fn language_errors_say_whether_parsing_or_a_node_failed() {
 }
 
 #[test]
-fn the_default_registry_parses_the_four_languages() {
+fn the_default_registry_parses_five_languages() {
     let registry = default_registry();
     let languages: Vec<&str> = registry.languages().collect();
-    assert_eq!(languages, ["php", "python", "rust", "typescript"]);
+    assert_eq!(
+        languages,
+        ["javascript", "php", "python", "rust", "typescript"]
+    );
     for language in languages {
         assert_eq!(registry.get(language).unwrap().language(), language);
         assert!(registry.parser_for(language).is_some(), "{language}");

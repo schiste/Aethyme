@@ -63,5 +63,7 @@ mod rust_indexer;
 mod surface_flow_indexer;
 #[path = "surface_rules.rs"]
 mod surface_rules;
+#[path = "symbol_forms.rs"]
+mod symbol_forms;
 #[path = "typescript_indexer.rs"]
 mod typescript_indexer;
