@@ -31,7 +31,7 @@ jobs:
           }
           build "$RUNNER_TEMP/before" before
           build "$PWD" after
-          python3 .github/tmp-knowledge-speed/measure.py \
+          PYTHONDONTWRITEBYTECODE=1 python3 .github/tmp-knowledge-speed/measure.py \
             "$RUNNER_TEMP/target-before/release/aethyme" \
             "$RUNNER_TEMP/target-after/release/aethyme" 40 5
           for round in 1 2; do
