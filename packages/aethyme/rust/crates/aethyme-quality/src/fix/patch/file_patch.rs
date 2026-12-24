@@ -2,6 +2,7 @@
 
 use super::super::safety::RiskLevel;
 use super::{FilePatch, PatchSummary, contained};
+use crate::nofollow;
 use std::path::{Path, PathBuf};
 
 impl FilePatch {
@@ -72,7 +73,7 @@ impl FilePatch {
         let Some(target) = contained::resolve(repo_path, &self.file_path) else {
             return false;
         };
-        let current = match contained::read(&target) {
+        let current = match nofollow::read(&target) {
             Ok(current) => current,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(_) => return false,
@@ -84,6 +85,6 @@ impl FilePatch {
         if current != self.original_content {
             return false;
         }
-        contained::write(&target, &self.new_content).is_ok()
+        nofollow::write(&target, &self.new_content).is_ok()
     }
 }

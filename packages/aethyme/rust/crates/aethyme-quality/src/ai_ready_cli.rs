@@ -219,7 +219,11 @@ fn emit_reports(args: &Args, report: &ScorecardReport) -> Option<u8> {
                 .clone()
                 .unwrap_or_else(|| "scorecard-report".to_string());
             let json_path = with_py_suffix(&output_base, ".json");
-            if let Err(e) = std::fs::write(&json_path, &json_output) {
+            let written = match &args.output {
+                Some(_) => std::fs::write(&json_path, &json_output),
+                None => crate::nofollow::write_default_report(&json_path, &json_output),
+            };
+            if let Err(e) = written {
                 eprintln!("Error during scan: {e}");
                 return Some(2);
             }
@@ -244,7 +248,11 @@ fn emit_reports(args: &Args, report: &ScorecardReport) -> Option<u8> {
                 .clone()
                 .unwrap_or_else(|| "scorecard-report".to_string());
             let md_path = with_py_suffix(&output_base, ".md");
-            if let Err(e) = std::fs::write(&md_path, &md_output) {
+            let written = match &args.output {
+                Some(_) => std::fs::write(&md_path, &md_output),
+                None => crate::nofollow::write_default_report(&md_path, &md_output),
+            };
+            if let Err(e) = written {
                 eprintln!("Error during scan: {e}");
                 return Some(2);
             }
@@ -421,6 +429,52 @@ mod tests {
                 "{err}"
             );
             assert!(err.contains("Error during scan: "), "{err}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn default_report_names_do_not_write_through_links() {
+        let test = concat!(
+            module_path!(),
+            "::default_report_names_do_not_write_through_links"
+        );
+        let child = in_child(
+            test,
+            |_| {},
+            "",
+            || {
+                let tmp = tmpdir("ai-ready-links");
+                let repo = build_good_scorecard_repo(&tmp).display().to_string();
+                let repo = format!("--repo={repo}");
+                let outside = tmp.join("outside.txt");
+                std::fs::write(&outside, "keep").unwrap();
+                let work = tmp.join("work");
+                std::fs::create_dir(&work).unwrap();
+                std::env::set_current_dir(&work).unwrap();
+                for name in ["scorecard-report.json", "scorecard-report.md"] {
+                    std::os::unix::fs::symlink(&outside, work.join(name)).unwrap();
+                    assert_eq!(scorecard(&[&repo, "--format=both"]), 2, "{name}");
+                    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+                    std::fs::remove_file(work.join(name)).unwrap();
+                }
+                // Without links the default names are written, twice over.
+                for _ in 0..2 {
+                    assert_eq!(scorecard(&[&repo, "--format=both"]), 0);
+                }
+                assert!(work.join("scorecard-report.json").is_file());
+                assert!(work.join("scorecard-report.md").is_file());
+                // A path the caller chose is still followed.
+                std::os::unix::fs::symlink(&outside, work.join("mine.md")).unwrap();
+                assert_eq!(scorecard(&[&repo, "--format=both", "--output=mine"]), 0);
+                assert_ne!(std::fs::read_to_string(&outside).unwrap(), "keep");
+            },
+        );
+        if let Some(output) = child {
+            let (_, err) = printed(&output);
+            for name in ["scorecard-report.json", "scorecard-report.md"] {
+                assert!(err.contains(&format!("{name} is a symbolic link")), "{err}");
+            }
         }
     }
 
