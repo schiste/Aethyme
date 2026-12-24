@@ -4,6 +4,12 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [Unreleased]
+
+### Added
+
+- **A repository can require your approval before its environment commands run.** Set `[environments] require_approval = true` in `.aethyme/config.toml`, then approve them with `aethyme broker advanced trust`. It is off by default, and nothing changes without it. Approval covers the command text, not the scripts it calls.
+
 ## [0.8.289] - 2026-12-24
 
 The code graph no longer invents links, a repository can hold up to 512 knowledge records, and Intel Macs no longer get a release build.

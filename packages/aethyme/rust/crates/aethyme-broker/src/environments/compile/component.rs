@@ -4,7 +4,7 @@ use super::{CompiledComponent, ComponentCommands, DEFAULT_STOP_GRACE_SECONDS};
 use crate::environments::spec::{ComponentSpec, EnvironmentsFile, Runtime};
 use crate::environments::validate::declared_engine;
 
-pub(super) fn compile_component(
+pub(crate) fn compile_component(
     file: &EnvironmentsFile,
     component: &ComponentSpec,
 ) -> CompiledComponent {
@@ -35,6 +35,7 @@ pub(super) fn compile_component(
             .collect(),
         routed: component.routed(),
         env: component.env.clone(),
+        injected_env: Default::default(),
         pass_env: component.pass_env.clone(),
         stop_grace_seconds: component
             .stop_grace_seconds
