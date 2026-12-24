@@ -350,10 +350,7 @@ fn detail_and_depth_set_the_caps() {
     assert_eq!(at(0).max_text_line_refs, 0);
     assert_eq!(at(0).max_filename_hints, 0);
     assert_eq!(at(0).max_callsite_results, 0);
-    assert_eq!(
-        at(1).max_filename_hints,
-        2.min(base.max_filename_hints.max(2))
-    );
+    assert_eq!(at(1).max_filename_hints, 2);
     assert_eq!(at(1).max_callsite_symbols, 0);
     assert_eq!(at(2).max_text_line_refs, 4);
     assert_eq!(at(2).max_callsite_symbols, base.max_callsite_symbols);
