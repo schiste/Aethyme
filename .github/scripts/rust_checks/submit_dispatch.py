@@ -1,13 +1,19 @@
 import re
 
 
+def tree(files, module):
+    """The module's file and every file split out of it."""
+    return [(p, data) for p, data in sorted(files.items())
+            if p == module + ".rs" or p.startswith(module + "/")]
+
+
 def audit(files):
     path = "aethyme-broker/src/cli/mod.rs"
     if re.search(rb"\b(\w+)\.is_some\(\)\s*=>\s*\{[^{}]{0,180}\b\1\.(?:unwrap|expect)\(", files.get(path,b"")):
         yield f"{path}: bind the validated command payload in dispatch"
-    path = "aethyme-broker/src/gates.rs"
-    if b"let _ = std::fs::write(&log_path" in files.get(path,b""):
-        yield f"{path}: report failed gate log writes"
+    for path, data in tree(files, "aethyme-broker/src/gates"):
+        if b"let _ = std::fs::write(&log_path" in data:
+            yield f"{path}: report failed gate log writes"
 
 
 def self_test():
@@ -18,3 +24,6 @@ def self_test():
             raise SystemExit(f"Unchecked submit operation accepted in {path}")
         if list(audit({path: b"SubmitMode::Batch(request) => run(request)?"})):
             raise SystemExit("Typed submit dispatch rejected")
+    child = "aethyme-broker/src/gates/run_captured.rs"
+    if not list(audit({child: b"let _ = std::fs::write(&log_path, data);"})):
+        raise SystemExit("Unreported gate log write in a child module accepted")
