@@ -13,8 +13,11 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
-use aethyme_enhance::deploy::{deploy, is_ok, verify, DeployAction, SETTINGS_FILE, TARGETS};
+use aethyme_enhance::deploy::{
+    deploy, is_ok, verify, DeployAction, PolicyProvenance, SETTINGS_FILE, TARGETS,
+};
 use aethyme_enhance::onboarding::ONBOARDING_JSON_PATH;
+use aethyme_enhance::pyjson::Value;
 use aethyme_enhance::AGENTS_OVERRIDE_PATH;
 
 struct Fixture(PathBuf);
@@ -499,4 +502,55 @@ fn verification_distinguishes_a_broken_settings_file_from_a_missing_hook() {
     repo.write(SETTINGS_FILE, "{}\n");
     let unwired = hook(&repo);
     assert!(!unwired.exists && !unwired.matches_canonical);
+}
+
+#[test]
+fn an_override_that_only_repeats_generated_guidance_is_removed() {
+    let repo = rust_repo("stale-override");
+    deploy(repo.path(), false).unwrap();
+    let generated = repo.read("AGENTS.md");
+    let override_of = |extra: &str| {
+        let quoted = aethyme_enhance::pyjson::dumps_compact(&Value::str(generated.clone()));
+        format!("{{\"maintainer_markdown\": {quoted}{extra}}}\n")
+    };
+
+    repo.write(AGENTS_OVERRIDE_PATH, &override_of(""));
+    let actions = deploy(repo.path(), false).unwrap();
+    assert_eq!(action(&actions, AGENTS_OVERRIDE_PATH), "updated");
+    assert!(!repo.path().join(AGENTS_OVERRIDE_PATH).exists());
+
+    // Anything else the owner set stays.
+    repo.write(
+        AGENTS_OVERRIDE_PATH,
+        &override_of(", \"repo_summary\": \"Ours.\""),
+    );
+    deploy(repo.path(), false).unwrap();
+    let kept = repo.read(AGENTS_OVERRIDE_PATH);
+    assert!(kept.contains("Ours."), "{kept}");
+    assert!(!kept.contains("maintainer_markdown"), "{kept}");
+}
+
+#[test]
+fn hand_written_guidance_is_moved_into_the_override() {
+    let repo = rust_repo("legacy");
+    repo.write("AGENTS.md", "# Mine\n\nRun make first.\n");
+    let results = verify(repo.path()).unwrap();
+    let agents = results
+        .iter()
+        .find(|result| result.relative_path == "AGENTS.md")
+        .unwrap();
+    assert_eq!(agents.policy_provenance, Some(PolicyProvenance::Unmanaged));
+
+    let actions = deploy(repo.path(), false).unwrap();
+    assert_eq!(action(&actions, AGENTS_OVERRIDE_PATH), "created");
+    assert!(repo.read(AGENTS_OVERRIDE_PATH).contains("Run make first."));
+    assert!(repo.read("AGENTS.md").contains("Run make first."));
+
+    // A second hand-written document is appended, not substituted.
+    repo.write("AGENTS.md", "Then run tests.\n");
+    let actions = deploy(repo.path(), false).unwrap();
+    assert_eq!(action(&actions, AGENTS_OVERRIDE_PATH), "updated");
+    let kept = repo.read(AGENTS_OVERRIDE_PATH);
+    assert!(kept.contains("Run make first."), "{kept}");
+    assert!(kept.contains("Then run tests."), "{kept}");
 }
