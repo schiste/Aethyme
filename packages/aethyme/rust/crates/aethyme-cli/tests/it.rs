@@ -27,6 +27,9 @@ mod ai_ready_cli;
 mod autofix_cli;
 #[path = "branches_audit_cli.rs"]
 mod branches_audit_cli;
+#[cfg(unix)]
+#[path = "branches_audit_edge_cli.rs"]
+mod branches_audit_edge_cli;
 #[path = "certify_git_shim.rs"]
 mod certify_git_shim;
 #[path = "certify_read_only.rs"]
