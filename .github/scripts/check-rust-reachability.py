@@ -87,12 +87,15 @@ def audit(files):
     for path, config in manifests.items():
         crate = path.split("/")[0] + "/"
         sources = {p: s for p, s in rust.items() if p.startswith(crate)}
-        # Some binaries compile sibling crates' source modules directly.
-        for p, data in list(sources.items()):
+        # Some binaries compile sibling crates' source modules directly, and
+        # such a module may name its own children by path.
+        pending = list(sources.items())
+        for p, data in pending:
             for relative in PATH.findall(data):
                 target = os.path.normpath(os.path.join(os.path.dirname(p), os.fsdecode(relative)))
-                if target in rust:
+                if target in rust and target not in sources:
                     sources[target] = rust[target]
+                    pending.append((target, rust[target]))
         code = b"\n".join(sorted(sources.values(), key=len))
         for name in redundant_dev_dependencies(config):
             yield f"{path}: redundant dev-dependency {name}"
@@ -122,6 +125,15 @@ def audit(files):
 
 
 def self_test():
+    nested = {"a/Cargo.toml": b'[package]\nname = "a"\n[dependencies]\ndep = "1"\n',
+              "a/src/main.rs": b'#[path = "../../b/src/m.rs"]\nmod m;',
+              "b/src/m.rs": b'#[path = "m/child.rs"]\nmod child;',
+              "b/src/m/child.rs": b"dep::call();"}
+    if list(audit(nested)):
+        raise SystemExit("A dependency used by a sibling module's child was reported unused")
+    nested["b/src/m/child.rs"] = b""
+    if not list(audit(nested)):
+        raise SystemExit("An unused dependency was accepted")
     if not list(audit({"aethyme-enhance/src/pyjson.rs": b"(offset << 10) as u32"})):
         raise SystemExit("Late surrogate widening was accepted")
     if not list(audit({"aethyme-enhance/src/pyjson/parse/scalars.rs": b"(offset << 10) as u32"})):

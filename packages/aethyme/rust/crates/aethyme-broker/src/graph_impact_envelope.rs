@@ -24,12 +24,18 @@
 //! - **Locators.** The repository root path and free-text explanations are
 //!   left out: they are locators and may expose local paths, not identity.
 
+use crate::graph_impact::{GraphImpactContractStatus, GraphImpactReport};
 use aethyme_contracts::experimental_v0::analysis::{
     AnalysisEnvelope, Coverage, Freshness, Limits, Operation, Outcome, ProfileRef, Subject,
 };
 use aethyme_contracts::experimental_v0::canonical_json::{Object, Value};
 
-use crate::graph_impact::{GraphImpactContractStatus, GraphImpactReport};
+mod values;
+
+use values::integer;
+use values::object;
+use values::strings;
+use values::text;
 
 /// Why a report cannot be presented through the envelope.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -167,28 +173,6 @@ fn is_lower_hex(text: &str, lengths: &[usize]) -> bool {
         && text
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-fn text(value: &str) -> Value {
-    Value::String(value.to_string())
-}
-
-fn strings(values: &[String]) -> Value {
-    Value::Array(values.iter().map(|value| text(value)).collect())
-}
-
-fn integer(value: usize) -> Value {
-    // Budgets are bounded by GRAPH_IMPACT_MAX_BUDGET, far inside the
-    // profile's safe integer range.
-    Value::Integer(i64::try_from(value).expect("impact limits are small"))
-}
-
-fn object(members: impl IntoIterator<Item = (&'static str, Value)>) -> Value {
-    let members = members
-        .into_iter()
-        .map(|(key, value)| (key.to_string(), value))
-        .collect();
-    Value::Object(Object::new(members).expect("distinct keys"))
 }
 
 #[cfg(test)]

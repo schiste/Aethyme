@@ -57,12 +57,84 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+#[path = "contract_check/args.rs"]
+mod args;
+#[path = "contract_check/command.rs"]
+mod command;
+#[path = "contract_check/consumers.rs"]
+mod consumers;
+#[path = "contract_check/decision.rs"]
+mod decision;
+#[path = "contract_check/diff.rs"]
+mod diff;
+#[path = "contract_check/diff_walk.rs"]
+mod diff_walk;
+#[path = "contract_check/judging.rs"]
+mod judging;
+#[path = "contract_check/justification.rs"]
+mod justification;
+#[path = "contract_check/lexing.rs"]
+mod lexing;
+#[path = "contract_check/matcher.rs"]
+mod matcher;
+#[path = "contract_check/pr_lookup.rs"]
+mod pr_lookup;
+#[path = "contract_check/pr_sources.rs"]
+mod pr_sources;
+#[path = "contract_check/symbols.rs"]
+mod symbols;
+#[path = "contract_check/touched.rs"]
+mod touched;
+#[path = "contract_check/verdict.rs"]
+mod verdict;
+
+use args::commit_message_source;
+use args::parse_args;
+use args::repo_root;
+use args::text_consumer_checks;
+pub use command::run;
+pub use consumers::find_text_consumer_violations;
+use decision::preflight_decision_after_scan;
+#[cfg(test)]
+use decision::validate_submit_decision;
+use diff::read_diff_between;
+use diff::read_requested_diff;
+use diff_walk::visit_changed_lines;
+use diff_walk::visit_diff_filepairs;
+pub use judging::judge;
+#[cfg(test)]
+use justification::commit_line_decisions;
+pub use justification::parse_contract_decision;
+pub use justification::parse_contract_justification;
+use lexing::expect;
+use lexing::expect_checked;
+use lexing::skip_ws;
+#[cfg(test)]
+use matcher::build_literal_fallback;
+use matcher::build_symbol_matcher;
+#[cfg(test)]
+#[cfg(test)]
+use matcher::literal_symbol_matches;
+pub use pr_lookup::associated_pull_requests;
+use pr_sources::associated_pull_request_sources;
+pub use symbols::extract_tracked_symbols;
+#[cfg(test)]
+use symbols::inline_code_tokens;
+pub use touched::find_touched_symbols;
+#[cfg(test)]
+use touched::find_touched_symbols_by_filepair;
+#[cfg(test)]
+use touched::find_touched_symbols_with_limit;
+pub use verdict::decide;
+pub use verdict::failure_message;
+
 /// Tokens shorter than this are too noisy to track (`a`, `it`, `of`).
 const MIN_SYMBOL_LEN: usize = 4;
 
 /// Bound literal source bytes and the borrowed matcher index for one contract
 /// scan. A larger registry fails as an unknown scan, never clean.
 const MAX_SYMBOL_PATTERN_BYTES: usize = 4 * 1024 * 1024;
+
 const MAX_SYMBOL_SET_SIZE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Path of the consumers registry, relative to the repository root.
@@ -129,147 +201,6 @@ struct Args {
     consumers_doc: Option<PathBuf>,
 }
 
-/// Run the check. `args` excludes the leading `check-contract` word.
-pub fn run(args: &[String]) -> u8 {
-    let parsed = match parse_args(args) {
-        Ok(Some(parsed)) => parsed,
-        Ok(None) => {
-            print!("{USAGE}");
-            return 0;
-        }
-        Err(message) => {
-            eprintln!("ERROR: {message}");
-            eprint!("{USAGE}");
-            return 2;
-        }
-    };
-
-    let repo_root = match repo_root() {
-        Ok(root) => root,
-        Err(message) => {
-            eprintln!("ERROR: {message}");
-            return 2;
-        }
-    };
-
-    let consumers_doc = parsed
-        .consumers_doc
-        .clone()
-        .unwrap_or_else(|| repo_root.join(DEFAULT_CONSUMERS_DOC));
-    let doc_text = match std::fs::read_to_string(&consumers_doc) {
-        Ok(text) => text,
-        Err(_) => {
-            eprintln!(
-                "ERROR: {} not found — cannot determine tracked symbols.",
-                consumers_doc.display()
-            );
-            return 2;
-        }
-    };
-    let tracked = extract_tracked_symbols(&doc_text);
-    if tracked.is_empty() {
-        eprintln!(
-            "ERROR: no tracked symbols extracted from consumers doc — \
-             the doc may be empty or malformed."
-        );
-        return 2;
-    }
-
-    let text_violations = find_text_consumer_violations(&text_consumer_checks(&repo_root));
-    if !text_violations.is_empty() {
-        eprintln!("ERROR: forbidden removed command references found in text consumers:");
-        for (path, patterns) in &text_violations {
-            eprintln!("  - {path}");
-            for pattern in patterns {
-                eprintln!("    contains: {pattern}");
-            }
-        }
-        eprintln!(
-            "Deployed artifacts and agent instructions must spell commands \
-             `aethyme ...` — the product path carries no Python."
-        );
-        return 1;
-    }
-
-    let diff_lines = match read_requested_diff(&repo_root, &parsed.base, parsed.committed) {
-        Ok(lines) => lines,
-        Err(message) => {
-            eprintln!("ERROR: {message}");
-            return 2;
-        }
-    };
-    if diff_lines.is_empty() {
-        println!("clean: empty diff against base, nothing to check.");
-        return 0;
-    }
-
-    let findings = match find_touched_symbols(&diff_lines, &tracked) {
-        Ok(findings) => findings,
-        Err(message) => {
-            eprintln!("ERROR: could not scan tracked cross-process symbols: {message}");
-            return 2;
-        }
-    };
-    if findings.is_empty() {
-        println!(
-            "clean: no tracked cross-process symbols touched on removed lines \
-             (checked {} symbols).",
-            tracked.len()
-        );
-        return 0;
-    }
-
-    let mut sources = Vec::new();
-    if let Some(path) = &parsed.pr_body {
-        sources.push(DecisionSource {
-            label: format!("PR body ({})", path.display()),
-            text: std::fs::read_to_string(path)
-                .map_err(|error| format!("could not read the file: {error}")),
-        });
-    }
-    if parsed.commit_messages {
-        sources.push(commit_message_source(&repo_root, &parsed.base));
-    }
-    let lookup = || associated_pull_request_sources(&repo_root);
-    let merged_pr: Option<&dyn Fn() -> Vec<DecisionSource>> = if parsed.merged_pr {
-        Some(&lookup)
-    } else {
-        None
-    };
-    let (sources, verdict) = decide(sources, merged_pr);
-
-    println!("Cross-process symbols touched on removed lines:");
-    for (symbol, lines) in &findings {
-        println!("  - `{symbol}` ({} removed line(s))", lines.len());
-    }
-    println!();
-    match verdict {
-        Verdict::Declared { decision, source } => {
-            println!(
-                "Contract decision in {source}: **{}** — treating as deliberate.",
-                decision.label()
-            );
-            0
-        }
-        Verdict::JustifiedNone {
-            source,
-            justification,
-        } => {
-            // The finding stays printed above; this records why the author
-            // says it is spurious, so a reviewer sees both.
-            println!(
-                "Contract decision in {source}: **none**, justified — treating \
-                 as deliberate.\n  justification: {justification}"
-            );
-            0
-        }
-        Verdict::UnjustifiedNone | Verdict::Undeclared => {
-            eprint!("{}", failure_message(&verdict, &sources));
-            1
-        }
-    }
-}
-
 /// One place a contract decision may be declared, and what reading it gave:
 /// its text, or why it could not be read.
 ///
@@ -299,386 +230,6 @@ pub enum Verdict {
     Undeclared,
 }
 
-impl Verdict {
-    fn passes(&self) -> bool {
-        matches!(
-            self,
-            Verdict::Declared { .. } | Verdict::JustifiedNone { .. }
-        )
-    }
-}
-
-/// Judge the readable sources together: the most restrictive decision any of
-/// them declares wins, exactly as it did when they were one text.
-pub fn judge(sources: &[DecisionSource]) -> Verdict {
-    let readable: Vec<(&str, &str)> = sources
-        .iter()
-        .filter_map(|source| {
-            source
-                .text
-                .as_deref()
-                .ok()
-                .map(|text| (source.label.as_str(), text))
-        })
-        .collect();
-    let combined = readable
-        .iter()
-        .map(|(_, text)| *text)
-        .collect::<Vec<_>>()
-        .join("\n");
-    let Some(decision) = parse_contract_decision(&combined) else {
-        return Verdict::Undeclared;
-    };
-    let source = readable
-        .iter()
-        .find(|(_, text)| parse_contract_decision(text) == Some(decision))
-        .map(|(label, _)| (*label).to_string())
-        .unwrap_or_default();
-    if decision != Decision::None {
-        return Verdict::Declared { decision, source };
-    }
-    match parse_contract_justification(&combined) {
-        Some(justification) => Verdict::JustifiedNone {
-            source,
-            justification,
-        },
-        None => Verdict::UnjustifiedNone,
-    }
-}
-
-/// Judge `sources`; when they do not pass and a pull-request lookup is
-/// available, consult it and judge again.
-///
-/// The lookup runs only when it could change the outcome, so a broker
-/// submission whose commits carry the decision never reaches the network.
-pub fn decide(
-    mut sources: Vec<DecisionSource>,
-    pull_requests: Option<&dyn Fn() -> Vec<DecisionSource>>,
-) -> (Vec<DecisionSource>, Verdict) {
-    let verdict = judge(&sources);
-    if verdict.passes() {
-        return (sources, verdict);
-    }
-    let Some(lookup) = pull_requests else {
-        return (sources, verdict);
-    };
-    sources.extend(lookup());
-    let verdict = judge(&sources);
-    (sources, verdict)
-}
-
-/// The refusal, naming every place the check looked and what each held.
-pub fn failure_message(verdict: &Verdict, sources: &[DecisionSource]) -> String {
-    let mut out = match verdict {
-        Verdict::UnjustifiedNone => format!(
-            "ERROR: the contract decision is **none**, but the diff removes tracked \
-             cross-process symbols. Either pick a different contract label \
-             (introduce / soft-retire / hard-delete), restore the symbols, or state \
-             why the match is spurious on a line beginning `Contract justification:` \
-             (at least {MIN_JUSTIFICATION_CHARS} characters). The matcher reads diff \
-             text, so it cannot tell a name leaving a comment or a string from an \
-             entry point leaving the product.\n"
-        ),
-        _ => "ERROR: no contract decision (`none` / `introduce` / `soft-retire` / \
-              `hard-delete`) is declared. Declare one in the PR body (see \
-              `.github/pull_request_template.md`) or on a `Contract decision: <label>` \
-              line in a commit message. The 2026-05-08 playground breakage came from \
-              a missing decision.\n"
-            .to_string(),
-    };
-    out.push_str("Looked in:\n");
-    if sources.is_empty() {
-        out.push_str("  - nothing: no --pr-body, --commit-messages or --merged-pr was given\n");
-    }
-    for source in sources {
-        let status = match &source.text {
-            Err(reason) => format!("unavailable — {reason}"),
-            Ok(text) => match parse_contract_decision(text) {
-                Some(decision) => format!("declares **{}**", decision.label()),
-                None => "no contract decision".to_string(),
-            },
-        };
-        out.push_str(&format!("  - {}: {status}\n", source.label));
-    }
-    out
-}
-
-fn parse_args(args: &[String]) -> Result<Option<Args>, String> {
-    let mut parsed = Args {
-        base: "origin/main".to_string(),
-        pr_body: None,
-        commit_messages: false,
-        merged_pr: false,
-        committed: false,
-        consumers_doc: None,
-    };
-    let mut index = 0;
-    while index < args.len() {
-        match args[index].as_str() {
-            "-h" | "--help" => return Ok(None),
-            "--base" => {
-                index += 1;
-                parsed.base = args
-                    .get(index)
-                    .ok_or_else(|| "--base requires a value".to_string())?
-                    .clone();
-            }
-            "--pr-body" => {
-                index += 1;
-                parsed.pr_body = Some(PathBuf::from(
-                    args.get(index)
-                        .ok_or_else(|| "--pr-body requires a value".to_string())?,
-                ));
-            }
-            "--committed" => parsed.committed = true,
-            "--commit-messages" => parsed.commit_messages = true,
-            "--merged-pr" => parsed.merged_pr = true,
-            "--consumers-doc" => {
-                index += 1;
-                parsed.consumers_doc =
-                    Some(PathBuf::from(args.get(index).ok_or_else(|| {
-                        "--consumers-doc requires a value".to_string()
-                    })?));
-            }
-            other => return Err(format!("unknown argument: {other}")),
-        }
-        index += 1;
-    }
-    Ok(Some(parsed))
-}
-
-/// The messages of the commits in `<base>..HEAD`: the broker path, where a
-/// submission has no PR body and the decision travels in a commit.
-fn commit_message_source(repo_root: &Path, base: &str) -> DecisionSource {
-    let range = format!("{base}..HEAD");
-    let label = format!("commit messages {range}");
-    let output = crate::git::git_command()
-        .args(["log", "--format=%B", &range, "--"])
-        .current_dir(repo_root)
-        .output();
-    let text = match output {
-        Ok(output) if output.status.success() => {
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-        }
-        Ok(output) => Err(format!(
-            "git log failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )),
-        Err(error) => Err(format!("git log failed to spawn: {error}")),
-    };
-    DecisionSource { label, text }
-}
-
-/// The bodies of the pull requests GitHub associates with HEAD.
-///
-/// On main HEAD is the merge (or squash) commit of the PR that was just
-/// merged, and that PR's body is where the repository's convention puts the
-/// decision. A failed lookup is a source with a reason, not an empty body:
-/// the check must not pass because it could not see.
-fn associated_pull_request_sources(repo_root: &Path) -> Vec<DecisionSource> {
-    let head = match crate::git::git_command()
-        .args(["rev-parse", "HEAD"])
-        .current_dir(repo_root)
-        .output()
-    {
-        Ok(output) if output.status.success() => {
-            String::from_utf8_lossy(&output.stdout).trim().to_string()
-        }
-        _ => {
-            return vec![DecisionSource {
-                label: "pull requests associated with HEAD".to_string(),
-                text: Err("could not resolve HEAD".to_string()),
-            }];
-        }
-    };
-    let short = &head[..head.len().min(12)];
-    let label = format!("pull requests associated with HEAD {short}");
-    let output = std::process::Command::new("gh")
-        .args([
-            "api",
-            &format!("repos/{{owner}}/{{repo}}/commits/{head}/pulls"),
-        ])
-        .env("GH_PROMPT_DISABLED", "1")
-        .stdin(std::process::Stdio::null())
-        .current_dir(repo_root)
-        .output();
-    let result = match output {
-        Err(error) => Err(format!(
-            "could not run `gh` ({error}); the lookup needs the GitHub CLI and a \
-             token (GH_TOKEN)"
-        )),
-        Ok(output) if !output.status.success() => Err(format!(
-            "`gh api repos/{{owner}}/{{repo}}/commits/{short}/pulls` failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )),
-        Ok(output) => associated_pull_requests(&String::from_utf8_lossy(&output.stdout)),
-    };
-    match result {
-        Err(reason) => vec![DecisionSource {
-            label,
-            text: Err(reason),
-        }],
-        Ok(pulls) if pulls.is_empty() => vec![DecisionSource {
-            label,
-            text: Err("GitHub associates no pull request with this commit".to_string()),
-        }],
-        Ok(pulls) => pulls
-            .into_iter()
-            .map(|(number, body)| DecisionSource {
-                label: format!("PR #{number} body (associated with HEAD {short})"),
-                text: Ok(body),
-            })
-            .collect(),
-    }
-}
-
-/// `(number, body)` for each pull request in a
-/// `GET /repos/{owner}/{repo}/commits/{sha}/pulls` response.
-pub fn associated_pull_requests(json: &str) -> Result<Vec<(u64, String)>, String> {
-    let value: serde_json::Value = serde_json::from_str(json)
-        .map_err(|error| format!("unreadable GitHub response: {error}"))?;
-    let pulls = value
-        .as_array()
-        .ok_or_else(|| "unexpected GitHub response: not a list of pull requests".to_string())?;
-    Ok(pulls
-        .iter()
-        .filter_map(|pull| {
-            let number = pull.get("number")?.as_u64()?;
-            let body = pull
-                .get("body")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            Some((number, body))
-        })
-        .collect())
-}
-
-/// The worktree root the diff and the registry are read from. Uses the
-/// *current* worktree (not the main checkout): broker sessions run this
-/// gate inside their own worktree, where the diff under review lives.
-fn repo_root() -> Result<PathBuf, String> {
-    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-    let repo =
-        crate::GitRepo::discover(&cwd).map_err(|e| format!("not inside a git repository: {e}"))?;
-    Ok(repo.root().to_path_buf())
-}
-
-fn text_consumer_checks(repo_root: &Path) -> Vec<(PathBuf, &'static [&'static str])> {
-    TEXT_CONSUMER_PATHS
-        .iter()
-        .map(|relative| (repo_root.join(relative), STALE_PYTHON_INVOCATIONS))
-        .collect()
-}
-
-/// Pull every backtick-wrapped symbol out of the consumers doc.
-///
-/// The doc uses `code` for everything that has cross-process blast
-/// radius: file paths, CLI subcommand names, intent names, schema field
-/// names, env vars. The whole set is tracked.
-pub fn extract_tracked_symbols(doc_text: &str) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    for token in inline_code_tokens(doc_text) {
-        let token = token.trim();
-        if token.len() < MIN_SYMBOL_LEN {
-            continue;
-        }
-        if is_excluded(token) {
-            continue;
-        }
-        out.insert(token.to_string());
-    }
-    out
-}
-
-/// Scan for `` `content` `` spans, mirroring the original regex
-/// `` `([^`\n]+)` `` : content is one-or-more non-backtick characters and
-/// cannot span a newline. A stray backtick that finds no partner is
-/// skipped, and the next backtick may open a span (regex backtracking
-/// semantics — `` ``x`` `` yields `x`).
-fn inline_code_tokens(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let chars: Vec<char> = line.chars().collect();
-        let mut index = 0;
-        while index < chars.len() {
-            if chars[index] == '`' {
-                let mut end = index + 1;
-                while end < chars.len() && chars[end] != '`' {
-                    end += 1;
-                }
-                if end < chars.len() && end > index + 1 {
-                    out.push(chars[index + 1..end].iter().collect());
-                    index = end + 1;
-                    continue;
-                }
-            }
-            index += 1;
-        }
-    }
-    out
-}
-
-/// Symbols too generic to track usefully: bare ALLCAPS like `TODO`, bare
-/// numbers, and bare JSON/Rust literals. The doc writes values such as
-/// `true` or `null` when describing a field, but as tracked symbols they match
-/// every removed boolean in the repository.
-fn is_excluded(token: &str) -> bool {
-    if token.chars().all(|c| c.is_ascii_uppercase()) {
-        return true;
-    }
-    if matches!(token, "true" | "false" | "null" | "none" | "None" | "Some") {
-        return true;
-    }
-    token.chars().all(|c| c.is_ascii_digit())
-}
-
-/// The broker checks an immutable merged candidate; ordinary invocations must
-/// continue to inspect staged and unstaged work as well.
-fn read_requested_diff(
-    repo_root: &Path,
-    base: &str,
-    committed: bool,
-) -> Result<Vec<String>, String> {
-    if committed {
-        read_diff_between(repo_root, base, "HEAD")
-    } else {
-        read_diff(repo_root, base)
-    }
-}
-
-/// Return the unified diff of the working tree against `base`.
-fn read_diff(repo_root: &Path, base: &str) -> Result<Vec<String>, String> {
-    unified_diff(repo_root, &[base])
-}
-
-/// Return the unified diff between two commits, ignoring the working tree.
-fn read_diff_between(repo_root: &Path, base: &str, head: &str) -> Result<Vec<String>, String> {
-    unified_diff(repo_root, &[base, head])
-}
-
-fn unified_diff(repo_root: &Path, revisions: &[&str]) -> Result<Vec<String>, String> {
-    let output = crate::git::git_command()
-        .args(["diff", "--unified=0"])
-        .args(revisions)
-        .args(["--", "."])
-        .current_dir(repo_root)
-        .output()
-        .map_err(|e| format!("git diff failed to spawn: {e}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if stderr.is_empty() {
-            "git diff failed".to_string()
-        } else {
-            stderr
-        });
-    }
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(str::to_string)
-        .collect())
-}
-
 /// Return `{symbol: [diff_line, …]}` for tracked symbols whose removal
 /// appears in the diff. Only removals are inspected:
 ///
@@ -703,293 +254,6 @@ fn unified_diff(repo_root: &Path, revisions: &[&str]) -> Result<Vec<String>, Str
 struct TrackedSymbolMatcher<'a> {
     symbols: Vec<&'a str>,
     fallbacks: Vec<Vec<usize>>,
-}
-
-/// Bound storage before allocating the literal index and prefix tables. A large regex
-/// set can fall back to scanning every NFA state for every input byte; direct
-/// literal searches avoid that path without changing the boundary contract.
-fn build_symbol_matcher(
-    tracked: &BTreeSet<String>,
-    matcher_size_limit: usize,
-) -> Result<TrackedSymbolMatcher<'_>, String> {
-    let mut symbol_bytes = 0usize;
-    let mut count = 0usize;
-    for symbol in tracked.iter().filter(|s| !s.is_empty()) {
-        symbol_bytes = symbol_bytes
-            .checked_add(symbol.len())
-            .ok_or_else(|| "tracked contract symbols exceed the size limit".to_string())?;
-        count = count
-            .checked_add(1)
-            .ok_or_else(|| "tracked contract symbol count exceeds the size limit".to_string())?;
-        if symbol_bytes > MAX_SYMBOL_PATTERN_BYTES {
-            return Err(format!(
-                "tracked contract symbols exceed the {MAX_SYMBOL_PATTERN_BYTES}-byte source limit"
-            ));
-        }
-    }
-    let retained_bytes = count
-        .checked_mul(std::mem::size_of::<&str>() + std::mem::size_of::<Vec<usize>>())
-        .and_then(|bytes| {
-            symbol_bytes
-                .checked_mul(1 + std::mem::size_of::<usize>())
-                .and_then(|source| bytes.checked_add(source))
-        })
-        .ok_or_else(|| "tracked contract symbol index exceeds the size limit".to_string())?;
-    if retained_bytes > matcher_size_limit {
-        return Err(format!(
-            "tracked contract symbol index exceeds the {matcher_size_limit}-byte limit"
-        ));
-    }
-    let mut symbols = Vec::new();
-    symbols
-        .try_reserve_exact(count)
-        .map_err(|error| format!("could not allocate tracked contract symbol index: {error}"))?;
-    let allocated_bytes = symbols
-        .capacity()
-        .checked_mul(std::mem::size_of::<&str>())
-        .and_then(|bytes| bytes.checked_add(symbol_bytes))
-        .ok_or_else(|| "tracked contract symbol index exceeds the size limit".to_string())?;
-    if allocated_bytes > matcher_size_limit {
-        return Err(format!(
-            "tracked contract symbol index exceeds the {matcher_size_limit}-byte limit"
-        ));
-    }
-    symbols.extend(tracked.iter().map(String::as_str).filter(|s| !s.is_empty()));
-    let mut fallbacks = Vec::new();
-    fallbacks
-        .try_reserve_exact(count)
-        .map_err(|error| format!("could not allocate tracked contract fallback index: {error}"))?;
-    let mut allocated_bytes = symbols
-        .capacity()
-        .checked_mul(std::mem::size_of::<&str>())
-        .and_then(|bytes| {
-            fallbacks
-                .capacity()
-                .checked_mul(std::mem::size_of::<Vec<usize>>())
-                .and_then(|index| bytes.checked_add(index))
-        })
-        .and_then(|bytes| bytes.checked_add(symbol_bytes))
-        .ok_or_else(|| "tracked contract fallback index exceeds the size limit".to_string())?;
-    for symbol in &symbols {
-        let fallback = build_literal_fallback(symbol)?;
-        allocated_bytes = fallback
-            .capacity()
-            .checked_mul(std::mem::size_of::<usize>())
-            .and_then(|bytes| allocated_bytes.checked_add(bytes))
-            .ok_or_else(|| "tracked contract fallback index exceeds the size limit".to_string())?;
-        if allocated_bytes > matcher_size_limit {
-            return Err(format!(
-                "tracked contract fallback index exceeds the {matcher_size_limit}-byte limit"
-            ));
-        }
-        fallbacks.push(fallback);
-    }
-    Ok(TrackedSymbolMatcher { symbols, fallbacks })
-}
-
-/// KMP prefix lengths guarantee linear work even for overlapping, rejected
-/// occurrences. Build once per literal, within the index's preflight budget.
-fn build_literal_fallback(symbol: &str) -> Result<Vec<usize>, String> {
-    let bytes = symbol.as_bytes();
-    let mut fallback = Vec::new();
-    fallback.try_reserve_exact(bytes.len()).map_err(|error| {
-        format!("could not allocate tracked contract literal fallback: {error}")
-    })?;
-    fallback.resize(bytes.len(), 0);
-    let mut matched = 0;
-    for offset in 1..bytes.len() {
-        while matched > 0 && bytes[offset] != bytes[matched] {
-            matched = fallback[matched - 1];
-        }
-        if bytes[offset] == bytes[matched] {
-            matched += 1;
-        }
-        fallback[offset] = matched;
-    }
-    Ok(fallback)
-}
-
-/// Count non-overlapping, boundary-delimited occurrences in a line. Counting
-/// occurrences instead of matching lines preserves the result when text is
-/// wrapped or unwrapped, and exposes a removal from a repeated declaration.
-fn literal_symbol_match_count(body: &str, symbol: &str, fallback: &[usize]) -> usize {
-    if symbol.is_empty() || !body.contains(symbol) {
-        return 0;
-    }
-    let is_word = |character: char| character.is_alphanumeric() || matches!(character, '_' | '-');
-    let boundary_matches = |start: usize, end: usize| {
-        body[..start]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !is_word(c))
-            && body[end..].chars().next().is_none_or(|c| !is_word(c))
-    };
-    let pattern = symbol.as_bytes();
-    let mut matched = 0;
-    let mut count = 0;
-    for (offset, byte) in body.as_bytes().iter().enumerate() {
-        while matched > 0 && *byte != pattern[matched] {
-            matched = fallback[matched - 1];
-        }
-        if *byte == pattern[matched] {
-            matched += 1;
-        }
-        if matched == pattern.len() {
-            let end = offset + 1;
-            if boundary_matches(end - pattern.len(), end) {
-                count += 1;
-                matched = 0;
-            } else {
-                matched = fallback[matched - 1];
-            }
-        }
-    }
-    count
-}
-
-#[cfg(test)]
-fn literal_symbol_matches(body: &str, symbol: &str, fallback: &[usize]) -> bool {
-    literal_symbol_match_count(body, symbol, fallback) > 0
-}
-
-/// Find tracked symbols whose occurrences are reduced by a diff.
-///
-/// Input from production callers is Git unified-diff output: each raw
-/// `diff --git` header starts a filepair. Headerless helper input is treated as
-/// one implicit filepair.
-pub fn find_touched_symbols(
-    diff_lines: &[String],
-    tracked: &BTreeSet<String>,
-) -> Result<BTreeMap<String, Vec<String>>, String> {
-    find_touched_symbols_with_limit(diff_lines, tracked, MAX_SYMBOL_SET_SIZE_BYTES)
-}
-
-fn find_touched_symbols_with_limit(
-    diff_lines: &[String],
-    tracked: &BTreeSet<String>,
-    matcher_size_limit: usize,
-) -> Result<BTreeMap<String, Vec<String>>, String> {
-    let matcher = build_symbol_matcher(tracked, matcher_size_limit)?;
-    if matcher.symbols.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-
-    Ok(find_touched_symbols_by_filepair(
-        diff_lines,
-        &matcher.symbols,
-        |body, visit_match| {
-            for (id, symbol) in matcher.symbols.iter().enumerate() {
-                for _ in 0..literal_symbol_match_count(body, symbol, &matcher.fallbacks[id]) {
-                    visit_match(id);
-                }
-            }
-        },
-    ))
-}
-
-fn find_touched_symbols_by_filepair(
-    diff_lines: &[String],
-    symbols: &[&str],
-    mut match_line: impl FnMut(&str, &mut dyn FnMut(usize)),
-) -> BTreeMap<String, Vec<String>> {
-    let mut findings = BTreeMap::<String, Vec<String>>::new();
-    visit_diff_filepairs(diff_lines, |filepair| {
-        // First find out whether this filepair removes any content. This pass
-        // only checks diff prefixes; addition-only files never invoke the
-        // symbol matcher, even when they contain many generated lines.
-        let has_removals = visit_changed_lines(filepair, |_, _, _| {});
-        if !has_removals {
-            return;
-        }
-
-        let mut removed = vec![Vec::new(); symbols.len()];
-        let mut removed_counts = vec![0usize; symbols.len()];
-        let mut added = vec![0usize; symbols.len()];
-        let mut seen_on_line = vec![false; symbols.len()];
-        visit_changed_lines(filepair, |is_removal, line, body| {
-            if is_removal {
-                seen_on_line.fill(false);
-                let mut record_match = |id: usize| {
-                    removed_counts[id] += 1;
-                    if !seen_on_line[id] {
-                        removed[id].push(line.clone());
-                        seen_on_line[id] = true;
-                    }
-                };
-                match_line(body, &mut record_match);
-            } else {
-                let mut record_match = |id: usize| added[id] += 1;
-                match_line(body, &mut record_match);
-            }
-        });
-
-        for (((symbol, removed_lines), removed_count), added_count) in symbols
-            .iter()
-            .copied()
-            .zip(removed)
-            .zip(removed_counts)
-            .zip(added)
-        {
-            if removed_count > added_count {
-                findings
-                    .entry(symbol.to_string())
-                    .or_default()
-                    .extend(removed_lines);
-            }
-        }
-    });
-    findings
-}
-
-/// Visit each raw Git filepair. Headerless helper input remains one implicit
-/// filepair, while a detected rename stays grouped under its single diff header.
-fn visit_diff_filepairs(diff_lines: &[String], mut visit: impl FnMut(&[String])) {
-    let mut start = 0;
-    for (index, line) in diff_lines.iter().enumerate() {
-        if line.starts_with("diff --git ") {
-            if start < index {
-                visit(&diff_lines[start..index]);
-            }
-            start = index + 1;
-        }
-    }
-    if start < diff_lines.len() {
-        visit(&diff_lines[start..]);
-    }
-}
-
-/// Visit changed lines in one filepair, returning whether a removal occurred.
-/// File-header `---`/`+++` pairs are metadata only before a hunk starts; the
-/// same prefixes inside a hunk are real changed content and must be counted.
-fn visit_changed_lines(diff_lines: &[String], mut visit: impl FnMut(bool, &String, &str)) -> bool {
-    let mut hunk_started = false;
-    let mut has_removals = false;
-    let mut index = 0;
-    while index < diff_lines.len() {
-        let line = &diff_lines[index];
-        if line.starts_with("@@") {
-            hunk_started = true;
-            index += 1;
-            continue;
-        }
-        if !hunk_started
-            && line.starts_with("--- ")
-            && diff_lines
-                .get(index + 1)
-                .is_some_and(|next| next.starts_with("+++ "))
-        {
-            index += 2;
-            continue;
-        }
-        if let Some(body) = line.strip_prefix('-') {
-            has_removals = true;
-            visit(true, line, body);
-        } else if let Some(body) = line.strip_prefix('+') {
-            visit(false, line, body);
-        }
-        index += 1;
-    }
-    has_removals
 }
 
 /// Tracked cross-process symbols a diff touches, for the change
@@ -1083,52 +347,6 @@ pub(crate) fn preflight_submit_decision_with(
     ))
 }
 
-fn validate_submit_decision(
-    findings: &BTreeMap<String, Vec<String>>,
-    pending_commit_messages: &str,
-) -> Result<(), String> {
-    if findings.is_empty() {
-        return Ok(());
-    }
-    let sources = vec![DecisionSource {
-        label: "pending session commit messages".to_string(),
-        text: Ok(pending_commit_messages.to_string()),
-    }];
-    let (sources, verdict) = decide(sources, None);
-    if verdict.passes() {
-        return Ok(());
-    }
-    // The shared refusal points at the PR body, which this gate cannot see.
-    let reason = match verdict {
-        Verdict::Undeclared => "no contract decision is declared in the session's pending commits.\n\
-                                Looked in:\n  - pending session commit messages: no contract decision\n"
-            .to_string(),
-        _ => failure_message(&verdict, &sources),
-    };
-
-    let symbols = findings.keys().cloned().collect::<Vec<_>>().join(", ");
-    Err(format!(
-        "ERROR: contract-decision preflight failed before any gate ran: {}\
-         Matched tracked symbols: {symbols}\n\
-         Add `Contract decision: <none|introduce|soft-retire|hard-delete>` to a commit message in this session. \
-         The broker's contract gate reads only the decision your commits carry; a PR body is not visible to it.\n\
-         If `none` is correct for a tracked removal, also add `Contract justification: <reason>` (at least {MIN_JUSTIFICATION_CHARS} characters).\n",
-        reason.trim_start_matches("ERROR: ")
-    ))
-}
-
-fn preflight_decision_after_scan(
-    scan: Result<BTreeMap<String, Vec<String>>, String>,
-    pending_commit_messages: &str,
-) -> Result<(), String> {
-    match scan {
-        Ok(findings) => validate_submit_decision(&findings, pending_commit_messages),
-        Err(message) => Err(format!(
-            "could not scan tracked contract symbols: {message}"
-        )),
-    }
-}
-
 /// The contract decision an author declared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
@@ -1136,27 +354,6 @@ pub enum Decision {
     Introduce,
     SoftRetire,
     HardDelete,
-}
-
-impl Decision {
-    pub fn label(self) -> &'static str {
-        match self {
-            Decision::None => "none",
-            Decision::Introduce => "introduce",
-            Decision::SoftRetire => "soft-retire",
-            Decision::HardDelete => "hard-delete",
-        }
-    }
-
-    fn from_label(label: &str) -> Option<Self> {
-        match label.to_ascii_lowercase().as_str() {
-            "none" => Some(Decision::None),
-            "introduce" => Some(Decision::Introduce),
-            "soft-retire" => Some(Decision::SoftRetire),
-            "hard-delete" => Some(Decision::HardDelete),
-            _ => None,
-        }
-    }
 }
 
 /// Find the contract decision the author declared.
@@ -1175,188 +372,6 @@ impl Decision {
 /// Shortest justification that says anything. Long enough to exclude "n/a"
 /// and "see above", short enough not to demand an essay.
 const MIN_JUSTIFICATION_CHARS: usize = 24;
-
-/// A stated reason why a reported removal is not an interface change.
-///
-/// The matcher is a heuristic over diff text: it can see that a tracked name
-/// left a removed line, but not whether an entry point left the product. When
-/// it is wrong there is otherwise no truthful label -- `none` is refused, and
-/// every other label asserts a retirement that did not happen -- so the author
-/// is left choosing between mislabelling, rewording code to move a substring,
-/// and bypassing the gate. This is the fourth option: say why, on the record.
-///
-/// It is deliberately not a silencer. The finding is still printed, the
-/// justification is printed beside it, and both land in the run log where a
-/// reviewer can disagree.
-pub fn parse_contract_justification(pr_body: &str) -> Option<String> {
-    pr_body.lines().find_map(|line| {
-        let rest = line
-            .trim()
-            .trim_start_matches(['-', '*', '#', ' '])
-            .strip_prefix("Contract justification:")
-            .or_else(|| {
-                line.trim()
-                    .trim_start_matches(['-', '*', '#', ' '])
-                    .strip_prefix("contract justification:")
-            })?;
-        let reason = rest.trim();
-        (reason.chars().count() >= MIN_JUSTIFICATION_CHARS).then(|| reason.to_string())
-    })
-}
-
-pub fn parse_contract_decision(pr_body: &str) -> Option<Decision> {
-    let mut matches: Vec<Decision> = Vec::new();
-    matches.extend(checkbox_decisions(pr_body));
-    matches.extend(commit_line_decisions(pr_body));
-    if matches.is_empty() {
-        return None;
-    }
-    for tier in [
-        Decision::HardDelete,
-        Decision::SoftRetire,
-        Decision::Introduce,
-        Decision::None,
-    ] {
-        if matches.contains(&tier) {
-            return Some(tier);
-        }
-    }
-    matches.first().copied()
-}
-
-/// `-\s*\[\s*[xX]\s*\]\s*\*\*(label)\*\*`, case-insensitive.
-fn checkbox_decisions(text: &str) -> Vec<Decision> {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = Vec::new();
-    let mut index = 0;
-    while index < chars.len() {
-        if chars[index] != '-' {
-            index += 1;
-            continue;
-        }
-        let mut cursor = index + 1;
-        if !(skip_ws(&chars, &mut cursor)
-            && expect(&chars, &mut cursor, '[')
-            && skip_ws(&chars, &mut cursor)
-            && expect_checked(&chars, &mut cursor)
-            && skip_ws(&chars, &mut cursor)
-            && expect(&chars, &mut cursor, ']')
-            && skip_ws(&chars, &mut cursor)
-            && expect(&chars, &mut cursor, '*')
-            && expect(&chars, &mut cursor, '*'))
-        {
-            index += 1;
-            continue;
-        }
-        let start = cursor;
-        while cursor < chars.len() && (chars[cursor].is_ascii_alphabetic() || chars[cursor] == '-')
-        {
-            cursor += 1;
-        }
-        let label: String = chars[start..cursor].iter().collect();
-        if expect(&chars, &mut cursor, '*')
-            && expect(&chars, &mut cursor, '*')
-            && let Some(decision) = Decision::from_label(&label)
-        {
-            out.push(decision);
-            index = cursor;
-            continue;
-        }
-        index += 1;
-    }
-    out
-}
-
-/// `^\s*Contract decision:\s*(label)\b`, case-insensitive, per line.
-fn commit_line_decisions(text: &str) -> Vec<Decision> {
-    const PREFIX: &str = "contract decision:";
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim_start();
-        // `get` rather than `[..]`: PREFIX.len() is a BYTE offset, and a
-        // commit body line whose 18th byte falls inside a multi-byte
-        // character (an em dash at column 17, say) would panic the whole
-        // checker on a plain string slice. `None` is the right answer
-        // anyway — PREFIX is pure ASCII, so a line that does not split
-        // cleanly there cannot start with it.
-        let Some(head) = trimmed.get(..PREFIX.len()) else {
-            continue;
-        };
-        if !head.eq_ignore_ascii_case(PREFIX) {
-            continue;
-        }
-        let rest = trimmed[PREFIX.len()..].trim_start();
-        let end = rest
-            .find(|c: char| !(c.is_ascii_alphabetic() || c == '-'))
-            .unwrap_or(rest.len());
-        // `\b` after the label: the token must not continue into another
-        // word character. Trailing `-` is part of the label alternatives
-        // themselves (`soft-retire`), so the greedy scan above already
-        // consumed it.
-        if let Some(decision) = Decision::from_label(&rest[..end]) {
-            out.push(decision);
-        }
-    }
-    out
-}
-
-fn skip_ws(chars: &[char], cursor: &mut usize) -> bool {
-    while *cursor < chars.len() && chars[*cursor].is_whitespace() {
-        *cursor += 1;
-    }
-    true
-}
-
-fn expect(chars: &[char], cursor: &mut usize, expected: char) -> bool {
-    if chars.get(*cursor) == Some(&expected) {
-        *cursor += 1;
-        true
-    } else {
-        false
-    }
-}
-
-fn expect_checked(chars: &[char], cursor: &mut usize) -> bool {
-    match chars.get(*cursor) {
-        Some('x') | Some('X') => {
-            *cursor += 1;
-            true
-        }
-        _ => false,
-    }
-}
-
-/// Return forbidden command references in canonical text consumers.
-pub fn find_text_consumer_violations(
-    checks: &[(PathBuf, &'static [&'static str])],
-) -> BTreeMap<String, Vec<String>> {
-    let mut violations: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (path, forbidden_patterns) in checks {
-        let Ok(text) = std::fs::read_to_string(path) else {
-            continue;
-        };
-        let mut hits: Vec<String> = Vec::new();
-        for line in text.lines() {
-            let normalized = line.trim().to_ascii_lowercase();
-            for pattern in *forbidden_patterns {
-                if !line.contains(pattern) {
-                    continue;
-                }
-                if REMOVAL_MARKERS
-                    .iter()
-                    .any(|marker| normalized.contains(marker))
-                {
-                    continue;
-                }
-                hits.push((*pattern).to_string());
-            }
-        }
-        if !hits.is_empty() {
-            violations.insert(path.display().to_string(), hits);
-        }
-    }
-    violations
-}
 
 #[cfg(test)]
 mod tests {

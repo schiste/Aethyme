@@ -10,11 +10,14 @@
 //! Detection is a pure function of the declared pairs. Nothing here consults a
 //! model, so the same two scopes always produce the same verdict.
 
-pub(crate) mod index;
-
+use crate::types::{ScopeKind, ScopeOperation, SessionScope};
 use std::collections::HashSet;
 
-use crate::types::{ScopeKind, ScopeOperation, SessionScope};
+mod classify;
+pub(crate) mod index;
+
+pub use classify::classify;
+use classify::explain;
 
 /// How much two sessions sharing a target should worry the operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
@@ -55,57 +58,6 @@ pub struct ScopeOverlap {
     /// The cheapest next move, stated so the pair is actionable rather than
     /// merely reported.
     pub suggestion: String,
-}
-
-/// Severity for one ordered pair of intents.
-///
-/// The pair decides, not the target: two sessions extending one interface is
-/// ordinary work, while a rewrite underneath an extension silently invalidates
-/// it. Refusing every shared target would make the signal useless.
-pub fn classify(a: ScopeOperation, b: ScopeOperation) -> ScopeConflictSeverity {
-    use ScopeOperation::*;
-    match (a, b) {
-        (Remove, _) | (_, Remove) => ScopeConflictSeverity::High,
-        (Replace, Replace) => ScopeConflictSeverity::High,
-        (Replace, Extend) | (Extend, Replace) => ScopeConflictSeverity::High,
-        (Unknown, _) | (_, Unknown) => ScopeConflictSeverity::Medium,
-        (Extend, Extend) => ScopeConflictSeverity::Low,
-    }
-}
-
-fn explain(value: &str, a: ScopeOperation, b: ScopeOperation) -> (String, String) {
-    use ScopeOperation::*;
-    match (a, b) {
-        (Remove, _) | (_, Remove) => (
-            format!("one session removes `{value}` while the other still works on it"),
-            "settle whether the target survives before either lands; a removal \
-             invalidates the other session's work rather than conflicting with it"
-                .to_string(),
-        ),
-        (Replace, Replace) => (
-            format!("both sessions rewrite `{value}`"),
-            "agree one owner for the rewrite; the second will be reworked against \
-             whatever the first lands"
-                .to_string(),
-        ),
-        (Replace, Extend) | (Extend, Replace) => (
-            format!("one session rewrites `{value}` while the other extends it"),
-            "land the rewrite first, or extract the shared shape both sides can \
-             build on; the extension will otherwise attach to a form that is \
-             going away"
-                .to_string(),
-        ),
-        (Unknown, _) | (_, Unknown) => (
-            format!("both sessions name `{value}`, and at least one did not state its intent"),
-            "state the intent on both sides (extend, replace or remove) so the \
-             pair can be judged"
-                .to_string(),
-        ),
-        (Extend, Extend) => (
-            format!("both sessions extend `{value}`"),
-            "usually fine; check the additions do not assume each other's absence".to_string(),
-        ),
-    }
 }
 
 /// Every pair of live sessions naming one target, worst first.
