@@ -512,7 +512,7 @@ fn release_workflow_uses_ephemeral_checkouts_and_source_sha_contract() {
         .collect();
     assert_eq!(
         checkout_steps.len(),
-        9,
+        8,
         "review checkout coverage when it changes"
     );
     for step in checkout_steps {
@@ -583,7 +583,7 @@ fn release_workflow_renders_the_homebrew_formula_from_the_manifest() {
 
     let download_products = workflow_step_script(&workflow, "Download artifacts");
     assert!(download_products.contains("--pattern 'aethyme-*' --dir dist"));
-    assert!(download_products.contains("test \"$tar_count\" = \"5\""));
+    assert!(download_products.contains("test \"$tar_count\" = \"4\""));
     assert!(download_products.contains("test \"$windows_count\" = \"1\""));
 
     let download_helpers = workflow_step_script(&workflow, "Download release helper artifact");
@@ -1454,7 +1454,7 @@ fn windows_release_builds_and_smokes_the_native_zip() {
         "x86_64-pc-windows-msvc",
         "Compress-Archive",
         "windows-release-smoke.ps1",
-        "needs: [verify-release-source, fast-gates, cosign-installer-smoke, suite, build-macos-aarch64, build-macos-x86_64, build, build-windows, release-macos]",
+        "needs: [verify-release-source, fast-gates, cosign-installer-smoke, suite, build-macos-aarch64, build, build-windows, release-macos]",
         "windows_count",
         "test \"$windows_count\" = \"1\"",
         "Sign release assets with retry-safe legacy Cosign",
