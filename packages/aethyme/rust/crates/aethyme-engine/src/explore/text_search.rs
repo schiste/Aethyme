@@ -240,6 +240,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     /// A stand-in for `rg` that prints `output` and exits with `code`.
     fn fake_ripgrep(dir: &std::path::Path, output: &str, code: i32) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
@@ -255,10 +256,12 @@ mod tests {
         script
     }
 
+    #[cfg(unix)]
     fn terms(words: &[&str]) -> Vec<String> {
         words.iter().map(|word| word.to_string()).collect()
     }
 
+    #[cfg(unix)]
     #[test]
     fn ripgrep_matches_are_ranked_by_file_class_terms_and_hits() {
         let dir = tempfile::tempdir().unwrap();
@@ -302,6 +305,7 @@ mod tests {
         assert_eq!(first.len(), 1);
     }
 
+    #[cfg(unix)]
     #[test]
     fn ripgrep_finding_nothing_is_not_a_reason_to_search_again() {
         let dir = tempfile::tempdir().unwrap();

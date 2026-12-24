@@ -40,7 +40,7 @@ pub(in crate::explore) fn location_under(base: &Path, root: &Path) -> PathBuf {
         .join(format!("{}.bin", &digest[..32]))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod location_tests {
     use super::*;
 

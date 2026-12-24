@@ -157,5 +157,5 @@ fn filename_match_score(path: &str, lowered_terms: &[String]) -> (i32, Vec<Strin
     (score, matched)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
