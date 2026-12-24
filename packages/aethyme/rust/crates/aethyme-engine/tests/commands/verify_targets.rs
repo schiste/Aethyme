@@ -29,6 +29,8 @@ fn sources() -> (tempfile::TempDir, std::path::PathBuf) {
     write(&root, "edge/proxy.ts", &numbered);
     write(&root, "notes.txt", &numbered);
     write(&root, "empty.txt", "");
+    // Present, so that only the directory rule can refuse it.
+    write(&root, ".chau7/snippets.json", "{}\n");
     std::fs::write(root.join("blob.py"), [0xff, 0xfe, 0x00]).unwrap();
     write(dir.path(), "outside.py", "secret = 1\n");
     (dir, root)
