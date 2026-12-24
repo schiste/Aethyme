@@ -43,6 +43,8 @@ use failed_checks::trusted_native_failed_checks;
 pub(super) use gate_stage::NativeStage;
 use gate_stage::dispatch_succeeded;
 pub(super) use gate_stage::native_stage;
+#[cfg(all(test, unix))]
+use gate_stage::require_fresh_native;
 use run::run;
 
 const RUN_SCHEMA: RecordSchema = RecordSchema {

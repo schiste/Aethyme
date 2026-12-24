@@ -8,7 +8,7 @@ pub(super) struct RetentionGuards<'a> {
     pub(super) authority: &'a crate::local_authority::Guard,
 }
 
-struct ConflictRequestRetention {
+pub(super) struct ConflictRequestRetention {
     pub(super) revision: RecordId,
     pub(super) snapshots: Vec<SourceSnapshotId>,
     pub(super) contributions: Vec<RecordId>,
