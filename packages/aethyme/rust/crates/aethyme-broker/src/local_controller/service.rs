@@ -1,11 +1,17 @@
 //! Finite native service appointment. Arrivals are read from durable state;
 //! no callback or public receipt can manufacture a successful execution.
+
 use super::*;
 use crate::collaboration_archive::ObjectDigest;
 use crate::execution_supervisor::DockerExecutor;
 use crate::execution_verifier::ProducerPermit;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+mod report;
+
+use report::finish;
+use report::now;
 
 pub(crate) const SERVICE_SCHEMA: RecordSchema = RecordSchema {
     name: "aethyme.local-controller-service/experimental-v1",
@@ -56,6 +62,7 @@ pub(crate) fn validate_status_binding(
     }
     Ok(())
 }
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServicePolicy {
@@ -66,6 +73,7 @@ pub struct ServicePolicy {
     pub poll_ms: u64,
     pub max_elapsed_ms: i64,
 }
+
 impl ServicePolicy {
     fn validate(&self) -> Result<(), ControllerError> {
         self.drive.validate()?;
@@ -85,6 +93,7 @@ impl ServicePolicy {
         Ok(())
     }
 }
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ServiceOutcome {
@@ -94,6 +103,7 @@ pub enum ServiceOutcome {
     Cancelled,
     Held,
 }
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceReport {
@@ -106,24 +116,7 @@ pub struct ServiceReport {
     pub outcome: ServiceOutcome,
     pub detail: Option<String>,
 }
-fn now() -> Result<i64, ControllerError> {
-    i64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|e| ControllerError::Canonical(e.to_string()))?
-            .as_millis(),
-    )
-    .map_err(|_| ControllerError::Mismatch)
-}
-fn finish(store: &mut CollaborationStore, report: &ServiceReport) -> Result<(), ControllerError> {
-    let state = if report.outcome == ServiceOutcome::Held {
-        "held"
-    } else {
-        "completed"
-    };
-    if store.connection().execute("UPDATE local_controller_services SET state=?2,report=?3 WHERE id=?1 AND state='dispatching'",params![report.appointment,state,serde_json::to_vec(report)?])?!=1 {return Err(ControllerError::Mismatch);}
-    Ok(())
-}
+
 /// Operator-appointed finite service. Unknown appointments never resume or
 /// replay automatically. Stop/deadline/currentness are checked between stages;
 /// the inherited native adapters retain their disclosed finite process bounds.
@@ -255,6 +248,7 @@ pub fn serve(
     finish(store, &report)?;
     Ok(report)
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
