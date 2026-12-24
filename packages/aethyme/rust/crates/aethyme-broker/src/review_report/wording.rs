@@ -1,7 +1,5 @@
 //! The heading and lists of the instructions.
 
-use super::*;
-
 /// `security` -> `Security review`, for the body's own heading.
 pub(super) fn review_heading(review_type: &str) -> String {
     let mut chars = review_type.chars();

@@ -38,7 +38,8 @@ mod wants;
 
 pub use plan::own_rule_comments;
 pub use plan::plan_rule_comments;
-pub use render::escape_value;
+#[cfg(test)]
+use render::escape_value;
 pub use render::render_rule_comment;
 pub use template::marker;
 pub use template::rule_comment_key;

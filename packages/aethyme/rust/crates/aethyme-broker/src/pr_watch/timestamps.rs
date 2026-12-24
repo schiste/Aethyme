@@ -1,7 +1,5 @@
 //! Reading ISO 8601 UTC timestamps.
 
-use super::*;
-
 /// `2026-09-30T20:28:04Z` (or with fractional seconds) to Unix milliseconds.
 pub(crate) fn parse_iso8601_utc_ms(raw: &str) -> Option<i64> {
     let (date, time) = raw.split_once('T')?;

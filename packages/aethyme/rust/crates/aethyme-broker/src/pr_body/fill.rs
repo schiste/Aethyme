@@ -1,7 +1,5 @@
 //! Filling a repository template.
 
-use super::*;
-
 #[derive(Clone, Copy, PartialEq)]
 enum Slot {
     Summary,
