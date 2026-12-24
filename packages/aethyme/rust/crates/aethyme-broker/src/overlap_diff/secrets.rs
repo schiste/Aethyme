@@ -1,7 +1,5 @@
 //! Which files must not be shown.
 
-use super::*;
-
 /// The paths named by a `diff --git a/x b/x` line, which end in the new name.
 pub(super) fn secret_path_in_header(header: &str) -> bool {
     let names = header.trim_start_matches("diff --git ");

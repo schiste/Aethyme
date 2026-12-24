@@ -22,7 +22,6 @@ mod measure;
 use advice::behind_main_row;
 pub(crate) use impact::assess_sync_impact;
 pub(crate) use measure::cache_key;
-#[cfg(test)]
 pub(crate) use measure::cached;
 pub(crate) use measure::measure;
 
