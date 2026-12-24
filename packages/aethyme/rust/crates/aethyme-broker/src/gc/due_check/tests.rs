@@ -23,6 +23,11 @@ fn fixture() -> (tempfile::TempDir, crate::test_storage::TestStorage, Broker) {
         assert!(status.success());
     }
     let storage = crate::test_storage::TestStorage::new();
+    let mut broker = storage.open(root.path()).unwrap();
+    // An open runs maintenance only once a managed checkout binds the
+    // repository; the next one claims the first interval.
+    broker.start_worktree("due check fixture", None).unwrap();
+    drop(broker);
     let broker = storage.open(root.path()).unwrap();
     (root, storage, broker)
 }
