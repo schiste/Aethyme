@@ -47,7 +47,7 @@ fn native_search_reads_files_and_history_without_an_index() {
     let (dir, root) = repo(DOCS);
     commit(
         &root,
-        "Decision: keep the carbon filter\n\nWhy: it is cheaper.",
+        "keep filters\n\nDecision:\nkeep the almandine cartridge\n",
     );
     let search = run(&root, "filters replacing", "search", 8, true).unwrap();
     assert!(
@@ -61,6 +61,9 @@ fn native_search_reads_files_and_history_without_an_index() {
         false
     );
     assert!(search["observability"]["commits"].as_u64().unwrap() >= 1);
+    let decided = run(&root, "almandine", "search", 8, true).unwrap();
+    assert!(paths(&decided)[0].starts_with("commit:"), "{decided}");
+    assert_eq!(decided["citations"][0]["status"], "archived");
     // An exact path is read alone, without history.
     let read = run(&root, "docs/setup.md", "read", 8, true).unwrap();
     assert_eq!(read["observability"]["native_scan"]["exact_path"], true);
@@ -372,4 +375,61 @@ fn checkout_review_separates_unchanged_changed_and_unknown_passages() {
             .iter()
             .any(|d| d["id"] == ids[0])
     );
+}
+
+#[test]
+fn native_history_and_parsing_stay_within_their_bounds() {
+    if !isolated(
+        &name("native_history_and_parsing_stay_within_their_bounds"),
+        ALL,
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    git(&root, &["init", "-q"]);
+    write(&root, "a.md", "# Almandine\nbody\n");
+    let search = || run(&root, "almandine", "search", 8, true).unwrap();
+    let unborn = search();
+    assert_eq!(
+        unborn["observability"]["native_scan"]["history_unavailable"],
+        true
+    );
+    assert_eq!(unborn["observability"]["incomplete"], true);
+
+    // More sections than are kept, in one commit message and then in documents.
+    let message = root.join("message");
+    std::fs::write(&message, format!("big\n\n{}", "Problem:\nx\n".repeat(4200))).unwrap();
+    git(&root, &["add", "a.md"]);
+    git(&root, &["commit", "-q", "-F", message.to_str().unwrap()]);
+    std::fs::remove_file(&message).unwrap();
+    let crowded = search();
+    assert_eq!(crowded["observability"]["native_scan"]["item_limit"], true);
+    assert_eq!(crowded["observability"]["samples"], 4096);
+    for file in ["b.md", "c.md"] {
+        write(&root, file, &"# h\nx\n".repeat(4200));
+    }
+    let full = search();
+    assert_eq!(full["observability"]["native_scan"]["item_limit"], true);
+    assert_eq!(full["observability"]["samples"], 4096);
+
+    // A log larger than is read counts as no history.
+    let long = format!("huge\n\n{}", "almandine\n".repeat(60_000));
+    std::fs::write(&message, long).unwrap();
+    git(
+        &root,
+        &[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-F",
+            message.to_str().unwrap(),
+        ],
+    );
+    let huge = search();
+    assert_eq!(
+        huge["observability"]["native_scan"]["history_unavailable"],
+        true
+    );
+    assert_eq!(huge["observability"]["commits"], 0);
 }
