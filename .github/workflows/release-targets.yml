@@ -9,17 +9,24 @@ name: Release Targets
 
 on:
   workflow_dispatch:
+    inputs:
+      trial:
+        description: Run a build trial instead of the target builds
+        type: choice
+        default: none
+        options: [none, all, macos-cross, release-profile]
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-targets-${{ github.ref }}
+  group: release-targets-${{ github.ref }}-${{ inputs.trial }}
   cancel-in-progress: true
 
 jobs:
   build:
     name: Build (${{ matrix.target }})
+    if: inputs.trial == 'none'
     strategy:
       fail-fast: false
       matrix:
@@ -97,3 +104,123 @@ jobs:
           test "${#plan_sha}" = 64
           "$smoke_root/unpacked/aethyme" graph refresh execute --repo "$graph_repo" --confirm "$plan_sha"
           test -f "$graph_repo/.aethyme/graph_store.redb"
+
+  # Trial: size and cold build time of release-profile variants. No caches, so
+  # every variant starts equally cold.
+  trial-release-profile:
+    name: Profile (${{ matrix.variant }}, run ${{ matrix.run }})
+    if: inputs.trial == 'all' || inputs.trial == 'release-profile'
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [baseline, strip, thin, thin-strip]
+        run: [1, 2]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: packages/aethyme/rust
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
+
+      - name: Download the dependencies
+        run: cargo fetch --locked
+
+      - name: Build and measure
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          case "$VARIANT" in
+            strip) export CARGO_PROFILE_RELEASE_STRIP=symbols ;;
+            thin) export CARGO_PROFILE_RELEASE_LTO=thin ;;
+            thin-strip) export CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_STRIP=symbols ;;
+          esac
+          start="$(date +%s)"
+          cargo build --release --locked \
+            -p aethyme-cli --bin aethyme -p aethyme-engine --bin aethyme-engine-cli
+          seconds=$(($(date +%s) - start))
+          cd target/release
+          tar -czf "$RUNNER_TEMP/pair.tar.gz" aethyme aethyme-engine-cli
+          echo "TRIAL variant=$VARIANT run=${{ matrix.run }} seconds=$seconds" \
+            "aethyme=$(stat -c %s aethyme) engine=$(stat -c %s aethyme-engine-cli)" \
+            "archive=$(stat -c %s "$RUNNER_TEMP/pair.tar.gz")" \
+            "symbols=$( (nm aethyme 2>/dev/null || true) | wc -l) cpus=$(nproc)"
+          lscpu | grep 'Model name'
+          ./aethyme --version
+
+      # What a panic still reports under this variant's strip setting.
+      - name: Probe panic output
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          case "$VARIANT" in
+            *strip) strip_flag=symbols ;;
+            *) strip_flag=debuginfo ;;
+          esac
+          printf '#[inline(never)]\nfn probe_frame() { panic!("probe message") }\nfn main() { probe_frame() }\n' > "$RUNNER_TEMP/probe.rs"
+          rustc -C opt-level=3 -C "strip=$strip_flag" "$RUNNER_TEMP/probe.rs" -o "$RUNNER_TEMP/probe"
+          RUST_BACKTRACE=1 "$RUNNER_TEMP/probe" || true
+
+  # Trial: cross-compile the Apple Silicon pair on Linux with cargo-zigbuild.
+  # Zig ships libSystem and libc headers, not Apple's frameworks, and no SDK
+  # is downloaded here.
+  trial-macos-cross:
+    name: Cross-build aarch64-apple-darwin on Linux
+    if: inputs.trial == 'all' || inputs.trial == 'macos-cross'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: packages/aethyme/rust
+    env:
+      ZIG_VERSION: 0.15.2
+      ZIG_SHA256: 02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239
+      ZIGBUILD_VERSION: 0.25.1
+      ZIGBUILD_SHA256: 58b40e7992d49d967f0f024577d608524ef10dc125ea6edc5aa9ab5828c80ecd
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
+
+      - name: Add the target to the pinned toolchain
+        run: rustup target add aarch64-apple-darwin
+
+      - name: Install the pinned Zig and cargo-zigbuild
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -sSfL -o zig.tar.xz "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+          curl -sSfL -o zigbuild.tar.xz "https://github.com/rust-cross/cargo-zigbuild/releases/download/v$ZIGBUILD_VERSION/cargo-zigbuild-x86_64-unknown-linux-gnu.tar.xz"
+          printf '%s  zig.tar.xz\n%s  zigbuild.tar.xz\n' "$ZIG_SHA256" "$ZIGBUILD_SHA256" | sha256sum --check --strict
+          mkdir zig zigbuild
+          tar -xJf zig.tar.xz -C zig --strip-components=1
+          tar -xJf zigbuild.tar.xz -C zigbuild --strip-components=1
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/zigbuild" >> "$GITHUB_PATH"
+
+      - name: Download the dependencies
+        run: cargo fetch --locked
+
+      - name: Cross-build
+        run: |
+          start="$(date +%s)"
+          status=0
+          cargo zigbuild --release --locked --keep-going --target aarch64-apple-darwin \
+            -p aethyme-cli --bin aethyme -p aethyme-engine --bin aethyme-engine-cli || status=$?
+          echo "TRIAL variant=zigbuild seconds=$(($(date +%s) - start)) status=$status"
+          exit "$status"
