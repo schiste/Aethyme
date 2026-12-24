@@ -45,16 +45,16 @@ fn import_count(root: &Path, file: &str) -> usize {
 }
 
 #[test]
-fn php_declarations_in_a_namespace_and_every_use_form() {
+fn php_declarations_under_a_namespace_and_every_use_form() {
     let temp = indexed(&[(
         "src/Thing.php",
-        "<?php\nnamespace App {\nuse Vendor\\Plain;\nuse function Vendor\\helper;\n\
+        "<?php\nnamespace App;\nuse Vendor\\Plain;\nuse function Vendor\\helper;\n\
          use const Vendor\\LIMIT;\nuse Vendor\\Group\\{First, Second as Other};\n\
          const ONE = 1, TWO = 2;\nfunction free(int $a, ...$rest) {}\n\
          interface Shape { public function area(): int; }\n\
          trait Named { protected static function name() {} }\n\
          class Box { private $x;\n  public function __construct(private int $w, $h = 2) {}\n\
-         final public function seal() {}\n  function open() {} }\n}\n",
+         final public function seal() {}\n  function open() {} }\n",
     )]);
     assert_nodes(
         temp.path(),

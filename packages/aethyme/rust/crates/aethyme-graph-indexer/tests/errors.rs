@@ -1,8 +1,8 @@
 //! What a caller is told when indexing is refused or fails.
 
 use aethyme_graph_indexer::{
-    FilesystemIndexerError, IndexerContext, LanguageIndexError, WalkOptions, default_registry,
-    index_repo_to_disk, link_repo_path, walk_source_tree,
+    FilesystemIndexerError, IndexRepoError, IndexerContext, LanguageIndexError, LinkError,
+    WalkOptions, default_registry, index_repo_to_disk, link_repo_path, walk_source_tree,
 };
 
 fn refusal(name: &str, root: &str, engine: &str) -> String {
@@ -84,9 +84,64 @@ fn the_default_registry_parses_five_languages() {
         ["javascript", "php", "python", "rust", "typescript"]
     );
     for language in languages {
-        assert_eq!(registry.get(language).unwrap().language(), language);
+        // JavaScript is parsed by the TypeScript indexer.
+        let expected = if language == "javascript" {
+            "typescript"
+        } else {
+            language
+        };
+        assert_eq!(registry.get(language).unwrap().language(), expected);
         assert!(registry.parser_for(language).is_some(), "{language}");
     }
     assert!(registry.get("cobol").is_none());
     assert_eq!(registry.parser_for("cobol"), None);
+}
+
+#[test]
+fn indexing_and_linking_errors_name_the_step_that_failed() {
+    let guard = || std::io::Error::other("guarded");
+    let walk = FilesystemIndexerError::Walk {
+        message: "w".into(),
+    };
+    let parse = LanguageIndexError::Parse {
+        message: "p".into(),
+    };
+    let read = IndexRepoError::ReadSource {
+        source_path: "a.py".into(),
+        message: "gone".into(),
+    };
+    for (message, expected) in [
+        (
+            IndexRepoError::WriteGuard(guard()).to_string(),
+            "index_repo: guarded",
+        ),
+        (
+            IndexRepoError::Walk(walk).to_string(),
+            "index_repo: filesystem walk failed: w",
+        ),
+        (
+            IndexRepoError::Language(parse).to_string(),
+            "index_repo: language parse: p",
+        ),
+        (read.to_string(), "index_repo: read \"a.py\": gone"),
+        (
+            LinkError::WriteGuard(guard()).to_string(),
+            "link_repo: guarded",
+        ),
+    ] {
+        assert_eq!(message, expected);
+    }
+}
+
+#[test]
+fn linking_a_damaged_fragment_names_the_source_file() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("a.py"), "def f():\n    g()\n").unwrap();
+    let context = IndexerContext::new("a", temp.path(), "1").unwrap();
+    let summary = index_repo_to_disk(&context, &WalkOptions::default()).unwrap();
+    for fragment in &summary.fragments_written {
+        std::fs::write(temp.path().join(fragment), b"damaged").unwrap();
+    }
+    let error = link_repo_path(temp.path().to_path_buf()).unwrap_err();
+    assert!(error.to_string().contains("a.py"), "{error}");
 }
