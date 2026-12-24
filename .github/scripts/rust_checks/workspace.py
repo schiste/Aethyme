@@ -59,6 +59,13 @@ def layers(files):
         yield "Cargo.toml: production cycle " + " -> ".join(cycle.args[1])
 
 
+def full_rows(path):
+    """Allowances for a module's file and every file split out of it."""
+    for module, queries in FULL_ROWS.items():
+        if path == module or path.startswith(module.removesuffix(".rs") + "/"):
+            yield from queries
+
+
 def audit(files):
     yield from layers(files)
     for path, data in files.items():
@@ -81,7 +88,7 @@ def audit(files):
         for match in STAR.finditer(source):
             if any(
                 source.startswith(sql.encode(), match.start())
-                for sql in FULL_ROWS.get(path, ())
+                for sql in full_rows(path)
             ):
                 continue
             line = source.count(b"\n", 0, match.start()) + 1
@@ -97,6 +104,11 @@ def self_test():
     ]:
         if not list(audit({path: bad})):
             raise SystemExit(f"Unexpected workspace check pass for {bad!r}")
+    child = "aethyme-broker/src/local_authority/inspection.rs"
+    if list(audit({child: b'SELECT * FROM \\"{quoted}\\"'})):
+        raise SystemExit("Full-row allowance lost in a child module")
+    if not list(audit({child: b"SELECT * FROM accounts"})):
+        raise SystemExit("Unprojected read in a child module was accepted")
     if list(audit({path: b'SELECT count(*) FROM t; env::var_os("HOME").is_some()'})):
         raise SystemExit("Count or path presence rejected")
     pair = {
