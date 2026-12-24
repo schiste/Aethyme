@@ -14,8 +14,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
 use aethyme_enhance::deploy::{
-    deploy, is_ok, verify, DeployAction, PolicyProvenance, SETTINGS_FILE, TARGETS,
+    deploy, is_ok, may_hold_generated_artifacts, verify, DeployAction, PolicyProvenance,
+    SETTINGS_FILE, TARGETS,
 };
+use aethyme_enhance::local::install_bridge;
 use aethyme_enhance::onboarding::ONBOARDING_JSON_PATH;
 use aethyme_enhance::pyjson::Value;
 use aethyme_enhance::AGENTS_OVERRIDE_PATH;
@@ -553,4 +555,40 @@ fn hand_written_guidance_is_moved_into_the_override() {
     let kept = repo.read(AGENTS_OVERRIDE_PATH);
     assert!(kept.contains("Run make first."), "{kept}");
     assert!(kept.contains("Then run tests."), "{kept}");
+}
+
+#[test]
+fn only_directories_holding_deployed_files_may_hold_generated_artifacts() {
+    for directory in [".claude", ".claude/", ".claude/skills/aethyme", ".codex"] {
+        assert!(may_hold_generated_artifacts(directory), "{directory}");
+    }
+    // The root and `CLAUDE.md` alone never make a directory replaceable.
+    for directory in ["", "/", "src", ".claude/skills/aeth", "CLAUDE.md"] {
+        assert!(!may_hold_generated_artifacts(directory), "{directory}");
+    }
+}
+
+#[test]
+fn an_altered_bridge_fails_verification() {
+    let repo = rust_repo("altered-bridge");
+    deploy(repo.path(), false).unwrap();
+    install_bridge(repo.path()).unwrap();
+    let altered = repo
+        .read("AGENTS.md")
+        .replace("do not run Aethyme", "run Aethyme anyway");
+    repo.write("AGENTS.md", &altered);
+    let results = verify(repo.path()).unwrap();
+    let agents = results
+        .iter()
+        .find(|result| result.relative_path == "AGENTS.md")
+        .unwrap();
+    assert!(!agents.matches_canonical);
+    assert!(
+        matches!(
+            agents.policy_provenance,
+            Some(PolicyProvenance::ModifiedAfterGeneration { .. })
+        ),
+        "{:?}",
+        agents.policy_provenance
+    );
 }
