@@ -2631,14 +2631,16 @@ mod tests {
         let foreground =
             LifecycleTicket::create(directory, far_deadline_key(), own_process_start()).unwrap();
         let record = background_yields_path(&root, "test_lane", true).unwrap();
-        write_background_yields(
-            &record,
-            BackgroundYields {
-                since_ns: host_monotonic_ns()
-                    .saturating_sub((BACKGROUND_YIELD_LIMIT + Duration::from_secs(1)).as_nanos()),
-                count: 1,
-            },
-        );
+        // The clock counts from boot, so a CI machine younger than the limit has
+        // no such past instant yet: wait until it does.
+        let yielded = BACKGROUND_YIELD_LIMIT + Duration::from_secs(1);
+        let since_ns = loop {
+            if let Some(since_ns) = host_monotonic_ns().checked_sub(yielded.as_nanos()) {
+                break since_ns;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        };
+        write_background_yields(&record, BackgroundYields { since_ns, count: 1 });
         let claim = try_acquire_repository_lifecycle_lock(&root, "test_lane").unwrap();
         assert!(claim.is_some(), "a minute of yielding promotes the lane");
         assert!(!record.exists(), "the promotion ends the run of yields");
