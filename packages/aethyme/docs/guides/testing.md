@@ -212,6 +212,20 @@ fast-gate builds and the workspace-suite build). It compiles and runs no tests.
 A cache saved on a tag or branch is visible to that ref alone, which is why
 only a `main` run can warm a release.
 
+OSS CI splits the suite into ten shards balanced by measured duration.
+`.github/nextest-shard-plan.txt` lists the heaviest test modules of shards 1 to
+9; shard 10 runs everything else, so a new or renamed test runs exactly once
+without a plan change. Rewrite the plan when the run telemetry shows one shard
+well above the others, from the shard reports of one or two runs:
+
+```bash
+gh run download <run> -p 'rust-tests-junit-shard-*' -D <dir>
+python3 .github/scripts/nextest-shard-plan.py plan <dir> [<dir>...]
+bash .github/scripts/test-nextest-shard-plan.sh
+```
+
+Aethyme Gates and the macOS workflow still split by hash.
+
 Pull requests run one check, the cross-process contract check, because it reads
 the PR body and its verdict is only useful before the merge.
 

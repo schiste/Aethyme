@@ -145,7 +145,7 @@ fn main_has_one_automatic_full_workspace_owner() {
     assert!(shard.contains(&"    if: ${{ !cancelled() && needs.rust-tests-build.result == 'success' && (needs.classify_changes.result != 'success' || (needs.classify_changes.outputs.docs_fast != 'true' && needs.classify_changes.outputs.performance_fast != 'true')) }}"));
     assert!(shard.contains(&"      fail-fast: false"));
     assert!(shard.contains(&"        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]"));
-    assert!(shard.contains(&"        run: ../scripts/test-like-ci.sh --from-archive \"$RUNNER_TEMP/rust-tests-archive/rust-tests.tar.zst\" --partition \"hash:${{ matrix.shard }}/10\""));
+    assert!(shard.contains(&"        run: ../scripts/test-like-ci.sh --from-archive \"$RUNNER_TEMP/rust-tests-archive/rust-tests.tar.zst\" --partition \"plan:${{ matrix.shard }}/10\""));
     assert!(shard.contains(&"          path: packages/aethyme/rust/target/nextest/ci/junit.xml"));
     // nextest runs neither example targets nor doctests, and the
     // release-manifest assertions in
@@ -730,7 +730,7 @@ fn the_cargo_test_jobs_run_the_pull_request_suite() {
     let command = oss_shard[0]
         .strip_prefix("run: ")
         .unwrap()
-        .replace("/10\"", "/12\"");
+        .replace("plan:${{ matrix.shard }}/10\"", "hash:${{ matrix.shard }}/12\"");
     let shard_lines: Vec<&str> = shard.iter().map(|line| line.trim()).collect();
     assert!(shard_lines.contains(&command.as_str()), "{command}");
     let selected = format!("{command} --selection \"$SELECTION\"");
@@ -1268,7 +1268,8 @@ fn macos_tests_run_the_workspace_suite_per_release() {
         .filter(|line| line.contains("--from-archive"))
         .collect();
     assert_eq!(oss_shard.len(), 1);
-    let command = oss_shard[0].replace("/10\"", "/2\"");
+    // Only OSS CI has a ten-shard plan; macOS splits the same command by hash.
+    let command = oss_shard[0].replace("plan:${{ matrix.shard }}/10\"", "hash:${{ matrix.shard }}/2\"");
     assert!(
         run_lines(&macos, "  macos-tests-shard:").contains(&command),
         "{command}"
@@ -1766,6 +1767,9 @@ fn ci_and_local_runs_share_one_test_command() {
         "--archive-file \"$archive_in\" --extract-to \"$rust\" --extract-overwrite --workspace-remap \"$rust\" --profile ci --no-tests fail"
     ));
     assert!(script.contains("test_command+=(--partition \"$partition\")"));
+    // A plan shard is a filterset, which another filterset would widen.
+    assert!(script.contains("nextest-shard-plan.py\" filter \"${partition#plan:}\""));
+    assert!(script.contains("a plan: partition takes no --selection or nextest options"));
     // The full-coverage paths take product binaries from the test build; only
     // the bounded local profile still warms them separately.
     assert!(!script.contains("    cargo build --locked --workspace --bins\n"));

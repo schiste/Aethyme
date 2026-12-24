@@ -54,6 +54,7 @@ jobs:
           bash .github/scripts/test-performance-fast-lane.sh
           bash .github/scripts/test-oss-ci-rustfmt-preflight.sh
           bash .github/scripts/test-rust-test-telemetry.sh
+          bash .github/scripts/test-nextest-shard-plan.sh
           bash .github/scripts/test-gate-telemetry.sh
 
       - name: Classify changed paths
@@ -275,7 +276,7 @@ jobs:
   # separate `cargo build --bins` resolved features without dev-dependencies.
   # `rust-tests-build` compiles every test and product binary once into a
   # nextest archive; each `rust-tests-shard` extracts it over a checkout of the
-  # same tree and runs one hash partition with the CI profile. `rust-tests`
+  # same tree and runs one shard of the plan with the CI profile. `rust-tests`
   # keeps the required check name: it passes only when the build, every shard
   # and the broker performance controls passed, and it publishes the run's
   # telemetry (job phases, shard balance, slowest and flaky tests).
@@ -464,7 +465,7 @@ jobs:
         uses: ./.github/actions/setup-test-jujutsu
 
       - name: Run workspace tests
-        run: ../scripts/test-like-ci.sh --from-archive "$RUNNER_TEMP/rust-tests-archive/rust-tests.tar.zst" --partition "hash:${{ matrix.shard }}/10"
+        run: ../scripts/test-like-ci.sh --from-archive "$RUNNER_TEMP/rust-tests-archive/rust-tests.tar.zst" --partition "plan:${{ matrix.shard }}/10"
 
       - name: Upload the shard report
         if: ${{ always() }}
