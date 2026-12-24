@@ -453,7 +453,7 @@ fn an_unusable_selection_or_checkout_is_refused() {
     std::fs::write(&file, "{}").unwrap();
     refuses("invalid", "`documents` list");
     let mut bad = selection();
-    bad["documents"][0]["last"] = json!(99);
+    bad["documents"][0]["last"] = json!(40);
     std::fs::write(&file, bad.to_string()).unwrap();
     refuses("invalid", "Curation refused the selection");
     let mut unknown = selection();

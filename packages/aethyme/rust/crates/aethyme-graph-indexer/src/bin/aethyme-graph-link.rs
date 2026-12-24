@@ -100,7 +100,8 @@ fn emit_json_summary(summary: &LinkSummary, elapsed_ms: u64) {
         summary.placeholders_resolved
     );
     print!("\"edges_rewritten\":{},", summary.edges_rewritten);
-    print!("\"orphans_removed\":{}", summary.orphans_removed);
+    print!("\"orphans_removed\":{},", summary.orphans_removed);
+    print!("\"source_model_ms\":{}", summary.source_model_ms);
     print!("}}");
     println!();
 }

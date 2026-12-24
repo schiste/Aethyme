@@ -334,6 +334,14 @@ scales linearly with placeholder count, well under a second at Aethyme scale.
 
 ### Linker behavior across languages — and the false-positive risk
 
+> Superseded on 2026-12-24. The linker no longer looks an import up by name
+> alone: each language's imports are resolved by their path (module files,
+> the Rust module tree, the declared PHP namespace, relative TypeScript
+> specifiers), within the importer's language, and an import that names
+> nothing in the repository stays unresolved. See the module documentation of
+> `aethyme-graph-indexer/src/linker.rs`. The text below, and the resolution
+> rates above, describe the linker as it was in Phase 4.6.
+
 Today's linker does literal-string lookup of `import_path` against module
 names synthesized from source paths (`src/cli.py` → `src.cli`). This works
 naturally for Python (whose imports are dotted module paths) but matches less

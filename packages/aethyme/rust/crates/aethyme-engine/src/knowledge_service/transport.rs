@@ -20,8 +20,9 @@ fn framed(root: &Path, frame: &Value, write: bool, bounded: bool) -> Option<Valu
             let value = process(root, write, || {
                 // Stdin already bounded the entire encoded frame. The public
                 // in-memory API has no transport limit, so retain its byte check.
-                if !bounded && args.to_string().len() > 65536 {
-                    return None;
+                if !bounded {
+                    let (size, allowed) = (args.to_string().len(), limits::REQUEST_BYTES);
+                    limits::check("bytes in the request", size, allowed, SEND_LESS).ok()?;
                 }
                 Request::deserialize(args).ok()
             });
@@ -161,10 +162,15 @@ and an isolated Git repository. The HTML view is read-only."
     let _session = (mode == Some("mcp") && !write).then(|| store::ReadSession::begin(&root));
     loop {
         let mut line = String::new();
-        match input.by_ref().take(65537).read_line(&mut line) {
+        let most = limits::REQUEST_BYTES;
+        match input.by_ref().take(most as u64 + 1).read_line(&mut line) {
             Ok(0) => return if mode == Some("mcp") { 0 } else { 2 },
-            Ok(n) if n <= 65536 => {}
-            _ => return 2,
+            Ok(n) if n <= most => {}
+            Ok(_) => {
+                eprintln!("The request line is over the limit of {most} bytes. {SEND_LESS}");
+                return 2;
+            }
+            Err(_) => return 2,
         }
         let reply = if mode == Some("mcp") {
             if let Some(recorder) = observer.as_deref_mut() {

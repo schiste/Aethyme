@@ -324,7 +324,10 @@ fn running_process_warning(
 /// `None` covers every uninteresting case: up to date, no cached answer yet,
 /// a downgrade, and an installation whose update path this cannot name.
 pub fn cached_release_warning(now_unix_ms: i64) -> Option<String> {
-    let (plan, fetch) = update::cached_update_plan(UpdateChannel::Stable, now_unix_ms)?;
+    let Some((plan, fetch)) = update::cached_update_plan(UpdateChannel::Stable, now_unix_ms) else {
+        // No plan exists for an Intel Mac once releases stop listing it.
+        return crate::intel_mac::cached_notice(now_unix_ms);
+    };
     if matches!(
         plan.action,
         UpdateAction::UpToDate | UpdateAction::RefuseDowngrade

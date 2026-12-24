@@ -23,43 +23,43 @@
 //!   index says exists — the only consumer hint we use is the
 //!   placeholder's `expected_kind` (`Some(Module)` for plain
 //!   `import X`).
-//! - Not a cross-language resolver. Today we match by name across
-//!   all languages, but most cross-language imports (e.g. a TS file
-//!   "importing" a Rust crate via WASM bindings) won't have
-//!   symmetric SymbolRecord shapes anyway. When that work lands it
-//!   will set the schema's `Edge.language_boundary` flag via the
-//!   existing `with_language_boundary(BindingKind)` builder.
+//! - Not a cross-language resolver. An import or call is only ever
+//!   bound within the importer's language: `util.py` and `util.ts`
+//!   share a module name and nothing else. When cross-language work
+//!   lands it will set the schema's `Edge.language_boundary` flag via
+//!   the existing `with_language_boundary(BindingKind)` builder.
 //!
 //! ## Resolution policy
 //!
 //! For each placeholder, look at every incoming edge (in the same
 //! fragment — placeholders are local artifacts of the importing
-//! file). For each supported edge:
+//! file). An import is resolved by the rules of its language, never by
+//! its name alone, so one that names something outside the repository
+//! stays unresolved:
 //!
-//! 1. If the edge says `is_namespace=true` (whole-module import):
-//!    look up the import_path as a module — match a SymbolRecord
-//!    whose module name equals `import_path` and kind is `Module`,
-//!    or (fallback) whose synthesized module is a *file-level* node
-//!    matching the path. The first non-ambiguous hit wins.
-//! 2. If the edge says `is_named=true`:
-//!    split `import_path` on the last `.` into `(module_part,
-//!    symbol_part)`. Look up symbol_part in module_part's shard
-//!    first (fast). If exactly one match, resolve.
-//! 3. For `Calls` edges: first reuse exact local import bindings
-//!    (`from util import helper as h; h()`), then receiver-qualified
-//!    targets whose receiver is itself a resolved local import
-//!    binding (`import util; util.helper()`), then same-module bare
-//!    calls. Calls do not use whole-repo name-only fallback because
-//!    that can confuse callback parameters or locals with unrelated
-//!    symbols.
-//! 4. If no resolution is found OR multiple ambiguous candidates
-//!    exist, leave the edge pointing at the placeholder. The
-//!    placeholder survives.
+//! - Python: `a.b` is looked up from the directory above the importer's
+//!   package, then the project roots around it, then another project's
+//!   package or `src`/`lib` tree when only one has it. A file's own
+//!   relative import is left unresolved.
+//! - Rust: the path is walked through the module tree (`mod`,
+//!   `Cargo.toml`), with Cargo's default file layout as the fallback
+//!   for `crate::` paths.
+//! - PHP: the symbol must be declared in the namespace the `use` names.
+//! - TypeScript and JavaScript: relative specifiers only.
 //!
-//! "Multiple ambiguous candidates" is conservative on purpose. A
-//! future commit can layer smarter heuristics (longest module-path
-//! prefix match, language-of-importer filter) on top without
-//! changing the wire format.
+//! A name a Python or Rust module imports from elsewhere is followed to
+//! where it is defined (re-exports, including `*`).
+//!
+//! For `Calls` edges: first reuse exact local import bindings
+//! (`from util import helper as h; h()`), then receiver-qualified
+//! targets whose receiver is itself a resolved local import binding
+//! (`import util; util.helper()`), then bare calls to a definition in
+//! the same file. There is no repository-wide name lookup: it confuses
+//! callback parameters and locals with unrelated symbols.
+//!
+//! If nothing is found, or two candidates are equally good, the edge
+//! keeps pointing at the placeholder. Ties are never broken by order.
+//! A missing edge is not proof of no caller.
 //!
 //! ## Orphan removal
 //!
@@ -83,15 +83,25 @@ use aethyme_graph_storage::{
     IndexShardReadError, StoreOpenError, SymbolRecord, write_fragment,
 };
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::Instant;
+
+use crate::import_map::RustPaths;
 
 mod bindings;
 mod calls;
 mod index;
 mod link;
+mod php;
+mod python;
+mod python_roots;
 mod records;
+mod reexports;
 mod resolve;
+mod rust;
+mod script;
 mod specifiers;
 
 use bindings::call_module_from_import_binding;
@@ -100,12 +110,15 @@ use bindings::unique_import_binding;
 pub use link::link_repo;
 pub use link::link_repo_path;
 pub use link::link_with_store;
+use php::PhpNamespaces;
+use python::module_of;
+use python_roots::PythonRoots;
 use records::is_call_target_kind;
 use records::is_namespace_target_kind;
 use records::symbol_record_to_resolved;
 pub(crate) use records::synthesize_module_name;
-use specifiers::is_relative_module_specifier;
-use specifiers::is_script_source;
+use reexports::unique;
+use specifiers::Language;
 use specifiers::normalize_relative_module_path;
 use specifiers::split_import_path;
 
@@ -118,6 +131,9 @@ pub struct LinkSummary {
     pub placeholders_resolved: usize,
     pub edges_rewritten: usize,
     pub orphans_removed: usize,
+    /// Milliseconds spent reading sources and manifests to build the path
+    /// models imports are resolved with.
+    pub source_model_ms: u64,
 }
 
 // Per-fragment running totals returned from the parallel map and
@@ -139,18 +155,45 @@ struct FragmentResolution {
 
 #[derive(Debug)]
 struct GlobalSymbolIndex {
-    /// All records grouped by `symbol`. Used when the placeholder
-    /// has a name but the linker has no module hint, OR as a
-    /// last-resort fallback for `is_namespace` lookups.
+    /// All records grouped by `symbol`: the candidates a PHP `use` is
+    /// chosen from, by declared namespace.
     by_name: HashMap<String, Vec<ResolvedRecord>>,
-    /// All records grouped by `(module, symbol)`. Used to satisfy
-    /// `from M import X` lookups where M is known.
+    /// All records grouped by `(module, symbol)`. A module name is shared
+    /// by files that differ only in extension, so readers filter by file.
     by_module_and_name: HashMap<(String, String), Vec<ResolvedRecord>>,
-    /// Module-name → its file-level node id (for whole-module
-    /// `import X` resolution). The module shard stores symbols
-    /// *inside* a module; this map points at the file that
-    /// realizes the module.
-    module_to_file_node: HashMap<String, ResolvedRecord>,
+    /// Source path to its file-level node (for whole-module imports).
+    files: HashMap<String, ResolvedRecord>,
+    /// The imports each file declares, which carry its re-exports.
+    imports: HashMap<String, Vec<FileImport>>,
+    python: PythonRoots,
+    php: PhpNamespaces,
+    /// Built only when a Rust file imports something.
+    rust: Option<RustPaths>,
+    source_model_ms: u64,
+}
+
+/// One import as a file declares it.
+#[derive(Debug, Clone)]
+struct FileImport {
+    binding: String,
+    path: String,
+    is_namespace: bool,
+    is_named: bool,
+}
+
+/// The `(file, name)` pairs already followed through re-exports.
+type Seen = HashSet<(String, String)>;
+
+fn parent(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(directory, _)| directory)
+}
+
+fn join(directory: &str, rest: &str) -> String {
+    match (directory.is_empty(), rest.is_empty()) {
+        (true, _) => rest.to_string(),
+        (_, true) => directory.to_string(),
+        _ => format!("{directory}/{rest}"),
+    }
 }
 
 #[derive(Debug, Clone)]

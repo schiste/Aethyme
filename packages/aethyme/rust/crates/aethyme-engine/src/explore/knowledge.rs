@@ -91,7 +91,10 @@ pub(crate) fn run_pinned(
     let started = Instant::now();
     let snapshot = {
         let _span = span("knowledge_snapshot");
-        store::load(root).map_err(|_| "invalid snapshot, verify or rebuild".to_string())?
+        drop(store::take_timings());
+        let loaded = store::load_served(root);
+        crate::phase_spans::stored::catalogue();
+        loaded.map_err(|_| "invalid snapshot, verify or rebuild".to_string())?
     };
     if expected.is_some_and(|revision| revision != snapshot.revision) {
         return Ok(None);

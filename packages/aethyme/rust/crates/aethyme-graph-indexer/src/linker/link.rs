@@ -54,6 +54,7 @@ pub fn link_with_store(store: &FragmentStore) -> Result<LinkSummary, LinkError> 
     // Phase C: aggregate stats from each fragment's resolution.
     let mut summary = LinkSummary {
         fragments_visited: per_fragment.len(),
+        source_model_ms: global_index.source_model_ms,
         ..Default::default()
     };
     for r in &per_fragment {

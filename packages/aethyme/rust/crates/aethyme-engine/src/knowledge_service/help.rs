@@ -13,7 +13,8 @@ Read only. Reports which tracked source files and lines a record governs through
 .aethyme/knowledge/delivery.json, and the uncovered directories ranked by how
 many of the last 200 first-parent merges (commits without merges) touched them.
 Source means a tracked code file that is not a test, fixture, generated or
-vendored file, by path or by linguist-generated / linguist-vendored."
+vendored file, by path or by linguist-generated / linguist-vendored. Also
+reports how many of the documents one publish takes are used."
         }
         "publish" => {
             "Usage: aethyme knowledge publish --allow-write [--refresh <id> ...] [--json]
@@ -23,7 +24,8 @@ Publishes .aethyme/knowledge/selection.json from the current commit. Without
 --confirm it previews the excerpts and changes and prints a digest. With it,
 it applies that candidate and writes the selection, shards and manifest here
 for you to commit. Needs AETHYME_KNOWLEDGE_K6=1 and AETHYME_KNOWLEDGE_K2=1.
-It never approves a record and refuses to change an approved one.
+It never approves a record and refuses to change an approved one. A selection
+holds at most 512 documents in at most 512 KiB.
 A published passage that moved takes its new lines. One whose text changed, or
 appears more than once, is left as published and listed until --refresh names
 its id. The catalogue revision is found for you."

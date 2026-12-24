@@ -1,11 +1,26 @@
 //! Reading import specifiers and module paths.
 
-/// Whether `source_path` is a file the TypeScript/JavaScript indexer reads.
-pub(in crate::linker) fn is_script_source(source_path: &str) -> bool {
-    const SCRIPT_EXTENSIONS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
-    source_path
-        .rsplit_once('.')
-        .is_some_and(|(_, extension)| SCRIPT_EXTENSIONS.contains(&extension))
+/// The language whose import rules a source file follows. Names are only
+/// ever matched within one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::linker) enum Language {
+    Python,
+    Rust,
+    Php,
+    Script,
+    Other,
+}
+
+impl Language {
+    pub(in crate::linker) fn of(source_path: &str) -> Self {
+        match source_path.rsplit_once('.').map(|(_, extension)| extension) {
+            Some("py" | "pyi") => Language::Python,
+            Some("rs") => Language::Rust,
+            Some("php") => Language::Php,
+            Some("ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs") => Language::Script,
+            _ => Language::Other,
+        }
+    }
 }
 
 pub(in crate::linker) fn is_relative_module_specifier(specifier: &str) -> bool {

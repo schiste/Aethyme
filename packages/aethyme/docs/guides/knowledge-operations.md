@@ -50,6 +50,41 @@ to start. `aethyme knowledge publish` previews and applies the selected
 passages. The [skill reference](../../skills/aethyme/references/knowledge.md),
 deployed to every repository, has the steps and the writing rules.
 
+### Size limits
+
+A refusal names the limit, the number found and what to do, in `detail`.
+
+| Limit | Value |
+| --- | --- |
+| Documents in a `publish` selection | 512 |
+| `selection.json`, with the ids publishing adds | 512 KiB |
+| Documents in a `curate` selection (standard input) | 64 |
+| Bytes in a request (`curate`, `request`, MCP, `editorial`) | 64 KiB |
+| Subdomains in a selection | 16 |
+| One passage | 80 lines, 4096 bytes |
+| One quoted source file | 256 KiB |
+| Title, language tag, slug | 180, 35, 80 bytes |
+| `references` and `implements` of a document | 12 |
+| `delivery.json` | 512 KiB |
+| Paths and gates of one record in `delivery.json` | 32 |
+
+`aethyme knowledge coverage` reports the documents used and allowed. Releases
+up to 0.8.288 read a catalogue of any size here, but publish at most 64
+documents and give nothing unprompted when `delivery.json` is over 64 KiB.
+Update every installation before a catalogue grows past either.
+
+Reading a catalogue loads and checks every record, so the time of a brief and
+of unprompted delivery grows with the number of records.
+
+### Which kind, and where to write
+
+Use `requirement` for a rule the product must keep: only a `requirement` or a
+`decision` can be approved and become binding. Use `document` for a
+description of how something works. A published record's kind cannot change.
+
+A passage may live in any committed `.md` file outside dot directories. The
+skill suggests `docs/knowledge/`; this repository uses `docs/areas/`.
+
 ## Retire old trial bundles
 
 Each installed trial bundle takes a few hundred MB. Keep the active one and

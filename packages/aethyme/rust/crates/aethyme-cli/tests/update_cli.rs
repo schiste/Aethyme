@@ -25,11 +25,7 @@ fn write_manifest(root: &Path, channel: &str, version: &str, preview: bool) {
         root.join("releases/latest/download")
     };
     fs::create_dir_all(&directory).unwrap();
-    let targets = [
-        "aarch64-apple-darwin",
-        "x86_64-apple-darwin",
-        "x86_64-unknown-linux-gnu",
-    ];
+    let targets = ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"];
     let artifacts = targets
         .iter()
         .map(|target| {
@@ -129,11 +125,7 @@ fn write_executable_manifest(root: &Path, version: &str) {
 
 fn write_executable_pair_manifest(root: &Path, version: &str, engine_version: &str) {
     let (archive, digest, size) = write_fake_pair_archive(root, version, engine_version);
-    let targets = [
-        "aarch64-apple-darwin",
-        "x86_64-apple-darwin",
-        "x86_64-unknown-linux-gnu",
-    ];
+    let targets = ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"];
     let artifacts = targets
         .iter()
         .map(|target| {

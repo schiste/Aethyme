@@ -45,17 +45,27 @@ pub fn load(file: &Path) -> Result<Rules, &'static str> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Rules::default()),
         meta => meta.map_err(|_| "unreadable delivery rules")?,
     };
-    if !meta.is_file() || meta.len() > 64 * 1024 {
+    let size = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+    let what = "bytes in delivery.json";
+    let action = "Name directories instead of files.";
+    if !meta.is_file() || limits::check(what, size, limits::DELIVERY_BYTES, action).is_err() {
         return Err("unsafe delivery rules");
     }
     let bytes = std::fs::read(file).map_err(|_| "unreadable delivery rules")?;
     let rules: Rules = serde_json::from_slice(&bytes).map_err(|_| "invalid delivery rules")?;
     let named = |name: &String| (1..=160).contains(&name.len()) && !name.contains(char::is_control);
+    for (id, scope) in &rules.governs {
+        let what = format!("paths and gates of {id} in delivery.json");
+        let count = scope.paths.len() + scope.gates.len();
+        let action = "Name a directory instead of its files.";
+        limits::check(what, count, limits::PATHS_PER_RECORD, action)
+            .map_err(|_| "invalid delivery rules")?;
+    }
     let valid = rules.schema_version == 1
         && rules.people_only.iter().all(|path| literal(path))
         && rules.governs.iter().all(|(id, scope)| {
             named(id)
-                && (1..=32).contains(&(scope.paths.len() + scope.gates.len()))
+                && !(scope.paths.is_empty() && scope.gates.is_empty())
                 && scope.paths.iter().all(|path| literal(path))
                 && scope.gates.iter().all(named)
         });

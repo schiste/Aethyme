@@ -9,6 +9,7 @@
 //! opened them is counted.
 
 pub mod coverage;
+pub(crate) mod stored;
 
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
