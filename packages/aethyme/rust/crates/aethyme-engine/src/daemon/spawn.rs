@@ -88,8 +88,14 @@ pub fn start_detached_with_runtime_pin(
         });
     }
 
-    let child = cmd.spawn().map_err(|e| format!("spawn: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| format!("spawn: {e}"))?;
     let pid = child.id();
-    std::fs::write(&pidfile, pid.to_string()).map_err(|e| format!("write pidfile: {e}"))?;
+    if let Err(error) = std::fs::write(&pidfile, pid.to_string()) {
+        // Nothing else records this server, so `daemon stop` could not find
+        // it: stop it here. Both calls fail only if it already ended.
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("write pidfile: {error} (stopped daemon {pid})"));
+    }
     Ok(StartOutcome::Spawned(child))
 }

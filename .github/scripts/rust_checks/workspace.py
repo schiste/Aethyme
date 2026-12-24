@@ -23,14 +23,6 @@ SWITCH = re.compile(
 )
 
 
-def full_rows(path):
-    """Allowed projections of the module that holds path, or was split into it."""
-    for module, allowed in FULL_ROWS.items():
-        if path == module or path.startswith(module.removesuffix(".rs") + "/"):
-            return allowed
-    return ()
-
-
 def layers(files):
     manifests = {
         p: tomllib.loads(b.decode())
@@ -65,6 +57,13 @@ def layers(files):
         tuple(graphlib.TopologicalSorter(graph).static_order())
     except graphlib.CycleError as cycle:
         yield "Cargo.toml: production cycle " + " -> ".join(cycle.args[1])
+
+
+def full_rows(path):
+    """Allowances for a module's file and every file split out of it."""
+    for module, queries in FULL_ROWS.items():
+        if path == module or path.startswith(module.removesuffix(".rs") + "/"):
+            yield from queries
 
 
 def audit(files):
@@ -110,6 +109,11 @@ def self_test():
         raise SystemExit("Allowed projection in a child module rejected")
     if not list(audit({child: b"SELECT * FROM sessions"})):
         raise SystemExit("Unprojected read in a child module accepted")
+    child = "aethyme-broker/src/local_authority/inspection.rs"
+    if list(audit({child: b'SELECT * FROM \\"{quoted}\\"'})):
+        raise SystemExit("Full-row allowance lost in a child module")
+    if not list(audit({child: b"SELECT * FROM accounts"})):
+        raise SystemExit("Unprojected read in a child module was accepted")
     if list(audit({path: b'SELECT count(*) FROM t; env::var_os("HOME").is_some()'})):
         raise SystemExit("Count or path presence rejected")
     pair = {

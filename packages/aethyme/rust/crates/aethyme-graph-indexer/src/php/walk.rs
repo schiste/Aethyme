@@ -95,9 +95,13 @@ pub(in crate::php) fn walk_top_level(
         }
         "namespace_definition" => {
             // v1: walk namespace body as if top-level. Namespace-
-            // as-Module emission is deferred.
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
+            // as-Module emission is deferred. Only the braced form has a
+            // body; what follows `namespace X;` is its sibling.
+            let Some(body) = node.child_by_field_name("body") else {
+                return Ok(());
+            };
+            let mut cursor = body.walk();
+            for child in body.named_children(&mut cursor) {
                 walk_top_level(
                     child,
                     content,
