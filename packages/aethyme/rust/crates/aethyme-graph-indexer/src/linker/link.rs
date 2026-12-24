@@ -42,6 +42,11 @@ pub fn link_with_store(store: &FragmentStore) -> Result<LinkSummary, LinkError> 
         .list_indexed_source_paths()
         .map_err(LinkError::OpenStore)?;
 
+    eprintln!(
+        "LINKRUN|{}",
+        std::thread::current().name().unwrap_or("?")
+    );
+
     // Rayon-parallel: each fragment's resolution is independent.
     // Per-fragment failures bubble up via collect::<Result>.
     let per_fragment: Vec<FragmentResolution> = source_paths
@@ -122,12 +127,28 @@ fn link_one_fragment(
                 return edge.clone();
             }
             let placeholder = placeholders[edge.dst_id()];
-            match global_index.resolve_edge(
+            let traced = global_index.resolve_edge(
                 source_path,
                 placeholder,
                 edge.attributes(),
                 &local_import_bindings,
-            ) {
+            );
+            if matches!(edge.kind(), EdgeKind::Imports | EdgeKind::Calls) {
+                let label = match (edge.attributes(), placeholder) {
+                    (EdgeAttributes::Imports { import_path, .. }, _) => import_path.to_string(),
+                    (_, Node::UnresolvedSymbol(p)) => p.name().to_string(),
+                    _ => String::new(),
+                };
+                eprintln!(
+                    "LINKEDGE|{source_path}|{:?}|{label}|{}",
+                    edge.kind(),
+                    traced.as_ref().map_or("-".to_string(), |t| format!(
+                        "{}#{}",
+                        t.file, t.symbol
+                    ))
+                );
+            }
+            match traced {
                 Some(target) => {
                     edges_rewritten += 1;
                     resolved_placeholders.insert(edge.dst_id().clone());
