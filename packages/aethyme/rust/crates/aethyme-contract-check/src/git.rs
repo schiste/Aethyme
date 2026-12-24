@@ -23,6 +23,9 @@ fn select(candidates: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
 }
 
 #[cfg(all(test, unix))]
+mod probe_tests;
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

@@ -38,6 +38,9 @@ impl GitRepo {
 #[path = "../../aethyme-broker/src/contract_check.rs"]
 mod contract_check;
 
+#[cfg(test)]
+mod tests;
+
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     std::process::exit(i32::from(contract_check::run(&args)));
