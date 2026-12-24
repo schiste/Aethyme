@@ -166,7 +166,8 @@ the requested version change.
    lockfile change is a prefix hit that rebuilds only what changed. Dispatch
    the workflow on `main` by hand after a toolchain bump. Set the repository
    variable `WARM_PLATFORM_CACHES` to `off` to skip the macOS and Windows
-   warm-ups.
+   warm-ups. A lockfile or toolchain change on `main` also runs the workflow's
+   test-build job alone, for OSS CI's incremental state.
 
    To rehearse or to measure without tagging or publishing, dispatch the same
    workflow on a branch:

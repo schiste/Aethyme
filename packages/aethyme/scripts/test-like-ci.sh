@@ -14,6 +14,9 @@
 #         # CI build job: compile the full workspace suite once into an archive
 #     packages/aethyme/scripts/test-like-ci.sh --from-archive FILE --partition hash:1/6
 #         # CI shard job: run one partition of that archive, with the CI profile
+#     packages/aethyme/scripts/test-like-ci.sh --from-archive FILE --partition plan:1/10
+#         # the same, with shards balanced by measured duration
+#         # (.github/scripts/nextest-shard-plan.py); takes no filter of its own
 #     packages/aethyme/scripts/test-like-ci.sh --from-archive FILE --partition hash:1/6 --selection EXPR
 #         # the same, limited to a nextest filterset; a partition the filter
 #         # leaves empty passes, since the selection is split across shards
@@ -154,6 +157,13 @@ elif [ -n "$package" ] || [ "$library" -eq 1 ]; then
     coverage=focused
 elif [ "$coverage" = full ] && [ "$base_explicit" -eq 1 ]; then
     echo "error: --base only applies to changed-path selection" >&2
+    exit 2
+fi
+
+# A plan shard is itself a filterset, and nextest unions filtersets: another
+# one would widen the shard instead of narrowing it.
+if [[ "$partition" == plan:* ]] && { [ -n "$selection_expr" ] || [ "${#extra[@]}" -gt 0 ]; }; then
+    echo "error: a plan: partition takes no --selection or nextest options" >&2
     exit 2
 fi
 
@@ -315,7 +325,10 @@ elif [ "$coverage" = full ] || [ "$coverage" = from-archive ]; then
         else
             test_command=(cargo nextest run --archive-file "$archive_in" --extract-to "$rust" --extract-overwrite --workspace-remap "$rust" --profile ci --no-tests fail)
         fi
-        if [ -n "$partition" ]; then
+        if [[ "$partition" == plan:* ]]; then
+            shard_expr="$(python3 "$root/.github/scripts/nextest-shard-plan.py" filter "${partition#plan:}")"
+            test_command+=(-E "$shard_expr")
+        elif [ -n "$partition" ]; then
             test_command+=(--partition "$partition")
         fi
     fi
