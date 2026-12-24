@@ -1515,16 +1515,27 @@ fn changed_workflows_have_read_only_permissions() {
 
 #[test]
 fn only_the_cache_saving_jobs_prune_superseded_cache_entries() {
-    // Exactly one job may write to Actions, and only to delete cache entries
-    // of the key it saves on main.
+    // Two jobs may write to Actions: one only to delete cache entries of the
+    // key it saves on main, one only to start the rerun workflow.
     assert!(!workflow("oss-ci.yml").contains("actions: write"));
     let warm = workflow("release-cache-warm.yml");
     assert_eq!(
         warm.lines()
             .filter(|line| line.trim() == "actions: write")
             .count(),
+        2
+    );
+    let rerun = block(&warm, "  rerun-unstarted:");
+    assert!(rerun.contains(&"      actions: write"));
+    assert_eq!(
+        rerun.iter().filter(|line| line.contains("run: ")).count(),
         1
     );
+    assert!(rerun.join("\n").contains(
+        "run: gh workflow run rerun-unstarted-jobs.yml --repo \"$GITHUB_REPOSITORY\" --ref \"$REF_NAME\" -f run_id=\"$GITHUB_RUN_ID\""
+    ));
+    // A rerun of the platform job must not start a second rerun workflow.
+    assert!(rerun.join("\n").contains("github.run_attempt == 1"));
     let job = block(&warm, "  warm-tests:");
     assert!(job.contains(&"      actions: write"));
     let at = |step: &str| {
