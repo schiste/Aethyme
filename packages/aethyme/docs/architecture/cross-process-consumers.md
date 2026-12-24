@@ -57,17 +57,21 @@ Contract decision: introduce
 
 `aethyme knowledge coverage --json` prints `schema_version` 1, `ok`, `status`
 and `result`: `reading_enabled`, `catalogue` (`records`,
-`records_with_paths`), `source_files`, `covered_files`, `percent`, `left_out`
+`records_with_paths`), `source_files`, `covered_files`, `percent`,
+`source_lines`, `covered_lines`, `percent_lines`, `directories`, `left_out`
 (`tests`, `fixtures`, `generated`, `vendored`, `not_code`), `history`
 (`available`, `unit` `merges` or `commits`, `limit`, `examined`,
 `touching_source`, `touching_covered`, `percent`), `uncovered_areas` (at most
-15 of `path`, `files`, `changes`), `areas_total` and `next_step`. Without
+15 of `path`, `files`, `lines`, `changes`), `areas_total` and `next_step`. Without
 `--json` the command prints text for people, which is not a contract.
 
 `aethyme knowledge publish --allow-write [--confirm <digest>] --json` prints
 the curation reply with `result.commit` and `result.digest` in place of
 `candidate_revision`; `revision` is the manifest revision of the checkout after
-the command. A refusal adds `detail` to the usual `status` and `remediation`.
+the command. `result.moved` lists `id`, `path`, `was`, `now`;
+`result.needs_decision` lists `id`, `path`, `lines`, `why`, `old`, `new`; a
+confirmation adds `result.unreferenced_shards`. A preview with nothing to
+publish but records to decide has status `unchanged` and no digest. A refusal adds `detail` to the usual `status` and `remediation`.
 The pending preview is `<git dir>/aethyme/knowledge-publish/<digest>.json` of
 the checkout, private to this command, mode 0600, removed on confirmation or
 after 24 hours. The clone is a randomly named 0700 directory in the session

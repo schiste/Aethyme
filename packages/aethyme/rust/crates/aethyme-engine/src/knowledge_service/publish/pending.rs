@@ -43,8 +43,10 @@ impl Pending {
 
     pub(super) fn save(&self, dir: &Path, base: &str, result: &Value) -> Result<String, Refusal> {
         let candidate = result["candidate_revision"].as_str().unwrap_or_default();
-        let digest = self.digest(base, candidate, &result["selection"]);
-        let record = json!({"selection":result["selection"],"candidate":candidate});
+        let kept = json!({"selection":result["selection"],"report":{
+            "moved":result["moved"],"needs_decision":result["needs_decision"]}});
+        let digest = self.digest(base, candidate, &kept);
+        let record = json!({"kept":kept,"candidate":candidate});
         previews::save(dir, &digest, record.to_string().as_bytes()).map_err(|_| {
             (
                 "unavailable",
@@ -54,13 +56,14 @@ impl Pending {
         Ok(digest)
     }
 
-    /// The previewed selection and candidate, only while nothing has changed.
+    /// The previewed selection, report and candidate, only while nothing has
+    /// changed.
     pub(super) fn load(
         &self,
         dir: &Path,
         base: &str,
         digest: &str,
-    ) -> Result<(Value, String), Refusal> {
+    ) -> Result<(Value, Value, String), Refusal> {
         let stale = (
             "stale",
             "No preview matches this digest: the selection, commit or catalogue changed, or the digest is wrong. Preview again.",
@@ -71,10 +74,10 @@ impl Pending {
         let saved = previews::read(dir, digest).ok_or(stale)?;
         let mut saved: Value = serde_json::from_slice(&saved).map_err(|_| stale)?;
         let candidate = saved["candidate"].as_str().ok_or(stale)?.to_owned();
-        let selection = saved["selection"].take();
-        if self.digest(base, &candidate, &selection) != digest {
+        let mut kept = saved["kept"].take();
+        if self.digest(base, &candidate, &kept) != digest {
             return Err(stale);
         }
-        Ok((selection, candidate))
+        Ok((kept["selection"].take(), kept["report"].take(), candidate))
     }
 }

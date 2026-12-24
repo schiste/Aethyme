@@ -50,7 +50,7 @@ pub(super) fn back(
     base: &str,
     candidate: &str,
     selection: &Value,
-) -> Result<(), Refusal> {
+) -> Result<usize, Refusal> {
     let _span = crate::phase_spans::span("knowledge_publish_copy");
     let (manifest, shards) = verified(clone, candidate)?;
     let to = root.join(".aethyme/knowledge");
@@ -69,7 +69,13 @@ pub(super) fn back(
     let mut chosen = serde_json::to_vec_pretty(selection).map_err(|_| FAILED)?;
     chosen.push(b'\n');
     replace(&to, "selection.json", &chosen)?;
-    replace(&to, "manifest.json", &manifest)
+    replace(&to, "manifest.json", &manifest)?;
+    // Curation never deletes a shard, and neither does this. Say how many.
+    let left = std::fs::read_dir(&to).into_iter().flatten().flatten();
+    Ok(left
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.ends_with(".jsonl") && shards.iter().all(|(kept, _)| kept != name))
+        .count())
 }
 
 /// Staged under a random name that is created new, so a planted link is never

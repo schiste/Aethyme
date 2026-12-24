@@ -7,9 +7,18 @@ pub(super) fn build(
     clone: &Path,
     base: &store::Snapshot,
     selection: &Value,
+    report: &Value,
 ) -> Result<Value, Refusal> {
+    let held: std::collections::BTreeSet<String> = report["needs_decision"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|record| record["id"].as_str().map(str::to_owned))
+        .collect();
     let run = |selection: &Value, token: &str| -> Result<Value, &'static str> {
-        let parsed = serde_json::from_value(selection.clone()).map_err(|_| "invalid")?;
+        let mut parsed: curate::Selection =
+            serde_json::from_value(selection.clone()).map_err(|_| "invalid")?;
+        parsed.held.clone_from(&held);
         curate::run(clone, base, parsed, token)
     };
     let refused = |status: &'static str| -> Refusal {
@@ -31,6 +40,9 @@ pub(super) fn build(
     .map_err(refused)?;
     keeps_approvals(clone, base)?;
     reply["result"]["diff"] = applied["result"]["diff"].clone();
+    for field in ["moved", "needs_decision"] {
+        reply["result"][field] = report[field].clone();
+    }
     Ok(reply)
 }
 

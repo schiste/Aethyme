@@ -4067,10 +4067,10 @@ how to disable each switch. The [metrics contract](../architecture/cross-process
 describes the pinned scorecard request. Missing periods or coverage prevent
 a comparison.
 
-### `aethyme knowledge coverage [--json]`
+### `aethyme knowledge coverage [--json] [<directory> ...]`
 
-Read only, and needs no switch. Reports how many tracked source files a
-catalogue record governs through `.aethyme/knowledge/delivery.json`, the
+Read only, and needs no switch. Reports how many tracked source files and lines a
+catalogue record governs (within the named directories, or the repository) through `.aethyme/knowledge/delivery.json`, the
 uncovered directories ranked by how many of the last 200 first-parent merges
 (commits when there are no merges) touched them, the share of those changes
 that touched a covered file, and one next step. Source is a tracked file with
@@ -4079,19 +4079,19 @@ by path, or by the `linguist-generated` / `linguist-vendored` attributes, and
 counted. The list shows 15 directories and reports the total.
 
 ```
-Knowledge coverage: 3 of 4 tracked source files (75.0%).
+Knowledge coverage: 3 of 4 tracked source files (75.0%), 3 of 4 lines (75.0%).
 Catalogue: 3 records, 3 tied to paths. Reading is off.
 Left out: 0 tests, 0 fixtures, 0 generated, 0 vendored, 8 not code.
 Recent changes: 1 of 1 that touched source also touched a covered file (100.0%); read the last 2 first-parent commits, limit 200.
 
 Uncovered areas, most changed first (1 of 1):
-  commits  files  directory
-        1      1  src
+  commits  files    lines  directory
+        1      1        1  src
 
 Next: Tie a record to `src` in .aethyme/knowledge/delivery.json, writing its note first if none exists (the aethyme skill's references/knowledge.md).
 ```
 
-### `aethyme knowledge publish --allow-write [--confirm <digest>] [--json]`
+### `aethyme knowledge publish --allow-write [--refresh <id>] [--confirm <digest>] [--json]`
 
 Publishes `.aethyme/knowledge/selection.json` from the current commit. It needs
 `AETHYME_KNOWLEDGE_K6=1` and `AETHYME_KNOWLEDGE_K2=1`, as `curate` does. It
@@ -4105,6 +4105,12 @@ selection, shards and manifest into this checkout for you to commit. The digest
 stops matching when the selection, commit or catalogue changes. It refuses a
 broker-managed main checkout, a catalogue that differs from the commit, and any
 selection that would reword an approved record. It never approves one.
+
+A published passage that moved (one copy of its text elsewhere in the file)
+takes its new lines and is reported as moved. One whose text changed, or appears
+more than once, is left as published and listed with its old and new text; name
+it with `--refresh <id>` in the preview to quote the selected lines. New entries
+publish either way. Old shard files stay in place and are counted.
 
 ## Core Commands
 
