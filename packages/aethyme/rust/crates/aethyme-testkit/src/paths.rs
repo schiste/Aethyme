@@ -7,24 +7,11 @@
 //! repository from the process cwd and retain the compiled path only as a
 //! fallback for direct test-binary invocation.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-fn find_repo_root(start: &Path) -> Option<PathBuf> {
-    start.ancestors().find_map(|candidate| {
-        candidate
-            .join("packages/aethyme/rust/Cargo.toml")
-            .is_file()
-            .then(|| candidate.to_path_buf())
-    })
-}
+mod discovery;
 
-fn compiled_repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(5)
-        .expect("checkout layout: ran out of ancestors")
-        .to_path_buf()
-}
+use discovery::{compiled_repo_root, find_repo_root};
 
 /// `packages/aethyme/rust` — the Cargo workspace root.
 pub fn rust_workspace_root() -> PathBuf {
