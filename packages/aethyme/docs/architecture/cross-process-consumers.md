@@ -2360,7 +2360,7 @@ directory, and the sweep cursor once per pass.
 ## Coordinated fetches never write-block (2026-11-12)
 
 A coordinated fetch of exactly one branch into its own remote-tracking ref
-(`fetch --quiet --no-tags <remote>
+(`fetch --quiet --no-tags --no-write-commit-graph <remote>
 refs/heads/<b>:refs/remotes/<remote>/<b>`, or the strict `--atomic` profile)
 is journaled `failed` when it exits non-zero or times out,
 with `details.failure_class` `repeatable_fetch_failed` or
@@ -2368,8 +2368,47 @@ with `details.failure_class` `repeatable_fetch_failed` or
 mid-fetch is closed as `reconciled_failed` with
 `details.reconciliation.source: repeatable_fetch_auto_resolved` and an
 `operation.fetch_reconciled` event, at broker open or the next overlapping
-write. None of these write-blocks the repository. Every other write, including
-any other fetch spelling, keeps `outcome_unknown` and its barrier.
+write. None of these write-blocks the repository. Every other write keeps
+`outcome_unknown` and its barrier; other fetch spellings that have exited are
+covered by the next section.
+
+## A fetch that exited is failed; fetches write no commit-graph (2026-12-24)
+
+Every fetch the broker builds passes `--no-write-commit-graph`, and a
+coordinated `git fetch` gets it as a default, beside `--quiet` and
+`--no-tags`, unless the caller passed `--write-commit-graph` or
+`--no-write-commit-graph`. With `fetch.writeCommitGraph` set, a leftover
+`commit-graph-chain.lock` otherwise makes a fetch exit 128 after its refs
+moved. `pull` and clone are unchanged.
+
+A coordinated fetch outside the profile above is also journaled `failed`, not
+`outcome_unknown`, when all of these hold:
+
+- the process exited by itself with a non-zero status (not a signal, a timeout,
+  or a broker that died);
+- `fetch` is the first argument, with no global option before it;
+- every option is one the broker knows. `--upload-pack`, `--all`,
+  `--multiple`, submodule recursion, abbreviations and separated option values
+  are not;
+- no operand contains `::`, and the remote it names (or Git's default) has a
+  built-in transport URL and neither `remote.<name>.uploadpack` nor
+  `remote.<name>.vcs`.
+
+`details` carries `failure_class: fetch_exited_with_error`,
+`remote_outcome: not_applicable`, `recovery: fetch_again`, and `message`: local
+refs may already have moved and running the fetch again is safe. The same
+`message` is added to `repeatable_fetch_failed` and printed as a `warning:` on
+stderr. The check is timed by the span `failed_fetch_settle`, and each such
+failure adds `remote_write_failed_exited_fetch` to `phase_counts`. Rows already
+journaled `outcome_unknown` are not rewritten. Push, pull and every other
+command keep their classification.
+
+When the default-branch fetch before `broker start` fails, the error (and
+`start_base.fetch_error` with `--base`) keeps up to three of Git's `fatal:` and
+`error:` lines, at most 300 characters, with secrets and URL credentials
+removed. The metric line gets one fixed counter and none of that text:
+`start_base_fetch_failed_commit_graph_lock`, `..._ref_lock_race`,
+`..._timeout`, `..._network` or `..._other`.
 
 A coordinated `gh` write whose `--body-file`, `--notes-file`, `-F <file>`
 (under `pr`, `issue` and `release`), `--input` (under `api`) or

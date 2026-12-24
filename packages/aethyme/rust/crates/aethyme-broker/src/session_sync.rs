@@ -274,7 +274,7 @@ impl crate::Broker {
                 error: Some(format!(
                     "fetching {} failed ({})",
                     default.tracking_ref,
-                    error.to_string().lines().next().unwrap_or("unknown error")
+                    crate::fetch_failure::record_and_summarize(&error)
                 )),
                 cached_ref_age_seconds: repo.ref_age_seconds(&default.tracking_ref),
             },

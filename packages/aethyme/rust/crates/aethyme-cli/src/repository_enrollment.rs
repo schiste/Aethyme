@@ -957,7 +957,13 @@ impl DisposableRemoteTree {
         let origin_url = git_output(source_repo, &["remote", "get-url", remote])?;
         run_git(&root, &["remote", "set-url", "origin", &origin_url])?;
         let fetched = Command::new("git")
-            .args(["fetch", "--quiet", "origin", &remote_default.ref_name])
+            .args([
+                "fetch",
+                "--quiet",
+                "--no-write-commit-graph",
+                "origin",
+                &remote_default.ref_name,
+            ])
             .current_dir(&root)
             .output()
             .map_err(|error| format!("fetch remote enrollment base: {error}"))?;
