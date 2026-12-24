@@ -101,12 +101,6 @@ def self_test():
             raise SystemExit(f"Unexpected workspace check pass for {bad!r}")
     if list(audit({path: b'SELECT count(*) FROM t; env::var_os("HOME").is_some()'})):
         raise SystemExit("Count or path presence rejected")
-    for child in (
-        "aethyme-broker/src/collaboration_sensitive/purge.rs",
-        "aethyme-broker/src/collaboration_state/initialise.rs",
-    ):
-        if not list(audit({child: b"SELECT * FROM incidents"})):
-            raise SystemExit(f"Unprojected read accepted in {child}")
     pair = {
         "a/Cargo.toml": b'[package]\nname="a"\n[dependencies]\nb="1"',
         "b/Cargo.toml": b'[package]\nname="b"\n[dev-dependencies]\na="1"',
@@ -122,3 +116,9 @@ alias={package="a",version="1"}"""
     pair["a/Cargo.toml"] = b'[package]\nname="aethyme-config"\n[dependencies]\nb="1"'
     if not any("foundation" in e for e in audit(pair)):
         raise SystemExit("Foundation import accepted")
+    for child in (
+        "aethyme-broker/src/collaboration_sensitive/purge.rs",
+        "aethyme-broker/src/collaboration_state/initialise.rs",
+    ):
+        if not list(audit({child: b"SELECT * FROM incidents"})):
+            raise SystemExit(f"Unprojected read accepted in {child}")
