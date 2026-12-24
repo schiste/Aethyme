@@ -4,50 +4,62 @@ Last Updated: 2026-12-24
 
 ## What the ledger may delete
 
-The storage ledger gives a top-level entry a class only by an exact name or
-pattern in the kind of root that creates it; do not loosen a match to sweep
-leftovers: anything unmatched must stay listed and undeleted.
+In host state, host cache and storage roots, the ledger classes a top-level entry
+only by a known name or pattern; do not loosen a match to sweep leftovers,
+because unmatched entries there are listed and not evicted.
 
-Area: `aethyme-broker/src/storage_ledger.rs`, `storage_ledger/`.
+Area: `aethyme-broker/src/storage_ledger.rs`, `storage_ledger/evict.rs`,
+`storage_ledger/artifact_age.rs`.
 
-- A new kind of directory needs its own class, or it is never reclaimed.
-- The ledger's sizes are measured by the detached worker with a deadline, not
-  inside a command.
+- In worktree roots every entry is classed (worktrees or quick-test pools).
+- A new kind of directory needs its own class, or ledger eviction never
+  reclaims it. The max-age step (`artifact_age.rs`) also removes Cargo targets
+  and empty leftover roots that no class covers.
+- The detached worker measures; `storage run` does it in the foreground.
 
 Proof: `storage_ledger/tests.rs`
-`unclassified_entries_are_listed_and_never_deleted`.
+`unclassified_entries_are_listed_and_never_deleted` (host state).
 
-Detail: `storage_ledger.rs`, `storage_ledger/evict.rs`.
+Detail: `storage_ledger.rs` `classify`.
 
 ## The producer marker
 
-A managed-artifact producer's marker is deliberately not removed on drop,
-because a crashed producer may leave children writing after its lock closes; add
-no cleanup that treats a free lock alone as proof of idleness.
+A managed-artifact producer's marker is deliberately not removed by `Drop`,
+because a crashed producer may leave children writing; a free lock alone is not
+proof that a checkout is idle.
 
-Area: `aethyme-broker/src/artifact_use.rs`.
+Area: `aethyme-broker/src/artifact_use.rs`, `artifact_use_inventory.rs`,
+`artifact_use_reconcile.rs`.
 
-- A collector needs both the nonblocking exclusive lock and a complete, empty
-  marker inventory.
-- Clients that do not speak this protocol are unknown, and the module grants no
-  deletion authority.
+- The strict reclaimer, which needs the exclusive lock and no marker, has no
+  production caller.
+- The idle strip and cleanup lanes may pass a `running` marker whose producer
+  and process group are proven gone. Parking may also pass a quiet
+  `pre_dispatch` one, relying on its own process and open-file check.
+- Reclaimers do not remove markers.
 
-Proof: none named; read the module comment.
+Proof: `artifact_use.rs`
+`an_exited_producer_marker_does_not_keep_an_idle_checkout`,
+`a_live_process_group_keeps_a_marker_whose_leader_is_gone_or_reused` (what
+passes and blocks; none for `Drop`, read the module comment).
 
-Detail: `artifact_use.rs`.
+Detail: `artifact_use.rs` `reclaim_past_exited_producers`.
 
 ## Build output names
 
-A directory name the broker may delete as build output belongs in the artifact
-catalogue with a witness, and a name the unattended sweep may remove must be
-marked for it; configuration cannot weaken a built-in entry.
+The gc sweep, reclaim plans and primary-checkout cleanup take build-output names
+from the artifact catalogue, but auto cleanup and the idle strip keep their own
+lists; change each list a new name should reach.
 
-Area: `aethyme-broker/src/artifact_catalog.rs`, `gc.rs`, `reclaim.rs`.
+Area: `aethyme-broker/src/artifact_catalog.rs`, `auto_cleanup.rs`,
+`broker/strip.rs`.
 
-- A witness file is removed last, so an interrupted removal stays classifiable.
-- A configured extra name is witnessed only by being non-empty.
+- A built-in name the sweep may remove keeps its built-in witness. Configuring a
+  review-only name such as `build` or `dist` makes it sweepable, witnessed only
+  by being non-empty.
+- The unattended sweep removes a witness file last; reclaim does not promise it.
 
-Proof: `artifact_catalog.rs`
-`configuration_cannot_weaken_a_built_in_witness`.
+Proof: `artifact_catalog.rs` `configuration_cannot_weaken_a_built_in_witness`
+(a built-in witness only). For the rest, none; read `unattended_witness`.
 
 Detail: `artifact_catalog.rs`.

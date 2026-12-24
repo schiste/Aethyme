@@ -14,7 +14,8 @@ Area: `aethyme-broker/src/gates.rs`, `store/queue.rs`, `.aethyme/gates.toml`.
   errors and timeouts run again.
 - Clearing a result hides the rows recorded before the clear.
 
-Proof: `aethyme-broker/tests/gates_e2e.rs` `cache_false_gate_reruns_for_the_same_tree`,
+Proof: `aethyme-broker/tests/gates_e2e.rs` `selection_run_cache_and_fail_fast`,
+`cache_false_gate_reruns_for_the_same_tree`,
 `environment_and_timeout_failures_are_classified_and_not_cached`.
 
 Detail: `store/queue.rs` `cached_gate_result_for_execution_profile`.
@@ -22,13 +23,15 @@ Detail: `store/queue.rs` `cached_gate_result_for_execution_profile`.
 ## What trust covers
 
 The trust digest covers gate definitions and preparation commands, so a policy
-not approved before stops gates and submit until a human approves it in a
-terminal; a new field that changes execution must enter that digest.
+not approved before stops gates and submit until it is approved; a new field
+that changes execution must enter that digest.
 
-Area: `aethyme-broker/src/broker/gate_trust.rs`, `gates.rs`.
+Area: `aethyme-broker/src/broker/gate_trust.rs`, `gates.rs`, `preparation.rs`.
 
 - A gate is digested by name and `definition_hash`; put a new execution field
   into that hash.
+- Approval (`aethyme broker advanced trust`) refuses without a terminal. An
+  environment switch bypasses that for the test suite; do not use it.
 - A repository with earlier gate history is trusted once with its current
   policy and the event is recorded.
 - `environments.toml` commands are not part of this digest.

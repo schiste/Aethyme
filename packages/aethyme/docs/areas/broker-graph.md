@@ -33,6 +33,7 @@ Area: `aethyme-broker/src/graph_impact.rs`, `graph_impact/`.
 
 Proof: `graph_impact.rs`
 `default_provider_reports_a_corrupted_graph_without_failing_the_broker`,
-`degraded_results_never_carry_provider_paths`.
+`degraded_results_never_carry_provider_paths` (the status and empty paths; not
+that gates then run).
 
 Detail: the module comment of `graph_impact.rs`.

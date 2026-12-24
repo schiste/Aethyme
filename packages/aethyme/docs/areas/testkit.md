@@ -4,11 +4,11 @@ Last Updated: 2026-12-24
 
 ## Prebuilt binaries
 
-With `AETHYME_TESTKIT_PREBUILT_BINS=1` the harness rebuilds nothing, so CLI
-suites run whatever is in the target directory; rebuild the binaries after
-editing product code or the results describe old ones.
+With `AETHYME_TESTKIT_PREBUILT_BINS=1`, suites that resolve binaries through
+testkit's `cargo_bin` run whatever is in `target/debug`; rebuild after editing
+product code or the results describe old binaries.
 
-Area: `aethyme-testkit/src/`.
+Area: `aethyme-testkit/src/bins.rs` and `bins/`.
 
 - Without it, each test process runs `cargo build --bin` on first use of a
   binary, outside the host build-capacity wrapper unless the outer command holds
