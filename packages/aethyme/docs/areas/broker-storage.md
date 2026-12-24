@@ -8,13 +8,12 @@ In host state, host cache and storage roots, the ledger classes a top-level entr
 only by a known name or pattern; do not loosen a match to sweep leftovers,
 because unmatched entries there are listed and not evicted.
 
-Area: `aethyme-broker/src/storage_ledger.rs`, `storage_ledger/evict.rs`,
-`storage_ledger/artifact_age.rs`.
+Area: `aethyme-broker/src/storage_ledger.rs`, `storage_ledger/evict.rs`.
 
 - In worktree roots every entry is classed (worktrees or quick-test pools).
 - A new kind of directory needs its own class, or ledger eviction never
   reclaims it. The max-age step (`artifact_age.rs`) also removes Cargo targets
-  and empty leftover roots that no class covers.
+  and empty leftover roots that ledger eviction does not reach.
 - The detached worker measures; `storage run` does it in the foreground.
 
 Proof: `storage_ledger/tests.rs`
@@ -31,12 +30,14 @@ proof that a checkout is idle.
 Area: `aethyme-broker/src/artifact_use.rs`, `artifact_use_inventory.rs`,
 `artifact_use_reconcile.rs`.
 
-- The strict reclaimer, which needs the exclusive lock and no marker, has no
-  production caller.
-- The idle strip and cleanup lanes may pass a `running` marker whose producer
-  and process group are proven gone. Parking may also pass a quiet
-  `pre_dispatch` one, relying on its own process and open-file check.
-- Reclaimers do not remove markers.
+- Auto cleanup, the gc sweep and `gc apply` take the strict reclaimer
+  (exclusive lock, no marker).
+- Explicit cleanup, the idle strip, session close and retirement may pass a
+  `running` marker whose producer and process group are proven gone. Parking may
+  also pass a quiet `pre_dispatch` one, relying on its own process and open-file
+  check.
+- Taking a reclaimer removes no marker; reconciliation removes them, under
+  proof.
 
 Proof: `artifact_use.rs`
 `an_exited_producer_marker_does_not_keep_an_idle_checkout`,
@@ -48,18 +49,19 @@ Detail: `artifact_use.rs` `reclaim_past_exited_producers`.
 ## Build output names
 
 The gc sweep, reclaim plans and primary-checkout cleanup take build-output names
-from the artifact catalogue, but auto cleanup and the idle strip keep their own
+from the artifact catalogue, but auto cleanup and the idle strip add their own
 lists; change each list a new name should reach.
 
-Area: `aethyme-broker/src/artifact_catalog.rs`, `auto_cleanup.rs`,
-`broker/strip.rs`.
+Area: `aethyme-broker/src/artifact_catalog.rs`, `broker/strip.rs`.
 
 - A built-in name the sweep may remove keeps its built-in witness. Configuring a
   review-only name such as `build` or `dist` makes it sweepable, witnessed only
   by being non-empty.
 - The unattended sweep removes a witness file last; reclaim does not promise it.
 
-Proof: `artifact_catalog.rs` `configuration_cannot_weaken_a_built_in_witness`
-(a built-in witness only). For the rest, none; read `unattended_witness`.
+Proof: `artifact_catalog.rs` `configuration_cannot_weaken_a_built_in_witness`,
+`generic_names_are_reviewed_only_unless_configured`; `gc.rs`
+`an_interrupted_removal_stays_the_build_cache_it_was`. None for which lane reads
+which list.
 
 Detail: `artifact_catalog.rs`.

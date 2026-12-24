@@ -4,14 +4,13 @@ Last Updated: 2026-12-24
 
 ## One loader, one file per stem
 
-The loader reports two format twins of one `.aethyme` file as an error, so read
-these files through `aethyme-config`; code that opens `config.toml` by name
-misses a YAML twin.
+Read `.aethyme` files through `aethyme-config`, which errors on two format twins
+and, in YAML, on `null`, duplicate keys, tags and merge keys; opening
+`config.toml` by name misses a YAML twin.
 
 Area: `aethyme-config/src/`.
 
-- The YAML subset refuses `null`, duplicate keys, tags and merge keys, because
-  the value must mean the same as its TOML form.
+- The YAML subset is strict so that a value means the same as its TOML form.
 - A caller can still swallow that error: branch freshening turns a config read
   error into its defaults (`session_freshen.rs`).
 - Some workflows accept TOML only (the environment-profile CLI).

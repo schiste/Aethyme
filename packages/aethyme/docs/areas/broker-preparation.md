@@ -55,6 +55,7 @@ Area: `aethyme-broker/src/preparation_output_share.rs`.
 
 Proof: `preparation_output_share.rs`
 `identical_large_files_are_shared_through_the_pool` (returns early on a volume
-that cannot clone), `only_a_cloning_volume_shares_outputs`.
+that cannot clone), `only_a_cloning_volume_shares_outputs`; for files with
+several links, `hard_linked_files_and_a_lost_lease_are_left_alone`.
 
 Detail: the module comment of `preparation_output_share.rs`.

@@ -11,7 +11,8 @@ session branch or in a worktree does not change what it may do.
 Area: `aethyme-broker/src/session_push.rs`, `session_freshen.rs`.
 
 - The push lane publishes one ref, the session's own `agent/*` branch.
-- `broker push` force-pushes with a lease a branch the session rewrote.
+- `broker push` force-pushes a rewritten branch with a lease only when the
+  remote tip is one this session is recorded as pushing; otherwise it refuses.
   Freshening does not rewrite a published branch: it merges the default branch
   in, and rebases only an unpublished one.
 - Freshening is skipped with a notice on a dirty worktree, a stacked session or
@@ -41,6 +42,7 @@ Area: `aethyme-broker/src/session_scratch.rs`, `broker/scratch.rs`,
 
 Proof: `session_scratch.rs`
 `a_link_above_the_pool_or_a_foreign_container_is_refused`,
-`a_finished_run_moves_and_a_swapped_link_is_not_followed`.
+`a_finished_run_moves_and_a_swapped_link_is_not_followed`,
+`a_path_that_is_not_the_recorded_scratch_is_refused`.
 
 Detail: the module comment of `session_scratch.rs`.

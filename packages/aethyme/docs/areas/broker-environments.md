@@ -31,7 +31,9 @@ destroys nothing, so keep a read failure an error.
 Area: `aethyme-broker/src/environments/shared.rs`, `shared/declared.rs`,
 `shared/sync.rs` and `shared/destroy.rs`.
 
-- Removal on a feature branch does not count.
+- The supervisor destroys it once its declaration is gone from the default
+  branch (removal on a feature branch does not count), and destroys and
+  redeploys it when its declared profile changes.
 - It also ends with `env shared destroy`, or `env down` / `env destroy` by id. A
   redeploy recreates it when the component set changes. The orphan sweep retries
   a failed destroy, and destroys one whose recorded directory is gone.

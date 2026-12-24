@@ -16,12 +16,15 @@ Area: `aethyme-broker/src/operations.rs`, `operations/`, `host_operations.rs`.
   rescue ref, settled from the remote (succeeded at the proposed commit; failed
   if still at the old value ten minutes on with the provider proven gone); and
   a one-branch tracking fetch, closed as failed, also when the broker opens.
+  Rescue rows also settle when their session is closed as abandoned.
   A replayed outcome journal records the known result.
 - Anything else waits for `operations reconcile`.
 - A new way to settle as `failed` needs positive evidence that no effect landed.
 - A declared `--effect` cannot lower what the broker inferred from the command.
-- The host ledger is shared, so an unknown remote write also blocks the user's
-  other clones writing that remote.
+- The host ledger is shared, so an unknown remote Git write also blocks the
+  user's other clones: a repository-wide one blocks their writes to that remote;
+  a one-ref one blocks their writes to that ref and their repository-wide
+  writes.
 
 Proof: `aethyme-broker/tests/operations_e2e.rs`
 `crashed_write_blocks_until_operator_reconciliation`,
