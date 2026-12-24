@@ -424,6 +424,29 @@ fn a_live_pidfile_prevents_a_second_server_and_a_stale_one_does_not() {
 }
 
 #[test]
+fn a_server_that_cannot_be_recorded_is_stopped() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path();
+    fs::create_dir(repo.join(".aethyme")).unwrap();
+    // A dangling link: the pidfile looks absent, and writing it fails.
+    std::os::unix::fs::symlink(repo.join("absent/pid"), pidfile_path_for(repo)).unwrap();
+    let exe = repo.join("serve");
+    script(&exe, "exec sleep 60");
+    let error = start_detached_with_runtime_pin(repo, &exe, &StartOptions::default(), None)
+        .err()
+        .unwrap();
+    assert!(error.starts_with("write pidfile: "), "{error}");
+    let pid: i32 = error
+        .rsplit_once("(stopped daemon ")
+        .and_then(|(_, rest)| rest.trim_end_matches(')').parse().ok())
+        .unwrap_or_else(|| panic!("{error}"));
+    // SAFETY: signal 0 only checks that the process exists.
+    let found = unsafe { libc::kill(pid, 0) };
+    let reason = std::io::Error::last_os_error().raw_os_error();
+    assert_eq!((found, reason), (-1, Some(libc::ESRCH)), "{pid} still runs");
+}
+
+#[test]
 fn starting_reports_an_unusable_state_directory() {
     let options = StartOptions::default();
     let error = |repo: &Path| {

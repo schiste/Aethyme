@@ -1,3 +1,4 @@
+use super::live_session_sql::{LIVE_SESSIONS_TAIL, MISSING_CONTRACT_TAIL, STALE_SESSION_COUNT_SQL};
 use super::*;
 
 /// Session ids bound into one [`BrokerStore::session_statuses`] query: well
@@ -1377,9 +1378,9 @@ impl BrokerStore {
 
     /// All sessions not yet cleaned, oldest first.
     pub fn live_sessions(&self) -> Result<Vec<Session>, BrokerError> {
-        let mut stmt = self.conn.prepare(&format!(
-            "{SESSION_SELECT} WHERE status <> 'cleaned' ORDER BY id"
-        ))?;
+        let mut stmt = self
+            .conn
+            .prepare(&format!("{SESSION_SELECT} {LIVE_SESSIONS_TAIL}"))?;
         let rows = stmt.query_map([], session_from_row)?;
         let mut sessions = Vec::new();
         for row in rows {
@@ -1411,11 +1412,9 @@ impl BrokerStore {
         &self,
         except: Option<i64>,
     ) -> Result<u64, BrokerError> {
-        Ok(self.conn.query_row(
-            "SELECT COUNT(*) FROM sessions WHERE status = 'stale' AND id IS NOT ?1",
-            [except],
-            |row| row.get(0),
-        )?)
+        Ok(self
+            .conn
+            .query_row(STALE_SESSION_COUNT_SQL, [except], |row| row.get(0))?)
     }
 
     /// Highest open-session identity for bounded abandonment maintenance.
@@ -1568,9 +1567,9 @@ impl BrokerStore {
     }
 
     pub(crate) fn sessions_missing_repository_contract(&self) -> Result<Vec<Session>, BrokerError> {
-        let mut stmt = self.conn.prepare(&format!(
-            "{SESSION_SELECT} WHERE status <> 'cleaned' AND deployment_state_digest IS NULL ORDER BY id"
-        ))?;
+        let mut stmt = self
+            .conn
+            .prepare(&format!("{SESSION_SELECT} {MISSING_CONTRACT_TAIL}"))?;
         let rows = stmt.query_map([], session_from_row)?;
         let mut sessions = Vec::new();
         for row in rows {

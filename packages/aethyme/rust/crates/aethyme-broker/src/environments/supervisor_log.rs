@@ -9,10 +9,18 @@
 
 use std::collections::HashMap;
 use std::time::Duration;
+#[cfg(unix)]
+pub use unix::{StampedOutput, stamp_output};
+
+mod summaries;
+mod throttle;
+
+pub use summaries::stamp;
 
 /// Identical lines within this window after the first are counted, not
 /// written.
 pub const REPEAT_WINDOW: Duration = Duration::from_secs(600);
+
 /// Distinct lines tracked at once; the oldest is forgotten beyond this.
 const MAX_TRACKED: usize = 512;
 
@@ -26,99 +34,6 @@ pub struct Throttle {
     window_ms: i64,
     seen: HashMap<String, Seen>,
 }
-
-impl Throttle {
-    pub fn new(window: Duration) -> Self {
-        Self {
-            window_ms: window.as_millis() as i64,
-            seen: HashMap::new(),
-        }
-    }
-
-    /// The lines to write for `line` arriving at `now_ms`: summaries of
-    /// lines whose window has closed, then `line` unless it repeats one still
-    /// inside its window.
-    pub fn admit(&mut self, line: &str, now_ms: i64) -> Vec<String> {
-        let mut out = self.expire(now_ms);
-        match self.seen.get_mut(line) {
-            Some(seen) => seen.suppressed += 1,
-            None => {
-                if self.seen.len() >= MAX_TRACKED
-                    && let Some(oldest) = self
-                        .seen
-                        .iter()
-                        .min_by_key(|(_, seen)| seen.first_at_ms)
-                        .map(|(line, _)| line.clone())
-                    && let Some(seen) = self.seen.remove(&oldest)
-                    && seen.suppressed > 0
-                {
-                    out.push(self.summary(&oldest, &seen));
-                }
-                self.seen.insert(
-                    line.to_string(),
-                    Seen {
-                        first_at_ms: now_ms,
-                        suppressed: 0,
-                    },
-                );
-                out.push(line.to_string());
-            }
-        }
-        out
-    }
-
-    /// Summaries for every line still being counted (at exit).
-    pub fn flush(&mut self) -> Vec<String> {
-        let mut entries: Vec<(String, Seen)> = self.seen.drain().collect();
-        entries.sort_by_key(|(_, seen)| seen.first_at_ms);
-        entries
-            .iter()
-            .filter(|(_, seen)| seen.suppressed > 0)
-            .map(|(line, seen)| self.summary(line, seen))
-            .collect()
-    }
-
-    fn expire(&mut self, now_ms: i64) -> Vec<String> {
-        let window = self.window_ms;
-        let mut closed: Vec<(String, Seen)> = Vec::new();
-        self.seen.retain(|line, seen| {
-            if now_ms - seen.first_at_ms < window {
-                return true;
-            }
-            closed.push((
-                line.clone(),
-                Seen {
-                    first_at_ms: seen.first_at_ms,
-                    suppressed: seen.suppressed,
-                },
-            ));
-            false
-        });
-        closed.sort_by_key(|(_, seen)| seen.first_at_ms);
-        closed
-            .iter()
-            .filter(|(_, seen)| seen.suppressed > 0)
-            .map(|(line, seen)| self.summary(line, seen))
-            .collect()
-    }
-
-    fn summary(&self, line: &str, seen: &Seen) -> String {
-        format!(
-            "{line} (repeated {} more time{} in {}m)",
-            seen.suppressed,
-            if seen.suppressed == 1 { "" } else { "s" },
-            (self.window_ms / 60_000).max(1)
-        )
-    }
-}
-
-/// `<RFC 3339 time> <line>`.
-pub fn stamp(line: &str, now_ms: i64) -> String {
-    format!("{} {line}", crate::cli::insights::timestamp_millis(now_ms))
-}
-
-#[cfg(unix)]
-pub use unix::{StampedOutput, stamp_output};
 
 #[cfg(unix)]
 mod unix {

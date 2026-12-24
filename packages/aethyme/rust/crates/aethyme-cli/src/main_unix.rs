@@ -273,19 +273,18 @@ fn main_with_args(args: &[String]) -> ExitCode {
         // to. One stable spelling so an installed plugin never has to
         // match an installed CLI version.
         "hook" => {
-            // The prompt hook owns this process. Reuse checkout discovery only
-            // within this invocation, with the broker's Git-entry validation.
-            // Branch, policy, lease and session checks still run on every call.
-            if args.get(1).map(String::as_str) == Some("UserPromptSubmit") {
+            // A hook owns this process. Those that close nothing answer
+            // checkout identity from files; the others ask Git once per
+            // checkout (a session start asked the same questions 30 times).
+            // Branch, policy, lease and session checks run on every call.
+            let event = args.get(1).map(String::as_str);
+            if matches!(event, Some("UserPromptSubmit" | "PreToolUse" | "Stop")) {
                 aethyme_broker::CHECKOUT_IDENTITY_FROM_FILES
                     .store(true, std::sync::atomic::Ordering::Relaxed);
-                if env::var("AETHYME_KNOWLEDGE_WARM_SCOPE").as_deref() == Ok("1") {
-                    aethyme_broker::enable_repository_identity_memory();
-                }
-            } else {
-                // Other events ask Git, as broker commands do, but only once
-                // per checkout: a session start asked the same two questions
-                // 30 times.
+            }
+            if event != Some("UserPromptSubmit")
+                || env::var("AETHYME_KNOWLEDGE_WARM_SCOPE").as_deref() == Ok("1")
+            {
                 aethyme_broker::enable_repository_identity_memory();
             }
             let running_build_banner = build_banner();

@@ -6,7 +6,9 @@ import tomllib
 
 # Full-row consumers need a stable snapshot of every column.
 FULL_ROWS = {
-    "aethyme-broker/src/collaboration_sensitive.rs": ("SELECT * FROM {}",),
+    "aethyme-broker/src/collaboration_sensitive/database_inventory.rs": (
+        "SELECT * FROM {}",
+    ),
     "aethyme-broker/src/local_authority.rs": ('SELECT * FROM \\"{quoted}\\"',),
     "aethyme-broker/src/local_compatibility.rs": ('SELECT * FROM \\"{}\\"',),
     "aethyme-broker/src/store/pull_requests.rs": (
@@ -59,6 +61,13 @@ def layers(files):
         yield "Cargo.toml: production cycle " + " -> ".join(cycle.args[1])
 
 
+def full_rows(path):
+    """Allowances for a module's file and every file split out of it."""
+    for module, queries in FULL_ROWS.items():
+        if path == module or path.startswith(module.removesuffix(".rs") + "/"):
+            yield from queries
+
+
 def audit(files):
     yield from layers(files)
     for path, data in files.items():
@@ -74,14 +83,14 @@ def audit(files):
         # Migration SQL copies entire tables by design.
         if path in {
             "aethyme-broker/src/schema.rs",
-            "aethyme-broker/src/collaboration_state.rs",
+            "aethyme-broker/src/collaboration_state/schema_migrations.rs",
         }:
             continue
         source = data.split(b"#[cfg(test)]\nmod tests", 1)[0]
         for match in STAR.finditer(source):
             if any(
                 source.startswith(sql.encode(), match.start())
-                for sql in FULL_ROWS.get(path, ())
+                for sql in full_rows(path)
             ):
                 continue
             line = source.count(b"\n", 0, match.start()) + 1
@@ -97,6 +106,11 @@ def self_test():
     ]:
         if not list(audit({path: bad})):
             raise SystemExit(f"Unexpected workspace check pass for {bad!r}")
+    child = "aethyme-broker/src/local_authority/inspection.rs"
+    if list(audit({child: b'SELECT * FROM \\"{quoted}\\"'})):
+        raise SystemExit("Full-row allowance lost in a child module")
+    if not list(audit({child: b"SELECT * FROM accounts"})):
+        raise SystemExit("Unprojected read in a child module was accepted")
     if list(audit({path: b'SELECT count(*) FROM t; env::var_os("HOME").is_some()'})):
         raise SystemExit("Count or path presence rejected")
     pair = {
@@ -114,3 +128,9 @@ alias={package="a",version="1"}"""
     pair["a/Cargo.toml"] = b'[package]\nname="aethyme-config"\n[dependencies]\nb="1"'
     if not any("foundation" in e for e in audit(pair)):
         raise SystemExit("Foundation import accepted")
+    for child in (
+        "aethyme-broker/src/collaboration_sensitive/purge.rs",
+        "aethyme-broker/src/collaboration_state/initialise.rs",
+    ):
+        if not list(audit({child: b"SELECT * FROM incidents"})):
+            raise SystemExit(f"Unprojected read accepted in {child}")
