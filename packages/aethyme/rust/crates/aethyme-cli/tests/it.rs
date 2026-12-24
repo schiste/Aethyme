@@ -118,6 +118,9 @@ mod content_gate_compare_cli;
 #[path = "dispatch_edge_cli.rs"]
 mod dispatch_edge_cli;
 #[cfg(unix)]
+#[path = "graph_related_cli.rs"]
+mod graph_related_cli;
+#[cfg(unix)]
 #[path = "knowledge_coverage_cli.rs"]
 mod knowledge_coverage_cli;
 #[path = "knowledge_delivery_cli.rs"]

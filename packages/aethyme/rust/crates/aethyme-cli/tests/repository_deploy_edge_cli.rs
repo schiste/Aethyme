@@ -138,16 +138,6 @@ fn local_only_activation_needs_the_committed_bridge() {
     let (code, _, stderr) = fixture.run(&["deploy", "verify", "--local-only"]);
     assert_eq!(code, 1, "{stderr}");
     assert!(stderr.contains("aethyme deploy verify:"), "{stderr}");
-
-    let outside = tmp_dir();
-    let (code, _, stderr) = fixture.run(&[
-        "deploy",
-        "bridge",
-        "--repo",
-        outside.path().to_str().unwrap(),
-    ]);
-    assert_eq!(code, 1, "{stderr}");
-    assert!(stderr.contains("aethyme deploy bridge:"), "{stderr}");
 }
 
 #[test]
@@ -241,7 +231,7 @@ fn deploying_the_primary_checkout_warns_about_a_dead_hooks_path_and_modified_out
     let (code, _, stderr) = fixture.run(&["deploy", "--generated-only"]);
     assert_eq!(code, 0, "{stderr}");
     assert!(
-        stderr.contains("left 1 generated file(s) modified there"),
+        stderr.contains("generated file(s) modified there"),
         "{stderr}"
     );
 

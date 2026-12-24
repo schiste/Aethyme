@@ -1352,10 +1352,14 @@ fn text_surfaces_report_the_plan_execution_units_and_materialization() {
     assert!(current.contains("  fragment writes: 0"), "{current}");
     assert!(current.contains("  none\n"), "{current}");
 
-    // Nothing to write and a current store: executing the plan is a no-op.
+    // No fragment changes: executing the plan only refreshes the derived
+    // store, which still names the earlier commit.
     let settled = plan(&repo);
     assert_eq!(settled["changes"], serde_json::json!([]));
-    assert_eq!(settled["derived_store"]["action"], "none");
+    assert_eq!(
+        settled["derived_store"]["action"],
+        "replace_after_fragment_verification"
+    );
     let executed: Value = serde_json::from_str(&success(run(
         &repo,
         &[

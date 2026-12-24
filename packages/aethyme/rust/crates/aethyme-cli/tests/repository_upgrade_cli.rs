@@ -1972,3 +1972,303 @@ fn write_executable(path: &Path, contents: &str) {
     permissions.set_mode(0o755);
     fs::set_permissions(path, permissions).unwrap();
 }
+
+fn refused(repo: &Path, args: &[&str], message: &str) {
+    let output = run(repo, args);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+    assert!(stderr.contains(message), "{args:?}: {stderr}");
+}
+
+#[test]
+fn malformed_upgrade_requests_are_refused_before_any_write() {
+    let temp = tmp_dir();
+    let repo = repository(temp.path());
+    old_canonical_deployment(&repo);
+    let digest = "a".repeat(64);
+    let cases: [(&[&str], &str); 14] = [
+        (&["upgrade"], "expected plan, apply, or recover"),
+        (&["upgrade", "plan", "--nope"], "unknown option --nope"),
+        (&["upgrade", "plan", "--repo"], "--repo requires a path"),
+        (
+            &["upgrade", "apply", "--confirm"],
+            "--confirm requires a digest",
+        ),
+        (
+            &["upgrade", "plan", "--resolution-file"],
+            "--resolution-file requires a path",
+        ),
+        (
+            &["upgrade", "plan", "--diff", "--json"],
+            "separate review formats",
+        ),
+        (
+            &["upgrade", "apply", "--diff"],
+            "--diff is available only for upgrade plan",
+        ),
+        (
+            &["upgrade", "apply"],
+            "apply requires --confirm <plan-sha256>",
+        ),
+        (&["upgrade", "destroy"], "unknown action destroy"),
+        (
+            &["upgrade", "recover", "--nope"],
+            "unknown recover option --nope",
+        ),
+        (
+            &["upgrade", "recover", "--plan"],
+            "--plan requires a digest",
+        ),
+        (&["upgrade", "recover", "--repo"], "--repo requires a path"),
+        (&["upgrade", "recover"], "recover requires --plan"),
+        (
+            &["upgrade", "recover", "--plan", "abc"],
+            "full 64-character SHA-256",
+        ),
+    ];
+    for (args, message) in cases {
+        refused(&repo, args, message);
+    }
+    refused(
+        &repo,
+        &["upgrade", "recover", "--plan", &digest],
+        "no rollback journal for plan",
+    );
+    let help = run(&repo, &["upgrade", "--help"]);
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("aethyme upgrade recover"));
+    assert_eq!(git_status(&repo), "");
+    assert!(!repo.join(".aethyme/repository.json").exists());
+}
+
+#[test]
+fn unusable_resolution_files_are_refused_with_the_reason() {
+    let temp = tmp_dir();
+    let repo = repository(temp.path());
+    old_canonical_deployment(&repo);
+    let root = temp.path();
+    let plan_with = |path: &Path, message: &str| {
+        refused(
+            &repo,
+            &[
+                "upgrade",
+                "plan",
+                "--resolution-file",
+                path.to_str().unwrap(),
+            ],
+            message,
+        );
+    };
+    plan_with(&root.join("absent.json"), "read resolution file");
+    plan_with(root, "must be a regular non-symlink file");
+    let large = root.join("large.json");
+    fs::write(&large, vec![b' '; 1024 * 1024 + 1]).unwrap();
+    plan_with(&large, "exceeds the 1 MiB limit");
+    let garbage = root.join("garbage.json");
+    fs::write(&garbage, "not json").unwrap();
+    plan_with(&garbage, "invalid upgrade resolution file");
+    let future = root.join("future.json");
+    fs::write(&future, r#"{"schema_version":99,"resolutions":{}}"#).unwrap();
+    plan_with(&future, "unsupported upgrade resolution schema 99");
+    let unresolved = write_resolutions(
+        root,
+        "unresolved.json",
+        serde_json::json!({"AGENTS.md": "unresolved"}),
+    );
+    plan_with(&unresolved, "must choose preserve, merge, or replace");
+    let unmanaged = write_resolutions(
+        root,
+        "unmanaged.json",
+        serde_json::json!({"src/main.rs": "preserve"}),
+    );
+    plan_with(&unmanaged, "names unmanaged upgrade path src/main.rs");
+    let unnecessary = write_resolutions(
+        root,
+        "unnecessary.json",
+        serde_json::json!({"AGENTS.md": "replace"}),
+    );
+    plan_with(&unnecessary, "resolution for AGENTS.md is unnecessary");
+}
+
+/// The rollback journal of `digest`, wherever the worktree's state key put it.
+fn journal_file(repo: &Path, digest: &str) -> PathBuf {
+    let name = format!("{digest}.rollback.json");
+    fs::read_dir(repo.join(".git/aethyme-upgrades"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join(&name))
+        .find(|path| path.is_file())
+        .expect("rollback journal")
+}
+
+#[cfg(unix)]
+#[test]
+fn a_tampered_rollback_journal_never_touches_the_repository() {
+    let temp = tmp_dir();
+    let repo = repository(temp.path());
+    old_canonical_deployment(&repo);
+    let plan = json(&run(&repo, &["upgrade", "plan", "--json"]));
+    let digest = plan["plan_digest"].as_str().unwrap();
+    let crashed = command(&repo)
+        .env("AETHYME_TEST_UPGRADE_CRASH", "after_replacements")
+        .args(["upgrade", "apply", "--confirm", digest])
+        .output()
+        .unwrap();
+    assert_eq!(crashed.status.code(), Some(86));
+    let path = journal_file(&repo, digest);
+    let original = fs::read(&path).unwrap();
+    let journal: Value = serde_json::from_slice(&original).unwrap();
+    let interrupted = git_status(&repo);
+    let updated = journal["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|entry| !entry["before"].is_null())
+        .expect("an updated file with a backup");
+    let marker = journal["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|entry| entry["path"] == journal["marker_path"])
+        .expect("the marker entry");
+
+    let tamper = |change: &dyn Fn(&mut Value), message: &str| {
+        let mut tampered = journal.clone();
+        change(&mut tampered);
+        fs::write(&path, serde_json::to_vec(&tampered).unwrap()).unwrap();
+        refused(&repo, &["upgrade", "recover", "--plan", digest], message);
+        assert_eq!(git_status(&repo), interrupted, "{message}");
+    };
+    tamper(
+        &|journal| journal["schema_version"] = 99.into(),
+        "unsupported rollback journal schema 99",
+    );
+    tamper(
+        &|journal| journal["plan_digest"] = "b".repeat(64).into(),
+        "plan digest does not match --plan",
+    );
+    tamper(
+        &|journal| journal["existing_managed_state_digest"] = "short".into(),
+        "journaled managed state contains an invalid SHA-256",
+    );
+    tamper(
+        &|journal| journal["marker_path"] = "elsewhere.json".into(),
+        "marker path does not match its repository mode",
+    );
+    tamper(
+        &|journal| journal["recovery_command"] = "rm -rf /".into(),
+        "unsupported recovery command",
+    );
+    tamper(
+        &|journal| journal["entries"] = serde_json::json!([]),
+        "contains no repository changes",
+    );
+    tamper(
+        &|journal| journal["entries"][0]["path"] = "../escape".into(),
+        "invalid repository-relative upgrade path",
+    );
+    tamper(
+        &|journal| {
+            let first = journal["entries"][0].clone();
+            journal["entries"].as_array_mut().unwrap().push(first);
+        },
+        "rollback journal repeats path",
+    );
+    tamper(
+        &|journal| journal["entries"][updated]["before"]["sha256"] = "c".repeat(64).into(),
+        "rollback backup hash mismatch",
+    );
+    tamper(
+        &|journal| journal["entries"][updated]["before"]["file_mode"] = "120000".into(),
+        "unsupported mode 120000",
+    );
+    tamper(
+        &|journal| journal["entries"][updated]["after_sha256"] = "zz".into(),
+        "reviewed output contains an invalid SHA-256",
+    );
+    tamper(
+        &|journal| journal["entries"][updated]["after_mode"] = "100600".into(),
+        "unsupported mode 100600",
+    );
+    tamper(
+        &|journal| journal["entries"][updated]["replacement_path"] = "other".into(),
+        "transaction paths are invalid",
+    );
+    tamper(
+        &|journal| journal["entries"][updated]["action"] = "unchanged".into(),
+        "transaction paths are invalid",
+    );
+    tamper(
+        &|journal| journal["entries"][updated]["after_mode"] = Value::Null,
+        "action and output disagree",
+    );
+    tamper(
+        &|journal| {
+            journal["entries"].as_array_mut().unwrap().remove(marker);
+        },
+        "does not contain the repository marker",
+    );
+
+    fs::write(&path, "{").unwrap();
+    refused(
+        &repo,
+        &["upgrade", "recover", "--plan", digest],
+        "invalid rollback journal",
+    );
+    fs::remove_file(&path).unwrap();
+    let elsewhere = temp.path().join("journal-copy");
+    fs::write(&elsewhere, &original).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+    refused(
+        &repo,
+        &["upgrade", "recover", "--plan", digest],
+        "must be a regular non-symlink file",
+    );
+
+    // The untouched journal still recovers, and says what it restored.
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, &original).unwrap();
+    let recovered = run(&repo, &["upgrade", "recover", "--plan", digest]);
+    let stdout = String::from_utf8_lossy(&recovered.stdout);
+    assert!(recovered.status.success());
+    assert!(
+        stdout.contains(&format!("Recovered plan: {digest}")),
+        "{stdout}"
+    );
+    assert!(stdout.contains("  restored: "), "{stdout}");
+    assert_eq!(git_status(&repo), "");
+}
+
+#[test]
+fn a_human_plan_lists_what_blocks_it() {
+    let temp = tmp_dir();
+    let repo = repository(temp.path());
+    old_canonical_deployment(&repo);
+    let agents = fs::read_to_string(repo.join("AGENTS.md")).unwrap();
+    fs::write(repo.join("AGENTS.md"), format!("# Ours\n{agents}x\n")).unwrap();
+    fs::write(repo.join("CLAUDE.md"), "# Entirely ours\n").unwrap();
+    commit_all(&repo, "customize policy");
+    let _session = adopt_legacy_session(&repo);
+    fs::write(repo.join("notes.txt"), "uncommitted\n").unwrap();
+
+    let planned = run(&repo, &["upgrade", "plan", "--diff"]);
+    let stdout = String::from_utf8_lossy(&planned.stdout);
+    assert!(
+        planned.status.success(),
+        "{}",
+        String::from_utf8_lossy(&planned.stderr)
+    );
+    for expected in [
+        "Repository schema: ",
+        "Applied: false",
+        "  migration: ",
+        "  dirty path: notes.txt",
+        "  disjoint dirty path: notes.txt",
+        "  live session: ",
+        "  blocker: customized policy CLAUDE.md",
+        "  policy: CLAUDE.md",
+        "Next: ",
+        "Migration diff preview: ",
+    ] {
+        assert!(stdout.contains(expected), "missing {expected:?}: {stdout}");
+    }
+}
