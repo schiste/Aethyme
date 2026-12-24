@@ -259,7 +259,7 @@ fn an_unwritable_event_log_is_a_runtime_error() {
     fails(
         &["record-wrapper-invocation", repo.arg(), "--wrapper", "x"],
         1,
-        "logs",
+        "experience-telemetry",
     );
     fails(
         &["validate-agents-overrides", repo.arg()],

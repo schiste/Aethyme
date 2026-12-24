@@ -6,13 +6,8 @@ mod javascript;
 mod markdown;
 mod python;
 
-pub(in crate::import_map) use javascript::JsCollector;
 pub(in crate::import_map) use javascript::extract_js;
-pub(in crate::import_map) use javascript::first_string_argument;
-pub(in crate::import_map) use javascript::string_of;
 pub(in crate::import_map) use markdown::extract_markdown;
-pub(in crate::import_map) use python::PyCollector;
-pub(in crate::import_map) use python::PyStrings;
 pub(in crate::import_map) use python::extract_python;
 
 /// [`extract_refs`], and whether the answer is incomplete: a specifier was

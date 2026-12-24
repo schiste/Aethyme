@@ -37,10 +37,11 @@ fn repository(label: &str) -> Scratch {
     repo
 }
 
-/// A repository whose committed bridge is in place.
+/// A broker-configured repository whose committed bridge is in place.
 fn bridged(label: &str) -> Scratch {
     let repo = repository(label);
     install_bridge(repo.path()).unwrap();
+    repo.write(".aethyme/config.toml", "");
     git(&repo, &["add", "AGENTS.md", "CLAUDE.md"]);
     git(&repo, &["commit", "-q", "-m", "bridge"]);
     repo
@@ -100,11 +101,11 @@ fn activation_needs_the_bridge() {
 #[test]
 fn activation_refuses_tracked_targets() {
     let repo = bridged("tracked");
-    repo.write(".claude/settings.json", "{}\n");
-    git(&repo, &["add", "-f", ".claude/settings.json"]);
+    repo.write(".claude/settings.local.json", "{}\n");
+    git(&repo, &["add", "-f", ".claude/settings.local.json"]);
     let error = prepare(repo.path()).unwrap_err();
     assert!(
-        error.contains("tracked policy: .claude/settings.json"),
+        error.contains("tracked policy: .claude/settings.local.json"),
         "{error}"
     );
 }
@@ -177,7 +178,7 @@ fn verification_names_everything_that_is_missing() {
         "missing .aethyme/local/AGENTS.md",
         "missing .claude/skills/repo-onboarding/SKILL.md",
         "missing .claude/skills/aethyme/SKILL.md",
-        "missing .claude/settings.json",
+        "missing .claude/settings.local.json",
     ] {
         assert!(problems.contains(expected), "{expected}: {problems}");
     }
@@ -188,7 +189,7 @@ fn verification_reports_incomplete_and_exposed_artifacts() {
     let repo = bridged("verify-bad");
     deploy(repo.path(), false).unwrap();
     repo.write(LOCAL_POLICY_PATH, "nothing here\n");
-    repo.write(".claude/settings.json", "{}\n");
+    repo.write(".claude/settings.local.json", "{}\n");
     repo.write(".git/info/exclude", "");
     let problems = verify(repo.path()).unwrap().join("\n");
     for expected in [

@@ -6,20 +6,24 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[allow(dead_code)]
 const ARGS: &str = "AETHYME_ENHANCE_CLI_ARGS";
 
+#[allow(dead_code)]
 /// The arguments this process was started with as a command child, if it was.
 pub fn child_args() -> Option<Vec<String>> {
     let joined = std::env::var(ARGS).ok()?;
     Some(joined.split('\u{1f}').map(String::from).collect())
 }
 
+#[allow(dead_code)]
 pub struct Run {
     pub code: i32,
     pub stdout: String,
     pub stderr: String,
 }
 
+#[allow(dead_code)]
 /// Re-run this test binary as `child_process`, carrying `args`.
 pub fn run(args: &[&str], stdin: &str) -> Run {
     let mut child = Command::new(std::env::current_exe().unwrap())
@@ -60,6 +64,7 @@ impl Scratch {
         &self.0
     }
 
+    #[allow(dead_code)]
     pub fn arg(&self) -> &str {
         self.0.to_str().unwrap()
     }
@@ -70,6 +75,7 @@ impl Scratch {
         std::fs::write(path, contents).unwrap();
     }
 
+    #[allow(dead_code)]
     pub fn read(&self, relative: &str) -> String {
         std::fs::read_to_string(self.0.join(relative))
             .unwrap_or_else(|error| panic!("{relative}: {error}"))

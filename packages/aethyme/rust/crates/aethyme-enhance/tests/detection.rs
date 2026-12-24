@@ -203,7 +203,8 @@ fn language_manifests_bring_their_usual_commands() {
             ("Cargo.toml", "[package]\nname = \"demo\"\n"),
             ("src/lib.rs", ""),
             ("src/main.rs", ""),
-            ("src/bin/tool.rs", ""),
+            ("crates/demo/Cargo.toml", "[package]\nname = \"inner\"\n"),
+            ("crates/demo/src/bin/tool.rs", ""),
         ],
     );
     let rust = artifact(&rust);
@@ -219,8 +220,8 @@ fn language_manifests_bring_their_usual_commands() {
         &rust,
         &[
             ("cli", "src/lib.rs"),
-            ("cli", "src/main.rs"),
-            ("cli", "src/bin/tool.rs"),
+            ("app", "src/main.rs"),
+            ("cli", "crates/demo/src/bin/tool.rs"),
         ],
     );
 }
