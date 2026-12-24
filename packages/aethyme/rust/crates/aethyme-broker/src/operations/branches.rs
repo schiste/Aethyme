@@ -4,8 +4,12 @@ use super::*;
 
 /// A push destination without a namespace is a branch. Full branch refs are
 /// also branches; tags and other refs (including refs/remotes/*) are not.
+/// Git completes `heads/<branch>` to the full ref, so it names that branch.
 pub(super) fn push_branch_name(reference: &str) -> Result<Option<String>, String> {
-    if let Some(branch) = reference.strip_prefix("refs/heads/") {
+    if let Some(branch) = reference
+        .strip_prefix("refs/heads/")
+        .or_else(|| reference.strip_prefix("heads/"))
+    {
         if branch.is_empty() || branch.ends_with('/') || branch.contains("//") {
             return Err(format!("invalid branch destination {reference:?}"));
         }
