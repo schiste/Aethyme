@@ -12,6 +12,8 @@ mod leftovers;
 mod pending;
 mod previews;
 mod render;
+#[cfg(all(test, unix))]
+mod tests;
 
 /// Where a checkout's clone goes. The broker knows; without it the clone is a
 /// private, randomly named directory under the system temporary directory.
