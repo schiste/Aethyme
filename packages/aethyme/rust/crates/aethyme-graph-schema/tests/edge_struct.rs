@@ -309,3 +309,23 @@ fn reference_kind_hint_canonical_names() {
     assert_eq!(ReferenceKindHint::Mentions.name(), "mentions");
     assert_eq!(ReferenceKindHint::Alternative.name(), "alternative");
 }
+
+#[test]
+fn surface_flow_attributes_report_the_matching_kind() {
+    use aethyme_graph_schema::{EdgeAttributes as A, EdgeKind as K};
+    for (attributes, kind) in [
+        (A::Authorizes, K::Authorizes),
+        (A::Exposes, K::Exposes),
+        (A::ForwardsTo, K::ForwardsTo),
+        (A::InstallsMiddleware, K::InstallsMiddleware),
+        (A::IssuesCredential, K::IssuesCredential),
+        (A::StoresCredential, K::StoresCredential),
+        (A::UsesCredential, K::UsesCredential),
+        (A::ValidatesCredential, K::ValidatesCredential),
+        (A::RewritesHeader, K::RewritesHeader),
+        (A::TestedBy, K::TestedBy),
+    ] {
+        assert_eq!(attributes.kind(), kind);
+        assert_eq!(kind.name(), serde_json::to_value(&attributes).unwrap());
+    }
+}
