@@ -1,25 +1,35 @@
 //! Public, bounded CLI surface for appending one exact capture-operation revision.
-use std::path::Path;
 
+use super::{Failure, Output};
+use crate::collaboration_capture::OperationId;
+use crate::collaboration_identity_store::{self as identity_store, ContributionRevisionRequest};
+use crate::collaboration_state::{CollaborationRoot, CollaborationStore};
 use aethyme_contracts::experimental_v0::brief::Brief;
 use aethyme_contracts::experimental_v0::canonical_json::{self, Object, Value};
 use aethyme_contracts::experimental_v0::{FileOperation, RecordId};
 use serde_json::json;
+use std::path::Path;
 
-use crate::collaboration_capture::OperationId;
-use crate::collaboration_identity_store::{self as identity_store, ContributionRevisionRequest};
-use crate::collaboration_state::{CollaborationRoot, CollaborationStore};
+mod arguments;
+mod encoding;
+mod file_operations;
+mod revise;
 
-use super::{Failure, Output};
+use arguments::parse_args;
+use arguments::read_brief;
+use encoding::invalid_file_operations;
+use encoding::lower_hex_nibble;
+use file_operations::parse_file_operations;
+pub(super) use revise::revise;
+use revise::revise_with_root;
 
 const SCHEMA: &str = "aethyme.collab-contribution-revise/experimental-v0";
-const FILE_OPERATIONS_SCHEMA: &str = "aethyme.collab-file-operations/experimental-v0";
-const MAX_FILE_OPERATIONS_BYTES: u64 = canonical_json::MAX_DOCUMENT_BYTES as u64;
-const MAX_DEPENDENCIES: usize = canonical_json::MAX_CONTAINER_ENTRIES;
 
-pub(super) fn revise(main_root: &Path, rest: &[&str]) -> Result<Output, Failure> {
-    revise_with_root(main_root, rest, None)
-}
+const FILE_OPERATIONS_SCHEMA: &str = "aethyme.collab-file-operations/experimental-v0";
+
+const MAX_FILE_OPERATIONS_BYTES: u64 = canonical_json::MAX_DOCUMENT_BYTES as u64;
+
+const MAX_DEPENDENCIES: usize = canonical_json::MAX_CONTAINER_ENTRIES;
 
 #[cfg(test)]
 fn revise_at_root(
@@ -28,330 +38,6 @@ fn revise_at_root(
     root: &CollaborationRoot,
 ) -> Result<Output, Failure> {
     revise_with_root(main_root, rest, Some(root))
-}
-
-fn revise_with_root(
-    main_root: &Path,
-    rest: &[&str],
-    explicit_root: Option<&CollaborationRoot>,
-) -> Result<Output, Failure> {
-    let parsed = parse_args(rest)?;
-    let file_operations = parsed
-        .file_operations
-        .map(parse_file_operations)
-        .transpose()?;
-    let brief = parsed.brief_file.map(read_brief).transpose()?;
-
-    let enabled = super::require_enabled(main_root)?;
-    let mut store = if let Some(root) = explicit_root {
-        CollaborationStore::open(root, &enabled.project, &[])
-            .map_err(|error| Failure::domain(error.code(), error.to_string()))?
-    } else {
-        super::open(main_root)?
-    };
-    let binding = identity_store::resolve_approved_project_binding(&store)
-        .map_err(|error| Failure::domain(error.code(), error.to_string()))?
-        .ok_or_else(|| {
-            Failure::refused(
-                "project_unbound",
-                "this local collaboration store has no explicitly approved project descriptor binding",
-                "run aethyme collab project bind --confirm <descriptor-record-id> after committing the reviewed descriptor pointer",
-            )
-        })?;
-
-    let revision = identity_store::revise_contribution_for_operation(
-        &mut store,
-        &binding,
-        ContributionRevisionRequest {
-            operation_id: &parsed.operation_id,
-            file_operations: file_operations.as_deref(),
-            brief: brief.as_ref(),
-            depends_on: parsed.depends_on.as_deref(),
-        },
-    )
-    .map_err(|error| Failure::domain(error.code(), error.to_string()))?;
-
-    let brief_record_id = revision
-        .revision()
-        .brief()
-        .map(|reference| reference.record_id.as_str());
-    let value = json!({
-        "schema": SCHEMA,
-        "project_id": binding.project_id().as_str(),
-        "descriptor_record_id": binding.descriptor_record_id().as_str(),
-        "operation_id": parsed.operation_id.as_str(),
-        "contribution_id": revision.revision().contribution_id().as_str(),
-        "capture_record_id": revision.capture_lineage().as_str(),
-        "revision_record_id": revision.record_id().as_str(),
-        "revision_object_sha256": revision.object_digest().hex(),
-        "base_snapshot": revision.revision().base().as_str(),
-        "result_snapshot": revision.revision().result().as_str(),
-        "brief_record_id": brief_record_id,
-        "depends_on": revision.revision().depends_on().iter().map(RecordId::as_str).collect::<Vec<_>>(),
-        "source_change_count": revision.revision().source_changes().len(),
-        "identity_proof_revision_ids": revision.identity_proof_revision_ids().iter().map(RecordId::as_str).collect::<Vec<_>>(),
-    });
-    let text = format!(
-        "revision {} for contribution {}\noperation {}\ncapture {}\nbase {}\nresult {}\nbrief {}\n",
-        revision.record_id().as_str(),
-        revision.revision().contribution_id().as_str(),
-        parsed.operation_id.as_str(),
-        revision.capture_lineage().as_str(),
-        revision.revision().base().as_str(),
-        revision.revision().result().as_str(),
-        brief_record_id.unwrap_or("none"),
-    );
-    Ok((value, text))
-}
-
-struct ParsedArgs<'a> {
-    operation_id: OperationId,
-    brief_file: Option<&'a str>,
-    file_operations: Option<&'a str>,
-    depends_on: Option<Vec<RecordId>>,
-}
-
-fn parse_args<'a>(rest: &'a [&'a str]) -> Result<ParsedArgs<'a>, Failure> {
-    let mut operation = None;
-    let mut brief_file = None;
-    let mut file_operations = None;
-    let mut depends_on = Vec::new();
-    let mut clear_dependencies = false;
-    let mut index = 0;
-
-    while index < rest.len() {
-        let flag = rest[index];
-        match flag {
-            "--operation" => {
-                if operation.is_some() {
-                    return Err(Failure::usage("duplicate --operation"));
-                }
-                let value = argument_value(rest, &mut index, flag)?;
-                operation =
-                    Some(OperationId::parse(value).map_err(|error| {
-                        Failure::usage(format!("invalid --operation: {error}"))
-                    })?);
-            }
-            "--brief-file" => {
-                if brief_file.is_some() {
-                    return Err(Failure::usage("duplicate --brief-file"));
-                }
-                brief_file = Some(argument_value(rest, &mut index, flag)?);
-            }
-            "--file-operations" => {
-                if file_operations.is_some() {
-                    return Err(Failure::usage("duplicate --file-operations"));
-                }
-                file_operations = Some(argument_value(rest, &mut index, flag)?);
-            }
-            "--depends-on" => {
-                if depends_on.len() >= MAX_DEPENDENCIES {
-                    return Err(Failure::usage("too many --depends-on values"));
-                }
-                let value = argument_value(rest, &mut index, flag)?;
-                let record_id = RecordId::parse(value).map_err(|error| {
-                    Failure::refused(
-                        "invalid_record_id",
-                        format!("{value}: {error}"),
-                        "pass a valid immutable dependency RecordId",
-                    )
-                })?;
-                if depends_on
-                    .iter()
-                    .any(|existing: &RecordId| existing == &record_id)
-                {
-                    return Err(Failure::usage(format!(
-                        "duplicate --depends-on value {value}"
-                    )));
-                }
-                depends_on.push(record_id);
-            }
-            "--clear-dependencies" => {
-                if clear_dependencies {
-                    return Err(Failure::usage("duplicate --clear-dependencies"));
-                }
-                clear_dependencies = true;
-                index += 1;
-            }
-            unexpected if unexpected.starts_with("--") => {
-                return Err(Failure::usage(format!("unknown flag {unexpected}")));
-            }
-            _ => return Err(Failure::usage("unexpected positional argument")),
-        }
-    }
-
-    if clear_dependencies && !depends_on.is_empty() {
-        return Err(Failure::usage(
-            "--clear-dependencies cannot be combined with --depends-on",
-        ));
-    }
-    let operation_id = operation.ok_or_else(|| Failure::usage("--operation <id> is required"))?;
-    let depends_on = if clear_dependencies {
-        Some(Vec::new())
-    } else if depends_on.is_empty() {
-        None
-    } else {
-        Some(depends_on)
-    };
-    Ok(ParsedArgs {
-        operation_id,
-        brief_file,
-        file_operations,
-        depends_on,
-    })
-}
-
-fn argument_value<'a>(rest: &'a [&str], index: &mut usize, flag: &str) -> Result<&'a str, Failure> {
-    let value = rest
-        .get(*index + 1)
-        .copied()
-        .filter(|value| !value.starts_with("--"))
-        .ok_or_else(|| Failure::usage(format!("{flag} needs a value")))?;
-    *index += 2;
-    Ok(value)
-}
-
-fn read_brief(path: &str) -> Result<Brief, Failure> {
-    let bytes = super::read_capped(path, super::MAX_BRIEF_FILE_BYTES, "decision file")?;
-    Brief::from_decision_file(&bytes).map_err(|errors| {
-        Failure::refused(
-            "invalid_brief",
-            format!("{path}: {errors}"),
-            "fix the decision file; the message lists every problem",
-        )
-    })
-}
-
-fn parse_file_operations(path: &str) -> Result<Vec<FileOperation>, Failure> {
-    let bytes = super::read_capped(path, MAX_FILE_OPERATIONS_BYTES, "file operation document")?;
-    let value = canonical_json::parse(&bytes)
-        .map_err(|error| invalid_file_operations(error.to_string()))?;
-    let Value::Object(document) = value else {
-        return Err(invalid_file_operations("the document must be an object"));
-    };
-    exact_keys(
-        &document,
-        &["schema", "operations"],
-        "file operation document",
-    )?;
-    if string_field(&document, "schema")? != FILE_OPERATIONS_SCHEMA {
-        return Err(invalid_file_operations(format!(
-            "schema must be {FILE_OPERATIONS_SCHEMA}"
-        )));
-    }
-    let operations = match document.get("operations") {
-        Some(Value::Array(operations)) => operations,
-        _ => return Err(invalid_file_operations("operations must be an array")),
-    };
-    let mut parsed = Vec::with_capacity(operations.len());
-    for (index, value) in operations.iter().enumerate() {
-        let Value::Object(object) = value else {
-            return Err(invalid_file_operations(format!(
-                "operations[{index}] must be an object"
-            )));
-        };
-        let kind = string_field(object, "kind")?;
-        match kind {
-            "rename" | "copy" => {
-                exact_keys(object, &["kind", "from_hex", "to_hex"], "file operation")?;
-                let from = decode_path_hex(string_field(object, "from_hex")?)?;
-                let to = decode_path_hex(string_field(object, "to_hex")?)?;
-                parsed.push(if kind == "rename" {
-                    FileOperation::Rename { from, to }
-                } else {
-                    FileOperation::Copy { from, to }
-                });
-            }
-            "split" => {
-                exact_keys(object, &["kind", "from_hex", "to_hex"], "split operation")?;
-                let from = decode_path_hex(string_field(object, "from_hex")?)?;
-                let to_values = match object.get("to_hex") {
-                    Some(Value::Array(paths)) => paths,
-                    _ => {
-                        return Err(invalid_file_operations(
-                            "split to_hex must be an array of lowercase hex paths",
-                        ));
-                    }
-                };
-                let to = to_values
-                    .iter()
-                    .map(|value| match value {
-                        Value::String(path) => decode_path_hex(path),
-                        _ => Err(invalid_file_operations(
-                            "split to_hex entries must be lowercase hex strings",
-                        )),
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                parsed.push(FileOperation::Split { from, to });
-            }
-            _ => {
-                return Err(invalid_file_operations(format!(
-                    "operations[{index}].kind must be rename, copy or split"
-                )));
-            }
-        }
-    }
-    Ok(parsed)
-}
-
-fn exact_keys(object: &Object, required: &[&str], what: &str) -> Result<(), Failure> {
-    for (name, _) in object.iter() {
-        if !required.contains(&name) {
-            return Err(invalid_file_operations(format!(
-                "{what} has unsupported field {name:?}"
-            )));
-        }
-    }
-    for name in required {
-        if object.get(name).is_none() {
-            return Err(invalid_file_operations(format!(
-                "{what} is missing required field {name:?}"
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn string_field<'a>(object: &'a Object, name: &str) -> Result<&'a str, Failure> {
-    match object.get(name) {
-        Some(Value::String(value)) => Ok(value),
-        _ => Err(invalid_file_operations(format!("{name} must be a string"))),
-    }
-}
-
-fn decode_path_hex(text: &str) -> Result<Vec<u8>, Failure> {
-    if text.is_empty() || !text.len().is_multiple_of(2) {
-        return Err(invalid_file_operations(
-            "path_hex must be nonempty lowercase hex with an even number of digits",
-        ));
-    }
-    let mut decoded = Vec::with_capacity(text.len() / 2);
-    for pair in text.as_bytes().chunks_exact(2) {
-        let high = lower_hex_nibble(pair[0]).ok_or_else(|| {
-            invalid_file_operations("path_hex must contain only lowercase hexadecimal digits")
-        })?;
-        let low = lower_hex_nibble(pair[1]).ok_or_else(|| {
-            invalid_file_operations("path_hex must contain only lowercase hexadecimal digits")
-        })?;
-        decoded.push((high << 4) | low);
-    }
-    Ok(decoded)
-}
-
-fn lower_hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    }
-}
-
-fn invalid_file_operations(message: impl Into<String>) -> Failure {
-    Failure::refused(
-        "invalid_file_operations",
-        message,
-        "provide the bounded experimental file-operation JSON described by aethyme collab --help",
-    )
 }
 
 #[cfg(test)]

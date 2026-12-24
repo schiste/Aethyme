@@ -6,7 +6,9 @@ import tomllib
 
 # Full-row consumers need a stable snapshot of every column.
 FULL_ROWS = {
-    "aethyme-broker/src/collaboration_sensitive.rs": ("SELECT * FROM {}",),
+    "aethyme-broker/src/collaboration_sensitive/database_inventory.rs": (
+        "SELECT * FROM {}",
+    ),
     "aethyme-broker/src/local_authority.rs": ('SELECT * FROM \\"{quoted}\\"',),
     "aethyme-broker/src/local_compatibility.rs": ('SELECT * FROM \\"{}\\"',),
     "aethyme-broker/src/store/pull_requests.rs": (
@@ -74,7 +76,7 @@ def audit(files):
         # Migration SQL copies entire tables by design.
         if path in {
             "aethyme-broker/src/schema.rs",
-            "aethyme-broker/src/collaboration_state.rs",
+            "aethyme-broker/src/collaboration_state/schema_migrations.rs",
         }:
             continue
         source = data.split(b"#[cfg(test)]\nmod tests", 1)[0]
@@ -99,6 +101,12 @@ def self_test():
             raise SystemExit(f"Unexpected workspace check pass for {bad!r}")
     if list(audit({path: b'SELECT count(*) FROM t; env::var_os("HOME").is_some()'})):
         raise SystemExit("Count or path presence rejected")
+    for child in (
+        "aethyme-broker/src/collaboration_sensitive/purge.rs",
+        "aethyme-broker/src/collaboration_state/initialise.rs",
+    ):
+        if not list(audit({child: b"SELECT * FROM incidents"})):
+            raise SystemExit(f"Unprojected read accepted in {child}")
     pair = {
         "a/Cargo.toml": b'[package]\nname="a"\n[dependencies]\nb="1"',
         "b/Cargo.toml": b'[package]\nname="b"\n[dev-dependencies]\na="1"',
