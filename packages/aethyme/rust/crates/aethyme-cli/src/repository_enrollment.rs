@@ -20,6 +20,8 @@ use crate::terminal_preview::{
 };
 
 mod command;
+#[cfg(all(test, unix))]
+mod commit_safety_tests;
 mod disposable_tree;
 mod enrollment_commit;
 mod execution;
