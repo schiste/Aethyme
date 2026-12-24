@@ -48,6 +48,12 @@ pub(super) fn command(args: &[String]) -> Value {
             }
             json!({"schema_version":1,"ok":true,"status":"ok","result":result})
         }
+        Err("no_such_directory") => {
+            let mut reply = error("invalid");
+            reply["detail"] =
+                json!("No tracked file is under a named directory. Check the spelling.");
+            reply
+        }
         Err(status) => error(status),
     }
 }

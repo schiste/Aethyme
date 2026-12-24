@@ -8,6 +8,7 @@ mod candidate;
 mod checkout;
 mod copy;
 mod drift;
+mod leftovers;
 mod pending;
 mod previews;
 mod render;
@@ -99,6 +100,7 @@ fn publish(
         .get()
         .and_then(|scratch| scratch(&root))
         .unwrap_or_else(std::env::temp_dir);
+    leftovers::sweep(&scratch, &root);
     let previews = previews::directory(&root)?;
     let pending = pending::Pending::read(&root)?;
     let clone = checkout::Checkout::of(&root, &scratch, &pending.head)?;
@@ -138,6 +140,8 @@ fn publish(
         &base.revision,
         &candidate,
         &reply["result"]["selection"],
+        &pending.input,
+        || {},
     )?;
     reply["result"]["unreferenced_shards"] = json!(left);
     previews::prune(&previews, Some(digest));

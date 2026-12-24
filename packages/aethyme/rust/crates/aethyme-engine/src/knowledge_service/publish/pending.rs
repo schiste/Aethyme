@@ -4,7 +4,8 @@
 use super::*;
 
 pub(super) struct Pending {
-    input: Vec<u8>,
+    /// The selection file exactly as read.
+    pub input: Vec<u8>,
     pub selection: Value,
     pub head: String,
 }

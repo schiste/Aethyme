@@ -39,7 +39,13 @@ Work in a broker session worktree when the repository uses the broker.
    - Omit `id` for a new record. Publishing fills it in. Keep the ids and
      every existing entry afterwards: a removed entry stays published and is
      no longer refreshed.
-4. **Publish.** It needs both variables and `--allow-write`:
+4. **Have the claims disproved. Required.** Someone other than the author,
+   another agent or a person, tries to disprove each claim from the code,
+   first sentences first: "never", "only", "every" and "always" that have
+   exceptions, missing conditions, tests that do not prove the claim. In our
+   first real batch this found about 25 wrong or misleading claims in 140;
+   checking that the named files and tests exist found none.
+5. **Publish.** It needs both variables and `--allow-write`:
 
    ```sh
    export AETHYME_KNOWLEDGE_K6=1 AETHYME_KNOWLEDGE_K2=1
@@ -53,10 +59,11 @@ Work in a broker session worktree when the repository uses the broker.
    quote a secret or private data. The catalogue revision is found for you.
    The temporary clone is made in the session scratch directory, which sits
    beside the worktree, not inside it. Old shard files the manifest no longer
-   names stay in place.
-5. **Tie records to paths** in `.aethyme/knowledge/delivery.json`, using the
+   names stay in place. An interrupted run can leave `.publish-*` files in
+   `.aethyme/knowledge`: check `git status` before committing.
+6. **Tie records to paths** in `.aethyme/knowledge/delivery.json`, using the
    ids from the selection. Publishing does not do this: every new record needs
-   its own `governs` entry.
+   its own `governs` entry. List only paths the note really describes.
 
    ```json
    {"schema_version": 1,
@@ -66,11 +73,11 @@ Work in a broker session worktree when the repository uses the broker.
    A path is a file, or a directory ending in `/`. No patterns. `gates` may
    name gates from `.aethyme/gates.toml`. `"people_only": ["docs/x.md"]`
    keeps records from a source out of unprompted delivery.
-6. **Check.** `aethyme knowledge coverage` shows the new total (it rejects an
+7. **Check.** `aethyme knowledge coverage` shows the new total (it rejects an
    invalid `delivery.json`). Then
    `AETHYME_KNOWLEDGE_K4=1 AETHYME_KNOWLEDGE_K6=1 aethyme knowledge brief "<a likely task>"`
    should cite the note. Commit the note, the catalogue and the rules together.
-7. **Turn it on**, only when the owner asks: `[knowledge]` with
+8. **Turn it on**, only when the owner asks: `[knowledge]` with
    `enabled = true` in `.aethyme/config.toml`, merged to the default branch.
 
 ## Writing a good note

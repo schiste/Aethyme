@@ -77,8 +77,9 @@ fn read(checkout: &Path, path: &str) -> Option<String> {
 /// Whole lines only. Repeated text resolves to the copy nearest the old place.
 pub(crate) fn locate(text: &str, body: &str, first: usize) -> Found {
     let lines = text.lines().collect::<Vec<_>>();
-    let wanted = body.lines().collect::<Vec<_>>();
-    if wanted.is_empty() {
+    // Split, not `lines()`: a passage may end in blank lines, which count.
+    let wanted = body.split('\n').collect::<Vec<_>>();
+    if body.trim().is_empty() {
         return Found::Changed;
     }
     let copies = lines

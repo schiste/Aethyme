@@ -111,3 +111,67 @@ fn counts_the_files_a_record_governs() {
     assert_eq!(result["uncovered_areas"][0]["path"], "src");
     assert_eq!(result["uncovered_areas"][0]["files"], 1);
 }
+
+#[test]
+fn odd_repositories_are_counted_or_refused_plainly() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let run = |args: &[&str]| -> Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_aethyme"))
+            .current_dir(root)
+            .env_remove("AETHYME_KNOWLEDGE_M0")
+            .args(["knowledge", "coverage", "--json"])
+            .args(args)
+            .output()
+            .unwrap();
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{out:?}"))
+    };
+    git(root, &["init", "-q", "-b", "main"]);
+    std::fs::write(root.join("a.rs"), "1\n").unwrap();
+    std::fs::write(root.join("notes.txt"), "1\n").unwrap();
+    git(root, &["add", "-A"]);
+    // No commits yet.
+    let report = run(&[]);
+    assert_eq!(report["result"]["source_files"], 1, "{report}");
+    assert_eq!(report["result"]["history"]["examined"], 0);
+
+    let mistyped = run(&["scr"]);
+    assert_eq!(mistyped["status"], "invalid", "{mistyped}");
+    assert!(mistyped["detail"].as_str().unwrap().contains("directory"));
+
+    // Both files in conflict: listed three times by Git, counted once.
+    git(root, &["commit", "-qm", "base"]);
+    for (branch, text) in [("one", "2\n"), ("two", "3\n")] {
+        git(root, &["checkout", "-qb", branch, "main"]);
+        std::fs::write(root.join("a.rs"), text).unwrap();
+        std::fs::write(root.join("notes.txt"), text).unwrap();
+        git(root, &["commit", "-qam", branch]);
+    }
+    let merged = Command::new("git")
+        .current_dir(root)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .args(["merge", "-q", "one"])
+        .output()
+        .unwrap();
+    assert!(!merged.status.success(), "{merged:?}");
+    let report = run(&[]);
+    assert_eq!(report["result"]["source_files"], 1, "{report}");
+    assert_eq!(report["result"]["left_out"]["not_code"], 1);
+
+    // Two names that are not UTF-8 and would read the same when replaced.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        for name in [b"\xfe.rs", b"\xff.rs"] {
+            std::fs::write(root.join(std::ffi::OsStr::from_bytes(name)), "1\n2\n").unwrap();
+        }
+        git(root, &["add", "-A"]);
+        let report = run(&[]);
+        assert_eq!(report["result"]["source_files"], 3, "{report}");
+        assert!(report["result"]["source_lines"].as_u64().unwrap() >= 5);
+    }
+
+    std::fs::create_dir_all(root.join(".aethyme/knowledge")).unwrap();
+    std::fs::write(root.join(".aethyme/knowledge/manifest.json"), "{").unwrap();
+    assert_eq!(run(&[])["status"], "unavailable");
+}

@@ -131,5 +131,8 @@ mod knowledge_publish_cli;
 #[cfg(unix)]
 #[path = "knowledge_publish_previews_cli.rs"]
 mod knowledge_publish_previews_cli;
+#[cfg(unix)]
+#[path = "knowledge_publish_races_cli.rs"]
+mod knowledge_publish_races_cli;
 #[path = "knowledge_switch_cli.rs"]
 mod knowledge_switch_cli;

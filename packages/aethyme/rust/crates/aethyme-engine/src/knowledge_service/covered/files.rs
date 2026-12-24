@@ -22,7 +22,12 @@ const CODE: &[&str] = &[
 
 pub(super) fn list(root: &Path, scope: &[String]) -> Result<Listing, &'static str> {
     let _span = crate::phase_spans::span("knowledge_coverage_files");
-    let tracked = git(root, &["ls-files", "-z"])?;
+    let output = git(root, &["ls-files", "-z"])?;
+    // A path in a merge conflict is listed once per stage.
+    let tracked: BTreeSet<&[u8]> = output
+        .split(|&b| b == 0)
+        .filter(|p| !p.is_empty())
+        .collect();
     let declared = declared(root)?;
     let mut listing = Listing {
         source: BTreeSet::new(),
@@ -31,20 +36,31 @@ pub(super) fn list(root: &Path, scope: &[String]) -> Result<Listing, &'static st
             .map(|reason| (reason, 0))
             .into(),
     };
-    for path in tracked.split(|&b| b == 0).filter(|p| !p.is_empty()) {
-        let path = String::from_utf8_lossy(path).into_owned();
-        let under = |dir: &String| {
-            dir.is_empty()
-                || path
-                    .strip_prefix(dir.as_str())
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-        };
+    let under = |path: &str, dir: &str| {
+        dir.is_empty()
+            || path
+                .strip_prefix(dir)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    let unmatched =
+        |dir: &String| !dir.is_empty() && !tracked.iter().any(|raw| under(&key(raw), dir));
+    if scope.iter().any(unmatched) {
+        return Err("no_such_directory");
+    }
+    for raw in &tracked {
+        let path = key(raw);
+        let under = |dir: &String| under(&path, dir);
         if !scope.is_empty() && !scope.iter().any(under) {
             continue;
         }
-        match declared.get(&path).copied().or_else(|| excluded(&path)) {
+        let shown = path.trim_end_matches('\0');
+        match declared.get(&path).copied().or_else(|| excluded(shown)) {
             Some(reason) => *listing.left_out.entry(reason).or_default() += 1,
             None => {
+                #[cfg(unix)]
+                let file =
+                    root.join(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(raw));
+                #[cfg(not(unix))]
                 let file = root.join(&path);
                 // A link or a missing file counts as a file without lines.
                 let bytes = std::fs::symlink_metadata(&file)
@@ -83,10 +99,16 @@ fn declared(root: &Path) -> Result<BTreeMap<String, &'static str>, &'static str>
             return Err("unavailable");
         }
         for path in output.stdout.split(|&b| b == 0).filter(|p| !p.is_empty()) {
-            marked.insert(String::from_utf8_lossy(path).into_owned(), reason);
+            marked.insert(key(path), reason);
         }
     }
     Ok(marked)
+}
+
+/// A path as a map key. One that is not UTF-8 is escaped and ends in NUL, which
+/// no real path holds, so two names never merge.
+pub(super) fn key(path: &[u8]) -> String {
+    std::str::from_utf8(path).map_or_else(|_| format!("{}\0", path.escape_ascii()), str::to_owned)
 }
 
 pub(super) fn excluded(path: &str) -> Option<&'static str> {

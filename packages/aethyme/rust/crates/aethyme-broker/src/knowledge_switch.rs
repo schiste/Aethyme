@@ -20,7 +20,8 @@ pub fn install() {
 
 /// The scratch directory of the session whose worktree is `root`.
 fn scratch_for(root: &Path) -> Option<PathBuf> {
-    let _span = crate::phase_telemetry::span("knowledge_publish_scratch");
+    // The engine runs this, so the engine's recorder is the one drained.
+    let _span = aethyme_engine::phase_spans::span("knowledge_publish_scratch");
     let broker = crate::Broker::open_snapshot(root).ok()?;
     let worktree = root.to_string_lossy();
     let session = broker.store_ref().session_for_worktree(&worktree).ok()??;

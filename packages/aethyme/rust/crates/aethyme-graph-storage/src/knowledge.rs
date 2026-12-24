@@ -17,6 +17,8 @@ mod codec;
 pub use codec::digest;
 mod disk;
 pub use disk::{ReadSession, from_blobs};
+mod lock;
+pub use lock::writer_lock;
 pub mod policy;
 pub mod reconcile;
 mod records;

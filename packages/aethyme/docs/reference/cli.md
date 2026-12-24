@@ -4076,7 +4076,8 @@ uncovered directories ranked by how many of the last 200 first-parent merges
 that touched a covered file, and one next step. Source is a tracked file with
 a code extension. Tests, fixtures, generated and vendored files are left out
 by path, or by the `linguist-generated` / `linguist-vendored` attributes, and
-counted. The list shows 15 directories and reports the total.
+counted. The list shows 15 directories and reports the total. A named directory
+that holds no tracked file is an error.
 
 ```
 Knowledge coverage: 3 of 4 tracked source files (75.0%), 3 of 4 lines (75.0%).
@@ -4109,7 +4110,11 @@ selection that would reword an approved record. It never approves one.
 A published passage that moved (one copy of its text elsewhere in the file)
 takes its new lines and is reported as moved. One whose text changed, or appears
 more than once, is left as published and listed with its old and new text; name
-it with `--refresh <id>` in the preview to quote the selected lines. New entries
+it with `--refresh <id>` in the preview to quote the selected lines.
+
+A confirmation holds the catalogue writer's lock from its last check until the
+manifest is replaced, and refuses if `selection.json` was edited meanwhile.
+Clones and staged files left by an interrupted run are removed after 24 hours. New entries
 publish either way. Old shard files stay in place and are counted.
 
 ## Core Commands

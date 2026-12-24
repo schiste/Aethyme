@@ -79,7 +79,8 @@ scratch directory, or the system temporary directory without a session.
 
 Spans: `knowledge_coverage`, `knowledge_coverage_files`,
 `knowledge_coverage_history`, `knowledge_publish`, `knowledge_publish_scratch`,
-`knowledge_publish_clone`, `knowledge_publish_copy` and the existing
+`knowledge_publish_clone`, `knowledge_publish_copy`,
+`knowledge_publish_drift`, `knowledge_publish_sweep` and the existing
 `knowledge_curate`. Command rows are `knowledge.coverage` and
 `knowledge.publish`.
 

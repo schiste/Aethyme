@@ -15,6 +15,7 @@ pub(super) fn follow(
     selection: &mut Value,
     refresh: &BTreeSet<String>,
 ) -> Result<Value, Refusal> {
+    let _span = crate::phase_spans::span("knowledge_publish_drift");
     let (mut moved, mut held, mut named) = (Vec::new(), Vec::new(), BTreeSet::new());
     let documents = selection["documents"]
         .as_array_mut()
@@ -40,7 +41,7 @@ pub(super) fn follow(
             .ok()
             .and_then(|bytes| String::from_utf8(bytes).ok());
         // A range of another length holds other text, wherever the old one is.
-        let same_length = last + 1 == first + old.body.lines().count();
+        let same_length = last + 1 == first + old.body.split('\n').count();
         let found = text
             .as_deref()
             .map_or(Found::Changed, |text| locate(text, &old.body, first));

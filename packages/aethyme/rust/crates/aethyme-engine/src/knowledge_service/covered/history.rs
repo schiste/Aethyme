@@ -34,7 +34,7 @@ fn changes(root: &Path) -> Option<(&'static str, Vec<Vec<String>>)> {
                 .split(|&b| b == 0)
                 .map(|path| path.strip_prefix(b"\n").unwrap_or(path))
                 .filter(|path| !path.is_empty())
-                .map(|path| String::from_utf8_lossy(path).into_owned())
+                .map(files::key)
                 .collect()
         })
         .collect();
