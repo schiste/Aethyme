@@ -7,7 +7,7 @@ use super::*;
 mod candidates;
 mod chains;
 mod coverage;
-mod covering_tests;
+mod covering;
 mod edge_kinds;
 mod entrypoints;
 mod generic_terms;
@@ -18,7 +18,7 @@ mod terms;
 pub(super) use candidates::{node_display_from_symbol, surface_flow_candidates_from};
 pub(super) use chains::{forwarding_chain_for_surface_from, middleware_chain_for_route_from};
 pub(super) use coverage::coverage_for_task_class_from;
-pub(super) use covering_tests::{behavior_tests_for_task_from, tests_for_surface_or_symbol_from};
+pub(super) use covering::{behavior_tests_for_task_from, tests_for_surface_or_symbol_from};
 pub(super) use edge_kinds::{
     credential_edge_kinds, middleware_edge_kinds, relation_kinds_for_node_from,
     surface_flow_edge_kinds,
