@@ -79,7 +79,7 @@ def audit(files):
         if b"*" not in data or b"select" not in data.lower():
             continue
         # Migration SQL copies entire tables by design.
-        if path in {
+        if path.startswith("aethyme-broker/src/schema/") or path in {
             "aethyme-broker/src/schema.rs",
             "aethyme-broker/src/collaboration_state.rs",
         }:
@@ -104,6 +104,9 @@ def self_test():
     ]:
         if not list(audit({path: bad})):
             raise SystemExit(f"Unexpected workspace check pass for {bad!r}")
+    child = "aethyme-broker/src/schema/migrations_v01_v16.rs"
+    if list(audit({child: b"INSERT INTO events_new SELECT * FROM events"})):
+        raise SystemExit("Migration copy in a child module rejected")
     child = "aethyme-broker/src/store/pull_requests/gc_deletion.rs"
     if list(audit({child: b"SELECT q.* FROM merge_queue q"})):
         raise SystemExit("Allowed projection in a child module rejected")
