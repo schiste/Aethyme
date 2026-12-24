@@ -3,7 +3,7 @@
 pub(crate) struct SystemHost;
 
 #[cfg(unix)]
-fn tty_idle_ms(tty: &str) -> Option<i64> {
+pub(super) fn tty_idle_ms(tty: &str) -> Option<i64> {
     use std::os::unix::fs::MetadataExt;
     if tty.is_empty() || tty == "??" || tty == "?" || tty.contains("..") {
         return None;
@@ -21,6 +21,6 @@ fn tty_idle_ms(tty: &str) -> Option<i64> {
 }
 
 #[cfg(not(unix))]
-fn tty_idle_ms(_tty: &str) -> Option<i64> {
+pub(super) fn tty_idle_ms(_tty: &str) -> Option<i64> {
     None
 }
