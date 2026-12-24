@@ -30,7 +30,7 @@ pub(super) struct CapturedBrokerStorageContextV4 {
     host_state_dir_is_explicit: bool,
 }
 
-fn deserialize_required_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+pub(super) fn deserialize_required_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: serde::Deserialize<'de>,
