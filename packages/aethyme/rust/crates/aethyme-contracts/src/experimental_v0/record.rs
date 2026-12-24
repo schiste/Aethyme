@@ -72,6 +72,14 @@
 use super::canonical_json::{self, CanonicalJsonError, Object, Value, utf16_order};
 use super::digest;
 
+mod access;
+mod decode;
+mod record_id;
+mod state;
+
+#[cfg(test)]
+use decode::string_of;
+
 /// Domain-separation header hashed before a record's canonical bytes.
 pub const RECORD_DOMAIN: &[u8] = b"aethyme record v0\0";
 
@@ -156,244 +164,15 @@ pub enum StateReading<'a> {
     Unrecognized(&'a str),
 }
 
-impl StateReading<'_> {
-    /// True only for a known reading of exactly `value`.
-    pub fn is(&self, value: &str) -> bool {
-        matches!(self, Self::Known(known) if *known == value)
-    }
-}
-
 /// The digest identity of a record: `sha256:<64 lowercase hex>`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RecordId(String);
-
-impl RecordId {
-    /// Parse an encoded ID; only the exact canonical form is accepted.
-    pub fn parse(encoded: &str) -> Result<Self, RecordError> {
-        if digest::is_canonical(encoded) {
-            Ok(Self(encoded.to_string()))
-        } else {
-            Err(RecordError::MalformedId {
-                encoded: encoded.to_string(),
-            })
-        }
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::fmt::Display for RecordId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
 
 /// A decoded record: validated against one schema, in canonical form.
 #[derive(Debug, Clone)]
 pub struct Record {
     schema: &'static RecordSchema,
     object: Object,
-}
-
-impl Record {
-    /// Decode `input` with the first schema whose name matches its `schema`
-    /// member. The first violation found is reported.
-    pub fn decode(input: &[u8], schemas: &[&'static RecordSchema]) -> Result<Self, RecordError> {
-        let Value::Object(object) = canonical_json::parse(input)? else {
-            return Err(RecordError::NotAnObject);
-        };
-        let schema_name = match object.get("schema") {
-            Some(Value::String(name)) => name,
-            Some(_) => {
-                return Err(RecordError::WrongType {
-                    field: "schema".into(),
-                });
-            }
-            None => {
-                return Err(RecordError::MissingField {
-                    field: "schema".into(),
-                });
-            }
-        };
-        let schema = schemas
-            .iter()
-            .copied()
-            .find(|schema| schema.name == schema_name)
-            .ok_or_else(|| RecordError::UnsupportedSchema {
-                schema: schema_name.clone(),
-            })?;
-
-        let mut members = Vec::with_capacity(object.len());
-        // `None` drops a member whose meaning equals its absence (an empty
-        // `requires`, an explicit "unknown" state), so both spellings encode,
-        // and hash, as absent.
-        for (name, value) in object.iter() {
-            let kept = match name {
-                "schema" => Some(value.clone()),
-                "requires" => {
-                    let set = string_set(name, value)?;
-                    if let Some(missing) = set
-                        .iter()
-                        .find(|capability| !schema.capabilities.contains(&string_of(capability)))
-                    {
-                        return Err(RecordError::UnsupportedCapability {
-                            capability: string_of(missing).to_string(),
-                        });
-                    }
-                    (!set.is_empty()).then_some(Value::Array(set))
-                }
-                "extensions" => match value {
-                    Value::Object(_) => Some(value.clone()),
-                    _ => return Err(RecordError::WrongType { field: name.into() }),
-                },
-                _ => match schema.field(name) {
-                    Some(spec) => {
-                        let checked = check_field(spec, value)?;
-                        let unknown_state = matches!(spec.kind, FieldKind::State(_))
-                            && checked == Value::String(UNKNOWN_STATE.into());
-                        (!unknown_state).then_some(checked)
-                    }
-                    // Not declared by this reader's schema: carried without
-                    // interpretation. `requires` is what protects this
-                    // reader from a field it would need to understand.
-                    None => Some(value.clone()),
-                },
-            };
-            if let Some(value) = kept {
-                members.push((name.to_string(), value));
-            }
-        }
-        if let Some(missing) = schema.fields.iter().find(|field| {
-            field.required
-                && !matches!(field.kind, FieldKind::State(_))
-                && object.get(field.name).is_none()
-        }) {
-            return Err(RecordError::MissingField {
-                field: missing.name.into(),
-            });
-        }
-        let declared = match object.get("requires") {
-            Some(Value::Array(set)) => set.iter().map(string_of).collect(),
-            _ => Vec::new(),
-        };
-        if let Some(field) = schema.fields.iter().find(|field| {
-            field
-                .capability
-                .is_some_and(|capability| !declared.contains(&capability))
-                && object.get(field.name).is_some()
-        }) {
-            return Err(RecordError::UndeclaredCapability {
-                field: field.name.into(),
-                capability: field.capability.unwrap_or_default().into(),
-            });
-        }
-        let object = Object::new(members).expect("keys came from a valid object");
-        Ok(Self { schema, object })
-    }
-
-    pub fn schema(&self) -> &'static str {
-        self.schema.name
-    }
-
-    pub fn get(&self, field: &str) -> Option<&Value> {
-        self.object.get(field)
-    }
-
-    /// The bytes the ID hashes, after the domain header.
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        Value::Object(self.object.clone()).to_canonical_bytes()
-    }
-
-    pub fn id(&self) -> RecordId {
-        let mut preimage = RECORD_DOMAIN.to_vec();
-        preimage.extend_from_slice(&self.canonical_bytes());
-        RecordId(digest::encode(&preimage))
-    }
-
-    /// Read a state field.
-    ///
-    /// # Panics
-    ///
-    /// If `field` is not a state field of this record's schema: that is a bug
-    /// in the caller, not a property of the record.
-    pub fn state(&self, field: &str) -> StateReading<'_> {
-        let Some(FieldSpec {
-            kind: FieldKind::State(known),
-            ..
-        }) = self.schema.field(field)
-        else {
-            panic!("{field:?} is not a state field of {}", self.schema.name);
-        };
-        match self.object.get(field) {
-            None => StateReading::Unknown,
-            Some(Value::String(value)) if value == UNKNOWN_STATE => StateReading::Unknown,
-            Some(Value::String(value)) if known.contains(&value.as_str()) => {
-                StateReading::Known(value)
-            }
-            Some(Value::String(value)) => StateReading::Unrecognized(value),
-            Some(_) => unreachable!("decode checked that state fields are strings"),
-        }
-    }
-}
-
-fn check_field(spec: &FieldSpec, value: &Value) -> Result<Value, RecordError> {
-    let wrong_type = || RecordError::WrongType {
-        field: spec.name.into(),
-    };
-    match (&spec.kind, value) {
-        (FieldKind::Boolean, Value::Bool(_))
-        | (FieldKind::Integer, Value::Integer(_))
-        | (FieldKind::String, Value::String(_))
-        | (FieldKind::State(_), Value::String(_))
-        | (FieldKind::Opaque, _) => Ok(value.clone()),
-        (FieldKind::DecimalString, Value::String(digits)) => {
-            let canonical = !digits.is_empty()
-                && digits.len() <= MAX_DECIMAL_DIGITS
-                && digits.bytes().all(|b| b.is_ascii_digit())
-                && (digits == "0" || !digits.starts_with('0'));
-            if canonical {
-                Ok(value.clone())
-            } else {
-                Err(RecordError::InvalidDecimal {
-                    field: spec.name.into(),
-                })
-            }
-        }
-        (FieldKind::StringSet, _) => string_set(spec.name, value).map(Value::Array),
-        _ => Err(wrong_type()),
-    }
-}
-
-/// Validate a set of strings and return it in canonical order.
-fn string_set(field: &str, value: &Value) -> Result<Vec<Value>, RecordError> {
-    let Value::Array(items) = value else {
-        return Err(RecordError::WrongType {
-            field: field.into(),
-        });
-    };
-    if !items.iter().all(|item| matches!(item, Value::String(_))) {
-        return Err(RecordError::WrongType {
-            field: field.into(),
-        });
-    }
-    let mut items = items.clone();
-    items.sort_by(|a, b| utf16_order(string_of(a), string_of(b)));
-    if let Some(pair) = items.windows(2).find(|pair| pair[0] == pair[1]) {
-        return Err(RecordError::DuplicateSetMember {
-            field: field.into(),
-            member: string_of(&pair[0]).to_string(),
-        });
-    }
-    Ok(items)
-}
-
-fn string_of(value: &Value) -> &str {
-    match value {
-        Value::String(s) => s,
-        _ => unreachable!("checked to be a string"),
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -440,3 +219,6 @@ impl RecordError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
