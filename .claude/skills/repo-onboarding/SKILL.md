@@ -62,10 +62,10 @@ description: Use when starting work in an unfamiliar repository, when the task a
   Executable: `aethyme-contract-check`
 - `packages/aethyme/rust/crates/aethyme-engine/src/bin/aethyme-engine-cli.rs` (file; role=cli; tracked Rust binary entrypoint in `packages/aethyme/rust`; high confidence)
   Executable: `aethyme-engine-cli`
-- `packages/aethyme/rust/crates/aethyme-graph-indexer/src/bin/aethyme-graph-index.rs` (file; role=cli; tracked Rust binary entrypoint in `packages/aethyme/rust`; high confidence)
-  Executable: `aethyme-graph-index`
 - `packages/aethyme/rust/crates/aethyme-graph-indexer/src/bin/aethyme-graph-link.rs` (file; role=cli; tracked Rust binary entrypoint in `packages/aethyme/rust`; high confidence)
   Executable: `aethyme-graph-link`
+- `packages/aethyme/rust/crates/aethyme-graph-indexer/src/bin/aethyme-graph-query.rs` (file; role=cli; tracked Rust binary entrypoint in `packages/aethyme/rust`; high confidence)
+  Executable: `aethyme-graph-query`
 
 ## Repo Map
 
@@ -92,12 +92,14 @@ description: Use when starting work in an unfamiliar repository, when the task a
 
 - Generated/vendor `.aethyme/generated`: tracked generated or vendored surface; verify ownership before editing
 - Generated/vendor `packages/aethyme/rust/crates/aethyme-engine/src/phase_spans/coverage`: tracked generated or vendored surface; verify ownership before editing
+- Generated/vendor `packages/aethyme/rust/crates/aethyme-graph-indexer/src/coverage`: tracked generated or vendored surface; verify ownership before editing
 - Generated/vendor `packages/aethyme/rust/crates/aethyme-graph-storage/src/coverage`: tracked generated or vendored surface; verify ownership before editing
 - Generated/vendor `packages/aethyme/rust/crates/aethyme-quality/tests/fixtures/quality_surface/src/generated`: tracked generated or vendored surface; verify ownership before editing
 - Generated/vendor `packages/aethyme/rust/vendor`: tracked generated or vendored surface; verify ownership before editing
 - Generated/vendor `target`: tracked generated or vendored surface; verify ownership before editing
 - Sensitive `.aethyme/gates.toml`: repository validation policy; changes affect every broker submission
 - Sensitive `.github/workflows`: repository automation; changes can affect publication or shared CI
+- Sensitive `packages/aethyme/rust/crates/aethyme-enhance/src/deploy`: deployment, infrastructure, or migration surface; review repository policy before editing
 
 ## Maintainer Notes
 
@@ -112,7 +114,7 @@ description: Use when starting work in an unfamiliar repository, when the task a
 
 ## Freshness
 
-- Source digest: `5293c49af5fc3f688153d392697f9ec75b9668b2e163e6fbe96a1bddbc8a5974`
-- Tracked source files: `5697`
+- Source digest: `bff028f1f760f89f74adf14efb98898f942d558604eb7efdef5d412eaa547e5b`
+- Tracked source files: `7188`
 - Overrides applied: `True`
 - Sections generated: `repo, workspaces, primary_workspace, commands, areas, entrypoints, caution_zones, generated_paths, dangerous_paths, navigation_recipes, summon, freshness`
