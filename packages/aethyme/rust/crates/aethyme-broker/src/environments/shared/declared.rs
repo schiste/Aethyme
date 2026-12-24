@@ -16,7 +16,20 @@ pub fn default_branch_file(main_root: &Path) -> Option<EnvironmentsFile> {
 pub fn declared_file(main_root: &Path) -> Result<Option<EnvironmentsFile>, String> {
     let sha = resolve_ref(main_root, "default_branch")?;
     let path = format!("{sha}:{ENVIRONMENTS_FILE}");
-    if git(main_root, &["cat-file", "-e", &path]).is_err() {
+    // `ls-tree` succeeds with no output for an absent file and fails when Git
+    // cannot tell; `cat-file -e` fails for both.
+    let listed = git(
+        main_root,
+        &[
+            "ls-tree",
+            "--full-tree",
+            "--name-only",
+            &sha,
+            "--",
+            ENVIRONMENTS_FILE,
+        ],
+    )?;
+    if listed.is_empty() {
         return Ok(None);
     }
     let text = git(main_root, &["show", &path])?;
@@ -37,3 +50,6 @@ pub(super) fn declared_spec_for_owner<'a>(
         first == owner || other_slot(&first) == owner
     })
 }
+
+#[cfg(test)]
+mod tests;
