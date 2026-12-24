@@ -13,14 +13,30 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: ./.github/actions/setup-rust-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: packages/aethyme/rust
           prefix-key: tmp-knowledge-phases
-      - name: Measure in a release build
-        working-directory: packages/aethyme/rust
-        run: cargo test --release --locked -p aethyme-cli --test it knowledge_phases -- --ignored --nocapture
       - name: Store tests
         working-directory: packages/aethyme/rust
         run: cargo test --release --locked -p aethyme-graph-storage --lib knowledge
+      - name: Build both releases, then measure them on the same machine
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/before" 9d35dfe05da1
+          export CARGO_TARGET_DIR="$PWD/packages/aethyme/rust/target"
+          run() {
+            cargo test --release --locked --manifest-path "$1/packages/aethyme/rust/Cargo.toml" \
+              -p aethyme-cli --test it "${@:2}"
+          }
+          for round in 1 2; do
+            for side in before after; do
+              dir="$PWD"
+              if [[ $side == before ]]; then dir="$RUNNER_TEMP/before"; fi
+              CARGO_TARGET_DIR="$RUNNER_TEMP/target-$side" run "$dir" \
+                knowledge_phases -- --ignored --nocapture | sed "s/^phase /phase side=$side round=$round /"
+            done
+          done
+          CARGO_TARGET_DIR="$RUNNER_TEMP/target-after" run "$PWD" knowledge_ -- --nocapture
