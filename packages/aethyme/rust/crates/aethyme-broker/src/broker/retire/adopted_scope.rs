@@ -7,7 +7,9 @@
 //! marker names this repository, Git's registration and the folder name each
 //! other, and both are the very inodes judged. The move accepts an adopted
 //! checkout only inside [`AdoptedMoveScope`], and only while that identity is
-//! read again unchanged under the lifecycle claim.
+//! read again unchanged under the lifecycle claim. A reviewed
+//! `finish cleanup resolve` admits one the same way, once its recovery archive
+//! is verified and its plan was made again under that claim.
 
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
@@ -27,7 +29,7 @@ pub(in crate::broker) struct AdoptedIdentity {
 impl AdoptedIdentity {
     /// Read the identity of `worktree`; an error when Git does not list it,
     /// or the registration and the folder do not name each other.
-    pub(super) fn read(
+    pub(in crate::broker) fn read(
         repo: &crate::git::GitRepo,
         common_dir: &Path,
         worktree: &Path,
@@ -53,10 +55,10 @@ impl AdoptedIdentity {
 
 /// Lets the move into the trash accept `session_id`'s adopted checkout while
 /// it is still the one judged, until dropped.
-pub(super) struct AdoptedMoveScope(Option<(i64, AdoptedIdentity)>);
+pub(in crate::broker) struct AdoptedMoveScope(Option<(i64, AdoptedIdentity)>);
 
 impl AdoptedMoveScope {
-    pub(super) fn enter(session_id: i64, identity: AdoptedIdentity) -> Self {
+    pub(in crate::broker) fn enter(session_id: i64, identity: AdoptedIdentity) -> Self {
         Self(ADMITTED.with(|cell| cell.replace(Some((session_id, identity)))))
     }
 }
@@ -67,7 +69,7 @@ impl Drop for AdoptedMoveScope {
     }
 }
 
-/// Whether the retirement judgement on this thread admitted `session_id`'s
+/// Whether the retirement judgement or verified archive on this thread admitted `session_id`'s
 /// adopted checkout at `worktree`, and it is still the same folder and
 /// registration.
 pub(in crate::broker) fn adopted_move_admitted(
