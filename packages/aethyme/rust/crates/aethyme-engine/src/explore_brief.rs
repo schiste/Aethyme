@@ -272,4 +272,35 @@ mod tests {
             "{text}"
         );
     }
+
+    #[test]
+    fn a_stale_checkout_and_a_target_without_a_span_are_said_plainly() {
+        let repo = fixture_repo();
+        let long = "word ".repeat(80);
+        let text = render(
+            repo.path(),
+            &serde_json::json!({
+                "source_staleness": {"behind": 3, "reference": "origin/main", "suggestion": "Sync."},
+                "trust_policy": {"reason": long},
+                "answer": [{"path": "src/missing.rs"}],
+            }),
+        );
+        assert!(
+            text.contains(
+                "Stale checkout: 3 commit(s) behind origin/main; spans below may show \
+                 already-fixed code. Sync.\n"
+            ),
+            "{text}"
+        );
+        let why = text.lines().find(|line| line.starts_with("Why: ")).unwrap();
+        assert!(why.ends_with("word…"), "{why}");
+        assert!(why.chars().count() <= 165, "{why}");
+        assert!(
+            text.contains(
+                "── 1. src/missing.rs (unresolved: target path is outside the repo, \
+                 generated, or missing)"
+            ),
+            "{text}"
+        );
+    }
 }

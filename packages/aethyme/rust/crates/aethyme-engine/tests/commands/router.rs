@@ -66,7 +66,7 @@ fn graph_commands_render_text_and_ordered_json() {
         "Repository: cmdrepo\n",
         "Signals:\n- ",
         "Code Areas:\n- ",
-        "Key Configs:\n- ",
+        "Overview Docs:\n- ",
     ] {
         assert!(overview.contains(line), "{line:?} in {overview}");
     }

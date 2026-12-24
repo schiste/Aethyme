@@ -245,4 +245,104 @@ mod tests {
             vec!["boundary_clarity", "entrypoint_clarity", "config_hygiene"]
         );
     }
+
+    fn lines(text: &str) -> Vec<&str> {
+        text.lines().collect()
+    }
+
+    #[test]
+    fn a_node_prints_only_the_fields_it_has() {
+        let full = serde_json::json!({
+            "id": "i", "kind": "file", "label": "l", "confidence": 0.5,
+            "path": "p", "area": "a", "language": "rust", "annotations": ["hot"],
+        });
+        assert_eq!(
+            lines(&super::render_node(&full)),
+            [
+                "ID: i",
+                "Kind: file",
+                "Label: l",
+                "Confidence: 0.5",
+                "Path: p",
+                "Area: a",
+                "Language: rust",
+                "Annotations:",
+                "- hot",
+                "Confidence: 0.5",
+            ]
+        );
+        let bare = serde_json::json!({"confidence": null, "annotations": [], "path": null});
+        assert_eq!(
+            lines(&super::render_node(&bare)),
+            ["ID: ", "Kind: ", "Label: "]
+        );
+    }
+
+    #[test]
+    fn expansions_and_overviews_skip_empty_sections() {
+        let item = serde_json::json!(
+            {"display": "d", "kind": "function", "relation": "calls", "confidence": 850}
+        );
+        let expand = serde_json::json!({
+            "target": {"label": "t", "kind": "file", "path": "p"},
+            "parents": [], "callers": [item], "risks": ["auth"],
+        });
+        assert_eq!(
+            lines(&super::render_expand(&expand)),
+            [
+                "Target: t (file)",
+                "Path: p",
+                "Callers:",
+                "- d (function, calls, conf=850)",
+                "Risks:",
+                "- auth",
+            ]
+        );
+
+        let raw = r#"{"repo":"r","signals":{"z_last":{"score":1,"level":"weak"},
+            "a_first":{"score":2,"level":"strong"}},"code_areas":["src"],
+            "subareas":[],"representative_code_files":["m.rs"]}"#;
+        let payload = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            lines(&super::render_overview(&payload, raw)),
+            [
+                "Repository: r",
+                "Signals:",
+                "- z last: 1 (weak)",
+                "- a first: 2 (strong)",
+                "Code Areas:",
+                "- src",
+                "Representative Code Files:",
+                "- m.rs",
+            ]
+        );
+    }
+
+    #[test]
+    fn completeness_says_when_a_result_was_cut_and_how_sure_it_is() {
+        let render = |payload: serde_json::Value| {
+            let mut out = String::new();
+            super::emit_completeness_signals(&payload, &mut out);
+            out
+        };
+        assert_eq!(
+            render(serde_json::json!({"truncated": false, "reason": "ignored"})),
+            "Truncated: no\n"
+        );
+        assert_eq!(
+            render(serde_json::json!({
+                "truncated": true, "reason": "cap",
+                "confidence": {"anchor_confidence": 0.9, "scope_confidence": null},
+                "caps": {"a": 1, "b": 2.5},
+            })),
+            "Truncated: yes\nTruncation reason: cap\nConfidence: anchor=0.9, scope=n/a\n\
+             Caps: {\"a\": 1, \"b\": 2.5}\n"
+        );
+        assert_eq!(
+            render(serde_json::json!({"confidence": {}, "caps": {}})),
+            ""
+        );
+        assert_eq!(super::render_number(&serde_json::json!("x")), "\"x\"");
+        assert_eq!(super::capitalize(""), "");
+    }
 }

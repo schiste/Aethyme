@@ -911,3 +911,53 @@ fn a_quoted_phrase_finds_the_file_that_holds_that_exact_text() {
             .collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn the_listing_leaves_out_hidden_paths_and_flags_sparse_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let soon = || Instant::now() + Duration::from_secs(60);
+    let list = |literal| git_listing(repo, soon(), literal, Population::All);
+    assert!(matches!(list(None), GitListing::NotARepository));
+
+    git(repo, &["init", "-q"]);
+    for path in ["src/a.rs", "src/b.rs", ".hidden/c.rs", ".env"] {
+        write(repo, path, "x\n");
+    }
+    git(repo, &["add", "-A"]);
+    let GitListing::Listed(paths, incomplete) = list(None) else {
+        panic!("not listed")
+    };
+    assert_eq!(paths, ["src/a.rs", "src/b.rs"]);
+    assert_eq!(incomplete, None);
+
+    // A sparse-omitted file is still listed, and the listing says so.
+    git(repo, &["update-index", "--skip-worktree", "src/b.rs"]);
+    let GitListing::Listed(paths, incomplete) = list(Some("SRC/B.rs")) else {
+        panic!("not listed")
+    };
+    assert_eq!(paths, ["src/b.rs"]);
+    assert_eq!(incomplete, Some("sparse_checkout"));
+}
+
+#[test]
+fn the_walk_skips_hidden_entries_and_stops_at_the_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    for path in ["a.rs", "sub/b.rs", ".git/c", "sub/.d"] {
+        write(repo, path, "x\n");
+    }
+    let mut found = Vec::new();
+    assert!(walk(
+        repo,
+        repo,
+        Instant::now() + Duration::from_secs(60),
+        &mut found
+    ));
+    found.sort();
+    assert_eq!(found, ["a.rs", "sub/b.rs"]);
+    let mut none = Vec::new();
+    assert!(!walk(repo, repo, Instant::now(), &mut none));
+    assert!(none.is_empty());
+    assert!(walk(repo, &repo.join("absent"), Instant::now(), &mut none));
+}
