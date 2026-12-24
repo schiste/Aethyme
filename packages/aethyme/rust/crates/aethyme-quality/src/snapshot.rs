@@ -8,6 +8,8 @@ mod materialize;
 mod paths;
 mod rules;
 use git::{git_root, linguist_generated_paths};
+#[cfg(test)]
+use materialize::write_copy;
 use paths::{bytes_to_path, split_nul_paths};
 use rules::{is_generated, is_safe_relative_path, is_vendored_path};
 
@@ -240,5 +242,22 @@ mod tests {
     fn path_rules_ignore_non_name_components_and_know_generated_names() {
         assert!(!is_vendored_path(Path::new("../src")));
         assert!(is_generated(Path::new("api_pb2.py"), b""));
+    }
+
+    #[test]
+    fn a_copy_that_cannot_be_written_names_what_failed() {
+        let root = crate::testsupport::tmpdir("snapshot-write");
+        fs::write(root.join("file"), "x").unwrap();
+        let message = write_copy(&root, Path::new("file/below"), b"x").unwrap_err();
+        assert!(
+            message.starts_with("could not create snapshot directory "),
+            "{message}"
+        );
+        fs::create_dir(root.join("directory")).unwrap();
+        let message = write_copy(&root, Path::new("directory"), b"x").unwrap_err();
+        assert!(
+            message.starts_with("could not materialize tracked file directory: "),
+            "{message}"
+        );
     }
 }

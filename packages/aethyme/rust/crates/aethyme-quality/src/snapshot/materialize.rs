@@ -84,25 +84,30 @@ impl TrackedSnapshot {
                 snapshot.excluded_generated_count += 1;
                 continue;
             }
-            let destination = snapshot.materialized_root.join(&relative);
-            if let Some(parent) = destination.parent() {
-                fs::create_dir_all(parent).map_err(|error| {
-                    format!(
-                        "could not create snapshot directory {}: {error}",
-                        parent.display()
-                    )
-                })?;
-            }
-            fs::write(&destination, bytes).map_err(|error| {
-                format!(
-                    "could not materialize tracked file {}: {error}",
-                    relative.display()
-                )
-            })?;
+            write_copy(&snapshot.materialized_root, &relative, &bytes)?;
             snapshot.relative_paths.push(relative);
         }
         snapshot.relative_paths.sort();
         snapshot.relevant_file_count = snapshot.relative_paths.len();
         Ok(snapshot)
     }
+}
+
+/// Writes the snapshot's copy of the tracked file `relative` under `root`.
+pub(super) fn write_copy(root: &Path, relative: &Path, bytes: &[u8]) -> Result<(), String> {
+    let destination = root.join(relative);
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent).map_err(|error| {
+            format!(
+                "could not create snapshot directory {}: {error}",
+                parent.display()
+            )
+        })?;
+    }
+    fs::write(&destination, bytes).map_err(|error| {
+        format!(
+            "could not materialize tracked file {}: {error}",
+            relative.display()
+        )
+    })
 }

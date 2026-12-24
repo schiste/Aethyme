@@ -9,8 +9,11 @@ pub fn now_timestamps() -> (String, String) {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
-    let secs = now.as_secs() as i64;
-    let micros = now.subsec_micros();
+    render(now.as_secs() as i64, now.subsec_micros())
+}
+
+/// The two renderings of the instant `secs` and `micros` after the epoch.
+pub(super) fn render(secs: i64, micros: u32) -> (String, String) {
     let days = secs.div_euclid(86_400);
     let secs_of_day = secs.rem_euclid(86_400);
     let (year, month, day) = civil_from_days(days);
